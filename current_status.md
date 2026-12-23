@@ -10,14 +10,16 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT k, sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20"
 ```
 
-It's faster than both DuckDB 2.0.1 and DataFusion 56 on all 59 benchmark queries, compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It's faster than both DuckDB 2.0.1 and DataFusion 56 on all 59 benchmark queries, compared with the better of the two:
 
-- **Without groups:** 1.7 to 3.1x on 35 of 38 queries. The others are three short queries, where row groups can be skipped, at 1.1 to 1.4x.
-- **With `GROUP BY`:** 2.1 to 5.6x on all 21 queries.
+| | MacBook Air, M4 | AWS, Graviton5 |
+|---|---|---|
+| Without groups, 38 queries | 1.2 to 3.3x | 1.1 to 3.8x |
+| With `GROUP BY`, 21 queries | 2.1 to 5.6x | 1.3 to 2.9x |
 
-More in the results of the [first slice](research/20261223-first-slice-results.md), the [faster Snappy](research/20261223-snappy-experiments.md), and [grouping](research/20261223-grouping-results.md).
+More in the results of the [first slice](research/20261223-first-slice-results.md), the [faster Snappy](research/20261223-snappy-experiments.md), [grouping](research/20261223-grouping-results.md), and [Graviton5](research/20261223-graviton-results.md).
 
-**Next are the other two [Snappy experiments](#plan-snappy-experiments),** which Kuba agreed to. The first one is done. After that comes a third slice, which isn't planned yet. We only agreed that `ORDER BY` with `LIMIT` waits for it.
+**The three [Snappy experiments](#snappy-experiments) are done.** Two of them are in the engine. Next comes a third slice, which isn't planned yet. We only agreed that `ORDER BY` with `LIMIT` waits for it.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only string queries, and an interpreter for more complicated lists of loops, such as joins.
 
@@ -35,7 +37,8 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 | The engine | `crates/`, with its [files](#project-layout) and [architecture](#architecture) below |
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
-| Snappy experiments, as they get done | [Snappy experiments](research/20261223-snappy-experiments.md) |
+| Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
+| How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |
 | Measurements of the prototype | [prototype results](research/20261223-prototype-results.md) |
 | What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
@@ -75,11 +78,11 @@ crates/compiler/            SQL → functions for the backend
 
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
-  src/parquet/                metadata (footers, pages, statistics), row groups, and reading columns in batches
+  src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches
   src/memory.rs               tables in memory
   src/storage.rs              where bytes come from. Uses cached files in place
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling
-  src/snappy.rs               decompresses a page with the generated kernels
+  src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
   src/kernels.rs              compiles kernels, and keeps the shared ones
   src/sink.rs                 what a scan passes its batches to: either of the next two
   src/totals.rs               queries without groups
@@ -90,6 +93,7 @@ crates/runtime/             everything around generated code: files, threads, me
 crates/cli/                 the `sqlasm` tool
   benches/engines.rs          the benchmark against DuckDB and DataFusion
 
+scripts/linux_setup.sh      prepares a fresh Ubuntu machine for tests and benchmarks
 poc/                        the prototype, a separate workspace with its own README
 research/                   notes, see the table above
 local/                      data and tools, not checked in
@@ -101,8 +105,10 @@ local/                      data and tools, not checked in
 - **Our own Snappy decompressor is about twice as fast as Google's** on most columns. It finds out with SIMD where elements could be before it follows them, instead of waiting for one element after the other. ([Details](research/20261223-snappy-experiments.md#1-a-faster-loop))
 - **Emitting assembly isn't a runtime win by itself.** Umbra's direct backends mainly gained compile time, and in the FNV project, better instructions alone gained nothing. Its 7.4x came from removing dependencies and interleaving work, with exotic instructions on top.
 - **That works where code waits on its own results, not on memory.** It worked for Snappy, but our simple filter can't gain this way.
-- **`GROUP BY` with many groups is our biggest lead,** at 5-6x over both engines. No strategy wins everywhere, but choosing at runtime works. ([Details](research/20261223-grouping-results.md#what-made-it-faster))
-- **Branches that the CPU can't predict cost more than extra instructions,** and memory that doesn't fit in the cache costs more than extra copies.
+- **Data that Snappy couldn't compress doesn't have to be copied.** Kernels read it right where it is in the file. Decompressing in cache-sized pieces, on the other hand, gained nothing. ([Details](research/20261223-snappy-experiments.md#2-using-uncompressed-stretches-in-place))
+- **On Linux, getting memory from the system is slow.** It takes half of the time of a `GROUP BY` with many groups. ([Details](research/20261223-graviton-results.md#half-of-the-time-for-grouping-goes-to-getting-memory))
+- **`GROUP BY` with many groups is our biggest lead,** at 5-6x over both engines on the M4. No strategy wins everywhere, but choosing at runtime works. ([Details](research/20261223-grouping-results.md#what-made-it-faster))
+- **Branches that the CPU can't predict cost more than extra instructions,** also in the Rust code around kernels, and memory that doesn't fit in the cache costs more than extra copies.
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
 
@@ -153,7 +159,7 @@ Code is generated at two moments:
 ### What happens to a morsel
 
 1. An IO task reserves memory from the budget, gets the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is a row group. Ranges that are in the page cache are [used in place](research/20261223-execution-and-io.md#mapping-files-or-reading-them), and others are read into a buffer.
-2. A CPU worker takes it, and decompresses one page of each column at a time. The Snappy kernels are generated too, in four variants, and the worker picks one for each page.
+2. A CPU worker takes it, and opens one page of each column at a time. A page's content is a stream of pieces: long stretches that Snappy couldn't compress are used in place, and everything else is decompressed into a buffer. The Snappy kernels are generated too, in four variants, and the worker picks one that fits.
 3. For each batch of 2K rows, every column gets ready. Plain values are used in place, and the others are decoded into a small buffer. Each column keeps its own position, because page boundaries and encodings can differ between columns.
 4. The pipeline body runs over the batch and updates the worker's own sums and counts.
 5. The morsel's memory goes back to the budget. When all morsels are done, the workers' results are merged.
@@ -175,7 +181,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 
 ### Where it differs from the plan
 
-- **Rust reads the headers of runs** in dictionary codes and definition levels, and fills in repeated values. Kernels handle the bit-packed parts. So generated code doesn't touch every value yet. This might cost time in columns with many short runs, which we haven't measured.
+- **Rust reads the headers of runs** in dictionary codes and definition levels, and fills in repeated values. Kernels handle the bit-packed parts. So generated code doesn't touch every value yet. In columns with many short runs, this took [almost half of the CPU time](research/20261223-snappy-experiments.md#results), and still takes a good part of it.
 - **Some planned parts of the backend are missing,** because nothing needs them: calls, parallel moves and a peephole pass. Instructions that need consecutive registers use a few fixed ones instead.
 - **Generated code can only fail in one way,** if the sum of a group doesn't fit in 64 bits.
 
@@ -187,7 +193,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 
 ### Not in the slice
 
-Joins, sorting, `LIMIT`, strings, floats, expressions, JSON, CSV, zstd, S3, and all loose ideas. Two things only leave room for later: decompression may hand over pieces of a page, and a pipeline's code can be swapped between morsels.
+Joins, sorting, `LIMIT`, strings, floats, expressions, JSON, CSV, zstd, S3, and all loose ideas. A pipeline's code can be swapped between morsels, but nothing uses that yet.
 
 ### Choices
 
@@ -198,15 +204,15 @@ Kuba agreed to all of these:
 - **Crates:** one each for the backend, the compiler (front end, pipeline builder and code generator), the runtime, and the command line tool. The backend depends on none of the others.
 - **Overflowing sums:** a sum that doesn't fit in 64 bits is an error. Only the final total decides, so partial sums have to be exact. Otherwise the same query could fail or succeed depending on how its rows were split between threads. DuckDB returns a 128-bit number, which our tests use to check that we fail exactly when we should. DataFusion silently wraps around.
 
-## Plan: Snappy experiments
+## Snappy experiments
 
-**The first one is done, and the other two are next.** For plain Parquet, Snappy took about 85% of the CPU time that a simple query spends after reading, before the first experiment. These are three separate experiments. Each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data. We write down the result either way.
+**All three are done.** Kuba agreed to them, and to the rule that each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data.
 
-1. **A faster loop, also for a single page. Done, and in the engine.** The goal was to beat Google's C++ version with one page, and our earlier version with three. It does both, with one clear exception. Interleaving several pages doesn't gain anything anymore, so a morsel is a single row group again. ([Results](research/20261223-snappy-experiments.md#1-a-faster-loop))
-2. **Using uncompressed stretches in place.** Snappy stores data that it can't compress as it is, and we still copy it. In delta-packed files that's nearly everything, and takes about 40% of the CPU time. The goal is to let kernels read those stretches directly. They are at most 64 KB long, so some values continue in the next one.
-3. **Decompressing in cache-sized pieces.** The goal is that values are still in cache when they're used, and that less goes through memory. Copies can refer to the last 64 KB, so those have to stay around, and a rare longer distance needs a fallback.
+1. **A faster loop, also for a single page. In the engine.** It beats Google's C++ version with one page, and our earlier version with three, with one clear exception. ([Results](research/20261223-snappy-experiments.md#1-a-faster-loop))
+2. **Using uncompressed stretches in place. In the engine.** Queries are 5 to 14% faster on the M4 where data doesn't compress. ([Results](research/20261223-snappy-experiments.md#2-using-uncompressed-stretches-in-place))
+3. **Decompressing in cache-sized pieces. Not in the engine.** Small pieces were slower, and larger ones as fast as whole pages. They would need less memory, though. ([Results](research/20261223-snappy-experiments.md#3-decompressing-in-cache-sized-pieces))
 
-The remaining two need the same change to the architecture: decompression hands over pieces of a page instead of whole pages, and a column's reader deals with values that cross from one piece to the next.
+On the way, a test with hand-made pages found a bug from the first slice: sums of columns that are almost entirely null could be wrong. It's fixed, and the test data now covers it.
 
 ## The second slice
 
@@ -337,6 +343,12 @@ cargo bench -p cli -- all        # everything, several minutes
 ```
 
 **Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them when a slice or an experiment is finished.
+
+**Linux and Graviton5.** Copy the repository to an Ubuntu machine on ARM64, without `local/` and `target/`, and run `./scripts/linux_setup.sh` in it. After that, the same commands work. We create such a machine now and then, for a full benchmark:
+
+- **Where:** profile `go-performance-testing`, region `eu-north-1` (Kuba, 2026-12-23). The organization blocks the profile in the other regions we tried. Kuba picked `m9g.2xlarge`, because there's no `r9gd` there.
+- **Inventory:** `local/aws_resources.md` lists everything we have in AWS. Add a resource as `creating` before creating it, mark it as `removing` before deleting it, and only remove it from the list once it's really gone. (Kuba, 2026-12-23)
+- **Scripts:** `local/aws/create.sh` creates the machine and `local/aws/remove.sh` deletes it, both with the inventory. `local/aws/sync.sh` copies the code there. SSH keys stay in `local/`, which isn't checked in.
 
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
 

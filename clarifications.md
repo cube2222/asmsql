@@ -8,7 +8,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 ## Target
 
-- ARM64 only for the foreseeable future. The Apple M4 with macOS is the primary target. Linux on AWS Graviton5 (Neoverse V3) is a second one, for a full benchmark now and then. Generated code only uses instructions that both have.
+- ARM64 only for the foreseeable future. The Apple M4 with macOS is the primary target. Linux on AWS Graviton5 (Neoverse V3) is a second one, for a full benchmark now and then. A test notices if generated code uses an instruction that one of them lacks.
 - If amd64 comes later, it gets its own lowering. Duplicated work there is fine. Equivalence tests between the two lowerings keep them honest.
 
 ## Structure

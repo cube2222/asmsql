@@ -53,17 +53,19 @@ Neither fewer readers nor a smaller memory budget made reading faster. Our expla
 
 The catch is that the process crashes if another one shortens the file while it's being read.
 
+**On Linux, this only works for files that the user can write to.** For others, `mincore` always says that everything is in memory. We tried it with a file that belonged to root and was in no cache. Such files are always mapped, so workers may have to wait for the disk.
+
 The scripts weren't kept. Source of the design: `crates/runtime/src/storage.rs`
 
 ## Loose ideas: decompression as part of the scan
 
-Two of these, small pieces and raw blocks in place, are now [planned as experiments](../current_status.md#plan-snappy-experiments). Whether they end up in the engine depends on the results.
+All of these have been tried for Snappy. Only the last one is in the engine now.
 
 The usual way is to decompress a whole page and then decode it. It's the largest part of the time on plain Parquet.
 
-- **Work in small pieces.** Decompress part of a page and process it while it's still in cache. In the files we looked at, matches never reach back more than 64 KB. That isn't guaranteed by the format, so longer ones need a fallback.
+- **Work in small pieces.** Decompress part of a page and process it while it's still in cache. This [didn't make queries faster](20261223-snappy-experiments.md#3-decompressing-in-cache-sized-pieces), but would need less memory.
 - **Interleave several pages on one core.** This one is tried, and we don't need it anymore. It made our first decompressor faster than Google's, but the [current one](20261223-snappy-experiments.md#1-a-faster-loop) is about as fast with a single page.
-- **Read raw blocks in place.** Incompressible columns are stored as long uncompressed blocks, which kernels could read directly. Copying them is cheap per byte, but in delta-packed files nearly everything is stored that way, and it took [13 of 33 ms](20261223-first-slice-results.md#where-the-time-goes) of CPU time in a simple query.
+- **Read raw blocks in place.** Incompressible columns are stored as long uncompressed blocks, which kernels could read directly. Copying them is cheap per byte, but in delta-packed files nearly everything is stored that way, and it took [13 of 33 ms](20261223-first-slice-results.md#where-the-time-goes) of CPU time in a simple query. This one [worked](20261223-snappy-experiments.md#2-using-uncompressed-stretches-in-place).
 
 The numbers behind this are in [file formats](20261223-file-formats.md#what-snappy-pages-look-like).
 

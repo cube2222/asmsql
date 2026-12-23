@@ -1,6 +1,6 @@
 # Snappy experiments
 
-Results of the [planned experiments](../current_status.md#plan-snappy-experiments) for making Snappy decompression faster in the engine. The first version of our decompressor, and how it compares with other libraries, is in the [prototype's results](20261223-prototype-results.md#snappy). Everything here was measured on 2026-12-23 on Kuba's MacBook Air (M4, 10 cores).
+Results of the [three experiments](../current_status.md#snappy-experiments) for making Snappy decompression faster in the engine. The first version of our decompressor, and how it compares with other libraries, is in the [prototype's results](20261223-prototype-results.md#snappy). Everything here was measured on 2026-12-23 on Kuba's MacBook Air (M4, 10 cores).
 
 ## 1. A faster loop
 
@@ -96,6 +96,68 @@ The scripts for these measurements weren't kept, apart from the [benchmark](../c
 - Could columns like `l_orderkey` get a variant of their own?
 - How fast are the kernels on efficiency cores at full speed? We only measured them at about 1.1 GHz, where they beat C++ by less, and lose with 64-byte copies.
 - Does the same method work for zstd or LZ4?
+
+## 2. Using uncompressed stretches in place
+
+**It worked, and it's in the engine.** Whole queries got 5 to 14% faster on the M4 where data doesn't compress. Where it does, nothing changed.
+
+### Where these stretches are
+
+Snappy stores data that it can't compress as literals, which are plain copies of the input. We looked at literals of at least 4 KB in 39 compressed columns from ClickBench, TPC-H and our synthetic files:
+
+- **It's nearly all or nothing.** In delta-packed and random data, 95-100% of a page usually consists of literals of close to 64 KB. In columns that compress, there are none.
+- **They follow each other directly.** Between two long literals, there's usually nothing else at all.
+- **Other elements are mostly at the start or the end of a page.** Delta-packed pages from DuckDB start with a short literal and a copy. And if a page has a few bytes more than a multiple of 64 KB, these end up in a short literal of their own. In the middle of random data, a few bytes also happen to repeat sometimes, in about one of ten pages.
+- **PyArrow avoids the question.** Version 27 doesn't compress a page if that wouldn't make it smaller, so its files gain nothing here.
+
+### How it works
+
+A page's content is now a stream of pieces. A piece is either a long literal, which the decode kernels read right where it is in the file, or output of the decompressor. If a value starts in one piece and ends in the next, the bytes around the border are copied to a small buffer.
+
+If something other than a long literal comes next, it may refer to the last 64 KB of output, so only then are those copied. A simpler version copied everything that it had skipped so far. Then a few extra bytes at the end of a page meant that all of it was read twice, and one of our columns, which has 8 such bytes in every page, got slower than before on Graviton5.
+
+Snappy also has a kind of copy that can reach back further than 64 KB. No compressor that we know of uses it. If there is one, the page is decompressed again as a whole.
+
+Source: `crates/runtime/src/snappy.rs`, `crates/runtime/src/parquet/content.rs`
+
+### Results
+
+Whole queries, best (median) of 30 runs in ms, taking turns with the engine from before:
+
+| Query | M4, before | M4, after | Graviton5, before | Graviton5, after |
+|---|---|---|---|---|
+| Integers, plain, 5 aggregates | 14.8 (16.3) | 13.1 (13.9) | 11.8 (11.9) | 11.0 (11.1) |
+| Integers, delta-packed, 2 aggregates | 4.6 (4.8) | 4.2 (4.4) | 4.3 (4.6) | 4.2 (4.6) |
+| Integers, delta-packed, 5 aggregates | 8.9 (9.5) | 7.9 (8.5) | 7.4 (7.6) | 7.3 (7.5) |
+| Very wide integers, plain | 7.2 (7.4) | 6.2 (6.4) | 4.1 (4.2) | 3.7 (3.8) |
+| Very wide integers, delta-packed | 6.3 (6.7) | 5.5 (6.0) | 5.3 (5.5) | 5.2 (5.4) |
+| Random integers, plain | 11.3 (11.9) | 11.0 (11.5) | 10.2 (10.4) | 10.2 (10.4) |
+| Random integers from PyArrow | 15.6 (16.9) | 15.0 (16.5) | 17.8 (17.9) | 18.0 (18.2) |
+| TPC-H `lineitem` from DuckDB | 4.0 (4.5) | 4.0 (4.4) | 4.3 (4.4) | 4.3 (4.4) |
+| ClickBench, three sums | 3.6 (4.1) | 3.2 (3.5) | 4.2 (4.9) | 3.4 (3.9) |
+
+Over all 31 queries, it's 4% faster on the M4 and 2% on Graviton5. None got more than 1% slower on the M4. On Graviton5, some PyArrow queries seem to be up to 3% slower, but the old engine is as well if it doesn't run first in each round. How long a literal has to be made no difference between 2 and 16 KB, so it's 4 KB.
+
+**ClickBench's gain has another reason.** Its dictionary codes come in very short runs, of about 35 values on average. Going from run to run took almost half of the CPU time of a simple query. Each run was filled value by value at the end, and the CPU can't predict how many that will be. Now it always writes 8 at once, which made columns like this 15% faster on one core.
+
+## 3. Decompressing in cache-sized pieces
+
+**It didn't help, so it's not in the engine.** The idea was to decompress a small part of a page, use the values while they're still in the cache, and then go on. The last 64 KB of output have to stay around for that.
+
+Relative time of 12 to 16 queries, compared with the engine from before both experiments. Long literals were used in place in all of these, so the last column shows what's left without small pieces:
+
+| | 32 KB | 64 KB | 128 KB | 512 KB | Whole page |
+|---|---|---|---|---|---|
+| M4 | 1.045 | 1.018 | 0.996 | 0.995 | 0.997 |
+| Graviton5 | 1.050 | - | 1.008 | 1.004 | 1.008 |
+
+Small pieces are slower, and from 128 KB on, they're as fast as whole pages. DuckDB's pages have up to 1 MB here, and PyArrow's about 150 KB. This was measured before the change for short runs above.
+
+Our explanation, which we haven't verified, is that a buffer that's reused for every page stays in the L2 cache anyway, and that decompressing is limited by the CPU and not by memory. (See [what limits it](#what-didnt-help).)
+
+**What it would still be good for** is memory. Every thread keeps a whole decompressed page per column, which can be several MB in ClickBench, and with pieces it would be about 350 KB. We haven't needed that so far.
+
+The scripts for experiments 2 and 3 weren't kept.
 
 ## How many row groups to take at once
 

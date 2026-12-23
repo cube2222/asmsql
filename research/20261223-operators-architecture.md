@@ -78,7 +78,7 @@ Decompressed pages will probably be the biggest buffers, whatever the batch size
 **Loose ideas.**
 
 - After a filter, later kernels only decode the surviving rows, where the encoding allows it.
-- Decompress in [cache-sized pieces](20261223-execution-and-io.md#loose-ideas-decompression-as-part-of-the-scan).
+- Decompress in cache-sized pieces. We tried it, and it [didn't make queries faster](20261223-snappy-experiments.md#3-decompressing-in-cache-sized-pieces).
 
 **Facts.** The prototype's kernels, one per bit width, handle both dictionary codes and delta-packed integers. In one ClickBench row group, `Title` alone is 97 MB uncompressed over 85 pages. ([File formats](20261223-file-formats.md))
 

@@ -1,0 +1,77 @@
+# Linux on Graviton5: results
+
+The engine also runs on Linux on ARM64. This is about how fast it is on an AWS Graviton5, and what's different there. Everything was measured on 2026-12-23 on an `m9g.2xlarge` in `eu-north-1`, with Ubuntu 26.04. The M4 stays the [primary target](../clarifications.md#target).
+
+## The machine
+
+| | Graviton5, `m9g.2xlarge` | MacBook Air, M4 |
+|---|---|---|
+| Cores | 8 (Neoverse V3, 3.3 GHz) | 4 performance and 6 efficiency cores |
+| Memory | 32 GB | 16 GB |
+| L1 data cache | 64 KB per core | 128 KB or 64 KB per core |
+| L2 cache | 2 MB per core | 16 MB and 4 MB, shared |
+| L3 cache | 48 MB, shared | - |
+| Memory pages | 4 KB | 16 KB |
+
+Kuba first suggested an `r9gd`, which also has a local disk, but `eu-north-1` doesn't offer any. All our data fits into memory, so the disk doesn't matter for these benchmarks.
+
+Sources: `lscpu`, `aws ec2 describe-instance-types`
+
+## Against DuckDB and DataFusion
+
+**It's faster than both on all 59 queries here as well,** compared with the better of the two: 1.1 to 3.8x without groups, and 1.3 to 2.9x with `GROUP BY`. On the M4, it's 1.2 to 3.3x and 2.1 to 5.6x.
+
+DuckDB 2.0.1 and DataFusion 56.0.0, both with default settings. DataFusion and our engine were compiled for this CPU, and DuckDB is the official build. Best (median) of 9 runs in ms, for some of the queries:
+
+| Query | DuckDB | DataFusion | Ours | Speedup | Ours, M4 | Speedup, M4 |
+|---|---|---|---|---|---|---|
+| ints, memory, 2 aggregates | 5.0 (5.0) | 4.0 (4.0) | 1.2 (1.3) | 3.2x | 2.4 (2.4) | 1.7x |
+| ints, plain, 2 aggregates | 22.0 (22.0) | 25.0 (26.0) | 9.7 (9.8) | 2.3x | 9.7 (9.9) | 2.3x |
+| ints, delta, 5 aggregates | 24.0 (25.0) | 20.0 (22.0) | 7.4 (7.5) | 2.7x | 7.8 (7.9) | 3.3x |
+| sorted, duckdb_v1 | 22.0 (22.0) | 25.0 (26.0) | 14.4 (14.6) | 1.5x | 11.2 (11.6) | 2.0x |
+| wide, duckdb_v1 | 12.0 (12.0) | 11.0 (11.0) | 3.6 (3.7) | 3.0x | 6.1 (6.3) | 3.1x |
+| random, pyarrow | 30.0 (32.0) | 30.0 (31.0) | 17.9 (17.9) | 1.7x | 13.5 (13.5) | 2.0x |
+| sorted, pyarrow | 32.0 (32.0) | 29.0 (32.0) | 24.3 (24.3) | 1.2x | 15.2 (15.4) | 1.7x |
+| tpch lineitem, duckdb | 12.0 (12.0) | 11.0 (12.0) | 4.3 (4.3) | 2.6x | 3.7 (3.8) | 2.4x |
+| tpch lineitem, pyarrow | 14.0 (14.0) | 11.0 (11.0) | 9.8 (9.9) | 1.1x | 7.0 (7.0) | 1.9x |
+| clickbench, sums | 7.0 (8.0) | 6.0 (7.0) | 2.3 (2.5) | 2.6x | 2.1 (2.3) | 2.3x |
+| group, few, memory | 17.0 (17.0) | 13.0 (13.0) | 4.9 (4.9) | 2.6x | 4.3 (4.4) | 2.6x |
+| group, many, memory | 114.0 (115.0) | 105.0 (105.0) | 47.4 (48.9) | 2.2x | 23.8 (24.1) | 5.6x |
+| group, many, delta | 139.0 (141.0) | 116.0 (118.0) | 51.3 (56.6) | 2.3x | 27.1 (28.3) | 5.6x |
+| group, distinct, memory | 154.0 (156.0) | 114.0 (115.0) | 65.0 (68.4) | 1.8x | 46.2 (46.7) | 3.7x |
+| group, sums that need 128 bits | 63.0 (64.0) | 55.0 (57.0) | 43.1 (46.2) | 1.3x | 34.7 (36.0) | 2.3x |
+| group, clickbench, UserID | 26.0 (26.0) | 28.0 (30.0) | 12.9 (14.1) | 2.0x | 11.9 (12.6) | 2.3x |
+
+- **Simple sums over memory are twice as fast as on the M4,** probably because the server has more memory bandwidth. We haven't measured that.
+- **PyArrow's files have the smallest lead.** `lineitem` has only 6 row groups there, and one thread reads a whole one, so two of the 8 cores have nothing to do.
+- **Sorted columns are slow.** We haven't looked into why. The Snappy variant for them is the one that uses table lookups instead of loading its own output, which was [designed for the M4](20261223-snappy-experiments.md#how-the-new-version-works).
+
+Source: `cargo bench -p cli -- all`, on both machines
+
+## Half of the time for grouping goes to getting memory
+
+`GROUP BY` with many groups takes twice as long as on the M4. We tried what happens if freed memory stays in the process instead of going back to the system, using settings of the C library:
+
+| Query | Default | Large pages | Freed memory stays |
+|---|---|---|---|
+| 20M rows, 2M groups | 46.6 ms | 30.3 ms | 23.4 ms |
+| 20M rows, 8.6M groups | 96.5 ms | 60.9 ms | 46.5 ms |
+
+A fresh page of memory has to be set up by the system when it's first used, and with 4 KB pages, there are very many. The engine allocates all memory for groups again for every query. If it doesn't have to be set up again, the first query is as fast as on the M4. These are best runs of a query that's repeated for 2 seconds, so the first run in a new process would still have to pay for it.
+
+"Large pages" means that Linux uses pages of 2 MB wherever possible (`transparent_hugepage=always`). By default, Ubuntu only does that where a program asks for it.
+
+The scripts for this weren't kept.
+
+## What the port needed
+
+- **Executable memory:** on Linux, code is written to normal memory first, which then becomes executable.
+- **`mincore`** says that files are always in memory [if the user can't write to them](20261223-execution-and-io.md#mapping-files-or-reading-them).
+- **Generated code** didn't need any changes. The encoder's test now also asks `clang` whether a Neoverse V3 has every instruction.
+
+`scripts/linux_setup.sh` prepares a fresh Ubuntu machine with all tools and data, which takes about 6 minutes on this one.
+
+## Open questions
+
+- Which sizes, for example of the hash tables, would be best on this machine? All of them were chosen on the M4.
+- Why are sorted columns slow?

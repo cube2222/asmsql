@@ -10,6 +10,7 @@ Facts about the files the engine has to read: how Parquet stores values, what re
 - **Plain strings** are a 4-byte length followed by the bytes, so finding row N means walking all lengths before it.
 - **Files of the same table can declare a column differently.** DuckDB 2.0.1 marks some columns without nulls as required, and those with nulls as optional. So whether a column can be null has to be checked in every file.
 - **Optional often doesn't mean that there are nulls.** In our DuckDB files, only columns copied straight from a table are required. Calculated ones are optional, even without a single null, and so are all columns in the ClickBench files. The null counts in the footer tell the difference, and all files we looked at have them.
+- **PyArrow 27 only compresses pages that get smaller.** It writes data pages of version 2, which can say for each page whether it's compressed.
 - **Row groups can be empty.** PyArrow writes one for a table without rows, with a data page offset of 0 that doesn't point to anything.
 - **Nulls** aren't stored among the values. They only exist in the definition levels, so a nullable column's values don't line up with row numbers.
 
@@ -49,6 +50,7 @@ More on the ClickBench files:
 
 - **Dictionary codes cover 96% of values, but plain data is 92-95% of the uncompressed data page bytes.** Almost all of that is `URL`, `Title`, `Referer` and `OriginalURL`.
 - **Dictionaries can be large.** `UserID` has up to 124K entries for 385K rows, while `RegionID` has 347-1,582.
+- **Runs of codes are short.** In `hits_50`, `ResolutionWidth`, `RegionID` and `UserID` switch between repeated and packed values all the time, with about 35 values each. PyArrow's packed runs have up to 504 values.
 - **The bit width never changed within a column chunk** in any of the 630 chunks, although the format allows it.
 - **Pages can be huge.** Most column chunks are a single page, up to 549K rows. `Title` in one row group is 97 MB uncompressed over 85 pages.
 - **Page boundaries mostly line up.** In every row group, at least 90 of the 105 columns share them.
@@ -75,7 +77,7 @@ A Snappy page is a sequence of literals (raw bytes) and copies (matches with ear
 | `UserID` codes, `hits_0` | 98% | 94% | 6 bytes | 61,366 |
 | `WatchID`, `hits_0` | 100% | 100% | - | - |
 
-- Incompressible columns are stored as literals of about 55-60 KB each.
+- Incompressible columns are stored as literals of about 55-60 KB each, usually [with nothing in between](20261223-snappy-experiments.md#where-these-stretches-are).
 - No match reached back more than 64 KB. The format allows more, and its description says that decompressors shouldn't rely on the limits of current compressors. ([Snappy format](https://github.com/google/snappy/blob/main/format_description.txt))
 
 The script for this wasn't kept.

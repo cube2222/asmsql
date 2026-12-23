@@ -25,7 +25,9 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 ## Next up
 
-**Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it. Nothing here is started.
+**Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
+
+**In progress since 2026-12-23: the third slice, and S3 next to it.** Several agents work on them at once, which Kuba gave the go-ahead for. Steps 2 to 4 have to wait, because they change the same files and build on each other. [How we work in parallel](#working-in-parallel) has the rules.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
@@ -50,7 +52,26 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 **Goals:** the 13 ClickBench queries and TPC-H's Q6 run, the latter on the files from both DuckDB and PyArrow. The test writer covers all encodings, kinds of pages and nulls that we support. `LIMIT` stops the work below it early.
 
-**Choices.** Kuba agreed to these on 2026-12-23. The detailed plan isn't written yet:
+**Tracks.** The base comes first, and then the other two can be built at the same time. The first one doesn't need it, except for decimals:
+
+| Track | What it does |
+|---|---|
+| **Base** | Types, typed expressions in the plan, sorting and limits in the plan, results that aren't only integers. No new features yet |
+| **Parquet** | The random writer for tests, then dates and decimals from both writers |
+| **Expressions** | Arithmetic, `AND`, `OR`, `IN` and so on, `min`, `max` and `avg`, casts, and more than 94 sums |
+| **Rows** | `ORDER BY`, `LIMIT`, `OFFSET`, and queries without aggregates |
+
+**Design:**
+
+- **A type says what a number means, and separately, how it's stored.** Generated code still only sees 32 and 64-bit integers. A date is a number of days, and a decimal is its value without the point. Decimals can have up to 18 digits, and columns with more can't be read yet.
+- **Arithmetic means `+`, `-`, `*` and negation.** In DuckDB, `/` returns a float even for integers, so it comes with floats.
+- **A plan is a chain:** scan → filter → aggregate → filter → sort → limit → project. Each part has typed expressions over the columns of the one before.
+- **One pipeline makes the results.** Queries without groups go through the same code as a single group. So `avg`, `HAVING` and expressions over aggregates only exist once.
+- **Sort keys become plain unsigned numbers** that are compared from left to right, whatever their type, direction, and where nulls go. So the code that sorts doesn't know about any of that.
+- **With `ORDER BY` and `LIMIT`,** every thread keeps a small buffer of its best rows, and generated code drops rows that can't make it anymore. Without a limit, all rows are sorted by several threads.
+- **With only `LIMIT`,** threads claim rows from a shared counter once per batch. When it's used up, nothing more is read. This isn't an error, unlike cancelling a query.
+
+**Choices.** Kuba agreed to these on 2026-12-23:
 
 - **PyArrow's decimals are included,** although they aren't stored as integers. They need one more decode kernel. Without it, Q6 would only run on DuckDB's file.
 - **`CAST(EventDate AS DATE)` is supported,** for integers that count days since 1970. ClickBench stores its dates like this, and its setup scripts [convert them in a view](research/20261223-file-formats.md#dates-and-decimals). We don't have views, so the cast goes into our version of the queries. 3 of the 13 use this column.
@@ -102,6 +123,15 @@ This is about how many benchmark queries can run after each step, from a rough c
 - **This is one of the reasons for this project:** with DuckDB, it was faster for Kuba to first download everything with a Go program.
 
 **Goals:** never slower than downloading all files first and then querying them locally. The network is always busy while there's something to fetch, workers don't wait if there's work, memory stays within its budget, and `LIMIT` stops fetching. So far, all benchmarks used local files in memory, so this is the first real test of our [async IO](research/20261223-execution-and-io.md#plan).
+
+**In progress,** for Parquet files. CSV files on S3 follow after step 5. This is the plan:
+
+- **`'s3://bucket/path/*.parquet'` works like a local pattern.** Listing the bucket also returns the size of each file, so there's no extra request per file.
+- **It sits behind the [`Storage`](crates/runtime/src/storage.rs) trait,** so the rest of the engine doesn't notice.
+- **As few round trips as possible.** Ranges that are close together are read at once, large ones are split into several requests, and small files are read as a whole.
+- **Many requests at once,** as far as the memory budget allows. It starts small, so that a `LIMIT` doesn't read far ahead.
+- **Requests that fail or hang are tried again.**
+- **Tests** use a small S3 server of our own that is slow, fails and reorders answers. Benchmarks use a real bucket, from the Graviton machine in the same region, against DuckDB, DataFusion, and downloading everything first.
 
 ### Not in any step yet
 
@@ -435,6 +465,18 @@ cargo bench -p cli -- all        # everything, several minutes
 - **Other scripts:** `local/aws/sync.sh` copies the code there, and `ssh -F local/aws/ssh_config graviton` connects. `create.sh` and `remove.sh` create and delete everything. SSH keys stay in `local/`, which isn't checked in.
 
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
+
+### Working in parallel
+
+While several agents work at once (Kuba, 2026-12-23):
+
+- **Agents use the same model as the main session,** Opus 5.6 with `xhigh` effort.
+- **Benchmarks only run on the Graviton machine, one at a time.** `local/aws/run.sh cargo bench -p cli -- tpch` waits for `local/benchmark.lock`, copies the workspace there, and runs the command. It also starts the machine if it's paused. After an hour without use, the machine stops by itself. The M4 is still the primary target, so it gets a full benchmark once the agents are done.
+- **Each agent has its own copy of the repository,** made with `local/add_workspace.sh <name>`. It's a `jj` workspace in `local/workspaces/`, with links to the shared data and tools.
+- **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`.
+- **The bucket for S3** is in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.
+
+### Other notes
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
 

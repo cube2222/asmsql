@@ -1,7 +1,7 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{DecodeFn, Decoder};
+use compiler::{DecodeFn, Decoder, Snappy, SnappyFn};
 use std::{
     sync::{
         OnceLock,
@@ -43,4 +43,10 @@ pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
 pub fn decode(decoder: Decoder) -> DecodeFn {
     static DECODERS: [OnceLock<Kernel>; Decoder::COUNT] = [const { OnceLock::new() }; Decoder::COUNT];
     unsafe { DECODERS[decoder.number()].get_or_init(|| compile(|| decoder.generate())).function() }
+}
+
+/// The kernel for a Snappy decompressor. The first caller generates it.
+pub fn snappy(variant: Snappy) -> SnappyFn {
+    static KERNELS: [OnceLock<Kernel>; Snappy::ALL.len()] = [const { OnceLock::new() }; Snappy::ALL.len()];
+    unsafe { KERNELS[variant as usize].get_or_init(|| compile(|| variant.generate())).function() }
 }

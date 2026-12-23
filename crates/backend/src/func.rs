@@ -3,7 +3,7 @@
 use crate::{
     inst::Inst,
     operand::{
-        B16, BitRange, Class, Cond, D2, H8, Index, Label, Literal, Number, Operand, Physical, Q, Register, S4, Slot, Type, Vector, Virtual, X,
+        B16, BitRange, Class, Cond, D2, H8, Index, Label, Literal, Mask, Number, Operand, Physical, Q, Register, S4, Slot, Type, Vector, Virtual, X,
     },
 };
 use std::{fmt, marker::PhantomData};
@@ -164,7 +164,7 @@ macro_rules! themselves {
         }
     )*};
 }
-themselves!(BitRange Cond Label Literal Slot);
+themselves!(BitRange Mask Cond Label Literal Slot);
 
 /// Builds a [`Function`] from top to bottom. The instructions are methods, defined in `inst.rs`.
 #[derive(Default)]

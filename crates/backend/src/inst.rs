@@ -24,6 +24,16 @@ pub struct Output<R> {
     pub overwrites: Option<R>,
 }
 
+impl<R: Register> Inst<R> {
+    /// Vector registers that the instruction changes apart from its outputs. The allocator doesn't use
+    /// them in functions with such an instruction.
+    pub fn scratch(self) -> std::ops::Range<u8> {
+        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } = self { SCRATCH } else { 0..0 }
+    }
+}
+
+pub const SCRATCH: std::ops::Range<u8> = 28..32;
+
 /// ```text
 /// name(inputs) -> (outputs) "text" [machine code] { what it does }
 /// ```
@@ -184,11 +194,18 @@ instructions! { cpu;
     mov_x(n: X) -> (d: X) "mov x{d}, x{n}" [0xaa0003e0 | n << 16 | d] { n }
     mov_x_imm(imm: U16) -> (d: X) "mov x{d}, #{imm}" [0xd2800000 | imm << 5 | d] { imm }
     add_x(n: X, m: X) -> (d: X) "add x{d}, x{n}, x{m}" [0x8b000000 | m << 16 | n << 5 | d] { n.wrapping_add(m) }
+    /// `n + (m << by)`
+    add_x_lsl(n: X, m: X, by: Shift64) -> (d: X)
+        "add x{d}, x{n}, x{m}, lsl #{by}" [0x8b000000 | m << 16 | by << 10 | n << 5 | d] { n.wrapping_add(m << by) }
     add_x_imm(n: X, imm: U12) -> (d: X) "add x{d}, x{n}, #{imm}" [0x91000000 | imm << 10 | n << 5 | d] { n.wrapping_add(imm) }
     sub_x(n: X, m: X) -> (d: X) "sub x{d}, x{n}, x{m}" [0xcb000000 | m << 16 | n << 5 | d] { n.wrapping_sub(m) }
     sub_x_imm(n: X, imm: U12) -> (d: X) "sub x{d}, x{n}, #{imm}" [0xd1000000 | imm << 10 | n << 5 | d] { n.wrapping_sub(imm) }
     mul_x(n: X, m: X) -> (d: X) "mul x{d}, x{n}, x{m}" [0x9b007c00 | m << 16 | n << 5 | d] { n.wrapping_mul(m) }
     and_x(n: X, m: X) -> (d: X) "and x{d}, x{n}, x{m}" [0x8a000000 | m << 16 | n << 5 | d] { n & m }
+    and_x_imm(n: X, mask: Mask) -> (d: X) "and x{d}, x{n}, #{mask}" [0x92400000 | mask | n << 5 | d] { n & mask }
+    /// `n & (m >> by)`
+    and_x_lsr(n: X, m: X, by: Shift64) -> (d: X)
+        "and x{d}, x{n}, x{m}, lsr #{by}" [0x8a400000 | m << 16 | by << 10 | n << 5 | d] { n & m >> by }
     orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
     eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
     lsl_x(n: X, by: Shift64) -> (d: X)
@@ -203,6 +220,15 @@ instructions! { cpu;
         "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
         [0xeb00001f | b << 16 | a << 5, 0x9a800000 | no << 16 | cond << 12 | yes << 5 | d]
         { if cond.holds(a, b) { yes } else { no } }
+    select_p(a: X, cond: Cond, b: X, yes: P, no: P) -> (d: P)
+        "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
+        [0xeb00001f | b << 16 | a << 5, 0x9a800000 | no << 16 | cond << 12 | yes << 5 | d]
+        { if cond.holds(a, b) { yes } else { no } }
+    /// Picks `yes` if any of the bits in the mask are set, else `no`.
+    select_bits_p(a: X, mask: Mask, yes: P, no: P) -> (d: P)
+        "tst x{a}, #{mask}\ncsel x{d}, x{yes}, x{no}, ne"
+        [0xf240001f | mask | a << 5, 0x9a801000 | no << 16 | yes << 5 | d]
+        { if a & mask != 0 { yes } else { no } }
 
     // ---- Control flow ----
 
@@ -225,6 +251,10 @@ instructions! { cpu;
 
     add_p(p: P, i: Index) -> (d: P) "add x{d}, x{p}, x{i}" [0x8b000000 | i << 16 | p << 5 | d] { p.wrapping_add(i) }
     add_p_imm(p: P, imm: U12) -> (d: P) "add x{d}, x{p}, #{imm}" [0x91000000 | imm << 10 | p << 5 | d] { p + imm }
+    sub_p_imm(p: P, imm: U12) -> (d: P) "sub x{d}, x{p}, #{imm}" [0xd1000000 | imm << 10 | p << 5 | d] { p.wrapping_sub(imm) }
+    sub_p(p: P, i: Index) -> (d: P) "sub x{d}, x{p}, x{i}" [0xcb000000 | i << 16 | p << 5 | d] { p.wrapping_sub(i) }
+    /// The distance between two pointers.
+    distance(n: P, m: P) -> (d: X) "sub x{d}, x{n}, x{m}" [0xcb000000 | m << 16 | n << 5 | d] { n.wrapping_sub(m) }
     /// Adds an index that counts elements of 1, 2, 4, 8 or 16 bytes.
     add_p_scaled(p: P, i: Index, by: Lane<4>) -> (d: P)
         "add x{d}, x{p}, x{i}, lsl #{by}" [0x8b000000 | i << 16 | by << 10 | p << 5 | d] { p.wrapping_add(i << by) }
@@ -234,10 +264,17 @@ instructions! { cpu;
 
     ldr_x(p: P, off: Offset8) -> (t: X) "ldr x{t}, [x{p}, #{off}]" [0xf9400000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
     str_x(t: X, p: P, off: Offset8) -> () "str x{t}, [x{p}, #{off}]" [0xf9000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
+    str_p(t: P, p: P, off: Offset8) -> () "str x{t}, [x{p}, #{off}]" [0xf9000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
     ldr_x_at(p: P, i: Index) -> (t: X)
         "ldr x{t}, [x{p}, x{i}, lsl #3]" [0xf8607800 | i << 16 | p << 5 | t] { cpu.load(p + i * 8) }
     /// Loads 64 bits from any offset below 256.
     ldur_x(p: P, off: AnyOffset) -> (t: X) "ldur x{t}, [x{p}, #{off}]" [0xf8400000 | off << 12 | p << 5 | t] { cpu.load(p + off) }
+    /// Loads 32 bits without extending the sign, from any offset below 256.
+    ldur_w(p: P, off: AnyOffset) -> (t: X)
+        "ldur w{t}, [x{p}, #{off}]" [0xb8400000 | off << 12 | p << 5 | t] { cpu.load::<u32>(p + off) as u64 }
+    /// Loads 16 bits from any offset below 256.
+    ldurh(p: P, off: AnyOffset) -> (t: X)
+        "ldurh w{t}, [x{p}, #{off}]" [0x78400000 | off << 12 | p << 5 | t] { cpu.load::<u16>(p + off) as u64 }
     ldrb(p: P, off: Offset1) -> (t: X)
         "ldrb w{t}, [x{p}, #{off}]" [0x39400000 | off << 10 | p << 5 | t] { cpu.load::<u8>(p + off) as u64 }
     ldrb_at(p: P, i: Index) -> (t: X)
@@ -245,6 +282,9 @@ instructions! { cpu;
     /// Loads 32 bits without extending the sign.
     ldr_w_at(p: P, i: Index) -> (t: X)
         "ldr w{t}, [x{p}, x{i}, lsl #2]" [0xb8607800 | i << 16 | p << 5 | t] { cpu.load::<u32>(p + i * 4) as u64 }
+    /// Loads 32 bits without extending the sign, from an index that counts bytes.
+    ldr_w_byte(p: P, i: Index) -> (t: X)
+        "ldr w{t}, [x{p}, x{i}]" [0xb8606800 | i << 16 | p << 5 | t] { cpu.load::<u32>(p + i) as u64 }
     /// Loads 32 bits and extends the sign.
     ldrsw_at(p: P, i: Index) -> (t: X)
         "ldrsw x{t}, [x{p}, x{i}, lsl #2]" [0xb8a07800 | i << 16 | p << 5 | t] { cpu.load::<i32>(p + i * 4) as u64 }
@@ -260,6 +300,9 @@ instructions! { cpu;
     ldur_q(p: P, off: AnyOffset) -> (t: Q) "ldur q{t}, [x{p}, #{off}]" [0x3cc00000 | off << 12 | p << 5 | t] { cpu.load(p + off) }
     ldr_q_at(p: P, i: Index) -> (t: Q)
         "ldr q{t}, [x{p}, x{i}, lsl #4]" [0x3ce07800 | i << 16 | p << 5 | t] { cpu.load(p + i * 16) }
+    /// From an index that counts bytes.
+    ldr_q_byte(p: P, i: Index) -> (t: Q) "ldr q{t}, [x{p}, x{i}]" [0x3ce06800 | i << 16 | p << 5 | t] { cpu.load(p + i) }
+    str_q_byte(t: Q, p: P, i: Index) -> () "str q{t}, [x{p}, x{i}]" [0x3ca06800 | i << 16 | p << 5 | t] { cpu.store(p + i, t) }
     str_q(t: Q, p: P, off: Offset16) -> () "str q{t}, [x{p}, #{off}]" [0x3d800000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
     ldp_q(p: P, off: PairOffset16) -> (t: Q, u: Q)
         "ldp q{t}, q{u}, [x{p}, #{off}]" [0xad400000 | off << 15 | u << 10 | p << 5 | t] { (cpu.load(p + off), cpu.load(p + off + 16)) }
@@ -287,6 +330,12 @@ instructions! { cpu;
 
     // ---- Vector arithmetic ----
 
+    add_16b(n: B16, m: B16) -> (d: B16)
+        "add v{d}.16b, v{n}.16b, v{m}.16b" [0x4e208400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
+    sub_16b(n: B16, m: B16) -> (d: B16)
+        "sub v{d}.16b, v{n}.16b, v{m}.16b" [0x6e208400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
+    ushr_16b(n: B16, by: Right8) -> (d: B16)
+        "ushr v{d}.16b, v{n}.16b, #{by}" [0x6f000400 | (16 - by) << 16 | n << 5 | d] { n.map(|n| (n as u32 >> by) as u8) }
     add_4s(n: S4, m: S4) -> (d: S4)
         "add v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
     add_2d(n: D2, m: D2) -> (d: D2)
@@ -314,6 +363,11 @@ instructions! { cpu;
 
     // ---- Vector comparisons. All bits of a lane are set where they hold ----
 
+    cmeq_16b(n: B16, m: B16) -> (d: B16)
+        "cmeq v{d}.16b, v{n}.16b, v{m}.16b" [0x6e208c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] == m[i] { 0xff } else { 0 }) }
+    /// Whether the lanes have any set bits in common.
+    cmtst_16b(n: B16, m: B16) -> (d: B16)
+        "cmtst v{d}.16b, v{n}.16b, v{m}.16b" [0x4e208c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] & m[i] != 0 { 0xff } else { 0 }) }
     cmeq_4s(n: S4, m: S4) -> (d: S4)
         "cmeq v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] == m[i])) }
     cmgt_4s(n: S4, m: S4) -> (d: S4)
@@ -359,6 +413,26 @@ instructions! { cpu;
     /// Picks bytes of `n` by number. Numbers above 15 give 0.
     tbl_16b(n: B16, at: B16) -> (d: B16)
         "tbl v{d}.16b, {{v{n}.16b}}, v{at}.16b" [0x4e000000 | at << 16 | n << 5 | d] { at.map(|at| *n.get(at as usize).unwrap_or(&0)) }
+    /// Like `tbl_16b`, but numbers above 15 leave the byte as it is in `a`.
+    tbx_16b(a: B16, n: B16, at: B16) -> (d: B16 = a)
+        "tbx v{d}.16b, {{v{n}.16b}}, v{at}.16b" [0x4e001000 | at << 16 | n << 5 | d]
+        { from_fn(|i| *n.get(at[i] as usize).unwrap_or(&a[i])) }
+    /// Picks bytes by number from `n` followed by `m`, twice. Numbers above 31 give 0.
+    ///
+    /// The table has to be in two registers in a row, so it's moved to [`SCRATCH`]. So is
+    /// the first result, because `d` can be the same register as `bt`.
+    tbl_32b_twice(n: B16, m: B16, at: B16, bt: B16) -> (d: B16, e: B16)
+        "mov v30.16b, v{n}.16b\nmov v31.16b, v{m}.16b\ntbl v29.16b, {{v30.16b, v31.16b}}, v{at}.16b\ntbl v{e}.16b, {{v30.16b, v31.16b}}, v{bt}.16b\nmov v{d}.16b, v29.16b"
+        [0x4ea01c00 | n << 16 | n << 5 | 30, 0x4ea01c00 | m << 16 | m << 5 | 31,
+         0x4e002000 | at << 16 | 30 << 5 | 29, 0x4e002000 | bt << 16 | 30 << 5 | e, 0x4ebd1fa0 | d]
+        { let pick = |at: [u8; 16]| at.map(|at| *n.iter().chain(&m).nth(at as usize).unwrap_or(&0)); (pick(at), pick(bt)) }
+    /// Picks bytes by number from 64 bytes in memory. Numbers above 63 give 0.
+    ///
+    /// The table has to be in four registers in a row, so it's loaded into [`SCRATCH`].
+    tbl_64b(p: P, at: B16) -> (d: B16)
+        "ld1 {{v28.16b, v29.16b, v30.16b, v31.16b}}, [x{p}]\ntbl v{d}.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, v{at}.16b"
+        [0x4c402000 | p << 5 | 28, 0x4e006000 | at << 16 | 28 << 5 | d]
+        { let table: [u8; 64] = cpu.load(p); at.map(|at| *table.get(at as usize).unwrap_or(&0)) }
 
     // ---- For the allocator: constants after the code, and the stack frame ----
 

@@ -577,7 +577,10 @@ fn store(t: Physical, to: Slot, class: Class) -> Inst<Physical> {
 }
 
 impl Function {
-    pub fn allocate(&self, pool: Pool) -> Allocated {
+    pub fn allocate(&self, mut pool: Pool) -> Allocated {
+        for number in self.code.blocks.iter().flat_map(|b| &b.insts).flat_map(|inst| inst.scratch()) {
+            pool.remove(Pool::one(Physical::new(Class::Vector, number)));
+        }
         let analysis = analyze(self);
         let (homes, variable_slots) = homes(self, &analysis, pool);
 

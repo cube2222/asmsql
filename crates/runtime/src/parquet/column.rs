@@ -7,19 +7,21 @@ use super::{
 };
 use crate::{ColumnType, Error, Result, kernels::decode, program::BATCH, snappy};
 use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_CODE_WIDTH, ROWS_PER_STEP};
+use std::{iter::Peekable, vec::IntoIter};
 
 /// Bytes that must be readable after encoded values. The pipeline reads up to the end of a step.
+/// So does Snappy, by 64 bytes.
 pub const PADDING: usize = {
     let step = ROWS_PER_STEP * 8;
-    let most = if step > DECODE_SLACK { step } else { DECODE_SLACK };
-    if most > snappy::SLACK { most } else { snappy::SLACK }
+    assert!(step == 64 && DECODE_SLACK <= step && step <= snappy::SLACK);
+    step
 };
 
 /// Buffers for reading one column, which are reused for all morsels.
 #[derive(Default)]
 pub struct Buffers {
-    dictionaries: Vec<Vec<u8>>,
-    pages: [Vec<u8>; snappy::TOGETHER],
+    dictionary: Vec<u8>,
+    page: Vec<u8>,
     /// The values of a batch, without gaps for nulls.
     values: Vec<u8>,
     /// The values of a batch at their rows.
@@ -30,13 +32,11 @@ pub struct Buffers {
 pub struct ColumnReader<'a> {
     ty: ColumnType,
     optional: bool,
-    /// Data pages, each with the number of its dictionary.
-    pages: Vec<(Page<'a>, usize)>,
-    /// Pages before this one are in `open`, or already done.
-    next: usize,
-    open: std::collections::VecDeque<OpenPage<'a>>,
-    dictionaries: &'a mut Vec<Vec<u8>>,
-    page_buffers: &'a mut [Vec<u8>; snappy::TOGETHER],
+    /// The pages after `open`.
+    pages: Peekable<IntoIter<Page<'a>>>,
+    open: Option<OpenPage<'a>>,
+    dictionary: &'a [u8],
+    page_buffer: &'a mut Vec<u8>,
     values: &'a mut Vec<u8>,
     expanded: &'a mut Vec<u8>,
     valid: &'a mut Vec<u8>,
@@ -50,50 +50,35 @@ struct OpenPage<'a> {
     values: Values<'a>,
 }
 
-/// Decompresses pages into buffers, unless they aren't compressed, and returns their contents. At
-/// least `PADDING` bytes after each are readable.
+/// Decompresses a page into a buffer, unless it isn't compressed, and returns its content. At least
+/// `PADDING` bytes after it are readable.
 ///
 /// # Safety
-/// The buffers must not be used while the results are.
-unsafe fn decompress<'a, 'b>(pages: impl Iterator<Item = &'b Page<'a>>, buffers: &mut [Vec<u8>]) -> Vec<&'a [u8]>
-where
-    'a: 'b,
-{
-    let mut jobs = vec![];
-    let results = pages.zip(buffers).map(|(page, buffer)| {
-        if !page.snappy {
-            return page.data;
-        }
-        let len = page.uncompressed_len;
-        if buffer.len() < len + PADDING {
-            buffer.resize(len + PADDING, 0);
-        }
-        jobs.push(snappy::Job { data: page.data, out: buffer.as_mut_ptr() });
-        unsafe { std::slice::from_raw_parts(buffer.as_ptr(), len) }
-    });
-    let results = results.collect();
-    snappy::decompress(&jobs);
-    results
+/// The buffer must not be changed while the result is used.
+unsafe fn decompress<'a>(page: &Page<'a>, buffer: &mut Vec<u8>) -> &'a [u8] {
+    if !page.snappy {
+        return page.data;
+    }
+    let len = page.uncompressed_len;
+    if buffer.len() < len + snappy::SLACK {
+        buffer.resize(len + snappy::SLACK, 0);
+    }
+    unsafe {
+        snappy::decompress(page.data, buffer.as_mut_ptr());
+        std::slice::from_raw_parts(buffer.as_ptr(), len)
+    }
 }
 
 impl<'a> ColumnReader<'a> {
-    /// Reads the same column of several row groups, one after the other.
-    pub fn new(ty: ColumnType, optional: bool, row_groups: Vec<Vec<Page<'a>>>, buffers: &'a mut Buffers) -> Self {
-        let Buffers { dictionaries, pages: page_buffers, values, expanded, valid } = buffers;
+    pub fn new(ty: ColumnType, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
+        let Buffers { dictionary, page: page_buffer, values, expanded, valid } = buffers;
         values.resize((BATCH + 8) * 8 + PADDING, 0);
         expanded.resize(BATCH * 8 + PADDING, 0);
         valid.resize(BATCH / 8 + 8, 0);
 
-        let (mut data, mut dictionary_pages) = (vec![], vec![]);
-        for page in row_groups.into_iter().flatten() {
-            match page.kind {
-                PageKind::Dictionary => dictionary_pages.push(page),
-                _ => data.push((page, dictionary_pages.len().wrapping_sub(1))),
-            }
-        }
-        dictionaries.resize_with(dictionary_pages.len().max(dictionaries.len()), Vec::new);
-        let contents = unsafe { decompress(dictionary_pages.iter(), dictionaries) };
-        for ((page, content), dictionary) in dictionary_pages.iter().zip(contents).zip(dictionaries.iter_mut()) {
+        let mut pages = pages.into_iter().peekable();
+        if let Some(page) = pages.next_if(|page| matches!(page.kind, PageKind::Dictionary)) {
+            let content = unsafe { decompress(&page, dictionary) };
             if !page.snappy {
                 dictionary.clear();
                 dictionary.extend_from_slice(content);
@@ -103,60 +88,41 @@ impl<'a> ColumnReader<'a> {
             let entries = (page.values + 1).next_power_of_two();
             dictionary.resize((entries * ty.width()).max(dictionary.len()), 0);
         }
-        ColumnReader {
-            ty,
-            optional,
-            pages: data,
-            next: 0,
-            open: Default::default(),
-            dictionaries,
-            page_buffers,
-            values,
-            expanded,
-            valid,
-        }
+        ColumnReader { ty, optional, pages, open: None, dictionary, page_buffer, values, expanded, valid }
     }
 
-    /// Decompresses the next few pages. All earlier ones must be done, as their buffers are reused.
-    fn open_pages(&mut self) -> Result<()> {
-        debug_assert!(self.open.is_empty());
-        let end = self.pages.len().min(self.next + self.page_buffers.len());
-        let pages = &self.pages[self.next..end];
-        assert!(!pages.is_empty(), "the pages have as many rows as the row groups");
-        let contents = unsafe { decompress(pages.iter().map(|(page, _)| page), self.page_buffers) };
-        for ((page, dictionary), mut content) in pages.iter().zip(contents) {
-            let (encoding, levels) = match page.kind {
-                PageKind::V1(encoding) if self.optional => {
-                    let (len, rest) = content.split_first_chunk().unwrap();
-                    let (levels, rest) = rest.split_at(u32::from_le_bytes(*len) as usize);
-                    content = rest;
-                    (encoding, Some(levels))
+    /// Opens the next page. The one before must be done, as its buffer is reused.
+    fn next_page(&mut self) -> Result<OpenPage<'a>> {
+        let page = self.pages.next().expect("the pages have as many rows as the row group");
+        let mut content = unsafe { decompress(&page, self.page_buffer) };
+        let (encoding, levels) = match page.kind {
+            PageKind::V1(encoding) if self.optional => {
+                let (len, rest) = content.split_first_chunk().unwrap();
+                let (levels, rest) = rest.split_at(u32::from_le_bytes(*len) as usize);
+                content = rest;
+                (encoding, Some(levels))
+            }
+            PageKind::V1(encoding) => (encoding, None),
+            PageKind::V2(encoding, levels) => (encoding, self.optional.then_some(levels)),
+            PageKind::Dictionary => unreachable!("only the first page can be a dictionary"),
+        };
+        let encoded = match encoding {
+            Encoding::Plain => Encoded::Plain { next: content.as_ptr() },
+            // Pages with only nulls can be empty.
+            _ if content.is_empty() => Encoded::Plain { next: content.as_ptr() },
+            Encoding::Dictionary => {
+                let width = content[0] as usize;
+                if width > MAX_CODE_WIDTH || self.ty.width() << width > self.dictionary.len() {
+                    return Err(Error::File(format!("{width}-bit codes are too wide for the dictionary")));
                 }
-                PageKind::V1(encoding) => (encoding, None),
-                PageKind::V2(encoding, levels) => (encoding, self.optional.then_some(levels)),
-                PageKind::Dictionary => unreachable!("dictionaries were separated"),
-            };
-            let encoded = match encoding {
-                Encoding::Plain => Encoded::Plain { next: content.as_ptr() },
-                // Pages with only nulls can be empty.
-                _ if content.is_empty() => Encoded::Plain { next: content.as_ptr() },
-                Encoding::Dictionary => {
-                    let dictionary = &self.dictionaries[*dictionary];
-                    let width = content[0] as usize;
-                    if width > MAX_CODE_WIDTH || self.ty.width() << width > dictionary.len() {
-                        return Err(Error::File(format!("{width}-bit codes are too wide for the dictionary")));
-                    }
-                    let runs = Runs::new(&content[1..], width);
-                    let run = Run::Repeated { value: 0, count: 0 };
-                    Encoded::Dictionary { runs, run, width, entries: dictionary.as_ptr() }
-                }
-                Encoding::Delta => Encoded::Delta(Delta::new(content)),
-            };
-            let values = Values { ty: self.ty, encoded, extra: [0; 64], extra_start: 0, extra_end: 0 };
-            self.open.push_back(OpenPage { rows: page.values, levels: levels.map(Levels::new), values });
-        }
-        self.next = end;
-        Ok(())
+                let runs = Runs::new(&content[1..], width);
+                let run = Run::Repeated { value: 0, count: 0 };
+                Encoded::Dictionary { runs, run, width, entries: self.dictionary.as_ptr() }
+            }
+            Encoding::Delta => Encoded::Delta(Delta::new(content)),
+        };
+        let values = Values { ty: self.ty, encoded, extra: [0; 64], extra_start: 0, extra_end: 0 };
+        Ok(OpenPage { rows: page.values, levels: levels.map(Levels::new), values })
     }
 
     /// The next `rows` rows. The result is valid until the next call.
@@ -169,12 +135,12 @@ impl<'a> ColumnReader<'a> {
             self.valid.fill(0);
         }
         while done < rows {
-            while self.open.front().is_some_and(|page| page.rows == 0) {
-                self.open.pop_front();
-            }
-            let Some(page) = self.open.front_mut() else {
-                self.open_pages()?;
-                continue;
+            let page = match &mut self.open {
+                Some(page) if page.rows > 0 => page,
+                _ => {
+                    let page = self.next_page()?;
+                    self.open.insert(page)
+                }
             };
             let n = page.rows.min(rows - done);
             let count = page.levels.as_mut().map_or(n, |levels| levels.read(self.valid, done, n));

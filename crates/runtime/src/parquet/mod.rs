@@ -9,17 +9,13 @@ use crate::{
     Column, ColumnType, Error, Result, Schema,
     program::{BATCH, Program, Worker},
     schedule::{Cancel, Fetch, Fetched},
-    snappy,
     storage::{LocalFile, Storage},
 };
 use column::{ColumnReader, PADDING};
-use metadata::{Metadata, Page, TAIL, footer_len};
-use std::{io, ops::Range, path::Path, sync::Arc};
+use metadata::{Metadata, TAIL, footer_len};
+use std::{io, path::Path, sync::Arc};
 
 pub use column::Buffers;
-
-/// The most rows in a morsel, unless a single row group has more.
-const MAX_ROWS: usize = 400_000;
 
 /// One or more files. They can have their columns in a different order.
 pub struct ParquetTable {
@@ -48,11 +44,10 @@ struct ParquetFile {
     metadata: Metadata,
 }
 
-/// Row groups that are processed together, so that pages of the same column can be decompressed
-/// together.
+/// A row group.
 pub struct Morsel {
     file: usize,
-    row_groups: Range<usize>,
+    row_group: usize,
 }
 
 impl ParquetFile {
@@ -101,55 +96,36 @@ impl ParquetTable {
         Schema { columns: self.columns.iter().map(column).collect(), unsupported: self.unsupported.clone() }
     }
 
-    /// Splits the table into morsels, with the data that each one needs. For every column, that's
-    /// one range per row group.
-    ///
-    /// Several row groups go together if that makes decompressing them faster. They have to be small,
-    /// because large ones have several pages per column anyway, and leave less to share between threads.
+    /// Splits the table into morsels, with the range of each column that they need.
     pub(crate) fn morsels(&self, program: &Program) -> Vec<(Morsel, Fetch)> {
         let columns = self.columns(program);
-        let mut morsels = vec![];
-        for (i, file) in self.files.iter().enumerate() {
-            let all = &file.metadata.row_groups;
-            let mut start = 0;
-            while start < all.len() {
-                let mut row_groups = start..start + 1;
-                if columns.iter().any(|c| all[start].is_compressed(c.files[i].leaf)) {
-                    let mut rows = 0;
-                    let small = all[start..].iter().take(snappy::TOGETHER).take_while(|g| {
-                        rows += g.rows;
-                        rows <= MAX_ROWS
-                    });
-                    row_groups.end = row_groups.end.max(start + small.count());
-                }
-                start = row_groups.end;
-                let ranges = columns.iter().flat_map(|c| all[row_groups.clone()].iter().map(|g| g.range(c.files[i].leaf)));
-                let fetch = Fetch { file: file.storage.clone(), ranges: ranges.collect(), padding: PADDING };
-                morsels.push((Morsel { file: i, row_groups }, fetch));
-            }
-        }
-        morsels
+        let morsels = self.files.iter().enumerate().flat_map(|(i, file)| {
+            let columns = &columns;
+            file.metadata.row_groups.iter().enumerate().map(move |(row_group, group)| {
+                let ranges = columns.iter().map(|c| group.range(c.files[i].leaf)).collect();
+                (Morsel { file: i, row_group }, Fetch { file: file.storage.clone(), ranges, padding: PADDING })
+            })
+        });
+        morsels.collect()
     }
 
     pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, worker: &mut Worker, buffers: &mut Vec<Buffers>, cancel: &Cancel) -> Result<()> {
         let file = &self.files[morsel.file];
-        let row_groups = &file.metadata.row_groups[morsel.row_groups];
+        let row_group = &file.metadata.row_groups[morsel.row_group];
         let columns = self.columns(worker.program);
         buffers.resize_with(columns.len(), Buffers::default);
         let mut readers = vec![];
-        for ((column, bytes), buffers) in columns.iter().zip(data.ranges.chunks(row_groups.len())).zip(buffers) {
+        for ((column, bytes), buffers) in columns.iter().zip(&data.ranges).zip(buffers) {
             let in_file = &column.files[morsel.file];
-            let pages = row_groups.iter().zip(bytes).map(|(g, bytes)| g.pages(in_file.leaf, bytes));
-            let pages: Vec<Vec<Page>> = pages.collect::<Result<_>>()?;
+            let pages = row_group.pages(in_file.leaf, bytes)?;
             readers.push(ColumnReader::new(column.ty, in_file.optional, pages, buffers));
         }
-        let rows: usize = row_groups.iter().map(|g| g.rows).sum();
         let mut batch = Vec::with_capacity(readers.len());
-        for start in (0..rows).step_by(BATCH) {
+        for start in (0..row_group.rows).step_by(BATCH) {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let rows = BATCH.min(rows - start);
+            let rows = BATCH.min(row_group.rows - start);
             batch.clear();
             for reader in &mut readers {
                 batch.push(reader.read(rows)?);

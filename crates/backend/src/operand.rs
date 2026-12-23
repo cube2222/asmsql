@@ -233,6 +233,7 @@ pub type AnyOffset = Number<0, 255, 1>;
 pub type Shift64 = Number<0, 63, 1>;
 pub type Left32 = Number<0, 31, 1>;
 pub type Left64 = Number<0, 63, 1>;
+pub type Right8 = Number<1, 8, 1>;
 pub type Right32 = Number<1, 32, 1>;
 pub type Right64 = Number<1, 64, 1>;
 pub type Lane<const MAX: u32> = Number<0, MAX, 1>;
@@ -268,6 +269,10 @@ impl BitRange {
     pub fn of(self, value: u64) -> u64 {
         value << (64 - self.start - self.len) >> (64 - self.len)
     }
+
+    fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.len) << self.start
+    }
 }
 
 impl Operand for BitRange {
@@ -288,6 +293,32 @@ impl Operand for BitRange {
     fn sample<R: Register>(from: &mut impl Sampler<R>) -> Option<BitRange> {
         let start = from.below(64);
         Some(BitRange { start, len: 1 + from.below(64 - start) })
+    }
+}
+
+/// The same bits, as a mask for the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mask(pub BitRange);
+
+impl Operand for Mask {
+    type Field<R: Register> = Mask;
+    type Value = u64;
+    fn bits(Mask(field): Mask, _: &Layout) -> u32 {
+        ((64 - field.start) % 64) << 16 | (field.len - 1) << 10
+    }
+    fn show<R: Register>(field: Mask) -> impl Display {
+        format!("{:#x}", field.0.mask())
+    }
+    fn value<R: Register>(Mask(field): Mask, _: &Cpu) -> u64 {
+        field.mask()
+    }
+    fn replace<R: Register, S: Register>(field: Mask, _: impl FnMut() -> S) -> Mask {
+        field
+    }
+    fn sample<R: Register>(from: &mut impl Sampler<R>) -> Option<Mask> {
+        let start = from.below(64);
+        // All 64 bits can't be encoded.
+        Some(Mask(BitRange { start, len: 1 + from.below((64 - start).min(63)) }))
     }
 }
 

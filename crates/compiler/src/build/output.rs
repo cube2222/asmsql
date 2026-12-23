@@ -153,7 +153,8 @@ fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<Value> {
             steps.add_bounded(bounds, field)
         });
     }
-    let keys = stored.derived.iter().map(|key| steps.expression(key, &mut |_, number| values[number])).collect();
+    let bounds = |number: usize| table.bounds(&stored.keys[number]);
+    let keys = stored.derived.iter().map(|key| steps.expression(&key.simplified(&bounds), &mut |_, number| values[number])).collect();
     steps.change_input();
     keys
 }

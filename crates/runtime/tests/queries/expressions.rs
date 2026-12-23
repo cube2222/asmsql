@@ -825,6 +825,8 @@ fn only_rows_that_pass_can_fail() {
         ("SELECT count(i + 1) FROM t", "3"),
         ("SELECT count(i * i BETWEEN 5 AND 10) FROM t", "3"),
         ("SELECT count(*) FROM t WHERE (i + 1) IS NULL", "0"),
+        // Also if the first key is calculated from the second one.
+        ("SELECT count(*) FROM t GROUP BY (i * i) IS NULL, i HAVING max(k) = 2", "1"),
         ("SELECT count(*) FROM t WHERE i + 1 < 10", "2"),
         // The sum is exact.
         ("SELECT sum(i + 1) FROM t", "2147483656"),

@@ -238,10 +238,14 @@ A finished build could also publish a runtime predicate to the probe-side scan.
 
 **Plan, built.** Rows are packed into large numbers, so that sorting only compares numbers. For all rows, a sample splits them into parts, which are sorted on their own. `ORDER BY x LIMIT n` keeps the best n rows per thread, and generated code skips rows that can't be among them anymore. How that works in detail is in the [sorting results](20261223-sorting-results.md).
 
-**Loose ideas,** for `ORDER BY` with `LIMIT`. DataFusion does both, and is faster than us [where they matter](20261223-sorting-results.md#the-best-rows-and-limits):
+**Plan,** for `ORDER BY` with `LIMIT`. Kuba agreed to both on 2026-12-23. DataFusion skips row groups and values as well, and is faster than us [where it matters](20261223-sorting-results.md#the-best-rows-and-limits):
 
-- **Skip row groups.** The shared nth-best value becomes a [runtime predicate](#scan-predicates-that-change-at-runtime) that tightens over time, and is compared with min/max statistics. For a file that's sorted already, DataFusion needs 1 ms and we need 4.5.
-- **Only read the other columns where a row was good enough.** With 8 columns in the result, this could take a query from 14.8 to at best 3.3 ms, which is what it takes with only the key.
+- **Start with the best row groups, and skip the others.** The shared nth-best value becomes a [runtime predicate](#scan-predicates-that-change-at-runtime) that tightens over time, and is compared with min/max statistics. For a file that's sorted already, DataFusion needs 1 ms and we need 4.5. The order matters as well: if a file is in time order and a query wants the latest rows, every row group is better than those before it, so skipping alone wouldn't help. This is part of the third slice.
+- **Only decode the other columns where a row is good enough.** With 8 columns in the result, this could take a query from 14.8 to at best 3.3 ms, which is what it takes with only the key. This comes with [strings](#strings), because filters need the same.
+
+**Filters and `LIMIT` need the same change,** although they look different. (Kuba asked about this.) Comparing a key with the nth-best value is a filter whose constant changes between batches. Today, all columns of a batch are decoded first, each in its own loop, and only then does generated code look for the rows that are left. For both, it has to be the other way around: decode the columns that decide, find the rows that are left, and then decode the others for only those. Each kind of encoding has to learn to skip rows for that.
+
+It's not the same as sorting only the key and a row number, and fetching all other columns for the final rows at the very end. Here, they are fetched within the same batch, and some of them are thrown away later.
 
 Neither helps when ordering by an aggregate such as `COUNT(*)`, because its value isn't known until the scan is done.
 

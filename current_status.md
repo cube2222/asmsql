@@ -12,7 +12,9 @@ cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parq
 
 It's within 10% of the hand-written prototype, and 1.5 to 2.7x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. ([Results](research/20261223-first-slice-results.md))
 
-**Next come two things,** and neither is started: the [Snappy experiments](#plan-snappy-experiments), and the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`. Kuba asked for both plans on 2026-12-23. Wait for a go-ahead, and for an answer to the [choices](#choices-that-need-kubas-ok).
+**Next come two things,** and neither is started: the [Snappy experiments](#plan-snappy-experiments), and the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`. Kuba asked for both plans on 2026-12-23 and agreed to all [choices](#agreed-choices) in them. Wait for a go-ahead before building.
+
+**Order:** the measurement and the first Snappy experiment, then the second slice, then the other two experiments.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -227,14 +229,15 @@ As in the first slice, plus:
 
 `ORDER BY`, `LIMIT`, joins, strings, expressions, subqueries, spilling to disk, sharing one table between threads, using small key ranges as array positions, and grouping by dictionary codes.
 
-### Choices that need Kuba's OK
+### Agreed choices
+
+Kuba agreed to all of these:
 
 - **Several key columns from the start.** It's more work, but the layout and the comparisons then depend on the query, which is where generated code should help.
 - **`HAVING` is included,** mainly for the benchmarks. Without it, they'd measure how fast each engine prints millions of groups.
 - **Groups have to fit in memory.** A query that needs more than its limit fails with an error.
-- **Sums per group stay exact,** which takes 128 bits per sum instead of the prototype's 64, and so more memory traffic. Where the statistics prove that a sum can't overflow, the code would use 64 bits. That's a first use of the loose idea to specialize code for a file's statistics.
+- **Sums per group stay exact,** which takes 128 bits per sum instead of the prototype's 64, and so more memory traffic. Where the statistics prove that a sum can't overflow, the code uses 64 bits.
 - **`ORDER BY` with `LIMIT` waits for a third slice,** although most ClickBench queries with `GROUP BY` need it.
-- **Snappy or the slice first?** Claude suggests the measurement and the first Snappy experiment, then the slice, then the other two experiments.
 
 ## Loose ideas
 
@@ -244,7 +247,7 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to more kernels than Snappy
 - racing compiled variants on real morsels
 - having agents search for the best kernels offline
-- specializing code for a file's statistics
+- specializing code for a file's statistics, beyond the 64-bit sums planned for `GROUP BY`
 - the "ticket" design for shared `GROUP BY` tables
 
 ## Planned for later

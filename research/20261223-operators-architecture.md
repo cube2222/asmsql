@@ -158,7 +158,7 @@ With several predicates, first run the ones that drop the most rows per unit of 
 - **Feeding the next operator:** push each finished partition onward while it's still in cache.
 - **String keys:** store the hash and length inline, so most mismatches never touch the string.
 
-**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. Which strategies we build isn't decided. A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes.
+**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. The [second slice](../current_status.md#plan-the-second-slice) builds the two for many groups from the list above: pre-aggregation in a small table per thread, and switching to partitioning rows directly. The other strategies stay loose ideas. A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes.
 
 **Facts: overflowing sums.** Other engines disagree on `sum` over 64-bit integers when the result doesn't fit. We tried adding 1 to the largest one:
 

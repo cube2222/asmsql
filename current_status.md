@@ -19,9 +19,76 @@ It runs on macOS, and on Linux on ARM64. It's faster than both DuckDB 2.0.1 and 
 
 More in the results of the [first slice](research/20261223-first-slice-results.md), the [faster Snappy](research/20261223-snappy-experiments.md), [grouping](research/20261223-grouping-results.md), and [Graviton5](research/20261223-graviton-results.md).
 
-**The three [Snappy experiments](#snappy-experiments) are done.** Two of them are in the engine. Next comes a third slice, which isn't planned yet. We only agreed that `ORDER BY` with `LIMIT` waits for it.
+**The three [Snappy experiments](#snappy-experiments) are done.** Two of them are in the engine. What comes after that is in [next up](#next-up).
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only string queries, and an interpreter for more complicated lists of loops, such as joins.
+
+## Next up
+
+**Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it. Nothing here is started.
+
+This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
+
+| | ClickBench (43) | TPC-H (22) |
+|---|---|---|
+| Today | 2 | 0 |
+| After the third slice | 13 | 1 |
+| After strings | 30 | 2 |
+| After joins | 30 | 6 |
+
+**For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on.
+
+### 1. Third slice: sorting, expressions, and tougher Parquet tests
+
+- **`ORDER BY` and `LIMIT`,** together and on their own, also with `OFFSET`. With both, a thread only has to keep the best rows.
+- **Expressions:** arithmetic, `AND`, `OR` and `IN`, in filters, aggregates and keys. So far, there's only one comparison and `sum(column)`.
+- **`min`, `max` and `avg`,** and queries without any aggregates.
+- **Dates and decimals,** as far as files store them as integers.
+- **A small Parquet writer for the tests.** It creates random valid files, with everything that the format allows but DuckDB and PyArrow don't write. A bug that gave wrong sums was only found by a hand-made page.
+
+**Goals:** the 13 ClickBench queries and TPC-H's Q6 run. The test writer covers all encodings, kinds of pages and nulls that we support. `LIMIT` stops the work below it early.
+
+### 2. Strings
+
+- **Everywhere:** as results, in filters including `LIKE`, as keys in `GROUP BY`, in `min` and `max`, and for sorting.
+- **All of Parquet's usual encodings for them:** plain, dictionary and delta-length.
+- **Hash tables with keys of any length.** Joins will need these too, which is why strings come first.
+
+**Goals:** 30 ClickBench queries run. The two string queries of the [prototype](research/20261223-prototype-results.md#against-duckdb-and-datafusion) are within 10% of it. Also measured on strings that aren't from ClickBench, and with nulls.
+
+### 3. Joins
+
+- **Hash joins** over several tables, with integer and string keys, and several matches per row.
+- **Pipelines that depend on each other:** the probe side only starts once its build side is done.
+- **The first real work for the optimizer:** a good join order, and never reading [unused fields](research/20261223-query-optimizer.md#unused-fields-are-never-read), also across joins.
+
+**Goals:** TPC-H joins the regular benchmark, with the 6 queries that work by then. Joins over plain integers are measured as well, with small and large tables, skewed keys, and few or many matches.
+
+### 4. JSON and CSV
+
+- **Generated code does the parsing,** as [idea.md](idea.md) asks for, and only converts fields that a query uses.
+- **One large file is split between all threads.** In OctoSQL, splitting lines ran on a single core.
+- **Column types** have to be found out from the data.
+
+**Goals:** the same queries as on Parquet give the same results. In DuckDB, about 95% of the time of a simple query goes to [reading such files](research/20261223-file-formats.md#json-and-csv), so that's what has to be faster.
+
+### 5. zstd
+
+- **Parquet files with zstd** can be read. Whether that uses a library or [our own decompressor](#loose-ideas) is open.
+
+**Goals:** as with Snappy, first measure how much of a query's time it takes, and compare with the libraries that others use.
+
+### 6. Files on S3
+
+- **Reading from S3,** for all formats that we have by then.
+- **Especially many small files,** such as a very large number of CSV files. (Kuba)
+- **This is one of the reasons for this project:** with DuckDB, it was faster for Kuba to first download everything with a Go program.
+
+**Goals:** never slower than downloading all files first and then querying them locally. The network is always busy while there's something to fetch, workers don't wait if there's work, memory stays within its budget, and `LIMIT` stops fetching. So far, all benchmarks used local files in memory, so this is the first real test of our [async IO](research/20261223-execution-and-io.md#plan).
+
+### Not in any step yet
+
+`COUNT(DISTINCT)`, which 8 ClickBench queries need, `CASE` and other functions, and subqueries, which 14 TPC-H queries need. Also floats and spilling to disk.
 
 ## Where to find things
 
@@ -311,10 +378,6 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - specializing code for a file's statistics, beyond what `GROUP BY` does with them
 - the "ticket" design for shared `GROUP BY` tables
 - jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261223-graviton-results.md#what-each-setting-does) (Kuba's idea, the only one here that we measured already)
-
-## Planned for later
-
-TPC-H queries, which we agreed to add because ClickBench has no joins.
 
 ## What Kuba has said
 

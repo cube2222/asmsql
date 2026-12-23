@@ -36,19 +36,48 @@ Vectorwise kept several implementations ("flavors") of the same low-level functi
 ## Plan
 
 ```
-operator codegen → IR (ARM64, virtual registers) → register allocation → peephole → encode
+plan → lists of loops → IR (ARM64, virtual registers) → register allocation → peephole → encode
 ```
 
 How generated code is scheduled and fed with data is in [execution and IO](20261223-execution-and-io.md).
 
+### Lists of loops
+
+Each pipeline is first turned into a list of loops, as plain data. The filter query as one loop, and as two:
+
+```
+loop over batch                        loop over batch
+  a = column a                           a = column a
+  pass = a < 500000                      pass = a < 500000
+  keep pass                              keep pass
+  skip if none                           append row number to passed
+  v = column v                         loop over buffer passed
+  sum += v, count += 1                   v = column v at row number
+                                         sum += v, count += 1
+```
+
+Then each loop is emitted from top to bottom. Every step takes the current rows and a mask of active ones, and returns the new ones. We keep LB2's idea of code that looks like it processes rows but has symbolic values, so how a column is stored is decided while emitting. We don't use its callbacks, because they hide the loop structure in which function calls which.
+
+- **Variants are different lists,** so trying another shape doesn't need new code generation.
+- **Loop bodies have no branches,** except for skipping the rest of a step when no row is active. So a value loaded in one place is valid everywhere after it, and instructions can be reordered freely.
+- **Testing:** lists can be printed, and run by a slow interpreter.
+
+We tried this with an interpreter in the [prototype](../poc/src/loops.rs), and checked it against DuckDB. It handled a string filter with `GROUP BY`, a join with several matches per row, a `CASE` with a division that can fail, mixed column widths, and a `LIMIT`. This is what it took beyond plain loops:
+
+- **Repeating loops until a buffer is empty.** A join follows each chain by one entry per round, so that a round never produces more than a batch.
+- **Actions between loops,** once per batch: claiming rows of a `LIMIT`, and growing a hash table before it could fill up.
+- **A mask per step that can fail.** In a `CASE`, the division may only fail for rows that take its branch.
+- **Rows per step differ per loop.** Strings go one row at a time, so they get their own loop after the SIMD filter.
+
+Not tried: nulls, columns whose encoding changes between pages, running on several threads, and how fast any of this is as machine code.
+
 ### Emitting code
 
-- **Operators are callbacks,** as in LB2. A filter emits its compare, then calls its consumer to emit the rest.
 - **Values are typed in operator code.** Lane types are Rust types, so adding an `I32x4` to an `I64x2` doesn't compile. Below that they are plain virtual registers.
 - **Constants move out of loops.** The builder puts them in front of the loop and reuses them.
 - **Calls into Rust only happen on cold paths,** such as growing a table. Registers are saved around the call itself, so the hot loop doesn't pay for it.
 - **Errors are returned as status codes.** Rust panics can't unwind through generated code.
-- **A pipeline is several functions:** a decode kernel per column, plus the pipeline body. A small Rust loop calls them once per batch. They have to be separate because encodings only become known while reading.
+- **A pipeline is several functions:** a decode kernel per column, plus the pipeline body. A small Rust loop calls them once per batch. They have to be separate because encodings only become known while reading. Decoding can also be a step inside a loop where the column formats allow it.
 
 ### The IR
 
@@ -108,5 +137,7 @@ Kuba likes these, but there's no commitment to build them, and none has been tri
 
 ## Open questions
 
+- What rules choose the loops for a query?
+- How much do rounds and buffers cost for joins with small tables?
 - How long does generating one column kernel take, and how many distinct ones does a typical query need?
 - How many morsels does it take to tell variants apart reliably, with performance and efficiency cores mixed?

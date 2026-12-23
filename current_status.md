@@ -21,6 +21,7 @@ It's a throwaway for learning, not the start of the engine. Its Parquet containe
 | Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
 | Measurements | [prototype results](research/20261223-prototype-results.md) |
+| What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
 | Papers | `research/papers/` |
 | OctoSQL's source, for reference | `local/octosql` (not checked in) |
@@ -37,7 +38,7 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 
 ## Plan: the next step
 
-Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration, and asked to have it recorded before going further. **Nothing has been started, so check with Kuba before you begin.**
+Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration. The idea of turning pipelines into lists of loops was tested with an interpreter (`poc/src/loops.rs`), and held up. **The slice itself hasn't been started, so check with Kuba before you begin.**
 
 The slice: SQL in, ARM64 out, for only the integer filter query, from memory and from plain and delta-packed Parquet:
 
@@ -45,7 +46,7 @@ The slice: SQL in, ARM64 out, for only the integer filter query, from memory and
 SELECT sum(v), count(*) FROM ints WHERE a < 500000
 ```
 
-It goes through every layer once: parser, plan, IR, register allocator, encoder, and morsel-driven execution. The target is the prototype's times.
+It goes through every layer once: parser, plan, lists of loops, IR, register allocator, encoder, and morsel-driven execution. The target is the prototype's times.
 
 - **Code emission** is built properly, but only with the instructions this query needs. See [compiling queries](research/20261223-compiling-queries.md).
 - **IO** starts with local files behind the async interface, plus a fake slow source for tests. See [execution and IO](research/20261223-execution-and-io.md).
@@ -55,12 +56,14 @@ Not discussed yet:
 
 - which SQL parser to use, or whether to write one
 - how the code is organized into crates
+- whether to port parts of the compiler from the FNV project (see [lessons](research/20261223-fast-fnv-lessons.md))
 
 ## Loose ideas
 
 Kuba likes these, but there's no commitment to build them, and none has been tried:
 
 - decompressing Snappy in cache-sized pieces, with a decompressor tuned for short copies. This can be a separate experiment in `poc/`, and has the biggest known upside
+- applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to our own kernels, with Snappy as the best candidate
 - racing compiled variants on real morsels
 - having agents search for the best kernels offline
 - specializing code for a file's statistics
@@ -74,6 +77,7 @@ TPC-H queries, which we agreed to add because ClickBench has no joins.
 
 Beyond what's in `clarifications.md`:
 
+- Emitting ARM64 directly should let us use more exotic instructions and better low-level optimizations than a compiler could, as in the FNV project.
 - OctoSQL often pushed predicates down into data sources such as PostgreSQL, and Kuba likes the same idea for Parquet (filtering on dictionary codes, skipping values).
 - It's worth thinking about how `LIMIT` stops the operators below it. The operators note has some ideas.
 - HyPer's papers are worth reading on merging aggregates between threads. That turned out well.

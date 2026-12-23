@@ -8,6 +8,7 @@ pub mod decode;
 pub mod duck;
 pub mod filter;
 pub mod group;
+pub mod loops;
 pub mod par;
 pub mod parquet;
 pub mod strings;

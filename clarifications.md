@@ -14,6 +14,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 ## Code generation
 
 - There is a thin IR: ARM64 instructions over virtual registers, plus blocks and a few pseudo-ops (calls, constants, parallel moves). It is not a portable IR, so operator code can use any M4 instruction directly.
+- A pipeline is first turned into a list of loops, as plain data, and each loop is then emitted from top to bottom. No callbacks between operators.
 - A pipeline is one loop by default. It is split into several loops over a small batch where that pays off, mainly after selective filters (compact first) and before probing hash tables too large for the L2 cache (hash, prefetch, then probe).
 - Rows per loop iteration and rows per batch start out as fixed sizes. The compiler may choose them per loop or pipeline later, but in the prototype this made [little difference](research/20261223-prototype-results.md#loop-shape).
 - The instruction encoder can be structured however works best. It doesn't have to follow the 2025 prototype.

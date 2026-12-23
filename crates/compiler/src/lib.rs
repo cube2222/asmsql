@@ -16,7 +16,7 @@ pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH};
 pub use front_end::parse;
 pub use generate::{ColumnBatch, PipelineFn, ROWS_PER_STEP};
 pub use pipeline::{Output, Pipeline, PipelineColumn, Step, Value};
-pub use plan::{Aggregate, Column, ColumnType, Comparison, Expr, Plan, Schema};
+pub use plan::{Aggregate, Column, ColumnType, Comparison, Condition, Expr, Plan, Schema};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 
 #[derive(Debug, thiserror::Error)]

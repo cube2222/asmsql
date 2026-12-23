@@ -28,7 +28,7 @@ fn write_files(columns: &[TestColumn], directory: &Path) -> Vec<PathBuf> {
     let files = std::fs::read_dir(directory).unwrap().map(|f| f.unwrap().path());
     let mut files: Vec<PathBuf> = files.filter(|f| f.extension().is_some_and(|e| e == "parquet")).collect();
     files.sort();
-    assert_eq!(files.len(), 8 + 7);
+    assert_eq!(files.len(), 8 + 8);
     files
 }
 

@@ -1,6 +1,6 @@
 //! Pipelines as lists of loops, as plain data, and how they are made from a plan.
 
-use crate::{Aggregate, ColumnType, Comparison, Error, Expr, Plan, Result, Schema};
+use crate::{Aggregate, ColumnType, Comparison, Condition, Error, Expr, Plan, Result, Schema};
 use std::fmt;
 
 /// What happens to each batch of rows.
@@ -8,6 +8,9 @@ use std::fmt;
 pub struct Pipeline {
     /// The columns to read, which steps refer to by position.
     pub columns: Vec<PipelineColumn>,
+    /// Rows only matter if all of these are true. The loops check that as well, but the scan can use
+    /// them to skip parts of the table.
+    pub conditions: Vec<Condition>,
     pub loops: Vec<Loop>,
     /// The size of a worker's state. Every slot is a signed 64-bit integer that starts at 0. Two
     /// states are merged by adding up their slots.
@@ -76,7 +79,9 @@ impl Output {
 impl Pipeline {
     pub fn new(plan: &Plan) -> Pipeline {
         let Plan::Aggregate { input, aggregates } = plan else { unreachable!("the front end only makes aggregates") };
-        let mut builder = Builder { schema: input.schema(), columns: vec![], steps: vec![], values: vec![], next: 0, slots: 0 };
+        let schema = input.schema();
+        let mut builder =
+            Builder { schema, columns: vec![], conditions: vec![], steps: vec![], values: vec![], next: 0, slots: 0 };
         builder.produce(input);
         let mut outputs: Vec<Output> = vec![];
         for (i, aggregate) in aggregates.iter().enumerate() {
@@ -84,7 +89,8 @@ impl Pipeline {
             let output = same.map(|same| outputs[same]).unwrap_or_else(|| builder.aggregate(aggregate));
             outputs.push(output);
         }
-        Pipeline { columns: builder.columns, loops: vec![Loop { steps: builder.steps }], slots: builder.slots, outputs }
+        let Builder { columns, conditions, steps, slots, .. } = builder;
+        Pipeline { columns, conditions, loops: vec![Loop { steps }], slots, outputs }
     }
 }
 
@@ -101,6 +107,7 @@ impl Plan {
 struct Builder<'a> {
     schema: &'a Schema,
     columns: Vec<PipelineColumn>,
+    conditions: Vec<Condition>,
     steps: Vec<Step>,
     /// For each column that has been read, the value.
     values: Vec<Value>,
@@ -125,6 +132,11 @@ impl Builder<'_> {
             Plan::Scan { .. } => {}
             Plan::Filter { input, predicate } => {
                 self.produce(input);
+                if let Expr::Compare { op, left, right } = predicate
+                    && let (&Expr::Column(column), &Expr::Constant(constant)) = (&**left, &**right)
+                {
+                    self.conditions.push(Condition { column, op: *op, constant });
+                }
                 let predicate = self.expression(predicate);
                 self.steps.push(Step::Keep(predicate));
             }

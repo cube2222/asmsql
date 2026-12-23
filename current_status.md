@@ -10,9 +10,9 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000"
 ```
 
-It's 1.7 to 3.0x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. (Results of the [first slice](research/20261223-first-slice-results.md), and of the [faster Snappy](research/20261223-snappy-experiments.md) since then)
+It's 1.7 to 3.0x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, where it's 1.1 to 1.5x faster. (Results of the [first slice](research/20261223-first-slice-results.md), and of the [faster Snappy](research/20261223-snappy-experiments.md) since then)
 
-**Next is the [second slice](#plan-the-second-slice),** which skips row groups and adds `GROUP BY`. After that come the other two [Snappy experiments](#plan-snappy-experiments). The first one is done. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
+**In progress: the [second slice](#plan-the-second-slice),** which skips row groups and adds `GROUP BY`. Skipping works, and [`GROUP BY` from memory on one thread](#order-of-work) is next. After the slice come the other two [Snappy experiments](#plan-snappy-experiments). The first one is done. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -126,7 +126,6 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column.
-- **Statistics aren't used,** so a filter never skips row groups.
 
 ### Not in the slice
 
@@ -153,7 +152,7 @@ The remaining two need the same change to the architecture: decompression hands 
 
 ## Plan: the second slice
 
-**Not started.** It skips row groups using their statistics, and adds `GROUP BY`:
+**In progress.** It skips row groups using their statistics, and adds `GROUP BY`:
 
 ```sql
 SELECT k, sum(v), count(*) FROM ints WHERE a < 500000 GROUP BY k HAVING count(*) > 25
@@ -218,7 +217,7 @@ As in the first slice, plus:
 
 ### Order of work
 
-1. **Skipping row groups.**
+1. **Skipping row groups. Done.** The scan leaves out row groups where the filter can't be true for any row, and those where the filtered column is always null. The query with `CounterID = 62` went from 3.8 to 2.7 ms, and both other engines take 3 ms. That's only a small lead, as a single thread has to process the one large row group that's left, and reading the footers of these 10 files takes about 1.3 ms.
 2. **`GROUP BY` from memory on one thread,** with a table that simply grows. From here on, whole queries are tested.
 3. **Partitions and the second pipeline,** on all threads.
 4. **Switching strategies** while running.

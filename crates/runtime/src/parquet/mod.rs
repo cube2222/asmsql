@@ -96,17 +96,22 @@ impl ParquetTable {
         Schema { columns: self.columns.iter().map(column).collect(), unsupported: self.unsupported.clone() }
     }
 
-    /// Splits the table into morsels, with the range of each column that they need.
+    /// Splits the table into morsels, with the range of each column that they need. Leaves out row
+    /// groups where no row can pass the filter, according to the footer.
     pub(crate) fn morsels(&self, program: &Program) -> Vec<(Morsel, Fetch)> {
         let columns = self.columns(program);
-        let morsels = self.files.iter().enumerate().flat_map(|(i, file)| {
-            let columns = &columns;
-            file.metadata.row_groups.iter().enumerate().map(move |(row_group, group)| {
-                let ranges = columns.iter().map(|c| group.range(c.files[i].leaf)).collect();
-                (Morsel { file: i, row_group }, Fetch { file: file.storage.clone(), ranges, padding: PADDING })
-            })
-        });
-        morsels.collect()
+        let conditions = &program.pipeline.conditions;
+        let mut morsels = vec![];
+        for (i, file) in self.files.iter().enumerate() {
+            for (row_group, group) in file.metadata.row_groups.iter().enumerate() {
+                if conditions.iter().all(|c| group.can_match(c, self.columns[c.column].files[i].leaf)) {
+                    let ranges = columns.iter().map(|c| group.range(c.files[i].leaf)).collect();
+                    let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING };
+                    morsels.push((Morsel { file: i, row_group }, fetch));
+                }
+            }
+        }
+        morsels
     }
 
     pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, worker: &mut Worker, buffers: &mut Vec<Buffers>, cancel: &Cancel) -> Result<()> {

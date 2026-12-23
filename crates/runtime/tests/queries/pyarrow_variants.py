@@ -22,6 +22,7 @@ variants = {
         use_dictionary=False, column_encoding=delta, data_page_version="2.0", data_page_size=900, write_batch_size=77
     ),
     "tiny_row_groups": dict(row_group_size=501),
+    "no_statistics": dict(row_group_size=501, write_statistics=False),
 }
 for name, options in variants.items():
     pq.write_table(table, f"{directory}/pyarrow_{name}.parquet", **{"compression": "snappy", **options})

@@ -97,6 +97,27 @@ impl Comparison {
     }
 }
 
+/// A comparison between a column and a constant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Condition {
+    /// By its number in the scanned table.
+    pub column: usize,
+    pub op: Comparison,
+    pub constant: i64,
+}
+
+impl Condition {
+    /// Whether it can be true for any value from `min` to `max`.
+    pub fn can_hold(&self, min: i64, max: i64) -> bool {
+        match self.op {
+            Comparison::Eq => (min..=max).contains(&self.constant),
+            Comparison::Ne => min != self.constant || max != self.constant,
+            Comparison::Lt | Comparison::Le => self.op.holds(min, self.constant),
+            Comparison::Gt | Comparison::Ge => self.op.holds(max, self.constant),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Aggregate {
     CountRows,

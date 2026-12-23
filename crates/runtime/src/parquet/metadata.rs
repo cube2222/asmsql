@@ -2,6 +2,7 @@
 
 use super::thrift::{Field, Reader};
 use crate::{ColumnType, Error, Result};
+use compiler::Condition;
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -27,6 +28,38 @@ pub struct RowGroup {
 struct Chunk {
     codec: i64,
     range: Range<u64>,
+    statistics: Statistics,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Statistics {
+    /// The smallest and largest value, or a bound for it. Only for integers.
+    min: Option<i64>,
+    max: Option<i64>,
+    nulls: Option<usize>,
+}
+
+impl Statistics {
+    fn parse(r: &mut Reader) -> Self {
+        let integer = |r: &mut Reader| {
+            let len = r.varint() as usize;
+            let bytes = r.bytes(len);
+            let int32 = bytes.try_into().map(|b| i32::from_le_bytes(b) as i64);
+            int32.or(bytes.try_into().map(i64::from_le_bytes)).ok()
+        };
+        let mut statistics = Statistics::default();
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                3 => statistics.nulls = Some(r.zigzag() as usize),
+                // Older writers only set fields 1 and 2, whose order isn't clearly defined.
+                5 => statistics.max = integer(r),
+                6 => statistics.min = integer(r),
+                _ => r.skip(field.kind),
+            }
+        }
+        statistics
+    }
 }
 
 /// The end of a file: the footer's length, and a magic number.
@@ -132,7 +165,7 @@ fn skip_element(elements: &[SchemaElement], at: &mut usize) -> usize {
 
 impl Chunk {
     fn parse(r: &mut Reader) -> Self {
-        let mut chunk = Chunk { codec: 0, range: 0..0 };
+        let mut chunk = Chunk { codec: 0, range: 0..0, statistics: Statistics::default() };
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -145,6 +178,7 @@ impl Chunk {
 
     fn parse_metadata(r: &mut Reader) -> Self {
         let (mut codec, mut len, mut data, mut dictionary) = (0, 0, 0, 0);
+        let mut statistics = Statistics::default();
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -152,12 +186,13 @@ impl Chunk {
                 7 => len = r.zigzag() as u64,
                 9 => data = r.zigzag() as u64,
                 11 => dictionary = r.zigzag() as u64,
+                12 => statistics = Statistics::parse(r),
                 _ => r.skip(field.kind),
             }
         }
         // Some writers set the dictionary's offset to 0 if there is none.
         let start = if dictionary > 0 { dictionary.min(data) } else { data };
-        Chunk { codec, range: start..start + len }
+        Chunk { codec, range: start..start + len, statistics }
     }
 }
 
@@ -177,6 +212,12 @@ impl RowGroup {
 }
 
 impl RowGroup {
+    /// Whether the condition can be true for any row, where `leaf` is its column. It never is for nulls.
+    pub fn can_match(&self, condition: &Condition, leaf: usize) -> bool {
+        let Statistics { min, max, nulls } = self.chunks[leaf].statistics;
+        nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
+    }
+
     /// Where the pages of a column are in the file.
     pub fn range(&self, leaf: usize) -> Range<u64> {
         self.chunks[leaf].range.clone()

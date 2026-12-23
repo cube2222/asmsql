@@ -91,17 +91,21 @@ fn rows() -> String {
 }
 
 /// A file with many small row groups.
-fn file() -> Vec<u8> {
+fn file(rows: &str) -> Vec<u8> {
     let directory = Directory::new(&format!("slow-test-{:?}", std::thread::current().id()));
     let path = directory.0.join("t.parquet");
     let options = "FORMAT parquet, PARQUET_VERSION v2, ROW_GROUP_SIZE 2048";
-    duckdb(&format!("COPY ({}) TO '{}' ({options});\n", rows(), path.display()));
+    duckdb(&format!("COPY ({rows}) TO '{}' ({options});\n", path.display()));
     std::fs::read(path).unwrap()
 }
 
 fn setup(delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
+    setup_with(&rows(), delay, fails, memory)
+}
+
+fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
     let slow = Shared(Arc::new(SlowFile {
-        bytes: file(),
+        bytes: file(rows),
         delay,
         fails,
         started: Default::default(),
@@ -156,6 +160,49 @@ fn only_used_columns_are_read() {
     assert_eq!(read("SELECT sum(a), count(*) FROM t WHERE a < 500"), column);
     assert_eq!(read(QUERY), 2 * column);
     assert_eq!(read("SELECT count(*) FROM t"), 0);
+}
+
+#[test]
+fn row_groups_that_cannot_match_are_not_read() {
+    // 10 row groups. `n` is null in the first 5, and always 7 in the others, but the last has a null.
+    let rows = "SELECT range::INTEGER a, range::BIGINT b,
+        CASE WHEN range >= 5 * 2048 AND range <> 20000 THEN 7 END::INTEGER n FROM range(20480)";
+    let rows = rows.replace('\n', " ");
+    let (engine, slow) = setup_with(&rows, Duration::ZERO, Fails::Never, 1 << 30);
+    // The first and last value of a row group, and what's around them.
+    let cases = [
+        ("a = 5000", 1),
+        ("a = 4095", 1),
+        ("a = 4096", 1),
+        ("a = -1", 0),
+        ("a = 20480", 0),
+        ("a < 4096", 2),
+        ("a <= 4096", 3),
+        ("a < 0", 0),
+        ("a <= 0", 1),
+        ("a > 4095", 8),
+        ("a >= 4095", 9),
+        ("a > 20479", 0),
+        ("a >= 20479", 1),
+        ("a <> 5000", 10),
+        ("a > 3000000000", 0),
+        ("b < 4096", 2),
+        ("b = 9223372036854775807", 0),
+        ("n = 7", 5),
+        ("n <> 7", 0),
+        ("n < 7", 0),
+        ("n > 6", 5),
+        ("n <> 8", 5),
+    ];
+    let query = |filter: &str| format!("SELECT count(*), sum(b), sum(n) FROM t WHERE {filter}");
+    let queries: Vec<String> = cases.iter().map(|(filter, _)| query(filter)).collect();
+    let expected = expected(&format!("CREATE VIEW t AS {rows};\n"), &queries);
+    for (((filter, row_groups), query), expected) in cases.iter().zip(&queries).zip(&expected) {
+        let before = slow.0.finished.load(SeqCst);
+        check(query, engine.query(query), expected);
+        let columns = if filter.starts_with('a') { 3 } else { 2 };
+        assert_eq!(slow.0.finished.load(SeqCst) - before, row_groups * columns, "{filter}");
+    }
 }
 
 #[test]

@@ -17,7 +17,8 @@ It's a throwaway for learning, not the start of the engine. Its Parquet containe
 | Vision | [idea.md](idea.md) |
 | Decisions, which win over the vision | [clarifications.md](clarifications.md) |
 | Ideas for each operator | [operators architecture](research/20261223-operators-architecture.md) |
-| IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |
+| Code emission, IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |
+| Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
 | Measurements | [prototype results](research/20261223-prototype-results.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
@@ -34,7 +35,7 @@ It's a throwaway for learning, not the start of the engine. Its Parquet containe
 
 ## Next step
 
-Claude proposed building the first real slice of the compiler. **Kuba hasn't approved it yet**, and asked for this write-up first.
+Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration, and asked to have it recorded before going further. **Nothing has been started, so check with Kuba before you begin.**
 
 The slice: SQL in, ARM64 out, for only the integer filter query, from memory and from plain and delta-packed Parquet:
 
@@ -42,18 +43,28 @@ The slice: SQL in, ARM64 out, for only the integer filter query, from memory and
 SELECT sum(v), count(*) FROM ints WHERE a < 500000
 ```
 
-It would go through every layer once (parser, plan, IR, register allocator, encoder, morsel-driven execution), with the prototype's times as the target. Not discussed yet:
+It goes through every layer once: parser, plan, IR, register allocator, encoder, and morsel-driven execution. The target is the prototype's times.
+
+- **Code emission** is built properly, but only with the instructions this query needs. See [compiling queries](research/20261223-compiling-queries.md).
+- **IO** starts with local files behind the async interface, plus a fake slow source for tests. See [execution and IO](research/20261223-execution-and-io.md).
+- **Built in from the start:** the IR interpreter with random program tests, decompression that hands over pieces instead of whole pages, and pipeline code that can be swapped between morsels.
+
+Not discussed yet:
 
 - which SQL parser to use, or whether to write one
-- which existing assembler to check the encoder against
 - how the code is organized into crates
 
-Other things that came up and are still open:
+## Ideas to try later
 
-- trying the "ticket" design for shared `GROUP BY` tables in the prototype
-- a faster Snappy decompressor
-- TPC-H queries, which we agreed to add for joins, but haven't
-- async IO, which is central to the vision but untouched so far
+Kuba likes all of these. None has been tried:
+
+- decompressing Snappy in cache-sized pieces, with a decompressor tuned for short copies. This can be a separate experiment in `poc/`, and has the biggest known upside
+- racing compiled variants on real morsels
+- having agents search for the best kernels offline
+- specializing code for a file's statistics
+- the "ticket" design for shared `GROUP BY` tables
+
+Also still to do: TPC-H queries, which we agreed to add for joins.
 
 ## What Kuba has said
 

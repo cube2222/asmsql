@@ -55,6 +55,26 @@ This is a small sample, and says little about files from Spark, Arrow or pandas.
 
 Sources: `hits_0` and `hits_50` from the [partitioned dataset](https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet), [ClickBench README](https://github.com/ClickHouse/ClickBench/blob/main/README.md)
 
+### What Snappy pages look like
+
+A Snappy page is a sequence of literals (raw bytes) and copies (matches with earlier output). We counted them in the first pages, up to three, of the first row group:
+
+| Column | Compressed size | Raw bytes in literals | Average copy | Farthest match |
+|---|---|---|---|---|
+| `a`, plain random integers | 100% | 100% | - | - |
+| `v`, plain random 8-byte integers | 65% | 24% | 6 bytes | 65,104 |
+| `a` and `v`, delta-packed | 100% | 100% | - | - |
+| `URL`, `hits_0` and `hits_50` | 22%, 33% | 11%, 17% | 27, 16 bytes | 65,437 |
+| `Title`, `hits_0` | 22% | 6% | 18 bytes | 65,335 |
+| `SearchPhrase` codes, `hits_0` | 58% | 25% | 7 bytes | 64,065 |
+| `UserID` codes, `hits_0` | 98% | 94% | 6 bytes | 61,366 |
+| `WatchID`, `hits_0` | 100% | 100% | - | - |
+
+- Incompressible columns are stored as literals of about 55-60 KB each.
+- No match reached back more than 64 KB. The format allows more, and its description says that decompressors shouldn't rely on the limits of current compressors. ([Snappy format](https://github.com/google/snappy/blob/main/format_description.txt))
+
+The script for this wasn't kept.
+
 ## JSON and CSV
 
 A first baseline, from before the prototype. One filter plus a 6-group aggregation in DuckDB 1.5.6, synthetic data, warm page cache, 10 threads:

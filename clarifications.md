@@ -17,6 +17,13 @@ This file is written by Agents based on decisions made in conversations. Only de
 - A pipeline is one loop by default. It is split into several loops over a small batch where that pays off, mainly after selective filters (compact first) and before probing hash tables too large for the L2 cache (hash, prefetch, then probe).
 - Rows per loop iteration and rows per batch start out as fixed sizes. The compiler may choose them per loop or pipeline later, but in the prototype this made [little difference](research/20261223-prototype-results.md#loop-shape).
 - The instruction encoder can be structured however works best. It doesn't have to follow the 2025 prototype.
+- Each instruction is defined once. The builder, encoder, allocator info, disassembly and test interpreter come from that definition.
+
+## Execution and IO
+
+- Generated code is synchronous and never waits. Rust handles scheduling and IO around it.
+- Tokio does the IO, and separate threads of our own do the CPU work.
+- Anything that has to wait mid-query, such as a lookup in an external database, splits the pipeline.
 
 ## Parquet
 

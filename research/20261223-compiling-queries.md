@@ -27,7 +27,26 @@ All from the FireARM paper, section 4.2:
 - Umbra took over the callback structure, but emits its own IR. Its authors report generating code over 1000x faster than LB2, which needs 299 ms per TPC-H query on average, before the C compiler even runs. ([Kersten et al. 2021](https://doi.org/10.1007/s00778-020-00643-4), section 1)
 - High-level optimizations are much easier on the query plan than on a low-level IR. The FireARM authors give removing a join as an example. (section 4.1)
 
+### Choosing between variants at runtime
+
+Vectorwise kept several implementations ("flavors") of the same low-level function, and learned which to use from the costs it observed while running. The authors report consistent improvements on TPC-H, and less time spent tuning heuristics. We have only read the abstract. ([Răducanu et al. 2013](https://ir.cwi.nl/pub/21351))
+
 ## Design
+
+```
+operator codegen → IR (ARM64, virtual registers) → register allocation → peephole → encode
+```
+
+How generated code is scheduled and fed with data is in [execution and IO](20261223-execution-and-io.md).
+
+### Emitting code
+
+- **Operators are callbacks,** as in LB2. A filter emits its compare, then calls its consumer to emit the rest.
+- **Values are typed in operator code.** Lane types are Rust types, so adding an `I32x4` to an `I64x2` doesn't compile. Below that they are plain virtual registers.
+- **Constants move out of loops.** The builder puts them in front of the loop and reuses them.
+- **Calls into Rust only happen on cold paths,** such as growing a table. Registers are saved around the call itself, so the hot loop doesn't pay for it.
+- **Errors are returned as status codes.** Rust panics can't unwind through generated code.
+- **A pipeline is several functions:** a decode kernel per column, plus the pipeline body. A small Rust loop calls them once per batch. They have to be separate because encodings only become known while reading.
 
 ### The IR
 
@@ -35,32 +54,55 @@ ARM64 instructions over virtual registers, almost one to one. Operator code can 
 
 - basic blocks and branches
 - pseudo-instructions for calls, constants and parallel moves
+- compare-and-branch and compare-and-select as single pseudo-instructions, so that flags never appear in the IR
 
 Its main purpose is that separately written operators can be fused without coordinating registers. It isn't portable. A future amd64 backend gets its own lowering from the plan, with equivalence tests between the two.
 
+### One definition per instruction
+
+Each instruction is defined once, in a table with:
+
+- its encoding
+- its operands: read, written, overwritten, or needing consecutive registers
+- its text form
+- what it does
+
+The builder method, the encoder, the allocator's operand info, the disassembly and an interpreter all come from that entry.
+
 ### Register allocation
 
-Things the allocator has to handle:
+A simple allocator should be enough, given that linear scan gained Umbra only 1%. It has to handle:
 
 - **Two register classes,** general purpose and vector.
 - **Consecutive registers** for multi-register `tbl` and similar instructions.
 - **Overwritten inputs,** as in `bsl` and `mla`.
-- **Flags,** which nothing may overwrite between a compare and its use.
-- **Calls.** Only the low 64 bits of `v8`-`v15` survive one, so live vectors have to be spilled. ([AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst))
+- **Calls.** Only the low 64 bits of `v8`-`v15` survive one. ([AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst))
 - **`x18`** is reserved on Apple platforms. ([Apple](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms))
 
-### Encoding and testing
+SP and the zero register share the number 31, so they get separate types. Instructions stay structured values until the end, because the allocator still has to fill in registers.
 
-- Keep instructions as structured values and encode them last, as Kuba's [2025 prototype](20261223-2025-asm-compiler-prototype.md) does, because the allocator still has to fill in registers.
-- Use separate types for SP and the zero register, which share the number 31.
-- Check the encoder against an existing assembler. Mistakes can be silent: the 2025 Rust sketch encoded a valid `add` with a different meaning.
-- Check whole queries against other engines. The comparison has to allow for float summation order, and for ties in `ORDER BY ... LIMIT`.
+### Testing
+
+Mistakes can be silent: the [2025 Rust sketch](20261223-2025-asm-compiler-prototype.md) encoded a valid `add` with a different meaning.
+
+- **Encoder:** print random instructions as text, assemble them with `clang`, and compare the bytes.
+- **IR and allocator:** run random programs both in the interpreter and as machine code. Sometimes allow only a few registers, to force the allocator's rare paths.
+- **Queries:** compare results with other engines. This has to allow for float summation order, and for ties in `ORDER BY ... LIMIT`.
 
 ### When code is generated
 
-- **Kernels per column** are generated when a new encoding or bit width first shows up, and then cached. The bit width is only known once a page has been decompressed.
+- **Column kernels** are generated by the first worker that meets a new encoding or bit width, and then shared. On macOS, making JIT memory writable only affects the current thread, so other workers can keep running. ([Apple](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon))
 - **A probe pipeline** could be compiled after its build side has finished, when the hash table's size is known.
+
+### Ideas that go further
+
+All of these build on variants being cheap to generate, and on agents having plenty of time to search and test. Kuba likes them, but none has been tried.
+
+- **Race variants instead of estimating.** Raw files rarely have good statistics. Compile two or three versions (mask or compact, different predicate orders), try each on a few real morsels, and keep the fastest. This needs a pipeline's code to be swappable between morsels. The adaptive `GROUP BY` in the prototype is a simple case of this.
+- **Search for the best kernels offline.** For small, hot pieces like bit unpacking and hashing, agents try many instruction sequences on the M4, check that they are correct, and keep the winners as templates. Compiling a query stays fast, because the search is already done.
+- **Specialize for the file, not just the query.** If min/max statistics prove that a sum can't overflow, leave out the checks. If keys span a small range, skip hashing.
 
 ## Open questions
 
 - How long does generating one column kernel take, and how many distinct ones does a typical query need?
+- How many morsels does it take to tell variants apart reliably, with performance and efficiency cores mixed?

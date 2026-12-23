@@ -2,7 +2,7 @@
 
 How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. No engine exists yet. Designs here are ideas to try, not decisions, and are kept apart from **Facts**. Settled decisions live in [clarifications.md](../clarifications.md).
 
-Related notes: [prototype results](20261223-prototype-results.md) has the measurements, [file formats](20261223-file-formats.md) covers Parquet, and [compiling queries](20261223-compiling-queries.md) covers the IR and code generation.
+Related notes: [prototype results](20261223-prototype-results.md) has the measurements, [file formats](20261223-file-formats.md) covers Parquet, [execution and IO](20261223-execution-and-io.md) covers scheduling and fetching data, and [compiling queries](20261223-compiling-queries.md) covers the IR and code generation.
 
 ## Workloads
 
@@ -48,7 +48,7 @@ We considered choosing the step per loop and the batch per pipeline at compile t
 
 Passing strings as references into the page keeps rows narrow, but the page must stay in memory while they are in use.
 
-Generated code never waits for IO. IO tasks fill a bounded buffer, and CPU threads take ready morsels from it.
+Generated code never waits for IO. See [execution and IO](20261223-execution-and-io.md).
 
 **Facts.**
 
@@ -68,7 +68,7 @@ Generated code never waits for IO. IO tasks fill a bounded buffer, and CPU threa
 
 A single fused loop over all columns is often impossible, because columns can differ in encoding, bit width and page boundaries. So the unit is a **kernel per column**, specialized to encoding, bit width, type, nullability *and what the query does with the column*. Kernels are generated when first needed and cached. Later kernels only decode surviving rows, where the encoding allows it.
 
-Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress page by page and reuse the buffers, never a whole column chunk at once.
+Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress page by page and reuse the buffers, never a whole column chunk at once. Going further and decompressing in [cache-sized pieces](20261223-execution-and-io.md#decompression-as-part-of-the-scan) is the biggest known opportunity for plain Parquet.
 
 **Facts.** The prototype's kernels, one per bit width, handle both dictionary codes and delta-packed integers. In one ClickBench row group, `Title` alone is 97 MB uncompressed over 85 pages. ([File formats](20261223-file-formats.md))
 

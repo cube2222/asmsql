@@ -50,15 +50,81 @@ Source: `crates/compiler/src/build/order.rs`, `crates/compiler/src/sort.rs`, `cr
 
 ## Against DuckDB and DataFusion
 
-@@TABLES@@
+DuckDB 2.0.1 and DataFusion 56.0.0 with default settings. Best (median) of 9 runs in ms, and "speedup" compares with the better of the two. No engine prints its result, because that would take most of the time. DuckDB's command line tool has a mode for that (`.mode trash`), and DataFusion's can print only the number of rows. Both take about as long as `EXPLAIN ANALYZE`, which runs a query without a result (194 against 181 ms, and 617 against 640 ms).
+
+### All rows
+
+20M rows from Parquet, delta-packed unless noted otherwise. The result has the key and an unrelated 32-bit column:
+
+| Keys | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| Random, 10M different ones | 194.0 (196.0) | 619.0 (622.0) | 25.7 (25.8) | 7.6x |
+| Random, all 64 bits | 225.0 (229.0) | 612.0 (617.0) | 38.1 (38.5) | 5.9x |
+| Sorted already | 54.0 (55.0) | 358.0 (365.0) | 13.2 (13.6) | 4.1x |
+| Sorted, in the opposite order | 60.0 (61.0) | 359.0 (368.0) | 15.8 (16.2) | 3.8x |
+| Nearly sorted | 134.0 (136.0) | 410.0 (417.0) | 30.2 (30.4) | 4.4x |
+| 8 sorted runs | 88.0 (91.0) | 281.0 (283.0) | 30.8 (31.0) | 2.9x |
+| 100 different ones | 72.0 (73.0) | 357.0 (360.0) | 18.4 (18.7) | 3.9x |
+| 5,000 different ones | 165.0 (170.0) | 340.0 (345.0) | 30.7 (31.2) | 5.4x |
+| Half of the rows have the same | 121.0 (122.0) | 391.0 (395.0) | 21.8 (22.0) | 5.6x |
+| Exponential distribution | 268.0 (275.0) | 609.0 (616.0) | 28.5 (28.8) | 9.4x |
+| Mostly small, a few huge ones | 259.0 (262.0) | 363.0 (369.0) | 36.5 (37.3) | 7.1x |
+| 99% below 1M, others up to 10^15 | 291.0 (295.0) | 468.0 (471.0) | 50.3 (50.5) | 5.8x |
+| 1,000 clusters of close numbers | 261.0 (264.0) | 579.0 (584.0) | 50.7 (51.1) | 5.2x |
+| 10% nulls, which come first | 201.0 (205.0) | 612.0 (618.0) | 27.5 (27.9) | 7.3x |
+| Three keys | 295.0 (307.0) | 1,029.0 (1,037.0) | 33.9 (34.6) | 8.7x |
+| Random, 8 columns in the result | 900.0 (903.0) | 832.0 (836.0) | 75.7 (76.2) | 11.0x |
+| Random, only 1% pass a filter | 25.0 (25.0) | 20.0 (21.0) | 7.3 (7.7) | 2.7x |
+| Random, one column, from memory | 133.0 (134.0) | 590.0 (591.0) | 21.2 (21.2) | 6.3x |
+
+TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 ms from DuckDB's file and 21.9 ms from PyArrow's. That's 12.0x and 7.0x faster.
+
+@@SCALE@@
+
+### The best rows, and limits
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| `ORDER BY` with `LIMIT 10`, random | 11.0 (12.0) | 4.0 (4.0) | 4.7 (5.2) | 0.8x |
+| The same, `OFFSET 10000` | 31.0 (31.0) | 169.0 (174.0) | 5.2 (5.5) | 5.9x |
+| `LIMIT 1000000` | 146.0 (152.0) | 1,695.0 (1,721.0) | 15.1 (15.3) | 9.7x |
+| `LIMIT 10`, sorted already | 5.0 (5.0) | 1.0 (1.0) | 4.5 (4.8) | 0.2x |
+| `LIMIT 10`, in the opposite order | 22.0 (22.0) | 3.0 (4.0) | 4.8 (5.0) | 0.6x |
+| `LIMIT 10`, 8 columns in the result | 14.0 (14.0) | 12.0 (13.0) | 14.8 (14.9) | 0.8x |
+| `LIMIT 10`, few different keys, then another one | 16.0 (16.0) | 9.0 (10.0) | 3.5 (3.7) | 2.5x |
+| `LIMIT 100` of 10% that pass a filter | 21.0 (21.0) | 17.0 (18.0) | 7.3 (7.5) | 2.3x |
+| `LIMIT 10` of 10M groups, by their count | 106.0 (107.0) | 139.0 (140.0) | 39.3 (39.4) | 2.7x |
+| ClickBench, 10 users with the most rows | 26.0 (27.0) | 29.0 (29.0) | 10.6 (11.3) | 2.5x |
+| ClickBench, by window size, `OFFSET 10000` | 29.0 (29.0) | 30.0 (31.0) | 9.5 (10.0) | 3.0x |
+| All rows, without an order | 20.0 (22.0) | 10.0 (11.0) | 6.2 (6.3) | 1.6x |
+| 10% of the rows, without an order | 23.0 (24.0) | 15.0 (16.0) | 6.8 (7.1) | 2.2x |
+| Only `LIMIT 10` | 2.0 (3.0) | 1.0 (1.0) | 0.3 (0.3) | 3.8x |
+| Only `LIMIT 10`, one in 1M rows passes a filter | 7.0 (7.0) | 7.0 (8.0) | 1.5 (1.7) | 4.6x |
+
+**DataFusion is faster for the first few rows of a file.** It uses the worst row so far as a filter for the scan ([dynamic filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/)), which has two effects that we don't have yet:
+
+- **It skips row groups** whose smallest value isn't good enough. That's why sorted data takes 1 ms instead of 4.5.
+- **It can leave out values of the other columns.** For us, finding the 10 rows takes as long as reading the columns: 4.7 ms with two columns, where adding both up takes 4.4 ms. With only the key in the result, it's 3.3 ms. (These are from a separate run.)
+
+Source: `cargo bench -p cli -- "sort, "`, and the same with `"top, "` and `"rows, "`
 
 ## What made it faster
 
-@@FASTER@@
+For 20M random keys, the first version took 35.1 ms, and now it's 25.7. About 5 ms of this are for reading and packing, 9 for moving rows to their parts, and 11 for sorting them and making the result. All of these are the best of 12 runs:
+
+- **Finding the part of a row by its first bits.** The first version searched the tree of splitters, which takes 10 steps for each row. Now a table with up to 8,192 ranges says which parts are possible, and a row is compared with the few splitters in its range. That took this step from 9.2 to 2.8 ms.
+- **The same on a logarithmic scale.** If most keys are small and a few are huge, nearly all splitters are in the first range. Then the ranges are for the logarithm of a key, which is cheap to get by converting it to a float. That took the case with a few huge keys from 43 to 39 ms.
+- **Not splitting what doesn't overlap.** It took sorted tables from 25.4 to 13.2 ms, and those in the opposite order from 31.0 to 15.5 ms. A few rows of each piece are enough to see that it's not the case, so others don't pay for it.
+- **Parts for repeated keys.** They took the case where half of the rows have the same key from 31.9 to 21.7 ms.
+- **Sorting only runs with the same first bits by later ones.** At first, a part where many rows had the same first bits was sorted again by all bits. With clusters of close numbers, that was nearly all parts. It took this case from 82 to 53 ms, and the one with three keys from 45 to 34 ms.
 
 ### What didn't help
 
-@@NOTHELP@@
+- **Other sizes of digits.** At most 8, 9 or 11 bits instead of 10 changed very little. 8 bits were 2% slower with 64-bit keys.
+- **Allowing fewer or more rows out of place.** Moving rows by 5 to 200 places per 100 rows made no difference, except for clusters, where more was slower.
+- **Other sizes of parts.** Parts of 128K instead of 64K words were up to 7% faster for most queries, but 9% slower with three keys and 13% slower with 8 columns. Parts of 32K words were 4 to 11% slower everywhere. The M4's caches are different, so this should be measured there as well.
+
+The scripts for these comparisons weren't kept.
 
 ## Rules for errors
 
@@ -75,4 +141,12 @@ Whether a query fails never depends on which thread is faster:
 
 ## Open questions
 
-@@OPEN@@
+- How fast is it on the M4, and which size of parts is best there?
+- How much would it help to move rows to their parts right after reading them? The splitters would have to be known before most of the rows, which goes wrong if a table is partly sorted.
+- Moving rows takes about a third of the time. Would it help to collect a few of each part, and write them at once without first loading what's there?
+
+**Loose ideas,** which these measurements say something about:
+
+- **Skipping row groups with the bound.** DataFusion needs 1 ms for sorted data this way, and we need 4.5.
+- **Reading other columns only where a row was good enough.** With two columns, this could take at most a third off `LIMIT 10`. With 8 columns, it could be up to 4x faster: 14.8 ms, against 3.3 with only the key.
+- **Smaller numbers in results.** Every value takes 64 bits, and those that can be null take 128. With 8 columns, returning all rows takes 24.5 ms even without sorting, out of 75.7.

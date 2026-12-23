@@ -271,3 +271,55 @@ fn skip(mut parts: Vec<Vec<i64>>, mut numbers: usize) -> Vec<Vec<i64>> {
     }
     parts
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compiler::{ColumnType, Input, Loop, OutputColumn, Pipeline, PipelineColumn, Step, Type, Value};
+
+    /// `SELECT x * 2^32 FROM t LIMIT ... OFFSET ...`, which fails for values that are too large.
+    fn query(limit: Option<usize>, offset: usize) -> Output {
+        let (column, zero, product) = (Value(0), Value(1), Value(2));
+        let steps = vec![
+            Step::Column { out: column, column: 0 },
+            Step::Constant { out: zero, value: 0, ty: ColumnType::Int64 },
+            Step::Whole { out: product, low: zero, high: column },
+            Step::Output { cells: vec![product] },
+        ];
+        let loops = vec![Loop { input: Input::Buffer { filtered: false }, steps }];
+        let columns = vec![PipelineColumn { number: 0, ty: ColumnType::Int64, nullable: false }];
+        let pipeline = Pipeline { columns, loops, ..Pipeline::default() };
+        let columns = vec![OutputColumn { ty: Type::Int64, value: 0, present: None }];
+        Output { pipeline, order: None, offset, limit, columns, width: 1 }
+    }
+
+    /// Runs the query over batches with 8 rows each, and returns how many rows there are.
+    fn run(query: &Output, batches: &[i64]) -> Result<usize> {
+        let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
+        let stop = Stop::new(&cancel);
+        let shared = Results::new(query, &memory, &stop, true);
+        let kernel = BatchKernel::new(&query.pipeline);
+        let mut worker = Worker::new(&shared, &kernel);
+        for value in batches {
+            let values = [*value; 8];
+            let mut columns = [ColumnBatch { values: values.as_ptr().cast(), valid: std::ptr::null() }];
+            unsafe { worker.batch(&mut columns, values.len())? };
+        }
+        finish(&shared, vec![worker], &Options::default(), &cancel).map(|rows| rows.len())
+    }
+
+    #[test]
+    fn errors_only_count_if_rows_are_missing() {
+        const BAD: i64 = 1 << 40;
+        assert!(run(&query(None, 0), &[1, 2, BAD]).is_err());
+        assert!(run(&query(None, 5), &[1, 2, BAD]).is_err());
+        // There are 16 rows without an error.
+        for batches in [[1, 2, BAD], [BAD, 1, 2], [1, BAD, 2]] {
+            assert_eq!(run(&query(Some(16), 0), &batches).unwrap(), 16);
+            assert_eq!(run(&query(Some(6), 10), &batches).unwrap(), 6);
+            assert!(run(&query(Some(17), 0), &batches).is_err());
+            assert!(run(&query(Some(6), 11), &batches).is_err());
+        }
+        assert_eq!(run(&query(Some(17), 0), &[1, 2]).unwrap(), 16);
+    }
+}

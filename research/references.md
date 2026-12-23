@@ -19,6 +19,10 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Global Hash Tables Strike Back!](https://www.vldb.org/pvldb/vol19/p523-marcus.pdf) (Xue and Marcus, 2025, most of it). A single shared table with "tickets" can match partitioning in `GROUP BY`. It's a loose idea for us, and the paper's conclusion that no method is always best fits what the prototype showed.
 - [Micro Adaptivity in Vectorwise](https://ir.cwi.nl/pub/21351) (Răducanu et al., 2013, abstract). Keeps several versions of a function and learns which one is fastest. Behind our loose idea of racing compiled variants.
 
+### Sorting
+
+- [In-place Parallel Super Scalar Samplesort (IPS4o)](https://arxiv.org/abs/1705.02257) (Axtmann et al., 2017, sections 3 and 4). A sample gives the splitters, a tree of them finds the part of a row without branches, and values that occur often get a part of their own. Our sort splits rows in this way, but not in place, and only needs the tree for very uneven keys. Within a part, we go by digits instead of splitting it further.
+
 ### Optimizing queries
 
 - [Unnesting Arbitrary Queries](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625) (Neumann and Kemper, 2015, abstract). A general way to decorrelate subqueries. To be read properly before we work on subqueries.
@@ -30,6 +34,7 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Write a SQL Optimizer using Egg](https://rustmagazine.org/issue-2/write-a-sql-optimizer-using-egg) (RisingLight, parts). An e-graph optimizer for SQL takes little code, but queries with many joins easily explode, and optimizing took about 100 ms. Supports starting with rules.
 - [Building an SQL Optimizer with Egg](https://pldi23.sigplan.org/details/egraphs-2023-papers/13/Building-an-SQL-Optimizer-with-Egg) (RisingLight, 2023, abstract of a talk). The same optimizer later, at "tens of milliseconds" for TPC-H queries.
 - [Dynamic Filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/) (DataFusion, 2025, parts). One mechanism lets both top-N and hash joins skip data in the scan. Behind our loose idea of predicates that change at runtime.
+- [Redesigning DuckDB's Sort, Again](https://duckdb.org/2025/09/24/sorting-again) (DuckDB, 2025, excerpts). Each thread sorts large runs, with algorithms that notice data that's sorted already, and then all of them are merged in parallel. Keys become bytes that can be compared as a whole, and are decoded again if the result needs them. We do the same with bits, but split rows by their keys before sorting instead of merging afterwards. It also shows that sorted input is worth its own benchmark.
 - [Announcing DuckDB 1.1.0](https://duckdb.org/2024/09/09/announcing-duckdb-110) (2024, parts). DuckDB's version of the same for joins.
 
 ## Documentation and specifications

@@ -64,7 +64,7 @@ DuckDB 2.0.1 and DataFusion 56.0.0 with default settings. Best (median) of 9 run
 
 The synthetic columns are described in the benchmark's source: `random` to `mostly_nulls`, each with 20M rows, summed after a filter that half of the rows pass.
 
-Source: `cargo bench -p cli`
+Source: `cargo bench -p cli -- all`. Since then, the benchmark runs each query for longer before measuring it, which mostly makes short queries faster.
 
 ## Where the time goes
 

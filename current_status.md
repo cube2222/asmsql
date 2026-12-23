@@ -10,9 +10,9 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000"
 ```
 
-It's 1.7 to 3.0x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, where it's 1.1 to 1.5x faster. (Results of the [first slice](research/20261223-first-slice-results.md), and of the [faster Snappy](research/20261223-snappy-experiments.md) since then)
+It's 1.7 to 3.0x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries. (These numbers are from before the benchmark got its longer warm-up. With it, two of the three are at 1.4x and 2.0x.) (Results of the [first slice](research/20261223-first-slice-results.md), and of the [faster Snappy](research/20261223-snappy-experiments.md) since then)
 
-**In progress: the [second slice](#plan-the-second-slice),** which skips row groups and adds `GROUP BY`. Skipping works, and [`GROUP BY` from memory on one thread](#order-of-work) is next. After the slice come the other two [Snappy experiments](#plan-snappy-experiments). The first one is done. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
+**The [second slice](#plan-the-second-slice) is on hold.** It skips row groups and adds `GROUP BY`. Skipping works, but Kuba asked to wait with `GROUP BY` (2026-12-23), so don't start on it without a go-ahead. After the slice come the other two [Snappy experiments](#plan-snappy-experiments). The first one is done. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -152,7 +152,7 @@ The remaining two need the same change to the architecture: decompression hands 
 
 ## Plan: the second slice
 
-**In progress.** It skips row groups using their statistics, and adds `GROUP BY`:
+**On hold after the first step.** It skips row groups using their statistics, and adds `GROUP BY`:
 
 ```sql
 SELECT k, sum(v), count(*) FROM ints WHERE a < 500000 GROUP BY k HAVING count(*) > 25
@@ -160,7 +160,7 @@ SELECT k, sum(v), count(*) FROM ints WHERE a < 500000 GROUP BY k HAVING count(*)
 
 ### Goals
 
-1. **Don't read what can't match.** This is a small job, and should fix the ClickBench query where we're slower than the others.
+1. **Don't read what can't match,** which matters for any data that's roughly in the order of the filtered column, such as IDs or timestamps.
 2. **Bring the prototype's biggest lead into the engine:** `GROUP BY` that's fast with few, many, skewed and all distinct keys, without knowing in advance which it is.
 3. **Show that the design holds beyond a single loop:** several loops in a pipeline, several pipelines in a query, hash tables in generated code, and code that's swapped while a query runs.
 
@@ -212,16 +212,35 @@ As in the first slice, plus:
 
 - all of these tests pass
 - `GROUP BY` is within 10% of the prototype's adaptive strategy on the same 20M rows. From memory: 4.7 ms for 1,000 groups, 29 ms for 2M groups, 34 ms with half of the rows in one group, and 53 ms for all distinct keys. With 2M groups from Parquet: 41 ms plain, and 32 ms delta-packed
-- the ClickBench query with `CounterID = 62` is faster than in both other engines
+- narrow filters over ordered data are faster than in both other engines, in files from several sources. **Done.** This replaced a goal about a single ClickBench query, as Kuba was worried about overfitting to the benchmark
 - it's compared with DuckDB and DataFusion on all kinds of keys and files
 
 ### Order of work
 
-1. **Skipping row groups. Done.** The scan leaves out row groups where the filter can't be true for any row, and those where the filtered column is always null. The query with `CounterID = 62` went from 3.8 to 2.7 ms, and both other engines take 3 ms. That's only a small lead, as a single thread has to process the one large row group that's left, and reading the footers of these 10 files takes about 1.3 ms.
+1. **Skipping row groups. Done.** The scan leaves out row groups where the filter can't be true for any row, and those where the filtered column is always null. That makes it 1.4 to 2.1x faster than the better of the other two engines, [measured](#skipping-row-groups) on synthetic data, TPC-H and ClickBench.
 2. **`GROUP BY` from memory on one thread,** with a table that simply grows. From here on, whole queries are tested.
 3. **Partitions and the second pipeline,** on all threads.
 4. **Switching strategies** while running.
 5. **`HAVING`, then the benchmarks.**
+
+### Skipping row groups
+
+Best (median) of 9 runs in ms, on 2026-12-23. The timers of the other two only have 1 ms resolution:
+
+| Filter | File | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Sorted column, 1% of its range | DuckDB, plain | 3 (3) | 3 (3) | 1.4 (1.6) |
+| | DuckDB, delta-packed | 2 (2) | 1 (1) | 0.6 (0.7) |
+| | PyArrow | 8 (8) | 10 (11) | 5.4 (5.4) |
+| TPC-H, 10% of `l_orderkey` | DuckDB | 2 (2) | 5 (5) | 1.2 (1.3) |
+| | PyArrow | 7 (7) | 8 (8) | 3.6 (3.8) |
+| ClickBench, `CounterID = 62` | 10 files | 3 (3) | 2 (2) | 1.4 (1.5) |
+
+- **It only helps if the data is in some order.** Filters on random columns take as long as before.
+- **Large row groups limit it.** PyArrow puts up to a million rows in each, and a single thread processes a whole one.
+- **It only works for integers,** like the rest of the engine. Dates should be easy to add. Strings and floats need more care, because long strings can have shortened statistics, and floats have NaN.
+
+Source: `cargo bench -p cli -- narrow`
 
 ### Not in the slice
 
@@ -276,9 +295,12 @@ Beyond what's in `clarifications.md`:
 
 ```sh
 cargo test                       # takes seconds; run it after every change
-cargo bench -p cli               # against DuckDB and DataFusion, about a minute
+cargo bench -p cli               # a few queries against DuckDB and DataFusion, 15-20 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name
+cargo bench -p cli -- all        # everything, more than a minute
 ```
+
+**Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them when a slice or an experiment is finished.
 
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
 
@@ -290,6 +312,7 @@ The prototype has its own, to be run in `poc/`: `cargo test --release`, and `car
 
 **Things that cost time before:**
 
+- Short queries need a warm-up of about 0.1 s before measuring, and the same one for all engines. Without it, the CPU isn't at full speed yet, and a query of 1.4 ms looked like 2.7 ms.
 - The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that the query that's repeated at the end takes about as long as at the start.
 - DuckDB 2.0 changes its CLI output when it detects an AI agent. Pass `-no-agent`.
 - No PDF tools are installed, and the Read tool can't open PDFs without them. Text can be extracted with a few lines of Swift using PDFKit (`PDFDocument(url:)`, then `page(at:)?.string`).

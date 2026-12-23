@@ -1,8 +1,9 @@
 //! Compares the engine with DuckDB and DataFusion, on different kinds of data:
 //!
 //! ```sh
-//! cargo bench -p cli            # everything, takes about a minute
+//! cargo bench -p cli            # a few queries of different kinds, takes about 15 seconds
 //! cargo bench -p cli -- tpch    # only queries whose name contains "tpch"
+//! cargo bench -p cli -- all     # everything, takes more than a minute
 //! ```
 //!
 //! It needs the data and tools described in `poc/README.md`, and makes its own synthetic files the
@@ -10,7 +11,9 @@
 //! again for every run.
 //!
 //! The machine gets slower when it's hot, so there's a pause before each measurement, and the first
-//! query is repeated at the end. If its times differ a lot, the others can't be trusted either.
+//! query is repeated at the end. If its times differ a lot, the others can't be trusted either. It also
+//! needs a while to reach its full speed after a pause, so all engines first run a query a few times
+//! without measuring it, and more often if it's short.
 
 use runtime::{Engine, MemoryColumn, MemoryTable, Options};
 use std::{
@@ -21,6 +24,21 @@ use std::{
 };
 
 const RUNS: usize = 9;
+
+/// How long to run a query before measuring it, in seconds.
+const WARMUP: f64 = 0.1;
+
+/// The queries that run by default.
+const QUICK: [&str; 8] = [
+    "ints, plain, 2 aggregates",
+    "ints, delta, 5 aggregates",
+    "skewed, duckdb_v1",
+    "some_nulls, pyarrow",
+    "narrow, sorted, duckdb_v2",
+    "narrow, l_orderkey, pyarrow",
+    "tpch lineitem, duckdb",
+    "clickbench, sums",
+];
 
 struct Query {
     name: String,
@@ -97,6 +115,16 @@ fn queries() -> Vec<Query> {
         let file = data().join(format!("tpch/lineitem_{writer}.parquet"));
         queries.push(query(format!("tpch lineitem, {writer}"), sql, Source::Files(file)));
     }
+    // Filters that only a small part of the file can match, because it's in the column's order.
+    for writer in ["duckdb_v1", "duckdb_v2", "pyarrow"] {
+        let sql = "SELECT sum(random), count(*) FROM {} WHERE sorted < 600000";
+        queries.push(query(format!("narrow, sorted, {writer}"), sql, Source::Files(synthetic(writer))));
+    }
+    for writer in ["duckdb", "pyarrow"] {
+        let sql = "SELECT sum(l_partkey), count(*) FROM {} WHERE l_orderkey < 600000";
+        let file = data().join(format!("tpch/lineitem_{writer}.parquet"));
+        queries.push(query(format!("narrow, l_orderkey, {writer}"), sql, Source::Files(file)));
+    }
     for (name, sql) in [
         ("count ads", "SELECT count(*) FROM {} WHERE \"AdvEngineID\" <> 0"),
         ("sums", "SELECT sum(\"AdvEngineID\"), count(*), sum(\"ResolutionWidth\") FROM {}"),
@@ -114,8 +142,9 @@ struct Times {
 }
 
 impl Times {
-    fn new(mut times: Vec<f64>) -> Self {
-        assert_eq!(times.len(), RUNS);
+    /// Only looks at the last runs.
+    fn new(all: Vec<f64>) -> Self {
+        let mut times = all[all.len() - RUNS..].to_vec();
         times.sort_by(f64::total_cmp);
         Times { best: times[0], median: times[RUNS / 2] }
     }
@@ -152,44 +181,46 @@ fn milliseconds(output: &str, prefix: &str) -> Vec<f64> {
     output.lines().filter_map(number).map(|seconds| seconds * 1000.0).collect()
 }
 
-fn time_duckdb(query: &Query) -> Times {
+fn time_duckdb(query: &Query, warmups: usize) -> Times {
     let (database, table) = match &query.source {
         Source::Memory => (Some(data().join("ints.db")), "ints".into()),
         Source::Files(path) => (None, format!("'{}'", path.display())),
     };
     let sql = query.sql.replace("{}", &table);
-    let mut script = format!("SET enable_progress_bar = false;\n.output /dev/null\n{sql};\n.output\n.mode list\n.headers off\n.timer on\n");
-    script += &format!("{sql};\n").repeat(RUNS);
+    let mut script = String::from("SET enable_progress_bar = false;\n.mode list\n.headers off\n.timer on\n");
+    script += &format!("{sql};\n").repeat(warmups + RUNS);
     Times::new(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
 }
 
-fn time_datafusion(query: &Query) -> Times {
+fn time_datafusion(query: &Query, warmups: usize) -> Times {
     let (setup, table) = match &query.source {
         Source::Memory => (format!("CREATE TABLE ints AS SELECT * FROM '{}/ints_plain.parquet';\n", data().display()), "ints".into()),
         Source::Files(path) => (String::new(), format!("'{}'", path.display())),
     };
-    let queries = format!("{};\n", query.sql.replace("{}", &table)).repeat(RUNS + 1);
+    let queries = format!("{};\n", query.sql.replace("{}", &table)).repeat(warmups + RUNS);
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
     // It leaves its history in the current directory.
     command.args(["--format", "csv"]).current_dir(std::env::temp_dir());
     let output = run(&mut command, &(setup + &queries));
-    let times = milliseconds(&output, "Elapsed ");
-    Times::new(times[times.len() - RUNS..].to_vec())
+    Times::new(milliseconds(&output, "Elapsed "))
 }
 
-fn time_ours(query: &Query, engine: &mut Engine) -> Times {
+/// Also returns how many runs were for warming up.
+fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let table = match &query.source {
         Source::Memory => "ints".into(),
         Source::Files(path) => format!("'{}'", path.display()),
     };
     let sql = query.sql.replace("{}", &table);
-    engine.query(&sql).unwrap();
     let run = || {
         let start = Instant::now();
         std::hint::black_box(engine.query(&sql).unwrap());
-        start.elapsed().as_secs_f64() * 1000.0
+        start.elapsed().as_secs_f64()
     };
-    Times::new((0..RUNS).map(|_| run()).collect())
+    run();
+    let warmups = (WARMUP / run()).ceil() as usize;
+    let times = (0..warmups + RUNS).map(|_| run() * 1000.0).collect();
+    (Times::new(times), warmups)
 }
 
 /// How many kernels a query needs in a new process, and how long it takes to generate them.
@@ -218,7 +249,12 @@ fn ints() -> MemoryTable {
 
 fn main() {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with("--")).unwrap_or_default();
-    let mut queries: Vec<Query> = queries().into_iter().filter(|q| q.name.contains(&filter)).collect();
+    let wanted = |name: &str| match &filter[..] {
+        "" => QUICK.contains(&name),
+        "all" => true,
+        part => name.contains(part),
+    };
+    let mut queries: Vec<Query> = queries().into_iter().filter(|q| wanted(&q.name)).collect();
     if let Some(Query { name, sql, source }) = queries.first() {
         let source = match source {
             Source::Memory => Source::Memory,
@@ -235,11 +271,11 @@ fn main() {
     for query in &queries {
         let pause = || std::thread::sleep(Duration::from_millis(300));
         pause();
-        let duckdb = time_duckdb(query);
+        let (ours, warmups) = time_ours(query, &mut engine);
         pause();
-        let datafusion = time_datafusion(query);
+        let duckdb = time_duckdb(query, warmups);
         pause();
-        let ours = time_ours(query, &mut engine);
+        let datafusion = time_datafusion(query, warmups);
         let faster = duckdb.best.min(datafusion.best) / ours.best;
         println!("| {} | {duckdb} | {datafusion} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
     }

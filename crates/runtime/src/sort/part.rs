@@ -44,6 +44,18 @@ const FEW_ROWS: usize = 32;
 /// A part is split again if it's this many times larger than it should be.
 const TOO_LARGE: usize = 4;
 
+/// Which bits of a word are the same in neighboring rows.
+struct Same {
+    word: usize,
+    /// All bits from this one on, of the distance to `base`.
+    from: usize,
+    base: u64,
+    /// The lowest bit of the word that's part of the key.
+    lowest: usize,
+    /// How many bits don't count when comparing rows, in the last word that's compared.
+    ignored: usize,
+}
+
 impl<'a> Sorting<'a> {
     pub fn new(order: &'a Order, options: &'a SortOptions, memory: &'a QueryMemory) -> Self {
         let pairs = order.words > MOST_WORDS_TO_MOVE;
@@ -147,20 +159,29 @@ impl<'a> Sorting<'a> {
             return rows;
         }
 
-        // Sorts those where the bits so far are the same by the ones after them.
-        let same_from = if few_moves { lowest } else { start };
-        // Where the rows start that are still to be moved one by one.
+        // Pairs are in the order of this word now, but others are only sure to be in that of the bits so far.
+        let same = Same { word, base, from: if few_moves { lowest } else { start }, lowest, ignored };
+        self.sort_same(rows, other, same);
+        rows
+    }
+
+    /// Sorts those rows where the bits so far are the same by the ones after them.
+    fn sort_same(&mut self, rows: &mut [i64], other: &mut [i64], same: Same) {
+        let Same { word, base, from, lowest, ignored } = same;
+        let at = if self.pairs { 0 } else { word };
+        let compares_all = !self.pairs || word + 1 == self.order.key_bits.div_ceil(64);
+        // If only a few are the same, they are moved one by one, together with their neighbors. That's where they start.
         let (mut few, mut first) = (0, 0);
         while first < rows.len() {
             let output = rows[first + at..].as_mut_ptr().cast();
-            let mut state = SortState { base, shifts: [same_from as u64, 0], output, ..NO_SORT_STATE };
-            let same = self.call(self.kernels.count_same, &rows[first + at..], &mut state) as usize;
-            let next = first + same * self.words;
-            if same > FEW_ROWS || same > 1 && !compares_all {
+            let mut state = SortState { base, shifts: [from as u64, 0], output, ..NO_SORT_STATE };
+            let count = self.call(self.kernels.count_same, &rows[first + at..], &mut state) as usize;
+            let next = first + count * self.words;
+            if count > FEW_ROWS || count > 1 && !compares_all {
                 self.insert(&mut rows[few..first], ignored, u64::MAX);
                 let (rows, other) = (&mut rows[first..next], &mut other[first..next]);
                 let in_place = rows.as_ptr();
-                let sorted = if same_from > lowest { self.sort(rows, other, word) } else { self.sort_by_next(rows, other, word + 1) };
+                let sorted = if from > lowest { self.sort(rows, other, word) } else { self.sort_by_next(rows, other, word + 1) };
                 if sorted.as_ptr() != in_place {
                     rows.copy_from_slice(other);
                 }
@@ -169,7 +190,6 @@ impl<'a> Sorting<'a> {
             first = next;
         }
         self.insert(&mut rows[few..], ignored, u64::MAX);
-        rows
     }
 
     fn sort_by_next<'r>(&mut self, rows: &'r mut [i64], other: &'r mut [i64], word: usize) -> &'r mut [i64] {

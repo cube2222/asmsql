@@ -85,7 +85,8 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
                         "never" | "none" => false,
                         "some" => random.below(10) == 0,
                         "runs" => null ^ (random.below(300) == 0),
-                        "most" => random.below(100) != 0,
+                        // About 7 values per batch. Kernels always decode 8 at once.
+                        "most" => random.below(300) != 0,
                         _ => true,
                     };
                     (!null).then_some(value)

@@ -193,6 +193,10 @@ impl Values<'_> {
         let mut at = end.min(self.extra_end - self.extra_start);
         out[..at].copy_from_slice(&self.extra[self.extra_start..self.extra_start + at]);
         self.extra_start += at;
+        if at == end {
+            // There may be more left for the next call.
+            return;
+        }
 
         while at < end {
             let left = (end - at) / width;

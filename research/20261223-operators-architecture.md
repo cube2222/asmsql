@@ -73,7 +73,7 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 **Design.** Integers often won't have a dictionary, so they need their own fast paths:
 
 - **Plain:** values are already an array. Load them straight into vector registers and fuse the scan with the filter and aggregate.
-- **Delta-packed:** unpack miniblocks and compute the running sum with SIMD. Each block stores its minimum delta. If that isn't negative, the block is sorted, which allows a range filter to accept, reject or stop early (inference from the format, ignoring overflow).
+- **Delta-packed:** unpack miniblocks and compute the running sum with SIMD. Each block stores its minimum delta. If that isn't negative, the block is sorted, and together with the bit widths it bounds the block's values. A range filter can then accept or reject the block without producing its values. The deltas still have to be summed, because the next block starts from the last value of this one (inference from the format, ignoring overflow).
 - **Byte-stream-split floats:** re-interleave with NEON zips or table lookups.
 
 ### Plain strings

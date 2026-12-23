@@ -44,27 +44,102 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 - **Everything else has seen less variety.** The filter and `GROUP BY` ran on random integers, and the string queries only on ClickBench. The prototype has no null support, and expects DuckDB's file layout for the integer queries.
 - **Test new kernels on data they weren't tuned on,** before trusting a speedup. TPC-H exposed a case where our Snappy was slower than both libraries, which ClickBench had hidden.
 
-## Plan: the next step
+## Plan: the first slice of the compiler
 
-Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration. The idea of turning pipelines into lists of loops was tested with an interpreter (`poc/src/loops.rs`), and held up. **The slice itself hasn't been started, so check with Kuba before you begin.**
+**Not started. Check with Kuba before you begin.** Kuba agreed to the overall approach and asked for this description. The points under [Needs Kuba's OK](#needs-kubas-ok) are Claude's proposals.
 
-The slice: SQL in, ARM64 out, for only the integer filter query, from memory and from plain and delta-packed Parquet:
+The slice is the smallest version of the real engine that takes a SQL query and runs it as generated ARM64 code:
 
 ```sql
 SELECT sum(v), count(*) FROM ints WHERE a < 500000
 ```
 
-It goes through every layer once: parser, plan, lists of loops, IR, register allocator, encoder, and morsel-driven execution. The target is the prototype's times.
+### Goals
 
-- **Code emission** is built properly, but only with the instructions this query needs. See [compiling queries](research/20261223-compiling-queries.md).
-- **IO** starts with local files behind the async interface, plus a fake slow source for tests. See [execution and IO](research/20261223-execution-and-io.md).
-- **Built in from the start:** the IR interpreter with random program tests, decompression that hands over pieces instead of whole pages, and pipeline code that can be swapped between morsels.
+1. **Show that generated code can match hand-written code.** The prototype's times are the target.
+2. **Have every layer once, in its intended shape.** Each layer supports very little, but later queries should extend it, not replace it.
+3. **Make correctness checkable from the start,** because mistakes in generated code are easy to miss.
+4. **Answer open questions:** how long it takes to generate a kernel, how many a query needs, and what the async runtime costs.
 
-Not discussed yet:
+### What it supports
 
-- which SQL parser to use, or whether to write one
-- how the code is organized into crates
-- what to borrow from the FNV project's compiler. Claude first recommended porting it, but after reading the code suggests only taking a few ideas and the measured latencies (see [lessons](research/20261223-fast-fnv-lessons.md))
+- **Queries:** one table, any number of `sum(column)` and `count(*)`, and optionally one comparison between a column and a constant in `WHERE`. Columns are 32 or 64-bit integers.
+- **Sources:** columns in memory, and local Parquet files, uncompressed or with Snappy.
+- **Encodings:** plain, delta-packed and dictionary. Dictionary codes are simply looked up, without any of the dictionary tricks from the notes.
+- **Nulls.**
+
+### Architecture
+
+```
+SQL → front end → typed plan → pipeline builder → list of loops
+                                                       ↓
+machine code ← backend ← IR (ARM64, virtual registers) ← code generator
+     ↓
+runtime:   IO tasks → ready queue → CPU workers → merged result
+```
+
+| Part | Job | Doesn't know about |
+|---|---|---|
+| **Front end** | Parses SQL, looks up columns and types, produces a typed plan | Loops, files' encodings |
+| **Pipeline builder** | Turns the plan into a list of loops, as plain data | Registers, instructions |
+| **Code generator** | Emits IR for each loop, and for the kernels that decode columns | SQL |
+| **Backend** | Instruction table, register allocation, encoding, JIT memory, IR interpreter | Queries, Parquet |
+| **Runtime** | Reads files, schedules morsels, decompresses, calls generated code, merges results | How the code was generated |
+
+Generated code and Rust meet in one place: plain functions that take pointers to a batch and to the thread's state, and return a status. They never wait, allocate or panic.
+
+Code is generated at two moments:
+
+- **When the query starts:** the pipeline body, which filters and aggregates one batch.
+- **While scanning:** a decode kernel whenever a worker meets a new combination of type, encoding and bit width. All workers share it afterwards.
+
+### What happens to a morsel
+
+1. An IO task reserves memory from the budget, reads the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is one or more row groups.
+2. A CPU worker takes it, and decompresses pages of the same column together, three at a time. This uses the prototype's Snappy.
+3. For each batch of 1-2K rows, every column gets ready. Plain values are used in place, and the others are decoded into a small buffer. Each column keeps its own position, because page boundaries and encodings can differ between columns.
+4. The pipeline body runs over the batch and updates the worker's own sums and counts.
+5. The morsel's memory goes back to the budget. When all morsels are done, the workers' results are merged.
+
+### Nulls
+
+Parquet stores nulls apart from the values, so the values of a nullable column don't line up with row numbers. A separate kernel turns that information into a mask and moves the values to their rows. The pipeline body comes in two versions, with and without null masks, and the runtime picks one per batch. Columns that could have nulls but don't, like the integer columns in our ClickBench partitions, then stay fast.
+
+### Testing
+
+- **Encoder:** random instructions against `clang`.
+- **Backend:** random programs in the IR interpreter and as machine code, sometimes with very few registers.
+- **Loops:** the same list in a slow interpreter and as machine code.
+- **Runtime:** a fake source that delays and reorders reads, and cancelling in the middle of a query.
+- **Whole queries against DuckDB:** random, sorted, repeated and skewed integers, very wide values, nulls (none, some, all), and empty results. Also integer columns from TPC-H and ClickBench. Files come from DuckDB and PyArrow.
+
+### Done when
+
+- all of these tests pass
+- the filter query is within 10% of the prototype on the same 20M rows, not counting compile time: 2.2 ms from memory, 14 ms from plain Parquet, 6.1 ms from delta-packed Parquet
+- compile time is measured and reported separately
+- it's compared with DuckDB and DataFusion on all of the data above, not only on random integers
+
+### Order of work
+
+Each step ends with something that runs and is tested.
+
+1. **Backend,** with only the instructions the query needs.
+2. **SQL to result, from memory, on one thread.** From here on, every step is tested with whole queries.
+3. **Parquet:** plain, then dictionary, then delta-packed, then nulls.
+4. **Runtime:** IO tasks, workers, memory budget and cancelling.
+5. **Benchmarks** against the prototype, DuckDB and DataFusion.
+
+### Not in the slice
+
+`GROUP BY`, joins, sorting, `LIMIT`, strings, floats, expressions, JSON, CSV, zstd, S3, and all loose ideas. Two things only leave room for later: decompression may hand over pieces of a page, and a pipeline's code can be swapped between morsels.
+
+### Needs Kuba's OK
+
+- **Nulls and dictionary encoding.** Both make the slice bigger. Without dictionary support it can't read ClickBench's integer columns, or most columns with repeated values.
+- **SQL parser:** use the `sqlparser` crate instead of writing one.
+- **Crates:** one each for the backend, the compiler (front end, pipeline builder and code generator), the runtime, and the command line tool. The backend depends on none of the others.
+- **Overflowing sums:** return an error if a sum doesn't fit in 64 bits. DuckDB returns a 128-bit number instead.
 
 ## Loose ideas
 

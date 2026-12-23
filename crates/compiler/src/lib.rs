@@ -15,6 +15,7 @@ mod plan;
 mod snappy;
 mod sort;
 
+pub use build::MOST_WORDS_TO_MOVE;
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
 pub use front_end::parse;
 pub use generate::{ColumnBatch, DONE, GroupState, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};

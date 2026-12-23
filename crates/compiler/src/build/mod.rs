@@ -9,6 +9,7 @@ mod totals;
 
 use crate::{Aggregate, Bounds, Condition, Error, Expr, ExprKind, Kind, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, Value};
 pub use order::INFINITY;
+pub use output::MOST_WORDS_TO_MOVE;
 use steps::Steps;
 
 /// In 64-bit numbers. That's as far from a pointer as instructions can load from.

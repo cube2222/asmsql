@@ -18,7 +18,7 @@ use crate::{
     schedule::{Cancel, Stop, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, check},
 };
-use compiler::{GroupState, Order, SortState, Sorter};
+use compiler::{GroupState, MOST_WORDS_TO_MOVE, Order, SortState, Sorter};
 use std::{ops::Range, ptr::null_mut, sync::Mutex};
 
 /// How rows are sorted. Anything but the default is only for tests and experiments.
@@ -260,6 +260,8 @@ enum Sorted<'r> {
 
 /// Up to this many rows are sorted by moving them one by one.
 const FEW_ROWS: usize = 32;
+/// A part is split again if it's this many times larger than it should be.
+const TOO_LARGE: usize = 4;
 
 impl<'a> Sorting<'a> {
     fn new(order: &'a Order, options: &'a SortOptions, memory: &'a QueryMemory) -> Self {
@@ -267,10 +269,25 @@ impl<'a> Sorting<'a> {
         Sorting { order, options, memory, counts: vec![0; 2 * digits], ends: vec![null_mut(); digits], scratch: None }
     }
 
-    /// Sorts rows, and passes them on. They are in some other order afterwards.
-    fn sort(&mut self, rows: &mut [i64], done: &mut dyn FnMut(Sorted) -> Result<()>) -> Result<()> {
+    /// Sorts the rows of a task, and passes on all that are wanted, in one or more pieces.
+    fn run(&mut self, task: Task, wanted: &Range<usize>, done: &mut dyn FnMut(usize, Sorted) -> Result<()>) -> Result<()> {
+        let Task { start, rows, is_constant } = task;
         let words = self.order.words;
-        let pairs = words > 2;
+        if !overlap(wanted, start, rows.len() / words) {
+            return Ok(());
+        }
+        if is_constant && words <= MOST_WORDS_TO_MOVE {
+            return done(start, Sorted::Rows(rows));
+        }
+        if !is_constant && rows.len() > TOO_LARGE * self.options.part_size {
+            let (mut all, parts) = split(&[rows], self.order, self.options, self.memory, 1, &Cancel::new())?;
+            // Unless they can't be told apart by the words that splitters look at.
+            if parts.iter().all(|(size, _)| *size < rows.len()) {
+                return tasks(start, &mut all.numbers, words, parts).try_for_each(|task| self.run(task, wanted, done));
+            }
+        }
+
+        let pairs = words > MOST_WORDS_TO_MOVE;
         let size = if pairs { rows.len() / words * 4 } else { rows.len() };
         if self.scratch.as_ref().is_none_or(|scratch| scratch.numbers.capacity() < size) {
             self.scratch = None;
@@ -278,16 +295,17 @@ impl<'a> Sorting<'a> {
         }
         let mut scratch = self.scratch.take().expect("it was just made");
         let free = unsafe { std::slice::from_raw_parts_mut(scratch.numbers.as_mut_ptr(), size) };
-        let result = if pairs {
+        let sorted = if pairs {
             let (pairs, other) = free.split_at_mut(size / 2);
             let mut state = SortState { output: pairs.as_mut_ptr().cast(), ..NO_SORT_STATE };
             unsafe { run(Sorter::Refer { words }, rows, words, &mut state) };
-            done(Sorted::Pairs(self.sort_pairs(pairs, other, 0)))
+            Sorted::Pairs(self.sort_pairs(pairs, other, 0))
         } else {
             let compared = self.order.key_bits.div_ceil(64);
             let ignored = compared * 64 - self.order.key_bits;
-            done(Sorted::Rows(self.sort_by_digits(rows, free, words, compared, ignored)))
+            Sorted::Rows(self.sort_by_digits(rows, free, words, compared, ignored))
         };
+        let result = done(start, sorted);
         self.scratch = Some(scratch);
         result
     }
@@ -414,6 +432,11 @@ struct Task<'r> {
     is_constant: bool,
 }
 
+/// Whether some of these rows are in the range.
+fn overlap(range: &Range<usize>, start: usize, count: usize) -> bool {
+    start < range.end && start + count > range.start
+}
+
 /// Several threads write to different parts of what it points to.
 struct Shared(*mut i64);
 
@@ -428,60 +451,74 @@ impl Shared {
 /// The result, in several parts.
 pub fn sort(shared: &Results, order: &Order, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
     let words = order.words;
-    let numbers: usize = chunks.iter().map(|chunk| chunk.numbers.len()).sum();
-    let end = shared.query.limit.map_or(numbers / words, |limit| limit.saturating_add(shared.query.offset).min(numbers / words));
+    let count = chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>() / words;
+    let end = shared.query.limit.map_or(count, |limit| limit.saturating_add(shared.query.offset).min(count));
     let wanted = shared.query.offset.min(end)..end;
     if wanted.is_empty() {
         return Ok(vec![]);
     }
 
-    let (mut all, parts) = split(shared, order, options, chunks, threads, cancel)?;
-    let (mut tasks, mut rest) = (vec![], &mut all.numbers[..]);
-    let mut start = 0;
-    for (size, is_constant) in parts {
-        let (part, after) = rest.split_at_mut(size);
-        rest = after;
-        // The order doesn't matter if they are the same, so several threads can take some of them.
-        let most = if is_constant { options.part_size.next_multiple_of(words) } else { size.max(1) };
-        for rows in part.chunks_mut(most) {
-            let count = rows.len() / words;
-            tasks.push(Task { start, rows, is_constant });
-            start += count;
-        }
-    }
-    tasks.retain(|task| task.start < wanted.end && task.start + task.rows.len() / words > wanted.start);
-    tasks.sort_by_key(|task| std::cmp::Reverse(task.rows.len()));
+    let mut pieces: Vec<&[i64]> = chunks.iter().flat_map(|chunk| chunk.pieces(options.part_size.next_multiple_of(words))).collect();
+    // If the table is in this order already, or in the opposite one, then so are the parts.
+    pieces.sort_unstable_by_key(|piece| piece.first().map(|word| *word as u64));
+    let (mut all, parts) = split(&pieces, order, options, shared.memory, threads, cancel)?;
+    drop(chunks);
 
+    let mut tasks: Vec<Task> = tasks(0, &mut all.numbers, words, parts).flat_map(|task| task.divide(options.part_size.next_multiple_of(words), words)).collect();
+    tasks.retain(|task| overlap(&wanted, task.start, task.rows.len() / words));
+    tasks.sort_by_key(|task| std::cmp::Reverse(task.rows.len()));
     let kernel = GroupKernel::new(&order.output);
     let threads = threads.min(tasks.len());
     let start = || Ok((Sorting::new(order, options, shared.memory), vec![]));
-    let done = in_parallel(threads, tasks.into_iter(), cancel, start, |(sorting, done), Task { start, rows, is_constant }| {
-        let wanted = wanted.start.saturating_sub(start)..(wanted.end - start).min(rows.len() / words);
-        let mut pass_on = |sorted: Sorted| {
-            done.push((start, output(shared, &kernel, sorted, words, wanted.clone())?));
+    let done = in_parallel(threads, tasks.into_iter(), cancel, start, |(sorting, done), task| {
+        sorting.run(task, &wanted, &mut |start, sorted| {
+            let wanted = wanted.start.saturating_sub(start)..wanted.end - start;
+            done.push((start, output(shared, &kernel, sorted, words, wanted)?));
             Ok(())
-        };
-        if is_constant && words <= 2 { pass_on(Sorted::Rows(rows)) } else { sorting.sort(rows, &mut pass_on) }
+        })
     })?;
     let mut done: Vec<(usize, Chunk)> = done.into_iter().flat_map(|(_, done)| done).collect();
     done.sort_unstable_by_key(|(start, _)| *start);
     Ok(done.into_iter().map(|(_, chunk)| chunk.numbers).collect())
 }
 
-/// Puts all rows into one chunk, in parts that can be sorted on their own. Also returns the size of each, and
+/// Makes a task for each part.
+fn tasks(mut start: usize, mut rest: &mut [i64], words: usize, parts: Vec<(usize, bool)>) -> impl Iterator<Item = Task<'_>> {
+    parts.into_iter().map(move |(size, is_constant)| {
+        let (rows, after) = std::mem::take(&mut rest).split_at_mut(size);
+        rest = after;
+        start += size / words;
+        Task { start: start - size / words, rows, is_constant }
+    })
+}
+
+impl<'r> Task<'r> {
+    /// If the order of the rows doesn't matter, several threads can take some of them.
+    fn divide(self, most: usize, words: usize) -> impl Iterator<Item = Task<'r>> {
+        let Task { start, rows, is_constant } = self;
+        let most = if is_constant { most } else { rows.len().max(1) };
+        rows.chunks_mut(most).enumerate().map(move |(i, rows)| Task { start: start + i * most / words, rows, is_constant })
+    }
+}
+
+/// Moves all rows into one chunk, in parts that can be sorted on their own. Also returns the size of each, and
 /// whether all of its rows have the same key.
-fn split<'a>(shared: &Results<'a>, order: &Order, options: &SortOptions, chunks: Vec<Chunk<'a>>, threads: usize, cancel: &Cancel) -> Result<(Chunk<'a>, Vec<(usize, bool)>)> {
+fn split<'a>(
+    pieces: &[&[i64]],
+    order: &Order,
+    options: &SortOptions,
+    memory: &'a QueryMemory,
+    threads: usize,
+    cancel: &Cancel,
+) -> Result<(Chunk<'a>, Vec<(usize, bool)>)> {
     let words = order.words;
-    let numbers: usize = chunks.iter().map(|chunk| chunk.numbers.len()).sum();
-    let mut all = Chunk::new(numbers, shared.memory)?;
-    let mut pieces: Vec<&[i64]> = chunks.iter().flat_map(|chunk| chunk.pieces(options.part_size.next_multiple_of(words))).collect();
-    // If the table is in this order already, or in the opposite one, then so are the parts.
-    pieces.sort_unstable_by_key(|piece| piece[0] as u64);
+    let numbers: usize = pieces.iter().map(|piece| piece.len()).sum();
+    let mut all = Chunk::new(numbers, memory)?;
     if numbers <= options.part_size {
         pieces.iter().for_each(|piece| all.numbers.extend(*piece));
         return Ok((all, vec![(numbers, false)]));
     }
-    let splitters = Splitters::new(&pieces, words, numbers.div_ceil(options.part_size));
+    let splitters = Splitters::new(pieces, words, numbers.div_ceil(options.part_size));
     let assigned: Vec<Mutex<Option<Assigned>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
     in_parallel(threads, pieces.iter().zip(&assigned), cancel, || Ok(()), |(), (piece, assigned)| {
         *assigned.lock().unwrap() = Some(Assigned::new(piece, words, &splitters));
@@ -501,15 +538,16 @@ fn split<'a>(shared: &Results<'a>, order: &Order, options: &SortOptions, chunks:
     Ok((all, parts.collect()))
 }
 
-/// Turns some of the rows into rows of the result.
+/// Turns a range of the rows into rows of the result. It may end after them.
 fn output<'a>(shared: &Results<'a>, kernel: &GroupKernel, sorted: Sorted, words: usize, wanted: Range<usize>) -> Result<Chunk<'a>> {
     let width = shared.query.width;
-    let mut chunk = Chunk::new(wanted.len() * width, shared.memory)?;
     let (rows, size) = match sorted {
         Sorted::Rows(rows) => (rows, words),
         Sorted::Pairs(pairs) => (pairs, 2),
     };
-    for rows in rows[wanted.start * size..wanted.end * size].chunks(BATCH * size) {
+    let rows = &rows[wanted.start * size..rows.len().min(wanted.end.saturating_mul(size))];
+    let mut chunk = Chunk::new(rows.len() / size * width, shared.memory)?;
+    for rows in rows.chunks(BATCH * size) {
         let end = unsafe { chunk.numbers.as_mut_ptr().add(chunk.numbers.len()) };
         let mut state = GroupState { output: end, ..NO_STATE };
         check(unsafe { kernel.run(rows.as_ptr().cast(), rows.len() / size, &mut state) })?;

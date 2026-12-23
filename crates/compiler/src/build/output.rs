@@ -77,7 +77,7 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<Packing>, keep_bes
 }
 
 /// The largest rows that are moved when they are sorted. For others, it's a pointer to them.
-const MOST_WORDS_TO_MOVE: usize = 2;
+pub const MOST_WORDS_TO_MOVE: usize = 2;
 
 /// Adds the steps that append a row to the result, and returns where each column is in it.
 fn row(steps: &mut Steps, ending: &Ending, column: Columns, bounds: &dyn Fn(usize) -> Bounds) -> (Vec<OutputColumn>, usize) {

@@ -1,0 +1,9 @@
+[package]
+name = "compiler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+backend = { path = "../backend" }
+sqlparser = "0.64.0"
+thiserror = "2.0.21"

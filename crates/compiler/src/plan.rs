@@ -1,0 +1,103 @@
+//! What a query computes, with resolved columns and known types.
+
+/// Types of columns. All integers for now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColumnType {
+    Int32,
+    Int64,
+}
+
+impl ColumnType {
+    /// The size of a value in bytes.
+    pub fn width(self) -> usize {
+        match self {
+            ColumnType::Int32 => 4,
+            ColumnType::Int64 => 8,
+        }
+    }
+
+    pub fn min(self) -> i64 {
+        match self {
+            ColumnType::Int32 => i32::MIN as i64,
+            ColumnType::Int64 => i64::MIN,
+        }
+    }
+
+    pub fn max(self) -> i64 {
+        match self {
+            ColumnType::Int32 => i32::MAX as i64,
+            ColumnType::Int64 => i64::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    pub name: String,
+    pub ty: ColumnType,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Schema {
+    pub columns: Vec<Column>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Plan {
+    Scan { schema: Schema },
+    /// Keeps the rows for which the predicate is true, so neither false nor null.
+    Filter { input: Box<Plan>, predicate: Expr },
+    /// Without groups, so it always returns one row.
+    Aggregate { input: Box<Plan>, aggregates: Vec<Aggregate> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    /// By its number in the scanned table.
+    Column(usize),
+    Constant(i64),
+    /// Both sides have the same type.
+    Compare { op: Comparison, left: Box<Expr>, right: Box<Expr> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    pub fn holds(self, left: i64, right: i64) -> bool {
+        match self {
+            Comparison::Eq => left == right,
+            Comparison::Ne => left != right,
+            Comparison::Lt => left < right,
+            Comparison::Le => left <= right,
+            Comparison::Gt => left > right,
+            Comparison::Ge => left >= right,
+        }
+    }
+
+    /// The same comparison with its sides swapped.
+    pub fn swapped(self) -> Self {
+        match self {
+            Comparison::Lt => Comparison::Gt,
+            Comparison::Le => Comparison::Ge,
+            Comparison::Gt => Comparison::Lt,
+            Comparison::Ge => Comparison::Le,
+            same => same,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Aggregate {
+    CountRows,
+    /// The sum of a column, or null if there are no values.
+    Sum(usize),
+}

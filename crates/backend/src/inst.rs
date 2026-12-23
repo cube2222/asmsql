@@ -241,6 +241,9 @@ instructions! { cpu;
     stp_q(t: Q, u: Q, p: P, off: PairOffset16) -> ()
         "stp q{t}, q{u}, [x{p}, #{off}]" [0xad000000 | off << 15 | u << 10 | p << 5 | t] { cpu.store(p + off, t); cpu.store(p + off + 16, u) }
 
+    /// Loads one byte into all lanes.
+    ld1r_16b(p: P) -> (t: B16) "ld1r {{v{t}.16b}}, [x{p}]" [0x4d40c000 | p << 5 | t] { [cpu.load(p); 16] }
+
     // ---- Moving between registers ----
 
     mov_q(n: Q) -> (d: Q) "mov v{d}.16b, v{n}.16b" [0x4ea01c00 | n << 16 | n << 5 | d] { n }
@@ -271,6 +274,8 @@ instructions! { cpu;
         { from_fn(|i| a[i].wrapping_add(n[2 * i] as u64 + n[2 * i + 1] as u64)) }
     /// The sum of both lanes.
     addp_d(n: D2) -> (d: D) "addp d{d}, v{n}.2d" [0x5ef1b800 | n << 5 | d] { n[0].wrapping_add(n[1]) }
+    /// The sum of all lanes, which are unsigned.
+    uaddlv_4s(n: S4) -> (d: D) "uaddlv d{d}, v{n}.4s" [0x6eb03800 | n << 5 | d] { n.iter().map(|&n| n as u64).sum() }
     ushl_4s(n: S4, by: S4) -> (d: S4)
         "ushl v{d}.4s, v{n}.4s, v{by}.4s" [0x6ea04400 | by << 16 | n << 5 | d] { from_fn(|i| shift32(n[i], by[i])) }
     ushl_2d(n: D2, by: D2) -> (d: D2)
@@ -284,6 +289,9 @@ instructions! { cpu;
         "cmgt v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea03400 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] as i32 > m[i] as i32)) }
     cmge_4s(n: S4, m: S4) -> (d: S4)
         "cmge v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea03c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] as i32 >= m[i] as i32)) }
+    /// Whether the lanes have any set bits in common.
+    cmtst_4s(n: S4, m: S4) -> (d: S4)
+        "cmtst v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] & m[i] != 0)) }
     cmeq_2d(n: D2, m: D2) -> (d: D2)
         "cmeq v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] == m[i])) }
     cmgt_2d(n: D2, m: D2) -> (d: D2)

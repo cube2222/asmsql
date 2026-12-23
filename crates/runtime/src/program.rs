@@ -1,6 +1,7 @@
 //! The compiled code of a query, and the state of the threads that run it.
 
-use backend::{Kernel, Pool};
+use crate::kernels::compile;
+use backend::Kernel;
 use compiler::{ColumnBatch, Pipeline, PipelineFn, Plan};
 use std::sync::OnceLock;
 
@@ -15,14 +16,10 @@ pub struct Program {
     with_nulls: OnceLock<Kernel>,
 }
 
-fn compile(pipeline: &Pipeline, nulls: bool) -> Kernel {
-    Kernel::new(&pipeline.generate(nulls).allocate(Pool::ALL))
-}
-
 impl Program {
     pub fn new(plan: &Plan) -> Self {
         let pipeline = Pipeline::new(plan);
-        let without_nulls = compile(&pipeline, false);
+        let without_nulls = compile(|| pipeline.generate(false));
         Program { pipeline, without_nulls, with_nulls: OnceLock::new() }
     }
 
@@ -57,7 +54,7 @@ impl<'a> Worker<'a> {
         let nulls = columns.iter().any(|c| !c.valid.is_null());
         let kernel = if nulls {
             columns.iter_mut().filter(|c| c.valid.is_null()).for_each(|c| c.valid = ALL_VALID.as_ptr());
-            self.program.with_nulls.get_or_init(|| compile(&self.program.pipeline, true))
+            self.program.with_nulls.get_or_init(|| compile(|| self.program.pipeline.generate(true)))
         } else {
             &self.program.without_nulls
         };

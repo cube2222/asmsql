@@ -1,12 +1,46 @@
-//! Decode kernels, which all queries and threads share.
+//! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
-use backend::{Kernel, Pool};
+use backend::{Function, Kernel, Pool};
 use compiler::{DecodeFn, Decoder};
-use std::sync::OnceLock;
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+/// How many kernels were generated, and how long that took, added up over all threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Compiled {
+    pub kernels: usize,
+    pub time: Duration,
+}
+
+static KERNELS: AtomicUsize = AtomicUsize::new(0);
+static NANOSECONDS: AtomicU64 = AtomicU64::new(0);
+
+impl Compiled {
+    /// Since the process started.
+    pub fn so_far() -> Self {
+        Compiled { kernels: KERNELS.load(Relaxed), time: Duration::from_nanos(NANOSECONDS.load(Relaxed)) }
+    }
+
+    pub fn since(self, before: Self) -> Self {
+        Compiled { kernels: self.kernels - before.kernels, time: self.time - before.time }
+    }
+}
+
+pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
+    let start = Instant::now();
+    let kernel = Kernel::new(&generate().allocate(Pool::ALL));
+    KERNELS.fetch_add(1, Relaxed);
+    NANOSECONDS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    kernel
+}
 
 /// The kernel for a decoder. The first caller generates it.
 pub fn decode(decoder: Decoder) -> DecodeFn {
-    static KERNELS: [OnceLock<Kernel>; Decoder::COUNT] = [const { OnceLock::new() }; Decoder::COUNT];
-    let kernel = KERNELS[decoder.number()].get_or_init(|| Kernel::new(&decoder.generate().allocate(Pool::ALL)));
-    unsafe { kernel.function() }
+    static DECODERS: [OnceLock<Kernel>; Decoder::COUNT] = [const { OnceLock::new() }; Decoder::COUNT];
+    unsafe { DECODERS[decoder.number()].get_or_init(|| compile(|| decoder.generate())).function() }
 }

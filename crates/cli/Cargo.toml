@@ -1,0 +1,11 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sqlasm"
+path = "src/main.rs"
+
+[dependencies]
+runtime = { path = "../runtime" }

@@ -9,6 +9,7 @@ mod snappy;
 mod storage;
 
 pub use compiler::{Column, ColumnType, Schema};
+pub use kernels::Compiled;
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use schedule::Cancel;
@@ -16,7 +17,7 @@ pub use storage::{BoxFuture, LocalFile, Storage};
 
 use program::{Program, Worker};
 use schedule::{Budget, BufferPool, Fetched};
-use std::{collections::HashMap, io, ops::Range, path::Path, sync::Arc};
+use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -35,10 +36,13 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct QueryResult {
     pub names: Vec<String>,
     pub rows: Vec<Vec<Option<i64>>>,
+    /// The kernels that had to be generated. If several queries run at once, it can include some of
+    /// the others'.
+    pub compiled: Compiled,
 }
 
 pub enum Table {
@@ -94,7 +98,7 @@ const START_MEMORY: usize = 32 << 20;
 pub struct Engine {
     options: Options,
     io: tokio::runtime::Runtime,
-    tables: HashMap<String, Table>,
+    tables: HashMap<String, Arc<Table>>,
     buffers: Arc<BufferPool>,
 }
 
@@ -108,7 +112,7 @@ impl Engine {
     }
 
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
-        self.tables.insert(name.into(), table.into());
+        self.tables.insert(name.into(), Arc::new(table.into()));
     }
 
     /// Opens local Parquet files as a single table.
@@ -126,16 +130,33 @@ impl Engine {
 
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
+        let before = Compiled::so_far();
         let mut table = None;
         let query = compiler::parse(sql, |name| {
-            let found = self.tables.get(name).ok_or_else(|| Error::UnknownTable(name.into()))?;
-            table = Some(found);
-            Ok::<_, Error>(found.schema())
+            let table = table.insert(self.table(name)?);
+            Ok::<_, Error>(table.schema())
         })?;
         let table = table.expect("the query has a table");
         let program = Program::new(&query.plan);
-        let totals = self.run(&program, table, cancel)?;
-        Ok(QueryResult { names: query.names, rows: vec![program.finish(&totals)?] })
+        let totals = self.run(&program, &table, cancel)?;
+        let rows = vec![program.finish(&totals)?];
+        Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before) })
+    }
+
+    /// A table that was added, or the Parquet files that a pattern such as `hits_*.parquet` matches.
+    fn table(&self, name: &str) -> Result<Arc<Table>> {
+        if let Some(table) = self.tables.get(name) {
+            return Ok(table.clone());
+        }
+        let unknown = || Error::UnknownTable(name.into());
+        if !name.ends_with(".parquet") {
+            return Err(unknown());
+        }
+        let paths: Vec<PathBuf> = glob::glob(name).map_err(|_| unknown())?.flatten().collect();
+        if paths.is_empty() {
+            return Err(unknown());
+        }
+        Ok(Arc::new(self.open(&paths)?.into()))
     }
 
     /// Runs a program over a whole table, and returns the added up states of all workers.

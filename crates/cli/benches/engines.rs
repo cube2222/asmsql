@@ -1,9 +1,9 @@
 //! Compares the engine with DuckDB and DataFusion, on different kinds of data:
 //!
 //! ```sh
-//! cargo bench -p cli            # a few queries of different kinds, takes about 15 seconds
+//! cargo bench -p cli            # a few queries of different kinds, takes about 20 seconds
 //! cargo bench -p cli -- tpch    # only queries whose name contains "tpch"
-//! cargo bench -p cli -- all     # everything, takes more than a minute
+//! cargo bench -p cli -- all     # everything, takes several minutes
 //! ```
 //!
 //! It needs the data and tools described in `poc/README.md`, and makes its own synthetic files the
@@ -29,7 +29,7 @@ const RUNS: usize = 9;
 const WARMUP: f64 = 0.1;
 
 /// The queries that run by default.
-const QUICK: [&str; 8] = [
+const QUICK: [&str; 10] = [
     "ints, plain, 2 aggregates",
     "ints, delta, 5 aggregates",
     "skewed, duckdb_v1",
@@ -38,6 +38,8 @@ const QUICK: [&str; 8] = [
     "narrow, l_orderkey, pyarrow",
     "tpch lineitem, duckdb",
     "clickbench, sums",
+    "group, many, plain",
+    "group, l_orderkey, pyarrow",
 ];
 
 struct Query {
@@ -47,9 +49,10 @@ struct Query {
     source: Source,
 }
 
+#[derive(Clone)]
 enum Source {
-    /// The table `ints`, in each engine's own format in memory.
-    Memory,
+    /// A table in each engine's own format in memory: `ints`, or `keys` with keys to group by.
+    Memory(&'static str),
     Files(PathBuf),
 }
 
@@ -96,7 +99,7 @@ fn queries() -> Vec<Query> {
     let five = "SELECT sum(v), sum(b), sum(k), sum(a), count(*) FROM {} WHERE a < 500000";
     let mut queries = vec![];
     for (name, sql) in [("2 aggregates", filter), ("5 aggregates", five)] {
-        queries.push(query(format!("ints, memory, {name}"), sql, Source::Memory));
+        queries.push(query(format!("ints, memory, {name}"), sql, Source::Memory("ints")));
         for encoding in ["plain", "delta"] {
             let file = data().join(format!("ints_{encoding}.parquet"));
             queries.push(query(format!("ints, {encoding}, {name}"), sql, Source::Files(file)));
@@ -132,7 +135,44 @@ fn queries() -> Vec<Query> {
     ] {
         queries.push(query(format!("clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet"))));
     }
+    grouping_queries(&mut queries);
     queries
+}
+
+/// `HAVING` only leaves a few groups, so that this doesn't measure how fast they are printed.
+fn grouping_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source| queries.push(Query { name: format!("group, {name}"), sql: sql.into(), source });
+    for (name, key) in [("few", "low"), ("many", "high"), ("one hot", "hot"), ("distinct", "uniq")] {
+        let sql = format!("SELECT {key}, sum(v), count(*) FROM {{}} GROUP BY {key} HAVING sum(v) < 100");
+        add(&format!("{name}, memory"), &sql, Source::Memory("keys"));
+        add(&format!("{name}, plain"), &sql, Source::Files(data().join("keys.parquet")));
+    }
+    let many = "SELECT k, sum(v), count(*) FROM {} GROUP BY k HAVING sum(v) < 100";
+    add("many, delta", many, Source::Files(data().join("ints_delta.parquet")));
+    let filtered = "SELECT k, sum(v), count(*) FROM {} WHERE a < 100000 GROUP BY k HAVING sum(v) < 100";
+    add("many, delta, 10% pass", filtered, Source::Files(data().join("ints_delta.parquet")));
+    for (name, sql) in [
+        ("nulls in keys and values", "SELECT some_nulls, sum(mostly_nulls), count(*) FROM {} GROUP BY some_nulls HAVING count(*) > 12"),
+        ("sums that need 128 bits", "SELECT skewed, sum(wide), count(*) FROM {} GROUP BY skewed HAVING count(*) > 150"),
+        ("two keys", "SELECT repeated, skewed, count(*) FROM {} GROUP BY repeated, skewed HAVING count(*) > 100"),
+        ("sorted", "SELECT sorted, count(*) FROM {} GROUP BY sorted HAVING count(*) > 1"),
+    ] {
+        add(name, sql, Source::Files(synthetic("duckdb_v2")));
+    }
+    for writer in ["duckdb", "pyarrow"] {
+        let file = || Source::Files(data().join(format!("tpch/lineitem_{writer}.parquet")));
+        let sql = "SELECT l_orderkey, sum(l_linenumber), count(*) FROM {} GROUP BY l_orderkey HAVING sum(l_suppkey) > 60000";
+        add(&format!("l_orderkey, {writer}"), sql, file());
+        let sql = "SELECT l_suppkey, l_linenumber, count(*) FROM {} GROUP BY l_suppkey, l_linenumber HAVING count(*) > 190";
+        add(&format!("two keys, {writer}"), sql, file());
+    }
+    for (name, sql) in [
+        ("RegionID", "SELECT \"RegionID\", sum(\"AdvEngineID\"), count(*), sum(\"ResolutionWidth\") FROM {} GROUP BY \"RegionID\" HAVING count(*) > 100000"),
+        ("UserID", "SELECT \"UserID\", count(*) FROM {} GROUP BY \"UserID\" HAVING count(*) > 5000"),
+        ("WatchID, ClientIP", "SELECT \"WatchID\", \"ClientIP\", count(*), sum(\"IsRefresh\") FROM {} GROUP BY \"WatchID\", \"ClientIP\" HAVING count(*) > 1"),
+    ] {
+        add(&format!("clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet")));
+    }
 }
 
 /// Milliseconds.
@@ -183,7 +223,7 @@ fn milliseconds(output: &str, prefix: &str) -> Vec<f64> {
 
 fn time_duckdb(query: &Query, warmups: usize) -> Times {
     let (database, table) = match &query.source {
-        Source::Memory => (Some(data().join("ints.db")), "ints".into()),
+        Source::Memory(table) => (Some(data().join("ints.db")), table.to_string()),
         Source::Files(path) => (None, format!("'{}'", path.display())),
     };
     let sql = query.sql.replace("{}", &table);
@@ -194,7 +234,10 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
 
 fn time_datafusion(query: &Query, warmups: usize) -> Times {
     let (setup, table) = match &query.source {
-        Source::Memory => (format!("CREATE TABLE ints AS SELECT * FROM '{}/ints_plain.parquet';\n", data().display()), "ints".into()),
+        Source::Memory(table) => {
+            let file = if *table == "ints" { "ints_plain" } else { "keys" };
+            (format!("CREATE TABLE {table} AS SELECT * FROM '{}/{file}.parquet';\n", data().display()), table.to_string())
+        }
         Source::Files(path) => (String::new(), format!("'{}'", path.display())),
     };
     let queries = format!("{};\n", query.sql.replace("{}", &table)).repeat(warmups + RUNS);
@@ -208,7 +251,7 @@ fn time_datafusion(query: &Query, warmups: usize) -> Times {
 /// Also returns how many runs were for warming up.
 fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let table = match &query.source {
-        Source::Memory => "ints".into(),
+        Source::Memory(table) => table.to_string(),
         Source::Files(path) => format!("'{}'", path.display()),
     };
     let sql = query.sql.replace("{}", &table);
@@ -234,17 +277,24 @@ fn compiling(query: &Query) -> String {
     text.split(',').next().unwrap().replace(" kernels", "")
 }
 
-/// The table `ints` as arrays.
-fn ints() -> MemoryTable {
+/// The tables `ints` and `keys` as arrays.
+fn memory_tables() -> [(&'static str, MemoryTable); 2] {
     let output = duckdb(Some(&data().join("ints.db")), ".mode csv\n.headers off\nSELECT a, b, v, k FROM ints;\n");
     let mut columns = [(); 4].map(|_| Vec::with_capacity(20_000_000));
     for line in output.lines() {
         columns.iter_mut().zip(line.split(',')).for_each(|(column, cell)| column.push(cell.parse::<i64>().unwrap()));
     }
     let [a, b, v, k] = columns;
-    let int32 = |values: Vec<i64>| MemoryColumn::int32(&values.into_iter().map(|v| v as i32).collect::<Vec<_>>());
-    let columns = [("a", int32(a)), ("b", int32(b)), ("v", MemoryColumn::int64(&v)), ("k", int32(k))];
-    MemoryTable::new(columns.into_iter().map(|(name, column)| (name.into(), column)).collect())
+    let int32 = |name: &str, values: &[i64]| (name.to_string(), MemoryColumn::int32(&values.iter().map(|v| *v as i32).collect::<Vec<_>>()));
+    let values = || ("v".to_string(), MemoryColumn::int64(&v));
+    // The same as in `poc/gen_data.sh`.
+    let low: Vec<i64> = k.iter().map(|k| k % 1000).collect();
+    let hot: Vec<i64> = k.iter().zip(&v).map(|(k, v)| if v % 2 == 0 { 7 } else { *k }).collect();
+    let uniq: Vec<i64> = (0..k.len()).map(|i| (i * 48271 % k.len()) as i64).collect();
+    [
+        ("ints", MemoryTable::new(vec![int32("a", &a), int32("b", &b), values(), int32("k", &k)])),
+        ("keys", MemoryTable::new(vec![int32("low", &low), int32("high", &k), int32("hot", &hot), int32("uniq", &uniq), values()])),
+    ]
 }
 
 fn main() {
@@ -256,15 +306,11 @@ fn main() {
     };
     let mut queries: Vec<Query> = queries().into_iter().filter(|q| wanted(&q.name)).collect();
     if let Some(Query { name, sql, source }) = queries.first() {
-        let source = match source {
-            Source::Memory => Source::Memory,
-            Source::Files(path) => Source::Files(path.clone()),
-        };
-        queries.push(Query { name: format!("{name}, again"), sql: sql.clone(), source });
+        queries.push(Query { name: format!("{name}, again"), sql: sql.clone(), source: source.clone() });
     }
     let mut engine = Engine::new(Options::default());
-    if queries.iter().any(|q| matches!(q.source, Source::Memory)) {
-        engine.add("ints", ints());
+    if queries.iter().any(|q| matches!(q.source, Source::Memory(_))) {
+        memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));
     }
     println!("Best (median) of {RUNS} runs, in ms.\n");
     println!("| Query | DuckDB | DataFusion | Ours | Faster than the better one | Kernels |\n|---|---|---|---|---|---|");

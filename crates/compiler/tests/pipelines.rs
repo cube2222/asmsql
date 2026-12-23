@@ -371,3 +371,27 @@ fn groups() {
     println!("{tested} queries, {overflows} with sums that don't fit");
     assert!(tested > 2000 && overflows > 200);
 }
+
+/// Numbers only take 32 bits, and sums a single number, if the table's statistics prove that it's enough.
+#[test]
+fn layouts() {
+    let types = |rows, max, sql: &str| {
+        let column = |name: &str, nullable, max: i64| Column { min: -max, max, ..Column::new(name, ColumnType::Int64, nullable) };
+        let columns = vec![column("k", false, i64::MAX), column("n", true, max), column("v", false, max)];
+        let query = parse(sql, |_| Ok::<_, Error>(Schema { rows, columns, unsupported: vec![] })).unwrap();
+        let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
+        let Kind::Groups(grouping) = pipelines.kind else { panic!() };
+        let layout = grouping.merge.layout;
+        Ok::<_, Error>((layout.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), layout.size))
+    };
+    use FieldType::{Int64, Unsigned32};
+    let sql = "SELECT k, sum(v), count(*) FROM t GROUP BY k";
+    let (few, many) = (u32::MAX as usize, 1 << 32);
+    assert_eq!(types(few, 1 << 31, sql).unwrap(), (vec![Int64, Int64, Unsigned32], 24));
+    assert_eq!(types(few, (1 << 31) + 1, sql).unwrap(), (vec![Int64, Int64, Int64, Unsigned32], 32));
+    assert_eq!(types(many, (1 << 31) - 1, sql).unwrap(), (vec![Int64, Int64, Int64], 24));
+    assert!(matches!(types(many, 1 << 31, sql), Err(Error::Unsupported(_))));
+    // A tag is needed for keys that can be null, and to tell whether a slot is taken.
+    assert_eq!(types(few, 1, "SELECT n, count(*) FROM t GROUP BY n").unwrap(), (vec![Unsigned32, Int64, Unsigned32], 16));
+    assert_eq!(types(few, 1, "SELECT k, sum(n) FROM t GROUP BY k").unwrap(), (vec![Unsigned32, Int64, Unsigned32, Int64], 24));
+}

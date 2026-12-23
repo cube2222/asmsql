@@ -14,16 +14,18 @@ pub fn engine() -> Engine {
 
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.
 pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
-    let groups = |strategy, table_size, hash_mask| GroupOptions { strategy, table_size, hash_mask };
-    let all = u32::MAX;
+    let groups = |strategy, merge_size, hash_mask| GroupOptions { strategy, table_size: 0, merge_size, hash_mask };
+    let (all, large) = (u32::MAX, usize::MAX);
     let options = [
         ("default", GroupOptions::default()),
-        ("tiny tables", groups(Strategy::Adaptive, 0, all)),
-        ("tiny tables, never direct", groups(Strategy::Aggregate, 0, all)),
-        ("always direct", groups(Strategy::Partition, 0, all)),
-        // Only 4 partitions, each with 64 different slots at most.
-        ("bad hashes", groups(Strategy::Adaptive, 0, 0xc0fc_0000)),
-        ("bad hashes, always direct", groups(Strategy::Partition, 0, 0xc0fc_0000)),
+        ("tiny tables", groups(Strategy::Adaptive, large, all)),
+        ("tiny tables, never direct, always split", groups(Strategy::Aggregate, 1, all)),
+        ("always direct, always split", groups(Strategy::Partition, 1, all)),
+        // Only 4 partitions, so they often turn out to be too large.
+        ("large partitions", groups(Strategy::Partition, 1 << 17, 0xc0ff_ffff)),
+        // Also at most 64 different slots in each.
+        ("bad hashes", groups(Strategy::Adaptive, large, 0xc0fc_0000)),
+        ("bad hashes, always direct", groups(Strategy::Partition, large, 0xc0fc_0000)),
     ];
     let engine = |groups| Engine::new(Options { threads: 3, groups, ..Default::default() });
     options.into_iter().map(|(name, options)| (name, engine(options))).collect()

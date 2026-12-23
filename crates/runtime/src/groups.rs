@@ -2,7 +2,7 @@
 //!
 //! 1. Each thread groups its rows in a small hash table. When that's full, its groups move to
 //!    partitions, which are chosen by the first bits of the key's hash. If few of the rows shared a
-//!    group, the thread doesn't use its table anymore, and sends its rows straight to the partitions.
+//!    group, the thread sends the next ones straight to the partitions, and then tries the table again.
 //! 2. Once all rows are read, each partition is merged by one thread. No other partition has groups
 //!    with the same keys. Groups that are still in the threads' tables are merged from there. If a
 //!    partition has too many groups for the cache, it's split into smaller ones first.
@@ -33,6 +33,9 @@ pub struct GroupOptions {
     pub strategy: Strategy,
     /// The largest size of a thread's table, in bytes.
     pub table_size: usize,
+    /// Partitions are split if merging them takes a larger table than this, in bytes, so that they stay
+    /// in the cache.
+    pub merge_size: usize,
     /// Which bits of the hashes to use.
     pub hash_mask: u32,
 }
@@ -49,7 +52,7 @@ pub enum Strategy {
 
 impl Default for GroupOptions {
     fn default() -> Self {
-        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, hash_mask: u32::MAX }
+        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, hash_mask: u32::MAX }
     }
 }
 
@@ -57,13 +60,13 @@ impl Default for GroupOptions {
 const PARTITION_BITS: usize = 8;
 /// With at least this many groups per 100 rows in a full table, it isn't worth having.
 const FEW_SHARED: usize = 70;
+/// How many rows then go straight to the partitions, per row that was in the table. Rows that come later
+/// can be different.
+const TRY_AGAIN: usize = 32;
 /// A thread's table starts with this many slots, and has at least as many.
 const START_SLOTS: usize = 4 * BATCH;
 /// How many groups a partition should have at least, if there's a choice.
 const SMALL_PARTITION: usize = 4096;
-/// Partitions are split if merging them takes a larger table than this, in bytes, so that they stay in
-/// the cache.
-const CACHED: usize = 1 << 19;
 /// The most bits for choosing a partition, including the first ones. There can't be more partitions than a
 /// thread's table has slots.
 const MAX_BITS: usize = START_SLOTS.ilog2() as usize;
@@ -378,8 +381,8 @@ pub struct Worker<'a> {
     shared: &'a Groups<'a>,
     table: Table<'a>,
     partitions: Option<Partitions<'a>>,
-    /// Rows go straight to the partitions.
-    direct: bool,
+    /// How many of the next rows go straight to the partitions.
+    direct: usize,
     /// How many rows are in the table's groups.
     rows: usize,
     /// For passing rows from one loop to the next.
@@ -390,18 +393,20 @@ pub struct Worker<'a> {
 impl<'a> Worker<'a> {
     pub fn new(shared: &'a Groups<'a>) -> Result<Self> {
         let table = shared.table(START_SLOTS)?;
-        let direct = shared.options.groups.strategy == Strategy::Partition;
+        let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let buffer = || vec![0; BATCH + 8];
         Ok(Worker { shared, table, partitions: None, direct, rows: 0, hashes: buffer(), numbers: buffer() })
     }
 
-    /// Makes room in the table, or decides not to use it anymore.
+    /// Makes room in the table, or decides not to use it for a while.
     fn full(&mut self) -> Result<()> {
         let options = &self.shared.options.groups;
         if self.table.bytes() * 2 <= options.table_size {
             return self.shared.grow(&mut self.table, Part::ALL);
         }
-        self.direct = options.strategy == Strategy::Adaptive && self.table.used * 100 >= self.rows * FEW_SHARED;
+        if options.strategy == Strategy::Adaptive && self.table.used * 100 >= self.rows * FEW_SHARED {
+            self.direct = self.rows * TRY_AGAIN;
+        }
         let Worker { shared, table, .. } = self;
         let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
         unsafe { shared.partition(table.pointer(0), table.slots, partitions)? };
@@ -413,11 +418,12 @@ impl<'a> Worker<'a> {
 
 impl Sink for Worker<'_> {
     unsafe fn batch(&mut self, columns: &mut [ColumnBatch], rows: usize) -> Result<()> {
-        while !self.direct && !self.table.has_room(rows) {
+        while self.direct == 0 && !self.table.has_room(rows) {
             self.full()?;
         }
         let Worker { shared, table, .. } = self;
-        let (kernel, mut state) = if self.direct {
+        let direct = self.direct > 0;
+        let (kernel, mut state) = if direct {
             let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
             partitions.make_room(rows, shared.layout().size, &shared.memory)?;
             (&shared.partition_rows, partitions.state())
@@ -429,7 +435,9 @@ impl Sink for Worker<'_> {
         (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
         let status = unsafe { kernel.run(columns, rows, &raw mut state) };
         assert_eq!(status, DONE);
-        if !self.direct {
+        if direct {
+            self.direct = self.direct.saturating_sub(state.buffered as usize);
+        } else {
             table.used = state.used as usize;
             self.rows += state.buffered as usize;
         }
@@ -441,8 +449,9 @@ impl Sink for Worker<'_> {
 struct Merger<'a> {
     shared: &'a Groups<'a>,
     table: Table<'a>,
-    /// How many different groups there were per group in the last partition, as an estimate for the next.
-    distinct: f64,
+    /// About how many different groups there are in total, going by the last part. Hashes spread them
+    /// evenly, while a single group can have most of the rows.
+    groups: usize,
     /// For splitting a part. Kept for the next one, because new memory is expensive.
     split: Partitions<'a>,
     output: Vec<i64>,
@@ -452,21 +461,18 @@ struct Merger<'a> {
 impl<'a> Merger<'a> {
     /// Merges a part, whose groups are in the chunks and in the threads' tables.
     fn run(&mut self, part: Part, chunks: Vec<Chunk<'a>>, tables: &[Table]) -> Result<()> {
-        let (shared, size) = (self.shared, self.shared.layout().size);
-        let in_chunks = chunks.iter().map(|c| c.used / size).sum::<usize>();
-        let in_tables = tables.iter().map(|t| t.used).sum::<usize>() >> part.bits;
-        let expected = |distinct: f64| (in_chunks as f64 * distinct) as usize + in_tables;
-
-        // The estimate can be wrong, so this may turn out to be too much for the cache only while merging.
-        let fits = |groups: usize| groups * 2 * size <= CACHED;
-        let can_split = part.bits < MAX_BITS && in_chunks > 0;
-        if !can_split || fits(expected(self.distinct)) {
-            let limit = if can_split { CACHED } else { usize::MAX };
-            if self.merge(part, &chunks, tables, expected(self.distinct), limit)? {
-                return self.finish(in_chunks + in_tables);
-            }
+        // The estimate can be wrong, so it may only turn out while merging that this is too much for the
+        // cache.
+        let limit = self.shared.options.groups.merge_size;
+        let table_size = |expected: usize| expected * 2 * self.table.layout.size;
+        let can_split = part.bits < MAX_BITS && !chunks.is_empty();
+        let tries = !can_split || table_size(self.expected(part, &chunks, tables)) <= limit;
+        if tries && self.merge(part, &chunks, tables, if can_split { limit } else { usize::MAX })? {
+            return self.finish(part);
         }
-        let parts = (expected(self.distinct) * 2 * size).div_ceil(CACHED);
+
+        let (shared, size) = (self.shared, self.table.layout.size);
+        let parts = (self.expected(part, &chunks, tables) * 2 * size).div_ceil(limit);
         let bits = (parts.next_power_of_two().ilog2() as usize).clamp(1, MAX_BITS - part.bits);
         if (self.split.skip, self.split.bits) != (part.bits, bits) {
             self.split = Partitions::new(part.bits, bits);
@@ -476,31 +482,38 @@ impl<'a> Merger<'a> {
         }
         self.split.finish();
         for number in 0..1 << bits {
-            let chunks = std::mem::take(&mut self.split.chunks[number]);
-            let in_part = chunks.iter().map(|c| c.used / size).sum::<usize>() + (in_tables >> bits);
-            self.merge(part.split(bits, number), &chunks, tables, (in_part as f64 * self.distinct) as usize, usize::MAX)?;
-            self.finish(in_part)?;
+            let (part, chunks) = (part.split(bits, number), std::mem::take(&mut self.split.chunks[number]));
+            self.merge(part, &chunks, tables, usize::MAX)?;
+            self.finish(part)?;
             self.split.chunks[number] = chunks;
         }
         self.split.clear();
         Ok(())
     }
 
+    /// About how many different groups a part has.
+    fn expected(&self, part: Part, chunks: &[Chunk], tables: &[Table]) -> usize {
+        let in_chunks = chunks.iter().map(|c| c.used / self.table.layout.size).sum::<usize>();
+        let in_tables = tables.iter().map(|t| t.used).sum::<usize>() >> part.bits;
+        in_chunks.min(self.groups >> part.bits) + in_tables
+    }
+
     /// Fills the table with the groups of a part, and returns whether they fit in one with at most `limit`
-    /// bytes. `expected` is how many groups there could be.
-    fn merge(&mut self, part: Part, chunks: &[Chunk], tables: &[Table], expected: usize, limit: usize) -> Result<bool> {
-        self.start_table(expected)?;
+    /// bytes.
+    fn merge(&mut self, part: Part, chunks: &[Chunk], tables: &[Table], limit: usize) -> Result<bool> {
+        self.start_table(self.expected(part, chunks, tables))?;
         let size = self.table.layout.size;
         let ranges = tables.iter().flat_map(|table| table.part(part).map(|range| (table, range)));
         let from_tables = ranges.filter(|(_, range)| !range.is_empty()).map(|(table, range)| (table.pointer(range.start), range.len()));
         let from_chunks = chunks.iter().map(|chunk| (chunk.memory.as_ptr().cast(), chunk.used / size));
-        let mut merged = 0;
+        let (all, mut merged) = (chunks.iter().map(|chunk| chunk.used / size).sum::<usize>(), 0);
         for (groups, count) in from_tables.chain(from_chunks) {
             for start in (0..count).step_by(BATCH) {
                 let count = BATCH.min(count - start);
                 while !self.table.has_room(count) {
                     if self.table.slots * 2 * size > limit {
-                        self.distinct = self.table.used as f64 / merged as f64;
+                        // As if the rest had as many different ones.
+                        self.groups = (self.table.used * all.div_ceil(merged)) << part.bits;
                         return Ok(false);
                     }
                     self.shared.grow(&mut self.table, part)?;
@@ -524,9 +537,9 @@ impl<'a> Merger<'a> {
         Ok(())
     }
 
-    /// Turns the merged groups into rows of the result. `before` is how many it were before merging.
-    fn finish(&mut self, before: usize) -> Result<()> {
-        self.distinct = self.table.used as f64 / before.max(1) as f64;
+    /// Turns the merged groups of a part into rows of the result.
+    fn finish(&mut self, part: Part) -> Result<()> {
+        self.groups = self.table.used << part.bits;
         self.output.clear();
         self.output.reserve(self.table.used * self.shared.query.cells);
         let output = self.output.as_mut_ptr();
@@ -560,12 +573,13 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
     let groups = tables.iter().map(|t| t.used).sum::<usize>();
     let bits = if partitioned { PARTITION_BITS } else { (groups / SMALL_PARTITION + 1).ilog2().min(PARTITION_BITS as u32) as usize };
     let (sender, ready) = crossbeam_channel::unbounded();
-    for (number, chunks) in chunks.into_iter().enumerate().take(1 << bits) {
-        sender.send(Ok((Part { number, bits }, chunks))).expect("the queue is open");
-    }
+    let mut parts: Vec<_> = chunks.into_iter().take(1 << bits).enumerate().map(|(number, chunks)| (Part { number, bits }, chunks)).collect();
+    // The largest ones first, so that all threads finish at about the same time.
+    parts.sort_by_key(|(_, chunks)| std::cmp::Reverse(chunks.iter().map(|chunk| chunk.used).sum::<usize>()));
+    parts.into_iter().for_each(|part| sender.send(Ok(part)).expect("the queue is open"));
     drop(sender);
 
-    let start = || Ok(Merger { shared, table: shared.table(1)?, distinct: 0.0, split: Partitions::new(0, 0), output: vec![], parts: vec![] });
+    let start = || Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), output: vec![], parts: vec![] });
     let threads = shared.options.threads.min(1 << bits);
     let mergers = run_workers(threads, ready, cancel, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
     let parts = mergers.into_iter().flat_map(|m| m.parts).map(|(part, _)| part).collect();

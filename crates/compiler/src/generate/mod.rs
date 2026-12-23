@@ -84,11 +84,11 @@ impl Pipeline {
                 Input::Buffer { .. } | Input::Groups => rows::generate(&mut f, self, l, nulls, parameters, overflow),
             }
         }
-        for (label, status) in [(None, DONE), (Some(overflow), SUM_OVERFLOW)] {
-            label.map(|label| f.place(label));
-            let status = f.mov_x_imm(status as usize);
-            f.ret(status);
-        }
+        let done = f.mov_x_imm(DONE as usize);
+        f.ret(done);
+        f.place(overflow);
+        let failed = f.mov_x_imm(SUM_OVERFLOW as usize);
+        f.ret(failed);
         f.finish()
     }
 }

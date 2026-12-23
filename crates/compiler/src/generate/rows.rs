@@ -14,6 +14,12 @@ struct Scalar {
     present: Option<Val<X>>,
 }
 
+struct Column {
+    ty: ColumnType,
+    values: Var<P>,
+    valid: Option<Var<P>>,
+}
+
 /// Which row the loop is at.
 enum Position {
     /// The number of a row in the batch, and where its hash is in the buffer.
@@ -57,8 +63,8 @@ struct Generator<'a> {
     steps: &'a [Step],
     layout: &'a Layout,
     state: Var<P>,
-    /// The ones that this loop reads, by number: the type, the values, and the bitmap.
-    columns: BTreeMap<usize, (ColumnType, Var<P>, Option<Var<P>>)>,
+    /// The ones that this loop reads, by number.
+    columns: BTreeMap<usize, Column>,
     position: Position,
     table: Option<Table>,
     search: Option<Search>,
@@ -92,7 +98,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         if let Step::Column { column: number, .. } = *step {
             let column = &pipeline.columns[number];
             let (values, valid) = column_pointers(f, input, number, column, nulls);
-            columns.insert(number, (column.ty, values, valid));
+            columns.insert(number, Column { ty: column.ty, values, valid });
         }
     }
     let table = uses(|s| matches!(s, Step::FindGroup { .. })).then(|| Table {
@@ -321,7 +327,7 @@ impl Generator<'_> {
 
     fn column(&mut self, column: usize) -> Scalar {
         let Position::Batch { row, .. } = self.position else { unreachable!("groups have no columns") };
-        let (ty, values, valid) = self.columns[&column];
+        let Column { ty, values, valid } = self.columns[&column];
         let f = &mut *self.f;
         let number = match ty {
             ColumnType::Int32 => f.ldrsw_at(values, row),

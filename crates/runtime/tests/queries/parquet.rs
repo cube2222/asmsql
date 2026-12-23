@@ -100,3 +100,24 @@ fn files_that_differ() {
         assert!(error.to_string().contains("column `b`"), "{error}");
     }
 }
+
+/// What the footer proves about the values has to hold for all row groups, not only the first ones.
+#[test]
+fn statistics_of_all_row_groups() {
+    let directory = Directory::new("parquet-test-statistics");
+    let file = directory.0.join("t.parquet");
+    let run = |value: &str, sql: &str| {
+        let select = format!("SELECT range % 2 AS k, CASE WHEN range < 5000 THEN 1 ELSE {value} END::BIGINT AS v FROM range(10000)");
+        duckdb(&format!("COPY ({select}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", file.display()));
+        let mut engine = engine();
+        engine.add("t", engine.open(&[&file]).unwrap());
+        engine.query(sql).map(|result| rows(&result))
+    };
+    let sum = "SELECT k, sum(v), count(*) FROM t GROUP BY k";
+    for value in ["9000000000000000000", "-9000000000000000000"] {
+        let error = run(value, sum).unwrap_err();
+        assert!(matches!(error, runtime::Error::Compiler(compiler::Error::SumOverflow)), "{error}");
+    }
+    assert_eq!(run("NULL", sum).unwrap(), [[Some(0), Some(2500), Some(5000)], [Some(1), Some(2500), Some(5000)]]);
+    assert_eq!(run("NULL", "SELECT v, count(*) FROM t GROUP BY v").unwrap(), [[None, Some(5000)], [Some(1), Some(5000)]]);
+}

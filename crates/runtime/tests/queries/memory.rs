@@ -113,6 +113,25 @@ fn sums_of_groups_that_overflow() {
     }
 }
 
+/// First only new groups, then a single one, and then new ones again.
+#[test]
+fn groups_that_change_along_the_way() {
+    let keys: Vec<i64> = (0..900_000).map(|i| if (300_000..600_000).contains(&i) { 7 } else { i }).collect();
+    let values: Vec<i64> = keys.iter().map(|k| k * 3).collect();
+    for (name, mut engine) in grouping_engines() {
+        if name.starts_with("bad") || name.starts_with("large") {
+            continue;
+        }
+        engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&keys)), ("v".into(), MemoryColumn::int64(&values))]));
+        let rows = rows(&engine.query("SELECT k, sum(v), count(*) FROM t GROUP BY k").unwrap());
+        assert_eq!(rows.len(), 600_000, "{name}");
+        for row in rows {
+            let (k, count) = (row[0].unwrap(), if row[0] == Some(7) { 300_001 } else { 1 });
+            assert_eq!(row[1..], [Some(k * 3 * count), Some(count)], "{name}, group {k}");
+        }
+    }
+}
+
 #[test]
 fn groups_need_memory() {
     let columns = || vec![("k", MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))];

@@ -57,7 +57,7 @@ Not discussed yet:
 
 - which SQL parser to use, or whether to write one
 - how the code is organized into crates
-- whether to port parts of the compiler from the FNV project, which Claude recommends. It already has an IR with virtual registers, an interpreter, spilling and M4 latencies (see [lessons](research/20261223-fast-fnv-lessons.md))
+- what to borrow from the FNV project's compiler. Claude first recommended porting it, but after reading the code suggests only taking a few ideas and the measured latencies (see [lessons](research/20261223-fast-fnv-lessons.md))
 
 ## Loose ideas
 

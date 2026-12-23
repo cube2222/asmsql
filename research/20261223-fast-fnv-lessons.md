@@ -29,16 +29,28 @@ Source: `log.md`, stages 1, 3, 4, 5, 12, 13, 15 and 20
 
 ## What it already contains
 
-- **A small compiler (`mc/`) in Go:** an IR of ARM64 instructions over virtual registers with a builder, an interpreter for testing without assembling, register allocation with spilling, and an M4 latency model. This is close to what we [plan](20261223-compiling-queries.md#plan).
+- **A small compiler (`mc/`) in Go:** an IR of ARM64 instructions over virtual registers with a builder, an interpreter for testing without assembling, register allocation with spilling, and an M4 latency model. Values are either *variables*, which keep one register for the whole function, or *temporaries*, which are defined once and only live within one block.
 - **Interleaving:** it can record a piece of straight-line code and merge several of them, optionally within a register limit. It doesn't support branches inside such a piece.
 - **Measured M4 latencies and throughput,** in cycles: simple integer operations 1, `MUL` 3, `MADD` through its accumulator 1, most NEON operations 2, L1 loads 4-5. About 7.5 simple integer operations and 3.5-3.7 NEON operations per cycle.
 - **Machine-checked proofs** in Lean that several of the kernels compute the right hash.
 
 Source: `mc/`, `bench/`, `proof/`, `log.md` stages 1-3 and 23
 
+### Limits of its compiler
+
+It was built to generate a few hash kernels ahead of time, not to compile queries while they run:
+
+- It writes Go assembly as text, and leaves encoding to the Go assembler. There's no encoder and no JIT memory.
+- Adding an instruction means editing several places by hand: the opcode list, builder, emitter, interpreter, latency table and dead code elimination.
+- It only spills general purpose registers. Running out of vector registers is an error.
+- It has no vector compares, table lookups, widening multiplies or calls.
+- Its comments mention a list scheduler, but only the flag for it exists.
+
+Source: `mc/ir.go`, `emit.go`, `regalloc.go`, `spill.go`
+
 ## Loose ideas
 
 - **Look for serial chains first.** This kind of win needs work that is limited by dependencies, not by memory. Snappy is the best candidate: each element's position depends on the one before, and it's our biggest cost. Memory-limited loops, like the simple filter, can't gain this way.
 - **Interleave stages in generated loops.** Loop bodies without branches make this possible.
 - **Use the tuner approach for our kernels,** as evidence that [searching offline](20261223-compiling-queries.md#loose-ideas) can work.
-- **Reuse the design of `mc/`,** or port parts of it to Rust.
+- **Borrow from `mc/` rather than port it:** the split into variables and temporaries, interleaving within a register limit, and the measured latencies.

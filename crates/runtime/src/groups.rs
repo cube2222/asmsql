@@ -11,20 +11,15 @@
 
 use crate::{
     Error, Options, Result,
-    kernels::compile,
     result::Rows,
     schedule::{Cancel, run_workers},
-    sink::{BATCH, BatchKernel, Sink},
+    sink::{BATCH, BatchKernel, GroupKernel, NO_STATE, Sink},
 };
-use backend::Kernel;
-use compiler::{ColumnBatch, DONE, FieldType, GroupState, Grouping, Layout, Pipeline, PipelineFn, SUM_OVERFLOW};
+use compiler::{ColumnBatch, DONE, FieldType, GroupState, Grouping, Layout};
 use std::{
     ops::Range,
     ptr::null_mut,
-    sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
@@ -113,25 +108,6 @@ impl Drop for Reservation<'_> {
     }
 }
 
-/// The code of a pipeline over groups.
-struct GroupKernel<'a> {
-    pipeline: &'a Pipeline,
-    kernel: OnceLock<Kernel>,
-}
-
-impl<'a> GroupKernel<'a> {
-    fn new(pipeline: &'a Pipeline) -> Self {
-        GroupKernel { pipeline, kernel: OnceLock::new() }
-    }
-
-    /// # Safety
-    /// There must be this many groups or slots, and the state has to be what the pipeline needs.
-    unsafe fn run(&self, groups: *const u8, count: usize, state: &mut GroupState) -> u64 {
-        let kernel = self.kernel.get_or_init(|| compile(|| self.pipeline.generate(false)));
-        unsafe { kernel.function::<PipelineFn>()(groups, count, (&raw mut *state).cast()) }
-    }
-}
-
 /// What all threads share.
 pub struct Groups<'a> {
     query: &'a Grouping,
@@ -142,7 +118,7 @@ pub struct Groups<'a> {
     partition_rows: BatchKernel<'a>,
     partition_groups: GroupKernel<'a>,
     merge: GroupKernel<'a>,
-    result: GroupKernel<'a>,
+    output: GroupKernel<'a>,
 }
 
 impl<'a> Groups<'a> {
@@ -156,7 +132,7 @@ impl<'a> Groups<'a> {
             partition_rows: BatchKernel::new(&query.partition_rows),
             partition_groups: GroupKernel::new(&query.partition_groups),
             merge: GroupKernel::new(&query.merge),
-            result: GroupKernel::new(&query.result),
+            output: GroupKernel::new(&query.output.pipeline),
         }
     }
 
@@ -206,22 +182,6 @@ impl<'a> Groups<'a> {
         Ok(Table { layout: self.layout(), memory: vec![0; words], slots, used: 0, _reservation: reservation })
     }
 }
-
-const NO_STATE: GroupState = GroupState {
-    slots: null_mut(),
-    slots_end: null_mut(),
-    shift: 0,
-    mask: 0,
-    used: 0,
-    partitions: null_mut(),
-    partition_shift: 0,
-    partition_mask: 0,
-    partition: 0,
-    hashes: null_mut(),
-    rows: null_mut(),
-    buffered: 0,
-    output: null_mut(),
-};
 
 /// A hash table. The slots are in the order of the hashes, so each partition has its own part of it.
 struct Table<'a> {
@@ -540,15 +500,8 @@ impl<'a> Merger<'a> {
     /// Turns the merged groups of a part into rows of the result.
     fn finish(&mut self, part: Part) -> Result<()> {
         self.groups = self.table.used << part.bits;
-        self.output.clear();
-        self.output.reserve(self.table.used * self.shared.query.cells);
-        let output = self.output.as_mut_ptr();
-        let mut state = GroupState { output, ..NO_STATE };
-        match unsafe { self.shared.result.run(self.table.pointer(0), self.table.slots, &mut state) } {
-            SUM_OVERFLOW => return Err(compiler::Error::SumOverflow.into()),
-            status => assert_eq!(status, DONE),
-        }
-        unsafe { self.output.set_len(state.output.offset_from(output) as usize) };
+        let (Groups { output, query, .. }, table) = (self.shared, &self.table);
+        unsafe { output.output(table.pointer(0), table.slots, table.used, query.output.width, &mut self.output)? };
         if !self.output.is_empty() {
             let reservation = self.shared.memory.reserve(self.output.len() * 8)?;
             self.parts.push((self.output.clone(), reservation));
@@ -583,5 +536,6 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
     let threads = shared.options.threads.min(1 << bits);
     let mergers = run_workers(threads, ready, cancel, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
     let parts = mergers.into_iter().flat_map(|m| m.parts).map(|(part, _)| part).collect();
-    Ok(Rows::new(shared.query.outputs.clone(), shared.query.cells, parts))
+    let output = &shared.query.output;
+    Ok(Rows::new(output.columns.clone(), output.width, parts))
 }

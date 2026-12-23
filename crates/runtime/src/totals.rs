@@ -3,9 +3,9 @@
 use crate::{
     Result,
     result::Rows,
-    sink::{BatchKernel, Sink},
+    sink::{BatchKernel, GroupKernel, Sink},
 };
-use compiler::{Cell, ColumnBatch, DONE, Totals};
+use compiler::{ColumnBatch, DONE, Totals};
 
 /// What a single thread has added up so far.
 pub struct Worker<'a> {
@@ -16,8 +16,9 @@ pub struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(totals: &Totals, kernel: &'a BatchKernel<'a>) -> Self {
-        Worker { kernel, state: vec![0; totals.slots], totals: vec![0; totals.slots] }
+    pub fn new(query: &Totals, kernel: &'a BatchKernel<'a>) -> Self {
+        let fields = query.output.pipeline.layout.fields.len();
+        Worker { kernel, state: vec![0; fields], totals: vec![0; fields] }
     }
 }
 
@@ -35,17 +36,21 @@ impl Sink for Worker<'_> {
     }
 }
 
-/// The query's only row.
+/// The query's only row, or none if a filter removes it.
 pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
-    let mut totals = vec![0; query.slots];
+    let layout = &query.output.pipeline.layout;
+    let mut totals = vec![0; layout.fields.len()];
     for worker in workers {
         totals.iter_mut().zip(worker.totals).for_each(|(total, part)| *total += part);
     }
-    let (mut cells, mut row) = (vec![], vec![]);
-    for output in &query.outputs {
-        let value = output.value(&totals)?;
-        cells.push(Cell { value: row.len(), present: Some(row.len() + 1) });
-        row.extend([value.unwrap_or(0), value.is_some() as i64]);
+    for &[low, high] in &query.halves {
+        let sum = totals[low] + (totals[high] << 32);
+        (totals[low], totals[high]) = (sum & u32::MAX as i128, sum >> 32);
     }
-    Ok(Rows::new(cells, row.len(), vec![row]))
+    // Something that says that the group exists.
+    totals[layout.marker] = 1;
+    let group: Vec<i64> = totals.into_iter().map(|total| total.try_into().expect("even the largest sum has a small high half")).collect();
+    let mut row = vec![];
+    unsafe { GroupKernel::new(&query.output.pipeline).output(group.as_ptr().cast(), 1, 1, query.output.width, &mut row)? };
+    Ok(Rows::new(query.output.columns.clone(), query.output.width, vec![row]))
 }

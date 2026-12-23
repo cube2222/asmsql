@@ -19,9 +19,9 @@ pub use front_end::parse;
 pub use generate::{ColumnBatch, DONE, GroupState, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
 pub use interpret::{Results, Rows};
 pub use pipeline::{
-    Cell, Field, FieldType, Grouping, Input, Kind, Layout, Loop, Output, Pipeline, PipelineColumn, Pipelines, Step, Totals, Value,
+    Field, FieldType, Grouping, Input, Kind, Layout, Loop, Output, OutputColumn, Pipeline, PipelineColumn, Pipelines, Step, Totals, Value,
 };
-pub use plan::{Aggregate, Column, ColumnType, Comparison, Condition, Expr, Plan, Schema};
+pub use plan::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Expr, ExprKind, Plan, Schema, SortKey, Type};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 
 #[derive(Debug, thiserror::Error)]

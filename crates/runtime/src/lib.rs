@@ -13,12 +13,12 @@ mod storage;
 mod totals;
 
 pub use allocator::use_large_regions;
-pub use compiler::{Column, ColumnType, Schema};
+pub use compiler::{Column, ColumnType, Schema, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use kernels::Compiled;
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
-pub use result::{QueryResult, Rows};
+pub use result::{QueryResult, Rows, Value};
 pub use schedule::Cancel;
 pub use storage::{BoxFuture, LocalFile, MappedBytes, Storage};
 
@@ -147,7 +147,7 @@ impl Engine {
         let pipelines = Pipelines::new(&query.plan, self.options.groups.hash_mask)?;
         let rows = match &pipelines.kind {
             Kind::Totals(totals) => {
-                let kernel = BatchKernel::new(&totals.pipeline);
+                let kernel = BatchKernel::new(&totals.aggregate);
                 let workers = self.scan(&table, &pipelines, cancel, || Ok(totals::Worker::new(totals, &kernel)))?;
                 totals::finish(totals, workers)?
             }

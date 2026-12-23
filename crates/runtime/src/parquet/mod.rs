@@ -7,7 +7,7 @@ mod runs;
 pub mod thrift;
 
 use crate::{
-    Column, ColumnType, Error, Result, Schema,
+    Column, Error, Result, Schema, Type,
     schedule::{Cancel, Fetch, Fetched},
     sink::{BATCH, Sink},
     storage::{LocalFile, Storage},
@@ -30,7 +30,7 @@ pub struct ParquetTable {
 
 struct TableColumn {
     name: String,
-    ty: ColumnType,
+    ty: Type,
     /// What's different in each file.
     files: Vec<InFile>,
 }
@@ -92,7 +92,7 @@ impl ParquetTable {
     pub fn schema(&self) -> Schema {
         let groups = || self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().map(move |group| (i, group)));
         let column = |c: &TableColumn| {
-            let ranges = groups().filter_map(|(i, group)| group.values(c.files[i].leaf, c.ty));
+            let ranges = groups().filter_map(|(i, group)| group.values(c.files[i].leaf, c.ty.stored()));
             // Without any values, all bounds are right.
             let (min, max) = ranges.reduce(|(min, max), (a, b)| (min.min(a), max.max(b))).unwrap_or((0, 0));
             // Most writers declare all columns as optional, so the footer often knows better.
@@ -136,7 +136,7 @@ impl ParquetTable {
             let column = &self.columns[column.number];
             let in_file = &column.files[morsel.file];
             let pages = row_group.pages(in_file.leaf, bytes)?;
-            readers.push(ColumnReader::new(column.ty, in_file.optional, pages, buffers));
+            readers.push(ColumnReader::new(column.ty.stored(), in_file.optional, pages, buffers));
         }
         let mut batch = Vec::with_capacity(readers.len());
         for start in (0..row_group.rows).step_by(BATCH) {

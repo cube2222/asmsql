@@ -1,7 +1,7 @@
 //! Tables in memory, for testing and for measuring queries without IO and decoding.
 
 use crate::{
-    Column, ColumnType, Result, Schema,
+    Column, Result, Schema, Type,
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, PipelineColumn, ROWS_PER_STEP};
@@ -10,7 +10,7 @@ use std::ops::Range;
 const MORSEL: usize = 128 * 1024;
 
 pub struct MemoryColumn {
-    ty: ColumnType,
+    ty: Type,
     rows: usize,
     /// With room to read up to the next multiple of `ROWS_PER_STEP`.
     values: Vec<u8>,
@@ -22,10 +22,10 @@ pub struct MemoryColumn {
 }
 
 impl MemoryColumn {
-    fn new(ty: ColumnType, rows: usize, bytes: impl Iterator<Item = u8>, present: impl Iterator<Item = i64>) -> Self {
-        let mut values = Vec::with_capacity(rows.next_multiple_of(ROWS_PER_STEP) * ty.width());
+    fn new(ty: Type, rows: usize, bytes: impl Iterator<Item = u8>, present: impl Iterator<Item = i64>) -> Self {
+        let mut values = Vec::with_capacity(rows.next_multiple_of(ROWS_PER_STEP) * ty.stored().width());
         values.extend(bytes);
-        values.resize(rows.next_multiple_of(ROWS_PER_STEP) * ty.width(), 0);
+        values.resize(rows.next_multiple_of(ROWS_PER_STEP) * ty.stored().width(), 0);
         let range = |(min, max): (i64, i64), v: i64| (min.min(v), max.max(v));
         let (min, max) = present.fold((i64::MAX, i64::MIN), range);
         // Without any values, all bounds are right.
@@ -35,15 +35,21 @@ impl MemoryColumn {
 
     pub fn int32(values: &[i32]) -> Self {
         let numbers = values.iter().map(|v| *v as i64);
-        Self::new(ColumnType::Int32, values.len(), values.iter().flat_map(|v| v.to_le_bytes()), numbers)
+        Self::new(Type::Int32, values.len(), values.iter().flat_map(|v| v.to_le_bytes()), numbers)
     }
 
     pub fn int64(values: &[i64]) -> Self {
-        Self::new(ColumnType::Int64, values.len(), values.iter().flat_map(|v| v.to_le_bytes()), values.iter().copied())
+        Self::new(Type::Int64, values.len(), values.iter().flat_map(|v| v.to_le_bytes()), values.iter().copied())
     }
 
-    pub fn nullable(ty: ColumnType, values: &[Option<i64>]) -> Self {
-        let bytes = values.iter().flat_map(|v| v.unwrap_or(0).to_le_bytes().into_iter().take(ty.width()));
+    /// A column of any type. Its values are what is stored for them, see [`Type`].
+    pub fn typed(ty: Type, values: &[i64]) -> Self {
+        let bytes = values.iter().flat_map(|v| v.to_le_bytes().into_iter().take(ty.stored().width()));
+        Self::new(ty, values.len(), bytes, values.iter().copied())
+    }
+
+    pub fn nullable(ty: Type, values: &[Option<i64>]) -> Self {
+        let bytes = values.iter().flat_map(|v| v.unwrap_or(0).to_le_bytes().into_iter().take(ty.stored().width()));
         let mut column = Self::new(ty, values.len(), bytes, values.iter().copied().flatten());
         let mut valid = vec![0; values.len().div_ceil(64) * 8];
         values.iter().enumerate().for_each(|(i, v)| valid[i / 8] |= (v.is_some() as u8) << (i % 8));
@@ -85,7 +91,7 @@ impl MemoryTable {
             batch.extend(columns.iter().map(|c| {
                 let column = &self.columns[c.number];
                 ColumnBatch {
-                    values: column.values[start * column.ty.width()..].as_ptr(),
+                    values: column.values[start * column.ty.stored().width()..].as_ptr(),
                     valid: column.valid.as_ref().map_or(std::ptr::null(), |valid| valid[start / 8..].as_ptr()),
                 }
             }));

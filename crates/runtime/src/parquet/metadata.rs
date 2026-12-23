@@ -1,7 +1,7 @@
 //! Footers and page headers.
 
 use super::thrift::{Field, Reader};
-use crate::{ColumnType, Error, Result};
+use crate::{ColumnType, Error, Result, Type};
 use compiler::Condition;
 use std::ops::Range;
 
@@ -14,7 +14,7 @@ pub struct Metadata {
 pub struct FileColumn {
     pub name: String,
     /// `None` if we can't read it.
-    pub ty: Option<ColumnType>,
+    pub ty: Option<Type>,
     pub optional: bool,
     /// Its number among all columns with values, which includes nested ones.
     pub leaf: usize,
@@ -136,14 +136,14 @@ impl SchemaElement {
         element
     }
 
-    fn column_type(&self) -> Option<ColumnType> {
+    fn column_type(&self) -> Option<Type> {
         let repeated = self.repetition == Some(2);
         if self.children > 0 || repeated {
             return None;
         }
         let ty = match self.physical? {
-            1 => ColumnType::Int32,
-            2 => ColumnType::Int64,
+            1 => Type::Int32,
+            2 => Type::Int64,
             _ => return None,
         };
         match self.converted {

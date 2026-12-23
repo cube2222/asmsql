@@ -56,7 +56,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 | Track | What it does |
 |---|---|
-| **Base** | Types, typed expressions in the plan, sorting and limits in the plan, results that aren't only integers. No new features yet |
+| **Base** (done) | Types, typed expressions in the plan, sorting and limits in the plan, results that aren't only integers. Also `HAVING` without `GROUP BY`, which came for free |
 | **Parquet** | The random writer for tests, then dates and decimals from both writers |
 | **Expressions** | Arithmetic, `AND`, `OR`, `IN` and so on, `min`, `max` and `avg`, casts, and more than 94 sums |
 | **Rows** | `ORDER BY`, `LIMIT`, `OFFSET`, and queries without aggregates |
@@ -178,9 +178,14 @@ crates/backend/             ARM64 instructions → machine code. Knows nothing a
   src/tests/                  random instructions against `clang`, and random programs
 
 crates/compiler/            SQL → functions for the backend
-  src/front_end.rs            SQL → plan. Rejects everything that isn't supported
-  src/plan.rs                 plans, schemas, column types, conditions
-  src/build.rs                plan → pipelines, and how groups are laid out in memory
+  src/front_end/mod.rs        SQL → plan. Rejects everything that isn't supported
+  src/front_end/expression.rs   expressions: names, types, constants, aggregates
+  src/plan.rs                 plans, schemas, types, typed expressions, conditions
+  src/build/mod.rs            plan → pipelines
+  src/build/steps.rs            the steps of a loop, from expressions
+  src/build/states.rs           what is kept for each group, and how it's laid out in memory
+  src/build/totals.rs, groups.rs  pipelines for queries without and with groups
+  src/build/output.rs           the pipeline from complete groups to rows of the result, for both
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
@@ -198,10 +203,10 @@ crates/runtime/             everything around generated code: files, threads, me
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling
   src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
   src/kernels.rs              compiles kernels, and keeps the shared ones
-  src/sink.rs                 what a scan passes its batches to: either of the next two
+  src/sink.rs                 what a scan passes its batches to: either of the next two. Also runs the code of pipelines
   src/totals.rs               queries without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
-  src/result.rs               the rows of a result
+  src/result.rs               the rows of a result, and their values with types
   src/allocator.rs            settings for Linux's memory allocator, for programs to call when they start
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
 

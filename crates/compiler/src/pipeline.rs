@@ -1,17 +1,23 @@
-//! Pipelines as lists of loops, as plain data. `build.rs` makes them from a plan.
+//! Pipelines as lists of loops, as plain data. The code in `build` makes them from a plan.
 //!
-//! A query without groups is one pipeline that adds everything up. With groups, it's several. The
-//! arrows are pipelines, and each partition has all groups with the same first bits of their hash:
+//! The arrows are pipelines. Without groups, there are two:
 //!
 //! ```text
-//!                aggregate                           merge                         result
+//!                aggregate                                 output
+//! table batches ───────────→ totals of each thread, added up ───────→ result row
+//! ```
+//!
+//! With groups, there are several. Each partition has all groups with the same first bits of their hash:
+//!
+//! ```text
+//!                aggregate                           merge                         output
 //! table batches ───────────→ a thread's table ──────────────→ table of a partition ───────→ result rows
 //!       │                           │ partition_groups ↑
 //!       │ partition_rows            ↓                  │
 //!       └─────────────────────→ partitions ────────────┘
 //! ```
 
-use crate::{ColumnType, Comparison, Condition, Error, Result};
+use crate::{ColumnType, Comparison, Condition, Type};
 use std::fmt;
 
 /// All that a query needs to run.
@@ -27,19 +33,21 @@ pub struct Pipelines {
 
 #[derive(Debug)]
 pub enum Kind {
-    Totals(Totals),
+    Totals(Box<Totals>),
     Groups(Box<Grouping>),
 }
 
 /// A query without groups.
+///
+/// The state of a worker is a signed 64-bit integer for each field in the layout of `output`. They all
+/// start at 0. Two states are merged by adding them up, and the result of that is the only group.
 #[derive(Debug)]
 pub struct Totals {
-    pub pipeline: Pipeline,
-    /// The size of a worker's state. Every slot is a signed 64-bit integer that starts at 0. Two
-    /// states are merged by adding up their slots.
-    pub slots: usize,
-    /// How to get the query's only row from the state.
-    pub outputs: Vec<Output>,
+    pub aggregate: Pipeline,
+    /// The fields with the low and the high halves of a sum. In the end, whatever doesn't fit in 32 bits
+    /// is moved from the first one to the second one.
+    pub halves: Vec<[usize; 2]>,
+    pub output: Output,
 }
 
 /// A query with groups.
@@ -56,18 +64,23 @@ pub struct Grouping {
     /// From hash tables and partitions to another hash table. Only takes the groups of a single
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
-    /// From a hash table to rows of the result.
-    pub result: Pipeline,
-    /// Where the values are in a row of the result.
-    pub outputs: Vec<Cell>,
-    /// The size of such a row, in 64-bit integers.
-    pub cells: usize,
+    pub output: Output,
 }
 
-/// A value of the result. For the ones that can be null, another cell says whether it's there (1)
-/// or null (0).
+/// From groups that are complete to rows of the result.
+#[derive(Debug)]
+pub struct Output {
+    pub pipeline: Pipeline,
+    /// Where each column is in a row.
+    pub columns: Vec<OutputColumn>,
+    /// The size of a row, in 64-bit integers.
+    pub width: usize,
+}
+
+/// For a column that can be null, another number says whether there's a value (1) or not (0).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Cell {
+pub struct OutputColumn {
+    pub ty: Type,
     pub value: usize,
     pub present: Option<usize>,
 }
@@ -132,7 +145,7 @@ impl From<ColumnType> for FieldType {
 }
 
 /// Runs its steps, in order, for all rows of its input.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Loop {
     pub input: Input,
     pub steps: Vec<Step>,
@@ -234,40 +247,22 @@ impl Step {
     }
 }
 
-/// How to get a value of the result from the state of a query without groups.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Output {
-    Count { slot: usize },
-    /// Null if no values were counted.
-    Sum { low: usize, high: Option<usize>, count: usize },
-}
-
-impl Output {
-    /// The final value, from a state that was added up without overflowing.
-    pub fn value(&self, totals: &[i128]) -> Result<Option<i64>> {
-        match *self {
-            Output::Count { slot } => Ok(Some(totals[slot] as i64)),
-            Output::Sum { count, .. } if totals[count] == 0 => Ok(None),
-            Output::Sum { low, high, .. } => {
-                let sum = totals[low] + high.map_or(0, |high| totals[high] << 32);
-                sum.try_into().map(Some).map_err(|_| Error::SumOverflow)
-            }
-        }
-    }
-}
-
 // ---- Printing ----
 
 impl fmt::Display for Pipelines {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match &self.kind {
-            Kind::Totals(totals) => totals.pipeline.fmt(f),
-            Kind::Groups(g) => {
-                let all = [("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition rows", &g.partition_rows),
-                    ("partition groups", &g.partition_groups), ("merge", &g.merge), ("result", &g.result)];
-                all.iter().try_for_each(|(name, pipeline)| write!(f, "{name}:\n{pipeline}"))
-            }
-        }
+        let all = match &self.kind {
+            Kind::Totals(t) => vec![("aggregate", &t.aggregate), ("output", &t.output.pipeline)],
+            Kind::Groups(g) => vec![
+                ("aggregate", &g.aggregate),
+                ("aggregate, new", &g.aggregate_new),
+                ("partition rows", &g.partition_rows),
+                ("partition groups", &g.partition_groups),
+                ("merge", &g.merge),
+                ("output", &g.output.pipeline),
+            ],
+        };
+        all.iter().try_for_each(|(name, pipeline)| write!(f, "{name}:\n{pipeline}"))
     }
 }
 

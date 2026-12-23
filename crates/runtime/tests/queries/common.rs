@@ -1,6 +1,6 @@
 //! Test data, and DuckDB to compare with.
 
-use runtime::{ColumnType, Engine, GroupOptions, Options, Strategy};
+use runtime::{ColumnType, Engine, GroupOptions, Options, Strategy, Type, Value};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -53,7 +53,7 @@ impl Random {
 
 pub struct TestColumn {
     pub name: String,
-    pub ty: ColumnType,
+    pub ty: Type,
     pub values: Vec<Option<i64>>,
     /// Whether to declare it as nullable, not whether it has nulls.
     pub nullable: bool,
@@ -63,14 +63,15 @@ pub struct TestColumn {
 pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     let mut random = Random(seed);
     let mut columns = vec![];
-    for ty in [ColumnType::Int32, ColumnType::Int64] {
+    for ty in [Type::Int32, Type::Int64] {
+        let stored = ty.stored();
         for kind in ["random", "small", "sorted", "repeated", "skewed", "extreme"] {
             for nulls in ["never", "none", "some", "runs", "most", "all"] {
                 let mut previous = random.below(1000) as i64;
                 let mut null = false;
                 let values = (0..rows).map(|row| {
                     let value = match kind {
-                        "random" => random.next() as i64 >> if ty == ColumnType::Int32 { 32 } else { 0 },
+                        "random" => random.next() as i64 >> if stored == ColumnType::Int32 { 32 } else { 0 },
                         "small" => random.below(200) as i64 - 100,
                         "sorted" => {
                             previous += random.below(5) as i64;
@@ -79,7 +80,7 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
                         "repeated" => (row / 37 % 50) as i64 * 1001,
                         // Half of the rows have the same value.
                         "skewed" => (random.next() >> 32 >> random.below(33)) as i64 % 1_000_003,
-                        _ => *random.pick(&[ty.min(), ty.min() + 1, -1, 0, 1, ty.max() - 1, ty.max()]),
+                        _ => *random.pick(&[stored.min(), stored.min() + 1, -1, 0, 1, stored.max() - 1, stored.max()]),
                     };
                     null = match nulls {
                         "never" | "none" => false,
@@ -92,7 +93,7 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
                     (!null).then_some(value)
                 });
                 let values = values.collect();
-                let bits = ty.width() * 8;
+                let bits = stored.width() * 8;
                 columns.push(TestColumn { name: format!("{kind}{bits}_{nulls}"), ty, values, nullable: nulls != "never" });
             }
         }
@@ -133,7 +134,7 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
             keys.extend((0..random.below(4) / 2).map(|_| &random.pick(columns).name));
             // `HAVING` hides groups, but they still fail if their sum doesn't fit. That has its own test.
             let having = random.below(3) == 0;
-            let fits = |c: &&TestColumn| !having || c.ty == ColumnType::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
+            let fits = |c: &&TestColumn| !having || c.ty == Type::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
             let values: Vec<&TestColumn> = columns.iter().filter(fits).collect();
             let mut aggregates: Vec<String> = (0..random.below(4)).map(|_| format!("sum({})", random.pick(&values).name)).collect();
             if random.below(3) > 0 {
@@ -175,10 +176,14 @@ pub fn duckdb(script: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn sql_type(ty: ColumnType) -> &'static str {
+fn sql_type(ty: Type) -> String {
     match ty {
-        ColumnType::Int32 => "INTEGER",
-        ColumnType::Int64 => "BIGINT",
+        Type::Boolean => "BOOLEAN".into(),
+        Type::Int32 => "INTEGER".into(),
+        Type::Int64 => "BIGINT".into(),
+        Type::Date => "DATE".into(),
+        Type::Decimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
+        Type::Float => "DOUBLE".into(),
     }
 }
 
@@ -190,7 +195,7 @@ pub fn create_table(columns: &[TestColumn], directory: &Path) -> String {
         for (i, column) in columns.iter().enumerate() {
             let comma = if i == 0 { "" } else { "," };
             match column.values[row] {
-                Some(value) => write!(csv, "{comma}{value}").unwrap(),
+                Some(value) => write!(csv, "{comma}{}", Value::new(value, column.ty)).unwrap(),
                 None => write!(csv, "{comma}N").unwrap(),
             }
         }
@@ -204,13 +209,37 @@ pub fn create_table(columns: &[TestColumn], directory: &Path) -> String {
     format!("CREATE TABLE t ({});\nINSERT INTO t SELECT * FROM read_csv('{}', {options});\n", declared.join(", "), path.display())
 }
 
-pub type Row = Vec<Option<i128>>;
+/// A value of a result, from either engine. `None` in its place is null.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cell {
+    Number(i128),
+    /// Everything that isn't an integer, as DuckDB prints it.
+    Text(String),
+}
+
+impl Cell {
+    fn parse(text: &str) -> Cell {
+        text.parse().map_or_else(|_| Cell::Text(text.into()), Cell::Number)
+    }
+
+    /// Whether it's not an integer with more than 64 bits, which can only be a sum.
+    pub fn fits(&self) -> bool {
+        if let Cell::Number(number) = self { i64::try_from(*number).is_ok() } else { true }
+    }
+
+    pub fn number(&self) -> i64 {
+        let Cell::Number(number) = self else { panic!("{self:?} is not a number") };
+        (*number).try_into().unwrap()
+    }
+}
+
+pub type Row = Vec<Option<Cell>>;
 
 /// Runs queries, and returns the sorted rows of each.
 pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
     let script: String = queries.iter().map(|q| format!("{q};\nSELECT 'end';\n")).collect();
     let output = duckdb(&format!("{setup}{script}"));
-    let cell = |cell: &str| (cell != "NULL").then(|| cell.parse().unwrap());
+    let cell = |cell: &str| (cell != "NULL").then(|| Cell::parse(cell));
     let mut results = vec![];
     let mut rows = vec![];
     for line in output.lines() {
@@ -225,19 +254,24 @@ pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
     results
 }
 
-/// Our rows, sorted.
-pub fn rows(result: &runtime::QueryResult) -> Vec<Row> {
-    let mut rows: Vec<Row> = result.rows.iter().map(|row| row.map(|v| v.map(i128::from)).collect()).collect();
+/// Our rows, sorted, if they only have integers.
+pub fn rows(result: &runtime::QueryResult) -> Vec<Vec<Option<i128>>> {
+    let integer = |value| if let Value::Integer(value) = value { value as i128 } else { panic!("{value} is not an integer") };
+    let mut rows: Vec<_> = result.rows.iter().map(|row| row.map(|value| value.map(integer)).collect()).collect();
     rows.sort();
     rows
 }
 
 /// Compares our result with DuckDB's, whose sums have 128 bits.
 pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected: &[Row]) {
-    let fits = |v: &Option<i128>| v.is_none_or(|v| i64::try_from(v).is_ok());
+    let cell = |value| match value {
+        Value::Integer(value) => Cell::Number(value as i128),
+        other => Cell::parse(&other.to_string()),
+    };
     match ours {
         Ok(result) => {
-            let rows = rows(&result);
+            let mut rows: Vec<Row> = result.rows.iter().map(|row| row.map(|value| value.map(cell)).collect()).collect();
+            rows.sort();
             if rows != expected {
                 let differs = rows.iter().zip(expected).position(|(a, b)| a != b).unwrap_or(rows.len().min(expected.len()));
                 let (ours, theirs) = (rows.get(differs), expected.get(differs));
@@ -245,7 +279,7 @@ pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected:
             }
         }
         Err(runtime::Error::Compiler(compiler::Error::SumOverflow)) => {
-            assert!(!expected.iter().flatten().all(fits), "{query}: overflowed, but all results fit")
+            assert!(!expected.iter().flatten().flatten().all(Cell::fits), "{query}: overflowed, but all results fit")
         }
         Err(error) => panic!("{query}: {error}"),
     }

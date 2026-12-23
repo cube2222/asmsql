@@ -1,16 +1,15 @@
 //! Whole queries over tables in memory, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{ColumnType, Engine, Error, MemoryColumn, MemoryTable, Options};
+use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, Type};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 fn table(columns: &[TestColumn]) -> MemoryTable {
     let columns = columns.iter().map(|c| {
-        let present = || c.values.iter().flatten();
-        let column = match c.ty {
-            _ if c.nullable => MemoryColumn::nullable(c.ty, &c.values),
-            ColumnType::Int32 => MemoryColumn::int32(&present().map(|v| *v as i32).collect::<Vec<_>>()),
-            ColumnType::Int64 => MemoryColumn::int64(&present().copied().collect::<Vec<_>>()),
+        let column = if c.nullable {
+            MemoryColumn::nullable(c.ty, &c.values)
+        } else {
+            MemoryColumn::typed(c.ty, &c.values.iter().copied().flatten().collect::<Vec<_>>())
         };
         (c.name.clone(), column)
     });
@@ -27,7 +26,7 @@ fn compare(rows: usize) {
     for (query, expected) in queries.iter().zip(&expected) {
         check(query, engine.query(query), expected);
     }
-    let overflows = expected.iter().flatten().flatten().flatten().filter(|v| i64::try_from(**v).is_err()).count();
+    let overflows = expected.iter().flatten().flatten().flatten().filter(|cell| !cell.fits()).count();
     println!("{} queries over {rows} rows, {overflows} sums that don't fit", queries.len());
 }
 
@@ -157,5 +156,34 @@ fn only_the_final_sum_can_overflow() {
     assert_eq!(sum(&[min]).unwrap(), [[Some(min as i128)]]);
     for values in [&[max, 1][..], &[min, -1]] {
         assert!(matches!(sum(values), Err(Error::Compiler(compiler::Error::SumOverflow))));
+    }
+}
+
+/// Runs queries over a small table with columns of all types.
+#[test]
+fn types_and_outputs() {
+    let column = |name: &str, ty, values: &[Option<i64>]| TestColumn { name: name.into(), ty, values: values.to_vec(), nullable: true };
+    let columns = [
+        column("i", Type::Int32, &[Some(1), Some(2), None, Some(1)]),
+        column("d", Type::Date, &[Some(15_887), Some(-1), None, Some(15_887)]),
+        column("small", Type::Decimal { digits: 9, scale: 2 }, &[Some(-5), None, Some(999_999_999), Some(-5)]),
+        column("large", Type::Decimal { digits: 18, scale: 4 }, &[Some(1_234_567), Some(-10_000), None, Some(1_234_567)]),
+    ];
+    let queries = [
+        "SELECT sum(i), count(*) FROM t HAVING count(*) > 4",
+        "SELECT sum(i), count(*) FROM t HAVING sum(i) = 4",
+        "SELECT sum(i) FROM t WHERE i > 5 HAVING count(*) = 0",
+        "SELECT count(*) > 3, sum(i) < 3, 7, -5000000000 FROM t",
+        "SELECT sum(i) = 0 FROM t WHERE i > 5",
+        "SELECT i, count(*) > 1, sum(i) = 2, 7 FROM t GROUP BY i",
+        "SELECT d, small, large, i, count(*) FROM t GROUP BY i, d, small, large",
+    ];
+    let queries = queries.map(String::from);
+    let directory = Directory::new("types-test");
+    let expected = expected(&create_table(&columns, &directory.0), &queries);
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    for (query, expected) in queries.iter().zip(&expected) {
+        check(query, engine.query(query), expected);
     }
 }

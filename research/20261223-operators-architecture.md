@@ -1,8 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. Kuba asked for design notes here, so unlike our other research notes this one contains plans and ideas.
-
-Nothing here is built or benchmarked yet. Each section keeps **Design** (what we want to do, and why) apart from **Facts** (things with a source or a measurement). Settled decisions live in [clarifications.md](../clarifications.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. Nothing here is built or benchmarked yet. Each section keeps **Design** (what we want to do, and why) apart from **Facts** (things with a source or a measurement). Settled decisions live in [clarifications.md](../clarifications.md).
 
 ## Workloads
 

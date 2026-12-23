@@ -5,6 +5,7 @@ mod bucket;
 mod connections;
 mod http;
 mod list;
+mod pace;
 mod requests;
 
 use crate::{

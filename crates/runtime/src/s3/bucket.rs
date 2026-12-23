@@ -4,26 +4,20 @@ use super::{
     account::Account,
     connections::Connections,
     http::{Connection, Length},
+    pace::{Limit, Usual},
     requests::Part,
 };
 use crate::storage::End;
-use futures_util::future::select_ok;
 use http::{Request, Response, StatusCode, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::{
     hash::{BuildHasher, RandomState},
     io,
     ops::Range,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::{
-    sync::{Semaphore, SemaphorePermit},
-    time::sleep,
-};
+use tokio::{sync::Semaphore, time::sleep};
 
 /// How often to try a request in total, and how long to wait in between: a random time up to a limit
 /// that doubles every time. So all attempts together take up to about 20 seconds.
@@ -277,86 +271,5 @@ impl Retries {
         let random = RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
         sleep(longest.mul_f64(random)).await;
         Ok(())
-    }
-}
-
-/// Limits how many requests run at once, but allows more if they are small.
-///
-/// A small request mostly waits for its first byte, while a large one receives data most of the time. So
-/// each takes permits for the share of the time in which it receives data. With too few requests, the
-/// network isn't busy. With too many, it loses packets, and S3 takes a while to send them again.
-struct Limit(Semaphore);
-
-/// Permits for a connection that receives data all the time.
-const FULL: usize = 1024;
-
-/// How many of those fill the network, for each core. Cloud instances with more cores have faster
-/// networks as well. This is measured on one with 8 cores and 17 Gbit/s.
-const PER_CORE: usize = 2;
-
-/// The fewest permits that a request takes, so that there are never too many connections.
-const LEAST: usize = 16;
-
-/// What a connection could receive in the time that it takes until the first byte.
-const LATENCY_BYTES: usize = 3 << 20;
-
-impl Limit {
-    fn new() -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Limit(Semaphore::new(PER_CORE * cores.max(8) * FULL))
-    }
-
-    async fn acquire(&self, bytes: usize) -> SemaphorePermit<'_> {
-        let permits = (FULL * bytes / (bytes + LATENCY_BYTES)).max(LEAST);
-        self.0.acquire_many(permits as u32).await.expect("it's never closed")
-    }
-}
-
-/// How long something usually takes, to notice when it takes unusually long.
-struct Usual {
-    /// A moving average, in microseconds.
-    average: AtomicU64,
-    /// Less than this is never unusual.
-    least: Duration,
-    times: AtomicUsize,
-    unusual: AtomicUsize,
-}
-
-impl Usual {
-    /// It starts with a guess, which soon doesn't matter anymore.
-    fn new(guess: Duration, least: Duration) -> Self {
-        Usual { average: AtomicU64::new(guess.as_micros() as u64), least, times: Default::default(), unusual: Default::default() }
-    }
-
-    fn record(&self, time: Duration) {
-        self.times.fetch_add(1, Relaxed);
-        let average = self.average.load(Relaxed);
-        self.average.store((average * 15 + time.as_micros() as u64) / 16, Relaxed);
-    }
-
-    fn count_unusual(&self) {
-        self.unusual.fetch_add(1, Relaxed);
-    }
-
-    /// From when on a time is unusual. If that already happened often, there's no limit, so that a slow
-    /// server or network doesn't get even more to do.
-    fn limit(&self) -> Option<Duration> {
-        let few = self.unusual.load(Relaxed) < 5 + self.times.load(Relaxed) / 20;
-        few.then(|| Duration::from_micros(self.average.load(Relaxed) * 4).max(self.least))
-    }
-
-    /// Runs something, and once more if it takes unusually long. Returns what's done first.
-    async fn race<T, F: Future<Output = io::Result<T>>>(&self, run: impl Fn() -> F) -> io::Result<T> {
-        let (started, limit) = (Instant::now(), self.limit());
-        let mut first = Box::pin(run());
-        let result = tokio::select! {
-            result = &mut first => result,
-            () = sleep(limit.unwrap_or_default()), if limit.is_some() => {
-                self.count_unusual();
-                select_ok([first, Box::pin(run())]).await.map(|(result, _)| result)
-            }
-        };
-        self.record(started.elapsed());
-        result
     }
 }

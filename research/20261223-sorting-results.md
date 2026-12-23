@@ -15,7 +15,7 @@ SELECT a, b, c                   ├─────────────┼�
 ```
 
 - **Comparing two rows is comparing two numbers.** Types, directions, and where nulls go only matter for packing. Null gets the number after the largest value, or 0 if nulls come first.
-- **Every column only takes as many bits as its smallest and largest value need.** In TPC-H, order, part, supplier and line number of `lineitem` fit into one word together. In DuckDB's result, they take 28 bytes.
+- **Every column only takes as many bits as its smallest and largest value need.** In TPC-H, order, part, supplier and line number of `lineitem` fit into one word together. As the 64-bit integers that they are in the file, they would take four.
 - **A key that's also in the result is only stored once.** Its value can be calculated back.
 - **Floats** are turned into integers with the same order. Both kinds of zero are the same, and `NaN` is larger than infinity.
 
@@ -38,7 +38,9 @@ The splitters and the parts for repeated keys are the idea of [samplesort](https
 
 ### The best rows
 
-With `ORDER BY` and `LIMIT`, each thread only keeps the best rows it has seen. Once it has twice as many as needed, it drops the worse half. The worst row that's left is the bound: generated code compares the key with it 8 rows at a time, and skips everything that isn't better, before it touches the other columns. Threads share the first word of the best bound.
+With `ORDER BY` and `LIMIT`, each thread only keeps the best rows it has seen. Once it has twice as many as needed, it drops the worse half. The worst row that's left is the bound: generated code compares the keys of 8 rows at a time with it, and skips everything that isn't better. The other columns are decoded anyway, though. Threads share the first word of the best bound.
+
+This only happens if `LIMIT` and `OFFSET` add up to less than half of the table. Otherwise, no thread would ever have twice as many rows, and all of them are sorted.
 
 If no row can be better than the bound, because all rows of the result have the smallest possible key, the query stops reading.
 
@@ -46,7 +48,7 @@ If no row can be better than the bound, because all rows of the result have the 
 
 Threads add their rows to a shared counter after each batch, and drop those that are too many. Once there are enough, nothing more is read. Without a filter, the footers say how many row groups that takes. With one, the query starts with a single row group per thread. So `LIMIT 10` on a file with 98 row groups reads one of them, or three with three threads and a filter.
 
-Source: `crates/compiler/src/build/order.rs`, `crates/compiler/src/sort.rs`, `crates/runtime/src/sort.rs`, `crates/runtime/src/rows.rs`, and `slow_storage.rs` for what is read
+Source: `crates/compiler/src/build/order.rs`, `crates/compiler/src/sort.rs`, `crates/runtime/src/sort/`, `crates/runtime/src/rows.rs`, and `slow_storage.rs` for what is read
 
 ## Against DuckDB and DataFusion
 
@@ -79,7 +81,16 @@ DuckDB 2.0.1 and DataFusion 56.0.0 with default settings. Best (median) of 9 run
 
 TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 ms from DuckDB's file and 21.9 ms from PyArrow's. That's 12.0x and 7.0x faster.
 
-@@SCALE@@
+**With 60M rows,** from three files with the same rows, the lead is about the same. Best runs in ms, out of 7 for ours, 5 for DuckDB, and 3 for DataFusion:
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| Random keys and another column | 800 | 1,387 | 94.5 | 8.5x |
+| The same with wide keys | 789 | 1,249 | 114.4 | 6.9x |
+| Two keys, three columns | 1,952 | 2,102 | 139.9 | 14.0x |
+| Random keys, `LIMIT 10 OFFSET 1000000` | 613 | 4,255 | 43.6 | 14.1x |
+
+**With fewer threads,** 20M random keys take 163.5 ms with one, 83.9 with two, 44.0 with four, and 25.8 with all eight. So a single thread is faster than DuckDB with eight. The script for these two wasn't kept.
 
 ### The best rows, and limits
 

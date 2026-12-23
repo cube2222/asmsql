@@ -829,6 +829,20 @@ fn only_rows_that_pass_can_fail() {
     }
 }
 
+/// Constants are only added at the end, so the sum can be larger than if each row had the largest number of its type.
+/// If its bounds said otherwise, `HAVING` could be wrong, and sorted rows wouldn't have enough bits for it.
+#[test]
+fn sums_beyond_the_limits_of_their_type() {
+    let columns = |value: i32| [("k", MemoryColumn::typed(Type::Int32, &[7; 4])), ("i", MemoryColumn::typed(Type::Int32, &[value as i64; 4]))];
+    for (value, change, expected) in [(i32::MAX, "+ 5", "8589934608"), (i32::MIN, "- 5", "-8589934612")] {
+        let having = format!("HAVING sum(i {change}) = {expected}");
+        for rest in ["", "ORDER BY k", "ORDER BY 1", "ORDER BY 1 DESC LIMIT 1", &having] {
+            let sql = format!("SELECT sum(i {change}) FROM t GROUP BY k {rest}");
+            assert_eq!(row(&columns(value), &sql).unwrap(), [expected], "{sql}");
+        }
+    }
+}
+
 /// What the result doesn't need can't fail, but filters, keys and sums always count. With only a limit, other rows are
 /// just as good as those that fail.
 #[test]

@@ -344,7 +344,7 @@ fn totals() {
 
         // The tag is never 0.
         state[0] = 1;
-        make_larger(&mut state, output, &mut random);
+        let state = repeated(&state, &output.pipeline.layout, &totals.halves, times(&mut random, schema.rows));
         failed_later += !check_output(output, &[state], &mut random, &context) as usize;
     }
     println!("{failed} queries failed, and {failed_later} at the end");
@@ -384,34 +384,30 @@ fn sums_over_huge_tables() {
     for pipeline in &totals.aggregates {
         pipeline.interpret(Rows::Batch(&[&[Some(-7), Some(i32::MIN as i64), Some(2)]], 3), &mut results).unwrap();
     }
-    let mut group = results.slots.clone();
-    group[0] = 1;
-    // This is what the runtime does at the end.
-    for &[low, high] in &totals.halves {
-        let sum = group[low] + (group[high] << 32);
-        (group[low], group[high]) = (sum & u32::MAX as i64, sum >> 32);
-    }
+    results.slots[0] = 1;
+    let group = repeated(&results.slots, &totals.output.pipeline.layout, &totals.halves, 1);
     totals.output.pipeline.interpret(Rows::Groups(&[group]), &mut results).unwrap();
     let sum = -5 + i32::MIN as i64;
     assert_eq!(results.output, [[sum, 1, (sum as f64 / 3.0).to_bits() as i64, 1]]);
 }
 
-/// Replaces some of the numbers that are kept for a group with others that are possible, so that sums may
-/// not fit.
-fn make_larger(group: &mut [i64], output: &Output, random: &mut Random) {
-    let Pipeline { layout, loops, .. } = &output.pipeline;
-    for step in &loops[0].steps {
-        let Step::Field { out, field } = *step else { continue };
-        let Field { ty, merge, .. } = layout.fields[field];
-        let Bounds { min, max, .. } = loops[0].bounds[out.0];
-        if merge == Merge::Add && random.chance(25) {
-            let is_half = (min, max) == (i64::MIN, i64::MAX);
-            let value = if is_half { random.next() as i64 >> 1 >> random.below(40) } else { random.between(min, max) };
-            group[field] = if ty == FieldType::Unsigned32 { value.min(u32::MAX as i64) } else { value };
-        }
+/// How often rows could be repeated in a table of this size. There are at most 400 of them.
+fn times(random: &mut Random, rows: usize) -> usize {
+    let most = rows / 400;
+    let some = 1 + random.below(most);
+    random.pick(&[1, some, most])
+}
+
+/// What's kept for a group if all of its rows come several times, so that sums may not fit. `halves` are put together as
+/// the runtime does it at the end.
+fn repeated(group: &[i64], layout: &Layout, halves: &[[usize; 2]], times: usize) -> Vec<i64> {
+    let repeat = |(value, field): (&i64, &Field)| *value as i128 * if field.merge == Merge::Add { times as i128 } else { 1 };
+    let mut group: Vec<i128> = group.iter().zip(&layout.fields).map(repeat).collect();
+    for &[low, high] in halves {
+        let sum = group[low] + (group[high] << 32);
+        (group[low], group[high]) = (sum & u32::MAX as i128, sum >> 32);
     }
-    // Otherwise the slot would be empty.
-    group[layout.marker] = group[layout.marker].max(1);
+    group.into_iter().map(|value| value.try_into().unwrap()).collect()
 }
 
 /// Returns whether nothing failed.
@@ -704,8 +700,8 @@ fn groups() {
         assert_eq!(merged.groups(), expected_merged.table, "{}", context());
 
         // The result, also of groups with much larger sums.
-        let mut groups = rows(&expected_merged.table);
-        groups.iter_mut().for_each(|group| make_larger(group, output, random));
+        let times = times(random, schema.rows);
+        let groups: Vec<_> = rows(&expected_merged.table).iter().map(|group| repeated(group, layout, &[], times)).collect();
         failed_later += !check_output(output, &groups, random, &context) as usize;
     }
     println!("{tested} queries, {failed} that failed, and {failed_later} at the end");

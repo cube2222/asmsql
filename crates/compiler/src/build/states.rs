@@ -252,6 +252,14 @@ impl Sum {
         }
     }
 
+    /// All values that the result can have, also for only some of the rows. Unlike the expression itself, it can be
+    /// beyond what the type's limits allow for each row, because the offset is only added at the end.
+    pub fn bounds(&self, table: &Table) -> Exact {
+        let Bounds { min, max, .. } = table.bounds(&self.value);
+        let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset as i128) * table.schema.rows as i128);
+        Exact { min: ends[0].min(ends[1]).min(0), max: ends[0].max(ends[1]).max(0) }
+    }
+
     /// Whether 64 bits are enough for all sums and products, which the statistics have to prove.
     pub fn fits(&self, table: &Table) -> bool {
         let rows = Bounds::new(0, table.schema.rows as i64);

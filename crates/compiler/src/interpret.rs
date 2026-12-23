@@ -180,7 +180,11 @@ impl Row<'_> {
                 }
                 Step::Pack { out, word, of } => {
                     // Together with the next word, because pieces can continue there.
-                    let bits = |(value, piece): &(Value, Packed)| (piece.code.encode(values[value]) as u128) << (piece.shift(*word) + 64);
+                    let bits = |(value, piece): &(Value, Packed)| {
+                        let code = piece.code.encode(values[value]) as u128;
+                        assert!(code >> piece.bits == 0, "{:?} doesn't fit into {piece}", values[value]);
+                        code << (piece.shift(*word) + 64)
+                    };
                     (out, Some((of.iter().map(bits).fold(0, |row, bits| row | bits) >> 64) as i64))
                 }
                 Step::Unpack { out, words, packed } => {

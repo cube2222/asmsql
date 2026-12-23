@@ -110,7 +110,7 @@ fn bounds(query: &Query, table: &Table, number: usize) -> Bounds {
     let of = |expr: &Expr, bounds: Bounds| Bounds { nullable: query.can_be_empty(expr, table), ..bounds };
     match aggregate {
         Aggregate::CountRows | Aggregate::Count(_) => table.count_bounds(),
-        Aggregate::Sum(expr) => of(expr, table.sum_bounds(expr).within(Bounds::ANY)),
+        Aggregate::Sum(expr) => of(expr, Sum::of(expr, table).bounds(table).within(Bounds::ANY)),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
         Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, table.bounds(expr)),
     }

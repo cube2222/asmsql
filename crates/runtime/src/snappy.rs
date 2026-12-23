@@ -251,6 +251,10 @@ fn choose(data: &[u8]) -> Snappy {
 }
 
 #[cfg(test)]
+#[path = "../tests/queries/random_snappy.rs"]
+pub mod random_snappy;
+
+#[cfg(test)]
 pub mod tests {
     use super::*;
     use std::ptr::null_mut;
@@ -333,55 +337,6 @@ pub mod tests {
         ]
     }
 
-    /// A page with elements that compressors rarely write, and its output.
-    pub fn random_page(random: &mut Random) -> (Vec<u8>, Vec<u8>) {
-        let (mut elements, mut output) = (vec![], vec![]);
-        let literals = 1 + random.below(3);
-        for _ in 0..random.below(60) {
-            if output.is_empty() || random.below(3) < literals {
-                let len = 1 + match random.below(10) {
-                    0..5 => random.below(60),
-                    5 => random.below(1000),
-                    6 => random.below(5000),
-                    _ => 4000 + random.below(80_000),
-                };
-                // The length can take more bytes than it needs.
-                let needed = [60, 1 << 8, 1 << 16].iter().filter(|most| len > **most).count();
-                let bytes = if needed == 0 { 0 } else { needed + random.below(5 - needed) };
-                elements.push(if bytes == 0 { len - 1 } else { 59 + bytes } as u8 * 4);
-                elements.extend(&(len as u32 - 1).to_le_bytes()[..bytes]);
-                let from = output.len();
-                output.extend((0..len).map(|_| random.below(256) as u8));
-                elements.extend(&output[from..]);
-            } else {
-                // Most of them are near.
-                let far = [1, 20, 2000, 70_000, usize::MAX][random.below(5)].min(output.len());
-                let offset = 1 + random.below(far);
-                let mut len = 1 + random.below(64);
-                if offset < 2048 && (4..12).contains(&len) {
-                    elements.extend([(offset >> 8 << 5 | (len - 4) << 2 | 1) as u8, offset as u8]);
-                } else if offset < 1 << 16 && random.below(20) > 0 {
-                    elements.push((len as u8 - 1) << 2 | 2);
-                    elements.extend((offset as u16).to_le_bytes());
-                } else {
-                    len = len.min(60);
-                    elements.push((len as u8 - 1) << 2 | 3);
-                    elements.extend((offset as u32).to_le_bytes());
-                }
-                (0..len).for_each(|_| output.push(output[output.len() - offset]));
-            }
-        }
-        let mut page = vec![];
-        let mut len = output.len();
-        while len >= 0x80 {
-            page.push(len as u8 | 0x80);
-            len >>= 7;
-        }
-        page.push(len as u8);
-        page.extend(elements);
-        (page, output)
-    }
-
     /// Decompresses a page in both ways. Returns how many bytes were used in place.
     fn check(page: &[u8], expected: &[u8], name: &str) -> usize {
         let (_guard, page) = Guarded::at_end(page, 64);
@@ -419,10 +374,24 @@ pub mod tests {
     }
 
     #[test]
+    fn random_elements() {
+        let mut random = Random(2);
+        for len in [0, 1, 7, 100, 5000, 70_000, 200_000] {
+            for (i, sample) in samples(len).into_iter().enumerate() {
+                for _ in 0..5 {
+                    let page = random_snappy::compress(&sample, &mut |n| random.below(n));
+                    assert!(snap::raw::Decoder::new().decompress_vec(&page).unwrap() == sample);
+                    check(&page, &sample, &format!("sample {i} with {len} bytes"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn random_pages() {
         let mut random = Random(1);
         for i in 0..1000 {
-            let (page, output) = random_page(&mut random);
+            let (page, output) = random_snappy::random_page(&mut |n| random.below(n));
             assert!(snap::raw::Decoder::new().decompress_vec(&page).unwrap() == output);
             check(&page, &output, &format!("page {i}"));
         }

@@ -1,6 +1,8 @@
 //! Parses SQL and resolves names and types.
 
+mod dates;
 mod expression;
+mod types;
 
 use crate::{Error, Expr, ExprKind, Plan, Result, Schema, SortKey, Type};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, TableScope, expression, integer, predicate};
@@ -87,9 +89,7 @@ impl Clauses {
         let filter = self.select.selection.as_ref().map(|filter| predicate(filter, &mut table)).transpose()?;
         let mut grouped = vec![];
         for key in keys(&self.select)? {
-            let key = self.grouped_by(key, &table)?;
-            let ast::Expr::Identifier(_) = key else { return unsupported(format!("grouping by `{key}`")) };
-            let key = expression(key, &mut table)?;
+            let key = expression(self.grouped_by(key, &table)?, &mut table)?;
             if !grouped.contains(&key) {
                 grouped.push(key);
             }
@@ -128,8 +128,9 @@ impl Clauses {
                 items.iter().find(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value)))
             }
             _ => match integer(key) {
-                Ok(position) => Some(at(position, items)?),
-                Err(_) => None,
+                Some(position) => Some(at(position, items)?),
+                None if matches!(key, ast::Expr::Value(_)) => return unsupported(format!("grouping by `{key}`")),
+                None => None,
             },
         };
         match item {
@@ -175,7 +176,7 @@ fn number_of_rows(expr: &ast::Expr) -> Result<Option<usize>> {
     if let ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Null, .. }) = expr {
         return Ok(None);
     }
-    let value = expression(expr, &mut NoColumns)?;
+    let value = expression(expr, &mut NoColumns)?.simplified(&|_| unreachable!("there are no columns"));
     match value.kind {
         ExprKind::Constant(rows @ 0..) if matches!(value.ty, Type::Int32 | Type::Int64) => Ok(Some(rows as usize)),
         _ => unsupported(format!("`{expr}` as a number of rows")),
@@ -191,8 +192,8 @@ fn at<T>(position: i128, items: &[T]) -> Result<&T> {
 /// The expression for a key in `ORDER BY`, which can also be the position of a column in the result.
 fn sorted_by(key: &ast::Expr, scope: &mut AliasScope) -> Result<Expr> {
     match integer(key) {
-        Ok(position) => Ok(at(position, scope.outputs)?.expr.clone()),
-        Err(_) => expression(key, scope),
+        Some(position) => Ok(at(position, scope.outputs)?.expr.clone()),
+        None => expression(key, scope),
     }
 }
 
@@ -245,18 +246,23 @@ fn filtered(input: Plan, predicate: Option<Expr>) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Column, Comparison, UnsupportedColumn};
+    use crate::{Aggregate, Arithmetic, Column, Comparison, ExprKind, Type, UnsupportedColumn};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
     }
 
     fn plan_with(sql: &str, unsupported: Vec<UnsupportedColumn>) -> Result<Query> {
-        let columns = vec![Column::new("a", Type::Int32, false), Column::new("v", Type::Int64, false)];
+        let columns = [("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4))];
+        let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
         parse(sql, |table| {
             assert_eq!(table, "ints");
             Ok(Schema { rows: 10, columns, unsupported })
         })
+    }
+
+    fn decimal(digits: u8, scale: u8) -> Type {
+        Type::Decimal { digits, scale }
     }
 
     /// What the query does with the table and with the groups, and which columns it picks at the end.
@@ -376,12 +382,20 @@ mod tests {
         assert_eq!(query("select a as x, count(*) as n from ints group by 1 having n > 5").1, compare(Comparison::Gt, long(1), 5));
         assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(0), 5)));
         let all = |sql| plan_with(sql, vec![]).map(|query| query.plan);
-        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a") else { panic!() };
-        assert_eq!(columns, [int(1), long(0)]);
+        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price") else { panic!() };
+        assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4))]);
         assert!(matches!(all("select * from ints group by v"), Err(Error::NotGrouped(name)) if name == "a"));
         let Ok(Plan::Project { columns, .. }) = all("select *, a from ints") else { panic!() };
-        assert_eq!(columns, [int(0), long(1), int(0)]);
+        assert_eq!(columns, [int(0), long(1), Expr::column(2, Type::Date), Expr::column(3, decimal(9, 2)), Expr::column(4, decimal(18, 4)), int(0)]);
         assert!(matches!(plan("select a, count(*) as v from ints group by a having v > 5"), Err(Error::NotGrouped(_))));
+
+        let sum = Expr::arithmetic(Arithmetic::Add, int(0), Expr::constant(1, Type::Int32), Type::Int32);
+        for sql in ["group by a + 1 having a + 1 > 5", "group by x having x > 5", "group by 1 having X > 5", "group by (a + 1) having x > 5"] {
+            let Parts { keys, having, .. } = parts(&format!("select a + 1 as x, count(*) from ints {sql}"));
+            assert_eq!((keys, having), (vec![sum.clone()], compare(Comparison::Gt, int(0), 5)), "{sql}");
+        }
+        // Other positions are only possible for constants.
+        assert_eq!(query("select 7, count(*) from ints group by 1 having count(*) > 5").0, [Expr::constant(7, Type::Int32)]);
     }
 
     #[test]
@@ -395,6 +409,7 @@ mod tests {
         assert_eq!(limit("offset 7"), (7, None));
         assert_eq!(limit("limit null offset null"), (0, None));
         assert_eq!(limit("limit (5000000000) offset 1"), (1, Some(5_000_000_000)));
+        assert_eq!(limit("limit 1 + 2 * 3 offset 5 - 5"), (0, Some(7)));
     }
 
     #[test]
@@ -406,6 +421,120 @@ mod tests {
         assert_eq!(comparison("a <> -3000000000"), (Comparison::Ge, i32::MIN as i64));
         assert_eq!(comparison("v >= -9223372036854775808"), (Comparison::Ge, i64::MIN));
         assert_eq!(comparison("v > 9223372036854775808"), (Comparison::Gt, i64::MAX));
+    }
+
+    /// The type of an expression over the table's columns.
+    fn type_of(sql: &str) -> Type {
+        let Aggregate::Max(value) = &parts(&format!("SELECT max({sql}) FROM ints")).aggregates[0] else { panic!("{sql}") };
+        value.ty
+    }
+
+    /// Mostly as in DuckDB. `typeof` says what its types are.
+    #[test]
+    fn types_of_results() {
+        for (sql, ty) in [
+            ("a + 1", Type::Int32),
+            ("a * a", Type::Int32),
+            ("a + 3000000000", Type::Int64),
+            ("a - v", Type::Int64),
+            ("-a", Type::Int32),
+            ("a + -2147483648", Type::Int64),
+            ("price + price", decimal(10, 2)),
+            ("price + a", decimal(13, 2)),
+            ("price + v", decimal(22, 2)),
+            ("price + tax", decimal(19, 4)),
+            ("price * price", decimal(18, 4)),
+            ("price * 0.5", decimal(11, 3)),
+            ("price * a", decimal(18, 2)),
+            ("price * v", decimal(28, 2)),
+            ("tax * tax * tax * tax", decimal(18, 16)),
+            ("tax * tax * tax * tax * tax", decimal(36, 20)),
+            ("1 - price", decimal(13, 2)),
+            ("a + 1.5", decimal(12, 1)),
+            ("-price", decimal(9, 2)),
+            ("d + 1", Type::Date),
+            ("v + d", Type::Date),
+            ("d - 1", Type::Date),
+            ("d - d", Type::Int64),
+            ("d + interval '1' day", Type::Date),
+            ("cast(a as date)", Type::Date),
+            ("cast(d as bigint)", Type::Int64),
+            ("cast(a as decimal)", decimal(18, 3)),
+            ("price::decimal(18, 4)", decimal(18, 4)),
+            ("a > 1", Type::Boolean),
+            ("a is null", Type::Boolean),
+        ] {
+            assert_eq!(type_of(sql), ty, "{sql}");
+        }
+        let all = parts("select sum(price), avg(price), sum(a), min(d), count(d), sum(a < 1) from ints");
+        let types: Vec<Type> = all.aggregates.iter().map(|aggregate| aggregate.ty()).collect();
+        assert_eq!(types, [decimal(38, 2), Type::Float, Type::Int64, Type::Date, Type::Int64, Type::Int64]);
+    }
+
+    #[test]
+    fn constants_are_calculated() {
+        let constant = |sql: &str| match parts(&format!("SELECT count(*) FROM ints GROUP BY a HAVING count(*) = 1 OR {sql} IS NULL")).having.unwrap().kind {
+            ExprKind::Or(_, is_null) => is_null.parts()[0].clone(),
+            _ => panic!("{sql}"),
+        };
+        assert_eq!(constant("(0.06 - 0.01)"), Expr::constant(5, decimal(4, 2)));
+        assert_eq!(constant("(date '1994-01-01' + interval '1' year)"), Expr::constant(9131, Type::Date));
+        assert_eq!(constant("(interval '1 month' + (date '2020-01-31' - 0))"), Expr::constant(18_321, Type::Date));
+        assert_eq!(constant("(-(2) * 3 + 1)"), Expr::constant(-5, Type::Int32));
+        assert_eq!(constant("1::decimal(5, 2)"), Expr::constant(100, decimal(5, 2)));
+        assert_eq!(constant("0::decimal(38, 20)"), Expr::constant(0, decimal(38, 20)));
+        assert!(matches!(constant("1::decimal(38, 20)").kind, ExprKind::Arithmetic { op: Arithmetic::Multiply, .. }));
+        // This fails, but only if there are rows.
+        assert!(matches!(constant("(2147483647 + 1)").kind, ExprKind::Arithmetic { op: Arithmetic::Add, .. }));
+    }
+
+    /// Constants move to the other side of a comparison. Then they are given the scale of the column.
+    #[test]
+    fn comparisons_with_constants() {
+        use Comparison::*;
+        for (sql, expected) in [
+            ("a + 1 < 5", (Lt, 4)),
+            ("5 > 1 + a", (Lt, 4)),
+            ("a - 7 >= 5", (Ge, 12)),
+            ("1 - a < 5", (Gt, -4)),
+            ("a * 2 = 10", (Eq, 5)),
+            ("a * -2 < 10", (Gt, -5)),
+            ("a * 2 + 1 <= 11", (Le, 5)),
+            // It's the same for all values, or the constant isn't moved.
+            ("a * 2 = 11", (Lt, i32::MIN as i64)),
+            ("a * 2 <> 11", (Ge, i32::MIN as i64)),
+            ("a * 2 < 11", (Lt, 11)),
+            ("a * 0 = 0", (Eq, 0)),
+            ("a - 1 < 2147483647", (Le, i32::MAX as i64)),
+            ("a < 1.5", (Le, 1)),
+            ("a >= -1.5", (Gt, -2)),
+            ("a = 1.5", (Lt, i32::MIN as i64)),
+            ("a = 2.0", (Eq, 2)),
+            ("price > 5", (Gt, 500)),
+            ("price <= 1.005", (Le, 100)),
+            ("price <> 1.005", (Ge, i32::MIN as i64)),
+            ("d >= '1994-01-01'", (Ge, 8766)),
+            ("'1994-01-01' < d", (Gt, 8766)),
+            ("d < date '1994-01-01' + interval '1' year", (Lt, 9131)),
+        ] {
+            assert_eq!(comparison(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn conditions() {
+        let filter = |sql: &str| parts(&format!("SELECT count(*) FROM ints WHERE {sql}")).filter.unwrap();
+        assert_eq!(filter("a BETWEEN 1 AND 5"), filter("a >= 1 AND a <= 5"));
+        assert_eq!(filter("a NOT BETWEEN 1 AND 5"), filter("a >= 1 AND a <= 5").negated());
+        assert_eq!(filter("NOT a < 5"), filter("a >= 5"));
+        assert_eq!(filter("NOT (NOT (a < 5 OR a > 7))"), filter("a < 5 OR a > 7"));
+        let list = |sql: &str| {
+            let ExprKind::In { list, .. } = filter(sql).kind else { panic!("{sql}") };
+            list
+        };
+        assert_eq!(list("a IN (6, -1, 6, 1.5, 2.0, 99999999999999999999999)"), [-1, 2, 6]);
+        assert_eq!(list("price IN (1, 0.5, 0.005)"), [50, 100]);
+        assert_eq!(list("d IN ('1970-01-02', date '1970-01-01')"), [0, 1]);
     }
 
     /// Nothing may be ignored silently, because that would give wrong results.
@@ -421,9 +550,15 @@ mod tests {
             "select sum(distinct a) from ints",
             "select sum(a) filter (where a > 1) from ints",
             "select sum(a) over () from ints",
-            "select sum(a + 1) from ints",
-            "select count(a) from ints",
+            "select sum(a, v) from ints",
+            "select sum(sum(a)) from ints",
+            "select median(a) from ints",
+            "select sum(d) from ints",
+            "select avg(d) from ints",
+            "select avg(a > 1) from ints",
             "select a from ints limit -1",
+            "select a from ints limit 1 - 2",
+            "select a from ints limit 2147483647 + 1",
             "select a from ints limit 1.5",
             "select a from ints limit '1'",
             "select a from ints limit 99999999999999999999",
@@ -436,16 +571,12 @@ mod tests {
             "select sum(a) from ints group by 1",
             "select a from ints group by 2",
             "select a from ints group by 0",
-            "select sum(a) from ints group by a + 1",
+            "select sum(a) from ints group by 1.5",
             "select sum(a) from ints group by url",
             "select sum(a) from ints group by all",
             "select sum(a) from ints group by ()",
             "select sum(a) from ints group by rollup (a)",
             "select sum(a) from ints group by grouping sets ((a), ())",
-            "select v + 1 from ints group by v",
-            "select v from ints group by v having sum(a) > 1 and v > 2",
-            "select v from ints group by v having sum(a) > v",
-            "select v from ints group by v having min(a) > 1",
             "select sum(a) from ints, ints",
             "select sum(a) from ints join ints on true",
             "select sum(a) from ints as t",
@@ -454,11 +585,38 @@ mod tests {
             "with t as (select 1) select sum(a) from ints",
             "select sum(a) from ints union all select sum(a) from ints",
             "select sum(a) from ints where a",
-            "select sum(a) from ints where a < 1 and a > 0",
-            "select sum(a) from ints where a < v",
-            "select sum(a) from ints where a < 1.5",
+            "select sum(a) from ints where a and a > 1",
             "select sum(a) from ints where a < null",
-            "select sum(a) from ints where a is null",
+            "select sum(a) from ints where a < '5'",
+            "select sum(a) from ints where a < 1e3",
+            "select sum(a) from ints where d < 5",
+            "select sum(a) from ints where d < 'yesterday'",
+            "select sum(a) from ints where d < '1994-02-30'",
+            "select sum(a) from ints where d + interval '1' month > d",
+            "select sum(a) from ints where d < date '1994-01-01' + interval '1' hour",
+            "select sum(a) from ints where (a > 1) = 1",
+            "select sum(a) from ints where a in (1, null)",
+            "select sum(a) from ints where a in (1, v)",
+            "select sum(a) from ints where a in (select 1)",
+            "select sum(a) from ints where a is true",
+            "select sum(a) from ints where a is distinct from 1",
+            "select sum(a / 2) from ints",
+            "select sum(a % 2) from ints",
+            "select sum(a + 9223372036854775808) from ints",
+            "select sum(a + 0.0000000000000000000000000000000000000001) from ints",
+            "select sum(a) from ints where a < 0.0000000000000000000000000000000000000001",
+            "select sum(a + (a > 1)) from ints",
+            "select max(d + d) from ints",
+            "select max(a - d) from ints",
+            "select max(-d) from ints",
+            "select max(cast(price as int)) from ints",
+            "select max(cast(price as decimal(9, 1))) from ints",
+            "select max(cast(a as double)) from ints",
+            "select max(cast(a as smallint)) from ints",
+            "select max(cast(a as decimal(39, 0))) from ints",
+            "select max(try_cast(v as int)) from ints",
+            "select max('text') from ints",
+            "select avg(a) + 1 from ints",
             "select sum(a) from ints; select sum(a) from ints",
             "select sum(url) from ints",
         ] {
@@ -466,5 +624,6 @@ mod tests {
         }
         assert!(matches!(plan("select sum(b) from ints"), Err(Error::UnknownColumn(_))));
         assert!(matches!(plan("select sum(a from ints"), Err(Error::Syntax(_))));
+        assert!(matches!(plan("select a + v from ints group by a"), Err(Error::NotGrouped(_))));
     }
 }

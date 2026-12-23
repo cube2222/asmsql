@@ -15,7 +15,7 @@
 //! needs a while to reach its full speed after a pause, so all engines first run a query a few times
 //! without measuring it, and more often if it's short.
 
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, allow_many_files, use_large_regions};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, allow_many_files, use_large_regions};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -29,7 +29,7 @@ const RUNS: usize = 9;
 const WARMUP: f64 = 0.1;
 
 /// The queries that run by default.
-const QUICK: [&str; 14] = [
+const QUICK: [&str; 16] = [
     "ints, plain, 2 aggregates",
     "ints, delta, 5 aggregates",
     "skewed, duckdb_v1",
@@ -44,6 +44,8 @@ const QUICK: [&str; 14] = [
     "sort, large rows",
     "top, 10 of 10,000",
     "rows, some rows",
+    "expressions, arithmetic, memory",
+    "expressions, tpch q6, duckdb",
 ];
 
 struct Query {
@@ -55,7 +57,8 @@ struct Query {
 
 #[derive(Clone)]
 enum Source {
-    /// A table in each engine's own format in memory: `ints`, or `keys` with keys to group by.
+    /// A table in each engine's own format in memory: `ints`, `keys` with keys to group by, or `lineitem` from
+    /// TPC-H.
     Memory(&'static str),
     Files(PathBuf),
 }
@@ -167,6 +170,7 @@ fn queries() -> Vec<Query> {
     }
     grouping_queries(&mut queries);
     sorting_queries(&mut queries);
+    expression_queries(&mut queries);
     queries
 }
 
@@ -231,6 +235,58 @@ fn sorting_queries(queries: &mut Vec<Query>) {
     add("rows, clickbench", "SELECT \"UserID\" FROM {} WHERE \"UserID\" = 435090932899640449", Source::Files(data().join("hits/*.parquet")));
 }
 
+fn expression_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source| queries.push(Query { name: format!("expressions, {name}"), sql: sql.into(), source });
+    let delta = || Source::Files(data().join("ints_delta.parquet"));
+    let arithmetic = "SELECT sum(v * 3 - b), sum(a + b), count(*) FROM {} WHERE a < 500000";
+    add("arithmetic, memory", arithmetic, Source::Memory("ints"));
+    add("arithmetic, delta", arithmetic, delta());
+    let many: Vec<String> = (1..=60).map(|i| format!("sum(a * {i} + b)")).collect();
+    for (name, sql) in [
+        ("product", "SELECT avg(v * a) FROM {}"),
+        // The statistics can't prove that these fit.
+        ("checked sum", "SELECT sum(a * 1000 + k * 600) FROM {} WHERE a + k < 2500000"),
+        ("checked product", "SELECT sum(a * b) FROM {} WHERE a + b < 90000"),
+        ("4 conditions, 0.1% pass", "SELECT count(*), sum(v) FROM {} WHERE a < 10000 AND b BETWEEN 200000 AND 400000 AND k > 1000000 AND v <> 7"),
+        ("4 conditions, 1% pass", "SELECT count(*), sum(v) FROM {} WHERE a < 100000 AND b BETWEEN 200000 AND 400000 AND k > 1000000 AND v <> 7"),
+        ("4 conditions, 10% pass", "SELECT count(*), sum(v) FROM {} WHERE a < 500000 AND b BETWEEN 200000 AND 600000 AND k > 1000000 AND v <> 7"),
+        ("4 conditions, 95% pass", "SELECT count(*), sum(v) FROM {} WHERE a < 980000 AND b BETWEEN 10000 AND 990000 AND k > 10000 AND v <> 7"),
+        ("or", "SELECT count(*), sum(v) FROM {} WHERE a < 100000 OR b > 800000 OR k IN (5, 70, 900, 11000)"),
+        ("min max avg", "SELECT min(v), max(v), avg(v), min(b), max(b), avg(b) FROM {} WHERE a < 500000"),
+        ("60 sums", &format!("SELECT {} FROM {{}}", many.join(", "))),
+        ("60 sums, 50% pass", &format!("SELECT {} FROM {{}} WHERE a < 500000", many.join(", "))),
+        ("group, min max avg", "SELECT k, min(v), max(v), avg(v) FROM {} GROUP BY k HAVING min(v) > 9900000"),
+        ("group, sum of product", "SELECT k, sum(v * a), count(*) FROM {} GROUP BY k HAVING count(*) > 30"),
+        ("group, dependent keys", "SELECT k, k - 1, k * 2, count(*) FROM {} GROUP BY k, k - 1, k * 2 HAVING count(*) > 30"),
+    ] {
+        add(name, sql, Source::Memory("ints"));
+    }
+    add("min max avg, nulls", "SELECT min(some_nulls), max(mostly_nulls), avg(some_nulls), count(mostly_nulls) FROM {}", Source::Files(synthetic("duckdb_v2")));
+    add("min max avg, wide", "SELECT min(wide), max(wide), avg(wide) FROM {}", Source::Files(synthetic("duckdb_v1")));
+    let q6 = "SELECT sum(l_extendedprice * l_discount) FROM {} WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1994-01-01' + INTERVAL '1' YEAR AND l_discount BETWEEN 0.06 - 0.01 AND 0.06 + 0.01 AND l_quantity < 24";
+    add("tpch q6, memory", q6, Source::Memory("lineitem"));
+    for writer in ["duckdb", "pyarrow"] {
+        add(&format!("tpch q6, {writer}"), q6, Source::Files(data().join(format!("tpch/lineitem_{writer}.parquet"))));
+    }
+    let discounted = "l_extendedprice * (1 - l_discount)";
+    let charges = format!("sum(l_quantity), sum(l_extendedprice), sum({discounted}), sum({discounted} * (1 + l_tax)), avg(l_quantity), avg(l_discount), count(*)");
+    for (name, sql) in [
+        ("tpch, sums of q1", &format!("SELECT {charges} FROM {{}} WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY")),
+        ("tpch, group, sums of q1", &format!("SELECT l_linenumber, {charges} FROM {{}} WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY GROUP BY l_linenumber")),
+    ] {
+        add(name, sql, Source::Memory("lineitem"));
+    }
+    let widths: Vec<String> = (0..90).map(|i| format!("sum(\"ResolutionWidth\" + {i})")).collect();
+    for (name, sql) in [
+        ("sums of ResolutionWidth", format!("SELECT {} FROM {{}}", widths.join(", "))),
+        ("avg UserID", "SELECT avg(\"UserID\") FROM {}".into()),
+        ("ClientIP - 1", "SELECT \"ClientIP\", \"ClientIP\" - 1, \"ClientIP\" - 2, \"ClientIP\" - 3, count(*) FROM {} GROUP BY \"ClientIP\", \"ClientIP\" - 1, \"ClientIP\" - 2, \"ClientIP\" - 3 HAVING count(*) > 5000".into()),
+        ("one counter", "SELECT \"WindowClientWidth\", \"WindowClientHeight\", count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15887 AND \"EventDate\" <= 15917 AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 AND \"URLHash\" = 2868770270353813622 GROUP BY \"WindowClientWidth\", \"WindowClientHeight\"".into()),
+    ] {
+        add(&format!("clickbench, {name}"), &sql, Source::Files(data().join("hits/*.parquet")));
+    }
+}
+
 /// `HAVING` only leaves a few groups, so that this doesn't measure how fast they are printed.
 fn grouping_queries(queries: &mut Vec<Query>) {
     let mut add = |name: &str, sql: &str, source| queries.push(Query { name: format!("group, {name}"), sql: sql.into(), source });
@@ -290,8 +346,12 @@ impl std::fmt::Display for Times {
 
 fn run(command: &mut Command, input: &str) -> String {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let output = std::thread::scope(|scope| {
+        // It may already print more than fits into the pipe while it's still reading.
+        scope.spawn(move || stdin.write_all(input.as_bytes()).unwrap());
+        child.wait_with_output().unwrap()
+    });
     let (stdout, stderr) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8_lossy(&output.stderr));
     let failed = !output.status.success() || stdout.contains("rror") || stderr.contains("rror");
     assert!(!failed, "{command:?} failed: {stdout}{stderr}");
@@ -313,19 +373,26 @@ fn milliseconds(output: &str, prefix: &str) -> Vec<f64> {
     output.lines().filter_map(number).map(|seconds| seconds * 1000.0).collect()
 }
 
+/// Creates the table `lineitem` in DuckDB or DataFusion.
+fn create_lineitem() -> String {
+    format!("CREATE TABLE lineitem AS SELECT {} FROM '{}/tpch/lineitem_duckdb.parquet';\n", LINEITEM.map(|(name, _, _)| name).join(", "), data().display())
+}
+
 fn time_duckdb(query: &Query, warmups: usize) -> Times {
-    let (database, table) = match &query.source {
-        Source::Memory(table) => (Some(data().join("ints.db")), table.to_string()),
-        Source::Files(path) => (None, format!("'{}'", path.display())),
+    let (database, table, setup) = match &query.source {
+        Source::Memory("lineitem") => (None, "lineitem".to_string(), create_lineitem()),
+        Source::Memory(table) => (Some(data().join("ints.db")), table.to_string(), String::new()),
+        Source::Files(path) => (None, format!("'{}'", path.display()), String::new()),
     };
     let sql = query.sql.replace("{}", &table);
-    let mut script = String::from("SET enable_progress_bar = false;\n.mode trash\n.timer on\n");
+    let mut script = format!("SET enable_progress_bar = false;\n.mode trash\n{setup}.timer on\n");
     script += &format!("{sql};\n").repeat(warmups + RUNS);
     Times::new(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
 }
 
 fn time_datafusion(query: &Query, warmups: usize) -> Times {
     let (setup, table) = match &query.source {
+        Source::Memory("lineitem") => (create_lineitem(), "lineitem".to_string()),
         Source::Memory(table) => {
             let file = if *table == "ints" { "ints_plain" } else { "keys" };
             (format!("CREATE TABLE {table} AS SELECT * FROM '{}/{file}.parquet';\n", data().display()), table.to_string())
@@ -369,6 +436,29 @@ fn compiling(query: &Query) -> String {
     text.split(',').next().unwrap().replace(" kernels", "")
 }
 
+const MONEY: Type = Type::Decimal { digits: 15, scale: 2 };
+
+/// The columns of `lineitem` that the queries use, and how to get the numbers that we store for them.
+const LINEITEM: [(&str, Type, &str); 6] = [
+    ("l_linenumber", Type::Int64, "l_linenumber"),
+    ("l_quantity", MONEY, "(l_quantity * 100)::BIGINT"),
+    ("l_extendedprice", MONEY, "(l_extendedprice * 100)::BIGINT"),
+    ("l_discount", MONEY, "(l_discount * 100)::BIGINT"),
+    ("l_tax", MONEY, "(l_tax * 100)::BIGINT"),
+    ("l_shipdate", Type::Date, "l_shipdate - DATE '1970-01-01'"),
+];
+
+fn lineitem() -> MemoryTable {
+    let numbers = LINEITEM.map(|(_, _, sql)| sql).join(", ");
+    let output = duckdb(None, &format!(".mode csv\n.headers off\nSELECT {numbers} FROM '{}/tpch/lineitem_duckdb.parquet';\n", data().display()));
+    let mut columns = LINEITEM.map(|_| vec![]);
+    for line in output.lines() {
+        columns.iter_mut().zip(line.split(',')).for_each(|(column, cell)| column.push(cell.parse::<i64>().unwrap()));
+    }
+    let column = |((name, ty, _), values): (&(&str, Type, &str), Vec<i64>)| (name.to_string(), MemoryColumn::typed(*ty, &values));
+    MemoryTable::new(LINEITEM.iter().zip(columns).map(column).collect())
+}
+
 /// The tables `ints` and `keys` as arrays.
 fn memory_tables() -> [(&'static str, MemoryTable); 2] {
     let output = duckdb(Some(&data().join("ints.db")), ".mode csv\n.headers off\nSELECT a, b, v, k FROM ints;\n");
@@ -403,7 +493,10 @@ fn main() {
         queries.push(Query { name: format!("{name}, again"), sql: sql.clone(), source: source.clone() });
     }
     let mut engine = Engine::new(Options::default());
-    if queries.iter().any(|q| matches!(q.source, Source::Memory(_))) {
+    if queries.iter().any(|q| matches!(q.source, Source::Memory("lineitem"))) {
+        engine.add("lineitem", lineitem());
+    }
+    if queries.iter().any(|q| matches!(q.source, Source::Memory("ints" | "keys"))) {
         memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));
     }
     println!("Best (median) of {RUNS} runs, in ms.\n");

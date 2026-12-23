@@ -133,6 +133,9 @@ impl Set {
 
 const NEVER: u32 = u32::MAX;
 
+/// The largest stack frame, limited by how far loads and stores of 64 bits reach.
+pub const MAX_SLOTS: usize = 2048;
+
 /// What the backward pass found out about an instruction. Positions count all instructions.
 #[derive(Clone, Copy)]
 struct Note {
@@ -207,7 +210,7 @@ fn analyze(function: &Function) -> Analysis {
             inst.outputs(&mut outputs);
             let mut note = Note { inputs: [NEVER; MAX_INPUTS], outputs: [NEVER; MAX_OUTPUTS], dead: false, merge: None };
             let unused = |o: &Output<Virtual>| temporary(o.register) && next[o.register.index()] == NEVER;
-            if !outputs.is_empty() && outputs.iter().all(unused) {
+            if !outputs.is_empty() && outputs.iter().all(unused) && !inst.saturates() && inst.target().is_none() {
                 note.dead = true;
                 notes[b].push(note);
                 continue;
@@ -225,6 +228,7 @@ fn analyze(function: &Function) -> Analysis {
                 && notes[b][insts.len() - 1 - (note.outputs[0] - start) as usize].inputs[0] == NEVER
                 && next[variable.index()] == note.outputs[0]
                 && next_jump > note.outputs[0]
+                && inst.target().is_none()
                 // An overwritten input is copied to the output first, so the others must survive that.
                 && (output.overwrites.is_none_or(|o| o == variable) || !inputs.contains(&variable))
             {
@@ -633,7 +637,7 @@ impl Function {
         let class = |r: Physical| if GENERAL.contains(r) { Class::General } else { Class::Vector };
         let saved: Vec<(Physical, Slot)> = touched.and(SAVED).iter().zip((frame..).map(Slot)).collect();
         let frame = Slot(frame + saved.len() as u32);
-        assert!(frame.0 < 256, "the stack frame is too large");
+        assert!(frame.0 < MAX_SLOTS as u32, "the stack frame is too large");
         let leave = |v: Physical| {
             let restore = saved.iter().map(|&(r, slot)| load(r, slot, class(r)));
             restore.chain((frame.0 > 0).then_some(Inst::leave { end: frame })).chain([Inst::ret { v }])

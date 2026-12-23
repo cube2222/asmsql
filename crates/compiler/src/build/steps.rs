@@ -1,21 +1,38 @@
 //! Makes the steps of a loop.
 
-use crate::{Expr, ExprKind, Input, Loop, Step, Value};
+use crate::{Bounds, Check, Comparison, Exact, Expr, ExprKind, Input, Loop, Step, Type, Value};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Steps {
     steps: Vec<Step>,
-    next: usize,
+    bounds: Vec<Bounds>,
     /// What has been calculated already.
-    known: HashMap<Expr, Value>,
+    known: HashMap<Expr, Known>,
+    /// Calculations may only fail in rows where all of these are true, or false if the second part is set.
+    when: Vec<(Value, bool)>,
+    /// How many of the calculations so far could fail.
+    checks: usize,
 }
 
+struct Known {
+    value: Value,
+    /// If it could fail, where it was checked.
+    when: Option<Vec<(Value, bool)>>,
+}
+
+/// Adds the step for a column of the input.
+pub type ColumnStep<'a> = dyn FnMut(&mut Steps, usize) -> Value + 'a;
+
 impl Steps {
-    /// Adds a step that makes a value.
+    /// Adds a step that makes a value about which nothing is known, apart from that it isn't null.
     pub fn add(&mut self, step: impl FnOnce(Value) -> Step) -> Value {
-        let out = Value(self.next);
-        self.next += 1;
+        self.add_bounded(Bounds::ANY, step)
+    }
+
+    pub fn add_bounded(&mut self, bounds: Bounds, step: impl FnOnce(Value) -> Step) -> Value {
+        let out = Value(self.bounds.len());
+        self.bounds.push(bounds);
         self.push(step(out));
         out
     }
@@ -24,28 +41,179 @@ impl Steps {
         self.steps.push(step);
     }
 
-    pub fn keep(&mut self, passes: Value) {
+    pub fn bounds(&self, value: Value) -> Bounds {
+        self.bounds[value.0]
+    }
+
+    pub fn constant(&mut self, value: i64, ty: Type) -> Value {
+        self.add_bounded(Bounds::constant(value), |out| Step::Constant { out, value, ty: ty.stored() })
+    }
+
+    /// From here on, only the rows for which this is true are active.
+    pub fn keep(&mut self, predicate: &Expr, column: &mut ColumnStep) {
+        let passes = self.condition(predicate, column);
         self.push(Step::Keep(passes));
     }
 
-    /// Adds the steps for an expression, unless it's known. `column` adds those for a column of the input.
-    pub fn expression(&mut self, expr: &Expr, column: &mut dyn FnMut(&mut Self, usize) -> Value) -> Value {
-        if let Some(value) = self.known.get(expr) {
+    /// Tells what's known about a column, now that some rows were filtered out.
+    pub fn assume(&mut self, column: &Expr, bounds: Bounds) {
+        if let Some(value) = self.known.get(column).map(|known| known.value)
+            && self.bounds(value) != bounds
+        {
+            let value = self.add_bounded(bounds, |out| Step::Assume { out, value });
+            self.known.insert(column.clone(), Known { value, when: None });
+        }
+    }
+
+    /// Forgets what was calculated, because columns have other numbers from here on.
+    pub fn change_input(&mut self) {
+        self.known.clear();
+    }
+
+    /// Adds the steps for an expression, unless it's known.
+    pub fn expression(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+        if let Some(Known { value, when }) = self.known.get(expr)
+            && when.as_ref().is_none_or(|when| *when == self.when)
+        {
+            self.checks += when.is_some() as usize;
             return *value;
         }
-        let value = match &expr.kind {
-            ExprKind::Column(number) => column(self, *number),
-            ExprKind::Constant(value) => self.add(|out| Step::Constant { out, value: *value, ty: expr.ty.stored() }),
-            ExprKind::Compare { op, left, right } => {
-                let [left, right] = [left, right].map(|side| self.expression(side, column));
-                self.add(|out| Step::Compare { out, op: *op, left, right })
-            }
-        };
-        self.known.insert(expr.clone(), value);
+        let checks = self.checks;
+        let value = self.calculate(expr, column);
+        let when = (self.checks > checks).then(|| self.when.clone());
+        self.known.insert(expr.clone(), Known { value, when });
         value
     }
 
+    fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+        match &expr.kind {
+            ExprKind::Column(number) => column(self, *number),
+            ExprKind::Constant(value) => self.constant(*value, expr.ty),
+            ExprKind::Arithmetic { op, left, right } => {
+                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                let exact = op.range(self.bounds(left), self.bounds(right));
+                let check = self.check(exact, expr.ty);
+                let bounds = Bounds { nullable: self.any_nullable(&[left, right]), ..exact.within(expr.ty.limits()) };
+                self.add_bounded(bounds, |out| Step::Arithmetic { out, op: *op, left, right, check })
+            }
+            ExprKind::Cast(value) => {
+                let value = self.expression(value, column);
+                let (bounds, exact) = (self.bounds(value), Exact::from(self.bounds(value)));
+                let Some(check) = self.check(exact, expr.ty) else { return value };
+                let bounds = Bounds { nullable: bounds.nullable, ..exact.within(expr.ty.limits()) };
+                self.add_bounded(bounds, |out| Step::Limit { out, value, check })
+            }
+            ExprKind::FloatOrder(value) => {
+                let value = self.expression(value, column);
+                let bounds = Bounds { nullable: self.any_nullable(&[value]), ..Bounds::ANY };
+                self.add_bounded(bounds, |out| Step::FloatOrder { out, value })
+            }
+            ExprKind::Compare { op, left, right } => {
+                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                self.compare(*op, left, right)
+            }
+            ExprKind::In { value: expr, list } => {
+                let value = self.expression(expr, column);
+                self.one_of(value, list, expr.ty)
+            }
+            ExprKind::And(left, right) => {
+                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                self.boolean(&[left, right], |out| Step::And { out, left, right })
+            }
+            ExprKind::Or(left, right) => {
+                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                self.boolean(&[left, right], |out| Step::Or { out, left, right })
+            }
+            ExprKind::Not(value) => {
+                let value = self.expression(value, column);
+                self.boolean(&[value], |out| Step::Not { out, value })
+            }
+            ExprKind::IsNull(value) => {
+                let value = self.expression(value, column);
+                let present = self.boolean(&[], |out| Step::Present { out, value });
+                self.boolean(&[], |out| Step::Not { out, value: present })
+            }
+        }
+    }
+
+    /// Whether a condition is true, so false where it's null. As in DuckDB, a row that `AND` or `OR` have
+    /// decided already can't fail in what comes after that. Anywhere else, all parts are calculated.
+    fn condition(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+        match &expr.kind {
+            ExprKind::And(left, right) => {
+                let left = self.condition(left, column);
+                self.when.push((left, false));
+                let right = self.condition(right, column);
+                self.when.pop();
+                self.boolean(&[], |out| Step::And { out, left, right })
+            }
+            ExprKind::Or(left, right) => {
+                let left = self.condition(left, column);
+                self.when.push((left, true));
+                let right = self.condition(right, column);
+                self.when.pop();
+                self.boolean(&[], |out| Step::Or { out, left, right })
+            }
+            _ => {
+                let value = self.expression(expr, column);
+                if self.bounds(value).nullable { self.boolean(&[], |out| Step::OrZero { out, value }) } else { value }
+            }
+        }
+    }
+
+    /// Whether the value is in the list, which is sorted. Numbers in a row only take two comparisons.
+    fn one_of(&mut self, value: Value, list: &[i64], ty: Type) -> Value {
+        let bounds = self.bounds(value);
+        let possible: Vec<i64> = list.iter().copied().filter(|constant| bounds.contains(*constant as i128)).collect();
+        let mut any = None;
+        for run in possible.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
+            let mut compare = |op, constant| {
+                let constant = self.constant(constant, ty);
+                self.compare(op, value, constant)
+            };
+            let is_in_run = match run {
+                [only] => compare(Comparison::Eq, *only),
+                [first, .., last] => {
+                    let (left, right) = (compare(Comparison::Ge, *first), compare(Comparison::Le, *last));
+                    self.boolean(&[value], |out| Step::And { out, left, right })
+                }
+                [] => unreachable!("runs aren't empty"),
+            };
+            any = Some(any.map_or(is_in_run, |left| self.boolean(&[value], |out| Step::Or { out, left, right: is_in_run })));
+        }
+        // Without any, it's still null if the value is.
+        any.unwrap_or_else(|| self.compare(Comparison::Ne, value, value))
+    }
+
+    fn compare(&mut self, op: Comparison, left: Value, right: Value) -> Value {
+        self.boolean(&[left, right], |out| Step::Compare { out, op, left, right })
+    }
+
+    /// Adds a step for a condition that is null if it depends on one of these being null.
+    fn boolean(&mut self, of: &[Value], step: impl FnOnce(Value) -> Step) -> Value {
+        self.add_bounded(Bounds { nullable: self.any_nullable(of), ..Type::Boolean.limits() }, step)
+    }
+
+    fn any_nullable(&self, values: &[Value]) -> bool {
+        values.iter().any(|value| self.bounds(*value).nullable)
+    }
+
+    /// What has to be checked for a result to be of this type.
+    fn check(&mut self, exact: Exact, ty: Type) -> Option<Check> {
+        let Bounds { min, max, .. } = ty.limits();
+        if exact.fits(ty.limits()) {
+            return None;
+        }
+        self.checks += 1;
+        let mut when = None;
+        for (value, negated) in self.when.clone() {
+            let value = if negated { self.boolean(&[], |out| Step::Not { out, value }) } else { value };
+            when = Some(when.map_or(value, |left| self.boolean(&[], |out| Step::And { out, left, right: value })));
+        }
+        Some(Check { min, max, when })
+    }
+
     pub fn build(self, input: Input) -> Loop {
-        Loop { input, steps: self.steps }
+        Loop { input, steps: self.steps, bounds: self.bounds }
     }
 }

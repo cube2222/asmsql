@@ -20,7 +20,7 @@
 //! Plain queries only have the last one, straight from the batches of the table. If the result is sorted,
 //! that pipeline makes rows to sort instead, and another one turns them into rows of the result.
 
-use crate::{ColumnType, Comparison, Condition, Type};
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, Type};
 use std::fmt;
 
 /// All that a query needs to run.
@@ -58,11 +58,14 @@ impl Kind {
 
 /// A query without groups.
 ///
-/// The state of a worker is a signed 64-bit integer for each field in the layout of `output`. They all
-/// start at 0. Two states are merged by adding them up, and the result of that is the only group.
+/// The state of a worker is a 64-bit integer for each field in the layout of `output`. They all start at
+/// 0. Two states are merged like two parts of a group, and the result of that is the only group.
 #[derive(Debug)]
 pub struct Totals {
-    pub aggregate: Pipeline,
+    /// Each one calculates some of the fields.
+    pub aggregates: Vec<Pipeline>,
+    /// The field that counts how many rows pass the filter, if there is one.
+    pub passed: Option<usize>,
     /// The fields with the low and the high halves of a sum. In the end, whatever doesn't fit in 32 bits
     /// is moved from the first one to the second one.
     pub halves: Vec<[usize; 2]>,
@@ -175,7 +178,7 @@ pub struct PipelineColumn {
 /// How a group is laid out in memory, in hash tables as well as in partitions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
-    /// First the ones that make up the key, then those that are added up when merging two groups.
+    /// First the ones that make up the key.
     pub fields: Vec<Field>,
     pub keys: usize,
     /// A field that is never 0. So a slot of only zeros is empty.
@@ -189,6 +192,17 @@ pub struct Layout {
 pub struct Field {
     pub offset: usize,
     pub ty: FieldType,
+    pub merge: Merge,
+}
+
+/// What happens to a field when two parts of a group are merged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Merge {
+    /// It's in the key, so it's the same in both.
+    Same,
+    Add,
+    /// Takes the larger one, as unsigned numbers.
+    Max,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +232,9 @@ impl From<ColumnType> for FieldType {
 pub struct Loop {
     pub input: Input,
     pub steps: Vec<Step>,
+    /// What's known about each value, by its number. It only holds in rows that are still active when the
+    /// value is calculated.
+    pub bounds: Vec<Bounds>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,18 +301,42 @@ impl Code {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Value(pub usize);
 
+/// Makes the query fail if a result isn't between two numbers. Not in rows that aren't active, or where the
+/// result is null.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Check {
+    pub min: i64,
+    pub max: i64,
+    /// Only where this is true. It's never null.
+    pub when: Option<Value>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Step {
     /// Reads a column at the current rows.
     Column { out: Value, column: usize },
     Constant { out: Value, value: i64, ty: ColumnType },
-    /// Null if either side is.
+    /// The same value, but with other bounds.
+    Assume { out: Value, value: Value },
+    /// Null if either side is. Without a check, the result certainly fits, or it wraps around on purpose.
+    Arithmetic { out: Value, op: Arithmetic, left: Value, right: Value, check: Option<Check> },
+    /// The same value, if it passes the check.
+    Limit { out: Value, value: Value, check: Check },
+    /// Null if either side is. Like all conditions, the result is 1 for true, and 0 for false.
     Compare { out: Value, op: Comparison, left: Value, right: Value },
+    /// Of two conditions. Null if it depends on one that is null.
+    And { out: Value, left: Value, right: Value },
+    Or { out: Value, left: Value, right: Value },
+    Not { out: Value, value: Value },
+    /// 1, or 0 if the value is null.
+    Present { out: Value, value: Value },
+    /// The value, or 0 if it's null.
+    OrZero { out: Value, value: Value },
     /// From here on, only the rows are active for which this is true. Not if it's null.
     Keep(Value),
     /// The [`hash`](crate::hash::hash) of several values. Null counts as 0.
     Hash { out: Value, of: Vec<(Value, ColumnType)>, mask: u32 },
-    /// The bits of a 64-bit float as a signed integer with the same order. The largest is NaN.
+    /// The bits of a 64-bit float as a signed integer with the same order. See [`ExprKind::FloatOrder`](crate::ExprKind::FloatOrder).
     FloatOrder { out: Value, value: Value },
     /// One word of a row that can be sorted, with the bits that these values have there.
     Pack { out: Value, word: usize, of: Vec<(Value, Packed)> },
@@ -307,11 +348,17 @@ pub enum Step {
 
     /// Counts the active rows.
     CountRows { slot: usize },
-    /// Counts the active rows where the value isn't null.
-    CountValues { value: Value, slot: usize },
-    /// Adds up the active values that aren't null. For 64-bit ones, `high` is the sum of their high
-    /// halves, and `low` that of their low halves without a sign, so neither can overflow.
-    Sum { value: Value, low: usize, high: Option<usize> },
+    /// Counts the active rows where none of the values is null.
+    CountValues { values: Vec<Value>, slot: usize },
+    /// Adds up the active values that aren't null.
+    Sum { value: Value, slot: usize },
+    /// The same for their low 32 bits, without a sign.
+    SumLow { value: Value, slot: usize },
+    /// The same for their high 32 bits, with their sign. Neither of the two can overflow.
+    SumHigh { value: Value, slot: usize },
+    /// Finds the largest or smallest active value that isn't null. The slot has its distance from `start`,
+    /// which none of the values is beyond, as an unsigned number.
+    Extreme { value: Value, slot: usize, start: i64, largest: bool },
     /// Puts the active rows into the buffer, together with their hash if they have one.
     Buffer { hash: Option<Value> },
 
@@ -321,10 +368,6 @@ pub enum Step {
     BufferedHash(Value),
     /// A field of the current group in the input.
     Field { out: Value, field: usize },
-    /// 1, or 0 if the value is null.
-    Present { out: Value, value: Value },
-    /// The value, or 0 if it's null.
-    OrZero { out: Value, value: Value },
     /// The low 32 bits without a sign.
     Low { out: Value, value: Value },
     /// The high 32 bits with their sign.
@@ -337,6 +380,9 @@ pub enum Step {
     NullIfNone { out: Value, value: Value, count: Value },
     /// `(high << 32) + low`. Fails if that doesn't fit in 64 bits.
     Whole { out: Value, low: Value, high: Value },
+    /// The bits of a float: the sum, divided by `count` and by 10 for each digit of the scale. `high` is as
+    /// in `Whole`, but there, everything fits.
+    Average { out: Value, low: Value, high: Option<Value>, count: Value, scale: u8 },
     /// Skips groups that belong to another partition than the one that is being merged.
     KeepPartition { hash: Value },
     /// Looks up the group with these key fields in the hash table, or adds it. `often_new` avoids a
@@ -344,6 +390,8 @@ pub enum Step {
     FindGroup { hash: Value, keys: Vec<Value>, often_new: bool },
     /// Adds to a field of the group that was found.
     Add { field: usize, value: Value },
+    /// Makes such a field at least this large, as unsigned numbers.
+    Raise { field: usize, value: Value },
     /// Appends a group with these fields to a partition.
     Push { hash: Value, fields: Vec<Value> },
     /// The value that was packed into a row, given all words of the row.
@@ -375,14 +423,49 @@ impl Step {
     /// Lists all steps, so that this isn't forgotten for new ones.
     fn can_fail(&self) -> bool {
         match self {
-            Step::Whole { .. } => true,
+            Step::Whole { .. } | Step::Limit { .. } => true,
+            Step::Arithmetic { check, .. } => check.is_some(),
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
-            Step::Compare { .. } | Step::Hash { .. } | Step::FloatOrder { .. } | Step::Pack { .. } => false,
+            Step::Assume { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
+            Step::Hash { .. } | Step::FloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
             Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
             Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. } => false,
-            Step::CountRows { .. } | Step::CountValues { .. } | Step::Sum { .. } | Step::FindGroup { .. } | Step::Add { .. } => false,
+            Step::CountRows { .. } | Step::CountValues { .. } | Step::Extreme { .. } | Step::FindGroup { .. } => false,
+            // Their totals are only put together at the end, in `Whole`.
+            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
+        }
+    }
+
+    /// The value that it makes, if there is one.
+    pub fn out(&self) -> Option<Value> {
+        match self {
+            Step::Column { out, .. }
+            | Step::Constant { out, .. }
+            | Step::Assume { out, .. }
+            | Step::Arithmetic { out, .. }
+            | Step::Limit { out, .. }
+            | Step::Compare { out, .. }
+            | Step::And { out, .. }
+            | Step::Or { out, .. }
+            | Step::Not { out, .. }
+            | Step::Present { out, .. }
+            | Step::OrZero { out, .. }
+            | Step::Hash { out, .. }
+            | Step::BufferedHash(out)
+            | Step::Field { out, .. }
+            | Step::Low { out, .. }
+            | Step::High { out, .. }
+            | Step::Tag { out, .. }
+            | Step::Untag { out, .. }
+            | Step::NullIfNone { out, .. }
+            | Step::Whole { out, .. }
+            | Step::Average { out, .. }
+            | Step::FloatOrder { out, .. }
+            | Step::Pack { out, .. }
+            | Step::Unpack { out, .. } => Some(*out),
+            _ => None,
         }
     }
 
@@ -390,20 +473,25 @@ impl Step {
     pub fn uses(&self) -> Vec<Value> {
         match self {
             Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Field { .. } => vec![],
-            Step::Compare { left, right, .. } => vec![*left, *right],
+            Step::Arithmetic { left, right, check, .. } => [*left, *right].into_iter().chain(check.and_then(|c| c.when)).collect(),
+            Step::Limit { value, check, .. } => [*value].into_iter().chain(check.when).collect(),
+            Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
-            Step::Keep(value) | Step::CountValues { value, .. } | Step::Sum { value, .. } => vec![*value],
+            Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
+            Step::CountValues { values, .. } => values.clone(),
+            Step::Extreme { value, .. } => vec![*value],
+            Step::Assume { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } | Step::FloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } => vec![*value],
             Step::Buffer { hash } => hash.iter().copied().collect(),
             Step::KeepPartition { hash } => vec![*hash],
-            Step::FloatOrder { value, .. } => vec![*value],
             Step::Pack { of, .. } => of.iter().map(|(value, _)| *value).collect(),
             Step::KeepBest { words } | Step::Unpack { words, .. } => words.clone(),
             Step::Tag { of, .. } => of.clone(),
             Step::Untag { value, tag, .. } => vec![*value, *tag],
             Step::NullIfNone { value, count, .. } => vec![*value, *count],
             Step::Whole { low, high, .. } => vec![*low, *high],
+            Step::Average { low, high, count, .. } => [*low, *count].into_iter().chain(*high).collect(),
             Step::FindGroup { hash, keys: values, .. } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
             Step::Output { cells } => cells.clone(),
         }
@@ -414,9 +502,9 @@ impl Step {
 
 impl fmt::Display for Pipelines {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let (mut all, output) = match &self.kind {
+        let (mut all, output): (Vec<_>, _) = match &self.kind {
             Kind::Rows(output) => (vec![], &**output),
-            Kind::Totals(t) => (vec![("aggregate", &t.aggregate)], &t.output),
+            Kind::Totals(t) => (t.aggregates.iter().map(|a| ("aggregate", a)).collect(), &t.output),
             Kind::Groups(g) => {
                 let pipelines = vec![
                     ("aggregate", &g.aggregate),
@@ -462,22 +550,38 @@ impl fmt::Display for Packed {
     }
 }
 
+impl fmt::Display for Check {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, ", from {} to {}", self.min, self.max)?;
+        self.when.map_or(Ok(()), |when| write!(f, " if {when}"))
+    }
+}
+
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let list = |values: &[Value]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
         match self {
             Step::Column { out, column } => write!(f, "{out} = column {column}"),
             Step::Constant { out, value, ty } => write!(f, "{out} = {value} as {ty:?}"),
+            Step::Assume { out, value } => write!(f, "{out} = {value}, with other bounds"),
+            Step::Arithmetic { out, op, left, right, check: None } => write!(f, "{out} = {left} {op:?} {right}"),
+            Step::Arithmetic { out, op, left, right, check: Some(check) } => write!(f, "{out} = {left} {op:?} {right}{check}"),
+            Step::Limit { out, value, check } => write!(f, "{out} = {value}{check}"),
             Step::Compare { out, op, left, right } => write!(f, "{out} = {left} {op:?} {right}"),
+            Step::And { out, left, right } => write!(f, "{out} = {left} and {right}"),
+            Step::Or { out, left, right } => write!(f, "{out} = {left} or {right}"),
+            Step::Not { out, value } => write!(f, "{out} = not {value}"),
             Step::Keep(value) => write!(f, "keep {value}"),
             Step::Hash { out, .. } => write!(f, "{out} = hash of {}", list(&self.uses())),
             Step::CountRows { slot } => write!(f, "slot {slot} += 1"),
-            Step::CountValues { value, slot } => write!(f, "slot {slot} += 1 if {value} is not null"),
-            Step::Sum { value, low, high: None } => write!(f, "slot {low} += {value}"),
-            Step::Sum { value, low, high: Some(high) } => write!(f, "slots {low} and {high} += halves of {value}"),
+            Step::CountValues { values, slot } => write!(f, "slot {slot} += 1 if not null: {}", list(values)),
+            Step::Sum { value, slot } => write!(f, "slot {slot} += {value}"),
+            Step::SumLow { value, slot } => write!(f, "slot {slot} += low half of {value}"),
+            Step::SumHigh { value, slot } => write!(f, "slot {slot} += high half of {value}"),
+            Step::Extreme { value, slot, start, largest: true } => write!(f, "slot {slot} = largest {value}, from {start}"),
+            Step::Extreme { value, slot, start, largest: false } => write!(f, "slot {slot} = smallest {value}, from {start}"),
             Step::Buffer { hash: Some(hash) } => write!(f, "append row and {hash} to buffer"),
             Step::Buffer { hash: None } => write!(f, "append row to buffer"),
-            Step::FloatOrder { out, value } => write!(f, "{out} = float {value} as an integer"),
             Step::Pack { out, word, of } => {
                 let parts = of.iter().map(|(value, packed)| format!("{value} at {packed}")).collect::<Vec<_>>().join(", ");
                 write!(f, "{out} = word {word} with {parts}")
@@ -494,11 +598,17 @@ impl fmt::Display for Step {
             Step::Untag { out, value, tag, bit } => write!(f, "{out} = {value}, or null if {tag} has bit {bit}"),
             Step::NullIfNone { out, value, count } => write!(f, "{out} = {value}, or null if {count} is 0"),
             Step::Whole { out, low, high } => write!(f, "{out} = whole sum of {low} and {high}"),
+            Step::Average { out, low, high, count, scale } => {
+                let sum = high.map_or(vec![*low], |high| vec![*low, high]);
+                write!(f, "{out} = {} / {count} / 10^{scale}", list(&sum))
+            }
+            Step::FloatOrder { out, value } => write!(f, "{out} = order of {value} as float"),
             Step::KeepPartition { hash } => write!(f, "keep if {hash} is in partition"),
             Step::FindGroup { hash, keys, often_new } => {
                 write!(f, "find group {} at {hash}{}", list(keys), if *often_new { ", often new" } else { "" })
             }
             Step::Add { field, value } => write!(f, "group.{field} += {value}"),
+            Step::Raise { field, value } => write!(f, "group.{field} = max(group.{field}, {value})"),
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),
             Step::Output { cells } => write!(f, "output {}", list(cells)),
         }

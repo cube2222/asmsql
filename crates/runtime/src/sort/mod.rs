@@ -19,7 +19,7 @@ use crate::{
     kernels::sorter,
     rows::{Chunk, Results},
     schedule::{Cancel, Stop, run_workers},
-    sink::{BATCH, GroupKernel, NO_STATE, check},
+    sink::{BATCH, GroupKernel, NO_STATE},
 };
 use compiler::{GroupState, Order, SortState, Sorter};
 use part::{Sorted, Sorting};
@@ -167,7 +167,7 @@ fn output<'a>(shared: &Results<'a>, kernel: &GroupKernel, sorted: Sorted, words:
     for rows in rows.chunks(BATCH * size) {
         let end = unsafe { chunk.numbers.as_mut_ptr().add(chunk.numbers.len()) };
         let mut state = GroupState { output: end, ..NO_STATE };
-        check(unsafe { kernel.run(rows.as_ptr().cast(), rows.len() / size, &mut state) })?;
+        unsafe { kernel.run(rows.as_ptr().cast(), rows.len() / size, &mut state)? };
         unsafe { chunk.numbers.set_len(chunk.numbers.len() + rows.len() / size * width) };
     }
     Ok(chunk)

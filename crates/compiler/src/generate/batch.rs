@@ -3,32 +3,31 @@
 //! Each step handles 8 rows, in two groups of 4. A mask with one 32-bit lane per row says which
 //! rows are active. What a value looks like in registers is only decided here, while generating.
 
-use super::{GroupState, Parameters, ROWS_PER_STEP, column_pointers, pack};
-use crate::{ColumnType, Comparison, Pipeline, Step, Value, hash};
-use backend::{BitRange, Builder, Cond, D2, P, S4, Val, Var, X};
-use std::{array::from_fn, collections::{BTreeMap, HashMap}, mem::offset_of};
+use super::{
+    Failures, GroupState, Parameters, ROWS_PER_STEP, address, column_pointers,
+    lanes::{Active, Calculator, Known, Lanes},
+    pack,
+};
+use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash};
+use backend::{BitRange, Builder, Cond, D2, Label, P, S4, Val, Var, X};
+use std::{
+    array::from_fn,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    mem::offset_of,
+};
 
 const GROUPS: usize = 2;
 
-/// Four rows of a value.
-#[derive(Clone, Copy)]
-pub enum Lanes {
-    Narrow(Val<S4>),
-    Wide([Val<D2>; 2]),
-    /// All bits of a lane are set for true, and none for false.
-    Mask(Val<S4>),
-}
+/// How many registers running results get together, if they are split into parts.
+const PARTS: usize = 16;
 
 /// Four rows of a value that may be null.
 #[derive(Clone, Copy)]
 pub struct Group {
     pub lanes: Lanes,
     /// Where it isn't null, or `None` if it never is.
-    pub valid: Option<Val<S4>>,
+    pub valid: Active,
 }
-
-/// Rows that are active, or `None` for all.
-type Active = Option<Val<S4>>;
 
 struct Column {
     values: Var<P>,
@@ -36,13 +35,24 @@ struct Column {
     ty: ColumnType,
 }
 
-/// A running sum, and the slots that it's added to at the end. There can be one per group, so that
-/// they don't have to wait for each other.
+/// A running result, and the slots that it's merged into at the end. It's split into several parts if there
+/// are enough registers.
 enum Total {
     /// The number of rows, in 32-bit lanes.
-    Count { sums: Vec<Var<S4>>, slots: Vec<usize> },
-    Sum { sums: Vec<Var<D2>>, slot: usize },
+    Count { parts: Vec<Var<S4>>, slots: Vec<usize> },
+    Sum { parts: Vec<Var<D2>>, slot: usize },
+    Extreme { best: Best, slot: usize, start: i64, largest: bool },
 }
+
+/// The largest or smallest value so far, for each lane.
+#[derive(Clone)]
+enum Best {
+    Narrow(Vec<Var<S4>>),
+    Wide(Vec<Var<D2>>),
+}
+
+/// The rows that a count is about: those where none of these values is null.
+type Counted = BTreeSet<Value>;
 
 /// Where the active rows are appended to.
 struct Buffer {
@@ -60,38 +70,48 @@ struct BufferedRows {
 }
 
 struct Generator<'a> {
-    steps: &'a [Step],
+    body: &'a Loop,
     f: &'a mut Builder,
+    known: Known,
     /// The ones that this loop reads, by number.
     columns: BTreeMap<usize, Column>,
     totals: Vec<Total>,
     buffer: Option<Buffer>,
     /// The first word of the largest row that's good enough, in all lanes.
     bound: Option<Var<D2>>,
+    few_pass: bool,
 }
 
-pub fn generate(f: &mut Builder, pipeline: &Pipeline, steps: &[Step], nulls: bool, parameters: Parameters) {
+pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, few_pass: bool, parameters: Parameters, failures: Failures) {
     let mut columns = BTreeMap::new();
-    for step in steps {
+    for step in &body.steps {
         if let Step::Column { column: number, .. } = *step {
             let column = &pipeline.columns[number];
             let (values, valid) = column_pointers(f, parameters.input, number, column, nulls);
             columns.insert(number, Column { values, valid, ty: column.ty });
         }
     }
-    let mut g = Generator { steps, f, columns, totals: vec![], buffer: None, bound: None };
-    if steps.iter().any(|s| matches!(s, Step::Buffer { .. })) {
+    let mut g = Generator { body, f, known: Known::default(), columns, totals: vec![], buffer: None, bound: None, few_pass };
+    if body.steps.iter().any(|s| matches!(s, Step::Buffer { .. })) {
         g.start_buffer(parameters.state);
     } else {
         g.start_totals();
     }
-    if steps.iter().any(|s| matches!(s, Step::KeepBest { .. })) {
+    if body.steps.iter().any(|s| matches!(s, Step::KeepBest { .. })) {
         let bound = g.f.ldr_p(parameters.state, offset_of!(GroupState, bound));
         let bound = g.f.ldr_x(bound, 0);
         let bound = g.f.dup_2d(bound);
         g.bound = Some(g.f.variable(bound));
     }
+    let can_fail = body.steps.iter().any(|s| matches!(s, Step::Arithmetic { check: Some(_), .. } | Step::Limit { .. }));
+    if can_fail {
+        g.f.clear_saturated();
+    }
     g.run(parameters.rows);
+    if can_fail {
+        let failed = g.f.saturated();
+        g.f.branch_not_zero(failed, failures.range);
+    }
     g.add_totals(parameters.state);
     g.finish_buffer(parameters);
 }
@@ -120,16 +140,28 @@ static MOVE_TO_FRONT: [[u8; 16]; 16] = {
     table
 };
 
+fn is_filter(step: &Step) -> bool {
+    matches!(step, Step::Keep(_) | Step::KeepBest { .. })
+}
+
 impl Generator<'_> {
+    fn calculator(&mut self) -> Calculator<'_> {
+        Calculator { f: self.f, known: &mut self.known }
+    }
+
+    fn bounds(&self, value: Value) -> Bounds {
+        self.body.bounds[value.0]
+    }
+
     fn start_buffer(&mut self, state: Var<P>) {
         let f = &mut *self.f;
         let pointer = |f: &mut Builder, field| {
             let pointer = f.ldr_p(state, field);
             f.variable(pointer)
         };
-        let has_hashes = self.steps.iter().any(|s| matches!(s, Step::Buffer { hash: Some(_) }));
+        let has_hashes = self.body.steps.iter().any(|s| matches!(s, Step::Buffer { hash: Some(_) }));
         let hashes = has_hashes.then(|| pointer(f, offset_of!(GroupState, hashes)));
-        let filtered = self.steps.iter().any(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. }));
+        let filtered = self.body.steps.iter().any(is_filter);
         let rows = filtered.then(|| {
             let out = pointer(f, offset_of!(GroupState, rows));
             let end = f.mov_x_imm(0);
@@ -153,47 +185,65 @@ impl Generator<'_> {
     }
 
     fn start_totals(&mut self) {
-        let sums = self.steps.iter().filter(|s| matches!(s, Step::Sum { .. })).count();
-        // With little else to do, a single running sum would be what the loop waits for.
-        let parts = if sums > 1 { 1 } else { GROUPS };
-        let zero = self.f.constant::<D2>([0; 2]);
-        let mut slots = vec![];
-        for step in self.steps {
-            if let Step::Sum { low, high, .. } = step {
-                slots.push(*low);
-                slots.extend(*high);
-            }
-        }
-        for slot in slots {
-            let sums = (0..parts).map(|_| self.f.variable(zero)).collect();
-            self.totals.push(Total::Sum { sums, slot });
-        }
-        let mut counts: Vec<(Option<usize>, Vec<usize>)> = vec![];
-        for step in self.steps {
+        let mut counts: Vec<(Counted, Vec<usize>)> = vec![];
+        for step in &self.body.steps {
             // Values that can't be null here are counted together with the rows.
-            let (what, slot) = match *step {
-                Step::CountRows { slot } => (None, slot),
-                Step::CountValues { value, slot } => (self.nullable_column(value), slot),
+            let (counted, slot) = match step {
+                Step::CountRows { slot } => (Counted::new(), *slot),
+                Step::CountValues { values, slot } => (self.counted(values), *slot),
                 _ => continue,
             };
-            match counts.iter_mut().find(|(w, _)| *w == what) {
+            match counts.iter_mut().find(|(c, _)| *c == counted) {
                 Some((_, slots)) => slots.push(slot),
-                None => counts.push((what, vec![slot])),
+                None => counts.push((counted, vec![slot])),
+            }
+        }
+        // For each result, how many vectors are added to it per step. With as many parts, none of them has to
+        // wait for another one.
+        let useful = |step: &Step| match step {
+            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } => GROUPS,
+            Step::Extreme { value, .. } => if self.bounds(*value).is_narrow() { GROUPS } else { 2 * GROUPS },
+            _ => 0,
+        };
+        let useful: Vec<usize> = self.body.steps.iter().map(useful).chain(counts.iter().map(|_| GROUPS)).collect();
+        let fits = |most: usize| useful.iter().map(|parts| parts.min(&most)).sum::<usize>() <= PARTS;
+        let most = [2 * GROUPS, GROUPS].into_iter().find(|most| fits(*most)).unwrap_or(1);
+        let zero = self.f.constant::<D2>([0; 2]);
+        for step in &self.body.steps {
+            match *step {
+                Step::Sum { slot, .. } | Step::SumLow { slot, .. } | Step::SumHigh { slot, .. } => {
+                    let parts = (0..most.min(GROUPS)).map(|_| self.f.variable(zero)).collect();
+                    self.totals.push(Total::Sum { parts, slot });
+                }
+                Step::Extreme { value, slot, start, largest } => {
+                    let best = if self.bounds(value).is_narrow() {
+                        let start = self.f.constant([start as u32; 4]);
+                        Best::Narrow((0..most.min(GROUPS)).map(|_| self.f.variable(start)).collect())
+                    } else {
+                        let start = self.f.constant([start as u64; 2]);
+                        Best::Wide((0..most).map(|_| self.f.variable(start)).collect())
+                    };
+                    self.totals.push(Total::Extreme { best, slot, start, largest });
+                }
+                _ => {}
             }
         }
         for (_, slots) in counts {
-            let sums = (0..parts).map(|_| self.f.variable(zero.cast())).collect();
-            self.totals.push(Total::Count { sums, slots });
+            let parts = (0..most.min(GROUPS)).map(|_| self.f.variable(zero.cast())).collect();
+            self.totals.push(Total::Count { parts, slots });
         }
     }
 
-    /// The column that a value is from, if it can be null in this version of the code.
-    fn nullable_column(&self, value: Value) -> Option<usize> {
-        let column = self.steps.iter().find_map(|s| match s {
-            Step::Column { out, column } if *out == value => Some(*column),
-            _ => None,
-        });
-        column.filter(|c| self.columns[c].valid.is_some())
+    /// The values among these that can be null in this version of the code.
+    fn counted(&self, values: &[Value]) -> Counted {
+        let can_be_null = |value: &Value| {
+            let column = self.body.steps.iter().find_map(|s| match s {
+                Step::Column { out, column } if out == value => Some(&self.columns[column]),
+                _ => None,
+            });
+            self.bounds(*value).nullable && column.is_none_or(|column| column.valid.is_some())
+        };
+        values.iter().copied().filter(can_be_null).collect()
     }
 
     /// Generates the loop over all rows.
@@ -239,77 +289,161 @@ impl Generator<'_> {
 
     /// Generates the steps of the loop once.
     fn step(&mut self, mut active: [Active; GROUPS]) {
+        self.known = Known::default();
+        let end = self.f.label();
         let mut values: HashMap<Value, [Group; GROUPS]> = HashMap::new();
-        for step in self.steps {
-            match *step {
+        for (number, step) in self.body.steps.iter().enumerate() {
+            let (out, groups) = match step {
                 Step::Column { out, column } => {
-                    values.insert(out, self.column(column));
+                    let nullable = self.bounds(*out).nullable;
+                    (out, self.column(*column).map(|group| Group { valid: group.valid.filter(|_| nullable), ..group }))
                 }
-                Step::Constant { out, value, ty } => {
-                    let lanes = match ty {
-                        ColumnType::Int32 => Lanes::Narrow(self.f.constant([value as u32; 4])),
-                        ColumnType::Int64 => Lanes::Wide([self.f.constant([value as u64; 2]); 2]),
-                    };
-                    values.insert(out, [Group { lanes, valid: None }; GROUPS]);
+                Step::Constant { out, value, .. } => (out, [Group { lanes: Lanes::Constant(*value), valid: None }; GROUPS]),
+                Step::Assume { out, value } => {
+                    let nullable = self.bounds(*out).nullable;
+                    (out, values[value].map(|group| Group { valid: group.valid.filter(|_| nullable), ..group }))
+                }
+                Step::Arithmetic { out, op, left, right, check } => {
+                    let bounds = [self.bounds(*left), self.bounds(*right)];
+                    let groups = from_fn(|g| {
+                        let (left, right) = (values[left][g], values[right][g]);
+                        let valid = self.calculator().both(left.valid, right.valid);
+                        let matters = self.matters(check.as_ref(), active[g], valid, &values, g);
+                        Group { lanes: self.calculator().arithmetic(*op, [left.lanes, right.lanes], bounds, *check, matters), valid }
+                    });
+                    (out, groups)
+                }
+                Step::Limit { out, value, check } => {
+                    let exact = self.bounds(*value).into();
+                    let groups = from_fn(|g| {
+                        let Group { lanes, valid } = values[value][g];
+                        let matters = self.matters(Some(check), active[g], valid, &values, g);
+                        Group { lanes: self.calculator().limit(lanes, exact, *check, matters), valid }
+                    });
+                    (out, groups)
                 }
                 Step::Compare { out, op, left, right } => {
-                    let (left, right) = (values[&left], values[&right]);
-                    let groups = from_fn(|g| Group {
-                        lanes: Lanes::Mask(self.compare(op, left[g].lanes, right[g].lanes)),
-                        valid: self.both(left[g].valid, right[g].valid),
+                    let narrow = self.bounds(*left).is_narrow() && self.bounds(*right).is_narrow();
+                    let groups = from_fn(|g| {
+                        let (left, right) = (values[left][g], values[right][g]);
+                        Group {
+                            lanes: Lanes::Mask(self.calculator().compare(*op, [left.lanes, right.lanes], narrow)),
+                            valid: self.calculator().both(left.valid, right.valid),
+                        }
                     });
-                    values.insert(out, groups);
+                    (out, groups)
+                }
+                Step::And { out, left, right } => (out, from_fn(|g| self.and_or(values[left][g], values[right][g], false))),
+                Step::Or { out, left, right } => (out, from_fn(|g| self.and_or(values[left][g], values[right][g], true))),
+                Step::Not { out, value } => (out, values[value].map(|group| Group { lanes: self.not(group.lanes), ..group })),
+                Step::Present { out, value } => {
+                    (out, values[value].map(|group| Group { lanes: group.valid.map_or(Lanes::Constant(1), Lanes::Mask), valid: None }))
+                }
+                Step::OrZero { out, value } => {
+                    let groups = values[value].map(|group| {
+                        let mask = self.calculator().mask(group.lanes);
+                        Group { lanes: Lanes::Mask(self.calculator().or_zero(mask, group.valid)), valid: None }
+                    });
+                    (out, groups)
+                }
+                Step::Hash { out, of, mask } => {
+                    let groups = from_fn(|g| {
+                        let of: Vec<_> = of.iter().map(|(value, ty)| (values[value][g], *ty)).collect();
+                        Group { lanes: Lanes::Narrow(self.hash(&of, *mask)), valid: None }
+                    });
+                    (out, groups)
                 }
                 Step::Keep(value) => {
-                    for (g, group) in values[&value].into_iter().enumerate() {
-                        let Lanes::Mask(mask) = group.lanes else { unreachable!("only comparisons are kept") };
-                        let valid = self.both(Some(mask), group.valid);
-                        active[g] = self.both(active[g], valid);
+                    for (g, group) in values[value].into_iter().enumerate() {
+                        let mut calculator = self.calculator();
+                        let passes = calculator.mask(group.lanes);
+                        active[g] = calculator.both(active[g], Some(passes));
                     }
+                    self.leave_early(number, active, end);
+                    continue;
                 }
-                Step::CountRows { slot } => self.count(active, slot),
-                Step::CountValues { value, slot } => {
-                    let groups = values[&value];
-                    let counted = from_fn(|g| self.both(active[g], groups[g].valid));
-                    self.count(counted, slot);
+                Step::CountRows { slot } => {
+                    self.count(active, *slot);
+                    continue;
                 }
-                Step::Sum { value, low, high } => {
-                    for (g, group) in values[&value].into_iter().enumerate() {
-                        let mask = self.both(active[g], group.valid);
-                        self.sum(g, group.lanes, mask, low, high);
-                    }
-                }
-                Step::Hash { out, ref of, mask } => {
-                    let groups = from_fn(|g| {
-                        let of: Vec<Group> = of.iter().map(|(value, _)| values[value][g]).collect();
-                        Group { lanes: Lanes::Narrow(self.hash(&of, mask)), valid: None }
+                Step::CountValues { values: counted, slot } => {
+                    let counted = from_fn(|g| {
+                        counted.iter().fold(active[g], |active, value| self.calculator().both(active, values[value][g].valid))
                     });
-                    values.insert(out, groups);
+                    self.count(counted, *slot);
+                    continue;
+                }
+                Step::Sum { value, slot } | Step::SumLow { value, slot } | Step::SumHigh { value, slot } => {
+                    for (g, group) in values[value].into_iter().enumerate() {
+                        let active = self.calculator().both(active[g], group.valid);
+                        match step {
+                            Step::Sum { .. } => self.sum(g, group.lanes, self.bounds(*value).is_narrow(), active, *slot),
+                            _ => self.sum_halves(g, group.lanes, active, *slot, matches!(step, Step::SumHigh { .. })),
+                        }
+                    }
+                    continue;
+                }
+                Step::Extreme { value, slot, .. } => {
+                    for (g, group) in values[value].into_iter().enumerate() {
+                        let active = self.calculator().both(active[g], group.valid);
+                        self.extreme(g, group.lanes, active, *slot);
+                    }
+                    continue;
                 }
                 Step::Buffer { hash } => {
-                    let lanes = |group: Group| if let Lanes::Narrow(lanes) = group.lanes { lanes } else { unreachable!() };
-                    self.append(hash.map(|hash| values[&hash].map(lanes)), active);
+                    let hashes = hash.map(|hash| values[&hash].map(|group| self.calculator().narrow(group.lanes)));
+                    self.append(hashes, active);
+                    continue;
                 }
                 Step::FloatOrder { out, value } => {
-                    let groups = values[&value].map(|group| pack::float_order_lanes(self.f, group));
-                    values.insert(out, groups);
+                    (out, values[value].map(|group| Group { lanes: pack::float_order_lanes(&mut self.calculator(), group.lanes), ..group }))
                 }
-                Step::Pack { out, word, ref of } => {
+                Step::Pack { out, word, of } => {
                     let groups = from_fn(|g| {
                         let of: Vec<_> = of.iter().map(|(value, piece)| (values[value][g], *piece)).collect();
-                        Group { lanes: pack::pack_lanes(self.f, word, &of), valid: None }
+                        Group { lanes: pack::pack_lanes(&mut self.calculator(), *word, &of), valid: None }
                     });
-                    values.insert(out, groups);
+                    (out, groups)
                 }
-                Step::KeepBest { ref words } => {
-                    for (g, word) in values[&words[0]].into_iter().enumerate() {
-                        let within = pack::lanes_within(self.f, word.lanes, self.bound.unwrap());
-                        active[g] = self.both(active[g], Some(within));
-                    }
+                Step::KeepBest { words } => {
+                    let bound = self.bound.unwrap();
+                    active = from_fn(|g| {
+                        let within = pack::lanes_within(self.f, values[&words[0]][g].lanes, bound);
+                        self.calculator().both(active[g], Some(within))
+                    });
+                    self.leave_early(number, active, end);
+                    continue;
                 }
                 _ => unreachable!("`{step}` is only for single rows"),
-            }
+            };
+            values.insert(*out, groups);
         }
+        self.f.place(end);
+    }
+
+    /// Jumps away if no row is active after this step, which is a filter. Only after the first filter, because
+    /// it can save the most work, and after the last one, because then it's certain that few rows are left. In
+    /// between, the CPU would often guess wrong.
+    fn leave_early(&mut self, step: usize, active: [Active; GROUPS], to: Label) {
+        let steps = &self.body.steps;
+        if !self.few_pass || ![steps.iter().position(is_filter), steps.iter().rposition(is_filter)].contains(&Some(step)) {
+            return;
+        }
+        let [first, second] = active.map(|active| active.expect("there was a filter"));
+        let any: Val<S4> = self.f.orr(first, second);
+        // The sum of both halves is only 0 if they are.
+        let any = self.f.addp_d(any.cast());
+        let any = self.f.fmov_x_d(any);
+        self.f.branch_zero(any, to);
+    }
+
+    /// The rows in which a check may fail.
+    fn matters(&mut self, check: Option<&Check>, active: Active, valid: Active, values: &HashMap<Value, [Group; GROUPS]>, group: usize) -> Active {
+        let check = check?;
+        let mut calculator = self.calculator();
+        let matters = calculator.both(active, valid);
+        let when = check.when.map(|when| calculator.mask(values[&when][group].lanes));
+        calculator.both(matters, when)
     }
 
     fn column(&mut self, column: usize) -> [Group; GROUPS] {
@@ -335,40 +469,41 @@ impl Generator<'_> {
         })
     }
 
-    fn compare(&mut self, op: Comparison, left: Lanes, right: Lanes) -> Val<S4> {
+    /// `decides` is what makes the result certain if either side has it: true for `OR`, and false for `AND`.
+    fn and_or(&mut self, left: Group, right: Group, decides: bool) -> Group {
+        let sides = [left, right].map(|side| self.calculator().mask(side.lanes));
         let f = &mut *self.f;
-        let mask = match (left, right) {
-            (Lanes::Narrow(l), Lanes::Narrow(r)) => match op {
-                Comparison::Eq | Comparison::Ne => f.cmeq_4s(l, r),
-                Comparison::Lt => f.cmgt_4s(r, l),
-                Comparison::Le => f.cmge_4s(r, l),
-                Comparison::Gt => f.cmgt_4s(l, r),
-                Comparison::Ge => f.cmge_4s(l, r),
-            },
-            (Lanes::Wide(l), Lanes::Wide(r)) => {
-                let [a, b] = from_fn(|i| match op {
-                    Comparison::Eq | Comparison::Ne => f.cmeq_2d(l[i], r[i]),
-                    Comparison::Lt => f.cmgt_2d(r[i], l[i]),
-                    Comparison::Le => f.cmge_2d(r[i], l[i]),
-                    Comparison::Gt => f.cmgt_2d(l[i], r[i]),
-                    Comparison::Ge => f.cmge_2d(l[i], r[i]),
-                });
-                f.uzp1_4s(a.cast(), b.cast())
-            }
-            _ => unreachable!("both sides have the same type"),
-        };
-        if op == Comparison::Ne { f.not_q(mask).cast() } else { mask }
+        let lanes = Lanes::Mask(if decides { f.orr(sides[0], sides[1]) } else { f.and(sides[0], sides[1]) });
+        if left.valid.is_none() && right.valid.is_none() {
+            return Group { lanes, valid: None };
+        }
+        let all = f.constant::<S4>([u32::MAX; 4]);
+        let valid = [left, right].map(|side| side.valid.unwrap_or(all));
+        let both: Val<S4> = f.and(valid[0], valid[1]);
+        let certain = [0, 1].map(|i| if decides { f.and(valid[i], sides[i]) } else { f.bic_q(valid[i], sides[i]).cast() });
+        let valid = certain.into_iter().fold(both, |all, side| f.orr(all, side));
+        Group { lanes, valid: Some(valid) }
+    }
+
+    fn not(&mut self, lanes: Lanes) -> Lanes {
+        let mask = self.calculator().mask(lanes);
+        Lanes::Mask(self.f.not_q(mask).cast())
     }
 
     /// The same as [`hash::hash`].
-    fn hash(&mut self, of: &[Group], mask: u32) -> Val<S4> {
+    fn hash(&mut self, of: &[(Group, ColumnType)], mask: u32) -> Val<S4> {
         let mut words = vec![];
-        for group in of {
-            let lanes = match group.lanes {
-                Lanes::Wide([a, b]) => vec![self.f.uzp1_4s(a.cast(), b.cast()), self.f.uzp2_4s(a.cast(), b.cast())],
-                Lanes::Narrow(lanes) | Lanes::Mask(lanes) => vec![lanes],
-            };
-            words.extend(lanes.into_iter().map(|lanes| group.valid.map_or(lanes, |valid| self.f.and(lanes, valid))));
+        for (group, ty) in of {
+            let mut calculator = self.calculator();
+            let mut add = |calculator: &mut Calculator, lanes| words.push(calculator.or_zero(lanes, group.valid));
+            if *ty == ColumnType::Int32 {
+                let lanes = calculator.narrow(group.lanes);
+                add(&mut calculator, lanes);
+            } else {
+                let [a, b] = calculator.wide(group.lanes);
+                let halves = [calculator.f.uzp1_4s(a.cast(), b.cast()), calculator.f.uzp2_4s(a.cast(), b.cast())];
+                halves.into_iter().for_each(|lanes| add(&mut calculator, lanes));
+            }
         }
         let f = &mut *self.f;
         let multiplier = f.constant::<S4>([hash::MULTIPLIER; 4]);
@@ -420,75 +555,142 @@ impl Generator<'_> {
         }
     }
 
-    fn both(&mut self, a: Active, b: Active) -> Active {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(self.f.and(a, b)),
-            (a, b) => a.or(b),
-        }
-    }
-
     fn count(&mut self, active: [Active; GROUPS], slot: usize) {
         // The slot of a count that's combined with another one isn't the first, and is skipped.
-        let sums = self.totals.iter().find_map(|t| match t {
-            Total::Count { sums, slots } if slots[0] == slot => Some(sums.clone()),
+        let parts = self.totals.iter().find_map(|t| match t {
+            Total::Count { parts, slots } if slots[0] == slot => Some(parts.clone()),
             _ => None,
         });
-        let Some(sums) = sums else { return };
+        let Some(parts) = parts else { return };
         for (g, active) in active.into_iter().enumerate() {
             let active = active.unwrap_or_else(|| self.f.constant([u32::MAX; 4]));
-            let sum = sums[g % sums.len()];
+            let part = parts[g % parts.len()];
             // Active lanes are -1.
-            let next = self.f.sub_4s(sum, active);
-            self.f.set(sum, next);
+            let next = self.f.sub_4s(part, active);
+            self.f.set(part, next);
         }
     }
 
-    fn sum(&mut self, group: usize, lanes: Lanes, mask: Active, low: usize, high: Option<usize>) {
-        match (lanes, high) {
-            (Lanes::Narrow(lanes), None) => self.add(group, lanes, mask, low, true),
-            (Lanes::Wide([a, b]), Some(high)) => {
-                let lows = self.f.uzp1_4s(a.cast(), b.cast());
-                let highs = self.f.uzp2_4s(a.cast(), b.cast());
-                self.add(group, lows, mask, low, false);
-                self.add(group, highs, mask, high, true);
-            }
-            _ => unreachable!("only wide values are summed in halves"),
-        }
-    }
-
-    /// Adds the lanes set in the mask to the running sum for a slot.
-    fn add(&mut self, group: usize, lanes: Val<S4>, mask: Active, slot: usize, signed: bool) {
-        let sums = self.totals.iter().find_map(|t| match t {
-            Total::Sum { sums, slot: s } if *s == slot => Some(sums),
+    /// The part of a sum that a group of rows is added to.
+    fn part_of_sum(&self, group: usize, slot: usize) -> Var<D2> {
+        let parts = self.totals.iter().find_map(|t| match t {
+            Total::Sum { parts, slot: s } if *s == slot => Some(parts),
             _ => None,
         });
-        let sums = sums.unwrap();
-        let sum = sums[group % sums.len()];
-        let lanes = mask.map_or(lanes, |mask| self.f.and(lanes, mask));
-        let next = if signed { self.f.sadalp_2d(sum, lanes) } else { self.f.uadalp_2d(sum, lanes) };
+        let parts = parts.unwrap();
+        parts[group % parts.len()]
+    }
+
+    fn sum(&mut self, group: usize, lanes: Lanes, narrow: bool, active: Active, slot: usize) {
+        let sum = self.part_of_sum(group, slot);
+        let mut calculator = self.calculator();
+        let next = if narrow {
+            let lanes = calculator.narrow(lanes);
+            let lanes = calculator.or_zero(lanes, active);
+            self.f.sadalp_2d(sum, lanes)
+        } else {
+            let lanes = calculator.wide(lanes);
+            let [a, b] = calculator.wide_or_zero(lanes, active);
+            let both = self.f.add_2d(a, b);
+            self.f.add_2d(sum, both)
+        };
         self.f.set(sum, next);
+    }
+
+    fn sum_halves(&mut self, group: usize, lanes: Lanes, active: Active, slot: usize, high: bool) {
+        let sum = self.part_of_sum(group, slot);
+        let mut calculator = self.calculator();
+        let [a, b] = calculator.wide(lanes).map(|lanes| lanes.cast());
+        let halves = if high { calculator.f.uzp2_4s(a, b) } else { calculator.f.uzp1_4s(a, b) };
+        let halves = calculator.or_zero(halves, active);
+        let next = if high { self.f.sadalp_2d(sum, halves) } else { self.f.uadalp_2d(sum, halves) };
+        self.f.set(sum, next);
+    }
+
+    fn extreme(&mut self, group: usize, lanes: Lanes, active: Active, slot: usize) {
+        let extreme = self.totals.iter().find_map(|t| match t {
+            Total::Extreme { best, slot: s, largest, .. } if *s == slot => Some((best.clone(), *largest)),
+            _ => None,
+        });
+        match extreme.unwrap() {
+            (Best::Narrow(parts), largest) => {
+                let part = parts[group % parts.len()];
+                let mut lanes = self.calculator().narrow(lanes);
+                if let Some(active) = active {
+                    lanes = self.f.select(active, lanes, part);
+                }
+                let next = if largest { self.f.smax_4s(part, lanes) } else { self.f.smin_4s(part, lanes) };
+                self.f.set(part, next);
+            }
+            (Best::Wide(parts), largest) => {
+                let mut calculator = self.calculator();
+                let lanes = calculator.wide(lanes);
+                let active = active.map(|active| calculator.wide_mask(active));
+                for (i, lanes) in lanes.into_iter().enumerate() {
+                    let part = parts[(group * 2 + i) % parts.len()];
+                    let mut better = if largest { self.f.cmgt_2d(lanes, part) } else { self.f.cmgt_2d(part, lanes) };
+                    if let Some(active) = active {
+                        better = self.f.and(better, active[i]);
+                    }
+                    let next = self.f.replace(part, better, lanes);
+                    self.f.set(part, next);
+                }
+            }
+        }
     }
 
     fn add_totals(&mut self, state: Var<P>) {
         for total in std::mem::take(&mut self.totals) {
+            let f = &mut *self.f;
             let (sum, slots) = match total {
-                Total::Count { sums, slots } => {
-                    let first = self.f.get(sums[0]);
-                    let all = sums[1..].iter().fold(first, |all, sum| self.f.add_4s(all, *sum));
-                    (self.f.uaddlv_4s(all), slots)
+                Total::Count { parts, slots } => {
+                    let first = f.get(parts[0]);
+                    let all = parts[1..].iter().fold(first, |all, part| f.add_4s(all, *part));
+                    (f.uaddlv_4s(all), slots)
                 }
-                Total::Sum { sums, slot } => {
-                    let first = self.f.get(sums[0]);
-                    let all = sums[1..].iter().fold(first, |all, sum| self.f.add_2d(all, *sum));
-                    (self.f.addp_d(all), vec![slot])
+                Total::Sum { parts, slot } => {
+                    let first = f.get(parts[0]);
+                    let all = parts[1..].iter().fold(first, |all, part| f.add_2d(all, *part));
+                    (f.addp_d(all), vec![slot])
+                }
+                Total::Extreme { best, slot, start, largest } => {
+                    let best = best.finish(f, largest);
+                    let start = f.constant::<X>(start as u64);
+                    let distance = if largest { f.sub_x(best, start) } else { f.sub_x(start, best) };
+                    let (state, offset) = address(f, state, slot * 8);
+                    let before = f.ldr_x(state, offset);
+                    let after = f.select_x(distance, Cond::Above, before, distance, before);
+                    f.str_x(after, state, offset);
+                    continue;
                 }
             };
-            let sum = self.f.fmov_x_d(sum);
+            let sum = f.fmov_x_d(sum);
             for slot in slots {
-                let before = self.f.ldr_x(state, slot * 8);
-                let after = self.f.add_x(before, sum);
-                self.f.str_x(after, state, slot * 8);
+                let (state, offset) = address(f, state, slot * 8);
+                let before = f.ldr_x(state, offset);
+                let after = f.add_x(before, sum);
+                f.str_x(after, state, offset);
             }
         }
+    }
+}
+
+impl Best {
+    /// The best of all lanes.
+    fn finish(self, f: &mut Builder, largest: bool) -> Val<X> {
+        let parts = match self {
+            Best::Narrow(parts) => {
+                let better = |f: &mut Builder, a: Val<S4>, b: Val<S4>| if largest { f.smax_4s(a, b) } else { f.smin_4s(a, b) };
+                let first = f.get(parts[0]);
+                let all = parts[1..].iter().fold(first, |all, part| better(f, all, part.fixed()));
+                let moved = f.ext_16b(all.cast(), all.cast(), 8);
+                let all = better(f, all, moved.cast());
+                vec![f.sxtl_2d(all)]
+            }
+            Best::Wide(parts) => parts.into_iter().map(|part| part.fixed()).collect(),
+        };
+        let lanes: Vec<Val<X>> = parts.into_iter().flat_map(|part| [f.fmov_x_d(part.cast()), f.umov_x_high(part)]).collect();
+        let better = if largest { Cond::Gt } else { Cond::Lt };
+        lanes.into_iter().reduce(|a, b| f.select_x(a, better, b, a, b)).unwrap()
     }
 }

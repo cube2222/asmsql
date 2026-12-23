@@ -1,8 +1,10 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Output, unsupported};
-use crate::{Aggregate, ColumnType, Comparison, Error, Expr, ExprKind, Result, Schema, Type};
-use sqlparser::ast::{self, BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, UnaryOperator};
+use super::{Output, dates, types, unsupported};
+use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Result, Schema, Type};
+use sqlparser::ast::{
+    self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, UnaryOperator,
+};
 
 /// What expressions in some part of a query are made of.
 pub trait Scope {
@@ -127,29 +129,56 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     }
     match expr {
         ast::Expr::Nested(inner) => expression(inner, scope),
-        ast::Expr::BinaryOp { left, op, right } => {
-            let op = match op {
-                BinaryOperator::Eq => Comparison::Eq,
-                BinaryOperator::NotEq => Comparison::Ne,
-                BinaryOperator::Lt => Comparison::Lt,
-                BinaryOperator::LtEq => Comparison::Le,
-                BinaryOperator::Gt => Comparison::Gt,
-                BinaryOperator::GtEq => Comparison::Ge,
-                _ => return unsupported(expr),
-            };
-            match (integer(left), integer(right)) {
-                (Err(_), Ok(constant)) => compare(op, expression(left, scope)?, constant),
-                (Ok(constant), Err(_)) => compare(op.swapped(), expression(right, scope)?, constant),
-                _ => unsupported(expr),
+        ast::Expr::Value(value) => literal(expr, &value.value),
+        ast::Expr::TypedString(string) if string.data_type == DataType::Date => date(expr, &string.value.value),
+        ast::Expr::UnaryOp { op, expr: inner } => match op {
+            UnaryOperator::Plus => expression(inner, scope),
+            UnaryOperator::Minus => types::negative(expression(inner, scope)?),
+            UnaryOperator::Not => Ok(not(predicate(inner, scope)?)),
+            _ => unsupported(expr),
+        },
+        ast::Expr::BinaryOp { left, op, right } => binary(expr, left, op, right, scope),
+        ast::Expr::Between { expr: value, negated, low, high } => {
+            let within = comparison(value, Comparison::Ge, low, scope)?.and(comparison(value, Comparison::Le, high, scope)?);
+            Ok(if *negated { not(within) } else { within })
+        }
+        ast::Expr::In { expr: value, target: InTarget::List(list), negated, global: false } => {
+            let within = one_of(value, list, scope)?;
+            Ok(if *negated { not(within) } else { within })
+        }
+        ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
+        ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
+        ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
+            if let (Some(value), DataType::Date) = (string(value), data_type) {
+                return date(expr, value);
             }
+            types::cast(expression(value, scope)?, sql_type(data_type)?)
         }
-        _ => {
-            let value = integer(expr)?;
-            let ty = if i32::try_from(value).is_ok() { Type::Int32 } else { Type::Int64 };
-            let value = value.try_into().or_else(|_| unsupported(format!("`{expr}` as a 64-bit integer")))?;
-            Ok(Expr::constant(value, ty))
-        }
+        _ => unsupported(expr),
     }
+}
+
+fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let mut arithmetic = |op| match (left, right) {
+        (date, ast::Expr::Interval(interval)) => moved(expr, expression(date, scope)?, interval, op),
+        (ast::Expr::Interval(interval), date) if op == Arithmetic::Add => moved(expr, expression(date, scope)?, interval, op),
+        _ => types::arithmetic(op, expression(left, scope)?, expression(right, scope)?),
+    };
+    let op = match op {
+        BinaryOperator::Plus => return arithmetic(Arithmetic::Add),
+        BinaryOperator::Minus => return arithmetic(Arithmetic::Subtract),
+        BinaryOperator::Multiply => return arithmetic(Arithmetic::Multiply),
+        BinaryOperator::And => return Ok(predicate(left, scope)?.and(predicate(right, scope)?)),
+        BinaryOperator::Or => return Ok(predicate(left, scope)?.or(predicate(right, scope)?)),
+        BinaryOperator::Eq => Comparison::Eq,
+        BinaryOperator::NotEq => Comparison::Ne,
+        BinaryOperator::Lt => Comparison::Lt,
+        BinaryOperator::LtEq => Comparison::Le,
+        BinaryOperator::Gt => Comparison::Gt,
+        BinaryOperator::GtEq => Comparison::Ge,
+        _ => return unsupported(expr),
+    };
+    comparison(left, op, right, scope)
 }
 
 /// An expression that is true or false.
@@ -158,13 +187,146 @@ pub fn predicate(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     if predicate.ty == Type::Boolean { Ok(predicate) } else { unsupported(format!("`{expr}` as a condition")) }
 }
 
-fn compare(op: Comparison, left: Expr, constant: i128) -> Result<Expr> {
-    if !matches!(left, Expr { ty: Type::Int32 | Type::Int64, kind: ExprKind::Column(_) }) {
-        return unsupported("comparing anything but a column or an aggregate");
+fn not(predicate: Expr) -> Expr {
+    match predicate.kind {
+        ExprKind::Compare { op, left, right } => Expr::compare(op.negated(), *left, *right),
+        ExprKind::Not(inner) => *inner,
+        _ => predicate.negated(),
     }
-    let (op, constant) = fit(op, constant, left.ty.stored());
-    let right = Expr::constant(constant, left.ty);
-    Ok(Expr::compare(op, left, right))
+}
+
+/// One side of a comparison, where a few more things are allowed than elsewhere.
+enum Side<'a> {
+    Value(Expr),
+    /// An integer with more than 64 bits.
+    Huge(i128),
+    /// A string, which becomes a date if it's compared with one.
+    String(&'a ast::Expr, &'a ast::Value),
+}
+
+fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
+    if let Some(value) = string(expr) {
+        return Ok(Side::String(expr, value));
+    }
+    if let Some(number) = integer(expr).filter(|number| i64::try_from(number.abs()).is_err()) {
+        return Ok(Side::Huge(number));
+    }
+    expression(expr, scope).map(Side::Value)
+}
+
+fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    match (side(left, scope)?, side(right, scope)?) {
+        (Side::Value(left), Side::Value(right)) => types::compare(op, left, right),
+        (Side::Value(value), Side::Huge(number)) => types::against(op, value, number, 0),
+        (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), value, number, 0),
+        (Side::Value(value), Side::String(expr, text)) if value.ty == Type::Date => types::compare(op, value, date(expr, text)?),
+        (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Date => types::compare(op, date(expr, text)?, value),
+        _ => unsupported(format!("comparing `{left}` with `{right}`")),
+    }
+}
+
+fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
+    let value = expression(value, scope)?;
+    if value.ty == Type::Float {
+        return unsupported("`IN` with floats");
+    }
+    let constant = |expr: &ast::Expr| {
+        let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
+        let constant = match side(expr, scope)? {
+            Side::Huge(number) if types::is_number(value.ty) => return Ok((number, 0)),
+            Side::String(expr, text) if value.ty == Type::Date => date(expr, text)?,
+            Side::Value(constant) => constant,
+            _ => return not_supported(),
+        };
+        let comparable = constant.ty == value.ty || types::is_number(constant.ty) && types::is_number(value.ty);
+        match types::constant(&constant) {
+            Some(number) if comparable => Ok((number as i128, types::scale(constant.ty))),
+            _ => not_supported(),
+        }
+    };
+    let constants = list.iter().map(constant).collect::<Result<Vec<_>>>()?;
+    types::one_of(value, &constants)
+}
+
+fn literal(expr: &ast::Expr, value: &ast::Value) -> Result<Expr> {
+    match value {
+        ast::Value::Boolean(value) => Ok(Expr::constant(*value as i64, Type::Boolean)),
+        ast::Value::Number(text, false) => number(text).map_or_else(|| unsupported(format!("`{expr}` as a number with 64 bits")), Ok),
+        _ => unsupported(expr),
+    }
+}
+
+fn number(text: &str) -> Option<Expr> {
+    let Some((whole, fraction)) = text.split_once('.') else {
+        let value = text.parse().ok()?;
+        let ty = if i32::try_from(value).is_ok() { Type::Int32 } else { Type::Int64 };
+        return Some(Expr::constant(value, ty));
+    };
+    let digits = u8::try_from(whole.len() + fraction.len()).ok().filter(|digits| *digits <= types::MAX_DIGITS)?;
+    let ty = Type::Decimal { digits, scale: fraction.len() as u8 };
+    Some(Expr::constant(format!("{whole}{fraction}").parse().ok()?, ty))
+}
+
+/// A literal integer of any size, because a constant in a comparison doesn't have to fit in the other
+/// side's type.
+pub fn integer(expr: &ast::Expr) -> Option<i128> {
+    match expr {
+        ast::Expr::UnaryOp { op: UnaryOperator::Minus, expr } => Some(-integer(expr)?),
+        ast::Expr::Nested(inner) => integer(inner),
+        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Number(digits, false), .. }) => digits.parse().ok(),
+        _ => None,
+    }
+}
+
+fn string(expr: &ast::Expr) -> Option<&ast::Value> {
+    match expr {
+        ast::Expr::Value(ast::ValueWithSpan { value: value @ ast::Value::SingleQuotedString(_), .. }) => Some(value),
+        _ => None,
+    }
+}
+
+fn date(expr: &ast::Expr, text: &ast::Value) -> Result<Expr> {
+    let days = if let ast::Value::SingleQuotedString(text) = text { dates::parse(text) } else { None };
+    days.map_or_else(|| unsupported(format!("`{expr}` as a date")), |days| Ok(Expr::constant(days, Type::Date)))
+}
+
+/// A date plus or minus an interval of whole days, which is a date again.
+fn moved(expr: &ast::Expr, date: Expr, interval: &ast::Interval, op: Arithmetic) -> Result<Expr> {
+    let text = match &*interval.value {
+        ast::Expr::Nested(inner) => inner.to_string(),
+        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }) => text.clone(),
+        other => other.to_string(),
+    };
+    let is_plain = interval.leading_precision.is_none() && interval.last_field.is_none() && interval.fractional_seconds_precision.is_none();
+    let Some((months, days)) = dates::interval(&text, interval.leading_field.as_ref()).filter(|_| is_plain) else {
+        return unsupported(format!("`{interval}`"));
+    };
+    let sign = if op == Arithmetic::Subtract { -1 } else { 1 };
+    match (date.ty, types::constant(&date)) {
+        (Type::Date, Some(start)) => Ok(Expr::constant(dates::add(start, sign * months, sign * days), Type::Date)),
+        (Type::Date, None) if months == 0 => types::arithmetic(op, date, Expr::constant(days, Type::Int32)),
+        (Type::Date, None) => unsupported(format!("`{expr}`, because it adds months to dates that aren't constant")),
+        _ => unsupported(expr),
+    }
+}
+
+fn sql_type(ty: &DataType) -> Result<Type> {
+    let decimal = |digits, scale| Type::Decimal { digits, scale };
+    match ty {
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Ok(Type::Int32),
+        DataType::BigInt(None) | DataType::Int8(None) => Ok(Type::Int64),
+        DataType::Boolean | DataType::Bool => Ok(Type::Boolean),
+        DataType::Date => Ok(Type::Date),
+        DataType::Decimal(info) | DataType::Numeric(info) => match *info {
+            ExactNumberInfo::None => Ok(decimal(18, 3)),
+            ExactNumberInfo::Precision(digits @ 1..=38) => Ok(decimal(digits as u8, 0)),
+            ExactNumberInfo::PrecisionAndScale(digits @ 1..=38, scale) if (0..=digits as i64).contains(&scale) => {
+                Ok(decimal(digits as u8, scale as u8))
+            }
+            _ => unsupported(format!("the type {ty}")),
+        },
+        _ => unsupported(format!("the type {ty}")),
+    }
 }
 
 fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope) -> Result<Aggregate> {
@@ -175,39 +337,22 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
     if expr.to_string() != format!("{name}({argument})") {
         return unsupported(expr);
     }
-    match (name.to_lowercase().as_str(), argument) {
-        ("count", FunctionArgExpr::Wildcard) => Ok(Aggregate::CountRows),
-        ("sum", FunctionArgExpr::Expr(ast::Expr::Identifier(name))) => Ok(Aggregate::Sum(table.named(name)?)),
+    let name = name.to_lowercase();
+    let value = match argument {
+        FunctionArgExpr::Wildcard if name == "count" => return Ok(Aggregate::CountRows),
+        FunctionArgExpr::Expr(value) => expression(value, table),
+        _ => return unsupported(expr),
+    };
+    let of_numbers = |aggregate: fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {
+        let is_possible = types::is_number(value.ty) || others.contains(&value.ty);
+        if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
+    };
+    match &name[..] {
+        "count" => Ok(Aggregate::Count(value?)),
+        "sum" => of_numbers(Aggregate::Sum, value?, &[Type::Boolean]),
+        "avg" => of_numbers(Aggregate::Average, value?, &[]),
+        "min" => Ok(Aggregate::Min(value?)),
+        "max" => Ok(Aggregate::Max(value?)),
         _ => unsupported(expr),
-    }
-}
-
-/// Integers of any size, because a constant doesn't have to fit in the column's type.
-pub fn integer(expr: &ast::Expr) -> Result<i128> {
-    match expr {
-        ast::Expr::UnaryOp { op: UnaryOperator::Minus, expr } => Ok(-integer(expr)?),
-        ast::Expr::Nested(inner) => integer(inner),
-        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Number(digits, _), .. }) => {
-            digits.parse().or_else(|_| unsupported(format!("`{expr}` as an integer")))
-        }
-        _ => unsupported(expr),
-    }
-}
-
-/// If the constant is out of range, the comparison has the same result for all values. This turns it
-/// into one that fits.
-fn fit(op: Comparison, constant: i128, ty: ColumnType) -> (Comparison, i64) {
-    if constant < ty.min() as i128 {
-        match op {
-            Comparison::Ne | Comparison::Gt | Comparison::Ge => (Comparison::Ge, ty.min()),
-            _ => (Comparison::Lt, ty.min()),
-        }
-    } else if constant > ty.max() as i128 {
-        match op {
-            Comparison::Ne | Comparison::Lt | Comparison::Le => (Comparison::Le, ty.max()),
-            _ => (Comparison::Gt, ty.max()),
-        }
-    } else {
-        (op, constant as i64)
     }
 }

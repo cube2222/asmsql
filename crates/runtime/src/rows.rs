@@ -9,7 +9,7 @@ use crate::{
     limit::{QueryMemory, Reservation},
     result::Rows,
     schedule::{Cancel, Stop},
-    sink::{BATCH, BatchKernel, NO_STATE, Sink, check},
+    sink::{BATCH, BatchKernel, NO_STATE, Sink, few_pass},
     sort,
 };
 use compiler::{ColumnBatch, GroupState, Order, Output};
@@ -32,7 +32,7 @@ pub struct Results<'a> {
     /// Whether nothing else has to be looked at once there are enough rows. An error in a group or in a sort
     /// key fails the query even if the limit would remove that row, so if there can be one, it goes on.
     can_stop: bool,
-    /// The error of a batch that wasn't needed so far.
+    /// The error of rows that weren't needed so far.
     failed: Mutex<Option<Error>>,
 }
 
@@ -180,6 +180,15 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// For rows that can't be calculated. If others are just as good, that only matters if there aren't enough.
+    pub fn leave_out(&self, error: Error) -> Result<()> {
+        if !self.shared.takes_any() {
+            return Err(error);
+        }
+        *self.shared.failed.lock().unwrap() = Some(error);
+        Ok(())
+    }
+
     fn enough(&self) {
         if self.shared.can_stop {
             self.shared.stop.enough();
@@ -222,6 +231,7 @@ impl<'a> Writer<'a> {
 /// The end of a scan for a query about rows.
 pub struct Worker<'a> {
     kernel: &'a BatchKernel<'a>,
+    few_pass: bool,
     writer: Writer<'a>,
     /// Row numbers, passed from one loop to the next.
     numbers: Vec<u32>,
@@ -229,19 +239,20 @@ pub struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     pub fn new(shared: &'a Results<'a>, kernel: &'a BatchKernel<'a>) -> Self {
-        Worker { kernel, writer: Writer::new(shared), numbers: vec![0; BATCH + 8] }
+        Worker { kernel, few_pass: false, writer: Writer::new(shared), numbers: vec![0; BATCH + 8] }
     }
 }
 
 impl Sink for Worker<'_> {
     unsafe fn batch(&mut self, columns: &mut [ColumnBatch], rows: usize) -> Result<()> {
-        let mut state = GroupState { rows: self.numbers.as_mut_ptr(), ..self.writer.state(rows)? };
-        let status = unsafe { self.kernel.run(columns, rows, &raw mut state) };
-        match check(status) {
-            Ok(()) => self.writer.add(&state),
-            // Other rows are just as good. This one only matters if there aren't enough.
-            Err(error) if self.writer.shared.takes_any() => *self.writer.shared.failed.lock().unwrap() = Some(error),
-            Err(error) => return Err(error),
+        // Without a filter, all rows are in the result, and generated code doesn't count them.
+        let mut state = GroupState { rows: self.numbers.as_mut_ptr(), buffered: rows as u64, ..self.writer.state(rows)? };
+        match unsafe { self.kernel.run(columns, rows, self.few_pass, &raw mut state) } {
+            Ok(()) => {
+                self.few_pass = few_pass(state.buffered as usize, rows);
+                self.writer.add(&state);
+            }
+            Err(error) => self.writer.leave_out(error)?,
         }
         Ok(())
     }
@@ -253,16 +264,16 @@ impl Sink for Worker<'_> {
 
 /// Puts together what all threads have.
 pub fn finish(shared: &Results, workers: Vec<Worker>, options: &Options, cancel: &Cancel) -> Result<Rows> {
-    if let Some(error) = shared.failed.lock().unwrap().take()
-        && shared.made.load(Relaxed) < shared.needed
-    {
-        return Err(error);
-    }
     collect(shared, workers.into_iter().map(|worker| worker.writer).collect(), options, cancel)
 }
 
 /// The result, from the rows that all threads made.
 pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel: &Cancel) -> Result<Rows> {
+    if let Some(error) = shared.failed.lock().unwrap().take()
+        && shared.made.load(Relaxed) < shared.needed
+    {
+        return Err(error);
+    }
     let Output { order, columns, width, offset, .. } = shared.query;
     let chunks: Vec<Chunk> = writers.into_iter().flat_map(|writer| writer.chunks).collect();
     let parts = match order {
@@ -290,7 +301,7 @@ fn skip(mut parts: Vec<Vec<i64>>, mut numbers: usize) -> Vec<Vec<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compiler::{ColumnType, Input, Loop, OutputColumn, Pipeline, PipelineColumn, Step, Type, Value};
+    use compiler::{Bounds, ColumnType, Input, Loop, OutputColumn, Pipeline, PipelineColumn, Step, Type, Value};
 
     /// `SELECT x * 2^32 FROM t LIMIT ... OFFSET ...`, which fails for values that are too large.
     fn query(limit: Option<usize>, offset: usize) -> Output {
@@ -301,7 +312,7 @@ mod tests {
             Step::Whole { out: product, low: zero, high: column },
             Step::Output { cells: vec![product] },
         ];
-        let loops = vec![Loop { input: Input::Buffer { filtered: false }, steps }];
+        let loops = vec![Loop { input: Input::Buffer { filtered: false }, steps, bounds: vec![Bounds::ANY; 3] }];
         let columns = vec![PipelineColumn { number: 0, ty: ColumnType::Int64, nullable: false }];
         let pipeline = Pipeline { columns, loops, ..Pipeline::default() };
         let columns = vec![OutputColumn { ty: Type::Int64, value: 0, present: None }];

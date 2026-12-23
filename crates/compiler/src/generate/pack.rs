@@ -1,10 +1,9 @@
 //! Packs values into rows that can be sorted, see [`Order`](crate::Order). There's a version for loops
 //! over batches, which only have to find out whether a row is good enough, and one for single rows.
 
-use super::{batch, rows::Scalar};
-use crate::{Code, Packed, build::INFINITY};
+use super::{batch::Group, lanes::{Calculator, Lanes}, rows::Scalar};
+use crate::{Code, Packed, plan::INFINITY};
 use backend::{BitRange, Builder, Cond, D2, Mask, P, S4, Val, Var, X};
-use batch::{Group, Lanes};
 use std::array::from_fn;
 
 /// The highest bit is the sign.
@@ -112,90 +111,80 @@ pub fn bound(f: &mut Builder, from: Val<P>, words: usize) -> Vec<Var<X>> {
 
 // ---- Batches ----
 
-pub fn float_order_lanes(f: &mut Builder, value: Group) -> Group {
-    let Lanes::Wide(lanes) = value.lanes else { unreachable!("floats have 64 bits") };
+pub fn float_order_lanes(c: &mut Calculator, lanes: Lanes) -> Lanes {
+    let lanes = c.wide(lanes);
+    let f = &mut *c.f;
     let [zero, infinity, nan, rest] = [0, INFINITY as u64, INFINITY as u64 + 1, i64::MAX as u64].map(|number| f.constant::<D2>([number; 2]));
-    let lanes = lanes.map(|lanes| {
+    Lanes::Wide(lanes.map(|lanes| {
         let size: Val<D2> = f.and(lanes, rest);
         let negative = f.sub_2d(zero, size);
         let is_negative = f.cmgt_2d(zero, lanes);
         let number = f.select(is_negative, negative, size);
         let is_nan = f.cmgt_2d(size, infinity);
         f.select(is_nan, nan, number)
-    });
-    Group { lanes: Lanes::Wide(lanes), ..value }
+    }))
 }
 
 /// Only the high halves of the word if the others are all 0.
-pub fn pack_lanes(f: &mut Builder, word: usize, of: &[(Group, Packed)]) -> Lanes {
+pub fn pack_lanes(c: &mut Calculator, word: usize, of: &[(Group, Packed)]) -> Lanes {
     if of.iter().all(|(_, piece)| piece.shift(word) >= 32) {
-        let mut packed = f.constant::<S4>([0; 4]);
+        let mut packed = c.f.constant::<S4>([0; 4]);
         for (value, piece) in of {
-            let number = encode_narrow(f, *value, piece.code);
-            let shift = f.constant::<S4>([piece.shift(word) as u32 - 32; 4]);
-            let number = f.ushl_4s(number, shift);
-            packed = f.orr(packed, number);
+            let number = encode_narrow(c, *value, piece.code);
+            let shift = c.f.constant::<S4>([piece.shift(word) as u32 - 32; 4]);
+            let number = c.f.ushl_4s(number, shift);
+            packed = c.f.orr(packed, number);
         }
         return Lanes::Narrow(packed);
     }
-    let mut packed = [f.constant::<D2>([0; 2]); 2];
+    let mut packed = [c.f.constant::<D2>([0; 2]); 2];
     for (value, piece) in of {
-        let number = encode_wide(f, *value, piece.code);
+        let number = encode_wide(c, *value, piece.code);
         // Negative numbers shift to the right.
-        let shift = f.constant::<D2>([piece.shift(word) as u64; 2]);
+        let shift = c.f.constant::<D2>([piece.shift(word) as u64; 2]);
         packed = from_fn(|i| {
-            let number = f.ushl_2d(number[i], shift);
-            f.orr(packed[i], number)
+            let number = c.f.ushl_2d(number[i], shift);
+            c.f.orr(packed[i], number)
         });
     }
     Lanes::Wide(packed)
 }
 
 /// The low halves of the numbers, which is all of them if they fit.
-fn encode_narrow(f: &mut Builder, value: Group, code: Code) -> Val<S4> {
-    let one = f.constant::<S4>([1; 4]);
+fn encode_narrow(c: &mut Calculator, value: Group, code: Code) -> Val<S4> {
     match code {
-        Code::Null { last } => match value.valid {
-            Some(valid) if last => f.add_4s(valid, one),
-            Some(valid) => f.and(valid, one),
-            None => f.constant([!last as u32; 4]),
-        },
+        Code::Null { last } => {
+            let one = c.f.constant::<S4>([1; 4]);
+            match value.valid {
+                Some(valid) if last => c.f.add_4s(valid, one),
+                Some(valid) => c.f.and(valid, one),
+                None => c.f.constant([!last as u32; 4]),
+            }
+        }
         Code::Distance { from, descending, null } => {
-            let lanes = match value.lanes {
-                Lanes::Narrow(lanes) => lanes,
-                Lanes::Wide([a, b]) => f.uzp1_4s(a.cast(), b.cast()),
-                Lanes::Mask(lanes) => f.and(lanes, one),
-            };
-            let from = f.constant::<S4>([from as u32; 4]);
-            let distance = if descending { f.sub_4s(from, lanes) } else { f.sub_4s(lanes, from) };
+            let lanes = c.narrow(value.lanes);
+            let from = c.f.constant::<S4>([from as u32; 4]);
+            let distance = if descending { c.f.sub_4s(from, lanes) } else { c.f.sub_4s(lanes, from) };
             let (Some(null), Some(valid)) = (null, value.valid) else { return distance };
-            let null = f.constant::<S4>([null as u32; 4]);
-            f.select(valid, distance, null)
+            let null = c.f.constant::<S4>([null as u32; 4]);
+            c.f.select(valid, distance, null)
         }
     }
 }
 
-fn encode_wide(f: &mut Builder, value: Group, code: Code) -> [Val<D2>; 2] {
+fn encode_wide(c: &mut Calculator, value: Group, code: Code) -> [Val<D2>; 2] {
     let Code::Distance { from, descending, null } = code else {
-        let narrow = encode_narrow(f, value, code);
-        return [f.uxtl_2d(narrow), f.uxtl2_2d(narrow)];
+        let narrow = encode_narrow(c, value, code);
+        return [c.f.uxtl_2d(narrow), c.f.uxtl2_2d(narrow)];
     };
-    let lanes = match value.lanes {
-        Lanes::Wide(lanes) => lanes,
-        Lanes::Narrow(lanes) => [f.sxtl_2d(lanes), f.sxtl2_2d(lanes)],
-        Lanes::Mask(lanes) => {
-            let one = f.constant::<S4>([1; 4]);
-            let lanes = f.and(lanes, one);
-            [f.uxtl_2d(lanes), f.uxtl2_2d(lanes)]
-        }
-    };
-    let valid = value.valid.map(|valid| [f.sxtl_2d(valid), f.sxtl2_2d(valid)]);
-    let from = f.constant::<D2>([from as u64; 2]);
+    let lanes = c.wide(value.lanes);
+    let valid = value.valid.map(|valid| c.wide_mask(valid));
+    let from = c.f.constant::<D2>([from as u64; 2]);
     from_fn(|i| {
-        let distance = if descending { f.sub_2d(from, lanes[i]) } else { f.sub_2d(lanes[i], from) };
+        let distance = if descending { c.f.sub_2d(from, lanes[i]) } else { c.f.sub_2d(lanes[i], from) };
         let (Some(null), Some(valid)) = (null, valid) else { return distance };
-        let null = f.constant::<D2>([null; 2]);
-        f.select(valid[i], distance, null)
+        let null = c.f.constant::<D2>([null; 2]);
+        c.f.select(valid[i], distance, null)
     })
 }
 
@@ -210,6 +199,6 @@ pub fn lanes_within(f: &mut Builder, word: Lanes, bound: Var<D2>) -> Val<S4> {
             let [a, b] = [a, b].map(|word| f.cmhs_2d(bound, word));
             f.uzp1_4s(a.cast(), b.cast())
         }
-        Lanes::Mask(_) => unreachable!("words are numbers"),
+        Lanes::Mask(_) | Lanes::Constant(_) => unreachable!("words are packed"),
     }
 }

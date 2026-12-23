@@ -4,7 +4,7 @@ use crate::common::*;
 use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, SortOptions, Type};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-fn table(columns: &[TestColumn]) -> MemoryTable {
+pub fn table(columns: &[TestColumn]) -> MemoryTable {
     let columns = columns.iter().map(|c| {
         let column = if c.nullable {
             MemoryColumn::nullable(c.ty, &c.values)
@@ -251,10 +251,10 @@ fn groups_need_memory() {
     let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, ..Default::default() }, sql);
     let sql = "SELECT k, count(*) FROM t GROUP BY k";
     assert_eq!(run(1000, sql).unwrap().rows.len(), 1_000_000);
-    let error = run(30, sql).unwrap_err();
-    assert_eq!(error.to_string(), "the query needs more than the limit of 30 MB of memory");
+    let error = run(12, sql).unwrap_err();
+    assert_eq!(error.to_string(), "the query needs more than the limit of 12 MB of memory");
     // Only the groups count, not the rows.
-    assert_eq!(run(30, "SELECT count(*) FROM t WHERE k < 1000 GROUP BY k").unwrap().rows.len(), 1000);
+    assert_eq!(run(12, "SELECT count(*) FROM t WHERE k < 1000 GROUP BY k").unwrap().rows.len(), 1000);
 }
 
 /// Rows count towards the same limit as groups, while they are sorted and as a result. With a limit, there are

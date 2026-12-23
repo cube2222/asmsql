@@ -1,0 +1,123 @@
+//! What follows from the filter: which parts of the table can be skipped, and what's known about the
+//! columns of the rows that pass.
+
+use crate::{Bounds, Comparison, Condition, Expr, ExprKind};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The conditions that all have to be true. Simple ones that can't fail, whatever the data is, come first, so
+/// that they protect the others.
+pub fn conjuncts(predicate: &Expr, input: &dyn Fn(usize) -> Bounds) -> Vec<Expr> {
+    let mut all = predicate.conjuncts();
+    all.sort_by_key(|expr| expr.is_fallible());
+    // This can split them further, but the order must not depend on statistics.
+    let simplified = all.iter().flat_map(|expr| expr.simplified(input).conjuncts().into_iter().cloned().collect::<Vec<_>>());
+    simplified.filter(|expr| expr.kind != ExprKind::Constant(1)).collect()
+}
+
+/// Conditions of a form that the scan can use. Not from anything after a part that can fail, because then it
+/// would depend on what's skipped whether that happens.
+pub fn conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<Condition> {
+    let mut conditions = vec![];
+    for expr in filter.iter().take_while(|expr| !expr.can_fail(input)) {
+        if expr.kind == ExprKind::Constant(0) {
+            // Nothing passes, so it can be said about any column.
+            conditions.push(Condition { column: 0, op: Comparison::Lt, constant: i64::MIN });
+        }
+        if let Some(condition) = comparison(expr) {
+            conditions.push(condition);
+            continue;
+        }
+        for (column, (min, max)) in ranges(expr) {
+            conditions.push(Condition { column, op: Comparison::Ge, constant: min });
+            conditions.push(Condition { column, op: Comparison::Le, constant: max });
+        }
+    }
+    conditions
+}
+
+/// What's known about each column in the rows that pass.
+pub fn narrow(filter: &[Expr], mut columns: Vec<Bounds>) -> Vec<Bounds> {
+    for expr in filter {
+        for (column, (min, max)) in ranges(expr) {
+            let before = columns[column];
+            let (min, max) = (min.max(before.min), max.min(before.max));
+            // Otherwise no row passes, and anything is right.
+            if min <= max {
+                columns[column] = Bounds { min, max, ..before };
+            }
+        }
+        not_null(expr).into_iter().for_each(|column| columns[column].nullable = false);
+    }
+    columns
+}
+
+/// A comparison between a column and a constant.
+fn comparison(expr: &Expr) -> Option<Condition> {
+    let ExprKind::Compare { op, left, right } = &expr.kind else { return None };
+    match (&left.kind, &right.kind) {
+        (_, &ExprKind::Constant(constant)) => Some(Condition { column: column(left)?, op: *op, constant }),
+        (&ExprKind::Constant(constant), _) => Some(Condition { column: column(right)?, op: op.swapped(), constant }),
+        _ => None,
+    }
+}
+
+/// The column whose numbers these are.
+fn column(expr: &Expr) -> Option<usize> {
+    match &expr.kind {
+        ExprKind::Column(number) => Some(*number),
+        ExprKind::Cast(value) => column(value),
+        _ => None,
+    }
+}
+
+/// The smallest and largest number.
+type Range = (i64, i64);
+
+/// The values of columns for which the condition can be true. Columns that aren't in there can have any.
+fn ranges(expr: &Expr) -> BTreeMap<usize, Range> {
+    const NONE: Range = (i64::MAX, i64::MIN);
+    if let Some(Condition { column, op, constant }) = comparison(expr) {
+        let range = match op {
+            Comparison::Eq => (constant, constant),
+            Comparison::Ne => return BTreeMap::new(),
+            Comparison::Lt => constant.checked_sub(1).map_or(NONE, |max| (i64::MIN, max)),
+            Comparison::Le => (i64::MIN, constant),
+            Comparison::Gt => constant.checked_add(1).map_or(NONE, |min| (min, i64::MAX)),
+            Comparison::Ge => (constant, i64::MAX),
+        };
+        return BTreeMap::from([(column, range)]);
+    }
+    match &expr.kind {
+        ExprKind::In { value, list } => {
+            let range = (list.iter().copied().min().unwrap_or(NONE.0), list.iter().copied().max().unwrap_or(NONE.1));
+            column(value).map(|column| (column, range)).into_iter().collect()
+        }
+        ExprKind::And(left, right) => {
+            let mut all = ranges(left);
+            for (column, (min, max)) in ranges(right) {
+                let range = all.entry(column).or_insert((i64::MIN, i64::MAX));
+                *range = (range.0.max(min), range.1.min(max));
+            }
+            all
+        }
+        ExprKind::Or(left, right) => {
+            let (left, right) = (ranges(left), ranges(right));
+            let either = |(column, a): (usize, Range)| right.get(&column).map(|b| (column, (a.0.min(b.0), a.1.max(b.1))));
+            left.into_iter().filter_map(either).collect()
+        }
+        _ => BTreeMap::new(),
+    }
+}
+
+/// The columns that can't be null where the condition is true.
+fn not_null(expr: &Expr) -> BTreeSet<usize> {
+    match &expr.kind {
+        ExprKind::And(left, right) => &not_null(left) | &not_null(right),
+        ExprKind::Or(left, right) => &not_null(left) & &not_null(right),
+        ExprKind::Not(value) => match &value.kind {
+            ExprKind::IsNull(value) => value.strict_columns(),
+            _ => expr.strict_columns(),
+        },
+        _ => expr.strict_columns(),
+    }
+}

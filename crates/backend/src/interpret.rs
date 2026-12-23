@@ -1,7 +1,7 @@
 //! A slow interpreter, to test the encoder, the allocator and whatever generates the code.
 
 use crate::{
-    allocate::Allocated,
+    allocate::{Allocated, MAX_SLOTS},
     func::{Code, Function, Lifetime},
     operand::{Class, Label, Literal, Physical, Register, Slot},
 };
@@ -19,6 +19,7 @@ pub struct Cpu<'a> {
     stack: Vec<Option<u128>>,
     literals: &'a [u128],
     memory: &'a [Range<usize>],
+    saturated: bool,
     flow: Flow,
 }
 
@@ -41,6 +42,14 @@ impl Cpu<'_> {
 
     pub(crate) fn literal(&self, literal: Literal) -> u128 {
         self.literals[literal.0 as usize]
+    }
+
+    pub(crate) fn is_saturated(&self) -> bool {
+        self.saturated
+    }
+
+    pub(crate) fn set_saturated(&mut self, value: bool) {
+        self.saturated = value;
     }
 
     fn check<T>(&self, address: u64) -> *mut T {
@@ -98,7 +107,7 @@ impl Function {
             Lifetime::Constant(literal) => Some(literals[literal.0 as usize]),
             _ => None,
         });
-        let cpu = Cpu { registers: constants.collect(), stack: vec![], literals, memory, flow: Flow::Next };
+        let cpu = Cpu { registers: constants.collect(), stack: vec![], literals, memory, saturated: false, flow: Flow::Next };
         run(&self.code, cpu, arguments).0
     }
 }
@@ -110,7 +119,7 @@ impl Allocated {
     /// The function may access anything in `memory`, but panics if it tries anything else.
     pub unsafe fn interpret(&self, arguments: &[u64], memory: &[Range<usize>]) -> u64 {
         let before: Vec<_> = (0..64).map(|i| Some(0xbad << 64 | i)).collect();
-        let cpu = Cpu { registers: before.clone(), stack: vec![None; 256], literals: &self.code.literals, memory, flow: Flow::Next };
+        let cpu = Cpu { registers: before.clone(), stack: vec![None; MAX_SLOTS], literals: &self.code.literals, memory, saturated: false, flow: Flow::Next };
         let (result, after) = run(&self.code, cpu, arguments);
         let general = (18..31).map(|i| Physical::new(Class::General, i));
         for r in general.chain((8..16).map(|i| Physical::new(Class::Vector, i))) {

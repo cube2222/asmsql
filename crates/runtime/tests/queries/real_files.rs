@@ -1,29 +1,34 @@
-//! Integer columns of ClickBench and TPC-H files. See `poc/README.md` for how to get them.
+//! Columns of ClickBench and TPC-H files. See `poc/README.md` for how to get them.
 
 use crate::common::*;
+use runtime::{Column, Type};
 use std::path::Path;
 
-/// Runs queries on every integer column of a table, with constants that occur in the data.
+/// Runs queries on every column of a table that we can read, with constants that occur in the data.
 fn compare(files: &[&str], per_column: usize) {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data");
     let paths: Vec<_> = files.iter().map(|f| data.join(f)).collect();
     let mut engine = engine();
     let table = engine.open(&paths).unwrap();
     let schema = table.schema();
-    let names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    // The numbers that we store for values.
 
     let list: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
     let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}]);\n", list.join(", "));
-    let row = |n| format!("SELECT {} FROM t LIMIT 1 OFFSET {}", names.join(", "), n * 7919);
+    let number = |c: &Column| match c.ty {
+        Type::Date => format!("{} - DATE '1970-01-01'", c.name),
+        Type::Decimal { scale, .. } => format!("({} * 1{:0<2$})::BIGINT", c.name, "", scale as usize),
+        _ => c.name.clone(),
+    };
+    let numbers: Vec<String> = schema.columns.iter().map(number).collect();
+    let row = |n| format!("SELECT {} FROM t LIMIT 1 OFFSET {}", numbers.join(", "), n * 7919);
     let sample = expected(&view, &(0..20).map(row).collect::<Vec<_>>());
     let columns: Vec<TestColumn> = schema
         .columns
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            // Only integers are needed as constants.
-            let number = |cell: &Cell| if let Cell::Number(number) = cell { i64::try_from(*number).ok() } else { None };
-            let values = sample.iter().map(|row| row[0][i].as_ref().and_then(number)).collect();
+            let values = sample.iter().map(|row| row[0][i].as_ref().map(Cell::number)).collect();
             TestColumn { name: c.name, ty: c.ty, values, nullable: c.nullable }
         })
         .collect();
@@ -62,5 +67,54 @@ fn tpch() {
     for writer in ["duckdb", "pyarrow"] {
         compare(&[&format!("tpch/lineitem_{writer}.parquet")], 4);
         compare(&[&format!("tpch/orders_{writer}.parquet")], 4);
+    }
+}
+
+/// Q6, and the sums of Q1, which are groups of strings there.
+#[test]
+fn tpch_queries() {
+    let charge = "l_extendedprice * (1 - l_discount)";
+    let queries = [
+        "SELECT sum(l_extendedprice * l_discount) AS revenue FROM t WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1994-01-01' + INTERVAL '1' YEAR AND l_discount BETWEEN 0.06 - 0.01 AND 0.06 + 0.01 AND l_quantity < 24".to_string(),
+        format!("SELECT l_linenumber, sum(l_quantity), sum({charge}), sum({charge} * (1 + l_tax)), avg(l_quantity), avg(l_discount), min(l_shipdate), count(*) FROM t WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY GROUP BY l_linenumber"),
+        "SELECT l_shipdate, l_receiptdate - l_shipdate, max(l_extendedprice), count(*) FROM t WHERE l_receiptdate > l_commitdate GROUP BY l_shipdate, l_receiptdate - l_shipdate".into(),
+    ];
+    for writer in ["duckdb", "pyarrow"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../local/data/tpch/lineitem_{writer}.parquet"));
+        let mut engine = engine();
+        engine.add("t", engine.open(&[&path]).unwrap());
+        let expected = expected(&format!("CREATE VIEW t AS SELECT * FROM '{}';\n", path.display()), &queries);
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(&format!("{query} -- {writer}"), engine.query(query), expected);
+        }
+    }
+}
+
+/// The queries of ClickBench that need nothing but what we support.
+#[test]
+fn clickbench_queries() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap();
+    let widths: Vec<String> = (0..90).map(|i| format!("SUM(ResolutionWidth + {i})")).collect();
+    let days = "CAST(EventDate AS DATE) >= '2013-07-01' AND CAST(EventDate AS DATE) <= '2013-07-31' AND IsRefresh = 0";
+    let queries = [
+        "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0".to_string(),
+        "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits".into(),
+        "SELECT AVG(UserID) FROM hits".into(),
+        "SELECT MIN(CAST(EventDate AS DATE)), MAX(CAST(EventDate AS DATE)) FROM hits".into(),
+        "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID".into(),
+        format!("SELECT {} FROM hits", widths.join(", ")),
+        "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP".into(),
+        "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3".into(),
+        format!("SELECT URLHash, CAST(EventDate AS DATE), COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND {days} AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, CAST(EventDate AS DATE)"),
+        format!("SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND {days} AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight"),
+    ];
+    let path = data.join("hits/hits_0.parquet");
+    let mut engine = engine();
+    engine.add("hits", engine.open(&[&path]).unwrap());
+    // DuckDB doesn't convert numbers to dates.
+    let theirs: Vec<String> = queries.iter().map(|sql| sql.replace("CAST(EventDate AS DATE)", "(DATE '1970-01-01' + EventDate::INTEGER)")).collect();
+    let expected = expected(&format!("CREATE VIEW hits AS SELECT * FROM '{}';\n", path.display()), &theirs);
+    for (query, expected) in queries.iter().zip(&expected) {
+        check(query, engine.query(query), expected);
     }
 }

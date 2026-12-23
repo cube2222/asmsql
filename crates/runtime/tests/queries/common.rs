@@ -122,27 +122,51 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     columns
 }
 
-/// The columns that can be filtered and summed up. So far, dates and decimals can only be keys.
-fn integers(columns: &[TestColumn]) -> Vec<&TestColumn> {
-    columns.iter().filter(|c| matches!(c.ty, Type::Int32 | Type::Int64)).collect()
+/// A constant in SQL, from the number that is stored for it.
+fn constant(number: i64, ty: Type) -> String {
+    let value = Value::new(number, ty);
+    if ty == Type::Date { format!("DATE '{value}'") } else { value.to_string() }
 }
 
-/// Queries that filter on every column in several ways, and sum up some of the others.
+impl TestColumn {
+    /// A constant that occurs in the column, if possible.
+    fn sample(&self, random: &mut Random) -> String {
+        let number = if self.values.is_empty() { 5 } else { random.pick(&self.values).unwrap_or(1) };
+        constant(number, self.ty)
+    }
+
+    /// Something to calculate with the column, and its type.
+    fn aggregate(&self, random: &mut Random) -> (String, Type) {
+        let name = &self.name;
+        match random.below(10) {
+            0 => (format!("min({name})"), self.ty),
+            1 => (format!("max({name})"), self.ty),
+            2 => (format!("count({name})"), Type::Int64),
+            _ if self.ty == Type::Date => (format!("max({name})"), self.ty),
+            3 => (format!("avg({name})"), Type::Float),
+            _ => (format!("sum({name})"), if let Type::Decimal { .. } = self.ty { self.ty } else { Type::Int64 }),
+        }
+    }
+}
+
+/// Queries that filter on every column in several ways, and calculate something with some of the others.
 pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
-    let columns = &integers(columns);
     let mut random = Random(seed);
     let mut queries = vec![format!("SELECT count(*) FROM {table}")];
     for column in columns {
         for i in 0..per_column {
-            let sums = (0..random.below(4)).map(|_| format!("sum({})", random.pick(columns).name));
-            let mut outputs: Vec<String> = sums.chain([format!("sum({})", column.name)]).collect();
-            outputs.insert(random.below(outputs.len()), "count(*)".into());
+            let mut outputs = vec![column.aggregate(&mut random).0, "count(*)".into()];
+            for _ in 0..random.below(4) {
+                let other = random.pick(columns).aggregate(&mut random).0;
+                outputs.insert(random.below(outputs.len()), other);
+            }
             let op = random.pick(&["=", "<>", "<", "<=", ">", ">="]);
+            let (min, max) = limits(column.ty);
             let constant = match random.below(6) {
-                0 => 0,
-                1 => *random.pick(&[i64::MIN, i64::MAX, 1 << 32, i32::MAX as i64]),
-                _ if column.values.is_empty() => 5,
-                _ => random.pick(&column.values).unwrap_or(1),
+                0 => constant(0, column.ty),
+                1 if matches!(column.ty, Type::Int32 | Type::Int64) => random.pick(&[i64::MIN, i64::MAX, 1 << 32, i32::MAX as i64]).to_string(),
+                1 => constant(*random.pick(&[min, max]), column.ty),
+                _ => column.sample(&mut random),
             };
             let filter = if i == 0 { String::new() } else { format!(" WHERE {} {op} {constant}", column.name) };
             queries.push(format!("SELECT {} FROM {table}{filter}", outputs.join(", ")));
@@ -157,33 +181,38 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
     let mut queries = vec![];
     for first in columns {
         for _ in 0..per_column {
-            let mut keys = vec![&first.name];
-            keys.extend((0..random.below(4) / 2).map(|_| &random.pick(columns).name));
+            let mut keys = vec![(&first.name[..], first.ty)];
+            keys.extend((0..random.below(4) / 2).map(|_| random.pick(columns)).map(|column| (&column.name[..], column.ty)));
             // `HAVING` hides groups, but they still fail if their sum doesn't fit. That has its own test.
             let having = random.below(3) == 0;
-            let fits = |c: &&TestColumn| !having || c.ty == Type::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
-            let integers = integers(columns);
-            let values: Vec<&TestColumn> = integers.iter().copied().filter(fits).collect();
-            let mut aggregates: Vec<String> = (0..random.below(4)).map(|_| format!("sum({})", random.pick(&values).name)).collect();
-            if random.below(3) > 0 {
-                aggregates.push("count(*)".into());
+            let fits = |c: &&TestColumn| !having || c.ty.stored() == ColumnType::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
+            let values: Vec<&TestColumn> = columns.iter().filter(fits).collect();
+            let mut aggregates = vec![];
+            for _ in 0..if values.is_empty() { 0 } else { random.below(4) } {
+                aggregates.push(random.pick(&values).aggregate(&mut random));
             }
-            let mut outputs: Vec<&str> = keys.iter().map(|k| &k[..]).filter(|_| random.below(5) > 0).collect();
-            outputs.extend(aggregates.iter().map(|a| &a[..]));
+            if random.below(3) > 0 {
+                aggregates.push(("count(*)".into(), Type::Int64));
+            }
+            let mut outputs: Vec<&str> = keys.iter().map(|k| k.0).filter(|_| random.below(5) > 0).collect();
+            outputs.extend(aggregates.iter().map(|a| &a.0[..]));
             if outputs.is_empty() {
-                outputs.push(keys[0]);
+                outputs.push(keys[0].0);
             }
             let mut sql = format!("SELECT {} FROM {table}", outputs.join(", "));
             if random.below(2) == 0 {
-                let column = random.pick(&integers);
-                let constant = if column.values.is_empty() { 5 } else { random.pick(&column.values).unwrap_or(1) };
-                sql += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
+                let column = random.pick(columns);
+                sql += &format!(" WHERE {} {} {}", column.name, random.pick(&["<>", "<", ">="]), column.sample(&mut random));
             }
-            sql += &format!(" GROUP BY {}", keys.iter().map(|k| &k[..]).collect::<Vec<_>>().join(", "));
+            sql += &format!(" GROUP BY {}", keys.iter().map(|k| k.0).collect::<Vec<_>>().join(", "));
             if having {
-                let key = if integers.iter().any(|c| c.name == first.name) { keys[0] } else { "count(*)" };
-                let what = if aggregates.is_empty() { key } else { random.pick(&aggregates) };
-                sql += &format!(" HAVING {what} {} {}", random.pick(&["=", "<>", "<", "<=", ">", ">="]), random.below(20));
+                let (what, ty) = if aggregates.is_empty() { keys[0] } else {
+                    let (what, ty) = random.pick(&aggregates);
+                    (&what[..], *ty)
+                };
+                let small = random.below(20) as i64;
+                let constant = if ty == Type::Float { small.to_string() } else { constant(small, ty) };
+                sql += &format!(" HAVING {what} {} {constant}", random.pick(&["=", "<>", "<", "<=", ">", ">="]));
             }
             queries.push(sql);
         }
@@ -307,7 +336,8 @@ pub fn first_rows(columns: &[TestColumn], table: &str, count: usize, seed: u64) 
 
 /// All rows that could be in each result, in order.
 pub fn expected_in_order(setup: &str, queries: &[RowQuery]) -> Vec<Vec<Row>> {
-    results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>())
+    let results = results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>()).into_iter().zip(queries);
+    results.map(|(result, query)| result.unwrap_or_else(|error| panic!("{}: {error}", query.all))).collect()
 }
 
 /// Checks that the rows have the right keys, and that each of them exists. Rows with the same keys can come in
@@ -335,10 +365,18 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
 
 /// Runs statements in DuckDB, one per line, and returns what they print.
 pub fn duckdb(script: &str) -> String {
+    let (output, errors) = duckdb_with_errors(script);
+    assert!(errors.is_empty(), "{errors}");
+    output
+}
+
+/// Returns the errors as well, and goes on after them.
+fn duckdb_with_errors(script: &str) -> (String, String) {
     let mut child = Command::new("duckdb")
-        .args(["-no-agent", "-batch", "-bail", "-csv", "-noheader", "-nullvalue", "NULL"])
+        .args(["-no-agent", "-batch", "-csv", "-noheader", "-nullvalue", "NULL"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
@@ -347,8 +385,7 @@ pub fn duckdb(script: &str) -> String {
         scope.spawn(move || input.write_all(script.as_bytes()).unwrap());
         child.wait_with_output().unwrap()
     });
-    assert!(output.status.success(), "duckdb failed");
-    String::from_utf8(output.stdout).unwrap()
+    (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
 }
 
 fn sql_type(ty: Type) -> String {
@@ -403,9 +440,17 @@ impl Cell {
         text.parse().map_or_else(|_| Cell::Text(with_zero()), Cell::Number)
     }
 
-    /// Whether it's not an integer with more than 64 bits, which can only be a sum.
+    pub fn number(&self) -> i64 {
+        let Cell::Number(number) = self else { panic!("{self:?} is not a number") };
+        (*number).try_into().unwrap()
+    }
+
+    /// Whether it's not a number with more than 64 bits, which can only be a sum.
     pub fn fits(&self) -> bool {
-        if let Cell::Number(number) = self { i64::try_from(*number).is_ok() } else { true }
+        match self {
+            Cell::Number(number) => i64::try_from(*number).is_ok(),
+            Cell::Text(text) => text.replace('.', "").parse::<i128>().map_or(true, |number| i64::try_from(number).is_ok()),
+        }
     }
 }
 
@@ -418,25 +463,31 @@ pub fn cells(result: &runtime::QueryResult) -> Vec<Row> {
 
 /// Runs queries, and returns the sorted rows of each.
 pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
-    let mut results = results(setup, queries);
-    results.iter_mut().for_each(|rows| rows.sort());
-    results
+    let results = results(setup, queries).into_iter().zip(queries);
+    let sorted = |(result, query): (Result<Vec<Row>, String>, &String)| {
+        let mut rows = result.unwrap_or_else(|error| panic!("{query}: {error}"));
+        rows.sort();
+        rows
+    };
+    results.map(sorted).collect()
 }
 
-/// Runs queries, and returns the rows of each.
-fn results(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
-    let script: String = queries.iter().map(|q| format!("{q};\nSELECT 'end';\n")).collect();
-    let output = duckdb(&format!("{setup}{script}"));
+/// Runs queries, which may fail, and returns the rows of each.
+pub fn results(setup: &str, queries: &[String]) -> Vec<Result<Vec<Row>, String>> {
+    const END: &str = "end of a query";
+    // Marks the end of each query in the results as well as in the errors.
+    let script: String = queries.iter().map(|q| format!("{q};\nSELECT '{END}';\nSELECT error('{END}');\n")).collect();
+    let (output, errors) = duckdb_with_errors(&format!("{setup}{script}"));
     let cell = |cell: &str| (cell != "NULL").then(|| Cell::parse(cell));
-    let mut results = vec![];
-    let mut rows = vec![];
-    for line in output.lines() {
-        if line == "end" {
-            results.push(std::mem::take(&mut rows));
-        } else {
-            rows.push(line.split(',').map(cell).collect());
-        }
-    }
+    let (output_end, error_end) = (format!("{END}\n"), format!("Invalid Input Error: {END}\n"));
+    let (outputs, errors) = (output.split_terminator(&output_end), errors.split_terminator(&error_end));
+    let results: Vec<_> = outputs
+        .zip(errors)
+        .map(|(output, error)| {
+            let rows = output.lines().map(|line| line.split(',').map(cell).collect()).collect();
+            if error.trim().is_empty() { Ok(rows) } else { Err(error.trim().to_string()) }
+        })
+        .collect();
     assert_eq!(results.len(), queries.len());
     results
 }
@@ -452,19 +503,51 @@ pub fn rows(result: &runtime::QueryResult) -> Vec<Vec<Option<i128>>> {
 /// Compares our result with DuckDB's, whose sums have 128 bits.
 pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected: &[Row]) {
     match ours {
-        Ok(result) => {
-            let mut rows = cells(&result);
-            rows.sort();
-            if rows != expected {
-                let differs = rows.iter().zip(expected).position(|(a, b)| a != b).unwrap_or(rows.len().min(expected.len()));
-                let (ours, theirs) = (rows.get(differs), expected.get(differs));
-                panic!("{query}: {} rows instead of {}, and row {differs} is {ours:?} instead of {theirs:?}", rows.len(), expected.len());
-            }
-        }
+        Ok(result) => check_any_order(query, &result, expected),
         Err(runtime::Error::Compiler(compiler::Error::SumOverflow)) => {
             assert!(!expected.iter().flatten().flatten().all(Cell::fits), "{query}: overflowed, but all results fit")
         }
         Err(error) => panic!("{query}: {error}"),
+    }
+}
+
+/// The cells of a row that have to be the same, and its floats, which only have to be close.
+type SplitRow = (Row, Vec<Option<f64>>);
+
+/// Compares rows in any order.
+pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row]) {
+    let rows: Vec<Vec<Option<Value>>> = ours.rows.iter().map(|row| row.collect()).collect();
+    let is_float = |column: usize| rows.iter().any(|row| matches!(row[column], Some(Value::Float(_))));
+    let floats: Vec<bool> = (0..ours.names.len()).map(is_float).collect();
+    let cell = |value: &Option<Value>| match value {
+        Some(Value::Integer(value)) => Some(Cell::Number(*value as i128)),
+        other => other.map(|value| Cell::parse(&value.to_string())),
+    };
+    let rows = rows.iter().map(|row| split(row.iter().map(cell).collect(), &floats));
+    let expected = expected.iter().map(|row| split(row.clone(), &floats));
+    let [rows, expected] = [rows.collect(), expected.collect()].map(|mut rows: Vec<SplitRow>| {
+        rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        rows
+    });
+    let same = |(a, b): &(&SplitRow, &SplitRow)| a.0 == b.0 && a.1.iter().zip(&b.1).all(close);
+    let differs = rows.iter().zip(&expected).position(|pair| !same(&pair));
+    if let Some(differs) = differs.or((rows.len() != expected.len()).then_some(rows.len().min(expected.len()))) {
+        let (ours, theirs) = (rows.get(differs), expected.get(differs));
+        panic!("{query}: {} rows instead of {}, and row {differs} is {ours:?} instead of {theirs:?}", rows.len(), expected.len());
+    }
+}
+
+fn split(row: Row, floats: &[bool]) -> SplitRow {
+    let float = |cell: &Option<Cell>| cell.as_ref().map(|cell| if let Cell::Text(text) = cell { text.parse().unwrap() } else { cell.number() as f64 });
+    let (cells, floats): (Vec<_>, Vec<_>) = row.into_iter().zip(floats).partition(|(_, is_float)| !**is_float);
+    (cells.into_iter().map(|(cell, _)| cell).collect(), floats.iter().map(|(cell, _)| float(cell)).collect())
+}
+
+/// Floats may be rounded differently.
+fn close((a, b): (&Option<f64>, &Option<f64>)) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-14 * a.abs().max(b.abs()),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 

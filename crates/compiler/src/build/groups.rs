@@ -1,16 +1,15 @@
 //! Pipelines for queries with groups.
 
-use super::{Ending, Query, Table, output, states::{State, Stored}, steps::Steps};
-use crate::{ColumnType, Expr, Grouping, Input, Loop, Pipeline, Result, Step, Value};
+use super::{Ending, Query, Table, output, states::{Extreme, State, Stored}, steps::Steps};
+use crate::{Arithmetic, Bounds, Expr, Grouping, Input, Loop, Merge, Pipeline, Result, Step, Type, Value};
 
 pub fn build(query: &Query, ending: &Ending, table: &mut Table, hash_mask: u32) -> Result<Grouping> {
     let stored = Stored::grouped(query, table)?;
     let output = output::of_groups(query, ending, table, &stored);
-    Ok(Builder { query, table, stored, hash_mask }.build(output))
+    Ok(Builder { table, stored, hash_mask }.build(output))
 }
 
 struct Builder<'a, 'b> {
-    query: &'a Query<'a>,
     table: &'a mut Table<'b>,
     stored: Stored,
     hash_mask: u32,
@@ -18,7 +17,7 @@ struct Builder<'a, 'b> {
 
 impl Builder<'_, '_> {
     fn build(mut self, output: crate::Output) -> Grouping {
-        let rows = Input::Buffer { filtered: self.table.filter.is_some() };
+        let rows = Input::Buffer { filtered: !self.table.filter.is_empty() };
         let aggregate = self.aggregate(false);
         let aggregate_new = self.aggregate(true);
         let partition_rows = self.partition_rows();
@@ -40,14 +39,14 @@ impl Builder<'_, '_> {
     fn hashes(&mut self) -> Loop {
         let mut steps = Steps::default();
         self.table.filter(&mut steps);
-        let keys: Vec<Value> = self.query.keys.iter().map(|key| self.table.expression(&mut steps, key)).collect();
+        let keys: Vec<Value> = self.stored.keys.iter().map(|key| self.table.expression(&mut steps, key)).collect();
         let hash = self.hash(&mut steps, &keys);
         steps.push(Step::Buffer { hash: Some(hash) });
         steps.build(Input::Batch)
     }
 
     fn hash(&self, steps: &mut Steps, keys: &[Value]) -> Value {
-        let types = self.query.keys.iter().map(|key| key.ty.stored());
+        let types = self.stored.keys.iter().map(|key| self.table.stored(key));
         let of = keys.iter().copied().zip(types).collect();
         steps.add(|out| Step::Hash { out, of, mask: self.hash_mask })
     }
@@ -60,9 +59,18 @@ impl Builder<'_, '_> {
         steps.push(Step::FindGroup { hash, keys, often_new });
         for (i, state) in self.stored.states.clone().iter().enumerate() {
             let value = self.state_of_row(&mut steps, state);
-            steps.push(Step::Add { field: self.stored.layout.keys + i, value });
+            self.merge_field(&mut steps, self.stored.layout.keys + i, value);
         }
         steps
+    }
+
+    /// Merges a number into a field of the group that was found.
+    fn merge_field(&self, steps: &mut Steps, field: usize, value: Value) {
+        steps.push(match self.stored.layout.fields[field].merge {
+            Merge::Same => unreachable!("keys aren't merged"),
+            Merge::Add => Step::Add { field, value },
+            Merge::Max => Step::Raise { field, value },
+        });
     }
 
     fn partition_rows(&mut self) -> Steps {
@@ -93,47 +101,71 @@ impl Builder<'_, '_> {
         steps.push(Step::FindGroup { hash, keys: key, often_new: false });
         for field in keys..all {
             let value = steps.add(|out| Step::Field { out, field });
-            steps.push(Step::Add { field, value });
+            self.merge_field(&mut steps, field, value);
         }
         steps
     }
 
     /// The key fields of the group that a row of the table belongs to.
     fn key_of_row(&mut self, steps: &mut Steps) -> Vec<Value> {
-        let keys: Vec<Value> = self.query.keys.iter().map(|key| self.table.expression(steps, key)).collect();
-        let nullable: Vec<bool> = self.query.keys.iter().map(|key| self.table.bounds(key).nullable).collect();
+        let keys: Vec<Value> = self.stored.keys.iter().map(|key| self.table.expression(steps, key)).collect();
+        let nullable: Vec<bool> = self.stored.keys.iter().map(|key| self.table.bounds(key).nullable).collect();
         let mut fields = vec![];
         if self.stored.tagged {
             let of = keys.iter().zip(&nullable).filter(|(_, nullable)| **nullable).map(|(key, _)| *key).collect();
             fields.push(steps.add(|out| Step::Tag { out, of }));
         }
-        for (value, nullable) in keys.into_iter().zip(nullable) {
-            fields.push(if nullable { steps.add(|out| Step::OrZero { out, value }) } else { value });
-        }
+        fields.extend(keys.into_iter().zip(nullable).map(|(value, nullable)| or_zero(steps, value, nullable)));
         fields
     }
 
     /// The state of a group that only has the current row of the table.
     fn state_of_row(&mut self, steps: &mut Steps, state: &State) -> Value {
-        let (State::Values(expr) | State::Sum(expr) | State::Low(expr) | State::High(expr)) = state else {
-            return steps.add(|out| Step::Constant { out, value: 1, ty: ColumnType::Int64 });
-        };
-        if let State::Values(_) = state {
-            let value = self.table.expression(steps, expr);
-            return steps.add(|out| Step::Present { out, value });
-        }
-        let value = self.or_zero(steps, expr);
         match state {
-            State::Low(_) => steps.add(|out| Step::Low { out, value }),
-            State::High(_) => steps.add(|out| Step::High { out, value }),
-            _ => value,
+            State::Rows => steps.constant(1, Type::Int64),
+            State::Values(exprs) => {
+                let mut present = vec![];
+                for expr in exprs {
+                    let value = self.table.expression(steps, expr);
+                    present.push(steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value }));
+                }
+                let all = present.into_iter().reduce(|left, right| steps.add_bounded(Type::Boolean.limits(), |out| Step::And { out, left, right }));
+                all.expect("something can be null")
+            }
+            State::Sum(expr) => self.value_or_zero(steps, expr),
+            State::Low(expr) => {
+                let value = self.value_or_zero(steps, expr);
+                steps.add(|out| Step::Low { out, value })
+            }
+            State::High(expr) => {
+                let value = self.value_or_zero(steps, expr);
+                steps.add(|out| Step::High { out, value })
+            }
+            State::Extreme { value: expr, largest } => {
+                let bounds = self.table.bounds(expr);
+                let value = self.table.expression(steps, expr);
+                let start = steps.constant(Extreme::new(bounds, *largest).start, Type::Int64);
+                let (left, right) = if *largest { (value, start) } else { (start, value) };
+                let distance = steps.add_bounded(Bounds { nullable: bounds.nullable, ..Bounds::ANY }, |out| Step::Arithmetic {
+                    out,
+                    op: Arithmetic::Subtract,
+                    left,
+                    right,
+                    check: None,
+                });
+                or_zero(steps, distance, bounds.nullable)
+            }
         }
     }
 
-    fn or_zero(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
+    fn value_or_zero(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
         let value = self.table.expression(steps, expr);
-        if self.table.bounds(expr).nullable { steps.add(|out| Step::OrZero { out, value }) } else { value }
+        or_zero(steps, value, self.table.bounds(expr).nullable)
     }
+}
+
+fn or_zero(steps: &mut Steps, value: Value, nullable: bool) -> Value {
+    if nullable { steps.add(|out| Step::OrZero { out, value }) } else { value }
 }
 
 /// Reads fields of the current group.

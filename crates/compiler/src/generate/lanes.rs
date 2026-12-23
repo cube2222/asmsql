@@ -1,0 +1,287 @@
+//! Calculations on four rows at once, for loops over a batch.
+//!
+//! If a result could be out of range, it's calculated with instructions that saturate. They set a flag of
+//! the CPU, which only has to be read once, after the loop. In rows that must not fail, one of the operands
+//! is replaced by 0 before that.
+
+use crate::{Arithmetic, Bounds, Check, Comparison, Exact};
+use backend::{Builder, D2, S4, Val, X};
+use std::collections::HashMap;
+
+/// Four rows of a value.
+#[derive(Clone, Copy)]
+pub enum Lanes {
+    Narrow(Val<S4>),
+    Wide([Val<D2>; 2]),
+    /// All bits of a lane are set for true, and none for false.
+    Mask(Val<S4>),
+    Constant(i64),
+}
+
+/// Rows that are active, or `None` for all.
+pub type Active = Option<Val<S4>>;
+
+/// What was already calculated in the current block, so that it doesn't happen twice.
+#[derive(Default)]
+pub struct Known {
+    ands: HashMap<(Val<S4>, Val<S4>), Val<S4>>,
+    narrow: HashMap<Val<D2>, Val<S4>>,
+    wide: HashMap<Val<S4>, [Val<D2>; 2]>,
+}
+
+/// Emits calculations into a block.
+pub struct Calculator<'a> {
+    pub f: &'a mut Builder,
+    pub known: &'a mut Known,
+}
+
+impl Calculator<'_> {
+    /// Numbers with 32 bits. They have to fit.
+    pub fn narrow(&mut self, lanes: Lanes) -> Val<S4> {
+        match lanes {
+            Lanes::Narrow(lanes) => lanes,
+            Lanes::Wide([a, b]) => *self.known.narrow.entry(a).or_insert_with(|| self.f.uzp1_4s(a.cast(), b.cast())),
+            Lanes::Mask(mask) => self.f.ushr_4s(mask, 31),
+            Lanes::Constant(value) => self.f.constant([value as u32; 4]),
+        }
+    }
+
+    /// Numbers with 64 bits.
+    pub fn wide(&mut self, lanes: Lanes) -> [Val<D2>; 2] {
+        match lanes {
+            Lanes::Wide(lanes) => lanes,
+            Lanes::Constant(value) => [self.f.constant([value as u64; 2]); 2],
+            Lanes::Narrow(_) | Lanes::Mask(_) => {
+                let narrow = self.narrow(lanes);
+                self.wide_mask(narrow)
+            }
+        }
+    }
+
+    /// Each lane twice as wide, with its sign, which also works for masks.
+    pub fn wide_mask(&mut self, mask: Val<S4>) -> [Val<D2>; 2] {
+        *self.known.wide.entry(mask).or_insert_with(|| [self.f.sxtl_2d(mask), self.f.sxtl2_2d(mask)])
+    }
+
+    /// All bits of a lane for true, and none for false.
+    pub fn mask(&mut self, lanes: Lanes) -> Val<S4> {
+        match lanes {
+            Lanes::Mask(mask) => mask,
+            Lanes::Constant(value) => self.f.constant([if value == 0 { 0 } else { u32::MAX }; 4]),
+            Lanes::Narrow(_) | Lanes::Wide(_) => {
+                let narrow = self.narrow(lanes);
+                self.f.cmtst_4s(narrow, narrow)
+            }
+        }
+    }
+
+    pub fn both(&mut self, a: Active, b: Active) -> Active {
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), Some(b)) => Some(*self.known.ands.entry((a, b)).or_insert_with(|| self.f.and(a, b))),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// 0 in rows that aren't active.
+    pub fn or_zero(&mut self, lanes: Val<S4>, active: Active) -> Val<S4> {
+        active.map_or(lanes, |active| self.f.and(lanes, active))
+    }
+
+    pub fn wide_or_zero(&mut self, lanes: [Val<D2>; 2], active: Active) -> [Val<D2>; 2] {
+        let Some(active) = active else { return lanes };
+        let masks = self.wide_mask(active);
+        [self.f.and(lanes[0], masks[0]), self.f.and(lanes[1], masks[1])]
+    }
+
+    pub fn compare(&mut self, op: Comparison, [left, right]: [Lanes; 2], narrow: bool) -> Val<S4> {
+        let mask = if narrow {
+            let (l, r) = (self.narrow(left), self.narrow(right));
+            match op {
+                Comparison::Eq | Comparison::Ne => self.f.cmeq_4s(l, r),
+                Comparison::Lt => self.f.cmgt_4s(r, l),
+                Comparison::Le => self.f.cmge_4s(r, l),
+                Comparison::Gt => self.f.cmgt_4s(l, r),
+                Comparison::Ge => self.f.cmge_4s(l, r),
+            }
+        } else {
+            let (l, r) = (self.wide(left), self.wide(right));
+            let f = &mut *self.f;
+            let [a, b] = std::array::from_fn(|i| match op {
+                Comparison::Eq | Comparison::Ne => f.cmeq_2d(l[i], r[i]),
+                Comparison::Lt => f.cmgt_2d(r[i], l[i]),
+                Comparison::Le => f.cmge_2d(r[i], l[i]),
+                Comparison::Gt => f.cmgt_2d(l[i], r[i]),
+                Comparison::Ge => f.cmge_2d(l[i], r[i]),
+            });
+            f.uzp1_4s(a.cast(), b.cast())
+        };
+        if op == Comparison::Ne { self.f.not_q(mask).cast() } else { mask }
+    }
+
+    /// `active` are the rows where the result matters.
+    pub fn arithmetic(&mut self, op: Arithmetic, lanes: [Lanes; 2], bounds: [Bounds; 2], check: Option<Check>, active: Active) -> Lanes {
+        let exact = op.range(bounds[0], bounds[1]);
+        let (result, active) = match op {
+            Arithmetic::Add | Arithmetic::Subtract => (self.sum(op, lanes, bounds, check, active), active),
+            Arithmetic::Multiply => (self.product(lanes, bounds, check, active), None),
+        };
+        check.map_or(result, |check| self.limit(result, exact, check, active))
+    }
+
+    fn sum(&mut self, op: Arithmetic, lanes: [Lanes; 2], bounds: [Bounds; 2], check: Option<Check>, active: Active) -> Lanes {
+        let (exact, subtract) = (op.range(bounds[0], bounds[1]), op == Arithmetic::Subtract);
+        let is_narrow = bounds.iter().all(|b| b.is_narrow());
+        let must_be_narrow = check.is_some_and(|check| Bounds::new(check.min, check.max).is_narrow());
+        if is_narrow && !exact.fits(NARROW) && !must_be_narrow {
+            let (l, r, f) = (self.narrow(lanes[0]), self.narrow(lanes[1]), &mut *self.f);
+            return Lanes::Wide(if subtract { [f.ssubl_2d(l, r), f.ssubl2_2d(l, r)] } else { [f.saddl_2d(l, r), f.saddl2_2d(l, r)] });
+        }
+        if is_narrow {
+            let saturate = !exact.fits(NARROW);
+            let (l, r) = (self.narrow(lanes[0]), self.narrow(lanes[1]));
+            let r = self.or_zero(r, active.filter(|_| saturate));
+            return Lanes::Narrow(match (saturate, subtract) {
+                (false, false) => self.f.add_4s(l, r),
+                (false, true) => self.f.sub_4s(l, r),
+                (true, false) => self.f.sqadd_4s(l, r),
+                (true, true) => self.f.sqsub_4s(l, r),
+            });
+        }
+        let saturate = check.is_some() && !exact.fits(Bounds::ANY);
+        let (l, r) = (self.wide(lanes[0]), self.wide(lanes[1]));
+        let r = self.wide_or_zero(r, active.filter(|_| saturate));
+        let f = &mut *self.f;
+        Lanes::Wide(std::array::from_fn(|i| match (saturate, subtract) {
+            (false, false) => f.add_2d(l[i], r[i]),
+            (false, true) => f.sub_2d(l[i], r[i]),
+            (true, false) => f.sqadd_2d(l[i], r[i]),
+            (true, true) => f.sqsub_2d(l[i], r[i]),
+        }))
+    }
+
+    /// Every row that isn't active gets 0 if the result is checked. That's certainly within the limits.
+    fn product(&mut self, [left, right]: [Lanes; 2], bounds: [Bounds; 2], check: Option<Check>, active: Active) -> Lanes {
+        let exact = Arithmetic::Multiply.range(bounds[0], bounds[1]);
+        let saturate = !exact.fits(Bounds::ANY);
+        let active = active.filter(|_| check.is_some());
+        match bounds.map(|b| b.is_narrow()) {
+            [true, true] => {
+                let (l, mut r) = (self.narrow(left), self.narrow(right));
+                r = self.or_zero(r, active);
+                if exact.fits(NARROW) {
+                    Lanes::Narrow(self.f.mul_4s(l, r))
+                } else {
+                    Lanes::Wide([self.f.smull_2d(l, r), self.f.smull2_2d(l, r)])
+                }
+            }
+            [false, true] => self.wide_by_narrow(left, right, bounds[1], saturate, active),
+            [true, false] => self.wide_by_narrow(right, left, bounds[0], saturate, active),
+            [false, false] => self.wide_by_wide(left, right, saturate, active),
+        }
+    }
+
+    /// Multiplies each half of the wide number separately.
+    fn wide_by_narrow(&mut self, left: Lanes, right: Lanes, bounds: Bounds, saturate: bool, active: Active) -> Lanes {
+        let ([a, b], r) = (self.wide(left), self.narrow(right));
+        let r = self.or_zero(r, active);
+        let f = &mut *self.f;
+        let (low, high) = (f.uzp1_4s(a.cast(), b.cast()), f.uzp2_4s(a.cast(), b.cast()));
+        let mut highs = [f.smull_2d(high, r), f.smull2_2d(high, r)];
+        let lows = if bounds.min >= 0 {
+            let lows = [f.umull_2d(low, r), f.umull2_2d(low, r)];
+            highs = std::array::from_fn(|i| f.usra_2d(highs[i], lows[i], 32));
+            lows
+        } else {
+            // This takes the low half as a signed number. If its first bit is set, that's 2^32 too little.
+            let lows = [f.smull_2d(low, r), f.smull2_2d(low, r)];
+            let negative = f.sshr_4s(low, 31);
+            let missing = f.and(negative, r);
+            highs = std::array::from_fn(|i| f.ssra_2d(highs[i], lows[i], 32));
+            highs = [f.saddw_2d(highs[0], missing), f.saddw2_2d(highs[1], missing)];
+            lows
+        };
+        if saturate {
+            // The result fits if its high half does.
+            let first = f.sqxtn_2s(highs[0]);
+            f.sqxtn2_4s(first, highs[1]);
+        }
+        Lanes::Wide(std::array::from_fn(|i| f.trn1_4s(lows[i].cast(), highs[i].cast()).cast()))
+    }
+
+    /// There's no SIMD instruction for this.
+    fn wide_by_wide(&mut self, left: Lanes, right: Lanes, saturate: bool, active: Active) -> Lanes {
+        let (l, r) = (self.wide(left), self.wide(right));
+        let r = self.wide_or_zero(r, active);
+        let f = &mut *self.f;
+        Lanes::Wide(std::array::from_fn(|i| {
+            let l = [f.fmov_x_d(l[i].cast()), f.umov_x_high(l[i])];
+            let r = [f.fmov_x_d(r[i].cast()), f.umov_x_high(r[i])];
+            let products = [f.mul_x(l[0], r[0]), f.mul_x(l[1], r[1])];
+            if saturate {
+                // If a product fits, its high half only has copies of the sign. Then this is 0.
+                let wrong: [Val<X>; 2] = std::array::from_fn(|lane| {
+                    let high = f.smulh_x(l[lane], r[lane]);
+                    let sign = f.asr_x(products[lane], 63);
+                    f.eor_x(high, sign)
+                });
+                let wrong = vector(f, wrong);
+                let most = f.constant::<D2>([u64::MAX; 2]);
+                f.uqadd_2d(wrong, most);
+            }
+            vector(f, products)
+        }))
+    }
+
+    /// Fails if a result isn't within the limits, and makes it as narrow as they are. `exact` is what the
+    /// result could be, if nothing was cut off.
+    pub fn limit(&mut self, lanes: Lanes, exact: Exact, check: Check, active: Active) -> Lanes {
+        let limits = Bounds::new(check.min, check.max);
+        match lanes {
+            Lanes::Constant(value) if !NARROW.contains(value as i128) => {
+                let lanes = Lanes::Wide(self.wide(lanes));
+                self.limit(lanes, exact, check, active)
+            }
+            Lanes::Wide(lanes) if limits == NARROW => {
+                let [a, b] = self.wide_or_zero(lanes, active);
+                let first = self.f.sqxtn_2s(a);
+                Lanes::Narrow(self.f.sqxtn2_4s(first, b))
+            }
+            // Adding or subtracting a constant saturates if the number is beyond the limit.
+            Lanes::Wide(lanes) => {
+                let possible = exact.within(Bounds::ANY);
+                for lanes in self.wide_or_zero(lanes, active) {
+                    if possible.max > limits.max {
+                        let rest = self.f.constant([(i64::MAX - limits.max) as u64; 2]);
+                        self.f.sqadd_2d(lanes, rest);
+                    }
+                    if possible.min < limits.min {
+                        let rest = self.f.constant([(limits.min - i64::MIN) as u64; 2]);
+                        self.f.sqsub_2d(lanes, rest);
+                    }
+                }
+                Lanes::Wide(lanes)
+            }
+            _ => {
+                let (lanes, possible) = (self.narrow(lanes), exact.within(NARROW));
+                let tested = self.or_zero(lanes, active);
+                if possible.max > limits.max {
+                    let rest = self.f.constant([(NARROW.max - limits.max) as u32; 4]);
+                    self.f.sqadd_4s(tested, rest);
+                }
+                if possible.min < limits.min {
+                    let rest = self.f.constant([(limits.min - NARROW.min) as u32; 4]);
+                    self.f.sqsub_4s(tested, rest);
+                }
+                Lanes::Narrow(lanes)
+            }
+        }
+    }
+}
+
+const NARROW: Bounds = Bounds { min: i32::MIN as i64, max: i32::MAX as i64, nullable: false };
+
+fn vector(f: &mut Builder, [low, high]: [Val<X>; 2]) -> Val<D2> {
+    let low = f.fmov_d_x(low);
+    f.ins_high(low.cast(), high)
+}

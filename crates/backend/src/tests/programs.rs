@@ -147,6 +147,7 @@ fn generate(seed: u64, size: usize) -> Function {
     let mut f = Builder::new();
     let pointers = [f.parameter(), f.parameter()];
     let counters = vec![f.parameter()];
+    f.clear_saturated();
     let mut general = vec![f.parameter()];
     let mut vector = vec![];
     let mut constants = vec![];
@@ -227,6 +228,24 @@ fn six_registers() {
 #[test]
 fn ten_registers() {
     check(30_000..30_500, Pool::first(10), |_| 30);
+}
+
+/// A variable that would be set next still has its old value if the instruction before that jumps away.
+#[test]
+fn jumping_away_before_setting_a_variable() {
+    let mut f = Builder::new();
+    let n: Var<X> = f.parameter();
+    let five = f.constant::<X>(5);
+    let result = f.variable(five);
+    let end = f.label();
+    let most = f.constant::<X>(i64::MAX as u64);
+    let sum = f.add_x_checked(n, most, end);
+    f.set(result, sum);
+    f.place(end);
+    f.ret(result);
+    let kernel = Kernel::new(&f.finish().allocate(Pool::ALL));
+    let run: extern "C" fn(i64) -> i64 = unsafe { kernel.function() };
+    assert_eq!((run(1), run(-1)), (5, i64::MAX - 1));
 }
 
 #[test]

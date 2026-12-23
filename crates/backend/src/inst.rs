@@ -30,6 +30,13 @@ impl<R: Register> Inst<R> {
     pub fn scratch(self) -> std::ops::Range<u8> {
         if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } = self { SCRATCH } else { 0..0 }
     }
+
+    /// Whether it can set the CPU's flag for numbers that were cut off. It's there even if nothing
+    /// uses the result.
+    pub fn saturates(self) -> bool {
+        use Inst::*;
+        matches!(self, sqadd_4s { .. } | sqadd_2d { .. } | sqsub_4s { .. } | sqsub_2d { .. } | uqadd_2d { .. } | sqxtn_2s { .. } | sqxtn2_4s { .. })
+    }
 }
 
 pub const SCRATCH: std::ops::Range<u8> = 28..32;
@@ -188,6 +195,32 @@ fn shift64(value: u64, by: u64) -> u64 {
     }
 }
 
+/// The closest number that fits, and whether that's a different one.
+fn saturate<const N: usize, T: Copy + TryFrom<i128>>(cpu: &mut Cpu, lanes: [i128; N], min: T, max: T) -> [T; N] {
+    lanes.map(|lane| {
+        lane.try_into().unwrap_or_else(|_| {
+            cpu.set_saturated(true);
+            if lane < 0 { min } else { max }
+        })
+    })
+}
+
+fn saturate32<const N: usize>(cpu: &mut Cpu, lanes: [i128; N]) -> [u32; N] {
+    saturate(cpu, lanes, i32::MIN, i32::MAX).map(|lane| lane as u32)
+}
+
+fn saturate64(cpu: &mut Cpu, lanes: [i128; 2]) -> [u64; 2] {
+    saturate(cpu, lanes, i64::MIN, i64::MAX).map(|lane| lane as u64)
+}
+
+fn wide(lane: u64) -> i128 {
+    lane as i64 as i128
+}
+
+fn float(bits: u64) -> f64 {
+    f64::from_bits(bits)
+}
+
 instructions! { cpu;
     // ---- General purpose registers ----
 
@@ -201,6 +234,12 @@ instructions! { cpu;
     sub_x(n: X, m: X) -> (d: X) "sub x{d}, x{n}, x{m}" [0xcb000000 | m << 16 | n << 5 | d] { n.wrapping_sub(m) }
     sub_x_imm(n: X, imm: U12) -> (d: X) "sub x{d}, x{n}, #{imm}" [0xd1000000 | imm << 10 | n << 5 | d] { n.wrapping_sub(imm) }
     mul_x(n: X, m: X) -> (d: X) "mul x{d}, x{n}, x{m}" [0x9b007c00 | m << 16 | n << 5 | d] { n.wrapping_mul(m) }
+    /// `a + n * m`
+    madd_x(n: X, m: X, a: X) -> (d: X)
+        "madd x{d}, x{n}, x{m}, x{a}" [0x9b000000 | m << 16 | a << 10 | n << 5 | d] { a.wrapping_add(n.wrapping_mul(m)) }
+    /// The high 64 bits of the signed product.
+    smulh_x(n: X, m: X) -> (d: X)
+        "smulh x{d}, x{n}, x{m}" [0x9b407c00 | m << 16 | n << 5 | d] { ((n as i64 as i128 * m as i64 as i128) >> 64) as u64 }
     and_x(n: X, m: X) -> (d: X) "and x{d}, x{n}, x{m}" [0x8a000000 | m << 16 | n << 5 | d] { n & m }
     and_x_imm(n: X, mask: Mask) -> (d: X) "and x{d}, x{n}, #{mask}" [0x92400000 | mask | n << 5 | d] { n & mask }
     /// `n & (m >> by)`
@@ -282,6 +321,19 @@ instructions! { cpu;
         { i.wrapping_mul(2).wrapping_add(((a, b) >= (c, d)) as u64) }
 
     // ---- Control flow ----
+
+    /// Jumps if the signed sum doesn't fit.
+    add_x_checked(n: X, m: X, to: Label) -> (d: X)
+        "adds x{d}, x{n}, x{m}\nb.vs {to}" [0xab000000 | m << 16 | n << 5 | d, 0x54000006 | near(to.wrapping_sub(1))]
+        { if (n as i64).checked_add(m as i64).is_none() { cpu.jump(to) } n.wrapping_add(m) }
+    /// Jumps if the signed difference doesn't fit.
+    sub_x_checked(n: X, m: X, to: Label) -> (d: X)
+        "subs x{d}, x{n}, x{m}\nb.vs {to}" [0xeb000000 | m << 16 | n << 5 | d, 0x54000006 | near(to.wrapping_sub(1))]
+        { if (n as i64).checked_sub(m as i64).is_none() { cpu.jump(to) } n.wrapping_sub(m) }
+    /// Jumps if a signed product, given its high and low 64 bits, doesn't fit into the low ones.
+    branch_product_overflow(high: X, low: X, to: Label) -> ()
+        "cmp x{high}, x{low}, asr #63\nb.ne {to}" [0xeb80fc1f | low << 16 | high << 5, 0x54000001 | near(to.wrapping_sub(1))]
+        { if high as i64 != low as i64 >> 63 { cpu.jump(to) } }
 
     jump(to: Label) -> () "b {to}" [0x14000000 | to & 0x3ffffff] { cpu.jump(to) }
     /// Jumps if the comparison holds.
@@ -392,6 +444,8 @@ instructions! { cpu;
     // ---- Moving between registers ----
 
     mov_q(n: Q) -> (d: Q) "mov v{d}.16b, v{n}.16b" [0x4ea01c00 | n << 16 | n << 5 | d] { n }
+    /// The high lane.
+    umov_x_high(n: D2) -> (d: X) "mov x{d}, v{n}.d[1]" [0x4e183c00 | n << 5 | d] { n[1] }
     /// The low 64 bits.
     fmov_x_d(n: D) -> (d: X) "fmov x{d}, d{n}" [0x9e660000 | n << 5 | d] { n }
     /// Clears the high 64 bits.
@@ -446,6 +500,84 @@ instructions! { cpu;
     ushl_2d(n: D2, by: D2) -> (d: D2)
         "ushl v{d}.2d, v{n}.2d, v{by}.2d" [0x6ee04400 | by << 16 | n << 5 | d] { from_fn(|i| shift64(n[i], by[i])) }
 
+    /// Adds neighboring bits of `n` that were shifted, with their sign, to the lanes of `a`.
+    ssra_2d(a: D2, n: D2, by: Right64) -> (d: D2 = a)
+        "ssra v{d}.2d, v{n}.2d, #{by}" [0x4f001400 | (128 - by) << 16 | n << 5 | d]
+        { from_fn(|i| a[i].wrapping_add((wide(n[i]) >> by) as u64)) }
+    usra_2d(a: D2, n: D2, by: Right64) -> (d: D2 = a)
+        "usra v{d}.2d, v{n}.2d, #{by}" [0x6f001400 | (128 - by) << 16 | n << 5 | d]
+        { from_fn(|i| a[i].wrapping_add((n[i] as u128 >> by) as u64)) }
+    smax_4s(n: S4, m: S4) -> (d: S4)
+        "smax v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea06400 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32).max(m[i] as i32) as u32) }
+    smin_4s(n: S4, m: S4) -> (d: S4)
+        "smin v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea06c00 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32).min(m[i] as i32) as u32) }
+
+    // ---- Vector arithmetic with wider results. `2` is for the high lanes of the inputs ----
+
+    saddl_2d(n: S4, m: S4) -> (d: D2)
+        "saddl v{d}.2d, v{n}.2s, v{m}.2s" [0x0ea00000 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32 as i64 + m[i] as i32 as i64) as u64) }
+    saddl2_2d(n: S4, m: S4) -> (d: D2)
+        "saddl2 v{d}.2d, v{n}.4s, v{m}.4s" [0x4ea00000 | m << 16 | n << 5 | d]
+        { from_fn(|i| (n[i + 2] as i32 as i64 + m[i + 2] as i32 as i64) as u64) }
+    ssubl_2d(n: S4, m: S4) -> (d: D2)
+        "ssubl v{d}.2d, v{n}.2s, v{m}.2s" [0x0ea02000 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32 as i64 - m[i] as i32 as i64) as u64) }
+    ssubl2_2d(n: S4, m: S4) -> (d: D2)
+        "ssubl2 v{d}.2d, v{n}.4s, v{m}.4s" [0x4ea02000 | m << 16 | n << 5 | d]
+        { from_fn(|i| (n[i + 2] as i32 as i64 - m[i + 2] as i32 as i64) as u64) }
+    /// Adds the low lanes of `m` to those of `n`.
+    saddw_2d(n: D2, m: S4) -> (d: D2)
+        "saddw v{d}.2d, v{n}.2d, v{m}.2s" [0x0ea01000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i] as i32 as u64)) }
+    saddw2_2d(n: D2, m: S4) -> (d: D2)
+        "saddw2 v{d}.2d, v{n}.2d, v{m}.4s" [0x4ea01000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i + 2] as i32 as u64)) }
+    smull_2d(n: S4, m: S4) -> (d: D2)
+        "smull v{d}.2d, v{n}.2s, v{m}.2s" [0x0ea0c000 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32 as i64 * m[i] as i32 as i64) as u64) }
+    smull2_2d(n: S4, m: S4) -> (d: D2)
+        "smull2 v{d}.2d, v{n}.4s, v{m}.4s" [0x4ea0c000 | m << 16 | n << 5 | d]
+        { from_fn(|i| (n[i + 2] as i32 as i64 * m[i + 2] as i32 as i64) as u64) }
+    umull_2d(n: S4, m: S4) -> (d: D2)
+        "umull v{d}.2d, v{n}.2s, v{m}.2s" [0x2ea0c000 | m << 16 | n << 5 | d] { from_fn(|i| n[i] as u64 * m[i] as u64) }
+    umull2_2d(n: S4, m: S4) -> (d: D2)
+        "umull2 v{d}.2d, v{n}.4s, v{m}.4s" [0x6ea0c000 | m << 16 | n << 5 | d] { from_fn(|i| n[i + 2] as u64 * m[i + 2] as u64) }
+
+    // ---- Vector arithmetic that saturates: a number that doesn't fit becomes the closest one that does.
+    // ---- The CPU remembers whether that has happened. That flag isn't part of the IR, so nothing keeps
+    // ---- these from being moved across the ones that clear or read it. But no part of this crate does.
+
+    sqadd_4s(n: S4, m: S4) -> (d: S4)
+        "sqadd v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea00c00 | m << 16 | n << 5 | d]
+        { saturate32(cpu, from_fn(|i| n[i] as i32 as i128 + m[i] as i32 as i128)) }
+    sqadd_2d(n: D2, m: D2) -> (d: D2)
+        "sqadd v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee00c00 | m << 16 | n << 5 | d] { saturate64(cpu, from_fn(|i| wide(n[i]) + wide(m[i]))) }
+    sqsub_4s(n: S4, m: S4) -> (d: S4)
+        "sqsub v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea02c00 | m << 16 | n << 5 | d]
+        { saturate32(cpu, from_fn(|i| n[i] as i32 as i128 - m[i] as i32 as i128)) }
+    sqsub_2d(n: D2, m: D2) -> (d: D2)
+        "sqsub v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee02c00 | m << 16 | n << 5 | d] { saturate64(cpu, from_fn(|i| wide(n[i]) - wide(m[i]))) }
+    /// For unsigned numbers.
+    uqadd_2d(n: D2, m: D2) -> (d: D2)
+        "uqadd v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee00c00 | m << 16 | n << 5 | d]
+        { saturate(cpu, from_fn(|i| n[i] as i128 + m[i] as i128), u64::MIN, u64::MAX) }
+    /// Makes both lanes half as wide, in the low half of the result.
+    sqxtn_2s(n: D2) -> (d: S4)
+        "sqxtn v{d}.2s, v{n}.2d" [0x0ea14800 | n << 5 | d] { let [a, b] = saturate32(cpu, n.map(wide)); [a, b, 0, 0] }
+    /// The same, but for the high half of `a`.
+    sqxtn2_4s(a: S4, n: D2) -> (d: S4 = a)
+        "sqxtn2 v{d}.4s, v{n}.2d" [0x4ea14800 | n << 5 | d] { let [c, d] = saturate32(cpu, n.map(wide)); [a[0], a[1], c, d] }
+    /// Clears the flag.
+    clear_saturated() -> () "msr fpsr, xzr" [0xd51b443f] { cpu.set_saturated(false) }
+    /// 1 if a number didn't fit since the flag was cleared, else 0.
+    saturated() -> (d: X) "mrs x{d}, fpsr\nubfx x{d}, x{d}, #27, #1" [0xd53b4420 | d, 0xd35b6c00 | d << 5 | d] { cpu.is_saturated() as u64 }
+
+    // ---- Single floats ----
+
+    /// From a signed integer.
+    scvtf_d(n: X) -> (d: D) "scvtf d{d}, x{n}" [0x9e620000 | n << 5 | d] { (n as i64 as f64).to_bits() }
+    /// From an unsigned number of which the low 32 bits come after the point.
+    ucvtf_d_fixed(n: X) -> (d: D) "ucvtf d{d}, x{n}, #32" [0x9e438000 | n << 5 | d] { (n as f64 / (1u64 << 32) as f64).to_bits() }
+    fadd_d(n: D, m: D) -> (d: D) "fadd d{d}, d{n}, d{m}" [0x1e602800 | m << 16 | n << 5 | d] { (float(n) + float(m)).to_bits() }
+    fmul_d(n: D, m: D) -> (d: D) "fmul d{d}, d{n}, d{m}" [0x1e600800 | m << 16 | n << 5 | d] { (float(n) * float(m)).to_bits() }
+    fdiv_d(n: D, m: D) -> (d: D) "fdiv d{d}, d{n}, d{m}" [0x1e601800 | m << 16 | n << 5 | d] { (float(n) / float(m)).to_bits() }
+
     // ---- Vector comparisons. All bits of a lane are set where they hold ----
 
     cmeq_16b(n: B16, m: B16) -> (d: B16)
@@ -480,10 +612,15 @@ instructions! { cpu;
     and_q(n: Q, m: Q) -> (d: Q) "and v{d}.16b, v{n}.16b, v{m}.16b" [0x4e201c00 | m << 16 | n << 5 | d] { n & m }
     orr_q(n: Q, m: Q) -> (d: Q) "orr v{d}.16b, v{n}.16b, v{m}.16b" [0x4ea01c00 | m << 16 | n << 5 | d] { n | m }
     eor_q(n: Q, m: Q) -> (d: Q) "eor v{d}.16b, v{n}.16b, v{m}.16b" [0x6e201c00 | m << 16 | n << 5 | d] { n ^ m }
+    /// `n & !m`
+    bic_q(n: Q, m: Q) -> (d: Q) "bic v{d}.16b, v{n}.16b, v{m}.16b" [0x4e601c00 | m << 16 | n << 5 | d] { n & !m }
     not_q(n: Q) -> (d: Q) "mvn v{d}.16b, v{n}.16b" [0x6e205800 | n << 5 | d] { !n }
     /// Takes the bits of `yes` where `mask` is set, and those of `no` elsewhere.
     bsl_q(mask: Q, yes: Q, no: Q) -> (d: Q = mask)
         "bsl v{d}.16b, v{yes}.16b, v{no}.16b" [0x6e601c00 | no << 16 | yes << 5 | d] { mask & yes | !mask & no }
+    /// The same, but overwrites `no`.
+    bit_q(no: Q, yes: Q, mask: Q) -> (d: Q = no)
+        "bit v{d}.16b, v{yes}.16b, v{mask}.16b" [0x6ea01c00 | mask << 16 | yes << 5 | d] { mask & yes | !mask & no }
 
     // ---- Rearranging lanes ----
 
@@ -491,6 +628,8 @@ instructions! { cpu;
     uzp1_4s(n: S4, m: S4) -> (d: S4) "uzp1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e801800 | m << 16 | n << 5 | d] { [n[0], n[2], m[0], m[2]] }
     /// The odd lanes of `n`, then those of `m`.
     uzp2_4s(n: S4, m: S4) -> (d: S4) "uzp2 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e805800 | m << 16 | n << 5 | d] { [n[1], n[3], m[1], m[3]] }
+    /// The even lanes of both, taking turns.
+    trn1_4s(n: S4, m: S4) -> (d: S4) "trn1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e802800 | m << 16 | n << 5 | d] { [n[0], m[0], n[2], m[2]] }
     /// The low two lanes, with their sign extended.
     sxtl_2d(n: S4) -> (d: D2) "sxtl v{d}.2d, v{n}.2s" [0x0f20a400 | n << 5 | d] { from_fn(|i| n[i] as i32 as u64) }
     /// The high two lanes, with their sign extended.
@@ -534,6 +673,10 @@ instructions! { cpu;
     ldr_q_slot(from: Slot) -> (t: Q) "ldr q{t}, [sp, #{from}]" [0x3dc003e0 | from << 10 | t] { cpu.stack(from) }
     str_q_slot(t: Q, to: Slot) -> () "str q{t}, [sp, #{to}]" [0x3d8003e0 | to << 10 | t] { cpu.set_stack(to, t) }
     /// Makes room for all slots before this one.
-    enter(end: Slot) -> () "sub sp, sp, #{end}" [0xd10003ff | (end * 16) << 10] { }
-    leave(end: Slot) -> () "add sp, sp, #{end}" [0x910003ff | (end * 16) << 10] { }
+    enter(end: Slot) -> ()
+        "sub sp, sp, #{end} / 4096, lsl #12\nsub sp, sp, #{end} % 4096"
+        [0xd14003ff | (end >> 8) << 10, 0xd10003ff | (end % 256 * 16) << 10] { }
+    leave(end: Slot) -> ()
+        "add sp, sp, #{end} / 4096, lsl #12\nadd sp, sp, #{end} % 4096"
+        [0x914003ff | (end >> 8) << 10, 0x910003ff | (end % 256 * 16) << 10] { }
 }

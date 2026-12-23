@@ -18,13 +18,15 @@ mod sort;
 pub use build::MOST_WORDS_TO_MOVE;
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
 pub use front_end::parse;
-pub use generate::{ColumnBatch, DONE, GroupState, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
+pub use generate::{ColumnBatch, DONE, GroupState, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
 pub use interpret::{Results, Rows};
 pub use pipeline::{
-    Code, Field, FieldType, FirstKey, Grouping, Input, Kind, Layout, Loop, Order, Output, OutputColumn, Packed, Pipeline, PipelineColumn, Pipelines, Step,
-    Totals, Value,
+    Check, Code, Field, FieldType, FirstKey, Grouping, Input, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, Packed, Pipeline,
+    PipelineColumn, Pipelines, Step, Totals, Value,
 };
-pub use plan::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn};
+pub use plan::{
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn,
+};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{SortFn, SortState, Sorter, logarithm};
 
@@ -40,6 +42,8 @@ pub enum Error {
     NotGrouped(String),
     #[error("the result of a sum doesn't fit in 64 bits")]
     SumOverflow,
+    #[error("the result of a calculation or a cast is out of range for its type")]
+    OutOfRange,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

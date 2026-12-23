@@ -2,7 +2,7 @@
 
 use crate::{Result, kernels::compile};
 use backend::Kernel;
-use compiler::{ColumnBatch, DONE, Error, GroupState, Pipeline, PipelineFn, SUM_OVERFLOW};
+use compiler::{ColumnBatch, DONE, Error, GroupState, OUT_OF_RANGE, Pipeline, PipelineFn, SUM_OVERFLOW};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
 
 /// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
@@ -21,20 +21,17 @@ pub trait Sink {
     fn end_morsel(&mut self) {}
 }
 
-/// The error that generated code returned, if there was one.
-pub fn check(status: u64) -> Result<()> {
-    match status {
-        DONE => Ok(()),
-        SUM_OVERFLOW => Err(Error::SumOverflow.into()),
-        _ => unreachable!("there is no such status"),
-    }
-}
-
 /// The code of a pipeline over batches. Each of its versions is only generated once it's needed.
 pub struct BatchKernel<'a> {
     pipeline: &'a Pipeline,
-    without_nulls: OnceLock<Kernel>,
-    with_nulls: OnceLock<Kernel>,
+    /// By whether there are nulls, and whether few rows pass the filter.
+    versions: [[OnceLock<Kernel>; 2]; 2],
+}
+
+/// Whether so few rows of a batch passed the filter that the version for that is better for the next one. Up
+/// to about 1%, it's faster, but if 10% pass, it's slower.
+pub fn few_pass(passed: usize, rows: usize) -> bool {
+    passed * 64 < rows
 }
 
 /// The bitmap for columns without nulls in batches where others have some.
@@ -42,20 +39,30 @@ static ALL_VALID: [u8; BATCH / 8] = [0xff; BATCH / 8];
 
 impl<'a> BatchKernel<'a> {
     pub fn new(pipeline: &'a Pipeline) -> Self {
-        BatchKernel { pipeline, without_nulls: OnceLock::new(), with_nulls: OnceLock::new() }
+        BatchKernel { pipeline, versions: Default::default() }
     }
 
     /// # Safety
     /// See [`Sink::batch`]. The state has to be what the pipeline needs.
-    pub unsafe fn run<S>(&self, columns: &mut [ColumnBatch], rows: usize, state: *mut S) -> u64 {
+    pub unsafe fn run<S>(&self, columns: &mut [ColumnBatch], rows: usize, few_pass: bool, state: *mut S) -> Result<()> {
         debug_assert!(rows <= BATCH);
         let nulls = columns.iter().any(|c| !c.valid.is_null());
         if nulls {
             columns.iter_mut().filter(|c| c.valid.is_null()).for_each(|c| c.valid = ALL_VALID.as_ptr());
         }
-        let kernel = if nulls { &self.with_nulls } else { &self.without_nulls };
-        let kernel = kernel.get_or_init(|| compile(|| self.pipeline.generate(nulls)));
-        unsafe { kernel.function::<PipelineFn>()(columns.as_ptr().cast(), rows, state.cast()) }
+        let kernel = &self.versions[nulls as usize][few_pass as usize];
+        let kernel = kernel.get_or_init(|| compile(|| self.pipeline.generate(nulls, few_pass)));
+        check(unsafe { kernel.function::<PipelineFn>()(columns.as_ptr().cast(), rows, state.cast()) })
+    }
+}
+
+/// What the status of a pipeline means.
+fn check(status: u64) -> Result<()> {
+    match status {
+        DONE => Ok(()),
+        SUM_OVERFLOW => Err(Error::SumOverflow.into()),
+        OUT_OF_RANGE => Err(Error::OutOfRange.into()),
+        _ => unreachable!("there are no other statuses"),
     }
 }
 
@@ -89,8 +96,8 @@ impl<'a> GroupKernel<'a> {
 
     /// # Safety
     /// There must be this many groups or slots, and the state has to be what the pipeline needs.
-    pub unsafe fn run(&self, groups: *const u8, count: usize, state: &mut GroupState) -> u64 {
-        let kernel = self.kernel.get_or_init(|| compile(|| self.pipeline.generate(false)));
-        unsafe { kernel.function::<PipelineFn>()(groups, count, (&raw mut *state).cast()) }
+    pub unsafe fn run(&self, groups: *const u8, count: usize, state: &mut GroupState) -> Result<()> {
+        let kernel = self.kernel.get_or_init(|| compile(|| self.pipeline.generate(false, false)));
+        check(unsafe { kernel.function::<PipelineFn>()(groups, count, (&raw mut *state).cast()) })
     }
 }

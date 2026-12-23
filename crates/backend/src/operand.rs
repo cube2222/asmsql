@@ -16,7 +16,7 @@ pub trait Register: Copy + Eq + Debug + Display {
     fn index(self) -> usize;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Virtual(pub(crate) u32);
 
 impl Register for Virtual {

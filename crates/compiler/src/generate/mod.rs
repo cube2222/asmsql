@@ -2,13 +2,14 @@
 //! go row by row. `pack.rs` has the steps of both that are for sorting.
 
 mod batch;
+mod lanes;
 mod pack;
 mod rows;
 
 pub use batch::constants;
 
 use crate::{Input, Pipeline, PipelineColumn};
-use backend::{Builder, Function, P, Var, X};
+use backend::{Builder, Function, Label, P, Val, Var, X};
 use std::mem::offset_of;
 
 pub const ROWS_PER_STEP: usize = 8;
@@ -62,11 +63,21 @@ pub struct GroupState {
 /// changes. The input is one [`ColumnBatch`] per column, or a pointer to groups. What it changes is a
 /// slice of sums (`i64`), or a [`GroupState`].
 ///
-/// Returns [`DONE`] or [`SUM_OVERFLOW`].
+/// Returns [`DONE`], or what went wrong. In that case, the state isn't of use anymore.
 pub type PipelineFn = unsafe extern "C" fn(input: *const u8, rows: usize, state: *mut u8) -> u64;
 
 pub const DONE: u64 = 0;
+/// A sum doesn't fit in 64 bits.
 pub const SUM_OVERFLOW: u64 = 1;
+/// A calculation or a cast has a result that its type can't have.
+pub const OUT_OF_RANGE: u64 = 2;
+
+/// Where to go if something fails.
+#[derive(Clone, Copy)]
+struct Failures {
+    sum: Label,
+    range: Label,
+}
 
 /// The function's parameters.
 #[derive(Clone, Copy)]
@@ -78,23 +89,43 @@ struct Parameters {
 
 impl Pipeline {
     /// `nulls` says whether batches may contain nulls. Without them, the code is faster.
-    pub fn generate(&self, nulls: bool) -> Function {
+    ///
+    /// `few_pass` is only about speed. If hardly any row passes the filter, it's faster to look whether that
+    /// happened before going on with the other columns. Otherwise, the CPU would often guess wrong.
+    pub fn generate(&self, nulls: bool, few_pass: bool) -> Function {
         let mut f = Builder::new();
         let parameters = Parameters { input: f.parameter(), rows: f.parameter(), state: f.parameter() };
-        let overflow = f.label();
+        let failures = Failures { sum: f.label(), range: f.label() };
         for l in &self.loops {
             match l.input {
-                Input::Batch => batch::generate(&mut f, self, &l.steps, nulls, parameters),
-                _ => rows::generate(&mut f, self, l, nulls, parameters, overflow),
+                Input::Batch => batch::generate(&mut f, self, l, nulls, few_pass, parameters, failures),
+                _ => rows::generate(&mut f, self, l, nulls, parameters, failures),
             }
         }
         let done = f.mov_x_imm(DONE as usize);
         f.ret(done);
-        f.place(overflow);
-        let failed = f.mov_x_imm(SUM_OVERFLOW as usize);
-        f.ret(failed);
+        for (label, status) in [(failures.sum, SUM_OVERFLOW), (failures.range, OUT_OF_RANGE)] {
+            f.place(label);
+            let failed = f.mov_x_imm(status as usize);
+            f.ret(failed);
+        }
         f.finish()
     }
+}
+
+/// A pointer and an offset that a load or store of 64 bits can have.
+fn address(f: &mut Builder, base: Var<P>, offset: usize) -> (Val<P>, usize) {
+    const REACH: usize = 4096 * 8;
+    if offset < REACH {
+        return (base.fixed(), offset);
+    }
+    let far = f.constant::<X>((offset - offset % REACH) as u64);
+    (f.add_p(base, far), offset % REACH)
+}
+
+fn advance(f: &mut Builder, pointer: Var<P>, by: usize) {
+    let next = f.add_bytes(pointer, by);
+    f.set(pointer, next);
 }
 
 /// Loads the pointers to a column's values and, if there can be nulls, to its bitmap.

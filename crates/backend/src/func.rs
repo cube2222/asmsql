@@ -6,7 +6,11 @@ use crate::{
         B16, BitRange, Class, Cond, D2, H8, Index, Label, Literal, Mask, Number, Operand, P, Physical, Q, Register, S4, Slot, Type, Vector, Virtual, X,
     },
 };
-use std::{fmt, marker::PhantomData};
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+    marker::PhantomData,
+};
 
 /// Instructions that run from top to bottom, but may jump away at any point.
 pub struct Block<R: Register> {
@@ -99,6 +103,20 @@ macro_rules! copy {
     )*};
 }
 copy!(Val Var);
+
+impl<T> PartialEq for Val<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.register == other.register
+    }
+}
+
+impl<T> Eq for Val<T> {}
+
+impl<T> Hash for Val<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.register.hash(state);
+    }
+}
 
 impl<T: Vector> Val<T> {
     /// The same bits as other lanes.
@@ -329,6 +347,12 @@ impl Builder {
     pub fn select<T: Vector>(&mut self, mask: impl Argument<T>, yes: impl Argument<T>, no: impl Argument<T>) -> Val<T> {
         let (mask, yes, no): (Val<Q>, Val<Q>, Val<Q>) = (any(mask), any(yes), any(no));
         self.bsl_q(mask, yes, no).cast()
+    }
+
+    /// The same, for replacing some of the lanes of a variable.
+    pub fn replace<T: Vector>(&mut self, no: impl Argument<T>, mask: impl Argument<T>, yes: impl Argument<T>) -> Val<T> {
+        let (no, mask, yes): (Val<Q>, Val<Q>, Val<Q>) = (any(no), any(mask), any(yes));
+        self.bit_q(no, yes, mask).cast()
     }
 }
 

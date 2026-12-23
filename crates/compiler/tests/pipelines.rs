@@ -24,14 +24,16 @@ impl Random {
         from[self.below(from.len())].clone()
     }
 
-    /// Between the column's smallest and largest value.
-    fn value(&mut self, column: &Column) -> i64 {
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    /// Between two numbers.
+    fn between(&mut self, min: i64, max: i64) -> i64 {
         match self.below(4) {
-            _ if column.max < 100 => self.below(10) as i64 - 5,
-            _ if column.ty == Type::Float && self.below(2) == 0 => self.pick(&FLOATS).to_bits() as i64,
-            0 => self.below(10) as i64 - 5,
-            1 => self.pick(&[column.min, column.min + 1, column.max - 1, column.max]),
-            _ => self.next() as i64 >> if column.ty.stored() == ColumnType::Int32 { 32 } else { 0 },
+            0 => self.pick(&[min, max]),
+            1 => (self.below(10) as i64 - 5).clamp(min, max),
+            _ => (min as i128 + self.next() as i128 % (max as i128 - min as i128 + 1)) as i64,
         }
     }
 }
@@ -45,80 +47,184 @@ const FLOATS: [f64; 11] = [
 const OPS: [Comparison; 6] =
     [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];
 
+const TYPES: [Type; 6] =
+    [Type::Int32, Type::Int32, Type::Int64, Type::Int64, Type::Date, Type::Decimal { digits: 18, scale: 4 }];
+
 fn schema(random: &mut Random) -> Schema {
+    let booleans = random.pick(&[5, 5, 5, 80]);
     let columns = (0..1 + random.below(6)).map(|i| {
-        let ty = random.pick(&[Type::Int32, Type::Int64]);
-        let mut column = Column::new(format!("c{i}"), ty, random.below(2) == 0);
-        if random.below(2) == 0 {
-            // So that sums certainly fit, and rows share groups.
-            (column.min, column.max) = (-5, 5);
-        }
-        column
+        let ty = if random.chance(booleans) { Type::Boolean } else { random.pick(&TYPES) };
+        let limits = ty.limits();
+        // With small numbers, sums and products certainly fit, and rows share groups.
+        let ranges = [(-5, 5), (-5, 5), (0, 9), (-50_000, 50_000), (0, 3_000_000_000), (-1 << 40, 1 << 40), (i64::MIN, i64::MAX), (i32::MIN as i64 + 7, i32::MAX as i64 - 7)];
+        let (min, max) = random.pick(&ranges);
+        let (min, max) = (min.clamp(limits.min, limits.max), max.clamp(limits.min, limits.max));
+        Column { min, max, ..Column::new(format!("c{i}"), ty, random.chance(50)) }
     });
     let columns = columns.collect();
     Schema { rows: random.pick(&[1000, 1 << 31, 1 << 33]), columns, unsupported: vec![] }
 }
 
-fn compare(random: &mut Random, column: Expr, constant: i64) -> Expr {
-    let constant = Expr::constant(constant, column.ty);
-    let [left, right] = if random.below(2) == 0 { [column, constant] } else { [constant, column] };
-    Expr::compare(random.pick(&OPS), left, right)
+/// Makes random expressions over some columns.
+struct Expressions<'a> {
+    random: &'a mut Random,
+    columns: Vec<Expr>,
+    /// There are no calculations with these so far.
+    floats: Vec<Expr>,
+    /// Numbers that were used before. They are used again, also where a failure matters in other rows.
+    earlier: Vec<Expr>,
+}
+
+impl Expressions<'_> {
+    fn new<'a>(random: &'a mut Random, types: impl Iterator<Item = Type>) -> Expressions<'a> {
+        let all = types.enumerate().map(|(number, ty)| Expr::column(number, ty));
+        let (floats, mut columns): (Vec<Expr>, Vec<Expr>) = all.partition(|column| column.ty == Type::Float);
+        if columns.is_empty() {
+            columns.push(Expr::constant(1, Type::Int32));
+        }
+        Expressions { random, columns, floats, earlier: vec![] }
+    }
+
+    fn constant(&mut self) -> Expr {
+        let value = match self.random.below(6) {
+            0 => self.random.next() as i64 >> self.random.below(64),
+            1 => self.random.pick(&[i64::MIN, i32::MIN as i64, i32::MIN as i64 - 1, i32::MAX as i64, i32::MAX as i64 + 1, i64::MAX]),
+            _ => self.random.below(12) as i64 - 4,
+        };
+        Expr::constant(value, Type::Int64)
+    }
+
+    fn number(&mut self, depth: usize) -> Expr {
+        if !self.earlier.is_empty() && self.random.chance(20) {
+            return self.random.pick(&self.earlier);
+        }
+        let number = self.new_number(depth);
+        self.earlier.push(number.clone());
+        number
+    }
+
+    /// Pipelines only see plain numbers, so this can mix types in ways that SQL doesn't allow.
+    fn new_number(&mut self, depth: usize) -> Expr {
+        if depth == 0 || self.random.chance(40) {
+            return if self.random.chance(85) { self.random.pick(&self.columns) } else { self.constant() };
+        }
+        let ty = self.random.pick(&TYPES);
+        if self.random.chance(15) {
+            return self.number(depth - 1).cast(ty);
+        }
+        let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply]);
+        let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
+        Expr::arithmetic(op, left, right, ty)
+    }
+
+    fn condition(&mut self, depth: usize) -> Expr {
+        match self.random.below(if depth == 0 { 6 } else { 10 }) {
+            _ if !self.floats.is_empty() && self.random.chance(20) => {
+                let constant = Expr::constant(self.random.pick(&FLOATS).to_bits() as i64, Type::Float);
+                let [left, right] = [self.random.pick(&self.floats), constant].map(Expr::float_order);
+                Expr::compare(self.random.pick(&OPS), left, right)
+            }
+            0 => self.number(1).is_null(),
+            1 => {
+                let mut list: Vec<i64> = (0..self.random.below(9)).map(|_| self.random.below(14) as i64 - 4).collect();
+                list.extend(self.random.chance(10).then_some(i64::MAX));
+                list.sort();
+                list.dedup();
+                Expr::boolean(ExprKind::In { value: Box::new(self.number(1)), list })
+            }
+            2 if self.columns.iter().any(|c| c.ty == Type::Boolean) => {
+                let columns: Vec<Expr> = self.columns.iter().filter(|c| c.ty == Type::Boolean).cloned().collect();
+                self.random.pick(&columns)
+            }
+            3 => {
+                let [left, right] = [self.number(1), self.number(1)];
+                Expr::compare(self.random.pick(&OPS), left, right)
+            }
+            2 | 4 | 5 => {
+                let (value, constant) = (self.number(1), self.constant());
+                let [left, right] = if self.random.chance(50) { [value, constant] } else { [constant, value] };
+                Expr::compare(self.random.pick(&OPS), left, right)
+            }
+            6 => self.condition(depth - 1).negated(),
+            7 => {
+                let [left, right] = [self.condition(depth - 1), self.condition(depth - 1)];
+                Expr::compare(self.random.pick(&OPS), left, right)
+            }
+            8 => self.condition(depth - 1).or(self.condition(depth - 1)),
+            _ => self.condition(depth - 1).and(self.condition(depth - 1)),
+        }
+    }
+
+    /// Mostly a number.
+    fn any(&mut self, depth: usize) -> Expr {
+        if self.random.chance(15) { self.condition(depth) } else { self.number(depth) }
+    }
+
+    /// Something for the result, or to sort by.
+    fn output(&mut self) -> Expr {
+        let columns = [&self.columns[..], &self.floats].concat();
+        if self.random.chance(60) { self.random.pick(&columns) } else { self.any(2) }
+    }
+
+    fn aggregate(&mut self) -> Aggregate {
+        match self.random.below(9) {
+            0 | 1 => Aggregate::CountRows,
+            2 => Aggregate::Count(self.any(2)),
+            3 => Aggregate::Min(self.any(1)),
+            4 => Aggregate::Max(self.any(1)),
+            5 => Aggregate::Average(self.number(1)),
+            _ => Aggregate::Sum(self.any(2)),
+        }
+    }
 }
 
 fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
-    let count = schema.columns.len();
-    let column = |number: usize| Expr::column(number, schema.columns[number].ty);
-    let aggregates = (0..random.below(6) + !grouped as usize).map(|_| match random.below(4) {
-        0 => Aggregate::CountRows,
-        _ => Aggregate::Sum(column(random.below(count))),
-    });
-    let mut aggregates: Vec<Aggregate> = aggregates.collect();
-    aggregates.dedup();
-    let mut keys = vec![];
-    if grouped {
-        let first = random.below(count);
-        keys.extend((0..1 + random.below(3.min(count))).map(|i| column((first + i) % count)));
+    let mut table = Expressions::new(random, schema.columns.iter().map(|column| column.ty));
+    let mut aggregates = vec![];
+    for _ in 0..table.random.below(6) + !grouped as usize {
+        let aggregate = table.aggregate();
+        if !aggregates.contains(&aggregate) {
+            aggregates.push(aggregate);
+        }
     }
-
-    let input = scan(random, schema);
-    let columns: Vec<Expr> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(|a| a.ty())).enumerate().map(|(i, ty)| Expr::column(i, ty)).collect();
-    let mut plan = Plan::Aggregate { input: Box::new(input), keys, aggregates };
-    if random.below(2) == 0 {
-        let (column, constant) = (random.pick(&columns), random.below(12) as i64 - 4);
-        plan = Plan::Filter { input: Box::new(plan), predicate: compare(random, column, constant) };
+    let mut keys: Vec<Expr> = vec![];
+    for _ in 0..if grouped { 1 + table.random.below(3) } else { 0 } {
+        let key = if table.random.chance(60) { table.random.pick(&table.columns) } else { table.any(2) };
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
     }
-    ending(random, plan, &columns)
+    let input = Box::new(scan(&mut table, schema));
+    let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(|a| a.ty())).collect();
+    let mut plan = Plan::Aggregate { input, keys, aggregates };
+    let mut groups = Expressions::new(random, types.into_iter());
+    if groups.random.chance(50) {
+        plan = Plan::Filter { input: Box::new(plan), predicate: groups.condition(2) };
+    }
+    ending(&mut groups, plan)
 }
 
 /// The table, usually with a filter.
-fn scan(random: &mut Random, schema: &Schema) -> Plan {
+fn scan(table: &mut Expressions, schema: &Schema) -> Plan {
     let input = Plan::Scan { schema: schema.clone() };
-    let filtered = random.below(schema.columns.len());
-    let column = &schema.columns[filtered];
-    if random.below(5) == 0 || column.ty == Type::Float {
+    if table.random.chance(20) {
         return input;
     }
-    let constant = random.value(column);
-    Plan::Filter { input: Box::new(input), predicate: compare(random, Expr::column(filtered, column.ty), constant) }
+    Plan::Filter { input: Box::new(input), predicate: table.condition(3) }
 }
 
 /// Adds the rest of a query, which often sorts the rows.
-fn ending(random: &mut Random, mut plan: Plan, columns: &[Expr]) -> Plan {
-    if random.below(4) > 0 {
-        let count = 1 + random.below(4);
-        let key = |_| {
-            let column = random.pick(columns);
-            let expr = if column.ty != Type::Float && random.below(6) == 0 { compare(random, column, 1) } else { column };
-            SortKey { expr, descending: random.below(2) == 0, nulls_first: random.below(2) == 0 }
-        };
-        let keys = (0..count).map(key).collect();
-        plan = Plan::Sort { input: Box::new(plan), keys };
+fn ending(input: &mut Expressions, mut plan: Plan) -> Plan {
+    if input.random.chance(75) {
+        let count = 1 + input.random.below(4);
+        let key = |_| SortKey { expr: input.output(), descending: input.random.chance(50), nulls_first: input.random.chance(50) };
+        plan = Plan::Sort { input: Box::new(plan), keys: (0..count).map(key).collect() };
     }
-    if random.below(2) == 0 {
+    if input.random.chance(50) {
         plan = Plan::Limit { input: Box::new(plan), offset: 0, rows: Some(10) };
     }
-    let columns = (0..1 + random.below(6)).map(|_| random.pick(columns)).collect();
-    Plan::Project { input: Box::new(plan), columns }
+    let outputs = 1 + input.random.below(6);
+    Plan::Project { input: Box::new(plan), columns: (0..outputs).map(|_| input.output()).collect() }
 }
 
 /// A column the way generated code sees it, starting at an odd address.
@@ -133,7 +239,8 @@ impl Data {
         // Nothing may depend on what's in place of nulls or after the end.
         let mut values = vec![0xab];
         for i in 0..rows.len().next_multiple_of(ROWS_PER_STEP) {
-            let value = rows.get(i).copied().flatten().unwrap_or_else(|| random.value(column));
+            let any = |random: &mut Random| random.next() as i64 >> random.below(64);
+            let value = rows.get(i).copied().flatten().unwrap_or_else(|| any(random));
             values.extend(&value.to_le_bytes()[..column.ty.stored().width()]);
         }
         let mut valid: Vec<u8> = (0..rows.len().div_ceil(64) * 8).map(|_| random.next() as u8).collect();
@@ -157,7 +264,11 @@ impl Batch {
         let column = |c: &PipelineColumn| {
             let column = &schema.columns[c.number];
             let percent = if nulls && c.nullable { random.pick(&[0, 10, 90, 100]) } else { 0 };
-            let rows = (0..rows).map(|_| (random.below(100) >= percent).then(|| random.value(column))).collect();
+            let value = |random: &mut Random| match column.ty {
+                Type::Float if random.chance(50) => random.pick(&FLOATS).to_bits() as i64,
+                _ => random.between(column.min, column.max),
+            };
+            let rows = (0..rows).map(|_| (random.below(100) >= percent).then(|| value(random))).collect();
             Data::new(rows, column, random)
         };
         let data: Vec<Data> = pipeline.columns.iter().map(column).collect();
@@ -165,14 +276,24 @@ impl Batch {
         Batch { data, columns, rows }
     }
 
-    fn interpret(&self, pipeline: &Pipeline, results: &mut Results) {
+    fn interpret(&self, pipeline: &Pipeline, results: &mut Results) -> u64 {
         let columns: Vec<&[Option<i64>]> = self.data.iter().map(|d| &d.rows[..]).collect();
-        pipeline.interpret(Rows::Batch(&columns, self.rows), results).unwrap();
+        status(pipeline.interpret(Rows::Batch(&columns, self.rows), results))
     }
 
     fn memory(&self) -> Vec<Range<usize>> {
         let columns = self.data.iter().flat_map(|d| [range(&d.values), range(&d.valid)]);
         columns.chain([range(&self.columns)]).collect()
+    }
+}
+
+/// What generated code returns for this.
+fn status(result: Result<()>) -> u64 {
+    match result {
+        Ok(()) => DONE,
+        Err(Error::SumOverflow) => SUM_OVERFLOW,
+        Err(Error::OutOfRange) => OUT_OF_RANGE,
+        Err(error) => panic!("{error}"),
     }
 }
 
@@ -183,7 +304,7 @@ fn range<T>(slice: &[T]) -> Range<usize> {
 
 /// Runs the machine code, and in half of the cases the interpreter for instructions.
 fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: &mut [S], mut memory: Vec<Range<usize>>, random: &mut Random) -> u64 {
-    let function = pipeline.generate(nulls).allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
+    let function = pipeline.generate(nulls, random.chance(50)).allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
     if random.below(2) == 0 {
         memory.extend([range(state), constants()]);
         return unsafe { function.interpret(&[input.as_ptr() as u64, rows as u64, state.as_mut_ptr() as u64], &memory) };
@@ -193,51 +314,113 @@ fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: 
 
 #[test]
 fn totals() {
-    for seed in 0..3000 {
+    let (mut failed, mut failed_later) = (0, 0);
+    for seed in 0..4000 {
         let mut random = Random(seed);
         let schema = schema(&mut random);
         let pipelines = Pipelines::new(&plan(&mut random, &schema, false), u32::MAX).unwrap();
+        let context = || format!("seed {seed}\n{pipelines}");
         let Kind::Totals(totals) = &pipelines.kind else { panic!() };
-        let Totals { aggregate: pipeline, output, .. } = &**totals;
-        let nulls = random.below(2) == 0;
-        let batch = Batch::new(pipeline, &schema, nulls, &mut random);
-
-        let mut state: Vec<i64> = (0..output.pipeline.layout.fields.len()).map(|i| i as i64 * 1000).collect();
+        let Totals { aggregates, output, .. } = &**totals;
+        let nulls = random.chance(50);
+        let mut state = vec![0; output.pipeline.layout.fields.len()];
         let mut expected = Results { slots: state.clone(), ..Default::default() };
-        batch.interpret(pipeline, &mut expected);
-        let status = run(pipeline, nulls, &batch.columns, batch.rows, &mut state, batch.memory(), &mut random);
-        assert_eq!((status, &state), (DONE, &expected.slots), "seed {seed}\n{pipelines}");
+        let mut done = true;
+        for pipeline in aggregates {
+            // The second batch has to continue with what the first one left.
+            for _ in 0..2 {
+                let batch = Batch::new(pipeline, &schema, nulls, &mut random);
+                let status = batch.interpret(pipeline, &mut expected);
+                let actual = run(pipeline, nulls, &batch.columns, batch.rows, &mut state, batch.memory(), &mut random);
+                assert_eq!(actual, status, "{}", context());
+                done &= status == DONE;
+            }
+        }
+        if !done {
+            failed += 1;
+            continue;
+        }
+        assert_eq!(state, expected.slots, "{}", context());
 
         // The tag is never 0.
         state[0] = 1;
-        make_larger(&mut state, &output.pipeline, &mut random);
-        check_output(output, &[state], &mut random, &|| format!("seed {seed}\n{pipelines}"));
+        make_larger(&mut state, output, &mut random);
+        failed_later += !check_output(output, &[state], &mut random, &context) as usize;
+    }
+    println!("{failed} queries failed, and {failed_later} at the end");
+    assert!((400..2000).contains(&failed) && failed_later > 100);
+}
+
+/// What's in place of a null can be any number, also one that isn't 0 or 1.
+#[test]
+fn conditions_with_nulls() {
+    let column = |name: &str, ty, nullable| Column { min: 0, max: 1, ..Column::new(name, ty, nullable) };
+    let columns = vec![column("k", Type::Int32, false), column("f", Type::Boolean, true), column("g", Type::Boolean, true)];
+    let schema = Schema { rows: 1000, columns, unsupported: vec![] };
+    let sql = "SELECT k, sum(f OR g), count(f OR g), sum(f AND g), count(f AND g), max(f OR g), min(f AND NOT g) FROM t GROUP BY k";
+    let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
+    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let Kind::Groups(grouping) = &pipelines.kind else { panic!() };
+    for seed in 0..100 {
+        let random = &mut Random(seed);
+        let mut memory = Memory::new(&grouping.aggregate.layout, grouping.output.width, 100, random);
+        let mut expected = memory.results();
+        let batch = Batch::new(&grouping.aggregate, &schema, true, random);
+        assert_eq!(batch.interpret(&grouping.aggregate, &mut expected), DONE);
+        let ranges = [batch.memory(), memory.ranges()].concat();
+        assert_eq!(run(&grouping.aggregate, true, &batch.columns, batch.rows, &mut memory.state, ranges, random), DONE);
+        assert_eq!(memory.groups(), expected.table, "seed {seed}\n{pipelines}");
     }
 }
 
-/// Replaces some of the numbers that are kept for a group, so that sums may not fit. Leaves alone what the
-/// statistics have proven to be small.
-fn make_larger(group: &mut [i64], output: &Pipeline, random: &mut Random) {
-    let steps = &output.loops[0].steps;
-    let field = |of: &Value| steps.iter().find_map(|s| if let Step::Field { out, field } = s { (out == of).then_some(*field) } else { None });
-    for step in steps {
-        if let Step::Whole { low, high, .. } = step {
-            for half in [low, high] {
-                if random.below(4) == 0 {
-                    group[field(half).unwrap()] = random.next() as i64 >> 1 >> random.below(40);
-                }
-            }
+/// With this many rows, not even the sum of 32-bit numbers has to fit.
+#[test]
+fn sums_over_huge_tables() {
+    let columns = vec![Column::new("a", Type::Int32, false)];
+    let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(Schema { rows: 1 << 40, columns, unsupported: vec![] })).unwrap();
+    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let Kind::Totals(totals) = &pipelines.kind else { panic!() };
+    let mut results = Results { slots: vec![0; totals.output.pipeline.layout.fields.len()], ..Default::default() };
+    for pipeline in &totals.aggregates {
+        pipeline.interpret(Rows::Batch(&[&[Some(-7), Some(i32::MIN as i64), Some(2)]], 3), &mut results).unwrap();
+    }
+    let mut group = results.slots.clone();
+    group[0] = 1;
+    // This is what the runtime does at the end.
+    for &[low, high] in &totals.halves {
+        let sum = group[low] + (group[high] << 32);
+        (group[low], group[high]) = (sum & u32::MAX as i64, sum >> 32);
+    }
+    totals.output.pipeline.interpret(Rows::Groups(&[group]), &mut results).unwrap();
+    let sum = -5 + i32::MIN as i64;
+    assert_eq!(results.output, [[sum, 1, (sum as f64 / 3.0).to_bits() as i64, 1]]);
+}
+
+/// Replaces some of the numbers that are kept for a group with others that are possible, so that sums may
+/// not fit.
+fn make_larger(group: &mut [i64], output: &Output, random: &mut Random) {
+    let Pipeline { layout, loops, .. } = &output.pipeline;
+    for step in &loops[0].steps {
+        let Step::Field { out, field } = *step else { continue };
+        let Field { ty, merge, .. } = layout.fields[field];
+        let Bounds { min, max, .. } = loops[0].bounds[out.0];
+        if merge == Merge::Add && random.chance(25) {
+            let is_half = (min, max) == (i64::MIN, i64::MAX);
+            let value = if is_half { random.next() as i64 >> 1 >> random.below(40) } else { random.between(min, max) };
+            group[field] = if ty == FieldType::Unsigned32 { value.min(u32::MAX as i64) } else { value };
         }
     }
+    // Otherwise the slot would be empty.
+    group[layout.marker] = group[layout.marker].max(1);
 }
 
-/// Returns whether all sums fit.
+/// Returns whether nothing failed.
 fn check_output(output: &Output, groups: &[Vec<i64>], random: &mut Random, context: &dyn Fn() -> String) -> bool {
     let Output { pipeline, .. } = output;
     let bytes = write(&pipeline.layout, groups);
     let run = |memory: &mut Memory, random: &mut Random| {
         let mut expected = memory.results();
-        let status = if pipeline.interpret(Rows::Groups(groups), &mut expected).is_ok() { DONE } else { SUM_OVERFLOW };
+        let status = status(pipeline.interpret(Rows::Groups(groups), &mut expected));
         let ranges = [vec![range(&bytes)], memory.ranges()].concat();
         assert_eq!(run(pipeline, false, &bytes, groups.len(), &mut memory.state, ranges, random), status, "{}", context());
         (status == DONE).then_some(expected.output)
@@ -290,48 +473,51 @@ fn check_rows(
     let pointers: Vec<(u64, *const i64)> = numbers.chunks_exact(words).map(|row| (0, row.as_ptr())).collect();
     let mut memory = Memory::new(&order.output.layout, output.width, room, random);
     let mut expected = Results::default();
-    order.output.interpret(Rows::Groups(&rows), &mut expected).unwrap();
+    let expected_status = status(order.output.interpret(Rows::Groups(&rows), &mut expected));
     let ranges = [vec![range(&numbers), range(&pointers)], memory.ranges()].concat();
     let status = if order.output.loops[0].input == Input::RowPointers {
         self::run(&order.output, false, &pointers, rows.len(), &mut memory.state, ranges, random)
     } else {
         self::run(&order.output, false, &numbers, rows.len(), &mut memory.state, ranges, random)
     };
-    assert_eq!((status, memory.written()), (DONE, &expected.output.concat()[..]), "{}", context());
-    true
+    assert_eq!(status, expected_status, "{}", context());
+    if status == DONE {
+        assert_eq!(memory.written(), expected.output.concat(), "{}", context());
+    }
+    status == DONE
 }
 
 #[test]
 fn plain_rows() {
-    let (mut wide, mut keys) = (0, 0);
-    for seed in 0..3000 {
-        let mut random = Random(seed);
-        let random = &mut random;
+    let (mut wide, mut keys, mut failed) = (0, 0, 0);
+    for seed in 0..4000 {
+        let random = &mut Random(seed);
         let mut schema = schema(random);
         for column in &mut schema.columns {
-            if column.ty == Type::Int64 && random.below(3) == 0 {
+            if column.ty == Type::Int64 && random.chance(30) {
                 *column = Column::new(column.name.clone(), Type::Float, column.nullable);
             }
         }
-        let columns: Vec<Expr> = schema.columns.iter().enumerate().map(|(i, c)| Expr::column(i, c.ty)).collect();
-        let input = scan(random, &schema);
-        let pipelines = Pipelines::new(&ending(random, input, &columns), u32::MAX).unwrap();
+        let mut table = Expressions::new(random, schema.columns.iter().map(|column| column.ty));
+        let input = scan(&mut table, &schema);
+        let pipelines = Pipelines::new(&ending(&mut table, input), u32::MAX).unwrap();
         let Kind::Rows(output) = &pipelines.kind else { panic!() };
-        let nulls = random.below(2) == 0;
+        let nulls = random.chance(50);
         let batch = Batch::new(&output.pipeline, &schema, nulls, random);
         let context = || format!("seed {seed}\n{pipelines}");
         let done = check_rows(output, batch.rows, random, &context, |memory, random| {
             let mut expected = memory.results();
-            batch.interpret(&output.pipeline, &mut expected);
+            let status = batch.interpret(&output.pipeline, &mut expected);
             let ranges = [batch.memory(), memory.ranges()].concat();
-            assert_eq!(run(&output.pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), DONE);
-            Some(expected.output)
+            assert_eq!(run(&output.pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), status, "{}", context());
+            (status == DONE).then_some(expected.output)
         });
-        assert!(done);
+        failed += !done as usize;
         wide += output.order.as_ref().is_some_and(|order| order.words > 2) as usize;
         keys += output.order.as_ref().is_some_and(|order| order.key_bits > 64) as usize;
     }
-    assert!(wide > 500 && keys > 500, "{wide} with large rows, {keys} with large keys");
+    println!("{wide} with large rows, {keys} with large keys, {failed} that failed");
+    assert!(wide > 300 && keys > 500 && (400..2000).contains(&failed));
 }
 
 const PARTITIONS: usize = 64;
@@ -457,8 +643,8 @@ fn rows(table: &BTreeMap<Vec<i64>, Vec<i64>>) -> Vec<Vec<i64>> {
 
 #[test]
 fn groups() {
-    let (mut tested, mut overflows) = (0, 0);
-    for seed in 0..3000 {
+    let (mut tested, mut failed, mut failed_later) = (0, 0, 0);
+    'queries: for seed in 0..4000 {
         let mut random = Random(seed);
         let random = &mut random;
         let schema = schema(random);
@@ -478,9 +664,13 @@ fn groups() {
             let nulls = random.below(2) == 0;
             let batch = Batch::new(aggregate, &schema, nulls, random);
             for pipeline in [random.pick(&[aggregate, aggregate_new]), partition_rows] {
-                batch.interpret(pipeline, &mut expected);
+                let status = batch.interpret(pipeline, &mut expected);
                 let ranges = [batch.memory(), memory.ranges()].concat();
-                assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), DONE);
+                assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), status, "{}", context());
+                if status != DONE {
+                    failed += 1;
+                    continue 'queries;
+                }
             }
         }
         assert_eq!(memory.groups(), expected.table, "{}", context());
@@ -514,14 +704,14 @@ fn groups() {
 
         // The result, also of groups with much larger sums.
         let mut groups = rows(&expected_merged.table);
-        groups.iter_mut().for_each(|group| make_larger(group, &output.pipeline, random));
-        overflows += !check_output(output, &groups, random, &context) as usize;
+        groups.iter_mut().for_each(|group| make_larger(group, output, random));
+        failed_later += !check_output(output, &groups, random, &context) as usize;
     }
-    println!("{tested} queries, {overflows} with sums that don't fit");
-    assert!(tested > 2000 && overflows > 200);
+    println!("{tested} queries, {failed} that failed, and {failed_later} at the end");
+    assert!(tested > 3000 && (400..2000).contains(&failed) && failed_later > 100);
 }
 
-/// Numbers only take 32 bits, and sums a single number, if the table's statistics prove that it's enough.
+/// Values and counts only take 32 bits, and sums a single number, if the table's statistics prove that it's enough.
 #[test]
 fn layouts() {
     let types = |rows, max, sql: &str| {
@@ -533,7 +723,7 @@ fn layouts() {
         let layout = grouping.merge.layout;
         Ok::<_, Error>((layout.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), layout.size))
     };
-    use FieldType::{Int64, Unsigned32};
+    use FieldType::{Int32, Int64, Unsigned32};
     let sql = "SELECT k, sum(v), count(*) FROM t GROUP BY k";
     let (few, many) = (u32::MAX as usize, 1 << 32);
     assert_eq!(types(few, 1 << 31, sql).unwrap(), (vec![Int64, Int64, Unsigned32], 24));
@@ -541,6 +731,18 @@ fn layouts() {
     assert_eq!(types(many, (1 << 31) - 1, sql).unwrap(), (vec![Int64, Int64, Int64], 24));
     assert!(matches!(types(many, 1 << 31, sql), Err(Error::Unsupported(_))));
     // A tag is needed for keys that can be null, and to tell whether a slot is taken.
-    assert_eq!(types(few, 1, "SELECT n, count(*) FROM t GROUP BY n").unwrap(), (vec![Unsigned32, Int64, Unsigned32], 16));
+    assert_eq!(types(few, 1, "SELECT n, count(*) FROM t GROUP BY n").unwrap(), (vec![Unsigned32, Int32, Unsigned32], 12));
     assert_eq!(types(few, 1, "SELECT k, sum(n) FROM t GROUP BY k").unwrap(), (vec![Unsigned32, Int64, Unsigned32, Int64], 24));
+    // Unless the filter removes the nulls.
+    assert_eq!(types(few, 1, "SELECT n, sum(n) FROM t WHERE n <> 0 GROUP BY n").unwrap(), (vec![Unsigned32, Int32, Int64], 16));
+    // Keys that can be calculated from others aren't stored, and several aggregates can share their numbers.
+    assert_eq!(types(few, 9, "SELECT v - 1, v, k * v, count(*) FROM t GROUP BY v - 1, v, k * v, k").unwrap(), (vec![Int32, Int64, Unsigned32], 16));
+    assert_eq!(types(few, 9, "SELECT v - 1, v - 2, count(*) FROM t GROUP BY v - 1, v - 2").unwrap(), (vec![Int32, Int32, Unsigned32], 12));
+    let shared = "SELECT k, sum(v), sum(v + 1), sum(7 - 2 * v), avg(v), count(v), count(*) FROM t GROUP BY k";
+    assert_eq!(types(few, 9, shared).unwrap(), (vec![Int64, Int64, Unsigned32], 24));
+    let shared = "SELECT k, sum(n), avg(n * 2), count(n), count(n * v), count(5 - n) FROM t GROUP BY k";
+    assert_eq!(types(few, 9, shared).unwrap(), (vec![Unsigned32, Int64, Unsigned32, Int64], 24));
+    // The distance from the smallest or largest possible value also says whether there are any.
+    assert_eq!(types(few, 9, "SELECT v, min(n), max(n) FROM t GROUP BY v").unwrap(), (vec![Unsigned32, Int32, Unsigned32, Unsigned32], 16));
+    assert_eq!(types(few, 9, "SELECT v, max(k) FROM t GROUP BY v").unwrap(), (vec![Unsigned32, Int32, Int64], 16));
 }

@@ -10,14 +10,14 @@
 //! Generated code does all of the work on rows and groups. This makes sure that it has the memory.
 
 use crate::{
-    Options, Result,
+    Error, Options, Result,
     limit::{QueryMemory, Reservation},
     result::Rows,
     rows::{Results, Writer, collect},
     schedule::{Cancel, Stop, run_workers},
-    sink::{BATCH, BatchKernel, GroupKernel, NO_STATE, Sink, check},
+    sink::{BATCH, BatchKernel, GroupKernel, NO_STATE, Sink, few_pass},
 };
-use compiler::{ColumnBatch, DONE, FieldType, GroupState, Grouping, Layout};
+use compiler::{ColumnBatch, FieldType, GroupState, Grouping, Layout};
 use std::{ops::Range, ptr::null_mut};
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
@@ -116,17 +116,17 @@ impl<'a> Groups<'a> {
     ///
     /// # Safety
     /// There must be this many groups or slots.
-    unsafe fn merge(&self, groups: *const u8, count: usize, table: &mut Table, part: Part) {
+    unsafe fn merge(&self, groups: *const u8, count: usize, table: &mut Table, part: Part) -> Result<()> {
         let mut state = GroupState { partition: part.number as u64, partition_shift: 32 - part.bits as u64, ..table.state(part) };
-        let status = unsafe { self.merge.run(groups, count, &mut state) };
-        assert_eq!(status, DONE);
+        unsafe { self.merge.run(groups, count, &mut state)? };
         table.used = state.used as usize;
+        Ok(())
     }
 
     /// Moves everything to a table that is twice as large.
     fn grow<'b>(&'b self, table: &mut Table<'b>, part: Part) -> Result<()> {
         let mut larger = self.table(2 * table.slots)?;
-        unsafe { self.merge(table.pointer(0), table.slots, &mut larger, part) };
+        unsafe { self.merge(table.pointer(0), table.slots, &mut larger, part)? };
         *table = larger;
         Ok(())
     }
@@ -140,8 +140,7 @@ impl<'a> Groups<'a> {
         for start in (0..count).step_by(BATCH) {
             let count = BATCH.min(count - start);
             partitions.make_room(count, size, self.memory)?;
-            let status = unsafe { self.partition_groups.run(groups.add(start * size), count, &mut partitions.state()) };
-            assert_eq!(status, DONE);
+            unsafe { self.partition_groups.run(groups.add(start * size), count, &mut partitions.state())? };
         }
         Ok(())
     }
@@ -317,6 +316,7 @@ pub struct Worker<'a> {
     direct: usize,
     /// How many rows are in the table's groups.
     rows: usize,
+    few_pass: bool,
     /// For passing rows from one loop to the next.
     hashes: Vec<u32>,
     numbers: Vec<u32>,
@@ -327,7 +327,7 @@ impl<'a> Worker<'a> {
         let table = shared.table(START_SLOTS)?;
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let buffer = || vec![0; BATCH + 8];
-        Ok(Worker { shared, table, partitions: None, direct, rows: 0, hashes: buffer(), numbers: buffer() })
+        Ok(Worker { shared, table, partitions: None, direct, rows: 0, few_pass: false, hashes: buffer(), numbers: buffer() })
     }
 
     /// Makes room in the table, or decides not to use it for a while.
@@ -365,8 +365,8 @@ impl Sink for Worker<'_> {
             (kernel, table.state(Part::ALL))
         };
         (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
-        let status = unsafe { kernel.run(columns, rows, &raw mut state) };
-        assert_eq!(status, DONE);
+        unsafe { kernel.run(columns, rows, self.few_pass, &raw mut state)? };
+        self.few_pass = few_pass(state.buffered as usize, rows);
         if direct {
             self.direct = self.direct.saturating_sub(state.buffered as usize);
         } else {
@@ -449,7 +449,7 @@ impl<'a> Merger<'a> {
                     }
                     self.shared.grow(&mut self.table, part)?;
                 }
-                unsafe { self.shared.merge(groups.add(start * size), count, &mut self.table, part) };
+                unsafe { self.shared.merge(groups.add(start * size), count, &mut self.table, part)? };
                 merged += count;
             }
         }
@@ -472,10 +472,22 @@ impl<'a> Merger<'a> {
     fn finish(&mut self, part: Part) -> Result<()> {
         self.groups = self.table.used << part.bits;
         for start in (0..self.table.slots).step_by(BATCH) {
-            let slots = BATCH.min(self.table.slots - start);
-            let mut state = self.writer.state(slots)?;
-            check(unsafe { self.shared.output.run(self.table.pointer(start), slots, &mut state) })?;
-            self.writer.add(&state);
+            self.output(start, BATCH.min(self.table.slots - start))?;
+        }
+        Ok(())
+    }
+
+    fn output(&mut self, start: usize, slots: usize) -> Result<()> {
+        let mut state = self.writer.state(slots)?;
+        match unsafe { self.shared.output.run(self.table.pointer(start), slots, &mut state) } {
+            Ok(()) => self.writer.add(&state),
+            // Which groups are next to each other is up to chance, so each one has to fail on its own.
+            Err(Error::Compiler(compiler::Error::OutOfRange)) if slots > 1 => {
+                (start..start + slots).try_for_each(|slot| self.output(slot, 1))?;
+            }
+            Err(error @ Error::Compiler(compiler::Error::OutOfRange)) => self.writer.leave_out(error)?,
+            // A sum that doesn't fit is an error for every group.
+            Err(error) => return Err(error),
         }
         Ok(())
     }

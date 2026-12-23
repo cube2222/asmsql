@@ -10,12 +10,13 @@ use std::ops::Range;
 
 const MORSEL: usize = 128 * 1024;
 
+#[derive(Clone)]
 pub struct MemoryColumn {
     ty: Type,
     rows: usize,
     /// With room to read up to the next multiple of `ROWS_PER_STEP`.
     values: Vec<u8>,
-    /// A bit for each row, set if it isn't null. Has whole groups of 64.
+    /// A bit for each row, set if it isn't null, or `None` if none are. Has whole groups of 64.
     valid: Option<Vec<u8>>,
     /// The smallest and largest value.
     min: i64,
@@ -54,7 +55,7 @@ impl MemoryColumn {
         let mut column = Self::new(ty, values.len(), bytes, values.iter().copied().flatten());
         let mut valid = vec![0; values.len().div_ceil(64) * 8];
         values.iter().enumerate().for_each(|(i, v)| valid[i / 8] |= (v.is_some() as u8) << (i % 8));
-        column.valid = Some(valid);
+        column.valid = values.contains(&None).then_some(valid);
         column
     }
 }

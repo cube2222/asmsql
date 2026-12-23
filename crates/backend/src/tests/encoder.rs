@@ -3,6 +3,7 @@
 
 use super::Random;
 use crate::{
+    allocate::MAX_SLOTS,
     func::{Block, Code},
     inst::Inst,
     operand::{Class, Kind, Label, Literal, Physical, Sampler, Slot},
@@ -35,7 +36,7 @@ impl Sampler<Physical> for Random {
         Some(Literal(self.below(LITERALS) as u32))
     }
     fn slot(&mut self) -> Option<Slot> {
-        Some(Slot(self.below(256) as u32))
+        Some(Slot(self.below(MAX_SLOTS) as u32))
     }
 }
 

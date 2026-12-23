@@ -2,7 +2,7 @@
 //!
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
-use crate::{Code, Error, Input, Layout, Packed, Pipeline, Result, Step, Value, hash};
+use crate::{Bounds, Check, Code, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Value, hash, plan::float_order};
 use std::collections::{BTreeMap, HashMap};
 
 /// What a pipeline runs over.
@@ -50,7 +50,7 @@ impl Pipeline {
                 // Without a filter, only rows with a hash are in the buffer.
                 let buffered = if let Input::Buffer { .. } = l.input { results.buffer.get(i) } else { None };
                 (row.row, row.hash) = buffered.copied().unwrap_or((i, None));
-                row.run(&l.steps, results)?;
+                row.run(l, results)?;
             }
         }
         results.buffer.clear();
@@ -69,9 +69,9 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
-    fn run(&mut self, steps: &[Step], results: &mut Results) -> Result<()> {
+    fn run(&mut self, l: &Loop, results: &mut Results) -> Result<()> {
         let mut values = HashMap::new();
-        for step in steps {
+        for step in &l.steps {
             let get = |value| -> Option<i64> { values[value] };
             let number = |value| get(value).expect("fields are never null");
             let (out, value) = match step {
@@ -85,9 +85,26 @@ impl Row<'_> {
                 }
                 Step::BufferedHash(out) => (out, self.hash),
                 Step::Constant { out, value, .. } => (out, Some(*value)),
+                Step::Assume { out, value } => (out, get(value)),
+                Step::Arithmetic { out, op, left, right, check } => {
+                    let exact = get(left).zip(get(right)).map(|(left, right)| op.apply(left, right));
+                    (out, exact.map(|exact| checked(exact, check, &values)).transpose()?)
+                }
+                Step::Limit { out, value, check } => {
+                    (out, get(value).map(|value| checked(value as i128, &Some(*check), &values)).transpose()?)
+                }
                 Step::Compare { out, op, left, right } => {
                     (out, get(left).zip(get(right)).map(|(left, right)| op.holds(left, right) as i64))
                 }
+                Step::And { out, left, right } => {
+                    let sides = [get(left), get(right)];
+                    (out, if sides.contains(&Some(0)) { Some(0) } else { sides[0].and(sides[1]) })
+                }
+                Step::Or { out, left, right } => {
+                    let sides = [get(left), get(right)];
+                    (out, if sides.contains(&Some(1)) { Some(1) } else { sides[0].and(sides[1]) })
+                }
+                Step::Not { out, value } => (out, get(value).map(|value| 1 - value)),
                 Step::Hash { out, of, mask } => {
                     let words = of.iter().flat_map(|(value, ty)| {
                         let value = get(value).unwrap_or(0);
@@ -109,6 +126,17 @@ impl Row<'_> {
                     let sum = ((number(high) as i128) << 32) + number(low) as u64 as i128;
                     (out, Some(sum.try_into().map_err(|_| Error::SumOverflow)?))
                 }
+                Step::Average { out, low, high, count, scale } => {
+                    // Rounds in the same places as generated code. With halves, both sides are 2^32 times smaller.
+                    let part = |number: i64| number as u64 as f64 / (1u64 << 32) as f64;
+                    let (sum, count) = match high {
+                        Some(high) => (number(high) as f64 + part(number(low)), part(number(count))),
+                        None => (number(low) as f64, number(count) as f64),
+                    };
+                    let average = sum / (count * 10f64.powi(*scale as i32));
+                    (out, Some(average.to_bits() as i64))
+                }
+                Step::FloatOrder { out, value } => (out, get(value).map(float_order)),
                 Step::Keep(value) => match get(value) {
                     Some(1) => continue,
                     _ => return Ok(()),
@@ -123,15 +151,26 @@ impl Row<'_> {
                     results.slots[*slot] += 1;
                     continue;
                 }
-                Step::CountValues { value, slot } => {
-                    results.slots[*slot] += get(value).is_some() as i64;
+                Step::CountValues { values, slot } => {
+                    results.slots[*slot] += values.iter().all(|value| get(value).is_some()) as i64;
                     continue;
                 }
-                Step::Sum { value, low, high } => {
-                    let value = get(value).unwrap_or(0);
-                    results.slots[*low] += if high.is_some() { value as u32 as i64 } else { value };
-                    if let Some(high) = high {
-                        results.slots[*high] += value >> 32;
+                Step::Sum { value, slot } => {
+                    results.slots[*slot] += get(value).unwrap_or(0);
+                    continue;
+                }
+                Step::SumLow { value, slot } => {
+                    results.slots[*slot] += get(value).unwrap_or(0) as u32 as i64;
+                    continue;
+                }
+                Step::SumHigh { value, slot } => {
+                    results.slots[*slot] += get(value).unwrap_or(0) >> 32;
+                    continue;
+                }
+                Step::Extreme { value, slot, start, largest } => {
+                    if let Some(value) = get(value) {
+                        let distance = if *largest { value.wrapping_sub(*start) } else { start.wrapping_sub(value) };
+                        results.slots[*slot] = (results.slots[*slot] as u64).max(distance as u64) as i64;
                     }
                     continue;
                 }
@@ -139,12 +178,6 @@ impl Row<'_> {
                     results.buffer.push((self.row, hash.as_ref().map(number)));
                     continue;
                 }
-                Step::FloatOrder { out, value } => (out, get(value).map(|bits| {
-                    let float = f64::from_bits(bits as u64);
-                    // Adding 0 turns -0 into 0.
-                    let bits = if float.is_nan() { f64::INFINITY.to_bits() as i64 + 1 } else { (float + 0.0).abs().to_bits() as i64 };
-                    if float < 0.0 { -bits } else { bits }
-                })),
                 Step::Pack { out, word, of } => {
                     // Together with the next word, because pieces can continue there.
                     let bits = |(value, piece): &(Value, Packed)| (piece.code.encode(values[value]) as u128) << (piece.shift(*word) + 64);
@@ -173,6 +206,11 @@ impl Row<'_> {
                     group[field - self.layout.keys] += number(value);
                     continue;
                 }
+                Step::Raise { field, value } => {
+                    let field = &mut results.table.get_mut(self.group.as_ref().unwrap()).unwrap()[field - self.layout.keys];
+                    *field = (*field as u64).max(number(value) as u64) as i64;
+                    continue;
+                }
                 Step::Push { hash, fields } => {
                     let partition = number(hash) as u64 >> results.partition_shift & results.partition_mask;
                     results.partitions.entry(partition as usize).or_default().push(fields.iter().map(number).collect());
@@ -183,10 +221,20 @@ impl Row<'_> {
                     continue;
                 }
             };
+            let Bounds { min, max, nullable } = l.bounds[out.0];
+            assert!(value.map_or(nullable, |value| (min..=max).contains(&value)), "`{step}` is {value:?}, but it should be from {min} to {max}");
             values.insert(*out, value);
         }
         Ok(())
     }
+}
+
+/// The result of a calculation, if it passes its check.
+fn checked(exact: i128, check: &Option<Check>, values: &HashMap<Value, Option<i64>>) -> Result<i64> {
+    let Some(Check { min, max, when }) = check else { return Ok(exact as i64) };
+    let limits = Bounds::new(*min, *max);
+    let matters = when.is_none_or(|when| values[&when] == Some(1));
+    if matters && !limits.contains(exact) { Err(Error::OutOfRange) } else { Ok(exact.clamp(*min as i128, *max as i128) as i64) }
 }
 
 impl Code {

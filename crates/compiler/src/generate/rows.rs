@@ -2,8 +2,10 @@
 //!
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
-use super::{GroupState, Parameters, column_pointers, pack};
-use crate::{ColumnType, Comparison, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Value, hash};
+use super::{Failures, GroupState, Parameters, address, advance, column_pointers, pack};
+use crate::{
+    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Value, hash,
+};
 use backend::{BitRange, Builder, Cond, Label, Mask, P, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
 
@@ -63,6 +65,7 @@ struct Empty {
 struct Generator<'a> {
     f: &'a mut Builder,
     steps: &'a [Step],
+    bounds: &'a [Bounds],
     layout: &'a Layout,
     state: Var<P>,
     /// The ones that this loop reads, by number.
@@ -75,15 +78,18 @@ struct Generator<'a> {
     partition: Option<(Var<X>, Var<X>)>,
     output: Option<Var<P>>,
     bound: Vec<Var<X>>,
+    /// The cells of the result that a value goes to. Once it's certain that the row stays, they are stored
+    /// right after calculating it, so that it doesn't have to be kept in a register.
+    cells: HashMap<Value, Vec<usize>>,
     values: HashMap<Value, Scalar>,
     /// Continues with the next row.
     next: Label,
-    overflow: Label,
+    failures: Failures,
 }
 
 const LOW_HALF: Mask = Mask(BitRange { start: 0, len: 32 });
 
-pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, parameters: Parameters, overflow: Label) {
+pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, parameters: Parameters, failures: Failures) {
     let Parameters { input, rows, state } = parameters;
     let steps = &body.steps;
     let uses = |wanted: fn(&Step) -> bool| steps.iter().any(wanted);
@@ -178,10 +184,23 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let values = HashMap::new();
     let layout = &pipeline.layout;
     let search = None;
+    let bounds = &body.bounds;
+    let mut cells: HashMap<Value, Vec<usize>> = HashMap::new();
+    for step in steps {
+        if let Step::Output { cells: values } = step {
+            values.iter().enumerate().for_each(|(cell, value)| cells.entry(*value).or_default().push(cell));
+        }
+    }
     let mut g =
-        Generator { f, steps, layout, state, columns, position, table, search, partitions, partition, output, bound, values, next, overflow };
-    for i in 0..steps.len() {
+        Generator { f, steps, bounds, layout, state, columns, position, table, search, partitions, partition, output, bound, cells, values, next, failures };
+    let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
+    for (i, step) in steps.iter().enumerate() {
         g.step(i);
+        match last_filter {
+            Some(last) if i < last => {}
+            Some(last) if i == last => steps[..i].iter().for_each(|step| g.store_cells(step)),
+            _ => g.store_cells(step),
+        }
     }
 
     let Generator { f, position, .. } = &mut g;
@@ -193,14 +212,8 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             let after = f.add_x_imm(*index, 1);
             f.set(*index, after);
         }
-        Position::Group(group) => {
-            let after = f.add_bytes(*group, layout.size);
-            f.set(*group, after);
-        }
-        Position::Pointer { next, .. } => {
-            let after = f.add_p_imm(*next, 16);
-            f.set(*next, after);
-        }
+        Position::Group(group) => advance(f, *group, layout.size),
+        Position::Pointer { next, .. } => advance(f, *next, 16),
     }
     f.branch_not_zero(left, start);
     f.jump(done);
@@ -212,7 +225,10 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
 fn load(f: &mut Builder, group: Var<P>, field: Field) -> Val<X> {
     match field.ty {
         FieldType::Int32 => f.ldrsw(group, field.offset),
-        FieldType::Int64 => f.ldr_x(group, field.offset),
+        FieldType::Int64 => {
+            let (group, offset) = address(f, group, field.offset);
+            f.ldr_x(group, offset)
+        }
         FieldType::Unsigned32 => f.ldr_w(group, field.offset),
     }
 }
@@ -224,6 +240,14 @@ fn store(f: &mut Builder, group: impl backend::Argument<P>, field: Field, number
     }
 }
 
+/// Whether both are present.
+fn both(f: &mut Builder, a: Option<Val<X>>, b: Option<Val<X>>) -> Option<Val<X>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(f.and_x(a, b)),
+        (a, b) => a.or(b),
+    }
+}
+
 impl Generator<'_> {
     fn step(&mut self, number: usize) {
         let step = &self.steps[number];
@@ -231,8 +255,23 @@ impl Generator<'_> {
         let some = |number| Scalar { number, present: None };
         let f = &mut *self.f;
         let (out, value) = match step {
-            Step::Column { out, column } => (out, self.column(*column)),
+            Step::Column { out, column } => {
+                let value = self.column(*column);
+                (out, self.known(out, value))
+            }
             Step::Constant { out, value, .. } => (out, some(f.constant(*value as u64))),
+            Step::Assume { out, value } => (out, self.known(out, get(value))),
+            Step::Arithmetic { out, op, left, right, check } => {
+                let (left, right) = (get(left), get(right));
+                let present = both(f, left.present, right.present);
+                (out, Scalar { number: self.arithmetic(*op, step, [left.number, right.number], *check, present), present })
+            }
+            Step::Limit { out, value, check } => {
+                let Scalar { number, present } = get(value);
+                let exact = self.bounds[value.0].into();
+                self.limit(number, exact, *check, present);
+                (out, Scalar { number, present })
+            }
             Step::Compare { out, op, left, right } => {
                 let (left, right) = (get(left), get(right));
                 let cond = match op {
@@ -244,11 +283,13 @@ impl Generator<'_> {
                     Comparison::Ge => Cond::Ge,
                 };
                 let number = f.compare_x(left.number, cond, right.number);
-                let present = match (left.present, right.present) {
-                    (Some(left), Some(right)) => Some(f.and_x(left, right)),
-                    (left, right) => left.or(right),
-                };
-                (out, Scalar { number, present })
+                (out, Scalar { number, present: both(f, left.present, right.present) })
+            }
+            Step::And { out, left, right } => (out, self.and_or(get(left), get(right), false)),
+            Step::Or { out, left, right } => (out, self.and_or(get(left), get(right), true)),
+            Step::Not { out, value } => {
+                let one = f.constant::<X>(1);
+                (out, Scalar { number: f.sub_x(one, get(value).number), ..get(value) })
             }
             Step::Hash { out, of, mask } => {
                 let of: Vec<_> = of.iter().map(|(value, ty)| (self.or_zero(self.values[value]), *ty)).collect();
@@ -296,8 +337,26 @@ impl Generator<'_> {
                 let low = f.and_x_imm(low, LOW_HALF);
                 let sum = f.add_x_lsl(low, high, 32);
                 let kept = f.asr_x(sum, 32);
-                f.branch_x(kept, Cond::Ne, high, self.overflow);
+                f.branch_x(kept, Cond::Ne, high, self.failures.sum);
                 (out, some(sum))
+            }
+            Step::Average { out, low, high, count, scale } => {
+                let (low, count) = (get(low).number, get(count).number);
+                // With halves, both sides of the division are 2^32 times smaller.
+                let (sum, mut count) = match high {
+                    Some(high) => {
+                        let (high, low) = (f.scvtf_d(get(high).number), f.ucvtf_d_fixed(low));
+                        (f.fadd_d(high, low), f.ucvtf_d_fixed(count))
+                    }
+                    None => (f.scvtf_d(low), f.scvtf_d(count)),
+                };
+                if *scale > 0 {
+                    let one = f.constant::<X>(10f64.powi(*scale as i32).to_bits());
+                    let one = f.fmov_d_x(one);
+                    count = f.fmul_d(count, one);
+                }
+                let average = f.fdiv_d(sum, count);
+                (out, some(f.fmov_x_d(average)))
             }
             Step::Keep(value) => {
                 let Scalar { number, present } = get(value);
@@ -336,6 +395,12 @@ impl Generator<'_> {
                 let after = f.add_x(before, get(value).number);
                 return store(f, group, field, after);
             }
+            Step::Raise { field, value } => {
+                let (group, field) = (self.table.as_ref().unwrap().group, self.layout.fields[*field]);
+                let (before, value) = (load(f, group, field), get(value).number);
+                let after = f.select_x(value, Cond::Above, before, value, before);
+                return store(f, group, field, after);
+            }
             Step::Push { hash, fields } => {
                 let &Partitions { ends, shift, mask } = self.partitions.as_ref().unwrap();
                 let partition = f.lsr_x_by(get(hash).number, shift);
@@ -348,18 +413,103 @@ impl Generator<'_> {
                 return f.str_p_at(end, ends, partition);
             }
             Step::Output { cells } => {
-                let output = self.output.unwrap();
-                for (i, value) in cells.iter().enumerate() {
-                    f.str_x(get(value).number, output, i * 8);
-                }
-                let after = f.add_bytes(output, cells.len() * 8);
-                return f.set(output, after);
+                return advance(f, self.output.unwrap(), cells.len() * 8);
             }
-            Step::CountRows { .. } | Step::CountValues { .. } | Step::Sum { .. } | Step::Buffer { .. } => {
-                unreachable!("`{step}` is only for batches")
-            }
+            Step::CountRows { .. }
+            | Step::CountValues { .. }
+            | Step::Sum { .. }
+            | Step::SumLow { .. }
+            | Step::SumHigh { .. }
+            | Step::Extreme { .. }
+            | Step::Buffer { .. } => unreachable!("`{step}` is only for batches"),
         };
         self.values.insert(*out, value);
+    }
+
+    /// Stores the value that a step made, if it's part of the result.
+    fn store_cells(&mut self, step: &Step) {
+        let Some(out) = step.out() else { return };
+        for cell in self.cells.get(&out).into_iter().flatten() {
+            let (to, offset) = address(self.f, self.output.unwrap(), cell * 8);
+            self.f.str_x(self.values[&out].number, to, offset);
+        }
+    }
+
+    /// A value for which the bounds may say that it's never null.
+    fn known(&self, out: &Value, value: Scalar) -> Scalar {
+        Scalar { present: value.present.filter(|_| self.bounds[out.0].nullable), ..value }
+    }
+
+    /// Whether the result matters is up to `present`, and to the condition of the check.
+    fn arithmetic(&mut self, op: Arithmetic, step: &Step, [left, right]: [Val<X>; 2], check: Option<Check>, present: Option<Val<X>>) -> Val<X> {
+        let [left_bounds, right_bounds] = [step.uses()[0], step.uses()[1]].map(|value| self.bounds[value.0]);
+        let exact = op.range(left_bounds, right_bounds);
+        let check = match check {
+            Some(check) if !exact.fits(Bounds::ANY) => check,
+            _ => {
+                let result = match op {
+                    Arithmetic::Add => self.f.add_x(left, right),
+                    Arithmetic::Subtract => self.f.sub_x(left, right),
+                    Arithmetic::Multiply => self.f.mul_x(left, right),
+                };
+                if let Some(check) = check {
+                    self.limit(result, exact, check, present);
+                }
+                return result;
+            }
+        };
+        // An operand of 0 can't fail.
+        let right = self.if_matters(right, check, present);
+        let (f, fail) = (&mut *self.f, self.failures.range);
+        let result = match op {
+            Arithmetic::Add => f.add_x_checked(left, right, fail),
+            Arithmetic::Subtract => f.sub_x_checked(left, right, fail),
+            Arithmetic::Multiply => {
+                let (high, low) = (f.smulh_x(left, right), f.mul_x(left, right));
+                f.branch_product_overflow(high, low, fail);
+                low
+            }
+        };
+        self.limit(result, exact, check, present);
+        result
+    }
+
+    /// Fails if the number isn't within the limits. `exact` is what it could be.
+    fn limit(&mut self, number: Val<X>, exact: Exact, check: Check, present: Option<Val<X>>) {
+        let possible = exact.within(Bounds::ANY);
+        let number = self.if_matters(number, check, present);
+        for (is_possible, outside, limit) in [(possible.min < check.min, Cond::Lt, check.min), (possible.max > check.max, Cond::Gt, check.max)] {
+            if is_possible {
+                let limit = self.f.constant::<X>(limit as u64);
+                self.f.branch_x(number, outside, limit, self.failures.range);
+            }
+        }
+    }
+
+    /// The number, or 0 if the check doesn't apply.
+    fn if_matters(&mut self, number: Val<X>, check: Check, present: Option<Val<X>>) -> Val<X> {
+        let when = check.when.map(|when| self.values[&when].number);
+        let present = both(self.f, present, when);
+        self.or_zero(Scalar { number, present })
+    }
+
+    /// `decides` is what makes the result certain if either side has it: true for `OR`, and false for `AND`.
+    fn and_or(&mut self, left: Scalar, right: Scalar, decides: bool) -> Scalar {
+        let f = &mut *self.f;
+        let number = if decides { f.orr_x(left.number, right.number) } else { f.and_x(left.number, right.number) };
+        if left.present.is_none() && right.present.is_none() {
+            return Scalar { number, present: None };
+        }
+        let one = f.constant::<X>(1);
+        let present = [left, right].map(|side| side.present.unwrap_or(one));
+        let mut certain = f.and_x(present[0], present[1]);
+        for (side, present) in [left, right].into_iter().zip(present) {
+            let has_it = if decides { side.number } else { f.sub_x(one, side.number) };
+            let decided = f.and_x(present, has_it);
+            certain = f.orr_x(certain, decided);
+        }
+        // If one side is null, its number can be anything.
+        Scalar { number: f.and_x_imm(number, Mask(BitRange { start: 0, len: 1 })), present: Some(certain) }
     }
 
     fn column(&mut self, column: usize) -> Scalar {
@@ -380,6 +530,7 @@ impl Generator<'_> {
         Scalar { number, present }
     }
 
+    /// The number, or 0 if it's null.
     fn or_zero(&mut self, value: Scalar) -> Val<X> {
         let Some(present) = value.present else { return value.number };
         let zero = self.f.constant::<X>(0);

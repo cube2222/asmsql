@@ -210,8 +210,8 @@ impl Engine {
                 rows::finish(&shared, workers, &self.options, cancel)
             }
             Kind::Totals(totals) => {
-                let kernel = BatchKernel::new(&totals.aggregate);
-                let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernel)))?;
+                let kernels: Vec<_> = totals.aggregates.iter().map(BatchKernel::new).collect();
+                let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernels)))?;
                 totals::finish(totals, workers)
             }
             Kind::Groups(grouping) => {

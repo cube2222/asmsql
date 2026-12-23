@@ -68,7 +68,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 ### 4. Distinct counts, functions and subqueries
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it.
-- **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions.
+- **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library.
 - **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle the last kind is [still open](research/20261223-operators-architecture.md#subqueries-and-lateral-joins), and the paper on it needs to be read properly first.
 
 **Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.

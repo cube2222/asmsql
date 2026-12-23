@@ -115,25 +115,32 @@ pub fn load(files: &[ParquetFile], column: &str) -> Source {
     };
     for file in files {
         for rg in 0..file.row_groups.len() {
-            let (mut dictionary_buf, mut dictionary) = (vec![], vec![]);
-            let mut buf = vec![];
-            for page in file.pages(rg, file.column(column)) {
+            let mut dictionary: Vec<Vec<u8>> = vec![];
+            let pages: Vec<Page> = file.pages(rg, file.column(column)).collect();
+            for_each_page(&pages, &mut vec![], |page, values| {
                 if page.is_dictionary {
-                    dictionary = vec![];
-                    let data = page.values(&mut dictionary_buf);
-                    for_each_value(data, page.rows, |v| dictionary.push(v.to_vec()));
+                    for_each_value(values, page.rows, |v| dictionary.push(v.to_vec()));
                 } else if page.encoding == Encoding::Plain {
-                    for_each_value(page.values(&mut buf), page.rows, &mut push);
+                    for_each_value(values, page.rows, &mut push);
                 } else {
-                    decode::dictionary_codes(page.values(&mut buf), page.rows, |c| push(&dictionary[c as usize]));
+                    decode::dictionary_codes(values, page.rows, |c| push(&dictionary[c as usize]));
                 }
-            }
+            });
         }
     }
     for (_, piece) in &mut pieces {
         piece.reserve(PADDING);
     }
     Source::Memory(pieces)
+}
+
+/// Decompresses pages three at a time, and calls `f` with each page and its values.
+fn for_each_page<'a>(pages: &[Page<'a>], bufs: &mut Vec<Vec<u8>>, mut f: impl FnMut(&Page<'a>, &[u8])) {
+    for pages in pages.chunks(3) {
+        for (page, values) in pages.iter().zip(Page::values_of(pages, bufs)) {
+            f(page, values);
+        }
+    }
 }
 
 struct Chunk<'a> {
@@ -172,33 +179,36 @@ pub fn count_like(source: &Source, column: &str, needle: &str, search: Search, t
         Source::Parquet(files) => files,
     };
 
-    // Every page is its own morsel. Dictionary pages stay together with the pages that use them.
+    // Up to three plain pages are a morsel, because they decompress faster together. Dictionary
+    // pages stay together with the pages that use them.
     enum Task<'a> {
-        Plain(Page<'a>),
+        Plain(Vec<Page<'a>>),
         Dictionary(Page<'a>, Vec<Page<'a>>),
     }
     let mut tasks = vec![];
     for chunk in chunks(files, column, threads) {
         let (plain, coded): (Vec<_>, _) = chunk.data.into_iter().partition(|p| p.encoding == Encoding::Plain);
-        tasks.extend(plain.into_iter().map(Task::Plain));
+        tasks.extend(plain.chunks(3).map(|p| Task::Plain(p.to_vec())));
         if let Some(dictionary) = chunk.dictionary {
             tasks.push(Task::Dictionary(dictionary, coded));
         }
     }
     let counts = par::run(threads, tasks.len(), |queue| {
-        let (mut count, mut buf) = (0, vec![]);
+        let (mut count, mut bufs) = (0, vec![]);
         while let Some(i) = queue.next() {
             match &tasks[i] {
-                Task::Plain(page) => count += count_matches(page.values(&mut buf), page.rows, needle, search),
+                Task::Plain(pages) => {
+                    for_each_page(pages, &mut bufs, |page, values| count += count_matches(values, page.rows, needle, search))
+                }
                 Task::Dictionary(dictionary, pages) => {
                     // The predicate runs once per dictionary entry. Pages only look up the answers.
                     let mut matches = Vec::with_capacity(dictionary.rows);
-                    for_each_value(dictionary.values(&mut buf), dictionary.rows, |v| {
-                        matches.push(unsafe { find(v.as_ptr(), 0, v.len(), needle) }.is_some() as u8)
+                    for_each_page(std::slice::from_ref(dictionary), &mut bufs, |page, values| {
+                        for_each_value(values, page.rows, |v| {
+                            matches.push(unsafe { find(v.as_ptr(), 0, v.len(), needle) }.is_some() as u8)
+                        })
                     });
-                    for page in pages {
-                        count += decode::dictionary_sum(page.values(&mut buf), page.rows, &matches);
-                    }
+                    for_each_page(pages, &mut bufs, |page, values| count += decode::dictionary_sum(values, page.rows, &matches));
                 }
             }
         }
@@ -363,23 +373,21 @@ pub fn top_counts(source: &Source, column: &str, n: usize, threads: usize) -> Ve
             chunks.sort_by_key(|c| Reverse(c.data.iter().map(|p| p.uncompressed_len).sum::<usize>()));
             par::run(threads, chunks.len(), |queue| {
                 let mut local = local();
-                let (mut buf, mut dictionary_buf, mut counts) = (vec![], vec![], vec![]);
+                let (mut bufs, mut dictionary_buf, mut counts) = (vec![], vec![], vec![]);
                 while let Some(i) = queue.next() {
                     counts.clear();
                     if let Some(dictionary) = &chunks[i].dictionary {
                         counts.resize(dictionary.rows, 0);
                     }
-                    for page in &chunks[i].data {
-                        let values = page.values(&mut buf);
-                        match page.encoding {
-                            Encoding::Dictionary => decode::dictionary_histogram(values, page.rows, &mut counts),
-                            _ => add_values(&mut local, values, page.rows),
-                        }
-                    }
+                    for_each_page(&chunks[i].data, &mut bufs, |page, values| match page.encoding {
+                        Encoding::Dictionary => decode::dictionary_histogram(values, page.rows, &mut counts),
+                        _ => add_values(&mut local, values, page.rows),
+                    });
                     // Strings are only touched once per dictionary entry.
                     if let Some(dictionary) = &chunks[i].dictionary {
                         let mut counts = counts.iter();
-                        for_each_value(dictionary.values(&mut dictionary_buf), dictionary.rows, |s| {
+                        let values = Page::values_of(std::slice::from_ref(dictionary), &mut dictionary_buf);
+                        for_each_value(values[0], dictionary.rows, |s| {
                             let count = *counts.next().unwrap();
                             if count > 0 && !s.is_empty() {
                                 local.add(s, count);

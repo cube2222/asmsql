@@ -5,7 +5,7 @@
 //! FROM (SELECT k, sum(v) AS s, count(*) AS n FROM ints GROUP BY k)
 //! ```
 
-use crate::{decode::Delta, par, parquet::{Encoding, ParquetFile}};
+use crate::{decode::Delta, filter::ROW_GROUPS, par, parquet::{Encoding, Page, ParquetFile}};
 use std::{arch::asm, sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed}};
 
 const MORSEL: usize = 128 * 1024;
@@ -209,31 +209,36 @@ fn scan<C: Consumer>(source: &Source, threads: usize, consumer: impl Fn() -> C +
         }),
         Source::Parquet(file) => {
             let columns = [file.column("k"), file.column("v")];
-            par::run(threads, file.row_groups.len(), |queue| {
+            par::run(threads, file.row_groups.len().div_ceil(ROW_GROUPS), |queue| {
                 let mut consumer = consumer();
-                let (mut k_page, mut v_page) = (Vec::new(), Vec::new());
+                let mut bufs = vec![];
                 let (mut k_batch, mut v_batch) = ([0i32; BATCH], [0i64; BATCH]);
-                while let Some(rg) = queue.next() {
-                    let [k, v] = columns.map(|c| file.pages(rg, c).next().unwrap());
-                    let rows = file.row_groups[rg].rows;
-                    assert!(k.rows == rows && v.rows == rows);
-                    let encoding = k.encoding;
-                    let (k, v) = (k.values(&mut k_page), v.values(&mut v_page));
-                    let mut delta = (encoding == Encoding::Delta).then(|| (Delta::<i32>::new(k), Delta::<i64>::new(v)));
-                    for start in (0..rows).step_by(BATCH) {
-                        let n = BATCH.min(rows - start);
-                        match &mut delta {
-                            Some((k, v)) => {
-                                k.read(&mut k_batch, n);
-                                v.read(&mut v_batch, n);
+                while let Some(m) = queue.next() {
+                    let row_groups = m * ROW_GROUPS..file.row_groups.len().min((m + 1) * ROW_GROUPS);
+                    let pages: Vec<Page> =
+                        columns.iter().flat_map(|&c| row_groups.clone().map(move |rg| file.pages(rg, c).next().unwrap())).collect();
+                    let values = Page::values_of(&pages, &mut bufs);
+                    for (i, rg) in row_groups.clone().enumerate() {
+                        let rows = file.row_groups[rg].rows;
+                        let (k, v) = (values[i], values[i + row_groups.len()]);
+                        assert!(pages[i].rows == rows && pages[i + row_groups.len()].rows == rows);
+                        let encoding = pages[i].encoding;
+                        let mut delta = (encoding == Encoding::Delta).then(|| (Delta::<i32>::new(k), Delta::<i64>::new(v)));
+                        for start in (0..rows).step_by(BATCH) {
+                            let n = BATCH.min(rows - start);
+                            match &mut delta {
+                                Some((k, v)) => {
+                                    k.read(&mut k_batch, n);
+                                    v.read(&mut v_batch, n);
+                                }
+                                // Copying aligns the values, and is cheap at this batch size.
+                                None => unsafe {
+                                    std::ptr::copy_nonoverlapping(k[start * 4..][..n * 4].as_ptr(), k_batch.as_mut_ptr().cast(), n * 4);
+                                    std::ptr::copy_nonoverlapping(v[start * 8..][..n * 8].as_ptr(), v_batch.as_mut_ptr().cast(), n * 8);
+                                },
                             }
-                            // Copying aligns the values, and is cheap at this batch size.
-                            None => unsafe {
-                                std::ptr::copy_nonoverlapping(k[start * 4..][..n * 4].as_ptr(), k_batch.as_mut_ptr().cast(), n * 4);
-                                std::ptr::copy_nonoverlapping(v[start * 8..][..n * 8].as_ptr(), v_batch.as_mut_ptr().cast(), n * 8);
-                            },
+                            consumer.batch(&k_batch[..n], &v_batch[..n]);
                         }
-                        consumer.batch(&k_batch[..n], &v_batch[..n]);
                     }
                 }
                 consumer.finish();

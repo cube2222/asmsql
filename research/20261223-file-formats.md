@@ -100,4 +100,4 @@ Source: `datasources/json/execution.go` and `workers.go` in [OctoSQL](https://gi
 ## Open questions
 
 - What do Parquet files from Spark, Arrow and pandas look like in terms of encodings, page sizes and nulls?
-- Can Snappy be decompressed faster on the M4 than by the Rust `snap` crate, and how does zstd compare?
+- How does zstd compare to Snappy on the M4?

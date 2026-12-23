@@ -1,6 +1,6 @@
-//! Benchmarks. Usage: `cargo run --release -- <compare|filter|filter-kernels|decompress|group|probe|strings>`
+//! Benchmarks. Usage: `cargo run --release -- <compare|filter|filter-kernels|decompress|snappy|group|probe|strings>`
 
-use poc::{datafusion, duck, filter::{self, Plan}, group::{self, KEY_SHAPES, Probe, Strategy, Table}, par, parquet::{Page, ParquetFile}, strings::{self, Search}};
+use poc::{datafusion, duck, filter::{self, Plan}, group::{self, KEY_SHAPES, Probe, Strategy, Table}, par, parquet::{Page, ParquetFile}, snappy::{self, Job}, strings::{self, Search}};
 use std::{hint::black_box, time::Instant};
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../local/data");
@@ -73,7 +73,7 @@ fn filter_bench() {
 /// How long only decompressing takes, as a lower bound for each Parquet query.
 fn decompress_bench() {
     println!("\nDecompression only, {THREADS} threads. Best (median) ms.");
-    header(&["file", "columns", "compressed MB", "uncompressed MB", "time"]);
+    header(&["file", "columns", "compressed MB", "uncompressed MB", "Rust snap", "C++ snappy", "ours, 3 pages"]);
     let cases: [(&str, Vec<ParquetFile>, &[&str]); 6] = [
         ("ints plain", vec![ints("plain")], &["a", "v"]),
         ("ints plain", vec![ints("plain")], &["k", "v"]),
@@ -83,20 +83,79 @@ fn decompress_bench() {
         ("hits", hits(), &["SearchPhrase"]),
     ];
     for (name, files, columns) in &cases {
-        let pages: Vec<_> = files
+        // Column by column, so that pages that are decompressed together are alike.
+        let pages: Vec<_> = columns
             .iter()
-            .flat_map(|f| (0..f.row_groups.len()).flat_map(move |rg| columns.iter().flat_map(move |c| f.pages(rg, f.column(c)))))
+            .flat_map(|c| files.iter().flat_map(move |f| (0..f.row_groups.len()).flat_map(move |rg| f.pages(rg, f.column(c)))))
             .collect();
         let megabytes = |f: fn(&Page) -> usize| format!("{:.0}", pages.iter().map(f).sum::<usize>() as f64 / 1e6);
-        let t = time(|| {
-            par::run(THREADS, pages.len(), |queue| {
-                let mut buf = Vec::new();
-                while let Some(i) = queue.next() {
-                    black_box(pages[i].values(&mut buf));
-                }
-            })
-        });
-        row(&[name.to_string(), columns.join(", "), megabytes(|p| p.compressed_len()), megabytes(|p| p.uncompressed_len), cell(t)]);
+        let mut cells = vec![name.to_string(), columns.join(", "), megabytes(|p| p.compressed_len()), megabytes(|p| p.uncompressed_len)];
+        let variants: [fn(&[Job]); 3] = [|j| each(j, snappy::rust), |j| each(j, snappy::cpp), snappy::interleaved::<3>];
+        for decompress in variants {
+            cells.push(cell(time(|| {
+                par::run(THREADS, pages.len().div_ceil(3), |queue| {
+                    let mut bufs = [vec![], vec![], vec![]];
+                    while let Some(i) = queue.next() {
+                        let pages = &pages[i * 3..pages.len().min(i * 3 + 3)];
+                        let jobs: Vec<Job> = pages.iter().zip(&mut bufs).map(|(page, buf): (_, &mut Vec<u8>)| {
+                            let size = page.uncompressed_len + snappy::SLACK;
+                            if buf.len() < size {
+                                buf.resize(size, 0);
+                            }
+                            Job { data: page.snappy_body(), out: buf.as_mut_ptr() }
+                        }).collect();
+                        decompress(&jobs);
+                        black_box(&mut bufs);
+                    }
+                })
+            })));
+        }
+        row(&cells);
+    }
+}
+
+/// Runs a decompressor that takes one page at a time.
+fn each(jobs: &[Job], decompress: fn(&[u8], &mut [u8])) {
+    jobs.iter().for_each(|j| decompress(j.data, unsafe { std::slice::from_raw_parts_mut(j.out, snappy::header(j.data).0) }));
+}
+
+/// One thread, over real pages.
+fn snappy_bench() {
+    let variants: [(&str, fn(&[Job])); 6] = [
+        ("Rust snap", |j| each(j, snappy::rust)),
+        ("C++ snappy", |j| each(j, snappy::cpp)),
+        ("ours, 1 page", snappy::interleaved::<1>),
+        ("2 pages", snappy::interleaved::<2>),
+        ("3 pages", snappy::interleaved::<3>),
+        ("4 pages", snappy::interleaved::<4>),
+    ];
+    println!("\nSnappy, 1 thread. Best (median) GB/s of output.");
+    let mut names = vec!["column", "MB", "output bytes per element"];
+    names.extend(variants.iter().map(|v| v.0));
+    header(&names);
+    let hits = |i| ParquetFile::open(format!("{DATA}/hits/hits_{i}.parquet"));
+    let cases = [("v", ints("plain")), ("a", ints("plain")), ("URL", hits(0)), ("URL", hits(50)), ("Title", hits(0)), ("SearchPhrase", hits(50)), ("UserID", hits(0)), ("ClientIP", hits(50))];
+    for (column, file) in &cases {
+        // Up to about 32 MB of pages.
+        let mut left = 32 << 20;
+        let pages: Vec<&[u8]> = (0..file.row_groups.len())
+            .flat_map(|rg| file.pages(rg, file.column(column)))
+            .take_while(|p| { let take = left > 0; left -= p.uncompressed_len as i64; take })
+            .map(|p| p.snappy_body())
+            .collect();
+        let bytes: usize = pages.iter().map(|p| snappy::header(p).0).sum();
+        let elements: usize = pages.iter().map(|p| snappy::count_elements(p)).sum();
+        // Every variant rotates through the same few buffers, as a scan would.
+        let size = pages.iter().map(|p| snappy::header(p).0).max().unwrap() + snappy::SLACK;
+        let mut buffers = vec![0u8; size * 7];
+        let base = buffers.as_mut_ptr();
+        let jobs: Vec<Job> = pages.iter().enumerate().map(|(i, data)| Job { data, out: base.wrapping_add(i % 7 * size) }).collect();
+        let mut cells = vec![column.to_string(), format!("{:.0}", bytes as f64 / 1e6), format!("{:.1}", bytes as f64 / elements as f64)];
+        for (_, decompress) in variants {
+            let t = time(|| decompress(black_box(&jobs)));
+            cells.push(format!("{:.2} ({:.2})", bytes as f64 / 1e6 / t.best, bytes as f64 / 1e6 / t.median));
+        }
+        row(&cells);
     }
 }
 
@@ -298,9 +357,10 @@ fn main() {
         Some("filter") => filter_bench(),
         Some("filter-kernels") => filter_kernels(),
         Some("decompress") => decompress_bench(),
+        Some("snappy") => snappy_bench(),
         Some("group") => group_bench(),
         Some("probe") => probe_bench(),
         Some("strings") => strings_bench(),
-        _ => panic!("expected one of: compare, filter, filter-kernels, decompress, group, probe, strings"),
+        _ => panic!("expected one of: compare, filter, filter-kernels, decompress, snappy, group, probe, strings"),
     }
 }

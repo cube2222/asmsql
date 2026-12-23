@@ -1,6 +1,6 @@
 # Hand-written prototype
 
-Hand-written Rust and NEON versions of four queries, to estimate how fast generated code could be before we build a compiler. Results are in the [prototype results](../research/20261223-prototype-results.md).
+Hand-written Rust and NEON versions of a few queries, and a Snappy decompressor, to estimate how fast generated code could be before we build a compiler. Results are in the [prototype results](../research/20261223-prototype-results.md).
 
 It only covers what these queries need: no nulls, no overflow checks, Snappy or uncompressed Parquet, and delta widths up to 25 bits. Anything else panics.
 
@@ -12,7 +12,7 @@ cargo test --release --test loops -- --nocapture --test-threads 1
 
 ## Setup
 
-Needs `duckdb` in the `PATH`. Data goes to `local/data`, which isn't checked in.
+Needs `duckdb` in the `PATH`, and Google's Snappy from Homebrew (`brew install snappy`) as a baseline. Data goes to `local/data`, which isn't checked in.
 
 ```sh
 # From the repo root
@@ -37,7 +37,7 @@ RUSTFLAGS="-C target-cpu=native" cargo install --locked --root local/tools dataf
 cd poc
 cargo test --release               # compares every variant with DuckDB
 cargo run --release -- compare     # against DuckDB and DataFusion, takes about 100 seconds
-cargo run --release -- filter      # our variants only. Also: filter-kernels, decompress, group, probe, strings
+cargo run --release -- filter      # our variants only. Also: filter-kernels, decompress, snappy, group, probe, strings
 ```
 
 Run one benchmark at a time on an otherwise idle machine. Laptops without a fan slow down under sustained load, so `compare` pauses between measurements and repeats a control query at the end. If its two times differ much, let the machine cool down and run it again.

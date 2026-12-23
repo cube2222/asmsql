@@ -11,4 +11,5 @@ pub mod group;
 pub mod loops;
 pub mod par;
 pub mod parquet;
+pub mod snappy;
 pub mod strings;

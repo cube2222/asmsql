@@ -29,10 +29,10 @@ CPU workers:                              → decompress → kernels → sink
 
 ## Loose ideas: decompression as part of the scan
 
-The usual way is to decompress a whole page and then decode it. Snappy takes about 75% of the prototype's time on plain Parquet, so this is the biggest known opportunity. If it were free, the simple filter would drop from 16 to about 4 ms, and the `URL` search from 47 to about 11 ms. ([Prototype results](20261223-prototype-results.md#where-the-time-goes))
+The usual way is to decompress a whole page and then decode it. Decompression is still the largest part of the prototype's time on plain Parquet, even with the faster Snappy below.
 
 - **Work in small pieces.** Decompress part of a page and process it while it's still in cache. In the files we looked at, matches never reach back more than 64 KB. That isn't guaranteed by the format, so longer ones need a fallback.
-- **Make short copies fast.** The expensive columns consist mostly of short matches, so a NEON decompressor tuned for those might gain a lot.
+- **Interleave several pages on one core.** This one is tried and works: our own decompressor handles three pages at once, and took `URL LIKE` from 47 to 27 ms. It needs morsels with several pages of the same column. ([Results](20261223-prototype-results.md#snappy))
 - **Read raw blocks in place.** Incompressible columns are stored as long uncompressed blocks, which kernels could read directly. They are already cheap to copy, so the gain is small.
 
 The numbers behind this are in [file formats](20261223-file-formats.md#what-snappy-pages-look-like).
@@ -40,5 +40,6 @@ The numbers behind this are in [file formats](20261223-file-formats.md#what-snap
 ## Open questions
 
 - Is it better to map local files or to read them into reused buffers? Page faults on mapped files block CPU workers.
-- How much does a tuned Snappy decompressor gain?
+- Why does interleaving pages gain less with all cores busy?
+- Does the same approach work for zstd?
 - What does DuckDB do today when reading many remote files, and where does its time go?

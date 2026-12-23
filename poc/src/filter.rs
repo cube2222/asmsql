@@ -5,10 +5,12 @@
 //! SELECT sum(v), sum(b::bigint * k), min(v), max(b), count(*) FROM ints WHERE a < :limit   -- wide
 //! ```
 
-use crate::{decode::Delta, par, parquet::{Encoding, ParquetFile}};
+use crate::{decode::Delta, par, parquet::{Encoding, Page, ParquetFile}};
 use std::arch::aarch64::*;
 
 const MORSEL: usize = 128 * 1024;
+/// Row groups per morsel, so that pages of the same column can be decompressed together.
+pub const ROW_GROUPS: usize = 3;
 
 pub struct Ints {
     pub a: Vec<i32>,
@@ -226,26 +228,32 @@ pub fn run(source: &Source, limit: i32, wide: bool, plan: Plan, batch: usize, th
         Source::Parquet(file) => {
             let columns = ["a", "v", "b", "k"].map(|c| file.column(c));
             let columns = if wide { &columns[..] } else { &columns[..2] };
-            par::run(threads, file.row_groups.len(), |queue| {
+            par::run(threads, file.row_groups.len().div_ceil(ROW_GROUPS), |queue| {
                 let mut out = Aggregates::EMPTY;
-                let mut pages: [Vec<u8>; 4] = Default::default();
+                let mut bufs = vec![];
                 let mut decoded = Decoded::new(batch);
-                while let Some(rg) = queue.next() {
-                    let rows = file.row_groups[rg].rows;
-                    let mut encoding = Encoding::Plain;
-                    let mut values: [&[u8]; 4] = [&[]; 4];
-                    for ((&column, buf), values) in columns.iter().zip(&mut pages).zip(&mut values) {
-                        // DuckDB writes one page per column chunk, so pages always line up here.
-                        let page = file.pages(rg, column).next().unwrap();
-                        assert_eq!(page.rows, rows);
-                        encoding = page.encoding;
-                        *values = page.values(buf);
-                    }
-                    unsafe {
-                        match encoding {
-                            Encoding::Plain => plain(values, rows, limit, batch, kernel, &mut out),
-                            Encoding::Delta => decoded.run(values, rows, limit, wide, batch, kernel, &mut out),
-                            Encoding::Dictionary => panic!("dictionary encoding is not supported here"),
+                while let Some(m) = queue.next() {
+                    let row_groups = m * ROW_GROUPS..file.row_groups.len().min((m + 1) * ROW_GROUPS);
+                    let count = row_groups.len();
+                    // DuckDB writes one page per column chunk, so pages always line up here.
+                    let pages: Vec<Page> = columns
+                        .iter()
+                        .flat_map(|&column| row_groups.clone().map(move |rg| file.pages(rg, column).next().unwrap()))
+                        .collect();
+                    let values = Page::values_of(&pages, &mut bufs);
+                    for (i, rg) in row_groups.enumerate() {
+                        let rows = file.row_groups[rg].rows;
+                        let mut inputs: [&[u8]; 4] = [&[]; 4];
+                        for (c, input) in inputs[..columns.len()].iter_mut().enumerate() {
+                            assert_eq!(pages[c * count + i].rows, rows);
+                            *input = values[c * count + i];
+                        }
+                        unsafe {
+                            match pages[i].encoding {
+                                Encoding::Plain => plain(inputs, rows, limit, batch, kernel, &mut out),
+                                Encoding::Delta => decoded.run(inputs, rows, limit, wide, batch, kernel, &mut out),
+                                Encoding::Dictionary => panic!("dictionary encoding is not supported here"),
+                            }
                         }
                     }
                 }
@@ -298,14 +306,14 @@ impl Decoded {
 
 /// Reads whole columns into memory.
 pub fn load(file: &ParquetFile) -> Ints {
-    let mut buf = Vec::new();
+    let mut bufs = vec![];
     let mut read = |name: &str| -> Vec<u8> {
         let column = file.column(name);
         let mut out = Vec::new();
         for rg in 0..file.row_groups.len() {
             for page in file.pages(rg, column) {
                 assert_eq!(page.encoding, Encoding::Plain);
-                out.extend_from_slice(page.values(&mut buf));
+                out.extend_from_slice(Page::values_of(&[page], &mut bufs)[0]);
             }
         }
         out

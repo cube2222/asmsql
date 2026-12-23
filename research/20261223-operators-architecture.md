@@ -78,7 +78,7 @@ Decompressed pages will probably be the biggest buffers, whatever the batch size
 **Loose ideas.**
 
 - After a filter, later kernels only decode the surviving rows, where the encoding allows it.
-- Decompress in [cache-sized pieces](20261223-execution-and-io.md#loose-ideas-decompression-as-part-of-the-scan). This has the biggest known upside for plain Parquet.
+- Decompress in [cache-sized pieces](20261223-execution-and-io.md#loose-ideas-decompression-as-part-of-the-scan).
 
 **Facts.** The prototype's kernels, one per bit width, handle both dictionary codes and delta-packed integers. In one ClickBench row group, `Title` alone is 97 MB uncompressed over 85 pages. ([File formats](20261223-file-formats.md))
 

@@ -1,6 +1,7 @@
 //! Just enough of the Parquet container format: footer, page headers, decompression and
 //! definition levels. Values are left encoded for the kernels.
 
+use crate::snappy::{self, Job};
 use std::{fs::File, ops::Range, os::fd::AsRawFd, path::Path};
 
 /// Extra readable bytes after every page, so kernels can load whole vectors at the end.
@@ -257,32 +258,53 @@ impl<'a> Page<'a> {
         self.data.len()
     }
 
-    /// Decompresses the page into `buf` and returns its encoded values. At least `PADDING`
-    /// bytes after the returned slice are readable.
-    pub fn values<'b>(&self, buf: &'b mut Vec<u8>) -> &'b [u8] {
-        let levels_len = self.v2_levels.unwrap_or(0);
-        let (levels, body) = self.data.split_at(levels_len);
-        let len = self.uncompressed_len - levels_len;
-        if buf.len() < len + PADDING {
-            buf.resize(len + PADDING, 0);
+    /// The page's Snappy stream.
+    pub fn snappy_body(&self) -> &'a [u8] {
+        assert!(self.snappy);
+        &self.data[self.v2_levels.unwrap_or(0)..]
+    }
+
+    /// Decompresses pages into `bufs`, which is extended as needed, and returns their encoded
+    /// values. At least `PADDING` bytes after each returned slice are readable.
+    ///
+    /// Several pages at once are much faster per page. Similar ones should be neighbors.
+    pub fn values_of<'b>(pages: &[Page], bufs: &'b mut Vec<Vec<u8>>) -> Vec<&'b [u8]> {
+        if bufs.len() < pages.len() {
+            bufs.resize(pages.len(), vec![]);
         }
-        if self.snappy {
-            let n = snap::raw::Decoder::new().decompress(body, &mut buf[..len]).unwrap();
-            assert_eq!(n, len);
-        } else {
-            buf[..len].copy_from_slice(body);
+        let mut jobs = Vec::with_capacity(pages.len());
+        for (page, buf) in pages.iter().zip(bufs.iter_mut()) {
+            let len = page.body_len();
+            if buf.len() < len + PADDING {
+                buf.resize(len + PADDING, 0);
+            }
+            if page.snappy {
+                assert_eq!(snappy::header(page.snappy_body()).0, len);
+                jobs.push(Job { data: page.snappy_body(), out: buf.as_mut_ptr() });
+            } else {
+                buf[..len].copy_from_slice(&page.data[page.v2_levels.unwrap_or(0)..]);
+            }
         }
-        let values = &buf[..len];
+        snappy::decompress(&jobs);
+        pages.iter().zip(bufs).map(|(page, buf)| page.check_levels(&buf[..page.body_len()])).collect()
+    }
+
+    fn body_len(&self) -> usize {
+        self.uncompressed_len - self.v2_levels.unwrap_or(0)
+    }
+
+    /// Checks that there are no nulls, and returns what comes after the definition levels.
+    fn check_levels<'b>(&self, body: &'b [u8]) -> &'b [u8] {
         if !self.optional {
-            return values;
+            return body;
         }
-        if self.v2_levels.is_some() {
-            assert_no_nulls(levels, self.rows);
-            return values;
+        if let Some(n) = self.v2_levels {
+            assert_no_nulls(&self.data[..n], self.rows);
+            return body;
         }
-        let n = u32::from_le_bytes(values[..4].try_into().unwrap()) as usize;
-        assert_no_nulls(&values[4..4 + n], self.rows);
-        &values[4 + n..]
+        let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+        assert_no_nulls(&body[4..4 + n], self.rows);
+        &body[4 + n..]
     }
 }
 

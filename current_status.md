@@ -6,7 +6,7 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 
 **There is no engine yet.** So far we have an idea, some decisions, research notes, and a hand-written prototype that shows how fast generated code could be. No SQL parsing, planning, IR or code generation exists. `poc/` also has an interpreter for pipelines described as lists of loops, which tests that part of the plan.
 
-The prototype ([poc/](poc/README.md)) has a few queries written by hand in Rust and NEON: an integer filter with aggregates, integer `GROUP BY` with several strategies, and two ClickBench string queries. They run from memory and from Parquet, and are tested against DuckDB. It was 1.4 to 4.9x faster than the better of DuckDB 2.0.1 and DataFusion 56 on every query, but without overflow checks, nulls or spilling.
+The prototype ([poc/](poc/README.md)) has a few queries written by hand in Rust and NEON: an integer filter with aggregates, integer `GROUP BY` with several strategies, and two ClickBench string queries. They run from memory and from Parquet, and are tested against DuckDB. It was 1.5 to 4.9x faster than the better of DuckDB 2.0.1 and DataFusion 56 on every query, but without overflow checks, nulls or spilling.
 
 It's a throwaway for learning, not the start of the engine. Its Parquet container parsing, decoding kernels, benchmark setup and equivalence tests may still be worth reusing.
 
@@ -30,18 +30,15 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 
 ## What we learned, in short
 
-- **Reading files is a big part of the work.** For JSON and CSV it was about 95% of DuckDB's time in a simple query. For Snappy-compressed plain Parquet, most of our prototype's time is decompression, which JIT doesn't help with.
+- **Reading files is a big part of the work.** For JSON and CSV it was about 95% of DuckDB's time in a simple query. For Snappy-compressed plain Parquet, decompression is the largest part of our prototype's time.
+- **Our own Snappy decompressor beats Google's** by interleaving three pages on one core. `URL LIKE` went from 47 to 27 ms, while integer queries gained little. Even just using Google's C++ version would be a big step up from the Rust crate for strings.
 - **Emitting assembly isn't a runtime win by itself.** Umbra's direct backends mainly gained compile time, and in the FNV project, better instructions alone gained nothing. Its 7.4x came from removing dependencies and interleaving work, with exotic instructions on top.
-- **That works where code waits on its own results, not on memory.** Snappy fits, our simple filter doesn't.
+- **That works where code waits on its own results, not on memory.** Snappy fits, as we've now seen. Our simple filter doesn't.
 - **High-cardinality `GROUP BY` was our biggest lead,** at 4-5x over both engines. No strategy wins everywhere, but choosing at runtime works.
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
 
-## Plan: first, a Snappy experiment
-
-Kuba agreed to try this early, before the compiler slice. It lives in `poc/`, and asks how much faster Snappy can be decompressed on the M4: with Google's C++ version, with a decompressor tuned for short copies, and by working on several independent blocks at once.
-
-## Plan: then, the compiler
+## Plan: the next step
 
 Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration. The idea of turning pipelines into lists of loops was tested with an interpreter (`poc/src/loops.rs`), and held up. **The slice itself hasn't been started, so check with Kuba before you begin.**
 
@@ -67,7 +64,9 @@ Not discussed yet:
 
 Kuba likes these and is happy for us to try them, but there's no commitment to build them, and none has been tried:
 
-- applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to other kernels, if it works for Snappy
+- decompressing in cache-sized pieces
+- an interleaved decompressor for zstd
+- applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to more kernels, now that it worked for Snappy
 - racing compiled variants on real morsels
 - having agents search for the best kernels offline
 - specializing code for a file's statistics

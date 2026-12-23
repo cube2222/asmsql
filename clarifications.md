@@ -24,6 +24,7 @@ This file is written by Agents based on decisions made in conversations.
 
 ## Benchmarks and correctness
 
-- ClickBench is the main benchmark, developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins.
+- ClickBench is a benchmark, not the goal. The engine must not be tuned to it at the expense of other workloads. Integer workloads in particular matter too.
+- ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins.
 - In-memory sources are used to benchmark operators without IO or decoding.
 - End-to-end tests check results for equivalence with other engines, starting with DuckDB.

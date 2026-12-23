@@ -1,0 +1,203 @@
+# Operators architecture
+
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. Kuba asked for design notes here, so unlike our other research notes this one contains plans and ideas.
+
+Nothing here is built or benchmarked yet. Each section keeps **Design** (what we want to do, and why) apart from **Facts** (things with a source or a measurement). Settled decisions live in [clarifications.md](../clarifications.md).
+
+## Workloads
+
+Kuba's direction: ClickBench is a useful standard benchmark, but the engine must not be great on ClickBench and mediocre elsewhere. Integer workloads in particular matter as well.
+
+**Facts.** ClickBench has 43 queries over one table. None has a join, 29 group, 32 have a `LIMIT`, and 7 filter on the same `CounterID = 62`. Its authors describe the dataset as intentionally "dirty", for example with no proper logical types in the Parquet files.
+
+**Design.** An operator idea should be justified by more than one kind of workload. The set we have in mind:
+
+| Workload | What it stresses |
+|---|---|
+| ClickBench subset | Strings, high-cardinality grouping, distinct counts, top-N |
+| TPC-H queries | Joins, decimal and date arithmetic, subqueries |
+| Integer and float columns, from memory and Parquet | Expressions, filters at varying selectivity, integer decoding, integer-key grouping and joins |
+| `range()`-style sources | Pure operator loops. Too predictable for branches and caches to be used alone |
+
+Sources: [ClickBench README](https://github.com/ClickHouse/ClickBench/blob/main/README.md), [query list](https://github.com/ClickHouse/ClickBench/blob/main/duckdb-parquet/queries.sql) (counts are ours)
+
+## Execution shape
+
+**Design.** A query is split into pipelines, and generated code runs a whole pipeline over one piece of input at a time. There are three sizes:
+
+- **Morsel:** what a thread claims. Roughly 100K rows, or a Parquet row group.
+- **Batch:** about 1-2K rows, so that its columns fit in L1.
+- **Step:** rows per loop iteration. Chosen per loop at compile time: start from the lane count of the narrowest hot column, and reduce it if the loop would run out of vector registers.
+
+A pipeline is one loop by default, keeping values in registers. We split it, with a small buffer in between, where one loop would waste work:
+
+- after a selective filter, so later SIMD work runs on dense data
+- before probing a large hash table, so that cache misses overlap
+
+Generated code never waits for IO. IO tasks fill a bounded buffer, and CPU threads take ready morsels from it.
+
+**Facts.**
+
+- The morsel paper settled on about 100,000 tuples. In its test, scheduling overhead became negligible above 10,000. ([Leis et al. 2014](https://db.in.tum.de/~leis/papers/morsels.pdf), sections 3 and 3.3)
+- Relaxed operator fusion adds such staging points to compiled pipelines to allow prefetching and SIMD. It reports up to 2.2x lower execution time on OLAP queries. ([Menon et al. 2017](https://www.vldb.org/pvldb/vol11/p1-menon.pdf))
+- In a comparison of the two models, compiled code was better at computation that stays in registers, and vectorized code at hiding cache misses. The join advantage grew to 40% with larger data. The authors credit the simple probe loop, which lets the CPU have more loads in flight. ([Kersten et al. 2018](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf), section 4.1)
+
+These were measured on x86 servers, not on Apple Silicon.
+
+## Parquet scan
+
+### Who does what
+
+**Design.** Kuba's requirement is that generated code works directly on raw Parquet buffers. We don't want a type-generic Rust reader handing decoded arrays to it.
+
+- **Rust:** footers, page headers, IO, decompression.
+- **Generated code:** everything that touches values, meaning definition levels, run-length and bit-packed data, dictionary codes, plain values and the delta encodings.
+
+A single fused loop over all columns is often impossible, because columns can differ in encoding, bit width and page boundaries. So the unit is a **kernel per column**, specialized to encoding, bit width, type, nullability *and what the query does with the column*. Kernels are generated when first needed and cached. Later kernels only decode surviving rows, where the encoding allows it.
+
+**Facts.**
+
+- A dictionary-encoded data page stores its code bit width in its first value byte, so the width isn't known when the query is planned. If a dictionary grows too big, the writer falls back to plain encoding partway through a column chunk. ([Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md))
+- Nulls aren't stored among the values. They exist only in the definition levels, so a nullable column's values don't line up with row numbers. ([Parquet README](https://github.com/apache/parquet-format/blob/master/README.md#nulls))
+
+### Dictionary-encoded columns
+
+**Design.** Work on codes and avoid producing values:
+
+- **Filter:** evaluate the predicate once per dictionary entry, then turn codes into a row mask. A long run passes or fails as a whole.
+- **Group by:** map each code to its group once per row group, so grouping becomes an array lookup. This pays off when the dictionary is much smaller than the row group, so it needs a fallback.
+- **Expressions:** a function of one column can also be computed once per entry.
+
+A dictionary entry may occur only in rows that another filter removes. If evaluating it fails, for example on a bad cast, the error must wait until a surviving row uses that entry.
+
+### Numeric columns
+
+**Design.** Integers often won't have a dictionary, so they need their own fast paths:
+
+- **Plain:** values are already an array. Load them straight into vector registers and fuse the scan with the filter and aggregate.
+- **Delta-packed:** unpack miniblocks and compute the running sum with SIMD. Each block stores its minimum delta. If that isn't negative, the block is sorted, which allows a range filter to accept, reject or stop early (inference from the format, ignoring overflow).
+- **Byte-stream-split floats:** re-interleave with NEON zips or table lookups.
+
+### Plain strings
+
+**Design.** Each value is a 4-byte length followed by its bytes, so finding row N means walking all lengths before it. Dictionary tricks don't help here. Ideas so far:
+
+- compare length and first bytes before looking at the rest
+- for a rare `LIKE '%x%'`, search the page buffer as one block, then map matches back to rows, rejecting matches that cross a value boundary or touch a length field
+- keep references into the page buffer instead of copying, and copy only what outlives it, such as new group keys
+
+### What real files look like
+
+**Facts.** We inspected ClickBench partitions 0 and 50 (1M rows each) with DuckDB's `parquet_metadata` and a small page-header parser, and two synthetic files written by DuckDB 1.5.6.
+
+| | ClickBench, 2 partitions | DuckDB, default | DuckDB, `parquet_version v2` |
+|---|---|---|---|
+| Rows per row group | 102K-549K | up to 123K | up to 123K |
+| High-cardinality integers | Dictionary, some falling back to plain | Plain | Delta-packed |
+| High-cardinality doubles | (no float columns) | Plain | Byte-stream-split |
+| High-cardinality strings | Dictionary, then plain | Plain | Delta-length |
+
+More on the ClickBench files:
+
+- **Dictionary codes cover 96% of values, but plain data is 92-95% of the uncompressed data page bytes.** Almost all of that is `URL`, `Title`, `Referer` and `OriginalURL`. Dictionary tricks therefore help most columns, but not the biggest ones.
+- **Dictionaries can be large.** `UserID` has up to 124K entries for 385K rows, while `RegionID` has 347-1,582.
+- **Bit width never changed within a column chunk** in any of the 630 chunks, although the format allows it.
+- **Pages can be huge.** Most column chunks are a single page, up to 549K rows. In every row group at least 90 of 105 columns share the same page boundaries.
+- **All columns are nullable, but there isn't a single null.**
+- All data pages are V1 and Snappy-compressed.
+
+This is a small sample, and says little about files from Spark, Arrow or pandas.
+
+**What follows for the design** (inference):
+
+- A null-free fast path is needed for nullable columns.
+- With few large row groups, one row group per morsel may leave cores idle at the end of a scan. Splitting one means starting in the middle of a page, which run-length and delta data don't directly support.
+
+Sources: [ClickBench partitions](https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet) (`hits_0`, `hits_50`), [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md)
+
+### Where the time goes
+
+**Facts.** One filter plus a 6-group aggregation over 20M synthetic rows, DuckDB 1.5.6, this M4, warm page cache:
+
+| Source | Time |
+|---|---|
+| DuckDB native table | 41 ms |
+| Parquet, Snappy | 78 ms |
+| Parquet, zstd | 87 ms |
+
+Grouping the same rows by a key with about 2M distinct values took 130 ms from the table and 156 ms from zstd Parquet. So decoding is about half the time in the first query and a small part of the second. JIT doesn't speed up decompression itself.
+
+## Scan predicates that change at runtime
+
+**Design.** Several operators learn something mid-query that lets the scan skip data. The scan should take one kind of runtime-updatable predicate, used by all of them:
+
+- **top-N:** the current nth-best value
+- **hash join:** min/max or a Bloom filter over the build keys
+- **`LIMIT`:** "nothing more is needed" as the extreme case
+
+They can apply at several levels: file, row group, page, dictionary, then row.
+
+**Facts.** This is proven elsewhere. DataFusion uses one "dynamic filter" mechanism for both top-N and hash joins. DuckDB added join filter pushdown in 1.1. ([DataFusion blog](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/), [DuckDB 1.1 announcement](https://duckdb.org/2024/09/09/announcing-duckdb-110))
+
+## Filter
+
+**Design.** A filter produces a mask. What happens next depends on how many rows survive:
+
+- **Most survive:** keep the mask and compute on all lanes.
+- **Few survive:** compact into dense buffers or row indexes and continue in a new loop. NEON has no compress instruction, so this needs table lookups or a scalar path.
+- **None survive in a batch:** skip decoding the remaining columns.
+
+With several predicates, run the cheap and selective ones first. The best order depends on the data, so it could be adjusted between morsels.
+
+## Aggregation
+
+**Design.** The right strategy depends on the key, and one hash table design won't cover everything:
+
+- **No key:** accumulators stay in registers, with several per aggregate to break dependency chains.
+- **Few groups or small integer range:** index an array directly.
+- **Dictionary-encoded key:** map codes to groups once per row group, as above.
+- **Many groups:** a hash table per thread, partitioned by hash and then merged partition by partition in parallel. Hash, prefetch, then update, in batches.
+- **String keys:** store the hash and length inline, so most mismatches never touch the string.
+
+Generated code handles inserting, updating *and* merging, specialized to the key layout and aggregates. Integer sums need a defined overflow behavior.
+
+## Hash join
+
+**Design.** Build and probe are separate pipelines. The probe runs in stages over a batch: hash, prefetch, compare keys, then fetch the payload. When the build side fits in cache, staging isn't worth it and the probe can stay fused. Whether that is decided at compile time or at runtime is open.
+
+A finished build publishes a runtime predicate to the probe-side scan.
+
+## Sort and top-N
+
+**Design.** `ORDER BY x LIMIT n` keeps the best n rows per thread. The scan can't simply stop, but the shared nth-best value becomes a runtime predicate that tightens over time and can skip whole row groups using min/max statistics. Payload columns are fetched only for the final rows.
+
+This doesn't help when ordering by an aggregate such as `COUNT(*)`, because its value isn't known until the scan is done. A full sort hasn't been discussed yet.
+
+## LIMIT
+
+Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
+
+**Design.** Each `LIMIT` has a shared row counter and a "done" flag. Workers reserve output rows from the counter and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is cancelled.
+
+- **Start small.** `LIMIT 10` shouldn't fetch ten row groups from S3, so morsel size and prefetching ramp up.
+- **Scope.** Only pipelines feeding that `LIMIT` stop. A hash join still has to finish its build side before probing.
+- **Grouping without ordering.** For `GROUP BY k LIMIT n`, once all workers agree on n groups, rows of other groups can be dropped. The scan must still finish.
+- **Laterals.** State is per outer row and has to be reset.
+- **`EXISTS`** behaves like `LIMIT 1`.
+
+**Facts.** Morsel-driven engines already cancel queries this way, by checking a marker whenever a morsel finishes ([Leis et al. 2014](https://db.in.tum.de/~leis/papers/morsels.pdf), section 3.2). Checking per batch is finer-grained. A page still has to be decompressed as a whole before its first row can be read, and we saw pages of up to 549K rows.
+
+## Subqueries and lateral joins
+
+**Design.** Decorrelate by default, but keep the lateral join as a physical operator. Kuba wants it for cases such as joining with an external database that is too large or slow to scan, where point lookups work better. For those, outer rows should be sent in batches.
+
+**Facts.** Neumann and Kemper describe a generic approach to unnesting arbitrary correlated queries. We have only read the abstract. ([Unnesting Arbitrary Queries, BTW 2015](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625))
+
+## Open questions
+
+- What do Parquet files from Spark, Arrow and pandas look like in terms of encodings, page sizes and nulls?
+- How do we split a large single-page row group between threads?
+- At what selectivity does compacting beat carrying a mask on the M4?
+- At what hash table size does prefetching start to pay off on the M4?
+- How long does generating one column kernel take, and how many distinct ones does a typical query need?
+- What happens when aggregation or join state doesn't fit in memory?

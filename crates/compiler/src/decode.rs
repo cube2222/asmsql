@@ -11,7 +11,8 @@ use std::array::from_fn;
 pub enum Decoder {
     /// Unpacks codes and looks them up. `extra` is the dictionary, an array of values.
     Dictionary { ty: ColumnType, width: usize },
-    /// Unpacks differences and adds them up. `extra` is a [`DeltaState`].
+    /// Unpacks differences and adds them up. `extra` is a [`DeltaState`]. The differences can have up
+    /// to 64 bits for both types, because some writers don't let them wrap around.
     Delta { ty: ColumnType, width: usize },
     /// Moves values to the rows that aren't null, and writes 0 for the others. `extra` is a bitmap
     /// of the rows that aren't null.
@@ -60,7 +61,7 @@ impl Decoder {
                 });
             }
             Decoder::Delta { ty, width } => {
-                assert!(width <= 8 * ty.width());
+                assert!(width <= 64);
                 let (next, min_delta) = (f.ldr_x(extra, 0), f.ldr_x(extra, 8));
                 // The next value is in all lanes.
                 let next = match ty {
@@ -125,8 +126,12 @@ fn fits(width: usize, lane_bits: usize) -> bool {
     (0..8).all(|i| i * width % 8 + width <= lane_bits)
 }
 
-/// The 8 values as 32-bit lanes.
+/// The low 32 bits of the 8 values.
 fn unpack32(f: &mut Builder, input: Var<P>, width: usize) -> [Val<S4>; 2] {
+    if width > 32 {
+        let [a, b, c, d] = unpack64(f, input, width);
+        return [f.uzp1_4s(a.cast(), b.cast()), f.uzp1_4s(c.cast(), d.cast())];
+    }
     from_fn(|half| {
         if width == 0 {
             return f.constant([0; 4]);

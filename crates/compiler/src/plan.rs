@@ -41,6 +41,8 @@ pub struct Column {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
     pub columns: Vec<Column>,
+    /// Names of columns that exist, but have a type we can't handle.
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]

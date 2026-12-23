@@ -57,7 +57,7 @@ impl MemoryTable {
 
     pub fn schema(&self) -> Schema {
         let column = |(name, c): (&String, &MemoryColumn)| Column { name: name.clone(), ty: c.ty, nullable: c.valid.is_some() };
-        Schema { columns: self.names.iter().zip(&self.columns).map(column).collect() }
+        Schema { columns: self.names.iter().zip(&self.columns).map(column).collect(), unsupported: vec![] }
     }
 
     pub(crate) fn scan(&self, program: &Program, worker: &mut Worker) {

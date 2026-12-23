@@ -1,0 +1,27 @@
+"""Rewrites a Parquet file in several ways, to test files from another writer: <input> <output directory>"""
+
+import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+source, directory = sys.argv[1:]
+table = pq.read_table(source)
+# Columns that are never null are declared that way, so they have no definition levels.
+fields = [f.with_nullable(not f.name.endswith("_never")) for f in table.schema]
+table = pa.Table.from_arrays(table.columns, schema=pa.schema(fields))
+delta = {name: "DELTA_BINARY_PACKED" for name in table.schema.names}
+
+variants = {
+    "default": dict(),
+    "small_pages": dict(data_page_size=700, write_batch_size=50, dictionary_pagesize_limit=3000, row_group_size=7001),
+    "small_pages_v2": dict(data_page_size=700, write_batch_size=50, data_page_version="2.0", row_group_size=12345),
+    "plain": dict(use_dictionary=False, compression="none"),
+    "delta": dict(use_dictionary=False, column_encoding=delta, compression="none"),
+    "delta_small_pages_v2": dict(
+        use_dictionary=False, column_encoding=delta, data_page_version="2.0", data_page_size=900, write_batch_size=77
+    ),
+    "tiny_row_groups": dict(row_group_size=501),
+}
+for name, options in variants.items():
+    pq.write_table(table, f"{directory}/pyarrow_{name}.parquet", **{"compression": "snappy", **options})

@@ -1,8 +1,6 @@
 //! Whole queries over tables in memory, compared with DuckDB.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use runtime::{ColumnType, Error, MemoryColumn, MemoryTable, Tables};
 
 fn table(columns: &[TestColumn]) -> MemoryTable {

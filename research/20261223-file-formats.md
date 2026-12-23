@@ -8,6 +8,7 @@ Facts about the files the engine has to read: how Parquet stores values, what re
 - **Dictionary encoding:** a chunk can start with a dictionary page, and its data pages then store codes. The first value byte of each data page is the bit width of its codes. If the dictionary grows too big, the writer switches to plain values partway through the chunk.
 - **Codes are a mix of runs and bit-packed groups.** The same encoding is used for definition levels.
 - **Plain strings** are a 4-byte length followed by the bytes, so finding row N means walking all lengths before it.
+- **Row groups can be empty.** PyArrow writes one for a table without rows, with a data page offset of 0 that doesn't point to anything.
 - **Nulls** aren't stored among the values. They only exist in the definition levels, so a nullable column's values don't line up with row numbers.
 
 Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), [Parquet README](https://github.com/apache/parquet-format/blob/master/README.md)
@@ -26,6 +27,8 @@ Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodi
 The smallest difference is stored per block, and the bit width per miniblock (a multiple of 32 values), so an outlier only makes its own miniblock wider. Decoding means unpacking bits and keeping a running sum, so you can't jump to row N without summing everything before it in the page.
 
 2M sequential 8-byte IDs took about 9 KB this way. Random values below 10 million took about 25 bits each instead of 64.
+
+Differences of 32-bit columns can take more than 32 bits. The format asks writers to let them wrap around, but DuckDB 2.0.1 calculates them in 64 bits, so a reader has to handle wider miniblocks and keep only the low 32 bits. We ran into this with a column that mixes the smallest and largest 32-bit integers.
 
 Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md#DELTAENC), own files written by DuckDB
 

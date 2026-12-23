@@ -95,7 +95,7 @@ fn dictionary() {
 fn delta() {
     let mut random = Random(2);
     for ty in TYPES {
-        for width in 0..=ty.width() * 8 {
+        for width in 0..=64 {
             let packed: Vec<u64> = (0..VALUES).map(|_| random.bits(width)).collect();
             let state = DeltaState { next: random.next() as i64, min_delta: random.next() as i64 >> (width % 64) };
             let mut next = state.next;
@@ -138,7 +138,7 @@ fn numbers_are_unique() {
     let mut all = vec![];
     for ty in TYPES {
         all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Dictionary { ty, width }.number()));
-        all.extend((0..=ty.width() * 8).map(|width| Decoder::Delta { ty, width }.number()));
+        all.extend((0..=64).map(|width| Decoder::Delta { ty, width }.number()));
         all.push(Decoder::Expand { ty }.number());
     }
     all.sort();

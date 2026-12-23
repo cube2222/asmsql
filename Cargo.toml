@@ -9,3 +9,7 @@ edition = "2024"
 
 [profile.release]
 debug = 1
+
+# Tests decompress a lot of data. Debug assertions stay on.
+[profile.dev]
+opt-level = 2

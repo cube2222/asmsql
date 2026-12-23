@@ -40,7 +40,7 @@ fn plan(random: &mut Random) -> Plan {
         ty: random.pick(&[ColumnType::Int32, ColumnType::Int64]),
         nullable: random.below(2) == 0,
     });
-    let schema = Schema { columns: columns.collect() };
+    let schema = Schema { columns: columns.collect(), unsupported: vec![] };
     let filtered = random.below(schema.columns.len());
     let constant = random.value(schema.columns[filtered].ty);
     let aggregates = (0..1 + random.below(8)).map(|_| match random.below(4) {

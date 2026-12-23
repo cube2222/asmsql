@@ -79,6 +79,9 @@ fn resolve(select: &ast::Select, schema: Schema) -> Result<Query> {
 }
 
 fn column<'a>(name: &Ident, schema: &'a Schema) -> Result<(usize, &'a Column)> {
+    if schema.unsupported.iter().any(|c| c.eq_ignore_ascii_case(&name.value)) {
+        return unsupported(format!("the type of column `{name}`"));
+    }
     let found = schema.columns.iter().enumerate().find(|(_, c)| c.name.eq_ignore_ascii_case(&name.value));
     found.ok_or_else(|| Error::UnknownColumn(name.value.clone()))
 }
@@ -163,7 +166,7 @@ mod tests {
         let columns = vec![column("a", ColumnType::Int32), column("v", ColumnType::Int64)];
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            Ok(Schema { columns })
+            Ok(Schema { columns, unsupported: vec!["url".into()] })
         })
     }
 
@@ -226,6 +229,7 @@ mod tests {
             "select sum(a) from ints where a < null",
             "select sum(a) from ints where a is null",
             "select sum(a) from ints; select sum(a) from ints",
+            "select sum(url) from ints",
         ] {
             assert!(matches!(plan(sql), Err(Error::Unsupported(_))), "{sql}: {:?}", plan(sql));
         }

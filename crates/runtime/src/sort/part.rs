@@ -50,8 +50,6 @@ struct Same {
     /// All bits from this one on, of the distance to `base`.
     from: usize,
     base: u64,
-    /// The lowest bit of the word that's part of the key.
-    lowest: usize,
     /// How many bits don't count when comparing rows, in the last word that's compared.
     ignored: usize,
 }
@@ -132,7 +130,13 @@ impl<'a> Sorting<'a> {
         self.call(self.kernels.inspect, &rows[at..], &mut found);
         let (least, largest) = (found.least >> lowest, found.largest >> lowest);
         if least == largest {
-            return if is_last { rows } else { self.sort_by_next(rows, other, word + 1) };
+            if is_last {
+                return rows;
+            }
+            if self.pairs {
+                rows.chunks_exact_mut(2).for_each(|pair| pair[0] = unsafe { *(pair[1] as *const i64).add(word + 1) });
+            }
+            return self.sort(rows, other, word + 1);
         }
         // Rows where this word is the same could still be out of order.
         if is_last || found.smaller + found.larger + 1 == count as u64 {
@@ -160,14 +164,14 @@ impl<'a> Sorting<'a> {
         }
 
         // Pairs are in the order of this word now, but others are only sure to be in that of the bits so far.
-        let same = Same { word, base, from: if few_moves { lowest } else { start }, lowest, ignored };
+        let same = Same { word, base, from: if few_moves { lowest } else { start }, ignored };
         self.sort_same(rows, other, same);
         rows
     }
 
-    /// Sorts those rows where the bits so far are the same by the ones after them.
+    /// Sorts those rows where the bits so far are the same by the ones after them, which can be in the next word.
     fn sort_same(&mut self, rows: &mut [i64], other: &mut [i64], same: Same) {
-        let Same { word, base, from, lowest, ignored } = same;
+        let Same { word, base, from, ignored } = same;
         let at = if self.pairs { 0 } else { word };
         let compares_all = !self.pairs || word + 1 == self.order.key_bits.div_ceil(64);
         // If only a few are the same, they are moved one by one, together with their neighbors. That's where they start.
@@ -181,8 +185,7 @@ impl<'a> Sorting<'a> {
                 self.insert(&mut rows[few..first], ignored, u64::MAX);
                 let (rows, other) = (&mut rows[first..next], &mut other[first..next]);
                 let in_place = rows.as_ptr();
-                let sorted = if from > lowest { self.sort(rows, other, word) } else { self.sort_by_next(rows, other, word + 1) };
-                if sorted.as_ptr() != in_place {
+                if self.sort(rows, other, word).as_ptr() != in_place {
                     rows.copy_from_slice(other);
                 }
                 few = next;
@@ -190,13 +193,6 @@ impl<'a> Sorting<'a> {
             first = next;
         }
         self.insert(&mut rows[few..], ignored, u64::MAX);
-    }
-
-    fn sort_by_next<'r>(&mut self, rows: &'r mut [i64], other: &'r mut [i64], word: usize) -> &'r mut [i64] {
-        if self.pairs {
-            rows.chunks_exact_mut(2).for_each(|pair| pair[0] = unsafe { *(pair[1] as *const i64).add(word) });
-        }
-        self.sort(rows, other, word)
     }
 
     /// The slice may start at some other word of the first row.

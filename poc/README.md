@@ -1,0 +1,28 @@
+# Hand-written prototype
+
+Hand-written Rust and NEON versions of four queries, to estimate how fast generated code could be before we build a compiler. Results are in the [operators architecture note](../research/20261223-operators-architecture.md).
+
+It only covers what these queries need: no nulls, no overflow checks, Snappy or uncompressed Parquet, and delta widths up to 25 bits. Anything else panics.
+
+## Setup
+
+Needs `duckdb` in the `PATH`. Data goes to `local/data`, which isn't checked in.
+
+```sh
+# From the repo root
+./poc/gen_data.sh local/data 20000000
+
+mkdir -p local/data/hits
+for i in 0 10 20 30 40 50 60 70 80 90; do
+  curl -o local/data/hits/hits_$i.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet
+done
+duckdb local/data/hits.db -c "CREATE TABLE hits AS SELECT URL, SearchPhrase FROM read_parquet('local/data/hits/*.parquet', binary_as_string = true)"
+```
+
+## Running
+
+```sh
+cd poc
+cargo test --release               # compares every variant with DuckDB
+cargo run --release -- filter      # or filter-kernels, decompress, group, probe, strings
+```

@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. Nothing here is built or benchmarked yet. Each section keeps **Design** apart from **Facts** (things with a source or a measurement). Designs here are ideas to try, not decisions, and may well change once we measure them. Settled decisions live in [clarifications.md](../clarifications.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. No engine exists yet, but some ideas have been tried in a hand-written prototype (see below). Each section keeps **Design** apart from **Facts** (things with a source or a measurement). Designs here are ideas to try, not decisions, and may well change once we measure them. Settled decisions live in [clarifications.md](../clarifications.md).
 
 ## Workloads
 
@@ -18,6 +18,33 @@ Kuba's direction: ClickBench is a useful standard benchmark, but the engine must
 | `range()`-style sources | Pure operator loops. Too predictable for branches and caches to be used alone |
 
 Sources: [ClickBench README](https://github.com/ClickHouse/ClickBench/blob/main/README.md), [query list](https://github.com/ClickHouse/ClickBench/blob/main/duckdb-parquet/queries.sql) (counts are ours)
+
+## Prototype results
+
+**Facts.** The [prototype](../poc/README.md) has hand-written Rust and NEON versions of four queries. All results were checked against DuckDB 1.5.6. Times are the best of 7 warm runs on this M4 with 10 threads. DuckDB's timer only has 1 ms resolution.
+
+| Query | Source | DuckDB | Prototype |
+|---|---|---|---|
+| Integer filter (50% pass), sum and count, 20M rows | memory | 8 ms | 2.2 ms |
+| | Parquet, plain + Snappy | 20 ms | 16 ms |
+| | Parquet, delta + Snappy | 13 ms | 4.6 ms |
+| Same filter, five aggregates | memory | 17 ms | 3.6 ms |
+| | Parquet, plain + Snappy | 34 ms | 20 ms |
+| | Parquet, delta + Snappy | 31 ms | 8.8 ms |
+| `GROUP BY` integer, 2M groups, 20M rows | memory | 150 ms | 22 ms |
+| | Parquet, plain + Snappy | 179 ms | 38 ms |
+| | Parquet, delta + Snappy | 173 ms | 25 ms |
+| `URL LIKE '%google%'`, 10M ClickBench rows | memory | 42 ms | 8.2 ms |
+| | Parquet | 107 ms | 48 ms |
+| Top 10 `SearchPhrase`, 10M ClickBench rows | memory | 25 ms | 15 ms |
+| | Parquet | 45 ms | 22 ms |
+
+These show the best variant for each query, so they are an upper bound, not a prediction. The comparison also favors the prototype: it doesn't check for overflow, only supports null-free data, can't spill to disk, and "memory" means plain arrays for it but DuckDB's own compressed storage for DuckDB.
+
+- **Decompression is most of the plain Parquet time.** Snappy alone takes 12 of the 16 ms in the first query, and 36 of the 48 ms for `URL`. It uses the Rust `snap` crate; other implementations weren't tried.
+- **The simple filter is limited by memory bandwidth.** It reads 240 MB in 2.2 ms, or about 110 GB/s. One thread already manages 73 GB/s.
+- **Delta-packed data is cheap to read.** The two columns take 115 MB instead of 240 MB, and this random data barely compresses further, so Snappy has little to do.
+- **Opening the file for each run added 2-4 ms** compared with keeping it mapped. Page faults are the likely cause, but this wasn't checked.
 
 ## Execution shape
 
@@ -52,7 +79,10 @@ Generated code never waits for IO. IO tasks fill a bounded buffer, and CPU threa
 - Relaxed operator fusion adds such staging points to compiled pipelines to allow prefetching and SIMD. It reports up to 2.2x lower execution time on OLAP queries. ([Menon et al. 2017](https://www.vldb.org/pvldb/vol11/p1-menon.pdf))
 - In a comparison of the two models, compiled code was better at computation that stays in registers, and vectorized code at hiding cache misses. The join advantage grew to 40% with larger data. The authors credit the simple probe loop, which lets the CPU have more loads in flight. ([Kersten et al. 2018](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf), section 4.1)
 
-These were measured on x86 servers, not on Apple Silicon.
+These were measured on x86 servers, not on Apple Silicon. In the prototype on the M4:
+
+- **Step size hardly matters.** Steps of 4, 8 and 16 rows were within 3% with two aggregates, even on cached data. With five, 16 was about 5% slower, and it's the only kernel that runs out of vector registers and spills to the stack.
+- **Batch size hardly matters either.** From 256 to 4K rows, single-threaded times differed by about 5%. 16K rows was up to 9% slower than the best. So choosing it per pipeline looks like a low priority.
 
 This M4 has 128 KB of L1 data cache per performance core and 64 KB per efficiency core (from `sysctl hw.perflevel0.l1dcachesize` and `hw.perflevel1.l1dcachesize`).
 
@@ -71,6 +101,7 @@ Decompressed pages will probably be the biggest buffers, whatever the batch size
 
 **Facts.**
 
+- In the prototype, a kernel per bit width handled both dictionary codes and delta-packed integers.
 - A dictionary-encoded data page stores its code bit width in its first value byte, so the width isn't known when the query is planned. If a dictionary grows too big, the writer falls back to plain encoding partway through a column chunk. ([Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md))
 - Nulls aren't stored among the values. They exist only in the definition levels, so a nullable column's values don't line up with row numbers. ([Parquet README](https://github.com/apache/parquet-format/blob/master/README.md#nulls))
 
@@ -97,7 +128,7 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 **Design.** Each value is a 4-byte length followed by its bytes, so finding row N means walking all lengths before it. Dictionary tricks don't help here. Ideas so far:
 
 - compare length and first bytes before looking at the rest
-- for a rare `LIKE '%x%'`, search the page buffer as one block. A page without matches is skipped without walking its lengths. Otherwise walk them to map matches to rows, rejecting any match that isn't fully inside one value. Per-value search is better when matches are common or few rows are left to check, so we'd need both
+- for a rare `LIKE '%x%'`, search the page buffer as one block (only 8% faster than per-value search in the prototype, so not a priority). A page without matches is skipped without walking its lengths. Otherwise walk them to map matches to rows, rejecting any match that isn't fully inside one value. Per-value search is better when matches are common or few rows are left to check, so we'd need both
 - keep references into the page buffer instead of copying, and copy only what outlives it, such as new group keys
 
 ### What real files look like
@@ -163,6 +194,8 @@ They can apply at several levels: file, row group, page, dictionary, then row.
 
 With several predicates, first run the ones that drop the most rows per unit of cost. Estimates for raw files are often poor, so workers could measure this and reorder between morsels. With a kernel per column, that mostly means calling them in a different order. Only predicates that can't raise errors are safe to reorder: swapping `x <> 0 AND 10 / x > 2` could make a working query fail.
 
+**Facts.** In the prototype, on cached data with one thread, compacting to row indexes beat masking up to somewhere between 10% and 30% of rows passing with two aggregates, and between 50% and 90% with five. So the more work comes after the filter, the more often compacting pays off.
+
 ## Aggregation
 
 **Design.** The right strategy depends on the key, and one hash table design won't cover everything:
@@ -172,9 +205,41 @@ With several predicates, first run the ones that drop the most rows per unit of 
 - **Dictionary-encoded key:** map codes to groups once per row group, as above.
 - **Many groups:** each thread aggregates into a small, cache-sized table. When it fills up, its partial groups are split into partitions by hash bits. Threads then merge whole partitions, so they never contend for a group. Hash, prefetch, then update, in batches.
 - **Nearly unique keys:** the first table combines almost nothing, so detect this and partition rows directly.
+- **Feeding the next operator:** push each finished partition onward while it's still in cache.
 - **String keys:** store the hash and length inline, so most mismatches never touch the string.
 
 Generated code handles inserting, updating *and* merging, specialized to the key layout and aggregates. Integer sums need a defined overflow behavior.
+
+**Facts from papers** (Kuba suggested looking at HyPer's approach to merging):
+
+- HyPer has the same two phases. Each thread pre-aggregates into a small fixed-size table to catch heavy hitters, and flushes it to overflow partitions when it's full. Threads then aggregate one partition at a time, and push its result into the next operator right away. It doesn't rely on optimizer estimates. ([Leis et al. 2014](https://db.in.tum.de/~leis/papers/morsels.pdf), section 4.4)
+- A 2025 paper argues for one shared table instead. It gives each group a number through a concurrent hash table, then updates aggregates either atomically or per thread. This matched or beat pre-aggregation with partitioning in most of its tests, but atomic updates scaled badly with few or very hot groups. Its main tests assumed that the number of groups is known, and it names resizing and spilling as weaknesses. It concludes that no single method is best everywhere. ([Xue and Marcus 2025](https://www.vldb.org/pvldb/vol19/p523-marcus.pdf), sections 3.2, 4.1 and 6)
+
+**Facts from the prototype.** 20M in-memory rows, 10 threads, best of 7 runs in ms:
+
+| Keys | DuckDB | Partition all rows | Pre-aggregate (HyPer) | Adaptive | Shared, atomic |
+|---|---|---|---|---|---|
+| 1,000 groups | 12 | 16 | 4.5 | 4.7 | 110 |
+| 2M groups | 150 | 22 | 47 | 29 | 38 |
+| Half the rows in one group | 108 | 38 | 34 | 34 | 802 |
+| All distinct | 214 | 45 | 71 | 53 | 71 |
+
+- Partitioning uses 256 partitions here, and the per-thread table has 64K slots.
+- **Adaptive** starts with pre-aggregation. If a thread's first full table has more than 7 groups per 10 rows, that thread sends its remaining rows straight to the partitions. It stayed within about 35% of the best on every key distribution, without knowing anything up front.
+- The shared table is a simplified version with only atomic updates, not the paper's design, and it was told the number of groups.
+
+## Hash tables: when to prefetch
+
+**Facts.** The prototype updated existing groups in one table from a single performance core. A fused loop was as good as any until the table outgrew the 16 MB L2 cache:
+
+| Table size | Fused | Split, no prefetch | Split with prefetch |
+|---|---|---|---|
+| 128 KB | 2.5 ns/row | 2.3 | 2.5 |
+| 8 MB | 3.5 | 3.3 | 3.6 |
+| 16 MB | 4.3 | 4.2 | 3.3 |
+| 64 MB | 7.4 | 7.8 | 5.0 |
+
+Splitting the loop without prefetching gained at most about 10%, and nothing on large tables. With all cores busy the L2 is shared, and efficiency cores only have 4 MB, so the cutoff is probably lower there (not measured). Joins weren't tested.
 
 ## Hash join
 
@@ -212,7 +277,7 @@ Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 
 - What do Parquet files from Spark, Arrow and pandas look like in terms of encodings, page sizes and nulls?
 - How do we split a large single-page row group between threads?
-- At what selectivity does compacting beat carrying a mask on the M4?
-- At what hash table size do prefetching and a staged probe start to pay off on the M4?
+- Can Snappy be decompressed faster on the M4 than by the Rust `snap` crate, and how does zstd compare?
+- At what table size does prefetching pay off with all cores busy, and for join probes?
 - How long does generating one column kernel take, and how many distinct ones does a typical query need?
 - What happens when aggregation or join state doesn't fit in memory?

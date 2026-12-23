@@ -39,9 +39,11 @@ pub struct GroupState {
     pub used: u64,
     /// For each partition, where its next group goes. All of them need room for the whole input.
     pub partitions: *mut *mut u8,
-    /// Which partition to merge, and how far a hash has to be shifted to get the number of its partition.
-    pub partition: u64,
+    /// A group goes to partition `hash >> partition_shift & partition_mask`.
     pub partition_shift: u64,
+    pub partition_mask: u64,
+    /// Which partition to merge. This is the whole `hash >> partition_shift`.
+    pub partition: u64,
     /// Hashes and row numbers, passed from one loop to the next. They need room for 8 more than the batch
     /// has rows.
     pub hashes: *mut u32,

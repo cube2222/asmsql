@@ -224,6 +224,11 @@ impl RowGroup {
         (nulls != Some(self.rows)).then(|| (min.unwrap_or(ty.min()), max.unwrap_or(ty.max())))
     }
 
+    /// Whether a column can have nulls, if it's declared as optional.
+    pub fn can_have_nulls(&self, leaf: usize) -> bool {
+        self.chunks[leaf].statistics.nulls != Some(0)
+    }
+
     /// Where the pages of a column are in the file.
     pub fn range(&self, leaf: usize) -> Range<u64> {
         self.chunks[leaf].range.clone()

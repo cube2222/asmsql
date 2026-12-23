@@ -17,7 +17,6 @@ mod snappy;
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH};
 pub use front_end::parse;
 pub use generate::{ColumnBatch, DONE, GroupState, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
-pub use hash::{PARTITION_BITS, PARTITIONS};
 pub use interpret::{Results, Rows};
 pub use pipeline::{
     Cell, Field, FieldType, Grouping, Input, Kind, Layout, Loop, Output, Pipeline, PipelineColumn, Pipelines, Step, Totals, Value,

@@ -4,11 +4,11 @@
 //! arrows are pipelines, and each partition has all groups with the same first bits of their hash:
 //!
 //! ```text
-//!               aggregate                      merge                         result
-//! table batches ─────────→ a thread's table ─────────→ table of a partition ───────→ result rows
-//!        │                     │ empty        ↑
-//!        │ partition           ↓              │
-//!        └───────────────→ partitions ────────┘
+//!                aggregate                           merge                         result
+//! table batches ───────────→ a thread's table ──────────────→ table of a partition ───────→ result rows
+//!       │                           │ partition_groups ↑
+//!       │ partition_rows            ↓                  │
+//!       └─────────────────────→ partitions ────────────┘
 //! ```
 
 use crate::{ColumnType, Comparison, Condition, Error, Result};
@@ -50,9 +50,9 @@ pub struct Grouping {
     /// The same, but faster if many rows start a new group.
     pub aggregate_new: Pipeline,
     /// From batches of the table straight to partitions, as one group per row.
-    pub partition: Pipeline,
-    /// From a hash table to partitions.
-    pub empty: Pipeline,
+    pub partition_rows: Pipeline,
+    /// From a hash table or a partition to other partitions.
+    pub partition_groups: Pipeline,
     /// From hash tables and partitions to another hash table. Only takes the groups of a single
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
@@ -263,7 +263,8 @@ impl fmt::Display for Pipelines {
         match &self.kind {
             Kind::Totals(totals) => totals.pipeline.fmt(f),
             Kind::Groups(g) => {
-                let all = [("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition", &g.partition), ("empty", &g.empty), ("merge", &g.merge), ("result", &g.result)];
+                let all = [("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition rows", &g.partition_rows),
+                    ("partition groups", &g.partition_groups), ("merge", &g.merge), ("result", &g.result)];
                 all.iter().try_for_each(|(name, pipeline)| write!(f, "{name}:\n{pipeline}"))
             }
         }

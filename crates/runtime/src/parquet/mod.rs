@@ -93,7 +93,9 @@ impl ParquetTable {
             let ranges = groups().filter_map(|(i, group)| group.values(c.files[i].leaf, c.ty));
             // Without any values, all bounds are right.
             let (min, max) = ranges.reduce(|(min, max), (a, b)| (min.min(a), max.max(b))).unwrap_or((0, 0));
-            Column { name: c.name.clone(), ty: c.ty, nullable: c.files.iter().any(|f| f.optional), min, max }
+            // Most writers declare all columns as optional, so the footer often knows better.
+            let nullable = groups().any(|(i, group)| c.files[i].optional && group.can_have_nulls(c.files[i].leaf));
+            Column { name: c.name.clone(), ty: c.ty, nullable, min, max }
         };
         let columns = self.columns.iter().map(column).collect();
         Schema { rows: groups().map(|(_, group)| group.rows).sum(), columns, unsupported: self.unsupported.clone() }

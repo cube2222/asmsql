@@ -31,6 +31,12 @@ struct Table {
     group: Var<P>,
 }
 
+struct Partitions {
+    ends: Var<P>,
+    shift: Var<X>,
+    mask: Var<X>,
+}
+
 /// The rest of the code for finding a group. It's for the rare cases, so it comes after the loop.
 struct Search {
     /// The slot has another group. Continues with the next one, at `compare`.
@@ -56,8 +62,8 @@ struct Generator<'a> {
     position: Position,
     table: Option<Table>,
     search: Option<Search>,
-    partitions: Option<Var<P>>,
-    /// The number of the partition, and how far to shift a hash to get it.
+    partitions: Option<Partitions>,
+    /// The number of the partition that's merged, and how far to shift a hash to compare it.
     partition: Option<(Var<X>, Var<X>)>,
     output: Option<Var<P>>,
     values: HashMap<Value, Scalar>,
@@ -97,7 +103,11 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         used: number(f, offset_of!(GroupState, used)),
         group: f.uninitialized(),
     });
-    let partitions = uses(|s| matches!(s, Step::Push { .. })).then(|| pointer(f, offset_of!(GroupState, partitions)));
+    let partitions = uses(|s| matches!(s, Step::Push { .. })).then(|| Partitions {
+        ends: pointer(f, offset_of!(GroupState, partitions)),
+        shift: number(f, offset_of!(GroupState, partition_shift)),
+        mask: number(f, offset_of!(GroupState, partition_mask)),
+    });
     let partition = uses(|s| matches!(s, Step::KeepPartition { .. }))
         .then(|| (number(f, offset_of!(GroupState, partition)), number(f, offset_of!(GroupState, partition_shift))));
     let output = uses(|s| matches!(s, Step::Output { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
@@ -284,14 +294,15 @@ impl Generator<'_> {
                 return store(f, group, field, after);
             }
             Step::Push { hash, fields } => {
-                let partitions = self.partitions.unwrap();
-                let partition = f.lsr_x(get(hash).number, 32 - hash::PARTITION_BITS);
-                let end = f.ldr_p_at(partitions, partition);
+                let &Partitions { ends, shift, mask } = self.partitions.as_ref().unwrap();
+                let partition = f.lsr_x_by(get(hash).number, shift);
+                let partition = f.and_x(partition, mask);
+                let end = f.ldr_p_at(ends, partition);
                 for (value, field) in fields.iter().zip(&self.layout.fields) {
                     store(f, end, *field, get(value).number);
                 }
                 let end = f.add_p_imm(end, self.layout.size);
-                return f.str_p_at(end, partitions, partition);
+                return f.str_p_at(end, ends, partition);
             }
             Step::Output { cells } => {
                 let output = self.output.unwrap();

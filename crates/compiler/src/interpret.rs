@@ -24,8 +24,12 @@ pub struct Results {
     pub partitions: BTreeMap<usize, Vec<Vec<i64>>>,
     /// The cells of each row.
     pub output: Vec<Vec<i64>>,
-    /// The partition to merge, and how many bits its number has.
-    pub partition: (usize, usize),
+    /// The partition to merge.
+    pub partition: u64,
+    /// How far to shift a hash to get the number of its partition, and which bits of the result count
+    /// when choosing one.
+    pub partition_shift: u64,
+    pub partition_mask: u64,
     /// The rows that passed the filter, and their hashes.
     pub buffer: Vec<(usize, i64)>,
 }
@@ -106,11 +110,10 @@ impl Row<'_> {
                     _ => return Ok(()),
                 },
                 Step::KeepPartition { hash } => {
-                    let (partition, bits) = results.partition;
-                    match number(hash) >> (32 - bits) == partition as i64 {
-                        true => continue,
-                        false => return Ok(()),
+                    if number(hash) as u64 >> results.partition_shift != results.partition {
+                        return Ok(());
                     }
+                    continue;
                 }
                 Step::CountRows { slot } => {
                     results.slots[*slot] += 1;
@@ -144,8 +147,8 @@ impl Row<'_> {
                     continue;
                 }
                 Step::Push { hash, fields } => {
-                    let partition = (number(hash) as u32 >> (32 - hash::PARTITION_BITS)) as usize;
-                    results.partitions.entry(partition).or_default().push(fields.iter().map(number).collect());
+                    let partition = number(hash) as u64 >> results.partition_shift & results.partition_mask;
+                    results.partitions.entry(partition as usize).or_default().push(fields.iter().map(number).collect());
                     continue;
                 }
                 Step::Output { cells } => {

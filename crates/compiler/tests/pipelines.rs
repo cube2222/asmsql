@@ -176,6 +176,8 @@ fn totals() {
     }
 }
 
+const PARTITIONS: usize = 64;
+
 /// Everything that a `GroupState` points to.
 struct Memory {
     layout: Layout,
@@ -212,13 +214,20 @@ impl Memory {
             used: 0,
             partitions: memory.ends.as_mut_ptr(),
             partition: 0,
-            partition_shift: 32,
+            partition_shift: random.pick(&[0, 7, 20, 26, 29, 31, 32]),
+            partition_mask: PARTITIONS as u64 - 1,
             hashes: memory.hashes.as_mut_ptr(),
             rows: memory.rows.as_mut_ptr(),
             buffered: 0,
             output: memory.output.as_mut_ptr(),
         });
         memory
+    }
+
+    /// The settings that the interpreter needs as well.
+    fn results(&self) -> Results {
+        let GroupState { partition, partition_shift, partition_mask, .. } = self.state[0];
+        Results { partition, partition_shift, partition_mask, ..Default::default() }
     }
 
     fn ranges(&self) -> Vec<Range<usize>> {
@@ -292,17 +301,17 @@ fn groups() {
         let Ok(pipelines) = Pipelines::new(&plan(random, &schema, true), mask) else { continue };
         tested += 1;
         let Kind::Groups(grouping) = &pipelines.kind else { panic!() };
-        let Grouping { aggregate, aggregate_new, partition, empty, merge, result, cells, .. } = &**grouping;
+        let Grouping { aggregate, aggregate_new, partition_rows, partition_groups, merge, result, cells, .. } = &**grouping;
         let layout = &aggregate.layout;
         let context = || format!("seed {seed}, {layout:?}\n{pipelines}");
 
         // Some batches into the table, and the same ones into partitions.
         let mut memory = Memory::new(layout, *cells, 200, random);
-        let mut expected = Results::default();
+        let mut expected = memory.results();
         for _ in 0..random.below(5) {
             let nulls = random.below(2) == 0;
             let batch = Batch::new(aggregate, &schema, nulls, random);
-            for pipeline in [random.pick(&[aggregate, aggregate_new]), partition] {
+            for pipeline in [random.pick(&[aggregate, aggregate_new]), partition_rows] {
                 batch.interpret(pipeline, &mut expected);
                 let ranges = [batch.memory(), memory.ranges()].concat();
                 assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), DONE);
@@ -313,19 +322,21 @@ fn groups() {
 
         // From the table to other partitions.
         let mut emptied = Memory::new(layout, *cells, 200, random);
-        let mut expected_emptied = Results::default();
-        empty.interpret(Rows::Groups(&rows(&expected.table)), &mut expected_emptied).unwrap();
+        let mut expected_emptied = emptied.results();
+        partition_groups.interpret(Rows::Groups(&rows(&expected.table)), &mut expected_emptied).unwrap();
         let ranges = [memory.ranges(), emptied.ranges()].concat();
-        assert_eq!(run(empty, false, &memory.table, memory.slots(), &mut emptied.state, ranges, random), DONE);
+        assert_eq!(run(partition_groups, false, &memory.table, memory.slots(), &mut emptied.state, ranges, random), DONE);
         let sort = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| partitions.into_iter().map(|(p, g)| (p, sorted(g))).collect::<BTreeMap<_, _>>();
         assert_eq!(sort(emptied.partitions()), sort(expected_emptied.partitions), "{}", context());
 
         // One partition of both, merged into another table.
         let mut merged = Memory::new(layout, *cells, 400, random);
-        let bits = random.pick(&[0, 1, 8]);
-        let number = expected.partitions.keys().next().map_or(0, |p| p >> (PARTITION_BITS - bits));
-        let mut expected_merged = Results { partition: (number, bits), ..Default::default() };
-        (merged.state[0].partition, merged.state[0].partition_shift) = (number as u64, 32 - bits as u64);
+        // If the partition's number was cut off by the mask, all of the groups instead.
+        let first = expected.partitions.keys().next().map_or(0, |p| *p as u64);
+        let shift = memory.state[0].partition_shift;
+        let whole = shift < 32 && u32::MAX as u64 >> shift < PARTITIONS as u64;
+        (merged.state[0].partition, merged.state[0].partition_shift) = if whole { (first, shift) } else { (0, 32) };
+        let mut expected_merged = merged.results();
         let mut inputs: Vec<(Vec<u8>, Vec<Vec<i64>>)> = vec![(memory.table.clone(), rows(&expected.table))];
         inputs.extend(expected.partitions.values().map(|groups| (write(layout, groups), groups.clone())));
         for (bytes, groups) in &inputs {

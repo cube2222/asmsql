@@ -309,13 +309,13 @@ impl<'a, 'b> GroupBuilder<'a, 'b> {
             fields.push(self.state_of_row(&mut steps, state));
         }
         steps.steps.push(Step::Push { hash, fields });
-        let partition = vec![self.hashes(), steps.build(rows)];
+        let partition_rows = vec![self.hashes(), steps.build(rows)];
 
         let mut steps = Steps::default();
         let fields: Vec<Value> = (0..all).map(|f| field(&mut steps, f)).collect();
         let hash = self.hash(&mut steps, &fields[self.tagged as usize..keys]);
         steps.steps.push(Step::Push { hash, fields });
-        let empty = vec![steps.build(Input::Groups)];
+        let partition_groups = vec![steps.build(Input::Groups)];
 
         let mut steps = Steps::default();
         let key: Vec<Value> = (0..keys).map(|f| field(&mut steps, f)).collect();
@@ -333,8 +333,8 @@ impl<'a, 'b> GroupBuilder<'a, 'b> {
         Grouping {
             aggregate: pipeline(aggregate),
             aggregate_new: pipeline(aggregate_new),
-            partition: pipeline(partition),
-            empty: pipeline(empty),
+            partition_rows: pipeline(partition_rows),
+            partition_groups: pipeline(partition_groups),
             merge: pipeline(merge),
             result: pipeline(vec![result]),
             outputs,

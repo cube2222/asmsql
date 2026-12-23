@@ -64,7 +64,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 **Design:**
 
 - **A type says what a number means, and separately, how it's stored.** Generated code still only sees 32 and 64-bit integers. A date is a number of days, and a decimal is its value without the point. Decimals can have up to 18 digits, and columns with more can't be read yet.
-- **Arithmetic means `+`, `-`, `*` and negation.** Whether `5 / 2` is 2.5, as in DuckDB, or 2, as in DataFusion, is still open. The former needs floats.
+- **Arithmetic means `+`, `-`, `*` and negation.** `5 / 2` will be [2.5](research/20261223-sql-semantics.md), so division has to wait for floats.
 - **A plan is a chain:** scan → filter → aggregate → filter → sort → limit → project. Each part has typed expressions over the columns of the one before.
 - **One pipeline makes the results.** Queries without groups go through the same code as a single group. So `avg`, `HAVING` and expressions over aggregates only exist once.
 - **Sort keys become plain unsigned numbers** that are compared from left to right, whatever their type, direction, and where nulls go. So the code that sorts doesn't know about any of that.

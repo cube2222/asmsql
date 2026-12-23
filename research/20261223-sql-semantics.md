@@ -19,7 +19,7 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 | `DATE + INTERVAL '1' MONTH` | Timestamp | Date | Date |
 | `CAST(15901 AS DATE)` | Not supported | `2013-07-15` | `2013-07-15` |
 | Byte columns without a label | `BLOB`. `LIKE` fails | Binary. `LIKE` works | Text |
-| `5 / 2` | 2.5 | 2 | Open, there's no division yet |
+| `5 / 2` | 2.5 | 2 | 2.5, once we have floats |
 | `1 / 0` | Infinity | Error | Open |
 
 Why we chose what we did, where it isn't obvious:
@@ -28,6 +28,13 @@ Why we chose what we did, where it isn't obvious:
 - **Errors instead of wrong numbers.** Kuba agreed to this for sums and arithmetic.
 - **`avg` as a float.** Kuba agreed to this. Its sum stays exact until the end.
 - **A date plus months stays a date,** because nothing in the result needs a time of day. (Claude)
+- **`5 / 2` is 2.5,** because silently losing the `.5` surprises people. Kuba agreed to this. Division has to wait for floats, and whole numbers can get their own operator, `//`, as in DuckDB.
+- **`1.5` is a decimal,** so it stays exact, and filters such as `l_discount BETWEEN 0.05 AND 0.07` include the right rows. Kuba asked whether this is slower than a float, and agreed after this reasoning, which we haven't measured yet:
+  - Our decimals take 32 or 64 bits, so calculating with them is integer arithmetic. DataFusion's take 128 bits.
+  - Compared with a decimal column, the constant is converted once, when compiling. With floats, every value of the column would have to be converted.
+  - Together with a float column, the constant becomes a float.
+  - Sums are the same in any order, so they can be split between SIMD lanes and threads. Float sums can't without changing the result slightly.
+  - Multiplying large 64-bit integers is slower, because NEON has no instruction for it, and overflow has to be checked if statistics don't rule it out.
 - **Casting numbers to dates** and **unlabelled text** are there because real files need them, and Kuba agreed to both.
 
 ## They agree

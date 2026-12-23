@@ -112,6 +112,9 @@ pub struct Order {
     pub words: usize,
     /// How many of the first bits belong to the keys. The order of rows where these are the same doesn't matter.
     pub key_bits: usize,
+    /// Whether the pipeline that makes the rows skips those that aren't within a bound. Only with a limit, and if
+    /// it's small enough for a single thread to have many more rows.
+    pub keeps_best: bool,
     /// From sorted rows to rows of the result.
     pub output: Pipeline,
 }

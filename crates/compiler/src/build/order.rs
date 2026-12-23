@@ -12,11 +12,13 @@ pub struct Packing<'a> {
     /// Columns that the result needs, by number, apart from those that are keys.
     others: Vec<(usize, Pieces)>,
     pub words: usize,
+    /// See [`Order::keeps_best`](crate::Order::keeps_best).
+    pub keeps_best: bool,
 }
 
 impl<'a> Packing<'a> {
-    /// `None` if there's nothing to sort by, so that any order is right.
-    pub fn new(ending: &Ending<'a>, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
+    /// `None` if there's nothing to sort by, so that any order is right. `rows` is the most that there can be.
+    pub fn new(ending: &Ending<'a>, rows: usize, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = 0;
         let mut keys: Vec<(&SortKey, Pieces)> = vec![];
         for key in ending.sort {
@@ -27,7 +29,9 @@ impl<'a> Packing<'a> {
             }
         }
         let key_bits = bits;
-        let mut packing = Packing { keys, key_bits, others: vec![], words: 0 };
+        // Threads only look for the best rows once they have twice as many as needed.
+        let keeps_best = ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
+        let mut packing = Packing { keys, key_bits, others: vec![], words: 0, keeps_best };
         for number in ending.columns() {
             if packing.key(number).is_none() {
                 packing.others.push((number, pieces(bounds(number), false, false, &mut bits)));
@@ -59,14 +63,14 @@ impl<'a> Packing<'a> {
     }
 
     /// Adds the steps that append a row to those that are sorted, unless it isn't good enough.
-    pub fn append(&self, steps: &mut Steps, keep_best: bool, column: &mut dyn FnMut(&mut Steps, usize) -> Value) {
+    pub fn append(&self, steps: &mut Steps, is_checked: bool, column: &mut dyn FnMut(&mut Steps, usize) -> Value) {
         let mut of = self.key_values(steps, column);
         for (number, pieces) in &self.others {
             let value = column(steps, *number);
             of.extend(pieces.iter().map(|piece| (value, *piece)));
         }
         let words: Vec<Value> = (0..self.words).map(|word| pack(steps, word, &of)).collect();
-        if keep_best {
+        if self.keeps_best && !is_checked {
             steps.push(Step::KeepBest { words: words[..self.key_words()].to_vec() });
         }
         steps.push(Step::Output { cells: words });

@@ -11,8 +11,8 @@ type Columns<'a> = &'a mut dyn FnMut(&mut Steps, usize) -> Value;
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Output {
     let schema = table.schema;
     let bounds = |number: usize| schema.columns[number].bounds();
-    let packing = Packing::new(ending, &bounds);
-    let best = packing.as_ref().filter(|_| ending.limit.is_some());
+    let packing = Packing::new(ending, schema.rows, &bounds);
+    let best = packing.as_ref().filter(|packing| packing.keeps_best);
 
     let (mut loops, mut is_checked) = (vec![], false);
     let filtered = table.filter.is_some() || best.is_some();
@@ -26,8 +26,7 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Output {
         loops.push(steps.build(Input::Batch));
     }
     let mut steps = Steps::default();
-    let keep_best = best.is_some() && !is_checked;
-    let mut output = finish(&mut steps, ending, packing, keep_best, &mut |steps, number| table.column_value(steps, number), &bounds);
+    let mut output = finish(&mut steps, ending, packing, is_checked, &mut |steps, number| table.column_value(steps, number), &bounds);
     loops.push(steps.build(Input::Buffer { filtered }));
     output.pipeline = Pipeline { columns: table.columns.clone(), loops, ..Pipeline::default() };
     output
@@ -51,24 +50,25 @@ pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored)
     }
     let bounds = |number: usize| columns[number].1;
     // A single row doesn't have to be sorted.
-    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, &bounds) };
-    let mut output = finish(&mut steps, ending, packing, ending.limit.is_some(), &mut column, &bounds);
+    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, table.schema.rows, &bounds) };
+    let mut output = finish(&mut steps, ending, packing, false, &mut column, &bounds);
     output.pipeline = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
     output
 }
 
-/// Adds the steps that make a row, and returns everything but the pipeline with these steps.
-fn finish(steps: &mut Steps, ending: &Ending, packing: Option<Packing>, keep_best: bool, column: Columns, bounds: &dyn Fn(usize) -> Bounds) -> Output {
+/// Adds the steps that make a row, and returns everything but the pipeline with these steps. `is_checked` says
+/// whether an earlier loop has skipped all rows that aren't good enough.
+fn finish(steps: &mut Steps, ending: &Ending, packing: Option<Packing>, is_checked: bool, column: Columns, bounds: &dyn Fn(usize) -> Bounds) -> Output {
     let (columns, width, order);
     if let Some(packing) = packing {
-        packing.append(steps, keep_best, column);
+        packing.append(steps, is_checked, column);
         let mut steps = Steps::default();
         let words: Vec<Value> = (0..packing.words).map(|field| steps.add(|out| Step::Field { out, field })).collect();
         (columns, width) = row(&mut steps, ending, &mut |steps, number| packing.column(steps, &words, number), bounds);
         // Moving rows around costs more than following pointers if they are large.
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
-        order = Some(Order { words: packing.words, key_bits: packing.key_bits, output });
+        order = Some(Order { words: packing.words, key_bits: packing.key_bits, keeps_best: packing.keeps_best, output });
     } else {
         (columns, width) = row(steps, ending, column, bounds);
         order = None;

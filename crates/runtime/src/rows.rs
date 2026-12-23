@@ -53,7 +53,7 @@ impl<'a> Results<'a> {
 
     /// The order, if only the best rows are needed.
     fn best(&self) -> Option<&'a Order> {
-        self.query.order.as_ref().filter(|_| self.query.limit.is_some())
+        self.query.order.as_ref().filter(|order| order.keeps_best)
     }
 
     /// Whether any rows are right, as long as there are enough.

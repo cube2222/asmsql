@@ -273,7 +273,7 @@ fn check_rows(
     assert_eq!(memory.written(), rows.concat(), "{}", context());
     let Some(order) = output.order.as_ref().filter(|_| !rows.is_empty()) else { return true };
 
-    if output.limit.is_some() {
+    if order.keeps_best {
         // Only rows with a smaller key than this one are good enough.
         let end = key(&random.pick(&rows), order.key_bits);
         let mut bounded = Memory::new(&output.pipeline.layout, words, room, random);

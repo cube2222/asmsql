@@ -69,8 +69,7 @@ fn small_files_take_one_request() {
     // One after the other would take about 5 seconds.
     assert!(start.elapsed() < Duration::from_secs(1), "requests don't overlap: {:?}", start.elapsed());
     assert_eq!(result.rows.len(), 1000);
-    let mut reads = server.reads.lock().unwrap().clone();
-    reads.sort_by(|a, b| a.0.cmp(&b.0));
+    let reads = server.ranges();
     assert_eq!(reads.len(), FILES);
     for (i, (key, range)) in reads.iter().enumerate() {
         assert_eq!((key, range), (&format!("small/part-{i:03}.parquet"), &(0..server.files.lock().unwrap()[key].len())));
@@ -89,9 +88,7 @@ fn only_what_is_needed_is_read() {
     let read = |sql: &str| {
         server.answer(|_| NOW);
         assert_correct(&engine, sql);
-        let mut ranges: Vec<Range<usize>> = server.reads.lock().unwrap().iter().map(|(_, range)| range.clone()).collect();
-        ranges.sort_by_key(|range| range.start);
-        ranges
+        server.ranges().into_iter().map(|(_, range)| range).collect::<Vec<Range<usize>>>()
     };
     let size = server.files.lock().unwrap()["large.parquet"].len();
     // Two for each of the columns, with a bit less than 4.8 MB, and the footer.
@@ -140,13 +137,13 @@ fn hanging_requests_are_repeated() {
 #[test]
 fn a_request_continues_where_it_broke_off() {
     let (engine, server) = setup();
-    server.answer(|i| if i == 1 { Answer::BreakOff } else { NOW });
+    // The first part of the column, after a magic number.
+    server.answer_ranges(|_, range| if range.start == 4 { Answer::BreakOff } else { NOW });
     assert_correct(&engine, "SELECT sum(a), count(*) FROM 's3://bucket/large.parquet'");
-    let reads = server.reads.lock().unwrap();
-    // The footer, two parts, and the rest of the one that broke off.
-    assert_eq!(reads.len(), 4);
-    let broken = &reads[1].1;
-    assert!(reads.iter().any(|(_, range)| *range == (broken.start + broken.len() / 2..broken.end)), "{reads:?}");
+    // Two parts, the rest of the one that broke off, and the footer.
+    let reads = server.ranges();
+    let [(_, broken), (_, rest), _, _] = &reads[..] else { panic!("{reads:?}") };
+    assert_eq!(*rest, broken.start + broken.len() / 2..broken.end);
 }
 
 #[test]
@@ -233,7 +230,7 @@ fn cancelling() {
             result
         });
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-        wait_until("closing connections", || server.in_progress.load(SeqCst) == 0);
+        wait_until("closing connections", || server.in_progress.lock().unwrap().is_empty());
     }
     server.answer(|_| NOW);
     assert_correct(&engine, SMALL);

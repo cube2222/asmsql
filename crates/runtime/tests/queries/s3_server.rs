@@ -34,8 +34,8 @@ pub enum Answer {
 
 pub const NOW: Answer = Answer::After(Duration::ZERO);
 
-/// Decides about a request by its number.
-type Plan = Box<dyn Fn(usize) -> Answer + Send + Sync>;
+/// Decides about a request by its number and range, which is empty for listings and errors.
+type Plan = Box<dyn Fn(usize, Range<usize>) -> Answer + Send + Sync>;
 
 pub struct Shared {
     pub files: Mutex<BTreeMap<String, Arc<Vec<u8>>>>,
@@ -47,8 +47,9 @@ pub struct Shared {
     pub reads: Mutex<Vec<(String, Range<usize>)>>,
     pub lists: AtomicUsize,
     pub connections: AtomicUsize,
-    /// Bytes that were requested and not sent yet, and the most there were at once.
-    pub in_progress: AtomicUsize,
+    /// Requests that aren't answered yet, and the most bytes that were requested at once, without
+    /// repetitions.
+    pub in_progress: Mutex<Vec<(String, Range<usize>)>>,
     pub most: AtomicUsize,
 }
 
@@ -72,7 +73,7 @@ impl Server {
         let shared = Arc::new(Shared {
             files: Mutex::new(files.into_iter().map(|(key, bytes)| (key, Arc::new(bytes))).collect()),
             page,
-            plan: Mutex::new(Box::new(|_| NOW)),
+            plan: Mutex::new(Box::new(|_, _| NOW)),
             requests: Default::default(),
             reads: Default::default(),
             lists: Default::default(),
@@ -98,6 +99,10 @@ impl Server {
 impl Shared {
     /// Counts requests from zero again, and answers them according to the plan.
     pub fn answer(&self, plan: impl Fn(usize) -> Answer + Send + Sync + 'static) {
+        self.answer_ranges(move |i, _| plan(i));
+    }
+
+    pub fn answer_ranges(&self, plan: impl Fn(usize, Range<usize>) -> Answer + Send + Sync + 'static) {
         *self.plan.lock().unwrap() = Box::new(plan);
         self.requests.store(0, SeqCst);
         self.reads.lock().unwrap().clear();
@@ -106,13 +111,21 @@ impl Shared {
         self.most.store(0, SeqCst);
     }
 
-    /// Status, extra headers and body.
-    fn respond(&self, target: &str, headers: &BTreeMap<String, String>) -> (u16, String, Vec<u8>) {
+    /// The ranges that were read, without repetitions. If the machine is busy, some requests are sent twice.
+    pub fn ranges(&self) -> Vec<(String, Range<usize>)> {
+        let mut reads = self.reads.lock().unwrap().clone();
+        reads.sort_by_key(|(key, range)| (key.clone(), range.start, range.end));
+        reads.dedup();
+        reads
+    }
+
+    /// Status, extra headers, body, and the range that it is.
+    fn respond(&self, target: &str, headers: &BTreeMap<String, String>) -> (u16, String, Vec<u8>, Range<usize>) {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let Some(key) = unescape(path).strip_prefix("/bucket/").map(String::from) else { return error(404, "NoSuchBucket") };
         if key.is_empty() {
             self.lists.fetch_add(1, SeqCst);
-            return (200, String::new(), self.list(query).into_bytes());
+            return (200, String::new(), self.list(query).into_bytes(), 0..0);
         }
         let Some(file) = self.files.lock().unwrap().get(&key).cloned() else { return error(404, "NoSuchKey") };
         let etag = etag(&file);
@@ -126,7 +139,7 @@ impl Shared {
         };
         self.reads.lock().unwrap().push((key, range.clone()));
         let head = format!("content-range: bytes {}-{}/{}\r\netag: {etag}\r\n", range.start, range.end - 1, file.len());
-        (206, head, file[range].to_vec())
+        (206, head, file[range.clone()].to_vec(), range)
     }
 
     fn list(&self, query: &str) -> String {
@@ -145,9 +158,9 @@ impl Shared {
     }
 }
 
-fn error(status: u16, code: &str) -> (u16, String, Vec<u8>) {
+fn error(status: u16, code: &str) -> (u16, String, Vec<u8>, Range<usize>) {
     let xml = format!("<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>That's what it says.</Message></Error>");
-    (status, String::new(), xml.into_bytes())
+    (status, String::new(), xml.into_bytes(), 0..0)
 }
 
 fn etag(bytes: &[u8]) -> String {
@@ -165,12 +178,24 @@ fn unescape(text: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-/// Counts bytes as in progress until they are sent or the client is gone.
-struct InProgress<'a>(&'a Shared, usize);
+/// A request that's in progress until it's answered or the client is gone.
+struct InProgress<'a>(&'a Shared, (String, Range<usize>));
+
+impl<'a> InProgress<'a> {
+    fn new(shared: &'a Shared, target: &str, range: Range<usize>) -> Self {
+        let mut all = shared.in_progress.lock().unwrap();
+        all.push((target.into(), range));
+        let different = all.iter().enumerate().filter(|(i, request)| !all[..*i].contains(request));
+        shared.most.fetch_max(different.map(|(_, (_, range))| range.len()).sum(), SeqCst);
+        InProgress(shared, all.last().unwrap().clone())
+    }
+}
 
 impl Drop for InProgress<'_> {
     fn drop(&mut self) {
-        self.0.in_progress.fetch_sub(self.1, SeqCst);
+        let mut all = self.0.in_progress.lock().unwrap();
+        let at = all.iter().position(|request| *request == self.1).unwrap();
+        all.swap_remove(at);
     }
 }
 
@@ -188,14 +213,12 @@ async fn serve(shared: &Shared, stream: TcpStream) -> Option<()> {
         }
         let target = lines[0].strip_prefix("GET ").unwrap().strip_suffix(" HTTP/1.1").unwrap();
         let headers = lines[1..].iter().map(|line| line.split_once(": ").map(|(name, value)| (name.to_string(), value.to_string())).unwrap());
-        let answer = (shared.plan.lock().unwrap())(shared.requests.fetch_add(1, SeqCst));
-        let (mut status, mut head, mut body) = shared.respond(target, &headers.collect());
+        let (mut status, mut head, mut body, range) = shared.respond(target, &headers.collect());
+        let answer = (shared.plan.lock().unwrap())(shared.requests.fetch_add(1, SeqCst), range.clone());
         if let Answer::Status(other) = answer {
-            (status, head, body) = error(other, "SlowDown");
+            (status, head, body, _) = error(other, "SlowDown");
         }
-        let total = shared.in_progress.fetch_add(body.len(), SeqCst) + body.len();
-        shared.most.fetch_max(total, SeqCst);
-        let _in_progress = InProgress(shared, body.len());
+        let _in_progress = InProgress::new(shared, target, range.clone());
         let wait = async {
             match answer {
                 Answer::After(delay) => tokio::time::sleep(delay).await,

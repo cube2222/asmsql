@@ -146,7 +146,7 @@ impl ParquetTable {
             let rows = BATCH.min(row_group.rows - start);
             batch.clear();
             for reader in &mut readers {
-                batch.push(reader.read(rows)?);
+                batch.push(reader.read(rows));
             }
             unsafe { sink.batch(&mut batch, rows)? };
         }

@@ -3,12 +3,12 @@
 use super::{
     content::{Content, MOST, PADDING},
     metadata::{Encoding, Page, PageKind},
-    runs::Levels,
+    runs::{Levels, bits_at},
     thrift::Reader,
 };
-use crate::{ColumnType, Error, Result, kernels::decode, sink::BATCH, snappy};
-use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_CODE_WIDTH, ROWS_PER_STEP};
-use std::{iter::Peekable, vec::IntoIter};
+use crate::{ColumnType, kernels::decode, sink::BATCH, snappy};
+use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, ROWS_PER_STEP};
+use std::{array::from_fn, iter::Peekable, vec::IntoIter};
 
 const _: () = {
     let step = ROWS_PER_STEP * 8;
@@ -58,13 +58,11 @@ impl<'a> ColumnReader<'a> {
         valid.resize(BATCH / 8 + 8, 0);
 
         let mut pages = pages.into_iter().peekable();
+        let mut dictionary_len = 0;
         if let Some(page) = pages.next_if(|page| matches!(page.kind, PageKind::Dictionary)) {
-            // The kernels also look up whatever comes after the last code, though nothing uses the
-            // result. So all codes of the same width need an entry.
-            let entries = (page.values + 1).next_power_of_two();
-            let len = (entries * ty.width()).max(page.uncompressed_len + snappy::SLACK);
-            if dictionary.len() < len {
-                dictionary.resize(len, 0);
+            dictionary_len = page.uncompressed_len;
+            if dictionary.len() < dictionary_len + snappy::SLACK {
+                dictionary.resize(dictionary_len + snappy::SLACK, 0);
             }
             if page.snappy {
                 unsafe { snappy::decompress(page.data, dictionary.as_mut_ptr()) };
@@ -72,11 +70,12 @@ impl<'a> ColumnReader<'a> {
                 dictionary[..page.data.len()].copy_from_slice(page.data);
             }
         }
+        let dictionary = &dictionary[..dictionary_len];
         ColumnReader { ty, optional, pages, open: None, dictionary, levels, page, values, expanded, valid }
     }
 
     /// Opens the next page. The one before must be done, as its buffers are reused.
-    fn next_page(&mut self) -> Result<OpenPage<'a>> {
+    fn next_page(&mut self) -> OpenPage<'a> {
         let page = self.pages.next().expect("the pages have as many rows as the row group");
         let mut content = if page.snappy { unsafe { Content::snappy(page.data, page.uncompressed_len, self.page) } } else { Content::uncompressed(page.data) };
         let (encoding, levels) = match page.kind {
@@ -97,19 +96,16 @@ impl<'a> ColumnReader<'a> {
             _ if content.peek(1).is_empty() => Encoded::Plain,
             Encoding::Dictionary => {
                 let width = content.read(|r| r.byte()) as usize;
-                if width > MAX_CODE_WIDTH || self.ty.width() << width > self.dictionary.len() {
-                    return Err(Error::File(format!("{width}-bit codes are too wide for the dictionary")));
-                }
-                Encoded::Dictionary(Codes { width, entries: self.dictionary.as_ptr(), run: Run::Packed { count: 0 } })
+                Encoded::Dictionary(Codes { width, dictionary: self.dictionary, run: Run::Packed { count: 0 } })
             }
             Encoding::Delta => Encoded::Delta(Delta::new(&mut content)),
         };
         let values = Values { ty: self.ty, content, encoded, extra: [0; 64], extra_start: 0, extra_end: 0 };
-        Ok(OpenPage { rows: page.values, levels: levels.map(Levels::new), values })
+        OpenPage { rows: page.values, levels: levels.map(Levels::new), values }
     }
 
     /// The next `rows` rows. The result is valid until the next call.
-    pub fn read(&mut self, rows: usize) -> Result<ColumnBatch> {
+    pub fn read(&mut self, rows: usize) -> ColumnBatch {
         let width = self.ty.width();
         let (mut done, mut present) = (0, 0);
         // Where the values are. That's usually in the buffer, but plain ones can stay in the page.
@@ -121,7 +117,7 @@ impl<'a> ColumnReader<'a> {
             let page = match &mut self.open {
                 Some(page) if page.rows > 0 => page,
                 _ => {
-                    let page = self.next_page()?;
+                    let page = self.next_page();
                     self.open.insert(page)
                 }
             };
@@ -137,14 +133,14 @@ impl<'a> ColumnReader<'a> {
             present += count;
         }
         if present == rows {
-            return Ok(ColumnBatch { values: start, valid: std::ptr::null() });
+            return ColumnBatch { values: start, valid: std::ptr::null() };
         }
         if present > 0 {
             let groups = rows.div_ceil(8);
             let expand = Decoder::Expand { ty: self.ty };
             unsafe { decode(expand)(start, groups, self.valid.as_mut_ptr(), self.expanded.as_mut_ptr()) };
         }
-        Ok(ColumnBatch { values: self.expanded.as_ptr(), valid: self.valid.as_ptr() })
+        ColumnBatch { values: self.expanded.as_ptr(), valid: self.valid.as_ptr() }
     }
 }
 
@@ -152,7 +148,7 @@ impl<'a> ColumnReader<'a> {
 struct Values<'a> {
     ty: ColumnType,
     content: Content<'a>,
-    encoded: Encoded,
+    encoded: Encoded<'a>,
     /// Values that were decoded, but not asked for yet, because kernels always decode 8 at once.
     /// The positions are in bytes.
     extra: [u8; 64],
@@ -160,16 +156,17 @@ struct Values<'a> {
     extra_end: usize,
 }
 
-enum Encoded {
+enum Encoded<'a> {
     Plain,
-    Dictionary(Codes),
+    Dictionary(Codes<'a>),
     Delta(Delta),
 }
 
 /// Dictionary codes, which are a mix of runs and bit-packed groups.
-struct Codes {
+struct Codes<'a> {
+    /// Can be larger than necessary.
     width: usize,
-    entries: *const u8,
+    dictionary: &'a [u8],
     run: Run,
 }
 
@@ -181,10 +178,10 @@ enum Run {
     Packed { count: usize },
 }
 
-impl Codes {
+impl Codes<'_> {
     /// Writes up to `count` values, as many as there are in this piece, and returns how many it was. `out`
     /// needs room for 7 more.
-    fn read<T: Copy>(&mut self, ty: ColumnType, reader: &mut Reader, count: usize, out: *mut T) -> usize {
+    fn read<T: Copy + Default>(&mut self, ty: ColumnType, reader: &mut Reader, count: usize, out: *mut T) -> usize {
         let kernel = decode(Decoder::Dictionary { ty, width: self.width });
         // Many columns have very short runs, so everything that changes stays in local variables.
         let mut codes = Reader { data: reader.data, pos: reader.pos };
@@ -205,7 +202,7 @@ impl Codes {
                 Run::Repeated { value, count: left } => {
                     let n = (count - done).min(*left);
                     unsafe {
-                        let entry = self.entries.cast::<T>().add(*value).read_unaligned();
+                        let entry = self.dictionary.as_ptr().cast::<T>().add(*value).read_unaligned();
                         // Whole steps, because the CPU can't predict how many single ones are left.
                         for i in 0..n.div_ceil(8) {
                             to.cast::<[T; 8]>().add(i).write_unaligned([entry; 8]);
@@ -215,10 +212,18 @@ impl Codes {
                     done += n;
                 }
                 Run::Packed { count: left } => {
-                    let groups = (count - done).div_ceil(8).min(*left / 8);
-                    let groups = unpack(&mut codes, self.width, groups, |data, groups| unsafe {
-                        kernel(data, groups, self.entries.cast_mut(), to.cast())
-                    });
+                    let data = &codes.data[codes.pos..];
+                    // The group at the end of the data may have codes that aren't real, which can be larger than
+                    // the dictionary.
+                    let before_last = data.len().saturating_sub(1).checked_div(self.width).unwrap_or(usize::MAX);
+                    let mut groups = (count - done).div_ceil(8).min(*left / 8).min(before_last);
+                    if groups > 0 {
+                        unsafe { kernel(data.as_ptr(), groups, self.dictionary.as_ptr().cast_mut(), to.cast()) };
+                    } else {
+                        groups = 1;
+                        unsafe { to.cast::<[T; 8]>().write_unaligned(self.last_group(data)) };
+                    }
+                    codes.pos += data.len().min(groups * self.width);
                     *left -= groups * 8;
                     done += groups * 8;
                 }
@@ -230,6 +235,15 @@ impl Codes {
         self.run = run;
         reader.pos = codes.pos;
         done
+    }
+
+    /// The values for 8 codes. Those that aren't in the dictionary become 0.
+    fn last_group<T: Copy + Default>(&self, data: &[u8]) -> [T; 8] {
+        from_fn(|i| {
+            let code = (bits_at(data, i * self.width) & ((1 << self.width) - 1)) as usize;
+            let entry = self.dictionary.get(code * size_of::<T>()..(code + 1) * size_of::<T>());
+            entry.map_or(T::default(), |entry| unsafe { entry.as_ptr().cast::<T>().read_unaligned() })
+        })
     }
 }
 
@@ -364,6 +378,32 @@ mod tests {
         bytes
     }
 
+    /// A page with garbage after it.
+    fn page(kind: PageKind<'static>, values: usize, data: &[u8]) -> (PageKind<'static>, usize, Vec<u8>) {
+        (kind, values, [data, &[0xff; PADDING]].concat())
+    }
+
+    fn check(pages: &[(PageKind, usize, Vec<u8>)], expected: &[Option<i32>]) {
+        for batch in [1, 3, 8, 28] {
+            let pages = pages.iter().map(|(kind, values, data)| {
+                let data = &data[..data.len() - PADDING];
+                Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), snappy: false }
+            });
+            let mut buffers = Buffers::default();
+            let mut reader = ColumnReader::new(ColumnType::Int32, true, pages.collect(), &mut buffers);
+            let mut read = vec![];
+            while read.len() < expected.len() {
+                let rows = batch.min(expected.len() - read.len());
+                let ColumnBatch { values, valid } = reader.read(rows);
+                for i in 0..rows {
+                    let is_valid = valid.is_null() || unsafe { *valid.add(i / 8) } >> (i % 8) & 1 == 1;
+                    read.push(is_valid.then(|| unsafe { values.cast::<i32>().add(i).read_unaligned() }));
+                }
+            }
+            assert_eq!(read, expected, "in batches of {batch}");
+        }
+    }
+
     /// Neither DuckDB nor PyArrow write pages like these.
     #[test]
     fn pages_that_are_cut_short() {
@@ -375,9 +415,6 @@ mod tests {
         // Blocks of 128 values in 4 miniblocks, 10 values, the first one is 50, and the smallest difference
         // is -1.
         let delta = [&[0x80, 1, 4, 10, 100, 1, 5, 0, 0, 0][..], &pack(&differences, 5)].concat();
-
-        // The levels of each page are a single run.
-        let page = |kind, values, data: &[u8]| (kind, values, [data, &[0xff; PADDING]].concat());
         let pages = [
             page(PageKind::Dictionary, 8, &entries),
             page(PageKind::V2(Encoding::Dictionary, &[13 << 1, 1]), 13, &packed),
@@ -390,24 +427,21 @@ mod tests {
         for difference in differences {
             expected.push(Some(expected.last().unwrap().unwrap() + difference as i32 - 1));
         }
+        check(&pages, &expected);
+    }
 
-        for batch in [1, 3, 8, 28] {
-            let pages = pages.iter().map(|(kind, values, data)| {
-                let data = &data[..data.len() - PADDING];
-                Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), snappy: false }
-            });
-            let mut buffers = Buffers::default();
-            let mut reader = ColumnReader::new(ColumnType::Int32, true, pages.collect(), &mut buffers);
-            let mut read = vec![];
-            while read.len() < expected.len() {
-                let rows = batch.min(expected.len() - read.len());
-                let ColumnBatch { values, valid } = reader.read(rows).unwrap();
-                for i in 0..rows {
-                    let is_valid = valid.is_null() || unsafe { *valid.add(i / 8) } >> (i % 8) & 1 == 1;
-                    read.push(is_valid.then(|| unsafe { values.cast::<i32>().add(i).read_unaligned() }));
-                }
-            }
-            assert_eq!(read, expected, "in batches of {batch}");
+    /// Codes can take up to 32 bits, however small the dictionary is. The ones that fill up the last group
+    /// can be anything.
+    #[test]
+    fn codes_that_are_wider_than_necessary() {
+        let entries: Vec<u8> = [5, 6, 7].iter().flat_map(|i: &i32| i.to_le_bytes()).collect();
+        let mut codes = [2, 0, 1, 1, 2, 0, 0, 1, 2, 2, 1].to_vec();
+        let expected: Vec<Option<i32>> = codes.iter().map(|c| Some(*c as i32 + 5)).collect();
+        codes.resize(16, u32::MAX);
+        for width in 2..=32 {
+            let packed = [&[width as u8, 2 << 1 | 1][..], &pack(&codes, width)].concat();
+            let pages = [page(PageKind::Dictionary, 3, &entries), page(PageKind::V2(Encoding::Dictionary, &[11 << 1, 1]), 11, &packed)];
+            check(&pages, &expected);
         }
     }
 }

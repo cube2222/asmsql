@@ -9,7 +9,8 @@ use std::array::from_fn;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoder {
-    /// Unpacks codes and looks them up. `extra` is the dictionary, an array of values.
+    /// Unpacks codes and looks them up. `extra` is the dictionary, an array with a value for each code
+    /// that occurs.
     Dictionary { ty: ColumnType, width: usize },
     /// Unpacks differences and adds them up. `extra` is a [`DeltaState`]. The differences can have up
     /// to 64 bits for both types, because some writers don't let them wrap around.
@@ -103,8 +104,8 @@ impl Decoder {
     }
 }
 
-/// Codes with more bits would need a dictionary of more than 16 million values.
-pub const MAX_CODE_WIDTH: usize = 24;
+/// The most that the format allows.
+pub const MAX_CODE_WIDTH: usize = 32;
 
 fn repeat(f: &mut Builder, times: Var<X>, body: impl FnOnce(&mut Builder)) {
     let start = f.place_here();

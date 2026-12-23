@@ -79,11 +79,13 @@ fn dictionary() {
     let mut random = Random(1);
     for ty in TYPES {
         for width in 0..=MAX_CODE_WIDTH {
-            let codes: Vec<u64> = (0..VALUES).map(|_| random.bits(width)).collect();
+            // Codes can have more bits than they need.
+            let needed = width.min(20);
+            let codes: Vec<u64> = (0..VALUES).map(|_| random.bits(needed)).collect();
             // Repeating a few values makes large dictionaries quick to build.
             let distinct: Vec<i64> = (0..1021).map(|_| random.next() as i64).collect();
-            let mut dictionary = to_bytes(&distinct, ty).repeat((1 << width) / distinct.len() + 1);
-            dictionary.truncate(ty.width() << width);
+            let mut dictionary = to_bytes(&distinct, ty).repeat((1 << needed) / distinct.len() + 1);
+            dictionary.truncate(ty.width() << needed);
             let expected: Vec<i64> = codes.iter().map(|c| distinct[*c as usize % distinct.len()]).collect();
             let decoded = run(Decoder::Dictionary { ty, width }, &pack(&codes, width), &mut dictionary, None);
             assert_eq!(decoded, to_bytes(&expected, ty), "{ty:?}, {width} bits");

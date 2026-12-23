@@ -110,6 +110,7 @@ pub struct Groups<'a> {
     options: &'a Options,
     memory: Memory,
     aggregate: BatchKernel<'a>,
+    aggregate_new: BatchKernel<'a>,
     partition: BatchKernel<'a>,
     empty: GroupKernel<'a>,
     merge: GroupKernel<'a>,
@@ -123,6 +124,7 @@ impl<'a> Groups<'a> {
             options,
             memory: Memory { used: AtomicUsize::new(0), limit: options.group_memory },
             aggregate: BatchKernel::new(&query.aggregate),
+            aggregate_new: BatchKernel::new(&query.aggregate_new),
             partition: BatchKernel::new(&query.partition),
             empty: GroupKernel::new(&query.empty),
             merge: GroupKernel::new(&query.merge),
@@ -359,7 +361,9 @@ impl Sink for Worker<'_> {
             partitions.make_room(rows, shared.layout().size, &shared.memory)?;
             (&shared.partition, GroupState { partitions: partitions.next.as_mut_ptr(), ..NO_STATE })
         } else {
-            (&shared.aggregate, table.state(0))
+            // Once a table was full, a good part of the rows start a new group.
+            let kernel = if self.partitions.is_some() { &shared.aggregate_new } else { &shared.aggregate };
+            (kernel, table.state(0))
         };
         (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
         let status = unsafe { kernel.run(columns, rows, &raw mut state) };

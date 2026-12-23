@@ -31,15 +31,19 @@ struct Table {
     group: Var<P>,
 }
 
-/// The rest of the code for finding a group. It runs rarely, so it comes after the loop.
+/// The rest of the code for finding a group. It's for the rare cases, so it comes after the loop.
 struct Search {
-    keys: Vec<Var<X>>,
-    /// Where to continue: with the comparison of a slot, or once the group was found.
-    compare: Label,
-    found: Label,
-    /// The two cases that are left.
+    /// The slot has another group. Continues with the next one, at `compare`.
     collision: Label,
+    compare: Label,
+    /// The slot is empty. Stores the key there, and continues at `found`.
+    empty: Option<Empty>,
+}
+
+struct Empty {
+    keys: Vec<Var<X>>,
     empty: Label,
+    found: Label,
 }
 
 struct Generator<'a> {
@@ -269,9 +273,9 @@ impl Generator<'_> {
                 let actual = f.lsr_x_by(get(hash).number, shift);
                 return f.branch_x(actual, Cond::Ne, partition, self.next);
             }
-            Step::FindGroup { hash, keys } => {
+            Step::FindGroup { hash, keys, often_new } => {
                 let keys: Vec<_> = keys.iter().map(|key| get(key).number).collect();
-                return self.find_group(get(hash).number, keys, &self.steps[number + 1..]);
+                return self.find_group(get(hash).number, keys, *often_new, &self.steps[number + 1..]);
             }
             Step::Add { field, value } => {
                 let (group, field) = (self.table.as_ref().unwrap().group, self.layout.fields[*field]);
@@ -354,7 +358,7 @@ impl Generator<'_> {
         f.and_x(hash, mask)
     }
 
-    fn find_group(&mut self, hash: Val<X>, keys: Vec<Val<X>>, later: &[Step]) {
+    fn find_group(&mut self, hash: Val<X>, keys: Vec<Val<X>>, often_new: bool, later: &[Step]) {
         let f = &mut *self.f;
         let &Table { slots, shift, mask, group, .. } = self.table.as_ref().unwrap();
         let slot = f.lsr_x_by(hash, shift);
@@ -376,35 +380,63 @@ impl Generator<'_> {
         }
 
         let compare = f.place_here();
-        let search = Search { keys, compare, found: f.label(), collision: f.label(), empty: f.label() };
+        let collision = f.label();
         let fields = &self.layout.fields;
         let marker = load(f, group, fields[self.layout.marker]);
-        f.branch_zero(marker, search.empty);
-        for (key, field) in search.keys.iter().zip(fields) {
-            let other = load(f, group, *field);
-            f.branch_x(other, Cond::Ne, *key, search.collision);
+        if !often_new {
+            let (empty, found) = (f.label(), f.label());
+            f.branch_zero(marker, empty);
+            for (key, field) in keys.iter().zip(fields) {
+                let other = load(f, group, *field);
+                f.branch_x(other, Cond::Ne, *key, collision);
+            }
+            f.place(found);
+            self.search = Some(Search { collision, compare, empty: Some(Empty { keys, empty, found }) });
+            return;
         }
-        f.place(search.found);
-        self.search = Some(search);
+
+        // An empty slot and one with the same key are handled the same way, by always storing the key.
+        let mut different = None;
+        for (key, field) in keys.iter().zip(fields) {
+            let other = load(f, group, *field);
+            let bits = f.eor_x(other, *key);
+            different = Some(different.map_or(bits, |different| f.orr_x(different, bits)));
+        }
+        let zero = f.constant::<X>(0);
+        let different = f.select_x(marker, Cond::Eq, zero, zero, different.expect("there is at least one key"));
+        f.branch_not_zero(different, collision);
+        let is_new = f.compare_x(marker, Cond::Eq, zero);
+        self.store_key(&keys, is_new);
+        self.search = Some(Search { collision, compare, empty: None });
+    }
+
+    /// Stores the key of the current group, and counts it if it's new.
+    fn store_key(&mut self, keys: &[Var<X>], is_new: Val<X>) {
+        let f = &mut *self.f;
+        let &Table { used, group, .. } = self.table.as_ref().unwrap();
+        for (key, field) in keys.iter().zip(&self.layout.fields) {
+            store(f, group, *field, key.fixed());
+        }
+        let more = f.add_x(used, is_new);
+        f.set(used, more);
     }
 
     fn rest_of_search(&mut self) {
-        let Some(Search { keys, compare, found, collision, empty }) = self.search.take() else { return };
+        let Some(Search { collision, compare, empty }) = self.search.take() else { return };
         let f = &mut *self.f;
-        let &Table { slots, end, used, group, .. } = self.table.as_ref().unwrap();
+        let &Table { slots, end, group, .. } = self.table.as_ref().unwrap();
         f.place(collision);
         let next = f.add_p_imm(group, self.layout.size);
         let next = f.select_same_p(next, end, slots, next);
         f.set(group, next);
         f.jump(compare);
 
-        f.place(empty);
-        for (key, field) in keys.iter().zip(&self.layout.fields) {
-            store(f, group, *field, key.fixed());
+        if let Some(Empty { keys, empty, found }) = empty {
+            f.place(empty);
+            let one = f.constant(1);
+            self.store_key(&keys, one);
+            self.f.jump(found);
         }
-        let more = f.add_x_imm(used, 1);
-        f.set(used, more);
-        f.jump(found);
     }
 
     fn finish(&mut self) {

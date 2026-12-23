@@ -292,7 +292,7 @@ fn groups() {
         let Ok(pipelines) = Pipelines::new(&plan(random, &schema, true), mask) else { continue };
         tested += 1;
         let Kind::Groups(grouping) = &pipelines.kind else { panic!() };
-        let Grouping { aggregate, partition, empty, merge, result, cells, .. } = &**grouping;
+        let Grouping { aggregate, aggregate_new, partition, empty, merge, result, cells, .. } = &**grouping;
         let layout = &aggregate.layout;
         let context = || format!("seed {seed}, {layout:?}\n{pipelines}");
 
@@ -302,7 +302,7 @@ fn groups() {
         for _ in 0..random.below(5) {
             let nulls = random.below(2) == 0;
             let batch = Batch::new(aggregate, &schema, nulls, random);
-            for pipeline in [aggregate, partition] {
+            for pipeline in [random.pick(&[aggregate, aggregate_new]), partition] {
                 batch.interpret(pipeline, &mut expected);
                 let ranges = [batch.memory(), memory.ranges()].concat();
                 assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), DONE);

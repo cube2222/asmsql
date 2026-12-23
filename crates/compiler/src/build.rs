@@ -290,15 +290,17 @@ impl<'a, 'b> GroupBuilder<'a, 'b> {
         let field = |steps: &mut Steps, field| steps.add(|out| Step::Field { out, field });
         let (keys, all) = (self.layout.keys, self.layout.fields.len());
 
-        let mut steps = Steps::default();
-        let hash = steps.add(Step::BufferedHash);
-        let key = self.key_of_row(&mut steps);
-        steps.steps.push(Step::FindGroup { hash, keys: key });
-        for (i, state) in self.states.clone().into_iter().enumerate() {
-            let value = self.state_of_row(&mut steps, state);
-            steps.steps.push(Step::Add { field: keys + i, value });
-        }
-        let aggregate = vec![self.hashes(), steps.build(rows)];
+        let [aggregate, aggregate_new] = [false, true].map(|often_new| {
+            let mut steps = Steps::default();
+            let hash = steps.add(Step::BufferedHash);
+            let key = self.key_of_row(&mut steps);
+            steps.steps.push(Step::FindGroup { hash, keys: key, often_new });
+            for (i, state) in self.states.clone().into_iter().enumerate() {
+                let value = self.state_of_row(&mut steps, state);
+                steps.steps.push(Step::Add { field: keys + i, value });
+            }
+            vec![self.hashes(), steps.build(rows)]
+        });
 
         let mut steps = Steps::default();
         let hash = steps.add(Step::BufferedHash);
@@ -319,7 +321,7 @@ impl<'a, 'b> GroupBuilder<'a, 'b> {
         let key: Vec<Value> = (0..keys).map(|f| field(&mut steps, f)).collect();
         let hash = self.hash(&mut steps, &key[self.tagged as usize..]);
         steps.steps.push(Step::KeepPartition { hash });
-        steps.steps.push(Step::FindGroup { hash, keys: key });
+        steps.steps.push(Step::FindGroup { hash, keys: key, often_new: false });
         for f in keys..all {
             let value = field(&mut steps, f);
             steps.steps.push(Step::Add { field: f, value });
@@ -330,6 +332,7 @@ impl<'a, 'b> GroupBuilder<'a, 'b> {
         let pipeline = |loops| Pipeline { columns: self.table.columns.clone(), layout: self.layout.clone(), loops };
         Grouping {
             aggregate: pipeline(aggregate),
+            aggregate_new: pipeline(aggregate_new),
             partition: pipeline(partition),
             empty: pipeline(empty),
             merge: pipeline(merge),

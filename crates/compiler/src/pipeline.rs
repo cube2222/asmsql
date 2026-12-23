@@ -47,6 +47,8 @@ pub struct Totals {
 pub struct Grouping {
     /// From batches of the table to a hash table.
     pub aggregate: Pipeline,
+    /// The same, but faster if many rows start a new group.
+    pub aggregate_new: Pipeline,
     /// From batches of the table straight to partitions, as one group per row.
     pub partition: Pipeline,
     /// From a hash table to partitions.
@@ -200,8 +202,9 @@ pub enum Step {
     Whole { out: Value, low: Value, high: Value },
     /// Skips groups that belong to another partition than the one that is being merged.
     KeepPartition { hash: Value },
-    /// Looks up the group with these key fields in the hash table, or adds it.
-    FindGroup { hash: Value, keys: Vec<Value> },
+    /// Looks up the group with these key fields in the hash table, or adds it. `often_new` avoids a
+    /// branch between the two, which is slower if the CPU could predict it.
+    FindGroup { hash: Value, keys: Vec<Value>, often_new: bool },
     /// Adds to a field of the group that was found.
     Add { field: usize, value: Value },
     /// Appends a group with these fields to a partition.
@@ -225,7 +228,7 @@ impl Step {
             Step::Untag { value, tag, .. } => vec![*value, *tag],
             Step::NullIfNone { value, count, .. } => vec![*value, *count],
             Step::Whole { low, high, .. } => vec![*low, *high],
-            Step::FindGroup { hash, keys: values } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
+            Step::FindGroup { hash, keys: values, .. } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
             Step::Output { cells } => cells.clone(),
         }
     }
@@ -260,7 +263,7 @@ impl fmt::Display for Pipelines {
         match &self.kind {
             Kind::Totals(totals) => totals.pipeline.fmt(f),
             Kind::Groups(g) => {
-                let all = [("aggregate", &g.aggregate), ("partition", &g.partition), ("empty", &g.empty), ("merge", &g.merge), ("result", &g.result)];
+                let all = [("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition", &g.partition), ("empty", &g.empty), ("merge", &g.merge), ("result", &g.result)];
                 all.iter().try_for_each(|(name, pipeline)| write!(f, "{name}:\n{pipeline}"))
             }
         }
@@ -313,7 +316,9 @@ impl fmt::Display for Step {
             Step::NullIfNone { out, value, count } => write!(f, "{out} = {value}, or null if {count} is 0"),
             Step::Whole { out, low, high } => write!(f, "{out} = whole sum of {low} and {high}"),
             Step::KeepPartition { hash } => write!(f, "keep if {hash} is in partition"),
-            Step::FindGroup { hash, keys } => write!(f, "find group {} at {hash}", list(keys)),
+            Step::FindGroup { hash, keys, often_new } => {
+                write!(f, "find group {} at {hash}{}", list(keys), if *often_new { ", often new" } else { "" })
+            }
             Step::Add { field, value } => write!(f, "group.{field} += {value}"),
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),
             Step::Output { cells } => write!(f, "output {}", list(cells)),

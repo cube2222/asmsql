@@ -159,12 +159,7 @@ impl Engine {
     }
 
     fn run(&self, table: &Table, pipelines: &Pipelines, cancel: &Cancel) -> Result<Rows> {
-        let output = match &pipelines.kind {
-            Kind::Rows(output) => output,
-            Kind::Totals(totals) => &totals.output,
-            Kind::Groups(grouping) => &grouping.output,
-        };
-        if output.limit == Some(0) {
+        if pipelines.kind.output().limit == Some(0) {
             return Ok(Rows::default());
         }
         let memory = QueryMemory::new(self.options.query_memory);

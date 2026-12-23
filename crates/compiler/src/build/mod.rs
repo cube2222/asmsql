@@ -7,9 +7,12 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, Condition, Expr, ExprKind, Kind, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, Value};
+use crate::{Aggregate, Bounds, Condition, Error, Expr, ExprKind, Kind, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, Value};
 pub use order::INFINITY;
 use steps::Steps;
+
+/// In 64-bit numbers. That's as far from a pointer as instructions can load from.
+const LARGEST_ROW: usize = 4095;
 
 impl Pipelines {
     /// Only the bits in `hash_mask` are used of each hash. Anything but all of them is for tests.
@@ -41,6 +44,10 @@ impl Pipelines {
             Some(query) if query.keys.is_empty() => Kind::Totals(Box::new(totals::build(&query, &ending, &mut table))),
             Some(query) => Kind::Groups(Box::new(groups::build(&query, &ending, &mut table, hash_mask)?)),
         };
+        let output = kind.output();
+        if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {
+            return Err(Error::Unsupported(format!("results with rows of more than {LARGEST_ROW} numbers")));
+        }
         let enough = match &kind {
             Kind::Rows(output) if filter.is_none() && output.order.is_none() && !output.pipeline.can_fail() => {
                 limit.map(|limit| limit.saturating_add(offset))

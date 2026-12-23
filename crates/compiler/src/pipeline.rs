@@ -44,6 +44,16 @@ pub enum Kind {
     Groups(Box<Grouping>),
 }
 
+impl Kind {
+    pub fn output(&self) -> &Output {
+        match self {
+            Kind::Rows(output) => output,
+            Kind::Totals(totals) => &totals.output,
+            Kind::Groups(grouping) => &grouping.output,
+        }
+    }
+}
+
 /// A query without groups.
 ///
 /// The state of a worker is a signed 64-bit integer for each field in the layout of `output`. They all

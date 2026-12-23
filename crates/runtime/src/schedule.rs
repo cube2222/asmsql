@@ -215,8 +215,10 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
         }
     };
     tokio::select! {
-        () = all => {}
+        // Looks at this first, because a morsel that's done also makes room for the next read.
+        biased;
         () = stop.stopped() => {}
+        () = all => {}
     }
 }
 

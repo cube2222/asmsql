@@ -231,6 +231,39 @@ fn only_the_final_sum_can_overflow() {
     }
 }
 
+/// Sorts by columns of all types.
+#[test]
+fn types_and_orders() {
+    let random = &mut Random(3);
+    let mut column = |ty, values: &[i64]| {
+        let values = (0..100).map(|_| (random.below(8) > 0).then(|| *random.pick(values))).collect();
+        TestColumn { name: format!("c{}", ty_name(ty)), ty, values, nullable: true }
+    };
+    let floats = [0.0, -0.0, 1.5, 1e300, 1e-300, -1e-300, -2.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MIN_POSITIVE / 2.0];
+    let columns = [
+        column(Type::Int32, &[i32::MIN as i64, -1, 0, 50, i32::MAX as i64]),
+        column(Type::Boolean, &[0, 1]),
+        column(Type::Date, &[-700_000, -1, 0, 1, 20_000]),
+        column(Type::Decimal { digits: 9, scale: 3 }, &[-999_999_999, -1, 0, 5000, 999_999_999]),
+        column(Type::Decimal { digits: 18, scale: 0 }, &[-999_999_999_999_999_999, 7, 999_999_999_999_999_999]),
+        column(Type::Float, &floats.map(|float: f64| float.to_bits() as i64)),
+    ];
+    let queries = [row_queries(&columns, "t", 300, 5), row_queries(&columns[..columns.len() - 1], "t", 300, 6)].concat();
+    // Both kinds of zero are the same to sort by, and so are both kinds of NaN.
+    let directory = Directory::new("types-and-orders-test");
+    let mut expected = expected_rows(&create_table(&columns, &directory.0), &queries);
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    for (query, expected) in queries.iter().zip(&mut expected) {
+        query.same_floats(expected);
+        check_rows("types", query, engine.query(&query.sql), expected);
+    }
+}
+
+fn ty_name(ty: Type) -> String {
+    format!("{ty:?}").to_lowercase().replace(|c: char| !c.is_alphanumeric(), "")
+}
+
 /// Runs queries over a small table with columns of all types.
 #[test]
 fn types_and_outputs() {
@@ -240,6 +273,7 @@ fn types_and_outputs() {
         column("d", Type::Date, &[Some(15_887), Some(-1), None, Some(15_887)]),
         column("small", Type::Decimal { digits: 9, scale: 2 }, &[Some(-5), None, Some(999_999_999), Some(-5)]),
         column("large", Type::Decimal { digits: 18, scale: 4 }, &[Some(1_234_567), Some(-10_000), None, Some(1_234_567)]),
+        column("b", Type::Boolean, &[Some(1), Some(0), None, Some(0)]),
     ];
     let queries = [
         "SELECT sum(i), count(*) FROM t HAVING count(*) > 4",

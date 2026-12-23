@@ -192,6 +192,7 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
 }
 
 /// A query whose rows are sorted, or where only some of them are in the result.
+#[derive(Clone)]
 pub struct RowQuery {
     pub sql: String,
     /// All rows that it could return, in order. The keys to sort by come after the columns of the result.
@@ -199,6 +200,20 @@ pub struct RowQuery {
     outputs: usize,
     offset: usize,
     limit: usize,
+}
+
+impl RowQuery {
+    /// Makes both kinds of zero the same in the keys of the rows, as well as both kinds of NaN. DuckDB prints
+    /// the difference, but doesn't look at it when sorting.
+    pub fn same_floats(&self, all: &mut [Row]) {
+        for cell in all.iter_mut().flat_map(|row| &mut row[self.outputs..]).flatten() {
+            if let Cell::Text(text) = cell
+                && (text == "-0.0" || text == "-nan")
+            {
+                text.remove(0);
+            }
+        }
+    }
 }
 
 /// Queries that sort rows or groups by up to four keys, and often limit them. All columns are the first key of
@@ -213,14 +228,17 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
     // What there is after grouping, or else the columns of the table.
     let mut available: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let mut rest = String::new();
-    if random.below(3) == 0 {
-        let column = random.pick(columns);
+    let is_integer = |c: &&TestColumn| matches!(c.ty, Type::Int32 | Type::Int64);
+    let integers: Vec<&TestColumn> = columns.iter().filter(is_integer).collect();
+    if random.below(3) == 0 && !integers.is_empty() {
+        let column = random.pick(&integers);
         let constant = if column.values.is_empty() { 5 } else { random.pick(&column.values).unwrap_or(1) };
         rest += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
     }
-    if random.below(3) == 0 {
+    // Groups of floats aren't supported yet.
+    if random.below(3) == 0 && columns.iter().all(|c| c.ty != Type::Float) {
         // Sums of these always fit.
-        let small: Vec<&TestColumn> = columns.iter().filter(|c| c.ty.stored() == ColumnType::Int32).collect();
+        let small: Vec<&TestColumn> = columns.iter().filter(|c| c.ty == Type::Int32).collect();
         let keys: Vec<String> = (0..1 + random.below(2)).map(|i| if i == 0 { first.into() } else { random.pick(columns).name.clone() }).collect();
         rest += &format!(" GROUP BY {}", keys.join(", "));
         available = [keys, vec!["count(*)".into(), format!("sum({})", random.pick(&small).name)]].concat();
@@ -230,6 +248,8 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
     }
 
     let outputs: Vec<String> = (0..1 + random.below(5)).map(|_| random.pick(&available).clone()).collect();
+    let is_number = |name: &&String| name.contains('(') || integers.iter().any(|c| c.name == **name);
+    let numbers: Vec<&String> = available.iter().filter(is_number).collect();
     let (mut keys, mut texts) = (vec![], vec![]);
     let sorts = random.below(5) > 0;
     for i in 0..if sorts { 1 + random.below(4) } else { 0 } {
@@ -238,8 +258,8 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
         let (key, text) = match random.below(6) {
             0 => (outputs[output].clone(), format!("{}", output + 1)),
             1 => (outputs[output].clone(), format!("x{output}")),
-            2 => {
-                let compared = format!("({} {} {})", random.pick(&available), random.pick(&["<", ">=", "="]), random.below(100));
+            2 if !numbers.is_empty() => {
+                let compared = format!("({} {} {})", random.pick(&numbers), random.pick(&["<", ">=", "="]), random.below(100));
                 (compared.clone(), compared)
             }
             _ => {
@@ -267,6 +287,21 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
     sql += &limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"));
     sql += &offset.map_or(String::new(), |offset| format!(" OFFSET {offset}"));
     RowQuery { sql, all, outputs: outputs.len(), offset: offset.unwrap_or(0), limit: limit.unwrap_or(usize::MAX) }
+}
+
+/// Queries for a few of the first rows of a large table. They sort by all columns of the result, so there's only
+/// one right answer, and finding it out doesn't take all rows.
+pub fn first_rows(columns: &[TestColumn], table: &str, count: usize, seed: u64) -> Vec<RowQuery> {
+    let mut random = Random(seed);
+    let mut query = || {
+        let outputs: Vec<&str> = (0..1 + random.below(4)).map(|_| &random.pick(columns).name[..]).collect();
+        let keys: Vec<String> = outputs.iter().map(|key| format!("{key}{}", random.pick(&["", " DESC", " NULLS FIRST"]))).collect();
+        let (limit, offset) = (random.below(1000), *random.pick(&[0, 1, 3000]));
+        let (list, from) = (outputs.join(", "), format!("FROM {table} ORDER BY {}", keys.join(", ")));
+        let all = format!("SELECT {list}, {list} {from} LIMIT {}", offset + limit);
+        RowQuery { sql: format!("SELECT {list} {from} LIMIT {limit} OFFSET {offset}"), all, outputs: outputs.len(), offset, limit }
+    };
+    (0..count).map(|_| query()).collect()
 }
 
 /// All rows that could be in each result, in order.

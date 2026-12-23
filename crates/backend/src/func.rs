@@ -3,7 +3,7 @@
 use crate::{
     inst::Inst,
     operand::{
-        B16, BitRange, Class, Cond, D2, H8, Index, Label, Literal, Mask, Number, Operand, Physical, Q, Register, S4, Slot, Type, Vector, Virtual, X,
+        B16, BitRange, Class, Cond, D2, H8, Index, Label, Literal, Mask, Number, Operand, P, Physical, Q, Register, S4, Slot, Type, Vector, Virtual, X,
     },
 };
 use std::{fmt, marker::PhantomData};
@@ -294,6 +294,17 @@ impl Builder {
         let positions = self.positions.into_iter().map(|p| p.expect("all labels are placed")).collect();
         let code = Code { blocks: self.blocks, parameters: self.parameters, literals: self.literals, positions };
         Function { code, registers: self.registers }
+    }
+}
+
+impl Builder {
+    /// Adds any number of bytes to a pointer.
+    pub fn add_bytes(&mut self, pointer: impl Argument<P>, bytes: usize) -> Val<P> {
+        if bytes < 4096 {
+            return self.add_p_imm(pointer, bytes);
+        }
+        let bytes = self.constant::<X>(bytes as u64);
+        self.add_p(pointer, bytes)
     }
 }
 

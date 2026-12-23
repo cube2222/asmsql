@@ -31,6 +31,8 @@ fn compare(files: &[&str], per_column: usize) {
     // Fewer of these, because their results can be large.
     queries.extend(grouping_queries(&columns, "t", 1, 1).into_iter().step_by(per_column));
     let expected = expected(&view, &queries);
+    let first = first_rows(&columns, "t", 30, 1);
+    let expected_first = expected_rows(&view, &first);
     engine.add("t", table);
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -44,6 +46,9 @@ fn compare(files: &[&str], per_column: usize) {
             });
         }
     });
+    for (query, expected) in first.iter().zip(&expected_first) {
+        check_rows("real files", query, engine.query(&query.sql), expected);
+    }
     println!("{} queries over {} columns of {files:?}", queries.len(), columns.len());
 }
 

@@ -93,7 +93,7 @@ impl Loop {
 
     /// Continues with the next row. What comes after the loop can still use its variables.
     fn next(&mut self, words: usize) {
-        let next = self.f.add_p_imm(self.row, words * 8);
+        let next = self.f.add_bytes(self.row, words * 8);
         self.f.set(self.row, next);
         let left = self.f.sub_x_imm(self.left, 1);
         self.f.set(self.left, left);
@@ -176,7 +176,7 @@ fn distribute(words: usize) -> Function {
     f.set(parts, next);
     let end = f.ldr_p_at(ends, part);
     copy(f, l.row, end, words);
-    let end = f.add_p_imm(end, words * 8);
+    let end = f.add_bytes(end, words * 8);
     f.str_p_at(end, ends, part);
     l.next(words);
     l.finish()
@@ -298,7 +298,7 @@ fn scatter(words: usize) -> Function {
     let digit = digit.of(f, word);
     let end = f.ldr_p_at(ends, digit);
     copy(f, l.row, end, words);
-    let end = f.add_p_imm(end, words * 8);
+    let end = f.add_bytes(end, words * 8);
     f.str_p_at(end, ends, digit);
     l.next(words);
     l.finish()

@@ -39,15 +39,20 @@ fn compare(rows: usize, per_column: usize) {
     let directory = Directory::new(&format!("parquet-test-{rows}"));
     let files = write_files(&columns, &directory.0);
     let expected = expected(&create_table(&columns, &directory.0), &queries);
+    let sorted = row_queries(&columns, "t", 60, rows as u64);
+    let expected_rows = expected_rows(&create_table(&columns, &directory.0), &sorted);
     std::thread::scope(|scope| {
         for file in &files {
-            let (queries, expected) = (&queries, &expected);
+            let (queries, expected, sorted, expected_rows) = (&queries, &expected, &sorted, &expected_rows);
             scope.spawn(move || {
                 let mut engine = engine();
                 let table = engine.open(&[file]).unwrap();
                 engine.add("t", table);
                 for (query, expected) in queries.iter().zip(expected) {
                     check(&format!("{query} -- {}", file.display()), engine.query(query), expected);
+                }
+                for (query, expected) in sorted.iter().zip(expected_rows) {
+                    check_rows(&file.display().to_string(), query, engine.query(&query.sql), expected);
                 }
             });
         }

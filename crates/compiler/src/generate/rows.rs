@@ -194,7 +194,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             f.set(*index, after);
         }
         Position::Group(group) => {
-            let after = f.add_p_imm(*group, layout.size);
+            let after = f.add_bytes(*group, layout.size);
             f.set(*group, after);
         }
         Position::Pointer { next, .. } => {
@@ -344,7 +344,7 @@ impl Generator<'_> {
                 for (value, field) in fields.iter().zip(&self.layout.fields) {
                     store(f, end, *field, get(value).number);
                 }
-                let end = f.add_p_imm(end, self.layout.size);
+                let end = f.add_bytes(end, self.layout.size);
                 return f.str_p_at(end, ends, partition);
             }
             Step::Output { cells } => {
@@ -352,7 +352,7 @@ impl Generator<'_> {
                 for (i, value) in cells.iter().enumerate() {
                     f.str_x(get(value).number, output, i * 8);
                 }
-                let after = f.add_p_imm(output, cells.len() * 8);
+                let after = f.add_bytes(output, cells.len() * 8);
                 return f.set(output, after);
             }
             Step::CountRows { .. } | Step::CountValues { .. } | Step::Sum { .. } | Step::Buffer { .. } => {
@@ -480,7 +480,7 @@ impl Generator<'_> {
         let f = &mut *self.f;
         let &Table { slots, end, group, .. } = self.table.as_ref().unwrap();
         f.place(collision);
-        let next = f.add_p_imm(group, self.layout.size);
+        let next = f.add_bytes(group, self.layout.size);
         let next = f.select_same_p(next, end, slots, next);
         f.set(group, next);
         f.jump(compare);

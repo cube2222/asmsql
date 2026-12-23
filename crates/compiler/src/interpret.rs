@@ -190,15 +190,6 @@ impl Row<'_> {
 }
 
 impl Code {
-    fn encode(self, value: Option<i64>) -> u64 {
-        match (self, value) {
-            (Code::Null { last }, value) => (value.is_some() != last) as u64,
-            (Code::Distance { null, .. }, None) => null.expect("only some values can be null"),
-            (Code::Distance { from, descending: false, .. }, Some(value)) => value.wrapping_sub(from) as u64,
-            (Code::Distance { from, descending: true, .. }, Some(value)) => from.wrapping_sub(value) as u64,
-        }
-    }
-
     fn decode(self, code: u64) -> Option<i64> {
         match self {
             Code::Null { last } => Some(((code == 1) != last) as i64),

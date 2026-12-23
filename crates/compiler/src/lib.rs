@@ -21,7 +21,7 @@ pub use front_end::parse;
 pub use generate::{ColumnBatch, DONE, GroupState, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
 pub use interpret::{Results, Rows};
 pub use pipeline::{
-    Code, Field, FieldType, Grouping, Input, Kind, Layout, Loop, Order, Output, OutputColumn, Packed, Pipeline, PipelineColumn, Pipelines, Step,
+    Code, Field, FieldType, FirstKey, Grouping, Input, Kind, Layout, Loop, Order, Output, OutputColumn, Packed, Pipeline, PipelineColumn, Pipelines, Step,
     Totals, Value,
 };
 pub use plan::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn};

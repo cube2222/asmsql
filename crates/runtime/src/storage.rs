@@ -22,6 +22,11 @@ pub trait Storage: Send + Sync {
     /// For error messages.
     fn name(&self) -> String;
 
+    /// Whether every read takes a while to start, so that it's worth doing many at once.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     /// How much to read from the end at first, before it's known how long the footer is. If every read
     /// takes a while, it's worth reading more than necessary.
     fn first_read(&self) -> usize {

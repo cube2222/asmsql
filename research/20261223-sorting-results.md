@@ -42,6 +42,13 @@ With `ORDER BY` and `LIMIT`, each thread only keeps the best rows it has seen. O
 
 This only happens if `LIMIT` and `OFFSET` add up to less than half of the table. Otherwise, no thread would ever have twice as many rows, and all of them are sorted.
 
+**It starts with the row groups that can have the best rows,** according to the smallest and largest values in the footer, and skips those that can't have any:
+
+- **Without a filter, the footers say most of it before anything is read.** If a row group has enough rows, none of them is worse than its worst possible row. So row groups that only have worse ones than that aren't needed. In a file that's sorted by the key, `LIMIT 10` reads a single row group.
+- **While the query runs,** the bound gets better, and more row groups can be skipped, also in the middle of one. With a filter, that's the only way.
+- **The first bound comes from all threads together.** Once they have as many rows as needed, nothing that's worse than all of them matters. With "the latest 100 entries of one user", a thread takes much longer to find that many on its own. In a test with 98 row groups and three threads, this reduced what's read from 57 to 90 of them to at most 30.
+- **It only works if the first key is a column,** and if nothing in the query can fail, because an error has to be found even in a row that isn't needed.
+
 If no row can be better than the bound, because all rows of the result have the smallest possible key, the query stops reading.
 
 ### Only `LIMIT`
@@ -96,12 +103,12 @@ TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 
 
 | | DuckDB | DataFusion | Ours | Speedup |
 |---|---|---|---|---|
-| `ORDER BY` with `LIMIT 10`, random | 11.0 (12.0) | 4.0 (4.0) | 4.7 (5.2) | 0.8x |
+| `ORDER BY` with `LIMIT 10`, random | 11.0 (12.0) | 4.0 (4.0) | 1.6 (1.9) | 2.5x |
 | The same, `OFFSET 10000` | 31.0 (31.0) | 169.0 (174.0) | 5.2 (5.5) | 5.9x |
 | `LIMIT 1000000` | 146.0 (152.0) | 1,695.0 (1,721.0) | 15.1 (15.3) | 9.7x |
-| `LIMIT 10`, sorted already | 5.0 (5.0) | 1.0 (1.0) | 4.5 (4.8) | 0.2x |
-| `LIMIT 10`, in the opposite order | 22.0 (22.0) | 3.0 (4.0) | 4.8 (5.0) | 0.6x |
-| `LIMIT 10`, 8 columns in the result | 14.0 (14.0) | 12.0 (13.0) | 14.8 (14.9) | 0.8x |
+| `LIMIT 10`, sorted already | 4.0 (4.0) | 1.0 (1.0) | 0.6 (0.6) | 1.7x |
+| `LIMIT 10`, in the opposite order | 22.0 (22.0) | 3.0 (3.0) | 0.7 (0.7) | 4.3x |
+| `LIMIT 10`, 8 columns in the result | 12.0 (14.0) | 12.0 (13.0) | 5.4 (6.2) | 2.2x |
 | `LIMIT 10`, few different keys, then another one | 16.0 (16.0) | 9.0 (10.0) | 3.5 (3.7) | 2.5x |
 | `LIMIT 100` of 10% that pass a filter | 21.0 (21.0) | 17.0 (18.0) | 7.3 (7.5) | 2.3x |
 | `LIMIT 10` of 10M groups, by their count | 106.0 (107.0) | 139.0 (140.0) | 39.3 (39.4) | 2.7x |
@@ -112,10 +119,9 @@ TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 
 | Only `LIMIT 10` | 2.0 (3.0) | 1.0 (1.0) | 0.3 (0.3) | 3.8x |
 | Only `LIMIT 10`, one in 1M rows passes a filter | 7.0 (7.0) | 7.0 (8.0) | 1.5 (1.7) | 4.6x |
 
-**DataFusion is faster for the first few rows of a file.** It uses the worst row so far as a filter for the scan ([dynamic filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/)), which has two effects that we don't have yet:
+**Starting with the best row groups made the difference for the first four with `LIMIT 10`.** Before, they took 4.6, 4.6, 4.8 and 15.0 ms, and DataFusion was faster. It uses the worst row so far as a filter for the scan as well ([dynamic filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/)). Even random data gains, because the smallest values of row groups differ a bit. With only a few different keys, it can't help.
 
-- **It skips row groups** whose smallest value isn't good enough. That's why sorted data takes 1 ms instead of 4.5.
-- **It can leave out values of the other columns.** For us, finding the 10 rows takes as long as reading the columns: 4.7 ms with two columns, where adding both up takes 4.4 ms. With only the key in the result, it's 3.3 ms. (These are from a separate run.)
+**What DataFusion can do, and we can't yet,** is to leave out values of the other columns in the row groups that are left. When we still read all of them, `LIMIT 10` took 14.8 ms with 8 columns, and 3.3 with only the key.
 
 Source: `cargo bench -p cli -- "sort, "`, and the same with `"top, "` and `"rows, "`
 
@@ -155,8 +161,3 @@ Whether a query fails never depends on which thread is faster:
 - How fast is it on the M4, and which size of parts is best there?
 - How much would it help to move rows to their parts right after reading them? The splitters would have to be known before most of the rows, which goes wrong if a table is partly sorted.
 - Moving rows takes about a third of the time. Would it help to collect a few of each part, and write them at once without first loading what's there?
-
-**Loose ideas,** which these measurements say something about:
-
-- **Skipping row groups with the bound.** DataFusion needs 1 ms for sorted data this way, and we need 4.5.
-- **Reading other columns only where a row was good enough.** With two columns, this could take at most a third off `LIMIT 10`. With 8 columns, it could be up to 4x faster: 14.8 ms, against 3.3 with only the key.

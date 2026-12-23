@@ -13,7 +13,7 @@ use crate::{
     storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER},
 };
 use column::ColumnReader;
-use compiler::{Condition, PipelineColumn, UnsupportedColumn};
+use compiler::{Condition, FirstKey, PipelineColumn, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{
@@ -61,6 +61,8 @@ struct ParquetFile {
 pub struct Morsel {
     file: usize,
     row_group: usize,
+    /// See [`Fetch::least`].
+    least: u64,
 }
 
 impl ParquetFile {
@@ -128,6 +130,10 @@ impl ParquetTable {
         self.in_memory
     }
 
+    pub(crate) fn is_remote(&self) -> bool {
+        self.files.iter().any(|file| file.storage.is_remote())
+    }
+
     pub fn schema(&self) -> Schema {
         let groups = || self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().map(move |group| (i, group)));
         let column = |c: &TableColumn| {
@@ -155,12 +161,37 @@ impl ParquetTable {
                 rows += group.rows;
                 if conditions.iter().all(|c| group.can_match(c, self.columns[c.column].files[i].leaf)) {
                     let ranges = columns.iter().map(|c| group.range(self.columns[c.number].files[i].leaf)).collect();
-                    let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING };
-                    morsels.push((Morsel { file: i, row_group }, fetch));
+                    let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING, least: 0 };
+                    morsels.push((Morsel { file: i, row_group, least: 0 }, fetch));
                 }
             }
         }
         morsels
+    }
+
+    /// Puts the morsels first that can have the best rows, according to the footer. Returns the largest first word
+    /// that the best rows can have, if there are as many as needed and all of them pass the filter.
+    pub(crate) fn best_first(&self, morsels: &mut [(Morsel, Fetch)], key: &FirstKey, needed: usize) -> u64 {
+        let column = &self.columns[key.column];
+        let mut largest = vec![];
+        for (morsel, fetch) in &mut *morsels {
+            let in_file = &column.files[morsel.file];
+            let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
+            let values = group.values(in_file.leaf, column.ty.stored()).map(|(min, max)| [Some(min), Some(max)]);
+            let null = (in_file.optional && group.can_have_nulls(in_file.leaf)).then_some(None);
+            let words = values.into_iter().flatten().chain(null).map(|value| key.first_words(value));
+            let (least, most) = words.fold((u64::MAX, 0), |(least, most), (a, b)| (least.min(a), most.max(b)));
+            (morsel.least, fetch.least) = (least, least);
+            largest.push((most, group.rows));
+        }
+        morsels.sort_by_key(|(morsel, _)| morsel.least);
+        largest.sort_unstable();
+        let mut rows = 0;
+        let enough = largest.into_iter().find(|(_, more)| {
+            rows += more;
+            rows >= needed
+        });
+        enough.map_or(u64::MAX, |(most, _)| most)
     }
 
     pub(crate) fn run(
@@ -172,6 +203,10 @@ impl ParquetTable {
         sink: &mut impl Sink,
         stop: &Stop,
     ) -> Result<()> {
+        let is_done = || stop.is_stopped() || !stop.is_needed(morsel.least);
+        if is_done() {
+            return Ok(());
+        }
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
         buffers.resize_with(columns.len(), Buffers::default);
@@ -184,8 +219,8 @@ impl ParquetTable {
         }
         let mut batch = Vec::with_capacity(readers.len());
         for start in (0..row_group.rows).step_by(BATCH) {
-            if stop.is_stopped() {
-                return Ok(());
+            if is_done() {
+                break;
             }
             let rows = BATCH.min(row_group.rows - start);
             batch.clear();

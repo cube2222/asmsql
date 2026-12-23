@@ -55,7 +55,8 @@ impl Pipelines {
             }
             _ => None,
         };
-        Ok(Pipelines { conditions: filter.into_iter().filter_map(condition).collect(), enough, columns: table.columns, kind })
+        let conditions = filter.into_iter().filter_map(condition).collect();
+        Ok(Pipelines { conditions, is_filtered: filter.is_some(), enough, columns: table.columns, kind })
     }
 }
 

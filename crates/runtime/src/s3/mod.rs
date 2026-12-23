@@ -111,6 +111,10 @@ impl Storage for S3File {
         format!("s3://{}/{}", self.0.bucket.name, self.0.key)
     }
 
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn first_read(&self) -> usize {
         match self.0.size.map(|size| size as usize) {
             Some(size) if size <= SMALL => size,

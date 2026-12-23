@@ -76,7 +76,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 How it works, and all measurements, are in the [sorting results](research/20261223-sorting-results.md). So far, they're only from Graviton5.
 
 - **Sorting all rows is 2.7 to 12x faster** than the better of DuckDB and DataFusion, on all 22 queries of the benchmark.
-- **The goal isn't met yet for the first few rows of a file.** DataFusion is faster on 4 of 12 such queries, for example with 1 instead of 4.5 ms if the file is sorted already. Kuba agreed to [two changes](research/20261223-operators-architecture.md#sort-and-top-n) on 2026-12-23: starting with the best row groups and skipping the others is part of this slice, and decoding other columns only where they're needed comes with [strings](#strings).
+- **The first few rows of a file** are 1.7 to 5.9x faster. DataFusion was faster at first. What changed that is to [start with the best row groups](research/20261223-sorting-results.md#the-best-rows) and to skip those that can't matter, which Kuba agreed to on 2026-12-23. Decoding other columns only where they're needed comes with [strings](#strings).
 - **`LIMIT` stops the work below it.** `LIMIT 10` reads 1 of 98 row groups, and with a filter and three threads at most 3.
 - **Whether a query fails never depends on which thread is faster.** The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) are in the results.
 - **There's one memory limit for a query,** which covers groups, rows that are sorted, and the result. It's half of the machine's memory by default, and `sqlasm --query-memory` changes it.

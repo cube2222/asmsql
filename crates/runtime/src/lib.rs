@@ -117,8 +117,8 @@ impl Default for Options {
     }
 }
 
-/// How much of the memory for files a query may use at first, if it could be done before it has read
-/// everything. Others use all of it, so that the network is busy right away.
+/// How much of the memory for files a query may use at first, if they are local. Reading further ahead makes
+/// queries slightly slower.
 const START_MEMORY: usize = 32 << 20;
 
 /// Runs queries over the tables that were added to it.
@@ -259,10 +259,21 @@ impl Engine {
                 drop(sender);
             }
             Table::Parquet(table) => {
-                let (morsels, pool) = (table.morsels(columns, conditions, *enough), self.read_buffers.clone());
-                // With a limit, the first morsel of each thread can be enough.
-                let first: usize = morsels.iter().take(self.options.threads).map(|(_, fetch)| fetch.bytes()).sum();
-                let start = if pipelines.can_end_early() { first.min(START_MEMORY) } else { self.options.memory };
+                let (mut morsels, pool) = (table.morsels(columns, conditions, *enough), self.read_buffers.clone());
+                let best = pipelines.best_first().map(|(key, needed)| table.best_first(&mut morsels, key, needed));
+                if let Some(bound) = best.filter(|_| !pipelines.is_filtered) {
+                    stop.tighten(bound);
+                }
+                let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
+                // The network should be busy right away.
+                let most = if table.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };
+                let start = match best {
+                    // At least the ones that can be this good are read in any case.
+                    Some(bound) => first(morsels.partition_point(|(_, fetch)| fetch.least <= bound).max(self.options.threads)).min(most),
+                    // The first morsel of each thread can be enough.
+                    None if pipelines.can_end_early() => first(self.options.threads).min(START_MEMORY),
+                    None => most,
+                };
                 let budget = Budget::new(start, self.options.memory - table.in_memory());
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));

@@ -58,6 +58,10 @@ impl Storage for Shared {
         "slow".into()
     }
 
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let size = self.0.bytes.len();
         let read = self.read_one((size - len) as u64..size as u64, vec![0; len]);
@@ -206,6 +210,71 @@ fn the_best_possible_rows_stop_reading() {
         assert_eq!(rows(&engine.query(sql).unwrap()), vec![vec![Some(value)]; 5]);
         let reads = slow.0.started.load(SeqCst) - before;
         assert!(reads < ROWS.div_ceil(2048) / 2, "{reads} reads");
+    }
+}
+
+/// The footer says which row groups can have the best rows.
+#[test]
+fn only_the_best_row_groups_are_read() {
+    // `s` is sorted, and `n` as well, but it's null in the last 10 of the 98 row groups, and in some rows of the 9th.
+    // `w` has the largest and the smallest number, so together with null, it takes 65 bits.
+    let rows = format!(
+        "SELECT i::INTEGER s, (hash(i) % 1000)::INTEGER a,
+            CASE WHEN i < {} AND i NOT BETWEEN 17000 AND 17010 THEN i::BIGINT * 1000 END n,
+            CASE WHEN i = 100 THEN NULL WHEN i = 5000 THEN {} WHEN i = 100000 THEN {} ELSE hash(i)::HUGEINT - 9223372036854775808 END::BIGINT w
+         FROM range({ROWS}) t(i)",
+        88 * 2048,
+        i64::MIN,
+        i64::MAX,
+    );
+    let (engine, slow) = setup_with(&rows, Duration::from_millis(5), Fails::Never, 1 << 30);
+    // How many row groups are read, at most.
+    let all = ROWS.div_ceil(2048);
+    let queries = [
+        ("SELECT s, a FROM t ORDER BY s LIMIT 10", 1),
+        ("SELECT s, a FROM t ORDER BY s DESC LIMIT 10", 1),
+        // The last row group has 1344 rows.
+        ("SELECT s, a FROM t ORDER BY s DESC LIMIT 10 OFFSET 1334", 1),
+        ("SELECT s, a FROM t ORDER BY s DESC LIMIT 10 OFFSET 1335", 2),
+        ("SELECT s, a FROM t ORDER BY s LIMIT 2048 OFFSET 2048", 2),
+        ("SELECT s, a FROM t ORDER BY s, a DESC LIMIT 5000", 3),
+        ("SELECT n, a FROM t ORDER BY n LIMIT 10", 1),
+        ("SELECT n, a FROM t ORDER BY n DESC, a LIMIT 10", 1),
+        // All of the 10 have only nulls, so any of them would do. The one with some of them could have them as well.
+        ("SELECT n, n FROM t ORDER BY n NULLS FIRST LIMIT 10", 11),
+        // There are fewer rows with a value, so it needs those with nulls.
+        ("SELECT n, a FROM t ORDER BY n, a LIMIT 10 OFFSET 180219", all),
+        ("SELECT w, s FROM t ORDER BY w, s LIMIT 1", all),
+        ("SELECT w, s FROM t ORDER BY w DESC, s LIMIT 1", all),
+        ("SELECT a, s FROM t ORDER BY a, s LIMIT 10", all),
+        // The key isn't a column.
+        ("SELECT s, a FROM t ORDER BY s < 5, s LIMIT 10", all),
+        // With a filter, it depends on the rows, and it starts with a row group for each of the 3 threads. Others can
+        // be on their way already once there are enough.
+        ("SELECT s, a FROM t WHERE a < 500 ORDER BY s DESC LIMIT 10", 9),
+        // About 10 rows of each row group pass, so the first one isn't enough.
+        ("SELECT s, a FROM t WHERE a < 5 ORDER BY s LIMIT 100", 40),
+        // Only about 2 rows of each row group pass, 200 in total, and in any order.
+        ("SELECT w, a FROM t WHERE a = 7 ORDER BY w LIMIT 110", all),
+        ("SELECT w, a FROM t WHERE a = 8 ORDER BY w LIMIT 130", all),
+        ("SELECT w, a FROM t WHERE a = 9 ORDER BY w LIMIT 150", all),
+        ("SELECT w, a FROM t WHERE a = 7 ORDER BY w LIMIT 170", all),
+        ("SELECT w, a FROM t WHERE a = 8 ORDER BY w LIMIT 140", all),
+        ("SELECT w, a FROM t WHERE a = 9 ORDER BY w LIMIT 120", all),
+        ("SELECT s, a FROM t WHERE a < 0 ORDER BY s LIMIT 10", all),
+    ];
+    let (sql, most): (Vec<String>, Vec<usize>) = queries.map(|(sql, most)| (sql.to_string(), most)).into_iter().unzip();
+    let expected = expected(&format!("CREATE TABLE t AS {rows};\n"), &sql);
+    for ((sql, most), expected) in sql.iter().zip(most).zip(expected) {
+        let before = slow.0.started.load(SeqCst);
+        let result = engine.query(sql);
+        wait_until("dropping the reads", || slow.0.reads.load(SeqCst) == 0);
+        let columns = if sql.starts_with("SELECT n, n") { 1 } else { 2 };
+        let read = (slow.0.started.load(SeqCst) - before).div_ceil(columns);
+        check(sql, result, &expected);
+        // The others can be skipped while the query runs, which depends on how fast the reads are.
+        let is_known = !sql.contains("WHERE") && most < 11;
+        assert!(if is_known { read == most } else { read <= most }, "{sql}: {read} instead of {most} row groups");
     }
 }
 

@@ -20,7 +20,7 @@ CPU workers:                              → decompress → kernels → sink
 ```
 
 - **Separate threads.** Tokio does the IO, and our own threads do the CPU work. So the number of requests in flight doesn't depend on the number of cores.
-- **A memory budget controls prefetching.** A fetch reserves its bytes first, and they are released when its morsel is done. With a `LIMIT`, the budget starts small and ramps up, so that it doesn't fetch far ahead. Other queries start with all of it, so that the [network is busy](20261223-files-on-s3.md#what-made-it-faster) right away.
+- **A memory budget controls prefetching.** A fetch reserves its bytes first, and they are released when its morsel is done. With a `LIMIT`, the budget starts small and ramps up, so that it doesn't fetch far ahead. Other queries start with all of it if the files are remote, so that the [network is busy](20261223-files-on-s3.md#what-made-it-faster) right away. For local ones, that made queries up to 10% slower, so they start with two row groups per thread, or 32 MB.
 - **Pipelines run in dependency order.** A join's probe side only gets a small part of the budget until its build side is done, so that it can't starve the build.
 - **Cancelling is one signal.** `LIMIT`, errors and Ctrl-C all stop handing out morsels and drop pending fetches.
 - **Anything that waits splits the pipeline.** A lateral join against Postgres ends one pipeline by writing a batch of keys. IO tasks run the lookups, and the results become morsels for the next pipeline. Slow output works the same way.

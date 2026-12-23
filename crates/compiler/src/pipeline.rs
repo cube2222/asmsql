@@ -31,6 +31,8 @@ pub struct Pipelines {
     /// Rows only matter if all of these are true. The loops check that as well, but the scan can use
     /// them to skip parts of the table.
     pub conditions: Vec<Condition>,
+    /// Whether rows of the table have to pass a filter.
+    pub is_filtered: bool,
     /// If set, this many rows of the table are enough, no matter which ones.
     pub enough: Option<usize>,
     pub kind: Kind,
@@ -115,8 +117,33 @@ pub struct Order {
     /// Whether the pipeline that makes the rows skips those that aren't within a bound. Only with a limit, and if
     /// it's small enough for a single thread to have many more rows.
     pub keeps_best: bool,
+    /// The first key that isn't the same for all rows, if it's a column.
+    pub first: Option<FirstKey>,
     /// From sorted rows to rows of the result.
     pub output: Pipeline,
+}
+
+/// The column that rows are sorted by first.
+#[derive(Debug)]
+pub struct FirstKey {
+    /// Its number in the input of the sort.
+    pub column: usize,
+    /// The bits that it has in a row, from the first one on.
+    pub pieces: Vec<Packed>,
+}
+
+impl FirstKey {
+    /// The smallest and the largest first word that a row with this value can have.
+    pub fn first_words(&self, value: Option<i64>) -> (u64, u64) {
+        let (mut word, mut others) = (0, u64::MAX);
+        for piece in &self.pieces {
+            let code = piece.code.encode(value);
+            let shift = piece.shift(0);
+            word |= if shift >= 0 { code << shift } else { code >> -shift };
+            others = others.checked_shr(piece.bits as u32).unwrap_or(0);
+        }
+        (word, word | others)
+    }
 }
 
 /// For a column that can be null, another number says whether there's a value (1) or not (0).
@@ -214,6 +241,14 @@ impl Pipelines {
     pub fn can_end_early(&self) -> bool {
         matches!(&self.kind, Kind::Rows(output) if output.order.is_none() && output.limit.is_some())
     }
+
+    /// If only the best rows of the table matter, the key that decides about them, and how many are needed. Not if
+    /// something can fail, because then all rows have to be looked at.
+    pub fn best_first(&self) -> Option<(&FirstKey, usize)> {
+        let Kind::Rows(output) = &self.kind else { return None };
+        let order = output.order.as_ref().filter(|order| order.keeps_best && !output.pipeline.can_fail())?;
+        Some((order.first.as_ref()?, output.limit?.saturating_add(output.offset)))
+    }
 }
 
 /// Where a value is in a row that can be sorted.
@@ -232,6 +267,17 @@ pub enum Code {
     Distance { from: i64, descending: bool, null: Option<u64> },
     /// Only whether it's null, as 1 or 0. For the rare case that the other one would need 65 bits.
     Null { last: bool },
+}
+
+impl Code {
+    pub fn encode(self, value: Option<i64>) -> u64 {
+        match (self, value) {
+            (Code::Null { last }, value) => (value.is_some() != last) as u64,
+            (Code::Distance { null, .. }, None) => null.expect("only some values can be null"),
+            (Code::Distance { from, descending: false, .. }, Some(value)) => value.wrapping_sub(from) as u64,
+            (Code::Distance { from, descending: true, .. }, Some(value)) => from.wrapping_sub(value) as u64,
+        }
+    }
 }
 
 /// A value that exists during one iteration of a loop, for each of its rows. It may be null.

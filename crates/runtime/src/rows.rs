@@ -15,7 +15,7 @@ use crate::{
 use compiler::{ColumnBatch, GroupState, Order, Output};
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
 };
 
 /// What all threads share.
@@ -25,10 +25,10 @@ pub struct Results<'a> {
     stop: &'a Stop,
     /// How many rows are needed, including those that are skipped.
     needed: usize,
-    /// How many there are, if they aren't sorted.
+    /// How many there are, if they aren't sorted, or if there's no bound for the best ones yet.
     made: AtomicUsize,
-    /// The first word of the best bound that a thread has.
-    bound: AtomicU64,
+    /// The largest first word of these, if they are sorted.
+    largest: AtomicU64,
     /// Whether nothing else has to be looked at once there are enough rows. An error in a group or in a sort
     /// key fails the query even if the limit would remove that row, so if there can be one, it goes on.
     can_stop: bool,
@@ -45,7 +45,7 @@ impl<'a> Results<'a> {
             stop,
             needed: query.limit.map_or(usize::MAX, |limit| limit.saturating_add(query.offset)),
             made: AtomicUsize::new(0),
-            bound: AtomicU64::new(u64::MAX),
+            largest: AtomicU64::new(0),
             can_stop: any_rows || !query.pipeline.can_fail(),
             failed: Mutex::new(None),
         }
@@ -54,6 +54,18 @@ impl<'a> Results<'a> {
     /// The order, if only the best rows are needed.
     fn best(&self) -> Option<&'a Order> {
         self.query.order.as_ref().filter(|order| order.keeps_best)
+    }
+
+    /// Once all threads together have enough rows, others can only be better than the worst of these. That's known
+    /// long before a single thread has enough to find a better bound.
+    fn first_bound(&self, rows: &[i64], width: usize) {
+        let Some(largest) = rows.iter().step_by(width).map(|word| *word as u64).max() else { return };
+        self.largest.fetch_max(largest, Relaxed);
+        // Whoever sees this number also sees the largest word from before.
+        let rows = rows.len() / width;
+        if self.made.fetch_add(rows, AcqRel) + rows >= self.needed {
+            self.stop.tighten(self.largest.load(Relaxed));
+        }
     }
 
     /// Whether any rows are right, as long as there are enough.
@@ -123,7 +135,7 @@ impl<'a> Writer<'a> {
     /// For code that makes at most this many rows.
     pub fn state(&mut self, rows: usize) -> Result<GroupState> {
         self.make_room(rows)?;
-        let best = self.shared.bound.load(Relaxed);
+        let best = self.shared.stop.bound();
         if self.bound.first().is_some_and(|word| best < *word) {
             self.bound.fill(u64::MAX);
             self.bound[0] = best;
@@ -147,10 +159,13 @@ impl<'a> Writer<'a> {
             if before + new >= *needed {
                 self.enough();
             }
-        } else if let Some(order) = self.shared.best()
-            && numbers.len() / self.width >= self.shared.needed.saturating_mul(2)
-        {
-            self.tighten(order);
+        } else if let Some(order) = self.shared.best() {
+            if self.shared.stop.bound() == u64::MAX {
+                self.shared.first_bound(&numbers[numbers.len() - new..], self.width);
+            }
+            if numbers.len() / self.width >= self.shared.needed.saturating_mul(2) {
+                self.tighten(order);
+            }
         }
     }
 
@@ -196,7 +211,7 @@ impl<'a> Writer<'a> {
         let mut bound = sort::key(&numbers[numbers.len() - self.width..], order.key_bits);
         // Rows with the same key aren't better.
         if sort::decrement(&mut bound) {
-            self.shared.bound.fetch_min(bound[0], Relaxed);
+            self.shared.stop.tighten(bound[0]);
             self.bound = bound;
         } else {
             self.enough();

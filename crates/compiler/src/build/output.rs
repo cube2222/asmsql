@@ -68,7 +68,8 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<Packing>, is_check
         // Moving rows around costs more than following pointers if they are large.
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
-        order = Some(Order { words: packing.words, key_bits: packing.key_bits, keeps_best: packing.keeps_best, output });
+        let Packing { words, key_bits, keeps_best, .. } = packing;
+        order = Some(Order { words, key_bits, keeps_best, first: packing.first_key(), output });
     } else {
         (columns, width) = row(steps, ending, column, bounds);
         order = None;

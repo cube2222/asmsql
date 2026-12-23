@@ -1,7 +1,7 @@
 //! How rows are packed into numbers, so that sorting them only means comparing these. See [`Order`].
 
 use super::{Ending, steps::Steps};
-use crate::{Bounds, Code, ExprKind, Field, FieldType, Layout, Packed, SortKey, Step, Type, Value};
+use crate::{Bounds, Code, ExprKind, Field, FieldType, FirstKey, Layout, Packed, SortKey, Step, Type, Value};
 
 /// The bits that a value gets. More than one piece if its number and null don't fit into 64 bits.
 type Pieces = Vec<Packed>;
@@ -46,6 +46,15 @@ impl<'a> Packing<'a> {
         // The number of a float in the order isn't enough to get back which kind of zero or NaN it was.
         let is_same = |key: &SortKey| key.expr.kind == ExprKind::Column(number) && key.expr.ty != Type::Float;
         self.keys.iter().find(|(key, _)| is_same(key)).map(|(_, pieces)| pieces)
+    }
+
+    /// See [`Order::first`](crate::Order::first).
+    pub fn first_key(&self) -> Option<FirstKey> {
+        let (key, pieces) = self.keys.iter().find(|(_, pieces)| pieces.iter().any(|piece| piece.bits > 0))?;
+        match key.expr.kind {
+            ExprKind::Column(column) if key.expr.ty != Type::Float => Some(FirstKey { column, pieces: pieces.clone() }),
+            _ => None,
+        }
     }
 
     /// How many words have bits of keys.

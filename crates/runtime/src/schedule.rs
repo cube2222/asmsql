@@ -13,7 +13,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
 use tokio::{
@@ -52,16 +52,33 @@ impl Cancel {
 }
 
 /// Ends one part of a query early. Either the whole query is cancelled, or this part has done enough, which
-/// isn't an error. Clones belong to the same part.
+/// isn't an error. If it only needs the best rows, it can also skip some of the work before that. Clones belong
+/// to the same part.
 #[derive(Clone)]
 pub struct Stop {
     cancel: Cancel,
     enough: Cancel,
+    /// The first word of the best bound that a thread has, see [`Order`](compiler::Order).
+    bound: Arc<AtomicU64>,
 }
 
 impl Stop {
     pub fn new(cancel: &Cancel) -> Self {
-        Stop { cancel: cancel.clone(), enough: Cancel::new() }
+        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(AtomicU64::new(u64::MAX)) }
+    }
+
+    /// Rows with a larger first word aren't good enough anymore.
+    pub fn tighten(&self, bound: u64) {
+        self.bound.fetch_min(bound, Relaxed);
+    }
+
+    pub fn bound(&self) -> u64 {
+        self.bound.load(Relaxed)
+    }
+
+    /// Whether some rows may still be good enough, given the smallest first word that they can have.
+    pub fn is_needed(&self, least: u64) -> bool {
+        least <= self.bound()
     }
 
     pub fn enough(&self) {
@@ -151,6 +168,8 @@ pub struct Fetch {
     pub ranges: Vec<Range<u64>>,
     /// Readable bytes after each range.
     pub padding: usize,
+    /// The smallest first word that its rows can have if they are sorted, or 0. See [`Stop::is_needed`].
+    pub least: u64,
 }
 
 /// The bytes of a morsel. When it's dropped, its memory goes back to the budget.
@@ -183,6 +202,10 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     let all = async {
         for (morsel, fetch) in morsels {
             let reservation = budget.reserve(fetch.bytes()).await;
+            // The best ones come first, so the others aren't needed either.
+            if !stop.is_needed(fetch.least) {
+                break;
+            }
             let (ready, pool) = (ready.clone(), pool.clone());
             reads.spawn(async move {
                 let fetched = fetch.run(pool, reservation).await.map(|fetched| make(morsel, fetched));
@@ -212,7 +235,7 @@ impl Fetch {
     }
 
     async fn run(self, pool: Arc<BufferPool>, reservation: Reservation) -> Result<Fetched> {
-        let Fetch { file, ranges, padding } = self;
+        let Fetch { file, ranges, padding, .. } = self;
         let mut fetched: Vec<Option<Bytes>> = ranges.iter().map(|range| file.cached(range.clone(), padding)).collect();
         let len = |range: &Range<u64>| (range.end - range.start) as usize;
         let missing = ranges.iter().zip(&fetched).filter(|(_, bytes)| bytes.is_none());

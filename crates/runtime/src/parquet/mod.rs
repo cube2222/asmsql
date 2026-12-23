@@ -1,6 +1,7 @@
 //! Tables in Parquet files.
 
 mod column;
+mod content;
 mod metadata;
 mod runs;
 pub mod thrift;
@@ -11,8 +12,9 @@ use crate::{
     sink::{BATCH, Sink},
     storage::{LocalFile, Storage},
 };
-use column::{ColumnReader, PADDING};
+use column::ColumnReader;
 use compiler::{Condition, PipelineColumn};
+use content::PADDING;
 use metadata::{Metadata, TAIL, footer_len};
 use std::{io, path::Path, sync::Arc};
 

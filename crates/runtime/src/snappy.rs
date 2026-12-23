@@ -2,39 +2,171 @@
 //! `research/20261223-snappy-experiments.md` for how this compares to other implementations.
 
 use crate::{kernels, parquet::thrift::Reader};
-use compiler::{FIRST_CHUNK, SNAPPY_TAIL, Snappy, SnappyState};
-use std::{mem::MaybeUninit, slice::from_raw_parts};
+use compiler::{FIRST_CHUNK, Snappy, SnappyState};
+use std::{mem::MaybeUninit, ops::Range, slice::from_raw_parts};
 
 /// Bytes past the end of the output that may be overwritten.
 pub const SLACK: usize = compiler::SNAPPY_SLACK;
 
-/// Decompresses a page.
+/// The shortest literal that's used in place. Most are either much shorter or nearly 64 KB long.
+const IN_PLACE: usize = 4 << 10;
+
+/// How far back copies can reach, except for those with an offset of 4 bytes. No compressor that we know
+/// of uses those.
+const HISTORY: usize = 64 << 10;
+
+/// Decompresses a whole page.
 ///
 /// # Safety
-/// It must be possible to read 64 bytes after `data`, and to write `len + SLACK` bytes to `out`, where
-/// `len` is the length that the page claims to have. The offsets in it must be valid.
+/// The same as for [`Pieces::new`].
 pub unsafe fn decompress(data: &[u8], out: *mut u8) {
-    let mut reader = Reader::new(data);
+    let mut state = start(data, out);
+    unsafe { run(&mut state, out, |_| false) };
+    assert_eq!(state.output, state.output_end, "corrupt Snappy data");
+}
+
+/// The output of a page, in pieces. Long literals don't have to be copied, and data that can't be
+/// compressed consists of nothing else.
+pub struct Pieces<'a> {
+    page: &'a [u8],
+    /// Where the next piece starts in the page.
+    next: usize,
+    /// How much output came before it.
+    done: usize,
+    /// How far the buffer is filled. The last literals can be missing, and so can earlier ones that no copy
+    /// can reach anymore.
+    state: SnappyState,
+    out: *mut u8,
+}
+
+pub enum Piece<'a> {
+    InPlace(&'a [u8]),
+    /// It comes right after all earlier output, and is valid as long as the buffer isn't used for another
+    /// page.
+    Buffered(&'a [u8]),
+}
+
+impl<'a> Pieces<'a> {
+    /// # Safety
+    /// It must be possible to read 64 bytes after `page`, and to write `len + SLACK` bytes to `out`,
+    /// where `len` is the length that the page claims to have. The offsets in it must be valid.
+    pub unsafe fn new(page: &'a [u8], out: *mut u8) -> Self {
+        let state = start(page, out);
+        Pieces { page, next: offset(page, &state), done: 0, state, out }
+    }
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+
+    fn next(&mut self) -> Option<Piece<'a>> {
+        if self.next == self.page.len() {
+            assert_eq!(self.out.wrapping_add(self.done), self.state.output_end, "corrupt Snappy data");
+            return None;
+        }
+        let rest = &self.page[self.next..];
+        if let Some(literal) = long_literal(rest) {
+            self.next += literal.end;
+            self.done += literal.len();
+            return Some(Piece::InPlace(&rest[literal]));
+        }
+        unsafe {
+            let from = self.out.add(self.done);
+            if has_long_offset(rest) {
+                // It may need output that isn't in the buffer.
+                decompress(self.page, self.out);
+                (self.state.input, self.state.output) = (self.state.input_end, self.state.output_end);
+            } else {
+                self.catch_up();
+                run(&mut self.state, self.out, |rest| long_literal(rest).is_some() || has_long_offset(rest));
+            }
+            let piece = from_raw_parts(from, self.state.output.offset_from_unsigned(from));
+            self.next = offset(self.page, &self.state);
+            self.done += piece.len();
+            Some(Piece::Buffered(piece))
+        }
+    }
+}
+
+impl Pieces<'_> {
+    /// Copies the literals that were used in place to the buffer, as far as copies can refer to them.
+    unsafe fn catch_up(&mut self) {
+        assert!(self.out.wrapping_add(self.done) <= self.state.output_end, "corrupt Snappy data");
+        let needed = self.done.saturating_sub(HISTORY);
+        let mut at = offset(self.page, &self.state);
+        while at < self.next {
+            let bytes = literal(&self.page[at..]);
+            let literal = &self.page[at..][bytes.clone()];
+            unsafe {
+                let skip = needed.saturating_sub(self.state.output.offset_from_unsigned(self.out)).min(literal.len());
+                self.state.output.add(skip).copy_from_nonoverlapping(literal[skip..].as_ptr(), literal.len() - skip);
+                self.state.output = self.state.output.add(literal.len());
+            }
+            at += bytes.end;
+        }
+        self.state.input = self.page[at..].as_ptr();
+        self.state.chunk = FIRST_CHUNK;
+    }
+}
+
+fn start(page: &[u8], output: *mut u8) -> SnappyState {
+    let mut reader = Reader::new(page);
     let len = reader.varint() as usize;
-    let elements = &data[reader.pos..];
-    let input = elements.as_ptr_range();
-    let output_end = out.wrapping_add(len);
-    let mut state = SnappyState { input: input.start, input_end: input.end, output: out, output_end, chunk: FIRST_CHUNK };
-    if elements.len() > SNAPPY_TAIL {
-        // Kernels need some output to start with.
-        while (state.output as usize) < out as usize + 16 {
-            unsafe { element(&mut state, out) };
-        }
-        let kernel = kernels::snappy(choose(elements));
-        let mut tables = MaybeUninit::uninit();
-        while unsafe { kernel(&mut state, tables.as_mut_ptr()) } == 1 {
-            unsafe { element(&mut state, out) };
+    let input = page[reader.pos..].as_ptr_range();
+    SnappyState { input: input.start, input_end: input.end, output, output_end: output.wrapping_add(len), chunk: FIRST_CHUNK }
+}
+
+/// How much of the page is done.
+fn offset(page: &[u8], state: &SnappyState) -> usize {
+    state.input as usize - page.as_ptr() as usize
+}
+
+/// Decompresses until the end, or an element where `stop` returns true for the rest of the page. It's
+/// only asked about those that kernels don't handle.
+unsafe fn run(state: &mut SnappyState, out: *mut u8, stop: impl Fn(&[u8]) -> bool) {
+    let rest = |state: &SnappyState| unsafe { from_raw_parts(state.input, state.input_end.offset_from_unsigned(state.input)) };
+    let kernel = kernels::snappy(choose(rest(state)));
+    let mut tables = MaybeUninit::uninit();
+    unsafe {
+        loop {
+            // Kernels need some output to start with.
+            if state.output >= out.add(16) {
+                kernel(state, tables.as_mut_ptr());
+            }
+            if rest(state).is_empty() || stop(rest(state)) {
+                return;
+            }
+            element(state, out);
         }
     }
-    while state.input < state.input_end {
-        unsafe { element(&mut state, out) };
+}
+
+/// Whether the first element is a copy that can reach back more than 64 KB.
+fn has_long_offset(data: &[u8]) -> bool {
+    data[0] & 3 == 3
+}
+
+/// Where the first element's bytes are, if it's a literal that's worth using in place.
+fn long_literal(data: &[u8]) -> Option<Range<usize>> {
+    // Others don't have their length after the tag.
+    if data[0] & 3 != 0 || data[0] >> 2 < 60 {
+        return None;
     }
-    assert_eq!(state.output, output_end, "corrupt Snappy data");
+    let literal = literal(data);
+    (literal.len() >= IN_PLACE).then_some(literal)
+}
+
+/// Where the bytes of a literal are.
+fn literal(data: &[u8]) -> Range<usize> {
+    let code = (data[0] >> 2) as usize;
+    let extra = code.saturating_sub(59);
+    let len = if extra == 0 { code } else { number(data, extra) } + 1;
+    1 + extra..1 + extra + len
+}
+
+/// The number in the bytes after a tag.
+fn number(data: &[u8], bytes: usize) -> usize {
+    (0..bytes).rev().fold(0, |v, i| v << 8 | data[1 + i] as usize)
 }
 
 /// Decompresses any element, with all checks.
@@ -44,23 +176,20 @@ unsafe fn element(state: &mut SnappyState, start: *mut u8) {
         let data = from_raw_parts(state.input, state.input_end.offset_from_unsigned(state.input));
         let room = state.output_end.offset_from_unsigned(state.output);
         let tag = data[0] as usize;
-        let number = |bytes: usize| (0..bytes).rev().fold(0, |v, i| v << 8 | data[1 + i] as usize);
         let (len, size);
         if tag & 3 == 0 {
-            let extra = (tag >> 2).saturating_sub(59);
-            len = if extra == 0 { tag >> 2 } else { number(extra) } + 1;
-            let literal = &data[1 + extra..][..len];
+            let literal = literal(data);
+            (len, size) = (literal.len(), literal.end);
             assert!(len <= room, "corrupt Snappy data");
             // More of them may follow.
             state.chunk = FIRST_CHUNK;
-            state.output.copy_from_nonoverlapping(literal.as_ptr(), len);
-            size = 1 + extra + len;
+            state.output.copy_from_nonoverlapping(data[literal].as_ptr(), len);
         } else {
             let offset;
             (len, offset, size) = match tag & 3 {
-                1 => ((tag >> 2 & 7) + 4, (tag >> 5) << 8 | number(1), 2),
-                2 => ((tag >> 2) + 1, number(2), 3),
-                _ => ((tag >> 2) + 1, number(4), 5),
+                1 => ((tag >> 2 & 7) + 4, (tag >> 5) << 8 | number(data, 1), 2),
+                2 => ((tag >> 2) + 1, number(data, 2), 3),
+                _ => ((tag >> 2) + 1, number(data, 4), 5),
             };
             let done = state.output.offset_from_unsigned(start);
             assert!(offset > 0 && offset <= done && len <= room, "corrupt Snappy data");
@@ -122,18 +251,65 @@ fn choose(data: &[u8]) -> Snappy {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::ptr::null_mut;
+
+    pub struct Random(pub u64);
+
+    impl Random {
+        pub fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+    }
+
+    /// Memory between two pages that can't be accessed.
+    pub struct Guarded {
+        start: *mut u8,
+        mapped: usize,
+        page: usize,
+    }
+
+    impl Guarded {
+        pub fn new(len: usize) -> Self {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let mapped = len.next_multiple_of(page) + 2 * page;
+            unsafe {
+                let start = libc::mmap(null_mut(), mapped, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+                assert_ne!(start, libc::MAP_FAILED);
+                assert_eq!(libc::mprotect(start.byte_add(page), mapped - 2 * page, libc::PROT_READ | libc::PROT_WRITE), 0);
+                Guarded { start: start.cast(), mapped, page }
+            }
+        }
+
+        /// The first byte after the first guard.
+        pub fn start(&self) -> *mut u8 {
+            self.start.wrapping_add(self.page)
+        }
+
+        /// A copy of the bytes that ends `padding` bytes before the second guard.
+        pub fn at_end(bytes: &[u8], padding: usize) -> (Self, &'static [u8]) {
+            let guarded = Guarded::new(bytes.len() + padding);
+            unsafe {
+                let start = guarded.start.add(guarded.mapped - guarded.page - padding - bytes.len());
+                start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                (guarded, from_raw_parts(start, bytes.len()))
+            }
+        }
+    }
+
+    impl Drop for Guarded {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.start.cast(), self.mapped) };
+        }
+    }
 
     /// Bytes that compress in different ways.
     fn samples(len: usize) -> Vec<Vec<u8>> {
-        let mut state = 1u64;
-        let mut random = move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            state >> 33
-        };
+        let mut state = Random(1);
         let mut numbers = |next: &mut dyn FnMut(u64, u64) -> u64| -> Vec<u8> {
-            (0..len as u64 / 8 + 1).flat_map(|i| next(i, random()).to_le_bytes()).take(len).collect()
+            (0..len as u64 / 8 + 1).flat_map(|i| next(i, state.below(1 << 31) as u64).to_le_bytes()).take(len).collect()
         };
         let mut same_for = 0;
         let mut last = 0;
@@ -152,21 +328,103 @@ mod tests {
                 last
             }),
             // Compresses well, apart from some long stretches.
-            numbers(&mut |i, r| if i / 100 % 7 == 0 { r << 33 ^ r << 11 ^ r } else { i / 5 }),
+            numbers(&mut |i, r| if i / 1000 % 7 == 0 { r << 33 ^ r << 11 ^ r } else { i / 5 }),
             (0..).flat_map(|i: u64| format!("https://example.com/{}/page?id={}", i * i % 91, i * 7919 % 1009).into_bytes()).take(len).collect(),
         ]
+    }
+
+    /// A page with elements that compressors rarely write, and its output.
+    pub fn random_page(random: &mut Random) -> (Vec<u8>, Vec<u8>) {
+        let (mut elements, mut output) = (vec![], vec![]);
+        let literals = 1 + random.below(3);
+        for _ in 0..random.below(60) {
+            if output.is_empty() || random.below(3) < literals {
+                let len = 1 + match random.below(10) {
+                    0..5 => random.below(60),
+                    5 => random.below(1000),
+                    6 => random.below(5000),
+                    _ => 4000 + random.below(80_000),
+                };
+                // The length can take more bytes than it needs.
+                let needed = [60, 1 << 8, 1 << 16].iter().filter(|most| len > **most).count();
+                let bytes = if needed == 0 { 0 } else { needed + random.below(5 - needed) };
+                elements.push(if bytes == 0 { len - 1 } else { 59 + bytes } as u8 * 4);
+                elements.extend(&(len as u32 - 1).to_le_bytes()[..bytes]);
+                let from = output.len();
+                output.extend((0..len).map(|_| random.below(256) as u8));
+                elements.extend(&output[from..]);
+            } else {
+                // Most of them are near.
+                let far = [1, 20, 2000, 70_000, usize::MAX][random.below(5)].min(output.len());
+                let offset = 1 + random.below(far);
+                let mut len = 1 + random.below(64);
+                if offset < 2048 && (4..12).contains(&len) {
+                    elements.extend([(offset >> 8 << 5 | (len - 4) << 2 | 1) as u8, offset as u8]);
+                } else if offset < 1 << 16 && random.below(20) > 0 {
+                    elements.push((len as u8 - 1) << 2 | 2);
+                    elements.extend((offset as u16).to_le_bytes());
+                } else {
+                    len = len.min(60);
+                    elements.push((len as u8 - 1) << 2 | 3);
+                    elements.extend((offset as u32).to_le_bytes());
+                }
+                (0..len).for_each(|_| output.push(output[output.len() - offset]));
+            }
+        }
+        let mut page = vec![];
+        let mut len = output.len();
+        while len >= 0x80 {
+            page.push(len as u8 | 0x80);
+            len >>= 7;
+        }
+        page.push(len as u8);
+        page.extend(elements);
+        (page, output)
+    }
+
+    /// Decompresses a page in both ways. Returns how many bytes were used in place.
+    fn check(page: &[u8], expected: &[u8], name: &str) -> usize {
+        let (_guard, page) = Guarded::at_end(page, 64);
+        let out = Guarded::new(expected.len() + SLACK);
+        unsafe {
+            decompress(page, out.start());
+            assert!(from_raw_parts(out.start(), expected.len()) == expected, "{name}");
+        }
+        let out = Guarded::new(expected.len() + SLACK);
+        let (mut all, mut in_place) = (Vec::<u8>::new(), 0);
+        for piece in unsafe { Pieces::new(page, out.start()) } {
+            match piece {
+                Piece::InPlace(bytes) => {
+                    in_place += bytes.len();
+                    all.extend(bytes);
+                }
+                Piece::Buffered(bytes) => all.extend(bytes),
+            }
+        }
+        assert!(all == expected, "{name}, in pieces");
+        in_place
     }
 
     #[test]
     fn matches_another_implementation() {
         for len in [0, 1, 15, 16, 17, 100, 255, 300, 1000, 5000, 70_000, 1_000_000] {
             for (i, sample) in samples(len).into_iter().enumerate() {
-                let mut data = snap::raw::Encoder::new().compress_vec(&sample).unwrap();
-                data.extend([0xdd; 64]);
-                let mut out = vec![0; len + SLACK];
-                unsafe { decompress(&data[..data.len() - 64], out.as_mut_ptr()) };
-                assert!(out[..len] == sample, "sample {i} with {len} bytes");
+                let page = snap::raw::Encoder::new().compress_vec(&sample).unwrap();
+                let in_place = check(&page, &sample, &format!("sample {i} with {len} bytes"));
+                if i == 1 && len >= 5000 {
+                    assert_eq!(in_place, len);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn random_pages() {
+        let mut random = Random(1);
+        for i in 0..1000 {
+            let (page, output) = random_page(&mut random);
+            assert!(snap::raw::Decoder::new().decompress_vec(&page).unwrap() == output);
+            check(&page, &output, &format!("page {i}"));
         }
     }
 }

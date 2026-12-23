@@ -57,6 +57,21 @@ The catch is that the process crashes if another one shortens the file while it'
 
 The scripts weren't kept. Source of the design: `crates/runtime/src/storage.rs`
 
+## When memory runs out: other engines
+
+For [spilling to disk](../current_status.md#8-spilling-to-disk), which comes last. We gave DuckDB 2.0.1 and DataFusion 56.0.0 300 MB of memory for queries over 20M rows with two columns:
+
+| | DuckDB | DataFusion |
+|---|---|---|
+| Group by 20M distinct keys | Works, 538 MB on disk | Works, about 235 MB on disk |
+| Sort by two columns | Works, 103 MB on disk | Only with `--mem-pool-type fair`, which isn't the default |
+| Hash join with itself | Works, 643 MB on disk | Fails. Works as a sort-merge join, which has to be turned on |
+
+- **DuckDB has a limit by default,** of 80% of the machine's memory. So it spills without any settings.
+- **DataFusion's command line tool has no limit by default,** so it doesn't spill unless it's given one.
+
+The script for this wasn't kept.
+
 ## Loose ideas: decompression as part of the scan
 
 All of these have been tried for Snappy. Only the last one is in the engine now.

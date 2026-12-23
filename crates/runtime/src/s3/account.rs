@@ -178,7 +178,8 @@ aws_secret_access_key = secret
 
     /// An account in an environment that has these files and variables.
     fn account(variables: &[(&str, &str)], options: S3Options) -> Account {
-        let directory = std::env::temp_dir().join(format!("account-test-{}", std::process::id()));
+        let test = std::thread::current().id();
+        let directory = std::env::temp_dir().join(format!("account-test-{}-{test:?}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let file = |name: &str, text: &str| {
             let path = directory.join(name);
@@ -227,18 +228,20 @@ aws_secret_access_key = secret
         assert_eq!(settings(&keys, options), expected(None, "mine", Some("http://mine")));
     }
 
-    /// It would take much longer than the requests themselves.
+    /// Searching takes much longer than a request.
     #[test]
     fn credentials_are_only_searched_once() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            for profile in ["default", "keys"] {
+            for (profile, id) in [("default", None), ("keys", Some("from-file"))] {
                 let account = account(&[("AWS_PROFILE", profile)], S3Options::default());
-                assert!(account.current.lock().await.is_none());
-                let first = account.credential().await.unwrap();
-                let found = account.current.lock().await.clone().expect("it remembers what it found, or that there's nothing");
-                assert_eq!(found.is_some(), profile == "keys");
-                assert_eq!(first.is_some(), found.is_some());
+                let file = account.context.env_var("AWS_SHARED_CREDENTIALS_FILE").unwrap();
+                for _ in 0..2 {
+                    let credential = account.credential().await.unwrap();
+                    assert_eq!(credential.as_ref().map(|c| &c.access_key_id[..]), id);
+                    let others = format!("[{profile}]\naws_access_key_id = other\naws_secret_access_key = other\n");
+                    std::fs::write(&file, others).unwrap();
+                }
             }
         });
     }

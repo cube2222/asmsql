@@ -12,6 +12,8 @@ use std::{
 };
 
 const FILES: usize = 120;
+/// Rows in each of the small files, which are larger than a usual footer this way.
+const ROWS: usize = 10_000;
 
 /// Many small files, and a large one. Its two columns `a` and `v` are far apart, and too large for a
 /// single request.
@@ -20,7 +22,7 @@ static DATA: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
     let path = |name: &str| directory.0.join(name.replace('/', "_"));
     let copy = |rows: String, name: &str| format!("COPY ({rows}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 1000000);\n", path(name).display());
     let mut names: Vec<String> = (0..FILES).map(|i| format!("small/part-{i:03}.parquet")).collect();
-    let small = |i| format!("SELECT (hash(range) % 1000)::INTEGER a, (hash(range, 1) % 1000003)::BIGINT v FROM range({}, {})", i * 200, (i + 1) * 200);
+    let small = |i| format!("SELECT (hash(range) % 1000)::INTEGER a, (hash(range, 1) % 1000003)::BIGINT v FROM range({}, {})", i * ROWS, (i + 1) * ROWS);
     let mut script: String = names.iter().enumerate().map(|(i, name)| copy(small(i), name)).collect();
     let column = |i| format!("(hash(range, {i}) >> 24)::BIGINT");
     let large = format!("SELECT {} a, {} x, {} y, {} v FROM range(600000)", column(1), column(2), column(3), column(4));
@@ -44,7 +46,7 @@ const SMALL: &str = "SELECT a, sum(v), count(*) FROM 's3://bucket/small/*.parque
 const LARGE: &str = "SELECT count(*), sum(v) FROM 's3://bucket/large.parquet' WHERE a > 500000000000";
 
 fn assert_correct(engine: &Engine, sql: &str) {
-    let small = format!("SELECT (hash(range) % 1000)::INTEGER a, (hash(range, 1) % 1000003)::BIGINT v FROM range({})", FILES * 200);
+    let small = format!("SELECT (hash(range) % 1000)::INTEGER a, (hash(range, 1) % 1000003)::BIGINT v FROM range({})", FILES * ROWS);
     let large = "SELECT (hash(range, 1) >> 24)::BIGINT a, (hash(range, 4) >> 24)::BIGINT v FROM range(600000)";
     let views = format!("CREATE VIEW small AS {small};\nCREATE VIEW large AS {large};\n");
     let local = sql.replace("'s3://bucket/small/*.parquet'", "small").replace("'s3://bucket/large.parquet'", "large");
@@ -191,7 +193,7 @@ fn names_and_patterns() {
         ("*/part-0[0-4]*.parquet", 50),
     ] {
         let result = engine.query(&format!("SELECT count(*) FROM 's3://bucket/{pattern}'")).unwrap();
-        assert_eq!(rows(&result), [[Some(200 * files)]], "{pattern}");
+        assert_eq!(rows(&result), [[Some(ROWS as i128 * files)]], "{pattern}");
     }
 }
 
@@ -206,7 +208,7 @@ fn stays_within_the_memory_budget() {
     assert!(most <= memory, "requested {most} bytes at once");
 
     // Not all small files can stay in memory, so some have to be read twice.
-    let (engine, server) = setup_with(100_000);
+    let (engine, server) = setup_with(8 << 20);
     server.answer(|_| Answer::After(Duration::from_millis(1)));
     assert_correct(&engine, SMALL);
     let reads = server.reads.lock().unwrap().len();

@@ -32,7 +32,7 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 | Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
 | Optimizer, which doesn't exist yet | [query optimizer](research/20261223-query-optimizer.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
-| The engine | `crates/`, described [below](#the-first-slice) |
+| The engine | `crates/`, with its [files](#project-layout) and [architecture](#architecture) below |
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
 | Snappy experiments, as they get done | [Snappy experiments](research/20261223-snappy-experiments.md) |
@@ -45,6 +45,55 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 | OctoSQL's source, for reference | `local/octosql` (not checked in) |
 
 The notes mark everything as either a **plan** (agreed, we intend to build it) or a **loose idea** (might try it, no commitment). Keep it that way, and only turn an idea into a plan when Kuba agrees.
+
+## Project layout
+
+The files of each crate are listed roughly in the order in which a query goes through them. Each file starts with a comment that says more. Update this list when files are added, moved or removed.
+
+```
+crates/backend/             ARM64 instructions → machine code. Knows nothing about queries
+  src/inst.rs                 the table that defines every instruction, once
+  src/operand.rs              what instructions operate on: typed registers, numbers, labels
+  src/func.rs                 `Builder` for writing functions with virtual registers: values, variables, blocks
+  src/allocate.rs             register allocation
+  src/encode.rs, jit.rs       to bytes, and into executable memory (`Kernel`)
+  src/interpret.rs            slow interpreter for functions, which also checks memory accesses
+  src/tests/                  random instructions against `clang`, and random programs
+
+crates/compiler/            SQL → functions for the backend
+  src/front_end.rs            SQL → plan. Rejects everything that isn't supported
+  src/plan.rs                 plans, schemas, column types, conditions
+  src/build.rs                plan → pipelines, and how groups are laid out in memory
+  src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
+  src/interpret.rs            slow interpreter for pipelines
+  src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
+  src/generate/batch.rs         loops over batches, with SIMD
+  src/generate/rows.rs          loops over single rows and groups, including hash table lookups
+  src/hash.rs                 the hash function that both of these have to match
+  src/decode.rs, snappy.rs    generate the kernels for Parquet encodings and for Snappy
+  tests/                      random pipelines, encoded data and Snappy pages, compared with simple versions
+
+crates/runtime/             everything around generated code: files, threads, memory
+  src/lib.rs                  `Engine`: tables, options, and running a query
+  src/parquet/                metadata (footers, pages, statistics), row groups, and reading columns in batches
+  src/memory.rs               tables in memory
+  src/storage.rs              where bytes come from. Uses cached files in place
+  src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling
+  src/snappy.rs               decompresses a page with the generated kernels
+  src/kernels.rs              compiles kernels, and keeps the shared ones
+  src/sink.rs                 what a scan passes its batches to: either of the next two
+  src/totals.rs               queries without groups
+  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
+  src/result.rs               the rows of a result
+  tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
+
+crates/cli/                 the `sqlasm` tool
+  benches/engines.rs          the benchmark against DuckDB and DataFusion
+
+poc/                        the prototype, a separate workspace with its own README
+research/                   notes, see the table above
+local/                      data and tools, not checked in
+```
 
 ## What we learned, in short
 

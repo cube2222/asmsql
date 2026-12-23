@@ -56,7 +56,7 @@ At first, `GROUP BY` with many groups took twice as long as on the M4, and led b
 - **Every fresh page has to be set up when it's first used.** With 4 KB pages, a query with 2M groups did that 91,000 times.
 - **Every larger buffer was requested and returned on its own.** The same query asked for memory 4,158 times and gave it back 4,126 times while it ran (`strace`).
 
-**So the engine's programs now change three settings of Linux's allocator when they start:** take memory in regions of at least 64 MB, never treat a large buffer separately, and keep what's freed. On Ubuntu 26.04 (glibc 2.43), it then also uses pages of 2 MB without being asked, so there are 1,500 pages to set up instead of 91,000. macOS doesn't need any of this.
+**So the engine's programs now change two settings of Linux's allocator when they start:** take memory in regions of at least 64 MB, and never treat a large buffer separately. As a side effect, the process keeps nearly all memory that's freed. On Ubuntu 26.04 (glibc 2.43), it then also uses pages of 2 MB without being asked, so there are 1,500 pages to set up instead of 91,000. macOS doesn't need any of this.
 
 Source: `crates/runtime/src/allocator.rs`
 
@@ -69,13 +69,13 @@ Best runs in ms. "Whole process" is for a process that only runs this query, and
 | 20M rows with | Memory from | First query | Whole process | Repeated | Kept |
 |---|---|---|---|---|---|
 | 2M groups | Linux's allocator, by default | 62.7 | 67.2 | 43.7 | 101 MB |
-| | **Linux's allocator, with our settings** | 29.2 | 32.1 | 23.2 | 1,061 MB |
+| | **Linux's allocator, with our settings** | 29.1 | 32.1 | 23.2 | 1,017 MB |
 | | mimalloc 3.7.3 | 44.6 | 48.7 | 23.5 | 1,313 MB |
 | | jemalloc 5.4 | 43.5 | - | 42.0 | 77 MB |
 | | jemalloc 5.4, large pages | 33.7 | - | 33.0 | 114 MB |
 | | Own pool | 33.6 | 36.7 | 23.5 | 947 MB |
 | 8.6M groups | Linux's allocator, by default | 99.4 | 104.5 | 90.7 | 202 MB |
-| | **Linux's allocator, with our settings** | 58.8 | 63.5 | 46.0 | 2,125 MB |
+| | **Linux's allocator, with our settings** | 58.4 | 62.7 | 45.8 | 2,123 MB |
 | | mimalloc 3.7.3 | 87.4 | 94.0 | 46.3 | 2,337 MB |
 | | jemalloc 5.4 | 86.0 | - | 85.1 | 100 MB |
 | | jemalloc 5.4, large pages | 71.6 | - | 68.6 | 154 MB |
@@ -89,22 +89,24 @@ Best runs in ms. "Whole process" is for a process that only runs this query, and
 
 ### What each setting does
 
-Kuba asked how much of this comes from large pages, and how much from keeping memory. Best runs in ms, for 2M groups / 8.6M groups / ClickBench by two keys:
+Kuba asked how much of this comes from large pages, and how much from keeping memory. At first, there was a third setting, to keep what's freed (`M_TRIM_THRESHOLD`). Best runs in ms, for 2M groups / 8.6M groups / ClickBench by two keys:
 
 | | Whole process, one query | Repeated |
 |---|---|---|
 | Default | 65 / 106 / 56 | 47 / 102 / 32 |
 | All three settings, but large pages turned off in Linux | 54 / 108 / 57 | 25 / 48 / 26 |
 | All three settings | 32 / 63 / 34 | 23 / 46 / 26 |
-| Without the setting to keep what's freed | 32 / 63 / 34 | 23 / 46 / 26 |
+| **Without the one to keep what's freed, as it is now** | 32 / 63 / 34 | 23 / 46 / 26 |
 | Only regions of 64 MB | 36 / 86 / 39 | 27 / 79 / 29 |
 | Only no separate buffers | 53 / 105 / 55 | 45 / 93 / 28 |
 | Only keeping what's freed | 67 / 137 / 56 | 58 / 129 / 34 |
 
 - **The first query gets faster because of large pages.** Without them, the settings gain little or nothing there.
 - **Repeated queries get faster because memory is kept.** Large pages add at most 7%.
-- **The setting to keep what's freed has no effect.** With the other two, the process keeps the same amount without it (1,017 instead of 1,061 MB with 2M groups, 2,123 instead of 2,126 MB with 8.6M). On its own, it makes things slower.
-- **So these settings can't be used to get large pages, but still give memory back.** Only jemalloc did that here, and it was slower when queries were repeated (see above).
+- **The setting to keep what's freed had no effect, so it's gone.** With the other two, the process keeps the same amount without it (1,017 instead of 1,061 MB with 2M groups, 2,123 instead of 2,126 MB with 8.6M). On its own, it makes things slower.
+- **So these settings can't be used to get large pages, but still give memory back.** Only jemalloc did that here.
+
+**Loose idea, from Kuba.** If we ever need to give memory back, for example in a program that runs for a long time, jemalloc with large pages is one possibility to evaluate. The downside is that repeated queries are then no faster than the first one: 33 instead of 23 ms with 2M groups. On the M4, jemalloc made grouping up to twice as slow, so it would only be for Linux.
 
 ### How much memory it takes
 

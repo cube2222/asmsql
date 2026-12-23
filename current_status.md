@@ -107,7 +107,7 @@ local/                      data and tools, not checked in
 - **Emitting assembly isn't a runtime win by itself.** Umbra's direct backends mainly gained compile time, and in the FNV project, better instructions alone gained nothing. Its 7.4x came from removing dependencies and interleaving work, with exotic instructions on top.
 - **That works where code waits on its own results, not on memory.** It worked for Snappy, but our simple filter can't gain this way.
 - **Data that Snappy couldn't compress doesn't have to be copied.** Kernels read it right where it is in the file. Decompressing in cache-sized pieces, on the other hand, gained nothing. ([Details](research/20261223-snappy-experiments.md#2-using-uncompressed-stretches-in-place))
-- **On Linux, getting memory from the system is slow.** It took half of the time of a `GROUP BY` with many groups, until we changed three settings of its allocator. ([Details](research/20261223-graviton-results.md#getting-memory-took-half-of-the-time-for-grouping))
+- **On Linux, getting memory from the system is slow.** It took half of the time of a `GROUP BY` with many groups, until we changed two settings of its allocator. ([Details](research/20261223-graviton-results.md#getting-memory-took-half-of-the-time-for-grouping))
 - **`GROUP BY` with many groups is our biggest lead,** at about 5x over both engines, and up to 5.6x on the M4. No strategy wins everywhere, but choosing at runtime works. ([Details](research/20261223-grouping-results.md#what-made-it-faster))
 - **Branches that the CPU can't predict cost more than extra instructions,** also in the Rust code around kernels, and memory that doesn't fit in the cache costs more than extra copies.
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
@@ -302,7 +302,7 @@ Kuba agreed to all of these:
 
 ## Loose ideas
 
-Kuba likes these and is happy for us to try them, but there's no commitment to build them, and none has been tried:
+Kuba likes these and is happy for us to try them, but there's no commitment to build them, and hardly any has been tried:
 
 - a decompressor of our own for zstd
 - applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to more kernels than Snappy
@@ -310,6 +310,7 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - having agents search for the best kernels offline
 - specializing code for a file's statistics, beyond what `GROUP BY` does with them
 - the "ticket" design for shared `GROUP BY` tables
+- jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261223-graviton-results.md#what-each-setting-does) (Kuba's idea, the only one here that we measured already)
 
 ## Planned for later
 
@@ -349,7 +350,7 @@ cargo bench -p cli -- all        # everything, several minutes
 
 - **Where:** profile `go-performance-testing`, region `eu-north-1` (Kuba, 2026-12-23). The organization blocks the profile in the other regions we tried. Kuba picked `m9g.2xlarge`, because there's no `r9gd` there.
 - **Inventory:** `local/aws_resources.md` lists everything we have in AWS. Add a resource as `creating` before creating it, mark it as `removing` before deleting it, and only remove it from the list once it's really gone. (Kuba, 2026-12-23)
-- **Pause it when it isn't needed, instead of deleting it** (Kuba, 2026-12-23), with `local/aws/stop.sh`. `local/aws/start.sh` starts it again, with all data and tools still there. A pause is recorded as `stopped`.
+- **Pause it when it isn't needed, instead of deleting it** (Kuba, 2026-12-23), with `local/aws/stop.sh`. `local/aws/start.sh` starts it again, with all data and tools still there. It also loads the data into memory, because a benchmark right after starting was up to 30% slower without that. A pause is recorded as `stopped`.
 - **Other scripts:** `local/aws/sync.sh` copies the code there, and `ssh -F local/aws/ssh_config graviton` connects. `create.sh` and `remove.sh` create and delete everything. SSH keys stay in `local/`, which isn't checked in.
 
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.

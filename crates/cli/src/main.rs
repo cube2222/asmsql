@@ -4,7 +4,7 @@
 //! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
 //! ```
 
-use runtime::{Engine, Options, QueryResult, keep_freed_memory};
+use runtime::{Engine, Options, QueryResult, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
@@ -17,7 +17,7 @@ Tables are paths of Parquet files, such as 'hits.parquet' or 'hits_*.parquet'.
 Groups may take half of the machine's memory, unless there's another limit.";
 
 fn main() -> ExitCode {
-    keep_freed_memory();
+    use_large_regions();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
     let mut options = Options::default();

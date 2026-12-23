@@ -12,7 +12,7 @@ mod snappy;
 mod storage;
 mod totals;
 
-pub use allocator::keep_freed_memory;
+pub use allocator::use_large_regions;
 pub use compiler::{Column, ColumnType, Schema};
 pub use groups::{GroupOptions, Strategy};
 pub use kernels::Compiled;

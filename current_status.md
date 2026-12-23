@@ -527,6 +527,8 @@ cargo bench -p cli -- all        # everything, several minutes
 S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
 ```
 
+**Later: larger benchmarks.** Nearly all of our queries take a few milliseconds. [Times grow evenly](research/20261223-graviton-results.md#with-25-times-as-many-rows) up to 500M rows, but Kuba suggested adding queries over something larger and different, such as the New York taxi dataset. (Kuba, 2026-12-24)
+
 **Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them when a slice or an experiment is finished.
 
 **Linux and Graviton5.** Copy the repository to an Ubuntu machine on ARM64, without `local/` and `target/`, and run `./scripts/linux_setup.sh` in it. After that, the same commands work. We have such a machine for a full benchmark now and then:

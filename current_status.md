@@ -64,7 +64,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 **Design:**
 
 - **A type says what a number means, and separately, how it's stored.** Generated code still only sees 32 and 64-bit integers. A date is a number of days, and a decimal is its value without the point. Decimals can have up to 18 digits, and columns with more can't be read yet.
-- **Arithmetic means `+`, `-`, `*` and negation.** In DuckDB, `/` returns a float even for integers, so it comes with floats.
+- **Arithmetic means `+`, `-`, `*` and negation.** Whether `5 / 2` is 2.5, as in DuckDB, or 2, as in DataFusion, is still open. The former needs floats.
 - **A plan is a chain:** scan → filter → aggregate → filter → sort → limit → project. Each part has typed expressions over the columns of the one before.
 - **One pipeline makes the results.** Queries without groups go through the same code as a single group. So `avg`, `HAVING` and expressions over aggregates only exist once.
 - **Sort keys become plain unsigned numbers** that are compared from left to right, whatever their type, direction, and where nulls go. So the code that sorts doesn't know about any of that.
@@ -159,6 +159,7 @@ Columns with floats, and spilling to disk.
 | Code emission, IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |
 | Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
 | Optimizer, which doesn't exist yet | [query optimizer](research/20261223-query-optimizer.md) |
+| How DuckDB and DataFusion behave, and what we do | [SQL semantics](research/20261223-sql-semantics.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
 | The engine | `crates/`, with its [files](#project-layout) and [architecture](#architecture) below |
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |

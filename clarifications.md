@@ -58,4 +58,5 @@ This file is written by Agents based on decisions made in conversations. Only de
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins.
 - Performance is compared with the latest versions of both DuckDB and DataFusion.
 - In-memory sources are used to benchmark operators without IO or decoding.
-- End-to-end tests check results for equivalence with other engines, starting with DuckDB.
+- Where SQL leaves room, we check what both DuckDB and DataFusion do. If they agree, that's a good reason to do the same. If they don't, we pick the more reasonable one, or something of our own. The [note on semantics](research/20261223-sql-semantics.md) lists what we found and chose.
+- End-to-end tests check results for equivalence with other engines, starting with DuckDB. Where we chose to behave differently, the tests say so.

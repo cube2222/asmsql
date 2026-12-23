@@ -213,14 +213,7 @@ Within a loop, a step whose rows all fail skips straight to the next step.
 
 **Plan, built.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. The engine has the two for many groups from the list above: pre-aggregation in a small table per thread, and switching to partitioning rows directly. How that works and what we learned is in the [grouping results](20261223-grouping-results.md). The other strategies stay loose ideas. A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes.
 
-**Facts: overflowing sums.** Other engines disagree on `sum` over 64-bit integers when the result doesn't fit. We tried adding 1 to the largest one:
-
-- **DuckDB 2.0.1** always returns a 128-bit integer (`HUGEINT`), so the result is right. A plain `+` on 64-bit integers fails with an error instead.
-- **DataFusion 56.0.0** returns a 64-bit integer that silently wraps around to a negative number. So does its plain `+`.
-
-Both do the same with `+` on 32-bit integers.
-
-**Facts: averages.** In DuckDB 2.0.1, `avg` returns a 64-bit float for integers and decimals. In DataFusion 56.0.0, the average of a decimal is a decimal with four more digits after the point. For ClickBench's `UserID`, the sum over our 10 files is about 2.5 * 10^25, which is far too large for 64 bits.
+**Overflowing sums and averages** work differently in other engines. The [note on semantics](20261223-sql-semantics.md) has the details.
 
 **Facts from papers** (Kuba suggested looking at HyPer's approach to merging):
 

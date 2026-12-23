@@ -143,6 +143,22 @@ fn delayed_and_reordered() {
 }
 
 #[test]
+fn only_used_columns_are_read() {
+    let (engine, slow) = setup(Duration::ZERO, Fails::Never, 1 << 30);
+    let read = |sql: &str| {
+        let before = slow.0.finished.load(SeqCst);
+        engine.query(sql).unwrap();
+        slow.0.finished.load(SeqCst) - before
+    };
+    let column = ROWS.div_ceil(2048);
+    assert_eq!(read("SELECT sum(v), count(*) FROM t"), column);
+    assert_eq!(read("SELECT count(*) FROM t WHERE a < 500"), column);
+    assert_eq!(read("SELECT sum(a), count(*) FROM t WHERE a < 500"), column);
+    assert_eq!(read(QUERY), 2 * column);
+    assert_eq!(read("SELECT count(*) FROM t"), 0);
+}
+
+#[test]
 fn stays_within_the_memory_budget() {
     let (engine, slow) = setup(Duration::from_millis(5), Fails::Never, LITTLE_MEMORY);
     slow.0.most.store(0, SeqCst);

@@ -25,6 +25,7 @@ It's within 10% of the hand-written prototype, and 1.5 to 2.7x faster than the b
 | Operators, mostly loose ideas | [operators architecture](research/20261223-operators-architecture.md) |
 | Code emission, IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |
 | Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
+| Optimizer, which doesn't exist yet | [query optimizer](research/20261223-query-optimizer.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
 | The engine | `crates/`, described [below](#the-first-slice) |
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
@@ -159,6 +160,7 @@ Beyond what's in `clarifications.md`:
 
 - Emitting ARM64 directly should let us use more exotic instructions and better low-level optimizations than a compiler could, as in the FNV project.
 - OctoSQL often pushed predicates down into data sources such as PostgreSQL, and Kuba likes the same idea for Parquet (filtering on dictionary codes, skipping values).
+- The eventual optimizer must correctly remove unused fields from scans. Simple queries already only read the columns they use.
 - It's worth thinking about how `LIMIT` stops the operators below it. The operators note has some ideas.
 - HyPer's papers are worth reading on merging aggregates between threads. That turned out well.
 

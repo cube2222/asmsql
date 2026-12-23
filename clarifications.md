@@ -31,6 +31,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 - Generated code is synchronous and never waits. Rust handles scheduling and IO around it.
 - Tokio does the IO, and separate threads of our own do the CPU work.
+- Scans only read the fields that a query uses. The eventual optimizer has to make sure of that for all queries, not only simple ones.
 - Anything that has to wait mid-query, such as a lookup in an external database, splits the pipeline.
 
 ## Parquet

@@ -89,7 +89,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 ### 2. Strings
 
 - **Everywhere:** as results, in filters including `LIKE`, as keys in `GROUP BY`, in `min` and `max`, and for sorting.
-- **All of Parquet's usual encodings for them:** plain, dictionary and delta-length.
+- **All of Parquet's usual encodings for them:** plain, dictionary, delta-length, and [`DELTA_BYTE_ARRAY`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet), which Java's library uses. With the last one, strings have to be put together in a buffer, and can't be used in the page.
 - **Hash tables with keys of any length.** Joins will need these too, which is why strings come first.
 
 **Goals:** 30 ClickBench queries run. The two string queries of the [prototype](research/20261223-prototype-results.md#against-duckdb-and-datafusion) are within 10% of it. Also measured on strings that aren't from ClickBench, and with nulls.
@@ -155,7 +155,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 ### Not in any step yet
 
-Columns with floats, and spilling to disk.
+Columns with floats, and spilling to disk. Floats also need the encoding [`BYTE_STREAM_SPLIT`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet).
 
 ## Where to find things
 

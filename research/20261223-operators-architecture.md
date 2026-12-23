@@ -24,13 +24,25 @@ Sources: [ClickBench README](https://github.com/ClickHouse/ClickBench/blob/main/
 **Design.** A query is split into pipelines, and generated code runs a whole pipeline over one piece of input at a time. There are three sizes:
 
 - **Morsel:** what a thread claims. Roughly 100K rows, or a Parquet row group.
-- **Batch:** about 1-2K rows, so that its columns fit in L1.
+- **Batch:** about 1-2K rows by default, so that its columns fit in L1. See below for choosing it per pipeline.
 - **Step:** rows per loop iteration. Chosen per loop at compile time: start from the lane count of the narrowest hot column, and reduce it if the loop would run out of vector registers.
 
 A pipeline is one loop by default, keeping values in registers. We split it, with a small buffer in between, where one loop would waste work:
 
 - after a selective filter, so later SIMD work runs on dense data
 - before probing a large hash table, so that cache misses overlap
+
+Each size has its own tradeoff:
+
+| Size | Costs when bigger | Costs when smaller |
+|---|---|---|
+| Step | Registers: 16 `i64` rows take 8 of the 32 vector registers per column | Less parallelism, more loop overhead per row |
+| Batch | Cache space for the buffers at each split | More loop startups, fewer overlapping cache misses |
+| Morsel | Uneven finish across threads, slower reaction to `LIMIT` | More scheduling overhead |
+
+Buffers are only needed where a pipeline is split, and each thread can reuse its own. Their size is the batch's row count times the width of the columns still needed after the split. For example, 8 columns of 8 bytes take 64 KB at 1K rows and 128 KB at 2K. Across 10 threads that is little memory, so the limit is cache, not allocation.
+
+Batch size could therefore be chosen per pipeline at compile time: take a cache budget and divide it by the row width at the widest split. A narrow integer pipeline might get 4K rows and a wide one 512. Passing strings as references into the page keeps rows narrow, but the page must stay in memory while they are in use.
 
 Generated code never waits for IO. IO tasks fill a bounded buffer, and CPU threads take ready morsels from it.
 
@@ -42,6 +54,8 @@ Generated code never waits for IO. IO tasks fill a bounded buffer, and CPU threa
 
 These were measured on x86 servers, not on Apple Silicon.
 
+This M4 has 128 KB of L1 data cache per performance core and 64 KB per efficiency core (from `sysctl hw.perflevel0.l1dcachesize` and `hw.perflevel1.l1dcachesize`).
+
 ## Parquet scan
 
 ### Who does what
@@ -52,6 +66,8 @@ These were measured on x86 servers, not on Apple Silicon.
 - **Generated code:** everything that touches values, meaning definition levels, run-length and bit-packed data, dictionary codes, plain values and the delta encodings.
 
 A single fused loop over all columns is often impossible, because columns can differ in encoding, bit width and page boundaries. So the unit is a **kernel per column**, specialized to encoding, bit width, type, nullability *and what the query does with the column*. Kernels are generated when first needed and cached. Later kernels only decode surviving rows, where the encoding allows it.
+
+Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress page by page and reuse the buffers, never a whole column chunk at once.
 
 **Facts.**
 
@@ -100,7 +116,7 @@ More on the ClickBench files:
 - **Dictionary codes cover 96% of values, but plain data is 92-95% of the uncompressed data page bytes.** Almost all of that is `URL`, `Title`, `Referer` and `OriginalURL`. Dictionary tricks therefore help most columns, but not the biggest ones.
 - **Dictionaries can be large.** `UserID` has up to 124K entries for 385K rows, while `RegionID` has 347-1,582.
 - **Bit width never changed within a column chunk** in any of the 630 chunks, although the format allows it.
-- **Pages can be huge.** Most column chunks are a single page, up to 549K rows. In every row group at least 90 of 105 columns share the same page boundaries.
+- **Pages can be huge.** Most column chunks are a single page, up to 549K rows. `Title` in one row group is 97 MB uncompressed over 85 pages, about 1.1 MB each. In every row group at least 90 of 105 columns share the same page boundaries.
 - **All columns are nullable, but there isn't a single null.**
 - All data pages are V1 and Snappy-compressed.
 

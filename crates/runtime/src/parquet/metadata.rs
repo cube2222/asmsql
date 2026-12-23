@@ -516,6 +516,23 @@ mod tests {
         assert_eq!(ty(INT32, Some(13), none, None), Err("whose type can't be read yet"));
     }
 
+    /// DuckDB and DataFusion also trust the older fields for bytes, but writers didn't agree on how to
+    /// compare them.
+    #[test]
+    fn older_bounds_are_only_for_integers() {
+        // The largest value, which is 1, and the smallest one, -2, in the older or newer fields.
+        let bounds = |first_field: u8, ty, [max, min]: [[u8; 4]; 2]| {
+            let bytes = [&[first_field << 4 | 8, 4][..], &max, &[0x18, 4], &min, &[0]].concat();
+            let Statistics { min, max, .. } = Statistics::parse(&mut Reader::new(&bytes), ty);
+            (min, max)
+        };
+        let (integers, decimals) = ([1i32, -2].map(i32::to_le_bytes), [1i32, -2].map(i32::to_be_bytes));
+        assert_eq!(bounds(1, INT32, integers), (Some(-2), Some(1)));
+        assert_eq!(bounds(5, INT32, integers), (Some(-2), Some(1)));
+        assert_eq!(bounds(1, FIXED_LEN_BYTE_ARRAY, decimals), (None, None));
+        assert_eq!(bounds(5, FIXED_LEN_BYTE_ARRAY, decimals), (Some(-2), Some(1)));
+    }
+
     #[test]
     fn unsigned_integers() {
         // The bits, and whether it's signed, in the field for integers.

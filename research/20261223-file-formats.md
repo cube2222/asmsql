@@ -148,6 +148,23 @@ A first baseline, from before the prototype. One filter plus a 6-group aggregati
 
 So for JSON and CSV, about 95% of the time is reading the file. DuckDB gets through JSON at about 3.4 GB/s here. The scripts for this weren't kept.
 
+### Column types
+
+Both DuckDB and DataFusion find out the columns and their types from the first rows. OctoSQL uses the first 100, and combines all types that it sees for a field. DataFusion's sample ends somewhere between 500 and 1,500 rows, and DuckDB's between 1,500 and 30,000. DuckDB has the option `sample_size` for this.
+
+We put a single unusual row into a file with 40,000 rows of integers, inside of the sample and after it:
+
+| | DuckDB 2.0.1 | DataFusion 56.0.0 |
+|---|---|---|
+| Text, in the sample | Column becomes `JSON` | Fails |
+| Text, after it | Fails | Fails |
+| `1.7`, in the sample | Column becomes `DOUBLE` | Column becomes `Float64` |
+| **`1.7`, after it** | **Becomes 2, without an error** | **Becomes 1, without an error** |
+| New field, in the sample | Exists, and is null elsewhere | The same |
+| New field, after it | "Not found" if a query uses it | The same |
+
+Sources: `datasources/json/impl.go` in [OctoSQL](https://github.com/cube2222/octosql), and a test on 2026-12-24 whose script wasn't kept
+
 ### OctoSQL's JSON reader
 
 - One goroutine splits the file into lines and copies each one. Batches of 64 lines go to a pool with one parser per core, and a single goroutine then puts the results back in order and passes them on.
@@ -161,3 +178,4 @@ Source: `datasources/json/execution.go` and `workers.go` in [OctoSQL](https://gi
 
 - What do Parquet files from Spark, Arrow and pandas look like in terms of encodings, page sizes and nulls?
 - How does zstd compare to Snappy on the M4?
+- What should happen with rows in JSON and CSV files that don't fit the types from the sample?

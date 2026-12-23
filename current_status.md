@@ -102,7 +102,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **Generated code does the parsing,** as [idea.md](idea.md) asks for, and only converts fields that a query uses.
 - **One large file is split between all threads.** In OctoSQL, splitting lines ran on a single core.
-- **Column types** have to be found out from the data.
+- **Column names and types come from a sample,** such as the first 1,000 rows, and the number can be changed. This happens while planning, because generated code depends on them. (Kuba, 2026-12-24) What to do with later rows that don't fit is [still open](research/20261223-file-formats.md#column-types).
 
 **Goals:** the same queries as on Parquet give the same results. In DuckDB, about 95% of the time of a simple query goes to [reading such files](research/20261223-file-formats.md#json-and-csv), so that's what has to be faster.
 
@@ -135,7 +135,14 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **It's behind a flag, and off by default.** (Kuba, 2026-12-23) Spilling makes a query much slower, machines can have a lot of memory these days, and needing more should be rare. Without the flag, the query fails, and the error mentions the flag and the limit.
 - **Queries that fit in memory run the same code as before.** Whether to spill is only decided when the limit is reached.
 
-**Goals:** with the flag, queries that need several times the memory limit work, and get slower gradually, not suddenly. Queries that fit in memory don't get slower at all. Kuba put this last on 2026-12-23. How [other engines](research/20261223-execution-and-io.md#when-memory-runs-out-other-engines) do it is in the notes.
+**Goals:** with the flag, queries that need several times the memory limit work, and get slower gradually, not suddenly. Queries that fit in memory don't get slower at all. How [other engines](research/20261223-execution-and-io.md#when-memory-runs-out-other-engines) do it is in the notes.
+
+### 9. Profiling against DuckDB and DataFusion
+
+- **Find out where the time goes** in two or three queries, in all three engines. (Kuba, 2026-12-24)
+- **Why:** we're often 2 to 7x faster, and Kuba wondered how so much could be left to gain. We have explanations, but never measured the other two from the inside.
+
+**Goals:** know which part of the lead comes from what, whether the comparison is fair, and what may not carry over to other queries.
 
 ## Where to find things
 

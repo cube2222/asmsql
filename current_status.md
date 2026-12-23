@@ -4,7 +4,7 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 
 ## Where we are
 
-**There is no engine yet.** So far we have an idea, some decisions, research notes, and a hand-written prototype that shows how fast generated code could be. No SQL parsing, planning, IR or code generation exists.
+**There is no engine yet.** So far we have an idea, some decisions, research notes, and a hand-written prototype that shows how fast generated code could be. No SQL parsing, planning, IR or code generation exists. `poc/` also has an interpreter for pipelines described as lists of loops, which tests that part of the plan.
 
 The prototype ([poc/](poc/README.md)) has a few queries written by hand in Rust and NEON: an integer filter with aggregates, integer `GROUP BY` with several strategies, and two ClickBench string queries. They run from memory and from Parquet, and are tested against DuckDB. It was 1.4 to 4.9x faster than the better of DuckDB 2.0.1 and DataFusion 56 on every query, but without overflow checks, nulls or spilling.
 
@@ -31,7 +31,8 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 ## What we learned, in short
 
 - **Reading files is a big part of the work.** For JSON and CSV it was about 95% of DuckDB's time in a simple query. For Snappy-compressed plain Parquet, most of our prototype's time is decompression, which JIT doesn't help with.
-- **Generating machine code directly mostly buys compile time.** Runtime wins have to come from SIMD, data layout and better algorithms.
+- **Emitting assembly isn't a runtime win by itself.** Umbra's direct backends mainly gained compile time, and in the FNV project, better instructions alone gained nothing. Its 7.4x came from removing dependencies and interleaving work, with exotic instructions on top.
+- **That works where code waits on its own results, not on memory.** Snappy fits, our simple filter doesn't.
 - **High-cardinality `GROUP BY` was our biggest lead,** at 4-5x over both engines. No strategy wins everywhere, but choosing at runtime works.
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
@@ -56,7 +57,7 @@ Not discussed yet:
 
 - which SQL parser to use, or whether to write one
 - how the code is organized into crates
-- whether to port parts of the compiler from the FNV project (see [lessons](research/20261223-fast-fnv-lessons.md))
+- whether to port parts of the compiler from the FNV project, which Claude recommends. It already has an IR with virtual registers, an interpreter, spilling and M4 latencies (see [lessons](research/20261223-fast-fnv-lessons.md))
 
 ## Loose ideas
 

@@ -1,6 +1,6 @@
 # Compiling queries to machine code
 
-What we learned from papers about generating code for queries, what we plan for our own compiler, and some looser ideas. None of it is built yet.
+What we learned from papers about generating code for queries, what we plan for our own compiler, and some looser ideas. None of it is built yet, except for an interpreter that tests one part of the plan.
 
 **How to read this:** the *Plan* section is what we agreed to build. The *Loose ideas* section is things we might try, with no commitment. Decisions are in [clarifications.md](../clarifications.md).
 
@@ -131,7 +131,8 @@ A pipeline's code can be swapped between morsels. Nothing uses this at first, bu
 Kuba likes these, but there's no commitment to build them, and none has been tried. They rely on variants being cheap to generate, and on agents having plenty of time to search and test.
 
 - **Race variants instead of estimating.** Raw files rarely have good statistics. Compile two or three versions (mask or compact, different predicate orders), try each on a few real morsels, and keep the fastest. The adaptive `GROUP BY` in the prototype is a simple case of this.
-- **Search for the best kernels offline.** For small, hot pieces like bit unpacking and hashing, agents try many instruction sequences on the M4, check that they are correct, and keep the winners as templates. Compiling a query stays fast, because the search is already done.
+- **Search for the best kernels offline.** For small, hot pieces like bit unpacking and hashing, agents try many instruction sequences on the M4, check that they are correct, and keep the winners as templates. Compiling a query stays fast, because the search is already done. A tuner like this gave Kuba's [FNV project](20261223-fast-fnv-lessons.md) its last 12%.
+- **Interleave several stages in one loop,** so that the CPU always has independent work. This was a big part of the FNV project's speedup, and needs loop bodies without branches, which ours mostly are. It only helps loops limited by dependencies, not by memory.
 - **Specialize for the file, not just the query.** If min/max statistics prove that a sum can't overflow, leave out the checks. If keys span a small range, skip hashing.
 - **Compile a probe pipeline after its build side has finished,** when the hash table's size is known.
 

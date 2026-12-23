@@ -138,6 +138,8 @@ They can apply at several levels: file, row group, page, dictionary, then row.
 - **Most survive:** keep the mask and compute on all lanes.
 - **Few survive:** compact into dense buffers or row indexes and continue in a new loop. NEON has no compress instruction, so this needs table lookups or a scalar path.
 
+Within a loop, a step whose rows all fail skips straight to the next step.
+
 **Loose ideas.** If no row in a batch survives, skip decoding the remaining columns.
 
 With several predicates, first run the ones that drop the most rows per unit of cost. Estimates for raw files are often poor, so workers could measure this and reorder between morsels. With a kernel per column, that mostly means calling them in a different order. Only predicates that can't raise errors are safe to reorder: swapping `x <> 0 AND 10 / x > 2` could make a working query fail.
@@ -169,6 +171,8 @@ With several predicates, first run the ones that drop the most rows per unit of 
 
 **Plan.** Build and probe are separate pipelines. For tables too large for the L2 cache, the probe runs in stages over a batch: hash, prefetch, compare keys, then fetch the payload. Otherwise it stays fused with the rest of its pipeline.
 
+If a row can have several matches, the probe goes in rounds. Each round follows every chain by one entry, so it never produces more than a batch. The steps after the join run in the same round. This worked in the [loop experiment](20261223-compiling-queries.md#lists-of-loops), which only checked correctness, not speed.
+
 **Loose ideas.** One way to decide between the two is to compile the probe pipeline only after the build finishes, when the table's exact size is known.
 
 A finished build could also publish a runtime predicate to the probe-side scan.
@@ -185,7 +189,7 @@ This doesn't help when ordering by an aggregate such as `COUNT(*)`, because its 
 
 Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 
-**Loose ideas.** Stopping early uses the general [cancel signal](20261223-execution-and-io.md#plan), which is planned. The rest is open. Each `LIMIT` has a shared row counter and a "done" flag. Workers reserve output rows from the counter and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is cancelled.
+**Loose ideas.** Stopping early uses the general [cancel signal](20261223-execution-and-io.md#plan), which is planned. The rest is open. Each `LIMIT` has a shared row counter and a "done" flag. Workers claim output rows from the counter once per batch, after filtering, and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is cancelled.
 
 - **Start small.** `LIMIT 10` shouldn't fetch ten row groups from S3, so morsel size and prefetching ramp up.
 - **Scope.** Only pipelines feeding that `LIMIT` stop. A hash join still has to finish its build side before probing.

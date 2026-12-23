@@ -112,6 +112,22 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 - for a rare `LIKE '%x%'`, search the page buffer as one block (only 8% faster than per-value search in the prototype, so not a priority). A page without matches is skipped without walking its lengths. Otherwise walk them to map matches to rows, rejecting any match that isn't fully inside one value. Per-value search is better when matches are common or few rows are left to check, so we'd need both
 - keep references into the page buffer instead of copying, and copy only what outlives it, such as new group keys
 
+### Regular expressions
+
+**Plan.** They become machine code, like [all functions in queries](../clarifications.md#code-generation).
+
+**Loose ideas.** The cache for dynamic patterns is from Kuba.
+
+- **Static patterns,** which are constants in the query, are compiled along with the pipeline and inlined into its loop. Nearly all real queries only have these.
+- **Dynamic patterns,** from a column or an expression, become separate kernels. Each one is generated when it's first seen, and kept in a cache with a maximum size. Decode kernels already work like this.
+- **Looking them up happens before the loop,** once per batch, because generated code never compiles or allocates. If a pattern is missing, Rust compiles it between two calls.
+- **If nearly every row has its own pattern,** compiling all of them would take too long, as a kernel takes about 15 to 100 µs. A simple matcher could handle new patterns, and only those that are seen several times would be compiled.
+- **SIMD for parts of a pattern.** In ClickBench's `^https?://(?:www\.)?([^/]+)/.*$`, the `[^/]+` is a search for the next `/`, which can look at 16 bytes at a time.
+- **Start with static patterns,** but let the generator produce a standalone function as well, so that dynamic ones only need the lookup and the cache.
+- **Test with random patterns and texts** against DuckDB.
+
+The hard part is capture groups in patterns that can match in more than one way. In the pattern above, `www.` could also be the start of `[^/]+`.
+
 ### Consequences of real files
 
 Inferences from the files we [inspected](20261223-file-formats.md#what-real-parquet-files-look-like):

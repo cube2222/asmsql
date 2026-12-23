@@ -73,7 +73,7 @@ Generated code never waits for IO. See [execution and IO](20261223-execution-and
 
 A single fused loop over all columns is often impossible, because columns can differ in encoding, bit width and page boundaries. So the unit is a **kernel per column**, specialized to encoding, bit width, type, nullability *and what the query does with the column*. Kernels are generated when first needed and cached.
 
-Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress page by page and reuse the buffers, never a whole column chunk at once.
+Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress a few pages of one column at a time, which is what makes [our Snappy](20261223-prototype-results.md#snappy) fast, and reuse the buffers. Never decompress a whole column chunk at once.
 
 **Loose ideas.**
 
@@ -158,7 +158,7 @@ With several predicates, first run the ones that drop the most rows per unit of 
 - **Feeding the next operator:** push each finished partition onward while it's still in cache.
 - **String keys:** store the hash and length inline, so most mismatches never touch the string.
 
-**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. Which strategies we build isn't decided. A sum of integers that doesn't fit in 64 bits is an error.
+**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. Which strategies we build isn't decided. A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes.
 
 **Facts: overflowing sums.** Other engines disagree on `sum` over 64-bit integers when the result doesn't fit. We tried adding 1 to the largest one:
 

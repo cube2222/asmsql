@@ -1,0 +1,329 @@
+//! The instruction table. Each instruction is defined exactly once, and everything else that has to
+//! know about it is generated from here: the [`Builder`] method, the encoding, the operands for
+//! the register allocator, the text form, and what it does in the interpreter.
+//!
+//! An entry can stand for several machine instructions. That's how flags are kept out of the IR:
+//! whatever sets them is in the same entry as what reads them.
+
+use crate::{
+    encode::Layout,
+    func::{Argument, Builder, Val},
+    interpret::Cpu,
+    operand::*,
+};
+use std::{array::from_fn, fmt};
+
+/// The most registers any instruction reads, and writes.
+pub const MAX_INPUTS: usize = 5;
+pub const MAX_OUTPUTS: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Output<R> {
+    pub register: R,
+    /// The input that the instruction overwrites with this output.
+    pub overwrites: Option<R>,
+}
+
+/// ```text
+/// name(inputs) -> (outputs) "text" [machine code] { what it does }
+/// ```
+///
+/// `d: X = a` means that the instruction overwrites its input `a` with `d`.
+macro_rules! instructions {
+    ($cpu:ident; $(
+        $(#[$doc:meta])*
+        $name:ident($($in:ident: $in_ty:ty),*) -> ($($out:ident: $out_ty:ty $(= $tied:ident)?),*)
+            $text:literal [$($word:expr),+] $run:block
+    )*) => {
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, Debug)]
+        pub enum Inst<R: Register> {
+            $($name { $($in: <$in_ty as Operand>::Field<R>,)* $($out: <$out_ty as Operand>::Field<R>,)* },)*
+        }
+
+        #[allow(unused_variables, unused_parens, unused_mut, clippy::unused_unit, clippy::double_parens)]
+        impl<R: Register> Inst<R> {
+            pub const NAMES: &[&str] = &[$(stringify!($name)),*];
+
+            pub fn inputs(self, into: &mut Vec<R>) {
+                into.clear();
+                match self {
+                    $(Inst::$name { $($in,)* $($out,)* } => { $(into.extend(<$in_ty as Operand>::register::<R>($in));)* })*
+                }
+            }
+
+            pub fn outputs(self, into: &mut Vec<Output<R>>) {
+                into.clear();
+                match self {
+                    $(Inst::$name { $($in,)* $($out,)* } => {
+                        $(into.push(Output { register: $out, overwrites: None $(.or(Some($tied)))? });)*
+                    })*
+                }
+            }
+
+            /// The block this may jump to.
+            pub fn target(self) -> Option<Label> {
+                match self {
+                    $(Inst::$name { $($in,)* $($out,)* } => None$(.or(<$in_ty as Operand>::label::<R>($in)))*,)*
+                }
+            }
+
+            /// The same instruction with other registers, in the order of `inputs` and `outputs`.
+            pub fn with_registers<S: Register>(self, inputs: &[S], outputs: &[S]) -> Inst<S> {
+                let (mut inputs, mut outputs) = (inputs.iter(), outputs.iter());
+                match self {
+                    $(Inst::$name { $($in,)* $($out,)* } => Inst::$name {
+                        $($in: <$in_ty as Operand>::replace::<R, S>($in, || *inputs.next().unwrap()),)*
+                        $($out: *outputs.next().unwrap(),)*
+                    },)*
+                }
+            }
+
+            pub(crate) fn run(self, $cpu: &mut Cpu) {
+                match self {
+                    $(Inst::$name { $($in,)* $($out,)* } => {
+                        let registers: &[R] = &[$($out),*];
+                        $(let $in = <$in_ty as Operand>::value::<R>($in, $cpu);)*
+                        let ($($out),*) = $run;
+                        let mut registers = registers.iter();
+                        $($cpu.set_register(*registers.next().unwrap(), <$out_ty as Type>::pack($out));)*
+                    })*
+                }
+            }
+
+            /// Makes a random instruction of the given number in `NAMES`.
+            pub fn sample<S: Sampler<R>>(number: usize, from: &mut S) -> Option<Self> {
+                let options = [$(|from: &mut S| Some({
+                    $(let $in = <$in_ty as Operand>::sample::<R>(from)?;)*
+                    $(let $out = from.output(<$out_ty as Type>::KIND);)*
+                    Inst::$name { $($in,)* $($out,)* }
+                })),*];
+                options[number](from)
+            }
+        }
+
+        #[allow(unused_variables)]
+        impl<R: Register> fmt::Display for Inst<R> {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match *self {
+                    $(Inst::$name { $($in,)* $($out,)* } => {
+                        $(let $in = <$in_ty as Operand>::show::<R>($in);)*
+                        $(let $out = <$out_ty as Operand>::show::<R>($out);)*
+                        write!(f, $text)
+                    })*
+                }
+            }
+        }
+
+        #[allow(unused_variables)]
+        impl Inst<Physical> {
+            pub(crate) const fn words(&self) -> u32 {
+                match self {
+                    $(Inst::$name { .. } => [$(stringify!($word)),+].len() as u32,)*
+                }
+            }
+
+            pub(crate) fn encode(self, at: &Layout, into: &mut Vec<u32>) {
+                match self {
+                    $(Inst::$name { $($in,)* $($out,)* } => {
+                        $(let $in = <$in_ty as Operand>::bits($in, at);)*
+                        $(let $out = <$out_ty as Operand>::bits($out, at);)*
+                        into.extend([$($word),+]);
+                    })*
+                }
+            }
+        }
+
+        #[allow(unused_parens, clippy::unused_unit, clippy::double_parens, clippy::let_unit_value)]
+        impl Builder {
+            $(
+                $(#[$doc])*
+                #[doc = concat!("```text\n", $text, "\n```")]
+                pub fn $name(&mut self, $($in: impl Argument<$in_ty>),*) -> ($(Val<$out_ty>),*) {
+                    let ($($out),*) = ($(self.temporary::<$out_ty>()),*);
+                    self.push(Inst::$name { $($in: $in.field(),)* $($out: $out.register,)* });
+                    ($($out),*)
+                }
+            )*
+        }
+    };
+}
+
+/// A distance in 19 bits, as in conditional branches.
+fn near(distance: u32) -> u32 {
+    (distance & 0x7ffff) << 5
+}
+
+fn mask32(set: bool) -> u32 {
+    if set { u32::MAX } else { 0 }
+}
+
+fn mask64(set: bool) -> u64 {
+    if set { u64::MAX } else { 0 }
+}
+
+fn shift32(value: u32, by: u32) -> u32 {
+    match by as i8 {
+        by @ 0..32 => value << by,
+        by @ -31..0 => value >> -by,
+        _ => 0,
+    }
+}
+
+fn shift64(value: u64, by: u64) -> u64 {
+    match by as i8 {
+        by @ 0..64 => value << by,
+        by @ -63..0 => value >> -by,
+        _ => 0,
+    }
+}
+
+instructions! { cpu;
+    // ---- General purpose registers ----
+
+    mov_x(n: X) -> (d: X) "mov x{d}, x{n}" [0xaa0003e0 | n << 16 | d] { n }
+    mov_x_imm(imm: U16) -> (d: X) "mov x{d}, #{imm}" [0xd2800000 | imm << 5 | d] { imm }
+    add_x(n: X, m: X) -> (d: X) "add x{d}, x{n}, x{m}" [0x8b000000 | m << 16 | n << 5 | d] { n.wrapping_add(m) }
+    add_x_imm(n: X, imm: U12) -> (d: X) "add x{d}, x{n}, #{imm}" [0x91000000 | imm << 10 | n << 5 | d] { n.wrapping_add(imm) }
+    sub_x(n: X, m: X) -> (d: X) "sub x{d}, x{n}, x{m}" [0xcb000000 | m << 16 | n << 5 | d] { n.wrapping_sub(m) }
+    sub_x_imm(n: X, imm: U12) -> (d: X) "sub x{d}, x{n}, #{imm}" [0xd1000000 | imm << 10 | n << 5 | d] { n.wrapping_sub(imm) }
+    mul_x(n: X, m: X) -> (d: X) "mul x{d}, x{n}, x{m}" [0x9b007c00 | m << 16 | n << 5 | d] { n.wrapping_mul(m) }
+    and_x(n: X, m: X) -> (d: X) "and x{d}, x{n}, x{m}" [0x8a000000 | m << 16 | n << 5 | d] { n & m }
+    orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
+    eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
+    lsl_x(n: X, by: Shift64) -> (d: X)
+        "lsl x{d}, x{n}, #{by}" [0xd3400000 | ((64 - by) % 64) << 16 | (63 - by) << 10 | n << 5 | d] { n << by }
+    lsr_x(n: X, by: Shift64) -> (d: X) "lsr x{d}, x{n}, #{by}" [0xd340fc00 | by << 16 | n << 5 | d] { n >> by }
+
+    /// Picks `yes` if the comparison holds, else `no`.
+    select_x(a: X, cond: Cond, b: X, yes: X, no: X) -> (d: X)
+        "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
+        [0xeb00001f | b << 16 | a << 5, 0x9a800000 | no << 16 | cond << 12 | yes << 5 | d]
+        { if cond.holds(a, b) { yes } else { no } }
+
+    // ---- Control flow ----
+
+    jump(to: Label) -> () "b {to}" [0x14000000 | to & 0x3ffffff] { cpu.jump(to) }
+    /// Jumps if the comparison holds.
+    branch_x(a: X, cond: Cond, b: X, to: Label) -> ()
+        "cmp x{a}, x{b}\nb.{cond} {to}"
+        [0xeb00001f | b << 16 | a << 5, 0x54000000 | near(to.wrapping_sub(1)) | cond]
+        { if cond.holds(a, b) { cpu.jump(to) } }
+    branch_x_imm(a: X, cond: Cond, imm: U12, to: Label) -> ()
+        "cmp x{a}, #{imm}\nb.{cond} {to}"
+        [0xf100001f | imm << 10 | a << 5, 0x54000000 | near(to.wrapping_sub(1)) | cond]
+        { if cond.holds(a, imm) { cpu.jump(to) } }
+    branch_zero(a: X, to: Label) -> () "cbz x{a}, {to}" [0xb4000000 | near(to) | a] { if a == 0 { cpu.jump(to) } }
+    branch_not_zero(a: X, to: Label) -> () "cbnz x{a}, {to}" [0xb5000000 | near(to) | a] { if a != 0 { cpu.jump(to) } }
+    /// Returns `v`. The allocator makes sure that it's in `x0`.
+    ret(v: X) -> () "ret" [0xd65f03c0] { cpu.ret(v) }
+
+    // ---- Pointers ----
+
+    add_p(p: P, i: Index) -> (d: P) "add x{d}, x{p}, x{i}" [0x8b000000 | i << 16 | p << 5 | d] { p.wrapping_add(i) }
+    add_p_imm(p: P, imm: U12) -> (d: P) "add x{d}, x{p}, #{imm}" [0x91000000 | imm << 10 | p << 5 | d] { p + imm }
+    ldr_p(p: P, off: Offset8) -> (d: P) "ldr x{d}, [x{p}, #{off}]" [0xf9400000 | off << 10 | p << 5 | d] { cpu.load(p + off) }
+
+    // ---- Loads and stores ----
+
+    ldr_x(p: P, off: Offset8) -> (t: X) "ldr x{t}, [x{p}, #{off}]" [0xf9400000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
+    str_x(t: X, p: P, off: Offset8) -> () "str x{t}, [x{p}, #{off}]" [0xf9000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
+    ldr_x_at(p: P, i: Index) -> (t: X)
+        "ldr x{t}, [x{p}, x{i}, lsl #3]" [0xf8607800 | i << 16 | p << 5 | t] { cpu.load(p + i * 8) }
+    /// Loads 32 bits and extends the sign.
+    ldrsw_at(p: P, i: Index) -> (t: X)
+        "ldrsw x{t}, [x{p}, x{i}, lsl #2]" [0xb8a07800 | i << 16 | p << 5 | t] { cpu.load::<i32>(p + i * 4) as u64 }
+
+    ldr_q(p: P, off: Offset16) -> (t: Q) "ldr q{t}, [x{p}, #{off}]" [0x3dc00000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
+    str_q(t: Q, p: P, off: Offset16) -> () "str q{t}, [x{p}, #{off}]" [0x3d800000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
+    ldp_q(p: P, off: PairOffset16) -> (t: Q, u: Q)
+        "ldp q{t}, q{u}, [x{p}, #{off}]" [0xad400000 | off << 15 | u << 10 | p << 5 | t] { (cpu.load(p + off), cpu.load(p + off + 16)) }
+    stp_q(t: Q, u: Q, p: P, off: PairOffset16) -> ()
+        "stp q{t}, q{u}, [x{p}, #{off}]" [0xad000000 | off << 15 | u << 10 | p << 5 | t] { cpu.store(p + off, t); cpu.store(p + off + 16, u) }
+
+    // ---- Moving between registers ----
+
+    mov_q(n: Q) -> (d: Q) "mov v{d}.16b, v{n}.16b" [0x4ea01c00 | n << 16 | n << 5 | d] { n }
+    /// The low 64 bits.
+    fmov_x_d(n: D) -> (d: X) "fmov x{d}, d{n}" [0x9e660000 | n << 5 | d] { n }
+    /// Clears the high 64 bits.
+    fmov_d_x(n: X) -> (d: D) "fmov d{d}, x{n}" [0x9e670000 | n << 5 | d] { n }
+    dup_4s(n: X) -> (d: S4) "dup v{d}.4s, w{n}" [0x4e040c00 | n << 5 | d] { [n as u32; 4] }
+    dup_2d(n: X) -> (d: D2) "dup v{d}.2d, x{n}" [0x4e080c00 | n << 5 | d] { [n; 2] }
+
+    // ---- Vector arithmetic ----
+
+    add_4s(n: S4, m: S4) -> (d: S4)
+        "add v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
+    add_2d(n: D2, m: D2) -> (d: D2)
+        "add v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
+    sub_4s(n: S4, m: S4) -> (d: S4)
+        "sub v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
+    sub_2d(n: D2, m: D2) -> (d: D2)
+        "sub v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
+    /// Adds neighboring lanes, which are signed, to the wider lanes of `a`.
+    sadalp_2d(a: D2, n: S4) -> (d: D2 = a)
+        "sadalp v{d}.2d, v{n}.4s" [0x4ea06800 | n << 5 | d]
+        { from_fn(|i| a[i].wrapping_add((n[2 * i] as i32 as i64 + n[2 * i + 1] as i32 as i64) as u64)) }
+    /// Adds neighboring lanes, which are unsigned, to the wider lanes of `a`.
+    uadalp_2d(a: D2, n: S4) -> (d: D2 = a)
+        "uadalp v{d}.2d, v{n}.4s" [0x6ea06800 | n << 5 | d]
+        { from_fn(|i| a[i].wrapping_add(n[2 * i] as u64 + n[2 * i + 1] as u64)) }
+    /// The sum of both lanes.
+    addp_d(n: D2) -> (d: D) "addp d{d}, v{n}.2d" [0x5ef1b800 | n << 5 | d] { n[0].wrapping_add(n[1]) }
+    ushl_4s(n: S4, by: S4) -> (d: S4)
+        "ushl v{d}.4s, v{n}.4s, v{by}.4s" [0x6ea04400 | by << 16 | n << 5 | d] { from_fn(|i| shift32(n[i], by[i])) }
+    ushl_2d(n: D2, by: D2) -> (d: D2)
+        "ushl v{d}.2d, v{n}.2d, v{by}.2d" [0x6ee04400 | by << 16 | n << 5 | d] { from_fn(|i| shift64(n[i], by[i])) }
+
+    // ---- Vector comparisons. All bits of a lane are set where they hold ----
+
+    cmeq_4s(n: S4, m: S4) -> (d: S4)
+        "cmeq v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] == m[i])) }
+    cmgt_4s(n: S4, m: S4) -> (d: S4)
+        "cmgt v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea03400 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] as i32 > m[i] as i32)) }
+    cmge_4s(n: S4, m: S4) -> (d: S4)
+        "cmge v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea03c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] as i32 >= m[i] as i32)) }
+    cmeq_2d(n: D2, m: D2) -> (d: D2)
+        "cmeq v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] == m[i])) }
+    cmgt_2d(n: D2, m: D2) -> (d: D2)
+        "cmgt v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee03400 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] as i64 > m[i] as i64)) }
+    cmge_2d(n: D2, m: D2) -> (d: D2)
+        "cmge v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee03c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] as i64 >= m[i] as i64)) }
+
+    // ---- Bitwise. See the methods of `Builder` for versions that keep the type ----
+
+    and_q(n: Q, m: Q) -> (d: Q) "and v{d}.16b, v{n}.16b, v{m}.16b" [0x4e201c00 | m << 16 | n << 5 | d] { n & m }
+    orr_q(n: Q, m: Q) -> (d: Q) "orr v{d}.16b, v{n}.16b, v{m}.16b" [0x4ea01c00 | m << 16 | n << 5 | d] { n | m }
+    eor_q(n: Q, m: Q) -> (d: Q) "eor v{d}.16b, v{n}.16b, v{m}.16b" [0x6e201c00 | m << 16 | n << 5 | d] { n ^ m }
+    not_q(n: Q) -> (d: Q) "mvn v{d}.16b, v{n}.16b" [0x6e205800 | n << 5 | d] { !n }
+    /// Takes the bits of `yes` where `mask` is set, and those of `no` elsewhere.
+    bsl_q(mask: Q, yes: Q, no: Q) -> (d: Q = mask)
+        "bsl v{d}.16b, v{yes}.16b, v{no}.16b" [0x6e601c00 | no << 16 | yes << 5 | d] { mask & yes | !mask & no }
+
+    // ---- Rearranging lanes ----
+
+    /// The even lanes of `n`, then those of `m`.
+    uzp1_4s(n: S4, m: S4) -> (d: S4) "uzp1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e801800 | m << 16 | n << 5 | d] { [n[0], n[2], m[0], m[2]] }
+    /// The odd lanes of `n`, then those of `m`.
+    uzp2_4s(n: S4, m: S4) -> (d: S4) "uzp2 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e805800 | m << 16 | n << 5 | d] { [n[1], n[3], m[1], m[3]] }
+    /// The low two lanes, with their sign extended.
+    sxtl_2d(n: S4) -> (d: D2) "sxtl v{d}.2d, v{n}.2s" [0x0f20a400 | n << 5 | d] { from_fn(|i| n[i] as i32 as u64) }
+    /// The high two lanes, with their sign extended.
+    sxtl2_2d(n: S4) -> (d: D2) "sxtl2 v{d}.2d, v{n}.4s" [0x4f20a400 | n << 5 | d] { from_fn(|i| n[i + 2] as i32 as u64) }
+    /// Picks bytes of `n` by number. Numbers above 15 give 0.
+    tbl_16b(n: B16, at: B16) -> (d: B16)
+        "tbl v{d}.16b, {{v{n}.16b}}, v{at}.16b" [0x4e000000 | at << 16 | n << 5 | d] { at.map(|at| *n.get(at as usize).unwrap_or(&0)) }
+
+    // ---- For the allocator: constants after the code, and the stack frame ----
+
+    ldr_x_literal(from: Literal) -> (t: X) "ldr x{t}, {from}" [0x58000000 | near(from) | t] { cpu.literal(from) as u64 }
+    ldr_q_literal(from: Literal) -> (t: Q) "ldr q{t}, {from}" [0x9c000000 | near(from) | t] { cpu.literal(from) }
+    ldr_x_slot(from: Slot) -> (t: X) "ldr x{t}, [sp, #{from}]" [0xf94003e0 | (from * 2) << 10 | t] { cpu.stack(from) as u64 }
+    str_x_slot(t: X, to: Slot) -> () "str x{t}, [sp, #{to}]" [0xf90003e0 | (to * 2) << 10 | t] { cpu.set_stack(to, t as u128) }
+    ldr_q_slot(from: Slot) -> (t: Q) "ldr q{t}, [sp, #{from}]" [0x3dc003e0 | from << 10 | t] { cpu.stack(from) }
+    str_q_slot(t: Q, to: Slot) -> () "str q{t}, [sp, #{to}]" [0x3d8003e0 | to << 10 | t] { cpu.set_stack(to, t) }
+    /// Makes room for all slots before this one.
+    enter(end: Slot) -> () "sub sp, sp, #{end}" [0xd10003ff | (end * 16) << 10] { }
+    leave(end: Slot) -> () "add sp, sp, #{end}" [0x910003ff | (end * 16) << 10] { }
+}

@@ -46,7 +46,7 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 
 ## Plan: the first slice of the compiler
 
-**Not started. Kuba agreed to this plan, but asked not to build it yet, so wait for a go-ahead.**
+**In progress.** Kuba gave the go-ahead on 2026-12-23. Step 1, the backend, comes first.
 
 The slice is the smallest version of the real engine that takes a SQL query and runs it as generated ARM64 code:
 
@@ -141,7 +141,7 @@ Kuba agreed to all of these:
 - **Nulls and dictionary encoding are part of the slice,** although both make it bigger. Nulls affect how every filter and sum is generated. Without dictionary support, it couldn't read ClickBench's integer columns, or most columns with repeated values.
 - **SQL parser:** the `sqlparser` crate.
 - **Crates:** one each for the backend, the compiler (front end, pipeline builder and code generator), the runtime, and the command line tool. The backend depends on none of the others.
-- **Overflowing sums:** a sum that doesn't fit in 64 bits is an error. DuckDB returns a 128-bit number and DataFusion silently wraps around, so tests can't compare this case directly.
+- **Overflowing sums:** a sum that doesn't fit in 64 bits is an error. Only the final total decides, so partial sums have to be exact. Otherwise the same query could fail or succeed depending on how its rows were split between threads. DuckDB returns a 128-bit number and DataFusion silently wraps around, so tests can't compare this case directly.
 
 ## Loose ideas
 

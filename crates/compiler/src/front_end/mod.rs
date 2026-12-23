@@ -116,13 +116,14 @@ fn filtered(input: Plan, predicate: Option<Expr>) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Column, Comparison, ExprKind, Type};
+    use crate::{Aggregate, Column, Comparison, ExprKind, Type, UnsupportedColumn};
 
     fn plan(sql: &str) -> Result<Query> {
         let columns = vec![Column::new("a", Type::Int32, false), Column::new("v", Type::Int64, false)];
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            Ok(Schema { rows: 10, columns, unsupported: vec!["url".into()] })
+            let url = UnsupportedColumn { name: "url".into(), reason: "which is text".into() };
+            Ok(Schema { rows: 10, columns, unsupported: vec![url] })
         })
     }
 

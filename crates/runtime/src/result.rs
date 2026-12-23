@@ -46,7 +46,7 @@ impl Rows {
     }
 }
 
-/// A value of a result. Prints as in DuckDB.
+/// A value of a result. Prints as in DuckDB, but decimals always have a digit before the point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
     Boolean(bool),

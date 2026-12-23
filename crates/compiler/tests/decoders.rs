@@ -1,7 +1,7 @@
 //! Compares every decode kernel with a simple implementation.
 
 use backend::{Kernel, Pool};
-use compiler::{ColumnType, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH};
+use compiler::{ColumnType, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
 use std::ops::Range;
 
 const TYPES: [ColumnType; 2] = [ColumnType::Int32, ColumnType::Int64];
@@ -48,7 +48,10 @@ fn range(bytes: &[u8]) -> Range<usize> {
 
 /// Runs a kernel as machine code, and in the interpreter to check what memory it accesses.
 fn run(decoder: Decoder, input: &[u8], extra: &mut [u8], tables: Option<Range<usize>>) -> Vec<u8> {
-    let (Decoder::Dictionary { ty, .. } | Decoder::Delta { ty, .. } | Decoder::Expand { ty }) = decoder;
+    let ty = match decoder {
+        Decoder::Dictionary { ty, .. } | Decoder::Delta { ty, .. } | Decoder::BigEndian { ty, .. } | Decoder::Expand { ty } => ty,
+        Decoder::Narrow => ColumnType::Int32,
+    };
     // What comes after the input must not matter.
     let mut padded = vec![0xee; 1];
     padded.extend(input);
@@ -118,6 +121,29 @@ fn delta() {
 }
 
 #[test]
+fn big_endian() {
+    let mut random = Random(4);
+    for ty in TYPES {
+        for bytes in 1..=MAX_DECIMAL_BYTES {
+            // They always fit in the type, even if they have more bytes.
+            let bits = 8 * bytes.min(ty.width());
+            let values: Vec<i64> = (0..VALUES).map(|_| (random.bits(bits) << (64 - bits)) as i64 >> (64 - bits)).collect();
+            let input: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes().into_iter().skip(8 - bytes)).collect();
+            let decoded = run(Decoder::BigEndian { ty, bytes }, &input, &mut [], None);
+            assert_eq!(decoded, to_bytes(&values, ty), "{ty:?}, {bytes} bytes");
+        }
+    }
+}
+
+#[test]
+fn narrow() {
+    let mut random = Random(5);
+    let values: Vec<i64> = (0..VALUES).map(|_| random.next() as i32 as i64).collect();
+    let decoded = run(Decoder::Narrow, &to_bytes(&values, ColumnType::Int64), &mut [], None);
+    assert_eq!(decoded, to_bytes(&values, ColumnType::Int32));
+}
+
+#[test]
 fn expand() {
     let mut random = Random(3);
     for ty in TYPES {
@@ -141,8 +167,10 @@ fn numbers_are_unique() {
     for ty in TYPES {
         all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Dictionary { ty, width }.number()));
         all.extend((0..=64).map(|width| Decoder::Delta { ty, width }.number()));
+        all.extend((1..=MAX_DECIMAL_BYTES).map(|bytes| Decoder::BigEndian { ty, bytes }.number()));
         all.push(Decoder::Expand { ty }.number());
     }
+    all.push(Decoder::Narrow.number());
     all.sort();
     assert!(all.windows(2).all(|w| w[0] < w[1]) && *all.last().unwrap() < Decoder::COUNT);
 }

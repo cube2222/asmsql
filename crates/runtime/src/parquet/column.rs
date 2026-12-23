@@ -2,13 +2,13 @@
 
 use super::{
     content::{Content, MOST, PADDING},
-    metadata::{Encoding, Page, PageKind},
+    metadata::{Encoding, Page, PageKind, Physical, big_endian},
     runs::{Levels, bits_at},
     thrift::Reader,
 };
-use crate::{ColumnType, kernels::decode, sink::BATCH, snappy};
-use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, ROWS_PER_STEP};
-use std::{array::from_fn, iter::Peekable, vec::IntoIter};
+use crate::{ColumnType, kernels::decode, sink::BATCH};
+use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP};
+use std::{array::from_fn, iter::Peekable, ptr::null_mut, slice::from_raw_parts, vec::IntoIter};
 
 const _: () = {
     let step = ROWS_PER_STEP * 8;
@@ -18,9 +18,13 @@ const _: () = {
 /// Buffers for reading one column, which are reused for all morsels.
 #[derive(Default)]
 pub struct Buffers {
+    /// The dictionary as it's stored, and its values.
+    dictionary_page: Vec<u8>,
     dictionary: Vec<u8>,
     levels: Vec<u8>,
     page: Vec<u8>,
+    /// Stored values that weren't all in one piece.
+    stored: Vec<u8>,
     /// The values of a batch, without gaps for nulls.
     values: Vec<u8>,
     /// The values of a batch at their rows.
@@ -30,6 +34,7 @@ pub struct Buffers {
 
 pub struct ColumnReader<'a> {
     ty: ColumnType,
+    physical: Physical,
     optional: bool,
     /// The pages after `open`.
     pages: Peekable<IntoIter<Page<'a>>>,
@@ -37,6 +42,7 @@ pub struct ColumnReader<'a> {
     dictionary: &'a [u8],
     levels: &'a mut Vec<u8>,
     page: &'a mut Vec<u8>,
+    stored: &'a mut Vec<u8>,
     values: &'a mut Vec<u8>,
     expanded: &'a mut Vec<u8>,
     valid: &'a mut Vec<u8>,
@@ -51,47 +57,46 @@ struct OpenPage<'a> {
 }
 
 impl<'a> ColumnReader<'a> {
-    pub fn new(ty: ColumnType, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
-        let Buffers { dictionary, levels, page, values, expanded, valid } = buffers;
+    pub fn new(ty: ColumnType, physical: Physical, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
+        let Buffers { dictionary_page, dictionary, levels, page, stored, values, expanded, valid } = buffers;
         values.resize((BATCH + 8) * 8 + PADDING, 0);
         expanded.resize(BATCH * 8 + PADDING, 0);
         valid.resize(BATCH / 8 + 8, 0);
 
         let mut pages = pages.into_iter().peekable();
-        let mut dictionary_len = 0;
+        let mut entries: &[u8] = &[];
         if let Some(page) = pages.next_if(|page| matches!(page.kind, PageKind::Dictionary)) {
-            dictionary_len = page.uncompressed_len;
-            if dictionary.len() < dictionary_len + snappy::SLACK {
-                dictionary.resize(dictionary_len + snappy::SLACK, 0);
-            }
-            if page.snappy {
-                unsafe { snappy::decompress(page.data, dictionary.as_mut_ptr()) };
+            let len = page.values * ty.width();
+            let mut values = Values::new(ty, Encoded::plain(ty, physical), page.content(dictionary_page));
+            entries = if let Some(start) = values.in_place(page.values) {
+                unsafe { from_raw_parts(start, len) }
             } else {
-                dictionary[..page.data.len()].copy_from_slice(page.data);
-            }
+                dictionary.resize(len + 7 * ty.width(), 0);
+                values.read(page.values, dictionary, stored);
+                &dictionary[..len]
+            };
         }
-        let dictionary = &dictionary[..dictionary_len];
-        ColumnReader { ty, optional, pages, open: None, dictionary, levels, page, values, expanded, valid }
+        ColumnReader { ty, physical, optional, pages, open: None, dictionary: entries, levels, page, stored, values, expanded, valid }
     }
 
     /// Opens the next page. The one before must be done, as its buffers are reused.
     fn next_page(&mut self) -> OpenPage<'a> {
         let page = self.pages.next().expect("the pages have as many rows as the row group");
-        let mut content = if page.snappy { unsafe { Content::snappy(page.data, page.uncompressed_len, self.page) } } else { Content::uncompressed(page.data) };
+        let mut content = page.content(self.page);
         let (encoding, levels) = match page.kind {
             PageKind::V1(encoding) if self.optional => {
                 let mut len = [0; 4];
                 content.copy_to(&mut len);
                 self.levels.resize(u32::from_le_bytes(len) as usize, 0);
                 content.copy_to(self.levels);
-                (encoding, Some(unsafe { std::slice::from_raw_parts(self.levels.as_ptr(), self.levels.len()) }))
+                (encoding, Some(unsafe { from_raw_parts(self.levels.as_ptr(), self.levels.len()) }))
             }
             PageKind::V1(encoding) => (encoding, None),
             PageKind::V2(encoding, levels) => (encoding, self.optional.then_some(levels)),
             PageKind::Dictionary => unreachable!("only the first page can be a dictionary"),
         };
         let encoded = match encoding {
-            Encoding::Plain => Encoded::Plain,
+            Encoding::Plain => Encoded::plain(self.ty, self.physical),
             // Pages with only nulls can be empty.
             _ if content.peek(1).is_empty() => Encoded::Plain,
             Encoding::Dictionary => {
@@ -100,8 +105,7 @@ impl<'a> ColumnReader<'a> {
             }
             Encoding::Delta => Encoded::Delta(Delta::new(&mut content)),
         };
-        let values = Values { ty: self.ty, content, encoded, extra: [0; 64], extra_start: 0, extra_end: 0 };
-        OpenPage { rows: page.values, levels: levels.map(Levels::new), values }
+        OpenPage { rows: page.values, levels: levels.map(Levels::new), values: Values::new(self.ty, encoded, content) }
     }
 
     /// The next `rows` rows. The result is valid until the next call.
@@ -126,7 +130,7 @@ impl<'a> ColumnReader<'a> {
             if n == rows && let Some(values) = page.values.in_place(count) {
                 start = values;
             } else {
-                page.values.read(count, &mut self.values[present * width..]);
+                page.values.read(count, &mut self.values[present * width..], self.stored);
             }
             page.rows -= n;
             done += n;
@@ -157,7 +161,10 @@ struct Values<'a> {
 }
 
 enum Encoded<'a> {
+    /// Just like in memory.
     Plain,
+    /// Plain as well, but not stored in the way that the type needs.
+    Converted(Physical),
     Dictionary(Codes<'a>),
     Delta(Delta),
 }
@@ -247,7 +254,27 @@ impl Codes<'_> {
     }
 }
 
-impl Values<'_> {
+impl<'a> Page<'a> {
+    /// The buffer is used if it's compressed.
+    fn content(&self, buffer: &mut Vec<u8>) -> Content<'a> {
+        if self.snappy { unsafe { Content::snappy(self.data, self.uncompressed_len, buffer) } } else { Content::uncompressed(self.data) }
+    }
+}
+
+impl Encoded<'_> {
+    fn plain(ty: ColumnType, physical: Physical) -> Self {
+        match (ty, physical) {
+            (ColumnType::Int32, Physical::Int32) | (ColumnType::Int64, Physical::Int64) => Encoded::Plain,
+            _ => Encoded::Converted(physical),
+        }
+    }
+}
+
+impl<'a> Values<'a> {
+    fn new(ty: ColumnType, encoded: Encoded<'a>, content: Content<'a>) -> Self {
+        Values { ty, content, encoded, extra: [0; 64], extra_start: 0, extra_end: 0 }
+    }
+
     /// Where the next `count` values are, if they don't have to be decoded or put together.
     fn in_place(&mut self, count: usize) -> Option<*const u8> {
         let len = count * self.ty.width();
@@ -260,8 +287,8 @@ impl Values<'_> {
         Some(start)
     }
 
-    /// Writes the next `count` values. `out` needs room for 7 more.
-    fn read(&mut self, count: usize, out: &mut [u8]) {
+    /// Writes the next `count` values. `out` needs room for 7 more. `stored` is only a buffer.
+    fn read(&mut self, count: usize, out: &mut [u8], stored: &mut Vec<u8>) {
         let width = self.ty.width();
         assert!(out.len() >= (count + 7) * width);
         let end = count * width;
@@ -280,6 +307,7 @@ impl Values<'_> {
                     self.content.copy_to(&mut out[at..end]);
                     return;
                 }
+                Encoded::Converted(physical) => return convert(*physical, &mut self.content, self.ty, count, out, stored),
                 Encoded::Dictionary(codes) => {
                     let count = (end - at) / width;
                     let to = out[at..].as_mut_ptr();
@@ -296,6 +324,41 @@ impl Values<'_> {
         self.extra[..extra.len()].copy_from_slice(extra);
         (self.extra_start, self.extra_end) = (0, extra.len());
     }
+}
+
+/// Writes the next `count` values, which are stored differently than in memory. `out` needs room for 7 more.
+fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usize, out: &mut [u8], stored: &mut Vec<u8>) {
+    let (kernel, size) = match physical {
+        Physical::Int32 => unreachable!("there's no type that needs more"),
+        Physical::Int64 => (Decoder::Narrow, 8),
+        Physical::FixedBytes(size) => (Decoder::BigEndian { ty, bytes: size.min(MAX_DECIMAL_BYTES) }, size),
+        Physical::Bytes => {
+            for value in out.chunks_exact_mut(ty.width()).take(count) {
+                let number = content.read(|r| {
+                    let len = u32::from_le_bytes(r.bytes(4).try_into().unwrap());
+                    big_endian(r.bytes(len as usize))
+                });
+                value.copy_from_slice(&number.to_le_bytes()[..ty.width()]);
+            }
+            return;
+        }
+    };
+    let len = count * size;
+    let mut start = content.peek(1).as_ptr();
+    if content.peek(1).len() >= len && size <= MAX_DECIMAL_BYTES {
+        content.skip(len);
+    } else {
+        stored.resize(len + PADDING, 0);
+        content.copy_to(&mut stored[..len]);
+        if size > MAX_DECIMAL_BYTES {
+            // The first bytes are only copies of the sign.
+            for i in 0..count {
+                stored.copy_within((i + 1) * size - MAX_DECIMAL_BYTES..(i + 1) * size, i * MAX_DECIMAL_BYTES);
+            }
+        }
+        start = stored.as_ptr();
+    }
+    unsafe { decode(kernel)(start, count.div_ceil(8), null_mut(), out.as_mut_ptr()) };
 }
 
 /// Runs a kernel on up to `groups` groups of 8 packed values, as many as there are in this piece. Returns
@@ -390,7 +453,7 @@ mod tests {
                 Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), snappy: false }
             });
             let mut buffers = Buffers::default();
-            let mut reader = ColumnReader::new(ColumnType::Int32, true, pages.collect(), &mut buffers);
+            let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, true, pages.collect(), &mut buffers);
             let mut read = vec![];
             while read.len() < expected.len() {
                 let rows = batch.min(expected.len() - read.len());

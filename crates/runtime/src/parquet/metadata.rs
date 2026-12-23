@@ -13,11 +13,30 @@ pub struct Metadata {
 
 pub struct FileColumn {
     pub name: String,
-    /// `None` if we can't read it.
-    pub ty: Option<Type>,
+    /// Or why we can't read it, as in [`UnsupportedColumn`](compiler::UnsupportedColumn).
+    pub ty: std::result::Result<Type, &'static str>,
+    pub physical: Physical,
     pub optional: bool,
     /// Its number among all columns with values, which includes nested ones.
     pub leaf: usize,
+}
+
+/// How a file stores the integers of a column, unless they are delta-packed. All but the first two are
+/// only for decimals, and have the most significant byte first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Physical {
+    Int32,
+    Int64,
+    /// The same number of bytes for all values.
+    FixedBytes(usize),
+    /// Each value comes after its length, which has 4 bytes.
+    Bytes,
+}
+
+/// The number in the bytes of a decimal. Its most significant bytes are lost if it doesn't fit.
+pub fn big_endian(bytes: &[u8]) -> i64 {
+    let is_negative = bytes.first().is_some_and(|b| *b >= 0x80);
+    bytes.iter().fold(-(is_negative as i64), |value, byte| value << 8 | *byte as i64)
 }
 
 pub struct RowGroup {
@@ -33,26 +52,31 @@ struct Chunk {
 
 #[derive(Clone, Copy, Default)]
 struct Statistics {
-    /// The smallest and largest value, or a bound for it. Only for integers.
+    /// The smallest and largest value, or a bound for it. They don't mean anything for types that we can't
+    /// read.
     min: Option<i64>,
     max: Option<i64>,
     nulls: Option<usize>,
 }
 
 impl Statistics {
-    fn parse(r: &mut Reader) -> Self {
+    /// `ty` is the number of the physical type.
+    fn parse(r: &mut Reader, ty: i64) -> Self {
         let integer = |r: &mut Reader| {
             let len = r.varint() as usize;
             let bytes = r.bytes(len);
-            let int32 = bytes.try_into().map(|b| i32::from_le_bytes(b) as i64);
-            int32.or(bytes.try_into().map(i64::from_le_bytes)).ok()
+            match ty {
+                INT32 => bytes.try_into().map(|b| i32::from_le_bytes(b) as i64).ok(),
+                INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
+                _ => Some(big_endian(bytes)),
+            }
         };
         let mut statistics = Statistics::default();
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
                 3 => statistics.nulls = Some(r.zigzag() as usize),
-                // Older writers only set fields 1 and 2, whose order isn't clearly defined.
+                // Older writers only set fields 1 and 2, whose order isn't clearly defined, least of all for bytes.
                 5 => statistics.max = integer(r),
                 6 => statistics.min = integer(r),
                 _ => r.skip(field.kind),
@@ -95,6 +119,7 @@ impl Metadata {
             columns.push(FileColumn {
                 name: element.name.clone(),
                 ty: element.column_type(),
+                physical: element.physical_type(),
                 optional: element.repetition == Some(1),
                 leaf,
             });
@@ -112,6 +137,11 @@ struct SchemaElement {
     physical: Option<i64>,
     converted: Option<Meaning>,
     logical: Option<Meaning>,
+    /// The size of a value that consists of bytes.
+    len: i64,
+    /// Only for decimals, together with the older way to declare them.
+    scale: i64,
+    digits: i64,
     repetition: Option<i64>,
     children: i64,
 }
@@ -122,12 +152,21 @@ enum Meaning {
     /// Itself. Unsigned integers count as well if they are small enough to be the same.
     Integer,
     Date,
+    /// `None` if the details are elsewhere.
+    Decimal(Option<Decimal>),
     Other,
+}
+
+#[derive(Clone, Copy)]
+struct Decimal {
+    digits: i64,
+    scale: i64,
 }
 
 impl Meaning {
     fn converted(number: i64) -> Self {
         match number {
+            5 => Meaning::Decimal(None),
             6 => Meaning::Date,
             11 | 12 | 15..=18 => Meaning::Integer,
             _ => Meaning::Other,
@@ -140,6 +179,7 @@ impl Meaning {
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
+                5 => meaning = Meaning::decimal(r),
                 6 => {
                     meaning = Meaning::Date;
                     r.skip(field.kind);
@@ -149,6 +189,19 @@ impl Meaning {
             }
         }
         meaning
+    }
+
+    fn decimal(r: &mut Reader) -> Self {
+        let mut decimal = Decimal { digits: 0, scale: 0 };
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                1 => decimal.scale = r.zigzag(),
+                2 => decimal.digits = r.zigzag(),
+                _ => r.skip(field.kind),
+            }
+        }
+        Meaning::Decimal(Some(decimal))
     }
 
     fn integer(r: &mut Reader) -> Self {
@@ -172,10 +225,13 @@ impl SchemaElement {
         while r.next(&mut field) {
             match field.id {
                 1 => element.physical = Some(r.zigzag()),
+                2 => element.len = r.zigzag(),
                 3 => element.repetition = Some(r.zigzag()),
                 4 => element.name = r.string(),
                 5 => element.children = r.zigzag(),
                 6 => element.converted = Some(Meaning::converted(r.zigzag())),
+                7 => element.scale = r.zigzag(),
+                8 => element.digits = r.zigzag(),
                 10 => element.logical = Some(Meaning::logical(r)),
                 _ => r.skip(field.kind),
             }
@@ -183,19 +239,44 @@ impl SchemaElement {
         element
     }
 
-    fn column_type(&self) -> Option<Type> {
-        let repeated = self.repetition == Some(2);
-        if self.children > 0 || repeated {
-            return None;
+    fn column_type(&self) -> std::result::Result<Type, &'static str> {
+        const UNKNOWN: &str = "whose type can't be read yet";
+        let is_repeated = self.repetition == Some(2);
+        if self.children > 0 || is_repeated {
+            return Err("which is nested");
         }
-        match (self.physical?, self.logical.or(self.converted).unwrap_or(Meaning::Integer)) {
-            (1, Meaning::Integer) => Some(Type::Int32),
-            (2, Meaning::Integer) => Some(Type::Int64),
-            (1, Meaning::Date) => Some(Type::Date),
-            _ => None,
+        let physical = self.physical.ok_or(UNKNOWN)?;
+        match (physical, self.logical.or(self.converted).unwrap_or(Meaning::Integer)) {
+            (INT32, Meaning::Integer) => Ok(Type::Int32),
+            (INT64, Meaning::Integer) => Ok(Type::Int64),
+            (INT32, Meaning::Date) => Ok(Type::Date),
+            (INT32 | INT64 | BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(decimal)) => {
+                let Decimal { digits, scale } = decimal.unwrap_or(Decimal { digits: self.digits, scale: self.scale });
+                if digits > 18 {
+                    return Err("a decimal with more than 18 digits");
+                }
+                Ok(Type::Decimal { digits: digits as u8, scale: scale as u8 })
+            }
+            _ => Err(UNKNOWN),
+        }
+    }
+
+    fn physical_type(&self) -> Physical {
+        match self.physical {
+            Some(INT32) => Physical::Int32,
+            Some(FIXED_LEN_BYTE_ARRAY) => Physical::FixedBytes(self.len as usize),
+            Some(BYTE_ARRAY) => Physical::Bytes,
+            // The others are only for types that we can't read.
+            _ => Physical::Int64,
         }
     }
 }
+
+// The numbers of physical types.
+const INT32: i64 = 1;
+const INT64: i64 = 2;
+const BYTE_ARRAY: i64 = 6;
+const FIXED_LEN_BYTE_ARRAY: i64 = 7;
 
 /// Moves past an element with everything nested in it, and returns how many columns that was.
 fn skip_element(elements: &[SchemaElement], at: &mut usize) -> usize {
@@ -218,16 +299,17 @@ impl Chunk {
     }
 
     fn parse_metadata(r: &mut Reader) -> Self {
-        let (mut codec, mut len, mut data, mut dictionary) = (0, 0, 0, 0);
+        let (mut ty, mut codec, mut len, mut data, mut dictionary) = (0, 0, 0, 0, 0);
         let mut statistics = Statistics::default();
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
+                1 => ty = r.zigzag(),
                 4 => codec = r.zigzag(),
                 7 => len = r.zigzag() as u64,
                 9 => data = r.zigzag() as u64,
                 11 => dictionary = r.zigzag() as u64,
-                12 => statistics = Statistics::parse(r),
+                12 => statistics = Statistics::parse(r, ty),
                 _ => r.skip(field.kind),
             }
         }
@@ -389,11 +471,15 @@ impl<'a> Page<'a> {
 }
 
 fn encoding(number: i64) -> Result<Encoding> {
+    let unsupported = |name: &str| Err(Error::File(format!("the encoding {name} is not supported yet")));
     match number {
         0 => Ok(Encoding::Plain),
         2 | 8 => Ok(Encoding::Dictionary),
         5 => Ok(Encoding::Delta),
-        other => Err(Error::File(format!("encoding {other} is not supported for integers"))),
+        6 => unsupported("DELTA_LENGTH_BYTE_ARRAY"),
+        7 => unsupported("DELTA_BYTE_ARRAY"),
+        9 => unsupported("BYTE_STREAM_SPLIT"),
+        other => unsupported(&other.to_string()),
     }
 }
 

@@ -384,6 +384,10 @@ instructions! { cpu;
         "mul v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea09c00 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_mul(m[i])) }
     ushr_4s(n: S4, by: Right32) -> (d: S4)
         "ushr v{d}.4s, v{n}.4s, #{by}" [0x6f000400 | (64 - by) << 16 | n << 5 | d] { n.map(|n| (n as u64 >> by) as u32) }
+    sshr_4s(n: S4, by: Right32) -> (d: S4)
+        "sshr v{d}.4s, v{n}.4s, #{by}" [0x4f000400 | (64 - by) << 16 | n << 5 | d] { n.map(|n| (n as i32 as i64 >> by) as u32) }
+    sshr_2d(n: D2, by: Right64) -> (d: D2)
+        "sshr v{d}.2d, v{n}.2d, #{by}" [0x4f000400 | (128 - by) << 16 | n << 5 | d] { n.map(|n| (n as i64 as i128 >> by) as u64) }
     sub_2d(n: D2, m: D2) -> (d: D2)
         "sub v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
     /// Adds neighboring lanes, which are signed, to the wider lanes of `a`.

@@ -68,12 +68,10 @@ impl RandomTable {
 
 /// A column whose values and nulls change their character along the way.
 fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
-    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date]);
-    let (min, max) = match ty {
-        // DuckDB prints dates before the year 1 or after 9999 in another way than it reads them.
-        Type::Date => (-719_162, 2_932_896),
-        _ => (ty.stored().min(), ty.stored().max()),
-    };
+    let digits = 1 + random.below(18) as u8;
+    let decimal = Type::Decimal { digits, scale: random.below(digits as usize + 1) as u8 };
+    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date, decimal, decimal]);
+    let (min, max) = limits(ty);
     let most_bits = 1 + random.below(ty.stored().width() * 8);
     let limits = [min, min + 1, -1, 0, 1, max - 1, max];
     let has_limits = random.below(4) == 0;

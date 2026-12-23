@@ -116,7 +116,9 @@ fn queries() -> Vec<Query> {
     for writer in ["duckdb", "pyarrow"] {
         let sql = "SELECT sum(l_partkey), sum(l_linenumber), count(*) FROM {} WHERE l_suppkey < 5000";
         let file = data().join(format!("tpch/lineitem_{writer}.parquet"));
-        queries.push(query(format!("tpch lineitem, {writer}"), sql, Source::Files(file)));
+        queries.push(query(format!("tpch lineitem, {writer}"), sql, Source::Files(file.clone())));
+        let decimals = "SELECT sum(l_extendedprice), sum(l_quantity), sum(l_discount), count(*) FROM {}";
+        queries.push(query(format!("tpch decimals, {writer}"), decimals, Source::Files(file)));
     }
     // Filters that only a small part of the file can match, because it's in the column's order.
     for writer in ["duckdb_v1", "duckdb_v2", "pyarrow"] {

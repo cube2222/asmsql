@@ -101,6 +101,21 @@ fn files_that_differ() {
     }
 }
 
+#[test]
+fn columns_that_cannot_be_read() {
+    let directory = Directory::new("parquet-test-unsupported");
+    let file = directory.0.join("t.parquet");
+    let columns = "1::DECIMAL(19, 2) AS large, 'x' AS text, [1] AS list, 1::DECIMAL(18, 2) AS small";
+    duckdb(&format!("COPY (SELECT {columns}) TO '{}' (FORMAT parquet);\n", file.display()));
+    let mut engine = engine();
+    engine.add("t", engine.open(&[&file]).unwrap());
+    let error = |column: &str| engine.query(&format!("SELECT {column} FROM t GROUP BY {column}")).unwrap_err().to_string();
+    assert_eq!(error("large"), "not supported: column `large`, a decimal with more than 18 digits");
+    assert_eq!(error("text"), "not supported: column `text`, whose type can't be read yet");
+    assert_eq!(error("list"), "not supported: column `list`, which is nested");
+    assert_eq!(engine.query("SELECT small FROM t GROUP BY small").unwrap().rows.len(), 1);
+}
+
 /// What the footer proves about the values has to hold for all row groups, not only the first ones.
 #[test]
 fn statistics_of_all_row_groups() {

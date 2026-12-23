@@ -13,9 +13,9 @@ use crate::{
     storage::{LocalFile, Storage},
 };
 use column::ColumnReader;
-use compiler::{Condition, PipelineColumn};
+use compiler::{Condition, PipelineColumn, UnsupportedColumn};
 use content::PADDING;
-use metadata::{Metadata, TAIL, footer_len};
+use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{io, path::Path, sync::Arc};
 
 pub use column::Buffers;
@@ -24,8 +24,7 @@ pub use column::Buffers;
 pub struct ParquetTable {
     files: Vec<ParquetFile>,
     columns: Vec<TableColumn>,
-    /// Columns whose type we can't read, or that aren't the same in all files.
-    unsupported: Vec<String>,
+    unsupported: Vec<UnsupportedColumn>,
 }
 
 struct TableColumn {
@@ -38,6 +37,7 @@ struct TableColumn {
 struct InFile {
     /// Its number among all columns of the file with values.
     leaf: usize,
+    physical: Physical,
     /// Writers may declare a column as required in just those files where it has no nulls.
     optional: bool,
 }
@@ -79,11 +79,13 @@ impl ParquetTable {
         for column in &files[0].metadata.columns {
             let in_file = |file: &ParquetFile| {
                 let same = file.metadata.columns.iter().find(|c| c.name == column.name && c.ty == column.ty)?;
-                Some(InFile { leaf: same.leaf, optional: same.optional })
+                Some(InFile { leaf: same.leaf, physical: same.physical, optional: same.optional })
             };
+            let name = column.name.clone();
             match (column.ty, files.iter().map(in_file).collect()) {
-                (Some(ty), Some(files)) => columns.push(TableColumn { name: column.name.clone(), ty, files }),
-                _ => unsupported.push(column.name.clone()),
+                (Ok(ty), Some(files)) => columns.push(TableColumn { name, ty, files }),
+                (Ok(_), None) => unsupported.push(UnsupportedColumn { name, reason: "which isn't the same in all files".into() }),
+                (Err(reason), _) => unsupported.push(UnsupportedColumn { name, reason: reason.into() }),
             }
         }
         Ok(ParquetTable { files, columns, unsupported })
@@ -136,7 +138,7 @@ impl ParquetTable {
             let column = &self.columns[column.number];
             let in_file = &column.files[morsel.file];
             let pages = row_group.pages(in_file.leaf, in_file.optional, bytes)?;
-            readers.push(ColumnReader::new(column.ty.stored(), in_file.optional, pages, buffers));
+            readers.push(ColumnReader::new(column.ty.stored(), in_file.physical, in_file.optional, pages, buffers));
         }
         let mut batch = Vec::with_capacity(readers.len());
         for start in (0..row_group.rows).step_by(BATCH) {

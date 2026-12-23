@@ -25,8 +25,8 @@ impl Scope for TableScope<'_> {
 impl TableScope<'_> {
     fn named(&self, name: &Ident) -> Result<Expr> {
         let is_named = |column: &str| column.eq_ignore_ascii_case(&name.value);
-        if self.schema.unsupported.iter().any(|c| is_named(c)) {
-            return unsupported(format!("column `{name}`, whose type is unknown or differs between files"));
+        if let Some(column) = self.schema.unsupported.iter().find(|c| is_named(&c.name)) {
+            return unsupported(format!("column `{name}`, {}", column.reason));
         }
         let number = self.schema.columns.iter().position(|c| is_named(&c.name));
         let number = number.ok_or_else(|| Error::UnknownColumn(name.value.clone()))?;

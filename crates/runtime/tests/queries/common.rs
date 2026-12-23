@@ -59,6 +59,16 @@ pub struct TestColumn {
     pub nullable: bool,
 }
 
+/// The smallest and largest value that a column of this type can have in our tests.
+pub fn limits(ty: Type) -> (i64, i64) {
+    match ty {
+        // DuckDB can't read its own output for years before 1 or after 9999.
+        Type::Date => (-719_162, 2_932_896),
+        Type::Decimal { digits, .. } => (1 - 10i64.pow(digits as u32), 10i64.pow(digits as u32) - 1),
+        _ => (ty.stored().min(), ty.stored().max()),
+    }
+}
+
 /// Columns with all combinations of type, distribution and share of nulls.
 pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     let mut random = Random(seed);
@@ -221,7 +231,7 @@ pub fn create_table(columns: &[TestColumn], directory: &Path) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cell {
     Number(i128),
-    /// Everything that isn't an integer, as DuckDB prints it.
+    /// Everything that isn't an integer, as we print it.
     Text(String),
 }
 
@@ -231,7 +241,9 @@ impl Cell {
     }
 
     fn parse(text: &str) -> Cell {
-        text.parse().map_or_else(|_| Cell::Text(text.into()), Cell::Number)
+        // DuckDB leaves out the 0 before the point if a decimal only has digits after it.
+        let with_zero = || if text.starts_with('.') { format!("0{text}") } else { text.replace("-.", "-0.") };
+        text.parse().map_or_else(|_| Cell::Text(with_zero()), Cell::Number)
     }
 
     /// Whether it's not an integer with more than 64 bits, which can only be a sum.

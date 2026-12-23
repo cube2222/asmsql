@@ -82,8 +82,15 @@ pub struct Schema {
     /// The number of rows in the table.
     pub rows: usize,
     pub columns: Vec<Column>,
-    /// Names of columns that exist, but have a type we can't handle, or not the same one in all files.
-    pub unsupported: Vec<String>,
+    pub unsupported: Vec<UnsupportedColumn>,
+}
+
+/// A column that exists, but can't be used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnsupportedColumn {
+    pub name: String,
+    /// Continues a sentence after the name.
+    pub reason: String,
 }
 
 /// A chain of operators, from the table to the result: scan, filter, aggregate, filter, sort, limit,

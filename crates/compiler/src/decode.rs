@@ -15,6 +15,11 @@ pub enum Decoder {
     /// Unpacks differences and adds them up. `extra` is a [`DeltaState`]. The differences can have up
     /// to 64 bits for both types, because some writers don't let them wrap around.
     Delta { ty: ColumnType, width: usize },
+    /// Decimals as bytes: signed integers of `bytes` bytes, with the most significant one first. They have to
+    /// fit in the type. `extra` isn't used.
+    BigEndian { ty: ColumnType, bytes: usize },
+    /// The low halves of 64-bit integers. `extra` isn't used.
+    Narrow,
     /// Moves values to the rows that aren't null, and writes 0 for the others. `extra` is a bitmap
     /// of the rows that aren't null.
     Expand { ty: ColumnType },
@@ -36,14 +41,16 @@ pub struct DeltaState {
 }
 
 impl Decoder {
-    pub const COUNT: usize = 2 * (MAX_CODE_WIDTH + 1 + 65 + 1);
+    pub const COUNT: usize = 2 * (MAX_CODE_WIDTH + 1 + 65 + MAX_DECIMAL_BYTES + 1 + 1);
 
     /// A different number below `COUNT` for each decoder.
     pub fn number(self) -> usize {
         let (ty, kind) = match self {
             Decoder::Dictionary { ty, width } => (ty, width),
             Decoder::Delta { ty, width } => (ty, MAX_CODE_WIDTH + 1 + width),
-            Decoder::Expand { ty } => (ty, MAX_CODE_WIDTH + 1 + 65),
+            Decoder::BigEndian { ty, bytes } => (ty, MAX_CODE_WIDTH + 65 + bytes),
+            Decoder::Narrow => (ColumnType::Int32, MAX_CODE_WIDTH + 65 + MAX_DECIMAL_BYTES + 1),
+            Decoder::Expand { ty } => (ty, MAX_CODE_WIDTH + 65 + MAX_DECIMAL_BYTES + 2),
         };
         kind * 2 + (ty == ColumnType::Int64) as usize
     }
@@ -90,6 +97,23 @@ impl Decoder {
                 let next = f.fmov_x_d(next.cast());
                 f.str_x(next, extra, 0);
             }
+            Decoder::BigEndian { ty, bytes } => {
+                assert!((1..=MAX_DECIMAL_BYTES).contains(&bytes));
+                repeat(&mut f, groups, |f| {
+                    big_endian(f, ty, bytes, input, out);
+                    advance(f, input, 8 * bytes);
+                    advance(f, out, 8 * ty.width());
+                });
+            }
+            Decoder::Narrow => {
+                repeat(&mut f, groups, |f| {
+                    let [a, b, c, d] = [0, 16, 32, 48].map(|at| f.ldur_q(input, at));
+                    let values = [f.uzp1_4s(a.cast(), b.cast()), f.uzp1_4s(c.cast(), d.cast())];
+                    f.stp_q(values[0], values[1], out, 0);
+                    advance(f, input, 64);
+                    advance(f, out, 32);
+                });
+            }
             Decoder::Expand { ty } => {
                 repeat(&mut f, groups, |f| {
                     expand(f, ty, input, extra, out);
@@ -106,6 +130,9 @@ impl Decoder {
 
 /// The most that the format allows.
 pub const MAX_CODE_WIDTH: usize = 32;
+
+/// Wider ones would only have more copies of the sign.
+pub const MAX_DECIMAL_BYTES: usize = 8;
 
 fn repeat(f: &mut Builder, times: Var<X>, body: impl FnOnce(&mut Builder)) {
     let start = f.place_here();
@@ -280,6 +307,41 @@ fn delta64(f: &mut Builder, width: usize, input: Var<P>, min: Var<D2>, next: Var
     });
     f.stp_q(values[0], values[1], out, 0);
     f.stp_q(values[2], values[3], out, 32);
+}
+
+fn big_endian(f: &mut Builder, ty: ColumnType, bytes: usize, input: Var<P>, out: Var<P>) {
+    // As many as fit in 16 bytes, with their bytes in reverse at the top of a lane. The shift then moves
+    // them down and fills up the rest with the sign.
+    let lanes = |f: &mut Builder, lane_bytes: usize, first: usize| {
+        let packed = f.ldur_q(input, first * bytes);
+        let table = f.constant::<B16>(from_fn(|i| {
+            let (lane, from_top) = (i / lane_bytes, lane_bytes - 1 - i % lane_bytes);
+            if from_top < bytes { (lane * bytes + from_top) as u8 } else { 0xff }
+        }));
+        f.tbl_16b(packed.cast(), table)
+    };
+    let wide = |f: &mut Builder, first: usize| -> Val<D2> {
+        let lanes = lanes(f, 8, first).cast();
+        if bytes == 8 { lanes } else { f.sshr_2d(lanes, 64 - 8 * bytes) }
+    };
+    match ty {
+        ColumnType::Int32 => {
+            let [a, b] = [0, 4].map(|first| {
+                if bytes > 4 {
+                    let [a, b] = [first, first + 2].map(|first| wide(f, first));
+                    return f.uzp1_4s(a.cast(), b.cast());
+                }
+                let lanes = lanes(f, 4, first).cast();
+                if bytes == 4 { lanes } else { f.sshr_4s(lanes, 32 - 8 * bytes) }
+            });
+            f.stp_q(a, b, out, 0);
+        }
+        ColumnType::Int64 => {
+            let [a, b, c, d] = [0, 2, 4, 6].map(|first| wide(f, first));
+            f.stp_q(a, b, out, 0);
+            f.stp_q(c, d, out, 32);
+        }
+    }
 }
 
 /// For each mask of lanes, the table that moves the next values to those lanes.

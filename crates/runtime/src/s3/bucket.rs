@@ -42,7 +42,11 @@ pub struct Bucket {
     endpoint: Option<String>,
     site: Mutex<Arc<Site>>,
     limit: Limit,
-    latency: Latency,
+    /// Limits how many listings run at once. They don't wait for all the files that were found already.
+    listing: Semaphore,
+    /// How long it takes until a response starts, and how long the longest pause in it is.
+    latency: Usual,
+    pause: Usual,
 }
 
 /// Where a bucket is.
@@ -65,10 +69,8 @@ impl Answer {
         self.response.headers().get(name)?.to_str().ok()
     }
 
-    async fn body(mut self) -> io::Result<Vec<u8>> {
-        let body = self.connection.body(*self.response.body()).await?;
-        self.site.connections.put_back(self.connection);
-        Ok(body)
+    async fn body(&mut self) -> io::Result<Vec<u8>> {
+        self.connection.body(*self.response.body()).await
     }
 }
 
@@ -77,16 +79,18 @@ struct Failure {
     error: io::Error,
     /// Whether trying again could help.
     temporary: bool,
+    /// Whether the server said that it can't answer right now.
+    overloaded: bool,
 }
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
-        Failure { error, temporary: true }
+        Failure { error, temporary: true, overloaded: false }
     }
 }
 
 fn permanent(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Failure {
-    Failure { error: io::Error::other(error), temporary: false }
+    Failure { error: io::Error::other(error), temporary: false, overloaded: false }
 }
 
 impl Bucket {
@@ -94,7 +98,9 @@ impl Bucket {
         let endpoint = account.endpoint().await.map_err(io::Error::other)?;
         let region = account.region().await.map_err(io::Error::other)?;
         let site = Mutex::new(Arc::new(Site::new(name, endpoint.as_deref(), &region, account.options.patience)?));
-        Ok(Bucket { name: name.into(), account, endpoint, site, limit: Limit::new(), latency: Latency::new() })
+        let latency = Usual::new(Duration::from_millis(100), Duration::from_millis(80));
+        let pause = Usual::new(Duration::from_millis(50), Duration::from_millis(40));
+        Ok(Bucket { name: name.into(), account, endpoint, site, limit: Limit::new(), listing: Semaphore::new(64), latency, pause })
     }
 
     /// Reads the last `len` bytes of an object, or all of it if it's shorter. Also returns its ETag, which
@@ -112,12 +118,13 @@ impl Bucket {
     }
 
     async fn try_read_end(&self, key: &str, etag: Option<&str>, range: &str) -> Result<(End, String), Failure> {
-        let answer = self.send(&escape_path(key), &[("range", Some(range)), ("if-match", etag)]).await?;
+        let mut answer = self.send(&escape_path(key), &[("range", Some(range)), ("if-match", etag)]).await?;
         // Such as "bytes 100-199/200".
         let size = answer.header("content-range").and_then(|range| range.rsplit('/').next()?.parse().ok());
         let size = size.ok_or_else(|| permanent("the server doesn't support reading parts of a file"))?;
         let etag = answer.header("etag").unwrap_or_default().to_string();
-        Ok((End { size, bytes: answer.body().await? }, etag))
+        let bytes = answer.body().await;
+        Ok((End { size, bytes: self.finish(answer, bytes)? }, etag))
     }
 
     /// Reads a part of an object. If it fails in the middle, it continues from there.
@@ -125,31 +132,32 @@ impl Bucket {
         let _permit = self.limit.acquire((part.range.end - part.range.start) as usize).await;
         let path = escape_path(key);
         let mut retries = Retries::default();
-        while let Err(failure) = self.try_read(&path, etag, &mut part).await {
-            retries.after(failure).await?;
+        loop {
+            let start = part.range.start;
+            match self.try_read(&path, etag, &mut part).await {
+                Ok(()) => return Ok(()),
+                Err(failure) => retries.after(failure).await?,
+            }
+            if part.range.start > start {
+                retries = Retries::default();
+            }
         }
-        Ok(())
     }
 
     async fn try_read(&self, path: &str, etag: &str, part: &mut Part<'_>) -> Result<(), Failure> {
         let Range { start, end } = part.range;
         let range = format!("bytes={start}-{}", end - 1);
-        let Answer { site, mut connection, response } = self.send(path, &[("range", Some(&range)), ("if-match", Some(etag))]).await?;
-        if *response.body() != Length::Known((end - start) as usize) {
+        let mut answer = self.send(path, &[("range", Some(&range)), ("if-match", Some(etag))]).await?;
+        if *answer.response.body() != Length::Known((end - start) as usize) {
             return Err(permanent("the server returned another range than the requested one"));
         }
-        let mut unused = [0; 8 << 10];
-        while !part.range.is_empty() {
-            let n = connection.read(part.next(&mut unused)).await?;
-            part.advance(n);
-        }
-        site.connections.put_back(connection);
-        Ok(())
+        let received = part.fill(&mut answer.connection).await;
+        self.finish(answer, received)
     }
 
     /// Requests a page of a listing.
     pub async fn list(&self, query: &[(&str, &str)]) -> io::Result<Vec<u8>> {
-        let _permit = self.limit.acquire(0).await;
+        let _permit = self.listing.acquire().await.expect("it's never closed");
         let escape = |text| utf8_percent_encode(text, &IN_QUERY);
         let query: Vec<String> = query.iter().map(|(name, value)| format!("{name}={}", escape(value))).collect();
         let target = format!("?{}", query.join("&"));
@@ -163,14 +171,31 @@ impl Bucket {
     }
 
     async fn try_list(&self, target: &str) -> Result<Vec<u8>, Failure> {
-        Ok(self.send(target, &[]).await?.body().await?)
+        let mut answer = self.send(target, &[]).await?;
+        let page = answer.body().await;
+        self.finish(answer, page)
+    }
+
+    /// To be called after reading the body, with the result of that.
+    fn finish<T>(&self, answer: Answer, received: io::Result<T>) -> Result<T, Failure> {
+        match &received {
+            Ok(_) => {
+                self.pause.record(answer.connection.paused);
+                answer.site.connections.put_back(answer.connection);
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => self.pause.count_unusual(),
+            Err(_) => {}
+        }
+        Ok(received?)
     }
 
     fn site(&self) -> Arc<Site> {
         self.site.lock().unwrap().clone()
     }
 
-    /// Sends a request, and returns once a successful response starts.
+    /// Sends a request, and returns once a successful response starts. If that one pauses for long, it's an
+    /// error. When data gets lost, it takes at least 200 ms until S3 sends it again, and continuing with
+    /// another request is faster.
     async fn send(&self, target: &str, headers: &[(&str, Option<&str>)]) -> Result<Answer, Failure> {
         loop {
             let site = self.site();
@@ -183,8 +208,9 @@ impl Bucket {
             let (mut head, body) = request.body([0; 0]).map_err(permanent)?.into_parts();
             let signed = self.account.sign(&mut head, &site.region).await.map_err(permanent)?;
             let request = Request::from_parts(head, body);
-            let (connection, response) = self.latency.first(|| site.connections.send(&request)).await?;
-            let answer = Answer { site, connection, response };
+            let (mut connection, response) = self.latency.race(|| site.connections.send(&request)).await?;
+            connection.longest_pause = self.pause.limit().unwrap_or(self.account.options.patience);
+            let mut answer = Answer { site, connection, response };
             if answer.response.status().is_success() {
                 return Ok(answer);
             }
@@ -198,7 +224,7 @@ impl Bucket {
                 message += " (the request wasn't signed, because there are no credentials)";
             }
             let temporary = status.is_server_error() || [StatusCode::TOO_MANY_REQUESTS, StatusCode::REQUEST_TIMEOUT].contains(&status);
-            return Err(Failure { error: io::Error::other(message), temporary });
+            return Err(Failure { error: io::Error::other(message), temporary, overloaded: true });
         }
     }
 }
@@ -242,7 +268,11 @@ impl Retries {
         if !failure.temporary || self.0 == ATTEMPTS {
             return Err(failure.error);
         }
-        let longest = LONGEST_WAIT.min(FIRST_WAIT * 2u32.pow(self.0 - 1));
+        let longest = match self.0 {
+            // The server is fine, it was only this connection.
+            1 if !failure.overloaded => Duration::ZERO,
+            failures => LONGEST_WAIT.min(FIRST_WAIT * 2u32.pow(failures - 1)),
+        };
         // Every `RandomState` has different keys.
         let random = RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
         sleep(longest.mul_f64(random)).await;
@@ -252,64 +282,81 @@ impl Retries {
 
 /// Limits how many requests run at once, but allows more if they are small.
 ///
-/// A small request mostly waits for its first byte, and a large one needs a good part of the network
-/// all the time. So each takes as many permits as the share of the time in which it receives data.
-struct Limit {
-    permits: Semaphore,
-    least: u32,
-}
+/// A small request mostly waits for its first byte, while a large one receives data most of the time. So
+/// each takes permits for the share of the time in which it receives data. With too few requests, the
+/// network isn't busy. With too many, it loses packets, and S3 takes a while to send them again.
+struct Limit(Semaphore);
 
 /// Permits for a connection that receives data all the time.
-const FULL: usize = 256;
+const FULL: usize = 1024;
 
-/// Never more requests than this, however small they are.
-const MOST_REQUESTS: usize = 512;
+/// How many of those fill the network, for each core. Cloud instances with more cores have faster
+/// networks as well. This is measured on one with 8 cores and 17 Gbit/s.
+const PER_CORE: usize = 2;
 
-/// What a connection could receive while it waits for the first byte.
+/// The fewest permits that a request takes, so that there are never too many connections.
+const LEAST: usize = 16;
+
+/// What a connection could receive in the time that it takes until the first byte.
 const LATENCY_BYTES: usize = 3 << 20;
 
 impl Limit {
     fn new() -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let permits = (3 * cores).max(24) * FULL;
-        Limit { permits: Semaphore::new(permits), least: permits.div_ceil(MOST_REQUESTS) as u32 }
+        Limit(Semaphore::new(PER_CORE * cores.max(8) * FULL))
     }
 
     async fn acquire(&self, bytes: usize) -> SemaphorePermit<'_> {
-        let permits = (FULL * bytes / (bytes + LATENCY_BYTES)) as u32;
-        self.permits.acquire_many(permits.max(self.least)).await.expect("it's never closed")
+        let permits = (FULL * bytes / (bytes + LATENCY_BYTES)).max(LEAST);
+        self.0.acquire_many(permits as u32).await.expect("it's never closed")
     }
 }
 
-/// How long it takes until responses start, to notice when one takes unusually long.
-struct Latency {
+/// How long something usually takes, to notice when it takes unusually long.
+struct Usual {
     /// A moving average, in microseconds.
     average: AtomicU64,
-    requests: AtomicUsize,
-    repeated: AtomicUsize,
+    /// Less than this is never unusual.
+    least: Duration,
+    times: AtomicUsize,
+    unusual: AtomicUsize,
 }
 
-impl Latency {
-    fn new() -> Self {
-        Latency { average: AtomicU64::new(250_000), requests: AtomicUsize::new(0), repeated: AtomicUsize::new(0) }
+impl Usual {
+    /// It starts with a guess, which soon doesn't matter anymore.
+    fn new(guess: Duration, least: Duration) -> Self {
+        Usual { average: AtomicU64::new(guess.as_micros() as u64), least, times: Default::default(), unusual: Default::default() }
     }
 
-    /// Sends a request, and once more if there's no answer after a while. Returns what comes first.
-    /// That's limited to a small part of all requests, so that it can't overload a slow server.
-    async fn first<T, F: Future<Output = io::Result<T>>>(&self, send: impl Fn() -> F) -> io::Result<T> {
-        let started = Instant::now();
-        let requests = self.requests.fetch_add(1, Relaxed);
-        let unusual = Duration::from_micros(self.average.load(Relaxed) * 4).max(Duration::from_millis(100));
-        let mut first = Box::pin(send());
-        let answer = tokio::select! {
-            answer = &mut first => answer,
-            () = sleep(unusual), if self.repeated.load(Relaxed) <= requests / 20 => {
-                self.repeated.fetch_add(1, Relaxed);
-                select_ok([first, Box::pin(send())]).await.map(|(answer, _)| answer)
+    fn record(&self, time: Duration) {
+        self.times.fetch_add(1, Relaxed);
+        let average = self.average.load(Relaxed);
+        self.average.store((average * 15 + time.as_micros() as u64) / 16, Relaxed);
+    }
+
+    fn count_unusual(&self) {
+        self.unusual.fetch_add(1, Relaxed);
+    }
+
+    /// From when on a time is unusual. If that already happened often, there's no limit, so that a slow
+    /// server or network doesn't get even more to do.
+    fn limit(&self) -> Option<Duration> {
+        let few = self.unusual.load(Relaxed) < 5 + self.times.load(Relaxed) / 20;
+        few.then(|| Duration::from_micros(self.average.load(Relaxed) * 4).max(self.least))
+    }
+
+    /// Runs something, and once more if it takes unusually long. Returns what's done first.
+    async fn race<T, F: Future<Output = io::Result<T>>>(&self, run: impl Fn() -> F) -> io::Result<T> {
+        let (started, limit) = (Instant::now(), self.limit());
+        let mut first = Box::pin(run());
+        let result = tokio::select! {
+            result = &mut first => result,
+            () = sleep(limit.unwrap_or_default()), if limit.is_some() => {
+                self.count_unusual();
+                select_ok([first, Box::pin(run())]).await.map(|(result, _)| result)
             }
         };
-        let (micros, average) = (started.elapsed().as_micros() as u64, self.average.load(Relaxed));
-        self.average.store((average * 15 + micros) / 16, Relaxed);
-        answer
+        self.record(started.elapsed());
+        result
     }
 }

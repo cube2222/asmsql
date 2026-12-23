@@ -91,13 +91,13 @@ fn only_what_is_needed_is_read() {
         server.ranges().into_iter().map(|(_, range)| range).collect::<Vec<Range<usize>>>()
     };
     let size = server.files.lock().unwrap()["large.parquet"].len();
-    // Two for each of the columns, with a bit less than 4.8 MB, and the footer.
+    // Three for each of the columns, with a bit less than 4.8 MB, and the footer.
     let ranges = read(LARGE);
-    assert_eq!((ranges.len(), ranges.last()), (5, Some(&(size - (64 << 10)..size))));
+    assert_eq!((ranges.len(), ranges.last()), (7, Some(&(size - (64 << 10)..size))));
     let column = 600_000 * 8;
-    let total: usize = ranges[..4].iter().map(|range| range.len()).sum();
+    let total: usize = ranges[..6].iter().map(|range| range.len()).sum();
     assert!((2 * column * 9 / 10..2 * column).contains(&total), "{ranges:?}");
-    assert!(ranges[0].end == ranges[1].start && ranges[2].end == ranges[3].start);
+    assert!([0, 1, 3, 4].iter().all(|i| ranges[*i].end == ranges[i + 1].start), "{ranges:?}");
     // The statistics rule out all rows.
     assert_eq!(read("SELECT count(*), sum(v) FROM 's3://bucket/large.parquet' WHERE a < 0").len(), 1);
 }
@@ -105,7 +105,7 @@ fn only_what_is_needed_is_read() {
 #[test]
 fn failures_are_tried_again() {
     let (engine, server) = setup();
-    server.answer(|i| match i % 9 {
+    server.answer(|i| match i % 18 {
         0 => Answer::Status(503),
         1 => Answer::Close,
         2 => Answer::BreakOff,
@@ -140,9 +140,9 @@ fn a_request_continues_where_it_broke_off() {
     // The first part of the column, after a magic number.
     server.answer_ranges(|_, range| if range.start == 4 { Answer::BreakOff } else { NOW });
     assert_correct(&engine, "SELECT sum(a), count(*) FROM 's3://bucket/large.parquet'");
-    // Two parts, the rest of the one that broke off, and the footer.
+    // Three parts, the rest of the one that broke off, and the footer.
     let reads = server.ranges();
-    let [(_, broken), (_, rest), _, _] = &reads[..] else { panic!("{reads:?}") };
+    let [(_, broken), (_, rest), _, _, _] = &reads[..] else { panic!("{reads:?}") };
     assert_eq!(*rest, broken.start + broken.len() / 2..broken.end);
 }
 

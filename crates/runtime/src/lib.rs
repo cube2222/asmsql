@@ -117,7 +117,8 @@ impl Default for Options {
     }
 }
 
-/// How much of the memory for files a query may use at first.
+/// How much of the memory for files a query may use at first, if it could be done before it has read
+/// everything. Others use all of it, so that the network is busy right away.
 const START_MEMORY: usize = 32 << 20;
 
 /// Runs queries over the tables that were added to it.
@@ -135,7 +136,8 @@ impl Engine {
     pub fn new(options: Options) -> Self {
         let mut io = tokio::runtime::Builder::new_multi_thread();
         // Reading local files that are cached mostly copies memory, so more threads don't help.
-        io.enable_all().worker_threads(2).max_blocking_threads(options.threads);
+        // For files on S3, a thread handles about 1.5 GB/s.
+        io.enable_all().worker_threads((options.threads / 4).max(2)).max_blocking_threads(options.threads);
         let io = io.build().expect("the operating system can start threads");
         let s3 = S3::new(options.s3.clone());
         Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default() }
@@ -171,7 +173,7 @@ impl Engine {
 
     /// How much memory files may take that are read as a whole when they are opened.
     fn memory_for_files(&self) -> usize {
-        self.options.memory / 2
+        self.options.memory / 8 * 7
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
@@ -260,7 +262,7 @@ impl Engine {
                 let (morsels, pool) = (table.morsels(columns, conditions, *enough), self.read_buffers.clone());
                 // With a limit, the first morsel of each thread can be enough.
                 let first: usize = morsels.iter().take(self.options.threads).map(|(_, fetch)| fetch.bytes()).sum();
-                let start = if pipelines.can_end_early() { first.min(START_MEMORY) } else { START_MEMORY };
+                let start = if pipelines.can_end_early() { first.min(START_MEMORY) } else { self.options.memory };
                 let budget = Budget::new(start, self.options.memory - table.in_memory());
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));

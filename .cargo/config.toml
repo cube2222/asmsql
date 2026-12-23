@@ -1,3 +1,8 @@
 # Everything is compiled for the machine that it's built on, as generated code is too.
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+# Encryption gets its random numbers from the operating system. The library's own source would take
+# 25 ms when it starts.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

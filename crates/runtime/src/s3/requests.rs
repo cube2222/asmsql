@@ -3,10 +3,11 @@
 //! Large ranges are split, because a single connection only gets about 100 MB/s from S3. Ranges that are
 //! close together share a request. The sizes are measured in `research/20261223-files-on-s3.md`.
 
-use std::{collections::VecDeque, ops::Range};
+use super::http::Connection;
+use std::{collections::VecDeque, io, ops::Range};
 
 /// The most bytes to read with one request.
-const PART: usize = 4 << 20;
+const PART: usize = 2 << 20;
 
 /// Reading this many bytes that nobody needs costs less than another request.
 const GAP: u64 = 128 << 10;
@@ -35,9 +36,19 @@ impl Target<'_> {
 }
 
 impl<'a> Part<'a> {
+    /// Reads what's left of the range. It can continue after an error.
+    pub async fn fill(&mut self, connection: &mut Connection) -> io::Result<()> {
+        let mut unused = [0; 8 << 10];
+        while !self.range.is_empty() {
+            let n = connection.read(self.next(&mut unused)).await?;
+            self.advance(n);
+        }
+        Ok(())
+    }
+
     /// Where the next bytes go. It's empty once there are none left. Bytes that aren't needed go into
     /// `unused`, as far as they fit.
-    pub fn next<'b>(&'b mut self, unused: &'b mut [u8]) -> &'b mut [u8] {
+    fn next<'b>(&'b mut self, unused: &'b mut [u8]) -> &'b mut [u8] {
         match self.targets.front_mut() {
             None => &mut [],
             Some(Target::Gap(len)) => {
@@ -49,7 +60,7 @@ impl<'a> Part<'a> {
     }
 
     /// Notes that the first `n` bytes of `next` are filled.
-    pub fn advance(&mut self, n: usize) {
+    fn advance(&mut self, n: usize) {
         self.range.start += n as u64;
         let target = self.targets.pop_front().expect("there are bytes left");
         let left = target.len() - n;

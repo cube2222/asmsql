@@ -19,6 +19,12 @@ if ! command -v duckdb; then
   install "$(find /tmp/duckdb -type f -name duckdb)" ~/.local/bin/duckdb
 fi
 
+# Downloads files from S3, for the benchmark that compares with doing that first.
+if [ ! -x local/tools/bin/s5cmd ]; then
+  mkdir -p local/tools/bin
+  curl -fsSL "https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Linux-arm64.tar.gz" | tar -xz -C local/tools/bin s5cmd
+fi
+
 # Takes a few minutes, so the data is made at the same time.
 if [ ! -x local/tools/bin/datafusion-cli ]; then
   RUSTFLAGS="-C target-cpu=native" cargo install --quiet --locked --root local/tools --version "$datafusion_version" datafusion-cli &

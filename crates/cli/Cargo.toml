@@ -14,3 +14,7 @@ runtime = { path = "../runtime" }
 [[bench]]
 name = "engines"
 harness = false
+
+[[bench]]
+name = "s3"
+harness = false

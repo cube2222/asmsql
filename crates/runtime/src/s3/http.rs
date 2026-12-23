@@ -6,7 +6,10 @@ use http::{
     Request, Response,
     header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING},
 };
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -24,8 +27,12 @@ pub struct Connection {
     end: usize,
     /// Whether the server allows another request after the current one.
     pub reusable: bool,
-    /// How long to wait for the next bytes.
+    /// How long to wait for a response.
     patience: Duration,
+    /// How long to wait for the next bytes. A new request sets it back to `patience`.
+    pub longest_pause: Duration,
+    /// How long it took until the next bytes came, at most, since the start of the response.
+    pub paused: Duration,
 }
 
 /// How to tell where the body of a response ends.
@@ -42,16 +49,18 @@ fn invalid(message: &str) -> io::Error {
 
 impl Connection {
     pub fn new(stream: impl Stream + 'static, patience: Duration) -> Self {
-        Connection { stream: Box::new(stream), received: vec![0; 16 << 10], start: 0, end: 0, reusable: true, patience }
+        Connection { stream: Box::new(stream), received: vec![0; 16 << 10], start: 0, end: 0, reusable: true, patience, longest_pause: patience, paused: Duration::ZERO }
     }
 
     /// Sends a request and waits for the head of its response. The previous body must have been read.
     pub async fn send(&mut self, request: &Request<impl AsRef<[u8]>>) -> io::Result<Response<Length>> {
+        self.longest_pause = self.patience;
         self.stream.write_all(&encode(request)).await?;
         self.stream.flush().await?;
         loop {
             if let Some((response, len)) = parse_head(&self.received[self.start..self.end])? {
                 self.start += len;
+                self.paused = Duration::ZERO;
                 self.reusable = response.headers().get(CONNECTION).is_none_or(|value| !value.as_bytes().eq_ignore_ascii_case(b"close"));
                 return Ok(response);
             }
@@ -66,7 +75,9 @@ impl Connection {
         if self.end == self.received.len() {
             self.received.resize(2 * self.end, 0);
         }
-        self.end += read(&mut self.stream, &mut self.received[self.end..], self.patience).await?;
+        let (started, target) = (Instant::now(), &mut self.received[self.end..]);
+        self.end += read(&mut self.stream, target, self.longest_pause).await?;
+        self.paused = self.paused.max(started.elapsed());
         Ok(())
     }
 
@@ -79,7 +90,10 @@ impl Connection {
             self.start += n;
             return Ok(n);
         }
-        read(&mut self.stream, target, self.patience).await
+        let started = Instant::now();
+        let n = read(&mut self.stream, target, self.longest_pause).await?;
+        self.paused = self.paused.max(started.elapsed());
+        Ok(n)
     }
 
     async fn read_exact(&mut self, mut target: &mut [u8]) -> io::Result<()> {
@@ -134,8 +148,8 @@ impl Connection {
 }
 
 /// Reads at least one byte.
-async fn read(stream: &mut (impl AsyncRead + Unpin), target: &mut [u8], patience: Duration) -> io::Result<usize> {
-    match timeout(patience, stream.read(target)).await {
+async fn read(stream: &mut (impl AsyncRead + Unpin), target: &mut [u8], longest_pause: Duration) -> io::Result<usize> {
+    match timeout(longest_pause, stream.read(target)).await {
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the server doesn't answer")),
         Ok(Ok(0)) => Err(io::ErrorKind::UnexpectedEof.into()),
         Ok(n) => n,

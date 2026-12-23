@@ -4,7 +4,7 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 
 ## Where we are
 
-**The first two slices of the engine work.** It takes a SQL query, turns it into ARM64 code, and runs it on all cores over tables in memory and local Parquet files:
+**The first two slices of the engine work.** It takes a SQL query, turns it into ARM64 code, and runs it on all cores over tables in memory, and Parquet files that are local or on S3:
 
 ```sh
 cargo run --release -- "SELECT k, sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20"
@@ -27,7 +27,7 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**In progress since 2026-12-23: the third slice, and S3 next to it.** Several agents work on them at once, which Kuba gave the go-ahead for. Of the third slice, only expressions are missing. Steps 2 to 4 have to wait, because they change the same files and build on each other. [How we work in parallel](#working-in-parallel) has the rules.
+**In progress since 2026-12-23: the third slice.** Several agents work on it at once, which Kuba gave the go-ahead for, and only expressions are missing. Next to it, they also built most of [step 7](#7-files-on-s3), files on S3. Steps 2 to 4 have to wait, because they change the same files and build on each other. [How we work in parallel](#working-in-parallel) has the rules.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
@@ -164,18 +164,18 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **Reading from S3,** for all formats that we have by then.
 - **Especially many small files,** such as a very large number of CSV files. (Kuba)
-- **This is one of the reasons for this project:** with DuckDB, it was faster for Kuba to first download everything with a Go program.
+- **This is one of the reasons for this project:** with DuckDB, it was faster for Kuba to first download everything with a Go program. We could [reproduce that](research/20261223-files-on-s3.md#against-duckdb-datafusion-and-downloading-first).
 
 **Goals:** never slower than downloading all files first and then querying them locally. The network is always busy while there's something to fetch, workers don't wait if there's work, memory stays within its budget, and `LIMIT` stops fetching. So far, all benchmarks used local files in memory, so this is the first real test of our [async IO](research/20261223-execution-and-io.md#plan).
 
-**In progress,** for Parquet files. CSV files on S3 follow after step 5. This is the plan:
+**Done for Parquet files,** on 2026-12-23. CSV files on S3 follow after step 5. How it works, and all measurements, are in the [results](research/20261223-files-on-s3.md).
 
-- **`'s3://bucket/path/*.parquet'` works like a local pattern.** Listing the bucket also returns the size of each file, so there's no extra request per file.
-- **It sits behind the [`Storage`](crates/runtime/src/storage.rs) trait,** so the rest of the engine doesn't notice.
-- **As few round trips as possible.** Ranges that are close together are read at once, large ones are split into several requests, and small files are read as a whole.
-- **Many requests at once,** as far as the memory budget allows. It starts small, so that a `LIMIT` doesn't read far ahead.
-- **Requests that fail or hang are tried again.**
-- **Tests** use a small S3 server of our own that is slow, fails and reorders answers. Benchmarks use a real bucket, from the Graviton machine in the same region, against DuckDB, DataFusion, and downloading everything first.
+- **`'s3://bucket/path/*.parquet'` works like a local pattern,** with the same settings and credentials as AWS's own tools.
+- **It's faster than DuckDB, DataFusion and downloading first** on all 11 queries of its benchmark, by 1.1 to 4.1x compared with the best of them. That's from an AWS machine in the same region as the bucket. From elsewhere, we only checked that it works.
+- **How many requests run at once depends on their size,** because too many are as slow as too few. The numbers are only measured on that one machine.
+- **Requests that fail or hang are tried again,** on another connection.
+- **It has its own HTTP client,** because it decides about every connection. Together with encryption and AWS's credentials, it still brought the number of packages from 34 to 124.
+- **One goal isn't met: a `LIMIT` over many small files still reads all of them,** because all files are opened before the query is planned. With large files, it only reads a few MB.
 
 ### 8. Spilling to disk
 
@@ -201,6 +201,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
 | The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
+| Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |
 | Measurements of the prototype | [prototype results](research/20261223-prototype-results.md) |
@@ -252,7 +253,8 @@ crates/runtime/             everything around generated code: files, threads, me
   src/lib.rs                  `Engine`: tables, options, and running a query
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches
   src/memory.rs               tables in memory
-  src/storage.rs              where bytes come from. Uses cached files in place
+  src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
+  src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling, stopping early
   src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
   src/kernels.rs              compiles kernels, and keeps the shared ones
@@ -263,14 +265,17 @@ crates/runtime/             everything around generated code: files, threads, me
   src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part
   src/limit.rs                the memory limit of a query
   src/result.rs               the rows of a result, and their values with types
-  src/allocator.rs            settings for Linux's memory allocator, for programs to call when they start
+  src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
   tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
+  tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool
   benches/engines.rs          the benchmark against DuckDB and DataFusion
+  benches/s3.rs               the same for files on S3, and against downloading them first
 
 scripts/linux_setup.sh      prepares a fresh Ubuntu machine for tests and benchmarks
+scripts/s3_data.sh          fills a bucket with the files for the S3 benchmark
 poc/                        the prototype, a separate workspace with its own README
 research/                   notes, see the table above
 local/                      data and tools, not checked in
@@ -516,6 +521,9 @@ cargo test                       # takes seconds; run it after every change
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name
 cargo bench -p cli -- all        # everything, several minutes
+
+# Files on S3, from a machine in the same region as the bucket. Takes several minutes.
+S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
 ```
 
 **Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them when a slice or an experiment is finished.
@@ -537,7 +545,7 @@ While several agents work at once (Kuba, 2026-12-23):
 - **Benchmarks only run on the Graviton machine, one at a time.** `local/aws/run.sh cargo bench -p cli -- tpch` waits for `local/benchmark.lock`, copies the workspace there, and runs the command. It also starts the machine if it's paused. After an hour without use, the machine stops by itself. The M4 is still the primary target, so it gets a full benchmark once the agents are done.
 - **Each agent has its own copy of the repository,** made with `local/add_workspace.sh <name>`. It's a `jj` workspace in `local/workspaces/`, with links to the shared data and tools.
 - **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`.
-- **The bucket for S3** is in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.
+- **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.
 
 ### Other notes
 

@@ -8,7 +8,7 @@ How work is scheduled and data gets to generated code. It comes from conversatio
 
 Kuba's experience with DuckDB, from [idea.md](../idea.md): querying remote files was much slower than first downloading them all with a Go program and then running DuckDB on the local copies. With a fast engine, IO on something like S3 tends to become the bottleneck, so it has to overlap well with processing.
 
-We haven't reproduced this, or looked into its cause.
+**We could reproduce it** for many small files. With 10,000 of them, downloading first is 4 to 5x faster than DuckDB 2.0.1 with its default settings, because DuckDB only does 32 requests at once. Our engine is [faster than both](20261223-files-on-s3.md#against-duckdb-datafusion-and-downloading-first).
 
 ## Plan
 
@@ -20,7 +20,7 @@ CPU workers:                              → decompress → kernels → sink
 ```
 
 - **Separate threads.** Tokio does the IO, and our own threads do the CPU work. So the number of requests in flight doesn't depend on the number of cores.
-- **A memory budget controls prefetching.** A fetch reserves its bytes first, and they are released when its morsel is done. The budget starts small and ramps up, so that `LIMIT 10` doesn't fetch far ahead.
+- **A memory budget controls prefetching.** A fetch reserves its bytes first, and they are released when its morsel is done. With a `LIMIT`, the budget starts small and ramps up, so that it doesn't fetch far ahead. Other queries start with all of it, so that the [network is busy](20261223-files-on-s3.md#what-made-it-faster) right away.
 - **Pipelines run in dependency order.** A join's probe side only gets a small part of the budget until its build side is done, so that it can't starve the build.
 - **Cancelling is one signal.** `LIMIT`, errors and Ctrl-C all stop handing out morsels and drop pending fetches.
 - **Anything that waits splits the pipeline.** A lateral join against Postgres ends one pipeline by writing a batch of keys. IO tasks run the lookups, and the results become morsels for the next pipeline. Slow output works the same way.
@@ -87,4 +87,3 @@ The numbers behind this are in [file formats](20261223-file-formats.md#what-snap
 ## Open questions
 
 - Does the same approach work for zstd?
-- What does DuckDB do today when reading many remote files, and where does its time go?

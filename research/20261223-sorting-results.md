@@ -148,7 +148,7 @@ Whether a query fails never depends on which thread is faster:
 ## Limits
 
 - **All rows have to fit in memory,** once packed, and again as the result. Together with groups, they may take half of the machine's memory by default.
-- **A row of the result can have up to 4,095 numbers.** A column that can be null takes two.
+- **A row of the result can have up to 4,095 numbers** of 64 bits. A column that can be null takes two. With 8 columns, returning all rows takes 24.5 ms even without sorting, out of 75.7.
 
 ## Open questions
 
@@ -160,4 +160,3 @@ Whether a query fails never depends on which thread is faster:
 
 - **Skipping row groups with the bound.** DataFusion needs 1 ms for sorted data this way, and we need 4.5.
 - **Reading other columns only where a row was good enough.** With two columns, this could take at most a third off `LIMIT 10`. With 8 columns, it could be up to 4x faster: 14.8 ms, against 3.3 with only the key.
-- **Smaller numbers in results.** Every value takes 64 bits, and those that can be null take 128. With 8 columns, returning all rows takes 24.5 ms even without sorting, out of 75.7.

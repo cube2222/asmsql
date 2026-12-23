@@ -2,7 +2,7 @@
 
 Decisions made on top of `idea.md`. Where the two disagree, this file wins.
 
-This file is written by Agents based on decisions made in conversations. Only decisions belong here. Ideas for operators live in the [operators note](research/20261223-operators-architecture.md), and are not decisions until they show up here.
+This file is written by Agents based on decisions made in conversations. Only decisions belong here. The research notes also contain loose ideas, marked as such, which are not decisions until they show up here.
 
 ---
 

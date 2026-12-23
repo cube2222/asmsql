@@ -1,6 +1,8 @@
 # Execution and IO
 
-How work is scheduled and data gets to generated code. This is a design discussed by Kuba and Claude on 2026-12-23, and nothing here is built yet. The operators are covered in the [operators note](20261223-operators-architecture.md), and code generation in [compiling queries](20261223-compiling-queries.md).
+How work is scheduled and data gets to generated code. It comes from conversations between Kuba and Claude on 2026-12-23, and nothing here is built yet. The operators are covered in the [operators note](20261223-operators-architecture.md), and code generation in [compiling queries](20261223-compiling-queries.md).
+
+**How to read this:** the *Plan* section is what we agreed to build. The *Loose ideas* section is things we might try, with no commitment.
 
 ## Why this matters
 
@@ -8,7 +10,7 @@ Kuba's experience with DuckDB, from [idea.md](../idea.md): querying remote files
 
 We haven't reproduced this, or looked into its cause.
 
-## Design
+## Plan
 
 **Generated code is synchronous and never waits.** Rust handles everything around it.
 
@@ -22,22 +24,18 @@ CPU workers:                              → decompress → kernels → sink
 - **Pipelines run in dependency order.** A join's probe side only gets a small part of the budget until its build side is done, so that it can't starve the build.
 - **Cancelling is one signal.** `LIMIT`, errors and Ctrl-C all stop handing out morsels and drop pending fetches.
 - **Anything that waits splits the pipeline.** A lateral join against Postgres ends one pipeline by writing a batch of keys. IO tasks run the lookups, and the results become morsels for the next pipeline. Slow output works the same way.
+- **Decompression hands over pieces of a page,** not necessarily whole pages. At first the piece can simply be the whole page. This leaves room for the ideas below.
+- **Testing:** a fake slow source delays and reorders responses, which tests the orchestration without needing S3.
 
-### Decompression as part of the scan
+## Loose ideas: decompression as part of the scan
 
 The usual way is to decompress a whole page and then decode it. Snappy takes about 75% of the prototype's time on plain Parquet, so this is the biggest known opportunity. If it were free, the simple filter would drop from 16 to about 4 ms, and the `URL` search from 47 to about 11 ms. ([Prototype results](20261223-prototype-results.md#where-the-time-goes))
 
-- **Work in pieces.** Decompress part of a page and process it while it's still in cache. In the files we looked at, matches never reach back more than 64 KB. That isn't guaranteed by the format, so longer ones need a fallback.
+- **Work in small pieces.** Decompress part of a page and process it while it's still in cache. In the files we looked at, matches never reach back more than 64 KB. That isn't guaranteed by the format, so longer ones need a fallback.
 - **Make short copies fast.** The expensive columns consist mostly of short matches, so a NEON decompressor tuned for those might gain a lot.
 - **Read raw blocks in place.** Incompressible columns are stored as long uncompressed blocks, which kernels could read directly. They are already cheap to copy, so the gain is small.
 
 The numbers behind this are in [file formats](20261223-file-formats.md#what-snappy-pages-look-like).
-
-To leave room for this, decompression should hand over pieces of a page rather than whole pages.
-
-### Testing
-
-A fake slow source that delays and reorders responses tests the orchestration without needing S3.
 
 ## Open questions
 

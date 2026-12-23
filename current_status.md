@@ -16,7 +16,7 @@ It's a throwaway for learning, not the start of the engine. Its Parquet containe
 |---|---|
 | Vision | [idea.md](idea.md) |
 | Decisions, which win over the vision | [clarifications.md](clarifications.md) |
-| Ideas for each operator | [operators architecture](research/20261223-operators-architecture.md) |
+| Operators, mostly loose ideas | [operators architecture](research/20261223-operators-architecture.md) |
 | Code emission, IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |
 | Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
@@ -24,6 +24,8 @@ It's a throwaway for learning, not the start of the engine. Its Parquet containe
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
 | Papers | `research/papers/` |
 | OctoSQL's source, for reference | `local/octosql` (not checked in) |
+
+The notes mark everything as either a **plan** (agreed, we intend to build it) or a **loose idea** (might try it, no commitment). Keep it that way, and only turn an idea into a plan when Kuba agrees.
 
 ## What we learned, in short
 
@@ -33,7 +35,7 @@ It's a throwaway for learning, not the start of the engine. Its Parquet containe
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
 
-## Next step
+## Plan: the next step
 
 Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration, and asked to have it recorded before going further. **Nothing has been started, so check with Kuba before you begin.**
 
@@ -54,9 +56,9 @@ Not discussed yet:
 - which SQL parser to use, or whether to write one
 - how the code is organized into crates
 
-## Ideas to try later
+## Loose ideas
 
-Kuba likes all of these. None has been tried:
+Kuba likes these, but there's no commitment to build them, and none has been tried:
 
 - decompressing Snappy in cache-sized pieces, with a decompressor tuned for short copies. This can be a separate experiment in `poc/`, and has the biggest known upside
 - racing compiled variants on real morsels
@@ -64,14 +66,16 @@ Kuba likes all of these. None has been tried:
 - specializing code for a file's statistics
 - the "ticket" design for shared `GROUP BY` tables
 
-Also still to do: TPC-H queries, which we agreed to add for joins.
+## Planned for later
+
+TPC-H queries, which we agreed to add because ClickBench has no joins.
 
 ## What Kuba has said
 
 Beyond what's in `clarifications.md`:
 
 - OctoSQL often pushed predicates down into data sources such as PostgreSQL, and Kuba likes the same idea for Parquet (filtering on dictionary codes, skipping values).
-- It's worth thinking about how `LIMIT` stops the operators below it. The operators note has a design.
+- It's worth thinking about how `LIMIT` stops the operators below it. The operators note has some ideas.
 - HyPer's papers are worth reading on merging aggregates between threads. That turned out well.
 
 ## Practical notes

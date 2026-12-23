@@ -1,6 +1,8 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. No engine exists yet. Designs here are ideas to try, not decisions, and are kept apart from **Facts**. Settled decisions live in [clarifications.md](../clarifications.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. No engine exists yet.
+
+**How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 
 Related notes: [prototype results](20261223-prototype-results.md) has the measurements, [file formats](20261223-file-formats.md) covers Parquet, [execution and IO](20261223-execution-and-io.md) covers scheduling and fetching data, and [compiling queries](20261223-compiling-queries.md) covers the IR and code generation.
 
@@ -10,7 +12,7 @@ Kuba's direction: ClickBench is a useful standard benchmark, but the engine must
 
 **Facts.** ClickBench has 43 queries over one table. None has a join, 29 group, 32 have a `LIMIT`, and 7 filter on the same `CounterID = 62`. Its authors describe the dataset as intentionally "dirty", for example with no proper logical types in the Parquet files.
 
-**Design.** An operator idea should be justified by more than one kind of workload. The set we have in mind:
+**Plan.** An operator idea should be justified by more than one kind of workload. The set we have in mind:
 
 | Workload | What it stresses |
 |---|---|
@@ -23,7 +25,7 @@ Sources: [ClickBench README](https://github.com/ClickHouse/ClickBench/blob/main/
 
 ## Execution shape
 
-**Design.** A query is split into pipelines, and generated code runs a whole pipeline over one piece of input at a time. There are three sizes:
+**Plan.** A query is split into pipelines, and generated code runs a whole pipeline over one piece of input at a time. There are three sizes:
 
 - **Morsel:** what a thread claims. Roughly 100K rows, or a Parquet row group.
 - **Batch:** about 1-2K rows.
@@ -44,11 +46,14 @@ Each size has its own tradeoff:
 
 Buffers are only needed where a pipeline is split, and each thread can reuse its own. Their size is the batch's row count times the width of the columns still needed after the split. For example, 8 columns of 8 bytes take 64 KB at 1K rows and 128 KB at 2K. Across 10 threads that is little memory, so if anything the limit is cache, not allocation.
 
-We considered choosing the step per loop and the batch per pipeline at compile time. In the prototype neither made much difference, so fixed sizes should do for now.
-
-Passing strings as references into the page keeps rows narrow, but the page must stay in memory while they are in use.
+Step and batch sizes are fixed for now.
 
 Generated code never waits for IO. See [execution and IO](20261223-execution-and-io.md).
+
+**Loose ideas.**
+
+- Choose the step per loop and the batch per pipeline at compile time. In the prototype neither made much difference.
+- Pass strings as references into the page, which keeps rows narrow. The page must then stay in memory while they are in use.
 
 **Facts.**
 
@@ -61,20 +66,25 @@ Generated code never waits for IO. See [execution and IO](20261223-execution-and
 
 ### Who does what
 
-**Design.** Kuba's requirement is that generated code works directly on raw Parquet buffers. We don't want a type-generic Rust reader handing decoded arrays to it.
+**Plan.** Kuba's requirement is that generated code works directly on raw Parquet buffers. We don't want a type-generic Rust reader handing decoded arrays to it.
 
 - **Rust:** footers, page headers, IO, decompression.
 - **Generated code:** everything that touches values, meaning definition levels, run-length and bit-packed data, dictionary codes, plain values and the delta encodings.
 
-A single fused loop over all columns is often impossible, because columns can differ in encoding, bit width and page boundaries. So the unit is a **kernel per column**, specialized to encoding, bit width, type, nullability *and what the query does with the column*. Kernels are generated when first needed and cached. Later kernels only decode surviving rows, where the encoding allows it.
+A single fused loop over all columns is often impossible, because columns can differ in encoding, bit width and page boundaries. So the unit is a **kernel per column**, specialized to encoding, bit width, type, nullability *and what the query does with the column*. Kernels are generated when first needed and cached.
 
-Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress page by page and reuse the buffers, never a whole column chunk at once. Going further and decompressing in [cache-sized pieces](20261223-execution-and-io.md#decompression-as-part-of-the-scan) is the biggest known opportunity for plain Parquet.
+Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress page by page and reuse the buffers, never a whole column chunk at once.
+
+**Loose ideas.**
+
+- After a filter, later kernels only decode the surviving rows, where the encoding allows it.
+- Decompress in [cache-sized pieces](20261223-execution-and-io.md#loose-ideas-decompression-as-part-of-the-scan). This has the biggest known upside for plain Parquet.
 
 **Facts.** The prototype's kernels, one per bit width, handle both dictionary codes and delta-packed integers. In one ClickBench row group, `Title` alone is 97 MB uncompressed over 85 pages. ([File formats](20261223-file-formats.md))
 
 ### Dictionary-encoded columns
 
-**Design.** Work on codes and avoid producing values:
+**Loose ideas.** Work on codes and avoid producing values:
 
 - **Filter:** evaluate the predicate once per dictionary entry, then turn codes into a row mask. A long run passes or fails as a whole.
 - **Group by:** map each code to its group once per row group, so grouping becomes an array lookup. This pays off when the dictionary is much smaller than the row group, so it needs a fallback. The prototype does a simple version for `SearchPhrase`: it counts codes, then adds each entry's count to its group.
@@ -84,15 +94,19 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 
 ### Numeric columns
 
-**Design.** Integers often won't have a dictionary, so they need their own fast paths:
+**Plan.** Integers often won't have a dictionary, so they need their own fast paths. The first slice of the compiler needs these two:
 
 - **Plain:** values are already an array. Load them straight into vector registers and fuse the scan with the filter and aggregate.
-- **Delta-packed:** unpack miniblocks and compute the running sum with SIMD. Each block stores its minimum delta. If that isn't negative, the block is sorted, and together with the bit widths it bounds the block's values. A range filter can then accept or reject the block without producing its values. The deltas still have to be summed, because the next block starts from the last value of this one (inference from the format, ignoring overflow).
+- **Delta-packed:** unpack miniblocks and compute the running sum with SIMD.
+
+**Loose ideas.**
+
+- **Skip sorted delta blocks.** Each block stores its minimum delta. If that isn't negative, the block is sorted, and together with the bit widths it bounds the block's values. A range filter can then accept or reject the block without producing its values. The deltas still have to be summed, because the next block starts from the last value of this one (inference from the format, ignoring overflow).
 - **Byte-stream-split floats:** re-interleave with NEON zips or table lookups.
 
 ### Plain strings
 
-**Design.** Dictionary tricks don't help here, and in ClickBench these columns are most of the bytes. Ideas so far:
+**Loose ideas.** Dictionary tricks don't help here, and in ClickBench these columns are most of the bytes.
 
 - compare length and first bytes before looking at the rest
 - for a rare `LIKE '%x%'`, search the page buffer as one block (only 8% faster than per-value search in the prototype, so not a priority). A page without matches is skipped without walking its lengths. Otherwise walk them to map matches to rows, rejecting any match that isn't fully inside one value. Per-value search is better when matches are common or few rows are left to check, so we'd need both
@@ -107,7 +121,7 @@ Inferences from the files we [inspected](20261223-file-formats.md#what-real-parq
 
 ## Scan predicates that change at runtime
 
-**Design.** Several operators learn something mid-query that lets the scan skip data. The scan should take one kind of runtime-updatable predicate, used by all of them:
+**Loose idea.** Several operators learn something mid-query that lets the scan skip data. The scan could take one kind of runtime-updatable predicate, used by all of them:
 
 - **top-N:** the current nth-best value
 - **hash join:** min/max or a Bloom filter over the build keys
@@ -119,11 +133,12 @@ They can apply at several levels: file, row group, page, dictionary, then row.
 
 ## Filter
 
-**Design.** A filter produces a mask. What happens next depends on how many rows survive:
+**Plan.** A filter produces a mask. What happens next depends on how many rows survive:
 
 - **Most survive:** keep the mask and compute on all lanes.
 - **Few survive:** compact into dense buffers or row indexes and continue in a new loop. NEON has no compress instruction, so this needs table lookups or a scalar path.
-- **None survive in a batch:** skip decoding the remaining columns.
+
+**Loose ideas.** If no row in a batch survives, skip decoding the remaining columns.
 
 With several predicates, first run the ones that drop the most rows per unit of cost. Estimates for raw files are often poor, so workers could measure this and reorder between morsels. With a kernel per column, that mostly means calling them in a different order. Only predicates that can't raise errors are safe to reorder: swapping `x <> 0 AND 10 / x > 2` could make a working query fail.
 
@@ -131,7 +146,7 @@ With several predicates, first run the ones that drop the most rows per unit of 
 
 ## Aggregation
 
-**Design.** The right strategy depends on the key, and one hash table design won't cover everything:
+**Loose ideas.** The right strategy depends on the key, and one hash table design won't cover everything:
 
 - **No key:** accumulators stay in registers, with several per aggregate to break dependency chains.
 - **Small integer range:** use `key - min` as an array index, with no hashing or key comparison. Parquet min/max statistics can give the range up front.
@@ -141,7 +156,7 @@ With several predicates, first run the ones that drop the most rows per unit of 
 - **Feeding the next operator:** push each finished partition onward while it's still in cache.
 - **String keys:** store the hash and length inline, so most mismatches never touch the string.
 
-Generated code handles inserting, updating *and* merging, specialized to the key layout and aggregates. Integer sums need a defined overflow behavior.
+**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. Which strategies we build isn't decided. Integer sums need a defined overflow behavior.
 
 **Facts from papers** (Kuba suggested looking at HyPer's approach to merging):
 
@@ -152,15 +167,17 @@ Generated code handles inserting, updating *and* merging, specialized to the key
 
 ## Hash join
 
-**Design.** Build and probe are separate pipelines. The probe runs in stages over a batch: hash, prefetch, compare keys, then fetch the payload. When the build side fits in cache, the probe can stay fused. One way to decide is to compile the probe pipeline only after the build finishes, when the table's exact size is known.
+**Plan.** Build and probe are separate pipelines. For tables too large for the L2 cache, the probe runs in stages over a batch: hash, prefetch, compare keys, then fetch the payload. Otherwise it stays fused with the rest of its pipeline.
 
-A finished build publishes a runtime predicate to the probe-side scan.
+**Loose ideas.** One way to decide between the two is to compile the probe pipeline only after the build finishes, when the table's exact size is known.
+
+A finished build could also publish a runtime predicate to the probe-side scan.
 
 **Facts.** When updating a hash table for grouping, prefetching only paid off from about 16 MB, the size of the L2 cache. Join probes weren't tested. ([Numbers](20261223-prototype-results.md#prefetching-in-hash-tables))
 
 ## Sort and top-N
 
-**Design.** `ORDER BY x LIMIT n` keeps the best n rows per thread. The scan can't simply stop, but the shared nth-best value becomes a runtime predicate that tightens over time and can skip whole row groups using min/max statistics. Payload columns are fetched only for the final rows.
+**Loose ideas.** `ORDER BY x LIMIT n` keeps the best n rows per thread. The scan can't simply stop, but the shared nth-best value becomes a runtime predicate that tightens over time and can skip whole row groups using min/max statistics. Payload columns are fetched only for the final rows.
 
 This doesn't help when ordering by an aggregate such as `COUNT(*)`, because its value isn't known until the scan is done. A full sort hasn't been discussed yet.
 
@@ -168,7 +185,7 @@ This doesn't help when ordering by an aggregate such as `COUNT(*)`, because its 
 
 Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 
-**Design.** Each `LIMIT` has a shared row counter and a "done" flag. Workers reserve output rows from the counter and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is cancelled.
+**Loose ideas.** Stopping early uses the general [cancel signal](20261223-execution-and-io.md#plan), which is planned. The rest is open. Each `LIMIT` has a shared row counter and a "done" flag. Workers reserve output rows from the counter and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is cancelled.
 
 - **Start small.** `LIMIT 10` shouldn't fetch ten row groups from S3, so morsel size and prefetching ramp up.
 - **Scope.** Only pipelines feeding that `LIMIT` stop. A hash join still has to finish its build side before probing.
@@ -176,11 +193,13 @@ Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 - **Laterals.** State is per outer row and has to be reset.
 - **`EXISTS`** behaves like `LIMIT 1`.
 
-**Facts.** Morsel-driven engines already cancel queries this way, by checking a marker whenever a morsel finishes ([Leis et al. 2014](https://db.in.tum.de/~leis/papers/morsels.pdf), section 3.2). Checking per batch is finer-grained. A page still has to be decompressed as a whole before its first row can be read, and we saw pages of up to 549K rows.
+**Facts.** Morsel-driven engines already cancel queries this way, by checking a marker whenever a morsel finishes ([Leis et al. 2014](https://db.in.tum.de/~leis/papers/morsels.pdf), section 3.2). Checking per batch is finer-grained. Unless we decompress in pieces, a whole page has to be decompressed before its first row can be read, and we saw pages of up to 549K rows.
 
 ## Subqueries and lateral joins
 
-**Design.** Decorrelate by default, but keep the lateral join as a physical operator. Kuba wants it for cases such as joining with an external database that is too large or slow to scan, where point lookups work better. For those, outer rows should be sent in batches.
+**Plan.** A lookup in an external database splits the pipeline, see [execution and IO](20261223-execution-and-io.md#plan).
+
+**Loose ideas.** Decorrelate by default, but keep the lateral join as a physical operator. Kuba wants it for cases such as joining with an external database that is too large or slow to scan, where point lookups work better. For those, outer rows should be sent in batches.
 
 **Facts.** Neumann and Kemper describe a generic approach to unnesting arbitrary correlated queries. We have only read the abstract. ([Unnesting Arbitrary Queries, BTW 2015](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625))
 

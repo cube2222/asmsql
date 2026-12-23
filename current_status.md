@@ -39,7 +39,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After joins | 30 | 6 |
 | After distinct counts, functions and subqueries | 43 | 22 |
 
-**For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on.
+**For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
 
 ### 1. Third slice: sorting, expressions, and tougher Parquet tests
 

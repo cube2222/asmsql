@@ -8,7 +8,7 @@ Related notes: [prototype results](20261223-prototype-results.md) has the measur
 
 ## Workloads
 
-Kuba's direction: ClickBench is a useful standard benchmark, but the engine must not be great on ClickBench and mediocre elsewhere. Integer workloads in particular matter as well.
+Kuba's direction: the engine should be fast on general and diverse workloads. ClickBench and TPC-H are useful as indicators, but it must not be great on those and mediocre elsewhere. Integer workloads in particular matter as well. The [rules that follow from this](../clarifications.md#benchmarks-and-correctness) are in the decisions.
 
 **Facts.** ClickBench has 43 queries over one table. None has a join, 29 group, 32 have a `LIMIT`, and 7 filter on the same `CounterID = 62`. Its authors describe the dataset as intentionally "dirty", for example with no proper logical types in the Parquet files.
 

@@ -50,7 +50,10 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 ## Benchmarks and correctness
 
-- ClickBench is a benchmark, not the goal. The engine must not be tuned to it at the expense of other workloads. Integer workloads in particular matter too.
+- The goal is an engine that's fast on general and diverse workloads. ClickBench and TPC-H are only indicators of that, and we must not overfit to either of them.
+  - A design or an optimization needs a reason that holds beyond the two, and no query gets a special case.
+  - Sizes, thresholds and choices between strategies are measured on varied synthetic data: different distributions, selectivities, numbers of groups, lengths, nulls and encodings. If the best choice depends on the data, it's made while the query runs.
+  - Something that's only faster on one of the benchmarks doesn't count as an improvement, and other workloads must not get slower for it. Integer workloads in particular matter too.
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins.
 - Performance is compared with the latest versions of both DuckDB and DataFusion.
 - In-memory sources are used to benchmark operators without IO or decoding.

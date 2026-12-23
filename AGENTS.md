@@ -14,6 +14,8 @@ Be very proactive about correcting misconceptions or mistakes you discover in ou
 
 Whenever you read a paper, article or piece of documentation and it influences our reasoning at all, add it to ./research/references.md: a link with its title, and a short note on the takeaway or what we used it for. Also say so if you only read the abstract or parts of it. This file is a living list, so it has no date prefix.
 
+Whenever you do a major rearchitecture of the codebase (layout, code architecture, etc.), add it to ./research/rearchitectures.md: the date, and one or two sentences on what changed and why. Only major ones, and check the list when evaluating a new one. This file has no date prefix either.
+
 There's also some relevant papers in ./research/papers, though don't overfocus on them. They're more as "relevant stuff" but my goal is that with our agent-first approach we can improve on their results a lot.
 
 Also, note the current state of our project as well as additional learnings I bring you in @current_status.md

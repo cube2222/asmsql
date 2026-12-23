@@ -34,6 +34,7 @@ It's 1.7 to 3.0x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 
 | What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
 | Papers and articles we've read, and what we took from them | [references](research/references.md) |
+| History of major rearchitectures | [rearchitectures](research/rearchitectures.md) |
 | Copies of some papers | `research/papers/` |
 | OctoSQL's source, for reference | `local/octosql` (not checked in) |
 

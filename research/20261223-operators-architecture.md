@@ -53,7 +53,6 @@ Generated code never waits for IO. See [execution and IO](20261223-execution-and
 **Loose ideas.**
 
 - Choose the step per loop and the batch per pipeline at compile time. In the prototype neither made much difference.
-- Pass strings as references into the page, which keeps rows narrow. The page must then stay in memory while they are in use.
 
 **Facts.**
 
@@ -84,11 +83,12 @@ Decompressed pages will probably be the biggest buffers, whatever the batch size
 
 ### Dictionary-encoded columns
 
-**Loose ideas.** Work on codes and avoid producing values:
+**Plan.** A function of a single string column is calculated once per dictionary entry, and codes then look up the result. That includes filters such as `LIKE`, and the hash for `GROUP BY`. It's part of [strings](#strings), but the same would work for other types.
 
-- **Filter:** evaluate the predicate once per dictionary entry, then turn codes into a row mask. A long run passes or fails as a whole.
+**Loose ideas.** Go further, and avoid producing values at all:
+
+- **Filter:** a long run of the same code passes or fails as a whole.
 - **Group by:** map each code to its group once per row group, so grouping becomes an array lookup. This pays off when the dictionary is much smaller than the row group, so it needs a fallback. The prototype does a simple version for `SearchPhrase`: it counts codes, then adds each entry's count to its group.
-- **Expressions:** a function of one column can also be computed once per entry.
 
 A dictionary entry may occur only in rows that another filter removes. If evaluating it fails, for example on a bad cast, the error must wait until a surviving row uses that entry.
 
@@ -104,13 +104,50 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 - **Skip sorted delta blocks.** Each block stores its minimum delta. If that isn't negative, the block is sorted, and together with the bit widths it bounds the block's values. A range filter can then accept or reject the block without producing its values. The deltas still have to be summed, because the next block starts from the last value of this one (inference from the format, ignoring overflow).
 - **Byte-stream-split floats:** re-interleave with NEON zips or table lookups.
 
-### Plain strings
+### Strings
 
-**Loose ideas.** Dictionary tricks don't help here, and in ClickBench these columns are most of the bytes.
+**Plan.** Kuba agreed to this on 2026-12-23. The short version is in [current_status.md](../current_status.md#2-strings).
 
-- compare length and first bytes before looking at the rest
+**16 bytes per string.** The length comes first. Strings of up to 12 bytes follow right after it, and longer ones have their first 4 bytes and an address there.
+
+- **The first bytes help where the length doesn't:** for strings of the same length, such as country codes, and for `<`, sorting, `min` and `max`.
+- **Short strings gain the most.** There's no address to follow, and no key to copy.
+- **It costs almost nothing.** An address and a length take 16 bytes as well, with 4 of them unused.
+- **Claude first suggested leaving the first bytes out,** because they hardly help with ClickBench's URLs. Kuba pointed out that this was overfitting, and that other engines have them for a reason.
+
+**Hash tables also store the hash,** in 32 bits. It tells different strings apart whatever the data looks like. Without it, growing a table or merging would have to read all strings again.
+
+**Functions run while the column is read.** `LIKE`, comparisons with constants, the length and the hash only need one column. So they can run on a dictionary's entries instead of its rows, and later loops only get numbers.
+
+**Which rows an expensive function looks at** depends on how many are left, and on how expensive it is. (Kuba)
+
+- **How many are left is known exactly** after the first filter has run on a batch. So each batch can either process all of its strings, or only those of the rows that are left.
+- **Skipping needs no branch per row.** The surviving row numbers go into a small buffer, as for `GROUP BY`, and the function loops over those.
+- **Where to switch** has to be measured on synthetic data, with different survival rates, lengths, and with and without dictionaries. It shouldn't come from one benchmark query.
+- **With a large dictionary and few rows left,** once per entry can be more work than once per row. That has to be part of the decision.
+
+**The order of filters** changes between morsels, based on the time that each one takes and the rows that it removes. Filters that can fail keep their place.
+
+**Loose ideas.** For plain strings, which are most of the bytes in ClickBench:
+
 - for a rare `LIKE '%x%'`, search the page buffer as one block (only 8% faster than per-value search in the prototype, so not a priority). A page without matches is skipped without walking its lengths. Otherwise walk them to map matches to rows, rejecting any match that isn't fully inside one value. Per-value search is better when matches are common or few rows are left to check, so we'd need both
-- keep references into the page buffer instead of copying, and copy only what outlives it, such as new group keys
+
+**Facts.**
+
+- DuckDB and DataFusion both use this layout. DuckDB calls it [`string_t`](https://github.com/duckdb/duckdb/blob/main/src/include/duckdb/common/types/string_type.hpp). DataFusion uses [Arrow's views](https://arrow.apache.org/docs/format/Columnar.html#variable-size-binary-view-layout), which have the number of a buffer and an offset in place of the address.
+- In a random sample of 1M rows from our 10 ClickBench files:
+
+| Column | Empty | Average length of the others | Up to 12 bytes, of the others | Different values | Different first 8 bytes |
+|---|---|---|---|---|---|
+| `URL` | 0% | 88 | 0% | 391,919 | 43 |
+| `Referer` | 19% | 79 | 0% | 358,664 | 42 |
+| `Title` | 17% | 115 | 2% | 248,013 | 41,414 |
+| `SearchPhrase` | 87% | 58 | 2% | 93,474 | 37,666 |
+| `MobilePhoneModel` | 93% | 4 | 99% | 73 | 63 |
+
+- In TPC-H's `lineitem`, `l_shipmode` and `l_returnflag` always fit into 12 bytes, while `l_comment` has 26.5 on average.
+
+The query for these numbers wasn't kept.
 
 ### Regular expressions
 
@@ -158,7 +195,7 @@ Within a loop, a step whose rows all fail skips straight to the next step.
 
 **Loose ideas.** If no row in a batch survives, skip decoding the remaining columns.
 
-With several predicates, first run the ones that drop the most rows per unit of cost. Estimates for raw files are often poor, so workers could measure this and reorder between morsels. With a kernel per column, that mostly means calling them in a different order. Only predicates that can't raise errors are safe to reorder: swapping `x <> 0 AND 10 / x > 2` could make a working query fail.
+**Plan,** starting with [strings](#strings). With several predicates, first run the ones that drop the most rows per unit of cost. Estimates for raw files are often poor, so workers measure this and reorder between morsels. With a kernel per column, that mostly means calling them in a different order. Only predicates that can't raise errors are safe to reorder: swapping `x <> 0 AND 10 / x > 2` could make a working query fail.
 
 **Facts.** The more work comes after the filter, the more often compacting pays off. In the prototype it won up to somewhere between 10% and 30% of rows passing with two aggregates, and between 50% and 90% with five. ([Numbers](20261223-prototype-results.md#loop-shape))
 

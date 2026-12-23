@@ -86,6 +86,18 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 **Goals:** 30 ClickBench queries run. The two string queries of the [prototype](research/20261223-prototype-results.md#against-duckdb-and-datafusion) are within 10% of it. Also measured on strings that aren't from ClickBench, and with nulls.
 
+**Design.** Kuba agreed to this on 2026-12-23. Building it starts once the third slice is merged. The reasons are in the [operators note](research/20261223-operators-architecture.md#strings):
+
+- **A string takes 16 bytes,** with the same layout as in DuckDB and DataFusion: the length, and then either the whole string if it has at most 12 bytes, or its first 4 bytes and an address. The address points right into the page or dictionary, so nothing is copied while filtering. Pages stay in memory until their batch is done.
+- **Functions of a single string column run while that column is read,** such as `LIKE`, `= 'x'`, the length, and the hash for `GROUP BY`. If the page has a dictionary, they can run once per entry instead of once per row. The rest of the query then only sees numbers.
+- **Expensive filters only look at the rows that are left,** if that's worth it. Each batch decides this by itself, because it knows exactly how many rows survived so far.
+- **The order of the filters adapts while the query runs.** Threads measure how long each filter takes and how many rows it removes, and change the order between morsels. Filters that can fail keep their place.
+- **`GROUP BY` stores the hash next to the key,** and compares it first. Longer keys are copied once, when a thread sees a new group. After that, only addresses move around. The copies count towards the memory limit.
+- **Sorting uses the first 8 bytes as a number,** and compares the rest only if those are equal.
+- **Byte columns without a label are text,** see the [decision](clarifications.md#parquet).
+
+**Tracks,** after a small base: reading pages, functions, grouping with `min` and `max`, and sorting.
+
 ### 3. Joins
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.

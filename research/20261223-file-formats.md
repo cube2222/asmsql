@@ -65,7 +65,7 @@ More on the ClickBench files:
 - **Page boundaries mostly line up.** In every row group, at least 90 of the 105 columns share them.
 - **All columns are nullable, but there isn't a single null.**
 - All data pages are V1 and Snappy-compressed.
-- Strings have no logical type, so engines need an option such as DuckDB's `binary_as_string`.
+- Strings aren't labelled as text. DuckDB 2.0.1 then reads them as `BLOB`, and `LIKE` is an error. DataFusion 56.0.0 reads them as binary too, and prints them as hex, but converts them by itself for `LIKE` and `length`. Both have an option called `binary_as_string` to read them as text, which is off by default.
 
 This is a small sample, and says little about files from Spark, Arrow or pandas.
 

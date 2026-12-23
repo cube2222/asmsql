@@ -27,6 +27,8 @@ This file is written by Agents based on decisions made in conversations. Only de
 - A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`, even if `HAVING` would remove it. There, sums take 128 bits, or 64 if statistics prove that's enough. Tables in memory have min/max statistics for this as well.
 - Arithmetic on integers and decimals that overflows is an error too, such as `a + 1` for the largest integer. The check is left out where statistics prove that it can't happen. A row that a filter removes never causes an error.
 - `avg` returns a 64-bit float. Its sum is exact and may be larger than 64 bits, and it's only divided at the end.
+- Strings take 16 bytes everywhere: the length, and then either the whole string if it has at most 12 bytes, or its first 4 bytes and an address.
+- Decisions that depend on the data are made while a query runs, from what was measured, and not from what a benchmark happens to need. For example, in which order filters run, and whether an expensive one skips the rows that are already gone.
 - Functions in queries, including complicated ones, become optimized code of our own, inlined where they're used. We don't call library functions for them, and don't derive code from C. That it's more work doesn't matter, as the project is agent-first. Calls into Rust are only for cold paths, such as growing a table.
 - Each instruction is defined once. The builder, encoder, allocator info, disassembly and test interpreter come from that definition.
 
@@ -44,6 +46,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 - Parquet comes first, before JSON and CSV.
 - Generated code works directly on the raw Parquet value buffers, including the various types and encodings. We don't want a type-generic Rust Parquet reader that hands decoded arrays to generated code.
+- Byte columns that a file doesn't label as text are read as text anyway. Both DuckDB and DataFusion need an option for that. If somebody needs it for data that really is binary, an option can be added later.
 
 ## Benchmarks and correctness
 

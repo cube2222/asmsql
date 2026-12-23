@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. No engine exists yet.
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine only has scans, simple filters, and sums and counts without groups. See the [first slice's results](20261223-first-slice-results.md).
 
 **How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 

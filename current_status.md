@@ -4,11 +4,17 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 
 ## Where we are
 
-**There is no engine yet.** So far we have an idea, some decisions, research notes, and a hand-written prototype that shows how fast generated code could be. No SQL parsing, planning, IR or code generation exists. `poc/` also has an interpreter for pipelines described as lists of loops, which tests that part of the plan.
+**The first slice of the engine works.** It takes a SQL query, turns it into ARM64 code, and runs it on all cores over tables in memory and local Parquet files:
 
-The prototype ([poc/](poc/README.md)) has a few queries written by hand in Rust and NEON: an integer filter with aggregates, integer `GROUP BY` with several strategies, and two ClickBench string queries. They run from memory and from Parquet, and are tested against DuckDB. It was 1.5 to 4.9x faster than the better of DuckDB 2.0.1 and DataFusion 56 on every query, but without overflow checks, nulls or spilling.
+```sh
+cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000"
+```
 
-It's a throwaway for learning, not the start of the engine. Its Parquet container parsing, decoding kernels, benchmark setup and equivalence tests may still be worth reusing.
+It's within 10% of the hand-written prototype, and 1.5 to 2.7x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. ([Results](research/20261223-first-slice-results.md))
+
+**What comes next isn't decided.** Kuba has only agreed to the first slice so far.
+
+[poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
 ## Where to find things
 
@@ -20,7 +26,9 @@ It's a throwaway for learning, not the start of the engine. Its Parquet containe
 | Code emission, IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |
 | Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
-| Measurements | [prototype results](research/20261223-prototype-results.md) |
+| The engine | `crates/`, described [below](#the-first-slice) |
+| Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
+| Measurements of the prototype | [prototype results](research/20261223-prototype-results.md) |
 | What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
 | Papers | `research/papers/` |
@@ -41,25 +49,13 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 ## How general are the results?
 
 - **Snappy** was tested on ClickBench, synthetic integers, and TPC-H files from DuckDB and PyArrow.
-- **Everything else has seen less variety.** The filter and `GROUP BY` ran on random integers, and the string queries only on ClickBench. The prototype has no null support, and expects DuckDB's file layout for the integer queries.
+- **The engine** is tested and measured on many kinds of integers (random, sorted, repeated, skewed, very wide, with nulls), in files from DuckDB and PyArrow, and on TPC-H and ClickBench.
+- **The prototype's `GROUP BY` and string queries have seen less variety.** `GROUP BY` ran on random integers, and the string queries only on ClickBench, both without nulls.
 - **Test new kernels on data they weren't tuned on,** before trusting a speedup. TPC-H exposed a case where our Snappy was slower than both libraries, which ClickBench had hidden.
 
-## Plan: the first slice of the compiler
+## The first slice
 
-**In progress.** Kuba gave the go-ahead on 2026-12-23. Steps 1 to 4 are done: SQL runs as generated code over tables in memory and Parquet files, with async IO and all cores. Step 5, the benchmarks, is next.
-
-The slice is the smallest version of the real engine that takes a SQL query and runs it as generated ARM64 code:
-
-```sql
-SELECT sum(v), count(*) FROM ints WHERE a < 500000
-```
-
-### Goals
-
-1. **Show that generated code can match hand-written code.** The prototype's times are the target.
-2. **Have every layer once, in its intended shape.** Each layer supports very little, but later queries should extend it, not replace it.
-3. **Make correctness checkable from the start,** because mistakes in generated code are easy to miss.
-4. **Answer open questions:** how long it takes to generate a kernel, how many a query needs, and what the async runtime costs.
+**Done.** Kuba agreed to the plan and gave the go-ahead on 2026-12-23. This describes what was built.
 
 ### What it supports
 
@@ -95,15 +91,15 @@ Code is generated at two moments:
 
 ### What happens to a morsel
 
-1. An IO task reserves memory from the budget, reads the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is one or more row groups.
+1. An IO task reserves memory from the budget, gets the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is three row groups, or a single one near the end of the table. Ranges that are in the page cache are [used in place](research/20261223-execution-and-io.md#mapping-files-or-reading-them), and others are read into a buffer.
 2. A CPU worker takes it, and decompresses pages of the same column together, three at a time. This uses the prototype's Snappy.
-3. For each batch of 1-2K rows, every column gets ready. Plain values are used in place, and the others are decoded into a small buffer. Each column keeps its own position, because page boundaries and encodings can differ between columns.
+3. For each batch of 2K rows, every column gets ready. Plain values are used in place, and the others are decoded into a small buffer. Each column keeps its own position, because page boundaries and encodings can differ between columns.
 4. The pipeline body runs over the batch and updates the worker's own sums and counts.
 5. The morsel's memory goes back to the budget. When all morsels are done, the workers' results are merged.
 
 ### Nulls
 
-Parquet stores nulls apart from the values, so the values of a nullable column don't line up with row numbers. A separate kernel turns that information into a mask and moves the values to their rows. The pipeline body comes in two versions, with and without null masks, and the runtime picks one per batch. Columns that could have nulls but don't, like the integer columns in our ClickBench partitions, then stay fast.
+Parquet stores nulls apart from the values, so the values of a nullable column don't line up with row numbers. Rust turns that information into a bitmap, and a kernel moves the values to their rows. The pipeline body comes in two versions, with and without nulls, and each batch uses the one it needs. Columns that could have nulls but don't then stay fast.
 
 ### Testing
 
@@ -113,22 +109,13 @@ Parquet stores nulls apart from the values, so the values of a nullable column d
 - **Runtime:** a fake source that delays and reorders reads, and cancelling in the middle of a query.
 - **Whole queries against DuckDB:** random, sorted, repeated and skewed integers, very wide values, nulls (none, some, all), and empty results. Also integer columns from TPC-H and ClickBench. Files come from DuckDB and PyArrow.
 
-### Done when
+The tests were checked by breaking the code on purpose, one place at a time, to see whether a test fails.
 
-- all of these tests pass
-- the filter query is within 10% of the prototype on the same 20M rows, not counting compile time: 2.2 ms from memory, 14 ms from plain Parquet, 6.1 ms from delta-packed Parquet
-- compile time is measured and reported separately
-- it's compared with DuckDB and DataFusion on all of the data above, not only on random integers
+### Where it differs from the plan
 
-### Order of work
-
-Each step ends with something that runs and is tested.
-
-1. **Backend,** with only the instructions the query needs.
-2. **SQL to result, from memory, on one thread.** From here on, every step is tested with whole queries.
-3. **Parquet:** plain, then dictionary, then delta-packed, then nulls.
-4. **Runtime:** IO tasks, workers, memory budget and cancelling.
-5. **Benchmarks** against the prototype, DuckDB and DataFusion.
+- **Rust reads the headers of runs** in dictionary codes and definition levels, and fills in repeated values. Kernels handle the bit-packed parts. So generated code doesn't touch every value yet. This might cost time in columns with many short runs, which we haven't measured.
+- **Some planned parts of the backend are missing,** because nothing needs them: calls, parallel moves, consecutive registers and a peephole pass.
+- **Generated code always returns success,** as nothing in it can fail so far.
 
 ### Not in the slice
 
@@ -141,7 +128,7 @@ Kuba agreed to all of these:
 - **Nulls and dictionary encoding are part of the slice,** although both make it bigger. Nulls affect how every filter and sum is generated. Without dictionary support, it couldn't read ClickBench's integer columns, or most columns with repeated values.
 - **SQL parser:** the `sqlparser` crate.
 - **Crates:** one each for the backend, the compiler (front end, pipeline builder and code generator), the runtime, and the command line tool. The backend depends on none of the others.
-- **Overflowing sums:** a sum that doesn't fit in 64 bits is an error. Only the final total decides, so partial sums have to be exact. Otherwise the same query could fail or succeed depending on how its rows were split between threads. DuckDB returns a 128-bit number and DataFusion silently wraps around, so tests can't compare this case directly.
+- **Overflowing sums:** a sum that doesn't fit in 64 bits is an error. Only the final total decides, so partial sums have to be exact. Otherwise the same query could fail or succeed depending on how its rows were split between threads. DuckDB returns a 128-bit number, which our tests use to check that we fail exactly when we should. DataFusion silently wraps around.
 
 ## Loose ideas
 
@@ -173,19 +160,25 @@ Beyond what's in `clarifications.md`:
 **Local setup.** `local/` isn't checked in. If it's missing, the steps to recreate the data and tools are in the [poc README](poc/README.md).
 
 - `local/data`: integer data (20M rows) as a DuckDB database and Parquet, plus 10 ClickBench partitions (`hits_0`, `hits_10`, ... `hits_90`), about 3 GB in total, and TPC-H at scale factor 1 as Parquet (about 0.5 GB)
+- `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.5 GB)
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
 - DuckDB 2.0.1 comes from Homebrew
 
-**Commands**, in `poc/`:
+**Commands:**
 
 ```sh
-cargo test --release             # takes seconds; run it after every change
-cargo run --release -- compare   # against both engines, about 100 seconds
+cargo test                       # takes seconds; run it after every change
+cargo bench -p cli               # against DuckDB and DataFusion, about a minute
+cargo bench -p cli -- tpch       # only queries with "tpch" in their name
 ```
+
+The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
+
+**Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
 
 **Things that cost time before:**
 
-- The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that `compare`'s control query takes the same time at the start and the end.
+- The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that the query that's repeated at the end takes about as long as at the start.
 - DuckDB 2.0 changes its CLI output when it detects an AI agent. Pass `-no-agent`.
 - No PDF tools are installed, and the Read tool can't open PDFs without them. Text can be extracted with a few lines of Swift using PDFKit (`PDFDocument(url:)`, then `page(at:)?.string`).
 - DuckDB's `parquet_metadata` doesn't show pages. The prototype's `ParquetFile::pages` does.

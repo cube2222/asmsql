@@ -6,6 +6,11 @@ edition.workspace = true
 [[bin]]
 name = "sqlasm"
 path = "src/main.rs"
+bench = false
 
 [dependencies]
 runtime = { path = "../runtime" }
+
+[[bench]]
+name = "engines"
+harness = false

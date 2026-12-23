@@ -60,7 +60,7 @@ enum Total {
 }
 
 struct Generator<'a> {
-    pipeline: &'a Pipeline,
+    steps: &'a [Step],
     f: Builder,
     inputs: Vec<Input>,
     totals: Vec<Total>,
@@ -69,6 +69,7 @@ struct Generator<'a> {
 impl Pipeline {
     /// `nulls` says whether batches may contain nulls. Without them, the code is faster.
     pub fn generate(&self, nulls: bool) -> Function {
+        let [body] = &self.loops[..] else { unimplemented!("pipelines with several loops") };
         let mut f = Builder::new();
         let (columns, rows, state) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
         let inputs = self.columns.iter().enumerate().map(|(i, column)| {
@@ -80,9 +81,9 @@ impl Pipeline {
             Input { values, valid: (nulls && column.nullable).then(|| pointer(8)), ty: column.ty }
         });
         let inputs = inputs.collect();
-        let mut g = Generator { pipeline: self, f, inputs, totals: vec![] };
+        let mut g = Generator { steps: &body.steps, f, inputs, totals: vec![] };
         g.start_totals();
-        g.steps(rows);
+        g.run(rows);
         g.add_totals(state);
         let ok = g.f.mov_x_imm(0);
         g.f.ret(ok);
@@ -91,20 +92,16 @@ impl Pipeline {
 }
 
 impl Generator<'_> {
-    fn all_steps(&self) -> impl Iterator<Item = Step> + use<'_> {
-        self.pipeline.loops.iter().flat_map(|l| &l.steps).copied()
-    }
-
     fn start_totals(&mut self) {
-        let sums = self.all_steps().filter(|s| matches!(s, Step::Sum { .. })).count();
+        let sums = self.steps.iter().filter(|s| matches!(s, Step::Sum { .. })).count();
         // With little else to do, a single running sum would be what the loop waits for.
         let parts = if sums > 1 { 1 } else { GROUPS };
         let zero = self.f.constant::<D2>([0; 2]);
         let mut slots = vec![];
-        for step in self.all_steps() {
+        for step in self.steps {
             if let Step::Sum { low, high, .. } = step {
-                slots.push(low);
-                slots.extend(high);
+                slots.push(*low);
+                slots.extend(*high);
             }
         }
         for slot in slots {
@@ -112,7 +109,7 @@ impl Generator<'_> {
             self.totals.push(Total::Sum { sums, slot });
         }
         let mut counts: Vec<(Option<usize>, Vec<usize>)> = vec![];
-        for step in self.all_steps() {
+        for &step in self.steps {
             // Values that can't be null here are counted together with the rows.
             let (what, slot) = match step {
                 Step::CountRows { slot } => (None, slot),
@@ -132,14 +129,15 @@ impl Generator<'_> {
 
     /// The column that a value is from, if it can be null in this version of the code.
     fn nullable_column(&self, value: Value) -> Option<usize> {
-        let column = self.all_steps().find_map(|s| match s {
-            Step::Column { out, column } if out == value => Some(column),
+        let column = self.steps.iter().find_map(|s| match s {
+            Step::Column { out, column } if *out == value => Some(*column),
             _ => None,
         });
         column.filter(|&c| self.inputs[c].valid.is_some())
     }
 
-    fn steps(&mut self, rows: Var<X>) {
+    /// Generates the loop over all rows.
+    fn run(&mut self, rows: Var<X>) {
         let left = self.f.get(rows);
         let left = self.f.variable(left);
         let (rest, done) = (self.f.label(), self.f.label());
@@ -176,7 +174,7 @@ impl Generator<'_> {
     /// Generates the steps of the loop once.
     fn step(&mut self, mut active: [Active; GROUPS]) {
         let mut values: HashMap<Value, [Group; GROUPS]> = HashMap::new();
-        for step in self.all_steps().collect::<Vec<_>>() {
+        for &step in self.steps {
             match step {
                 Step::Column { out, column } => {
                     values.insert(out, self.column(column));

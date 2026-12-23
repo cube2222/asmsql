@@ -62,16 +62,15 @@ impl<'a> Worker<'a> {
         assert_eq!(status, 0);
     }
 
-    /// Moves the state into the totals, which never overflow. Has to be called at least every
-    /// 2^31 rows.
+    /// Moves the state into the totals, which never overflow. A morsel can have up to 2^31 rows.
     pub fn end_morsel(&mut self) {
         for (total, slot) in self.totals.iter_mut().zip(&mut self.state) {
             *total += std::mem::take(slot) as i128;
         }
     }
 
-    pub fn totals(mut self) -> Vec<i128> {
-        self.end_morsel();
+    /// The sums over all morsels that ended.
+    pub fn totals(self) -> Vec<i128> {
         self.totals
     }
 }

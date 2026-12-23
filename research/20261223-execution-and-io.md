@@ -1,6 +1,6 @@
 # Execution and IO
 
-How work is scheduled and data gets to generated code. It comes from conversations between Kuba and Claude on 2026-12-23, and nothing here is built yet. The operators are covered in the [operators note](20261223-operators-architecture.md), and code generation in [compiling queries](20261223-compiling-queries.md).
+How work is scheduled and data gets to generated code. It comes from conversations between Kuba and Claude on 2026-12-23. The [first slice](20261223-first-slice-results.md) has built the parts of the plan that it needs: separate threads, the memory budget, cancelling, and the fake slow source. The operators are covered in the [operators note](20261223-operators-architecture.md), and code generation in [compiling queries](20261223-compiling-queries.md).
 
 **How to read this:** the *Plan* section is what we agreed to build. The *Loose ideas* section is things we might try, with no commitment.
 
@@ -29,7 +29,9 @@ CPU workers:                              → decompress → kernels → sink
 
 ## Mapping files or reading them
 
-**Reading into reused buffers is faster than mapping the file.** We went through a 345 MB Parquet file that was already in the page cache, in 1 MB pieces, and touched every cache line. Best of 7 runs, on the M4:
+This is about local files that are in the page cache already.
+
+**In isolation, reading is faster.** We went through a 344 MB file in 1 MB pieces, and touched every cache line. Best of 7 runs:
 
 | | 1 thread | 4 threads | 10 threads |
 |---|---|---|---|
@@ -37,7 +39,21 @@ CPU workers:                              → decompress → kernels → sink
 | Read into new buffers | 17.5 GB/s | 32.6 GB/s | 41.0 GB/s |
 | Read into reused buffers | 19.8 GB/s | 44.6 GB/s | 49.4 GB/s |
 
-Page faults are the likely reason: mapping causes one for every 16 KB, which costs more than copying the data. The script wasn't kept.
+**Inside a query, mapping is faster.** The filter query of the first slice, best (median) in ms:
+
+| | Plain | Delta-packed |
+|---|---|---|
+| IO tasks read into buffers | 16.1 (17.1) | 8.6 (9.7) |
+| Workers read into their own buffers | 16.0 (17.3) | 8.0 (9.2) |
+| Workers use the mapped file | 13.1 (14.7) | 6.7 (7.7) |
+
+Neither fewer readers nor a smaller memory budget made reading faster. Our explanation, which we haven't verified: copying uses memory bandwidth that the query needs as well, while a page fault mostly costs CPU time.
+
+**So the engine uses both.** An IO task asks the operating system whether a range is in the page cache (`mincore`), and only then hands the mapped bytes to a worker. Everything else is read into a buffer by an IO thread, so that workers don't wait for the disk in a page fault. `mincore` takes about 0.6 µs per page, so it only looks at one page in every 256 KB. A wrong answer only means a slow page fault.
+
+The catch is that the process crashes if another one shortens the file while it's being read.
+
+The scripts weren't kept. Source of the design: `crates/runtime/src/storage.rs`
 
 ## Loose ideas: decompression as part of the scan
 

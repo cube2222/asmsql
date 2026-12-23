@@ -1,6 +1,6 @@
 # Compiling queries to machine code
 
-What we learned from papers about generating code for queries, what we plan for our own compiler, and some looser ideas. None of it is built yet, except for an interpreter that tests one part of the plan.
+What we learned from papers about generating code for queries, what we plan for our own compiler, and some looser ideas. The [first slice](20261223-first-slice-results.md) has built most of the plan for simple aggregates.
 
 **How to read this:** the *Plan* section is what we agreed to build. The *Loose ideas* section is things we might try, with no commitment. Decisions are in [clarifications.md](../clarifications.md).
 
@@ -34,6 +34,8 @@ All from the FireARM paper, section 4.2:
 Vectorwise kept several implementations ("flavors") of the same low-level function, and learned which to use from the costs it observed while running. The authors report consistent improvements on TPC-H, and less time spent tuning heuristics. We have only read the abstract. ([Răducanu et al. 2013](https://ir.cwi.nl/pub/21351))
 
 ## Plan
+
+Not built yet, because the first slice doesn't need them: loops over buffers, repeated loops, calls into Rust, parallel moves, consecutive registers, and a peephole pass. Two things differ from the plan. Constants are loaded at the start of the function, not in front of each loop. And the run headers in dictionary codes and definition levels are read by Rust, which then calls a kernel for each bit-packed run.
 
 ```
 plan → lists of loops → IR (ARM64, virtual registers) → register allocation → peephole → encode
@@ -147,5 +149,4 @@ Kuba likes these, but there's no commitment to build them, and none has been tri
 
 - What rules choose the loops for a query?
 - How much do rounds and buffers cost for joins with small tables?
-- How long does generating one column kernel take, and how many distinct ones does a typical query need?
 - How many morsels does it take to tell variants apart reliably, with performance and efficiency cores mixed?

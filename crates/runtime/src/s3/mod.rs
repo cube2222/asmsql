@@ -44,7 +44,7 @@ impl Default for S3Options {
 }
 
 /// Files up to this size are read at once when they are opened.
-const SMALL: u64 = 512 << 10;
+const SMALL: usize = 512 << 10;
 
 pub struct S3 {
     account: Arc<Account>,
@@ -112,7 +112,13 @@ impl Storage for S3File {
     }
 
     fn first_read(&self) -> usize {
-        self.0.size.filter(|size| *size <= SMALL).map_or(USUAL_FOOTER, |size| size as usize)
+        match self.0.size.map(|size| size as usize) {
+            Some(size) if size <= SMALL => size,
+            // Larger files often have a larger footer, and this is only a small part of the file.
+            Some(size) => (size / 1000).clamp(USUAL_FOOTER, SMALL),
+            // It's a single file, so what matters is to need only one request.
+            None => SMALL,
+        }
     }
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {

@@ -93,7 +93,7 @@ fn only_what_is_needed_is_read() {
     let size = server.files.lock().unwrap()["large.parquet"].len();
     // Three for each of the columns, with a bit less than 4.8 MB, and the footer.
     let ranges = read(LARGE);
-    assert_eq!((ranges.len(), ranges.last()), (7, Some(&(size - (64 << 10)..size))));
+    assert_eq!((ranges.len(), ranges.last()), (7, Some(&(size - (512 << 10)..size))));
     let column = 600_000 * 8;
     let total: usize = ranges[..6].iter().map(|range| range.len()).sum();
     assert!((2 * column * 9 / 10..2 * column).contains(&total), "{ranges:?}");

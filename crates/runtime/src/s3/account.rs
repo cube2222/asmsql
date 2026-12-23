@@ -22,6 +22,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Account {
     pub options: S3Options,
     context: Context,
+    /// Whether to ask the EC2 instance that this runs on for its settings.
+    on_ec2: bool,
     /// What was found when it was needed for the first time, or when the previous ones ran out. The inner
     /// `None` means that there are no credentials.
     current: Mutex<Option<Option<Credential>>>,
@@ -29,12 +31,12 @@ pub struct Account {
 
 impl Account {
     pub fn new(options: S3Options) -> Self {
-        Self::with_env(options, OsEnv)
+        Self::with_env(options, OsEnv, is_ec2())
     }
 
-    fn with_env(options: S3Options, env: impl Env) -> Self {
+    fn with_env(options: S3Options, env: impl Env, on_ec2: bool) -> Self {
         let context = Context::new().with_env(env).with_file_read(System).with_command_execute(System).with_http_send(System);
-        Account { options, context: context.with_crypto(System), current: Default::default() }
+        Account { options, context: context.with_crypto(System), on_ec2, current: Default::default() }
     }
 
     /// The URL of a server other than Amazon's.
@@ -51,7 +53,7 @@ impl Account {
             return Ok(region.clone());
         }
         let config = SharedConfig::new();
-        let config = if is_ec2() { config.with_imds(IMDSv2RegionProvider::new()) } else { config };
+        let config = if self.on_ec2 { config.with_imds(IMDSv2RegionProvider::new()) } else { config };
         Ok(config.resolve_region(&self.context).await?.unwrap_or_else(|| "us-east-1".into()))
     }
 
@@ -83,13 +85,12 @@ impl Account {
             return tool.provide_credential(&self.context).await;
         }
         let provider = DefaultCredentialProvider::builder();
-        let provider = if is_ec2() { provider } else { provider.no_imds() };
+        let provider = if self.on_ec2 { provider } else { provider.no_imds() };
         provider.build().provide_credential(&self.context).await
     }
 }
 
-/// Whether to ask for the settings of the instance that this runs on. Elsewhere, nobody answers at that
-/// address, and it would take a while to notice.
+/// Elsewhere, nobody answers at the address for an instance's settings, and it would take a while to notice.
 fn is_ec2() -> bool {
     std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|vendor| vendor.trim() == "Amazon EC2")
 }
@@ -190,7 +191,7 @@ aws_secret_access_key = secret
         let files = [("AWS_CONFIG_FILE", file("config", CONFIG)), ("AWS_SHARED_CREDENTIALS_FILE", file("credentials", CREDENTIALS))];
         let variables = variables.iter().map(|(name, value)| (*name, value.to_string())).chain(files);
         let envs = variables.map(|(name, value)| (name.to_string(), value)).collect();
-        Account::with_env(options, StaticEnv { home_dir: None, envs })
+        Account::with_env(options, StaticEnv { home_dir: None, envs }, false)
     }
 
     /// Whose credentials are used, the region and the endpoint.

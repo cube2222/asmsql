@@ -1,8 +1,9 @@
 //! Compares the engine with others on files on S3:
 //!
 //! ```sh
-//! AWS_REGION=eu-north-1 cargo bench -p cli --bench s3 -- <bucket>          # takes several minutes
-//! AWS_REGION=eu-north-1 cargo bench -p cli --bench s3 -- <bucket> small    # only names with "small"
+//! export S3_BUCKET=... AWS_REGION=eu-north-1
+//! cargo bench -p cli --bench s3             # takes several minutes
+//! cargo bench -p cli --bench s3 -- small    # only queries with "small" in their name
 //! ```
 //!
 //! It should run in the same region as the bucket, which has to be readable without credentials.
@@ -118,12 +119,12 @@ fn numbers(output: &str) -> Vec<Vec<f64>> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
-    let bucket = args.first().expect("the first argument is the name of the bucket");
-    let filter = args.get(1).map_or("", |filter| filter);
+    // `cargo bench -p cli` also starts this one, but it's only for whoever has such a bucket.
+    let Ok(bucket) = std::env::var("S3_BUCKET") else { return };
+    let filter = std::env::args().skip(1).find(|a| !a.starts_with("--")).unwrap_or_default();
     println!("Median (fastest to slowest) of {ROUNDS} runs, in ms.\n");
     println!("| Query | {} |\n|---{}|", CONTENDERS.map(|c| c.name).join(" | "), "|---".repeat(CONTENDERS.len()));
-    for (name, files, sql) in QUERIES.iter().filter(|(name, ..)| name.contains(filter)) {
+    for (name, files, sql) in QUERIES.iter().filter(|(name, ..)| name.contains(&filter)) {
         let mut times = CONTENDERS.map(|_| vec![]);
         let mut expected = None;
         for _ in 0..ROUNDS {
@@ -133,7 +134,7 @@ fn main() {
                 }
                 std::thread::sleep(Duration::from_millis(200));
                 let start = Instant::now();
-                let result = numbers(&(contender.run)(bucket, files, sql));
+                let result = numbers(&(contender.run)(&bucket, files, sql));
                 times.push(start.elapsed());
                 assert_eq!(*expected.get_or_insert(result.clone()), result, "{name}, {}", contender.name);
             }

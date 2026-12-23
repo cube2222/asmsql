@@ -1,0 +1,83 @@
+# File formats: what we know so far
+
+Facts about the files the engine has to read: how Parquet stores values, what real files look like, and first numbers for JSON and CSV. Ideas for scanning them are in the [operators note](20261223-operators-architecture.md).
+
+## How Parquet stores values
+
+- **Layout:** a file has row groups, each with one column chunk per column, and each chunk has pages. A page is compressed as a whole.
+- **Dictionary encoding:** a chunk can start with a dictionary page, and its data pages then store codes. The first value byte of each data page is the bit width of its codes. If the dictionary grows too big, the writer switches to plain values partway through the chunk.
+- **Codes are a mix of runs and bit-packed groups.** The same encoding is used for definition levels.
+- **Plain strings** are a 4-byte length followed by the bytes, so finding row N means walking all lengths before it.
+- **Nulls** aren't stored among the values. They only exist in the definition levels, so a nullable column's values don't line up with row numbers.
+
+Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), [Parquet README](https://github.com/apache/parquet-format/blob/master/README.md)
+
+### Delta-packed integers
+
+`DELTA_BINARY_PACKED` stores differences between neighboring values in as few bits as possible:
+
+| Step | Data |
+|---|---|
+| Values | 100, 103, 104, 109, 110 |
+| Differences | 3, 1, 5, 1 |
+| Subtract the smallest (1) | 2, 0, 4, 0 |
+| Stored | first value 100, smallest difference 1, then 3 bits per value |
+
+The smallest difference is stored per block, and the bit width per miniblock (a multiple of 32 values), so an outlier only makes its own miniblock wider. Decoding means unpacking bits and keeping a running sum, so you can't jump to row N without summing everything before it in the page.
+
+2M sequential 8-byte IDs took about 9 KB this way. Random values below 10 million took about 25 bits each instead of 64.
+
+Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md#DELTAENC), own files written by DuckDB
+
+## What real Parquet files look like
+
+We inspected ClickBench partitions 0 and 50 (1M rows each) with DuckDB's `parquet_metadata` and a small page-header parser, and compared them with files written by DuckDB 1.5.6. DuckDB 2.0.1 wrote our integer files with the same encodings.
+
+| | ClickBench | DuckDB, default | DuckDB, `parquet_version v2` |
+|---|---|---|---|
+| Rows per row group | 102K-549K | up to 123K | up to 123K |
+| High-cardinality integers | Dictionary, some falling back to plain | Plain | Delta-packed |
+| High-cardinality doubles | (no float columns) | Plain | Byte-stream-split |
+| High-cardinality strings | Dictionary, then plain | Plain | Delta-length |
+
+More on the ClickBench files:
+
+- **Dictionary codes cover 96% of values, but plain data is 92-95% of the uncompressed data page bytes.** Almost all of that is `URL`, `Title`, `Referer` and `OriginalURL`.
+- **Dictionaries can be large.** `UserID` has up to 124K entries for 385K rows, while `RegionID` has 347-1,582.
+- **The bit width never changed within a column chunk** in any of the 630 chunks, although the format allows it.
+- **Pages can be huge.** Most column chunks are a single page, up to 549K rows. `Title` in one row group is 97 MB uncompressed over 85 pages.
+- **Page boundaries mostly line up.** In every row group, at least 90 of the 105 columns share them.
+- **All columns are nullable, but there isn't a single null.**
+- All data pages are V1 and Snappy-compressed.
+- Strings have no logical type, so engines need an option such as DuckDB's `binary_as_string`.
+
+This is a small sample, and says little about files from Spark, Arrow or pandas.
+
+Sources: `hits_0` and `hits_50` from the [partitioned dataset](https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet), [ClickBench README](https://github.com/ClickHouse/ClickBench/blob/main/README.md)
+
+## JSON and CSV
+
+A first baseline, from before the prototype. One filter plus a 6-group aggregation in DuckDB 1.5.6, synthetic data, warm page cache, 10 threads:
+
+| Source | Rows | From file | Same rows, DuckDB table |
+|---|---|---|---|
+| JSON lines (733 MB) | 5M | 218 ms | 11 ms |
+| CSV (368 MB) | 5M | 264 ms | 11 ms |
+| Parquet, zstd (315 MB) | 20M | 87 ms | 41 ms |
+| Parquet, Snappy (490 MB) | 20M | 78 ms | 41 ms |
+
+So for JSON and CSV, about 95% of the time is reading the file. DuckDB gets through JSON at about 3.4 GB/s here. The scripts for this weren't kept.
+
+### OctoSQL's JSON reader
+
+- One goroutine splits the file into lines and copies each one. Batches of 64 lines go to a pool with one parser per core, and a single goroutine then puts the results back in order and passes them on.
+- Only fields that are still in the plan are converted from the parsed JSON.
+
+So splitting lines and everything after parsing runs on one core.
+
+Source: `datasources/json/execution.go` and `workers.go` in [OctoSQL](https://github.com/cube2222/octosql)
+
+## Open questions
+
+- What do Parquet files from Spark, Arrow and pandas look like in terms of encodings, page sizes and nulls?
+- Can Snappy be decompressed faster on the M4 than by the Rust `snap` crate, and how does zstd compare?

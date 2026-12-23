@@ -323,8 +323,18 @@ impl Pipeline {
 }
 
 impl Step {
+    /// Lists all steps, so that this isn't forgotten for new ones.
     fn can_fail(&self) -> bool {
-        matches!(self, Step::Whole { .. })
+        match self {
+            Step::Whole { .. } => true,
+            Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
+            Step::Compare { .. } | Step::Hash { .. } | Step::FloatOrder { .. } | Step::Pack { .. } => false,
+            Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
+            Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
+            Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. } => false,
+            Step::CountRows { .. } | Step::CountValues { .. } | Step::Sum { .. } | Step::FindGroup { .. } | Step::Add { .. } => false,
+            Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
+        }
     }
 
     /// The values that it reads.

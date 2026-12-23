@@ -45,7 +45,7 @@ pub struct SortState {
     /// as many unused numbers as there are parts, and the largest possible number comes last.
     pub splitters: *const u64,
     /// For each range of rows, the number of its first part, plus how many parts there are. The number of a
-    /// range is the distance to `base`, shifted. If the scale is logarithmic, it's as [`float_bits`] says.
+    /// range is the distance to `base`, or its [`logarithm`], shifted.
     pub ranges: *const u16,
     /// The part of each row, plus how many parts there are.
     pub parts: *mut u16,
@@ -77,11 +77,14 @@ pub struct SortState {
     pub moves: u64,
 }
 
-/// A number that grows with the logarithm of a distance, but isn't exact. Doesn't matter for distances of 63 bits
-/// and more, as long as they all get the same.
-pub fn float_bits(distance: u64) -> u64 {
-    (distance.min(i64::MAX as u64) as f64).to_bits()
+/// A number that grows about as the logarithm of a distance. It's the same for all distances of more than 63 bits,
+/// and starts at 1, because there would be a large gap before it.
+pub fn logarithm(distance: u64) -> u64 {
+    (distance.min(i64::MAX as u64) as f64).to_bits().saturating_sub(ONE)
 }
+
+/// The bits of 1 as a float.
+const ONE: u64 = 1f64.to_bits();
 
 /// Takes rows, how many there are, and what it needs.
 pub type SortFn = unsafe extern "C" fn(rows: *const u64, count: usize, state: *mut SortState) -> u64;
@@ -198,7 +201,9 @@ fn assign_directly(words: usize, splitters: usize, logarithmic: bool) -> Functio
     if logarithmic {
         let largest = f.constant::<X>(i64::MAX as u64);
         let small = f.select_x(distance, Cond::Below, largest, distance, largest);
-        distance = f.float_bits(small);
+        let bits = f.float_bits(small);
+        let one = f.constant::<X>(ONE);
+        distance = f.sub_or_zero_x(bits, one);
     }
     let range = f.lsr_x_by(distance, shift);
     let range = f.select_x(range, Cond::Below, last, range, last);

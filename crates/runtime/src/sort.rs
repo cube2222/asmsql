@@ -19,7 +19,7 @@ use crate::{
     schedule::{Cancel, Stop, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, check},
 };
-use compiler::{GroupState, MOST_WORDS_TO_MOVE, Order, SortFn, SortState, Sorter, float_bits};
+use compiler::{GroupState, MOST_WORDS_TO_MOVE, Order, SortFn, SortState, Sorter, logarithm};
 use std::{ops::Range, ptr::null_mut, sync::Mutex};
 
 /// How rows are sorted. Anything but the default is only for tests and experiments.
@@ -183,7 +183,7 @@ impl Search {
         // The largest row before each splitter.
         let before: Vec<u64> = all.iter().map(|splitter| ((splitter >> 64) as u64).checked_sub(1)).collect::<Option<_>>()?;
         let base = before[0];
-        let scaled = |row: u64| if logarithmic { float_bits(row - base) } else { row - base };
+        let scaled = |row: u64| if logarithmic { logarithm(row - base) } else { row - base };
         let last = scaled(before[before.len() - 1]);
         let shift = (64 - last.leading_zeros() as usize).saturating_sub(RANGE_BITS);
         let mut in_ranges = vec![0; (last >> shift) as usize + 1];
@@ -701,4 +701,19 @@ fn in_parallel<T: Send, S: Send>(
     tasks.for_each(|task| sender.send(Ok(task)).expect("the queue is open"));
     drop(sender);
     run_workers(threads, ready, &Stop::new(cancel), start, run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_large_numbers() {
+        assert_eq!(key(&[-1, -1, 5], 64), [u64::MAX]);
+        assert_eq!(key(&[-1, -1, 5], 67), [u64::MAX, 7 << 61]);
+        let before = |mut number: [u64; 3]| decrement(&mut number).then_some(number);
+        assert_eq!(before([3, 2, 1]), Some([3, 2, 0]));
+        assert_eq!(before([3, 0, 0]), Some([2, u64::MAX, u64::MAX]));
+        assert_eq!(before([0, 0, 0]), None);
+    }
 }

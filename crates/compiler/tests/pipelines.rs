@@ -36,7 +36,11 @@ impl Random {
     }
 }
 
-const FLOATS: [f64; 10] = [0.0, -0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::MIN, f64::MIN_POSITIVE];
+/// The last one is the NaN whose bits are the closest to those of negative infinity.
+const FLOATS: [f64; 11] = [
+    0.0, -0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::MIN, f64::MIN_POSITIVE,
+    f64::from_bits(0xfff0_0000_0000_0001),
+];
 
 const OPS: [Comparison; 6] =
     [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];

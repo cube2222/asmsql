@@ -2,7 +2,7 @@
 //! checks what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{SortFn, SortState, Sorter, float_bits};
+use compiler::{SortFn, SortState, Sorter, logarithm};
 use std::{ops::Range, ptr::null_mut};
 
 /// SplitMix64.
@@ -120,7 +120,7 @@ fn parts() {
             // The same with ranges of rows, which take as many steps as they have splitters.
             let logarithmic = random.below(2) == 0;
             let base = splitters[0][0] - 1;
-            let scaled = |word: u64| if logarithmic { float_bits(word.saturating_sub(base)) } else { word.saturating_sub(base) };
+            let scaled = |word: u64| if logarithmic { logarithm(word.saturating_sub(base)) } else { word.saturating_sub(base) };
             let last = scaled(splitters[parts - 2][0] - 1);
             let shift = random.below(6) + (64 - last.leading_zeros() as usize).saturating_sub(6);
             let range_of = |word: u64| (scaled(word) >> shift).min(last >> shift) as usize;

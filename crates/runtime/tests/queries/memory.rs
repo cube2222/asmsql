@@ -133,7 +133,8 @@ fn large_sorts() {
         ("random", values(|_, random| random.next() as i64)),
         ("sorted", values(|i, _| i as i64)),
         ("reversed", values(|i, _| -(i as i64) << 32)),
-        ("few", values(|_, random| random.below(3) as i64 * (i64::MAX / 3))),
+        ("few", values(|_, random| (random.below(3) as i64 - 1) * i64::MAX)),
+        ("others", values(|_, random| (random.below(5) as i64 - 2) * (i64::MAX / 2))),
         ("same", values(|_, _| 5)),
         ("skewed", values(|_, random| random.next() as i64 >> random.below(64))),
         // They only differ in their first and last bits.
@@ -161,7 +162,34 @@ fn large_sorts() {
             let sql = format!("SELECT {first}, {second} FROM t ORDER BY 1, 2 DESC");
             expected.iter_mut().for_each(|row| row.truncate(2));
             assert!(run(&sql) == expected, "{sql}");
+            // Here, the first two words are often not enough.
+            let c = &kinds[0].1;
+            let mut expected: Vec<Vec<i64>> = (0..ROWS).map(|i| vec![a[i], b[i], c[i]]).collect();
+            expected.sort();
+            let sql = format!("SELECT {first}, {second}, random FROM t ORDER BY {first}, {second}, random");
+            assert!(run(&sql) == expected, "{sql}");
         }
+    }
+}
+
+/// Threads tell each other the first word of the best key that they still need. A thread that gets a better one
+/// doesn't know anything about the other words.
+#[test]
+fn best_rows_with_large_keys() {
+    let random = &mut Random(1);
+    let half = 600_000;
+    let first: Vec<i64> = (0..2 * half).map(|i| if i < half { i64::MAX } else { i64::MIN }).collect();
+    // All of those in the first half are smaller, but they come last.
+    let second: Vec<i64> = first.iter().map(|first| (random.next() >> 1) as i64 | if *first < 0 { 1 << 62 } else { i64::MIN }).collect();
+    let mut expected = second[half..].to_vec();
+    expected.sort();
+    let mut engine = Engine::new(Options { threads: 6, ..Default::default() });
+    let columns = vec![("a".into(), MemoryColumn::int64(&first)), ("b".into(), MemoryColumn::int64(&second))];
+    engine.add("t", MemoryTable::new(columns));
+    for limit in [1000, 500, 100_000].into_iter().cycle().take(30) {
+        let result = engine.query(&format!("SELECT b FROM t ORDER BY a, b LIMIT {limit}")).unwrap();
+        let ours = result.rows.iter().map(|mut row| row.next().unwrap().unwrap());
+        assert!(ours.eq(expected[..limit].iter().map(|b| runtime::Value::Integer(*b))), "the first {limit} rows");
     }
 }
 
@@ -182,9 +210,14 @@ fn sums_of_groups_that_overflow() {
     let (max, min) = (i64::MAX, i64::MIN);
     let row = |k, sum: i64| vec![Some(k), Some(sum as i128)];
     assert_eq!(run(&[(1, max), (1, max), (1, min), (1, min), (2, min), (3, max), (3, 1), (3, -1)], "").unwrap(), [row(1, -2), row(2, min), row(3, max)]);
-    for having in ["", "HAVING k = 1", "HAVING count(*) > 5"] {
-        let error = run(&[(1, 5), (2, max), (2, 1)], having).unwrap_err();
+    for rest in ["", "HAVING k = 1", "HAVING count(*) > 5", "ORDER BY k LIMIT 1", "LIMIT 1", "ORDER BY count(*) LIMIT 1"] {
+        let error = run(&[(1, 5), (2, max), (2, 1)], rest).unwrap_err();
         assert!(matches!(error, Error::Compiler(compiler::Error::SumOverflow)));
+        // It also has to be found if there are enough other groups long before.
+        let mut many: Vec<(i32, i64)> = (0..50_000).map(|k| (k, 5)).collect();
+        many.extend([(40_000, max), (1000, 7)]);
+        let error = run(&many, rest).unwrap_err();
+        assert!(matches!(error, Error::Compiler(compiler::Error::SumOverflow)), "{rest}");
     }
 }
 

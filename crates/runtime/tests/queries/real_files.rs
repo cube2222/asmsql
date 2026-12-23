@@ -90,31 +90,52 @@ fn tpch_queries() {
     }
 }
 
-/// The queries of ClickBench that need nothing but what we support.
+/// The queries of ClickBench that need nothing but what we support. Those with a limit don't say which of the rows with
+/// the same count they want.
 #[test]
 fn clickbench_queries() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap();
     let widths: Vec<String> = (0..90).map(|i| format!("SUM(ResolutionWidth + {i})")).collect();
     let days = "CAST(EventDate AS DATE) >= '2013-07-01' AND CAST(EventDate AS DATE) <= '2013-07-31' AND IsRefresh = 0";
     let queries = [
-        "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0".to_string(),
+        "SELECT COUNT(*) FROM hits".to_string(),
+        "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0".into(),
         "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits".into(),
         "SELECT AVG(UserID) FROM hits".into(),
         "SELECT MIN(CAST(EventDate AS DATE)), MAX(CAST(EventDate AS DATE)) FROM hits".into(),
-        "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID".into(),
+        "SELECT UserID FROM hits WHERE UserID = 435090932899640449".into(),
         format!("SELECT {} FROM hits", widths.join(", ")),
-        "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP".into(),
-        "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3".into(),
-        format!("SELECT URLHash, CAST(EventDate AS DATE), COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND {days} AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, CAST(EventDate AS DATE)"),
-        format!("SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND {days} AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight"),
+    ];
+    let sorted = |outputs: usize, columns: &str, rest: String, limit: Option<usize>, offset: usize| {
+        let end = limit.map_or(String::new(), |limit| format!(" LIMIT {limit} OFFSET {offset}"));
+        RowQuery {
+            sql: format!("SELECT {columns} FROM hits {rest} ORDER BY COUNT(*) DESC{end}"),
+            all: to_dates(&format!("SELECT {columns}, false, COUNT(*) FROM hits {rest} ORDER BY COUNT(*) DESC")),
+            outputs, sorts: true, grouped: true, offset, limit,
+        }
+    };
+    let sorted = [
+        sorted(2, "AdvEngineID, COUNT(*)", "WHERE AdvEngineID <> 0 GROUP BY AdvEngineID".into(), None, 0),
+        sorted(2, "UserID, COUNT(*)", "GROUP BY UserID".into(), Some(10), 0),
+        sorted(5, "WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth)", "GROUP BY WatchID, ClientIP".into(), Some(10), 0),
+        sorted(5, "ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c", "GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3".into(), Some(10), 0),
+        sorted(3, "URLHash, CAST(EventDate AS DATE), COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, CAST(EventDate AS DATE)"), Some(10), 100),
+        sorted(3, "WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight"), Some(10), 10_000),
     ];
     let path = data.join("hits/hits_0.parquet");
     let mut engine = engine();
     engine.add("hits", engine.open(&[&path]).unwrap());
-    // DuckDB doesn't convert numbers to dates.
-    let theirs: Vec<String> = queries.iter().map(|sql| sql.replace("CAST(EventDate AS DATE)", "(DATE '1970-01-01' + EventDate::INTEGER)")).collect();
-    let expected = expected(&format!("CREATE VIEW hits AS SELECT * FROM '{}';\n", path.display()), &theirs);
+    let view = format!("CREATE VIEW hits AS SELECT * FROM '{}';\n", path.display());
+    let expected = expected(&view, &queries.iter().map(|sql| to_dates(sql)).collect::<Vec<_>>());
     for (query, expected) in queries.iter().zip(&expected) {
         check(query, engine.query(query), expected);
     }
+    for (query, expected) in sorted.iter().zip(&expected_in_order(&view, &sorted)) {
+        check_rows("ClickBench", query, engine.query(&query.sql), expected);
+    }
+}
+
+/// DuckDB doesn't convert numbers to dates.
+fn to_dates(sql: &str) -> String {
+    sql.replace("CAST(EventDate AS DATE)", "(DATE '1970-01-01' + EventDate::INTEGER)")
 }

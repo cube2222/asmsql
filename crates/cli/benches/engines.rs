@@ -257,6 +257,10 @@ fn expression_queries(queries: &mut Vec<Query>) {
         ("60 sums, 50% pass", &format!("SELECT {} FROM {{}} WHERE a < 500000", many.join(", "))),
         ("group, min max avg", "SELECT k, min(v), max(v), avg(v) FROM {} GROUP BY k HAVING min(v) > 9900000"),
         ("group, sum of product", "SELECT k, sum(v * a), count(*) FROM {} GROUP BY k HAVING count(*) > 30"),
+        ("rows", "SELECT a + b, v * 3 FROM {} WHERE a < 500000 AND b > 500000"),
+        ("sort", "SELECT k, v FROM {} ORDER BY v - k * 3"),
+        ("top", "SELECT a, b FROM {} WHERE a < 500000 ORDER BY v * 2 - b DESC LIMIT 10"),
+        ("group, top average", "SELECT k, avg(v) FROM {} GROUP BY k ORDER BY avg(v) DESC LIMIT 10"),
         ("group, dependent keys", "SELECT k, k - 1, k * 2, count(*) FROM {} GROUP BY k, k - 1, k * 2 HAVING count(*) > 30"),
     ] {
         add(name, sql, Source::Memory("ints"));

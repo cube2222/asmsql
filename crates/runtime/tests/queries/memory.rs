@@ -311,7 +311,7 @@ fn types_and_orders() {
     let mut engine = engine();
     engine.add("t", table(&columns));
     for (query, expected) in queries.iter().zip(&mut expected) {
-        query.same_floats(expected);
+        query.same_floats(expected.as_mut().unwrap());
         check_rows("types", query, engine.query(&query.sql), expected);
     }
 }

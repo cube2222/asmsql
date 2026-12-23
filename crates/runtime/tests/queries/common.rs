@@ -224,18 +224,21 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
 #[derive(Clone)]
 pub struct RowQuery {
     pub sql: String,
-    /// All rows that it could return, in order. The keys to sort by come after the columns of the result.
-    all: String,
-    outputs: usize,
-    offset: usize,
-    limit: usize,
+    /// DuckDB's query for all rows that the result could have, in order. After the columns of the result, a row says
+    /// whether one of them can't be calculated, and then come the keys to sort by.
+    pub all: String,
+    pub outputs: usize,
+    pub sorts: bool,
+    pub grouped: bool,
+    pub offset: usize,
+    pub limit: Option<usize>,
 }
 
 impl RowQuery {
     /// Makes both kinds of zero the same in the keys of the rows, as well as both kinds of NaN. DuckDB prints
     /// the difference, but doesn't look at it when sorting.
     pub fn same_floats(&self, all: &mut [Row]) {
-        for cell in all.iter_mut().flat_map(|row| &mut row[self.outputs..]).flatten() {
+        for cell in all.iter_mut().flat_map(|row| &mut row[self.outputs + 1..]).flatten() {
             if let Cell::Text(text) = cell
                 && (text == "-0.0" || text == "-nan")
             {
@@ -265,7 +268,8 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
         rest += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
     }
     // Groups of floats aren't supported yet.
-    if random.below(3) == 0 && columns.iter().all(|c| c.ty != Type::Float) {
+    let grouped = random.below(3) == 0 && columns.iter().all(|c| c.ty != Type::Float);
+    if grouped {
         // Sums of these always fit.
         let small: Vec<&TestColumn> = columns.iter().filter(|c| c.ty == Type::Int32).collect();
         let keys: Vec<String> = (0..1 + random.below(2)).map(|i| if i == 0 { first.into() } else { random.pick(columns).name.clone() }).collect();
@@ -308,7 +312,7 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
     let named: Vec<String> = outputs.iter().enumerate().map(|(i, output)| format!("{output} AS x{i}")).collect();
     let list = |items: Vec<String>| items.join(", ");
     let mut sql = format!("SELECT {} FROM {table}{rest}", list(named.clone()));
-    let with_keys = [named, keys.iter().map(|(key, _)| key.clone()).collect()].concat();
+    let with_keys = [named, vec!["false".into()], keys.iter().map(|(key, _)| key.clone()).collect()].concat();
     let mut all = format!("SELECT {} FROM {table}{rest}", list(with_keys));
     if sorts {
         sql += &format!(" ORDER BY {}", list(texts));
@@ -316,7 +320,7 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
     }
     sql += &limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"));
     sql += &offset.map_or(String::new(), |offset| format!(" OFFSET {offset}"));
-    RowQuery { sql, all, outputs: outputs.len(), offset: offset.unwrap_or(0), limit: limit.unwrap_or(usize::MAX) }
+    RowQuery { sql, all, outputs: outputs.len(), sorts, grouped, offset: offset.unwrap_or(0), limit }
 }
 
 /// Queries for a few of the first rows of a large table. They sort by all columns of the result, so there's only
@@ -328,39 +332,62 @@ pub fn first_rows(columns: &[TestColumn], table: &str, count: usize, seed: u64) 
         let keys: Vec<String> = outputs.iter().map(|key| format!("{key}{}", random.pick(&["", " DESC", " NULLS FIRST"]))).collect();
         let (limit, offset) = (random.below(1000), *random.pick(&[0, 1, 3000]));
         let (list, from) = (outputs.join(", "), format!("FROM {table} ORDER BY {}", keys.join(", ")));
-        let all = format!("SELECT {list}, {list} {from} LIMIT {}", offset + limit);
-        RowQuery { sql: format!("SELECT {list} {from} LIMIT {limit} OFFSET {offset}"), all, outputs: outputs.len(), offset, limit }
+        let all = format!("SELECT {list}, false, {list} {from} LIMIT {}", offset + limit);
+        let sql = format!("SELECT {list} {from} LIMIT {limit} OFFSET {offset}");
+        RowQuery { sql, all, outputs: outputs.len(), sorts: true, grouped: false, offset, limit: Some(limit) }
     };
     (0..count).map(|_| query()).collect()
 }
 
 /// All rows that could be in each result, in order.
-pub fn expected_in_order(setup: &str, queries: &[RowQuery]) -> Vec<Vec<Row>> {
-    let results = results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>()).into_iter().zip(queries);
-    results.map(|(result, query)| result.unwrap_or_else(|error| panic!("{}: {error}", query.all))).collect()
+pub fn expected_in_order(setup: &str, queries: &[RowQuery]) -> Vec<Result<Vec<Row>, String>> {
+    results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>())
 }
 
-/// Checks that the rows have the right keys, and that each of them exists. Rows with the same keys can come in
-/// any order, and with a limit, any of them can be left out.
-pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::QueryResult>, all: &[Row]) {
-    let result = ours.unwrap_or_else(|error| panic!("{} -- {name}: {error}", query.sql));
-    let ours = cells(&result);
-    let range = query.offset.min(all.len())..query.offset.saturating_add(query.limit).min(all.len());
-    assert_eq!(ours.len(), range.len(), "{} -- {name}: the number of rows", query.sql);
-    let mut start = 0;
-    for same in all.chunk_by(|a, b| a[query.outputs..] == b[query.outputs..]) {
-        let end = start + same.len();
-        let part = start.clamp(range.start, range.end)..end.clamp(range.start, range.end);
+/// Checks that the rows have the right keys, and that each of them exists, or whether it's right that the query fails.
+/// Rows with the same keys can come in any order, and with a limit, any of them can be left out.
+pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::QueryResult>, all: &Result<Vec<Row>, String>) {
+    let context = || format!("{}\n-- in DuckDB: {}\n-- {name}", query.sql, query.all);
+    let takes_any = !query.sorts && query.limit.is_some();
+    let ours = match ours {
+        Ok(result) => Some(cells(&result)),
+        Err(runtime::Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow)) => None,
+        Err(error) => panic!("{}: {error}", context()),
+    };
+    let (rows, ours) = match (all, ours) {
+        // Nothing has to be calculated.
+        (_, Some(ours)) if query.limit == Some(0) => return assert!(ours.is_empty(), "{}", context()),
+        // The filter, a sum or a key fails, which always counts, unless other rows are just as good.
+        (Err(_), None) => return,
+        (Err(error), Some(ours)) => return assert!(takes_any && ours.len() == query.limit.unwrap(), "{}: {error}", context()),
+        (Ok(rows), ours) => (rows, ours),
+    };
+    let fails = |row: &&Row| row[query.outputs] == Some(Cell::Text("true".into()));
+    let range = query.offset.min(rows.len())..query.limit.map_or(rows.len(), |limit| (query.offset + limit).min(rows.len()));
+    // Then it's up to chance which rows are skipped, so all of them count.
+    let skips_any = !query.sorts && query.limit.is_none();
+    let (mut start, mut must_fail, mut can_fail) = (0, false, false);
+    for same in rows.chunk_by(|a, b| a[query.outputs + 1..] == b[query.outputs + 1..]) {
+        let part = start.clamp(range.start, range.end)..(start + same.len()).clamp(range.start, range.end);
+        start += same.len();
+        // Without an order, there have to be enough rows, including those that `OFFSET` skips.
+        let needed = if query.sorts { part.len() } else { range.end };
+        must_fail |= same.iter().filter(|row| !fails(row)).count() < needed;
+        can_fail |= (skips_any || !part.is_empty()) && same.iter().any(|row| fails(&row));
+        let Some(ours) = &ours else { continue };
+        assert_eq!(ours.len(), range.len(), "{}: the number of rows", context());
         let mut found = ours[part.start - range.start..part.end - range.start].to_vec();
-        let mut possible: Vec<&[Option<Cell>]> = same.iter().map(|row| &row[..query.outputs]).collect();
+        let mut possible: Vec<&[Option<Cell>]> = same.iter().filter(|row| !fails(row)).map(|row| &row[..query.outputs]).collect();
         found.sort();
         possible.sort();
         let mut possible = possible.into_iter();
         for row in found {
-            assert!(possible.any(|p| p == row), "{} -- {name}: there are too many of {row:?} at {part:?}", query.sql);
+            assert!(possible.any(|p| p == row), "{}: there are too many of {row:?} at {part:?}", context());
         }
-        start = end;
     }
+    // Whether a batch of the table fails is only known for all of its rows together.
+    let is_exact = query.grouped && takes_any;
+    assert!(if ours.is_some() { !must_fail } else { must_fail || can_fail && !is_exact }, "{}: whether it fails", context());
 }
 
 /// Runs statements in DuckDB, one per line, and returns what they print.

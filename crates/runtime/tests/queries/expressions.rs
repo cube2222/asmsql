@@ -61,6 +61,11 @@ struct Sql {
     is_constant: bool,
     /// The columns that decide whether it's null, unless it also depends on their values.
     columns: Option<Vec<String>>,
+    /// What it's made of that could fail.
+    fallible_parts: Vec<Sql>,
+    /// Compares something that can fail with a constant. We move that to the other side, so it doesn't fail. DuckDB
+    /// often does the same, but not if it only tries to calculate it.
+    is_moved: bool,
     /// For conditions in a filter, where a row that `AND` or `OR` have decided can't fail in what comes after
     /// that. DuckDB does the same, but it may change the order.
     guarded: Option<String>,
@@ -73,7 +78,7 @@ struct Sql {
 impl Sql {
     fn new(text: impl Into<String>, ty: Type) -> Sql {
         let text = text.into();
-        Sql { ours: text.clone(), duckdb: text, ty, can_fail: false, huge: false, is_constant: false, columns: Some(vec![]), guarded: None, both: None, exact: None }
+        Sql { ours: text.clone(), duckdb: text, ty, can_fail: false, huge: false, is_constant: false, columns: Some(vec![]), fallible_parts: vec![], is_moved: false, guarded: None, both: None, exact: None }
     }
 
     fn column(name: &str, ty: Type) -> Sql {
@@ -92,6 +97,7 @@ impl Sql {
             is_constant: parts.iter().all(|part| part.is_constant),
             huge: parts.iter().any(|part| part.huge),
             columns: parts.iter().map(|part| part.columns.clone()).collect::<Option<Vec<_>>>().map(|columns| columns.concat()),
+            fallible_parts: parts.iter().flat_map(|part| part.fallible()).collect(),
             ..Sql { ours: fill(|part| &part.ours), duckdb: fill(|part| &part.duckdb), ..Sql::new("", ty) }
         }
     }
@@ -127,6 +133,25 @@ impl Sql {
     fn is_null(&self) -> Option<String> {
         let nulls = |columns: &Vec<String>| columns.iter().map(|column| format!("{column} IS NULL OR ")).collect::<String>() + "false";
         self.columns.as_ref().map(nulls)
+    }
+
+    /// The part itself, and what it's made of, as far as it could fail.
+    fn fallible(&self) -> Vec<Sql> {
+        let mut all = self.fallible_parts.clone();
+        if self.can_fail {
+            all.push(Sql { fallible_parts: vec![], ..self.clone() });
+        }
+        all
+    }
+
+    /// A condition for DuckDB that says whether calculating it fails. `None` if we make it fail with a function, or if
+    /// it isn't clear whether something is null because of that.
+    fn fails(&self) -> Option<String> {
+        let fails = |part: &Sql| {
+            let is_null = part.is_null().filter(|_| !part.is_moved && !part.duckdb.contains("error("))?;
+            Some(format!("(TRY({}) IS NULL AND NOT ({is_null})) OR ", part.duckdb))
+        };
+        self.fallible().iter().map(fails).collect::<Option<String>>().map(|all| all + "false")
     }
 
     fn scale(&self) -> u8 {
@@ -225,11 +250,11 @@ impl Expressions<'_> {
         if left.is_constant && right.is_constant || left.ours == right.ours {
             return left;
         }
-        // It also turns `x * 10 * 10` into `x * 100`, which can fail even if x is 0, and `x * 1` into `x`. And
-        // for us, a large constant fails if it needs many digits after the point, even if the other side is null.
+        // It also turns `x * 10 * 10` into `x * 100`, which can fail even if x is 0, and never calculates x for
+        // `x * 0` and `x * 1`. And for us, a large constant fails if it needs many digits after the point, even if the other side is null.
         let (constant, other) = if left.is_constant { (&left, &right) } else { (&right, &left) };
         let is_large = constant.is_constant && constant.ours.len() > 3;
-        let is_special = if op == "*" { is_large || constant.ours == "1" } else { is_large && other.scale() > 8 };
+        let is_special = if op == "*" { is_large || ["0", "1"].contains(&&constant.ours[..]) } else { is_large && other.scale() > 8 };
         if is_special {
             return other.clone();
         }
@@ -325,19 +350,25 @@ impl Expressions<'_> {
     }
 
     /// A value that is compared with a constant. We move constants to the other side, so `x + 1 < 5` can't fail.
-    /// DuckDB does the same, but not always.
+    /// DuckDB does the same, but not always, and rarely for `5 - x`.
     fn compared(&mut self) -> Sql {
-        let value = self.number(1);
-        Sql { duckdb: value.exact.clone().unwrap_or(value.duckdb), ..value }
+        loop {
+            let value = self.number(1);
+            let starts_with_constant = value.ours.starts_with("((-7)") || value.ours[1..].starts_with(|c: char| c.is_ascii_digit());
+            if !value.can_fail || value.exact.is_some() || !starts_with_constant {
+                return Sql { duckdb: value.exact.clone().unwrap_or(value.duckdb), ..value };
+            }
+        }
     }
 
     /// Something to compare the value with. If that could fail, an integer is only compared with one of the same
-    /// type, because DuckDB doesn't move other constants.
+    /// type, because DuckDB doesn't move other constants. It also turns `4 * x * y = 0` into `x * y = 0`.
     fn constant_for(&mut self, value: &Sql) -> Sql {
         loop {
             let constant = self.number_constant();
             let is_like_value = constant.ty == Type::Int32 || constant.ty == value.ty;
-            if is_like_value || value.scale() > 0 || !value.can_fail {
+            let is_product_of_zero = constant.ours == "0" && value.ours.contains('*');
+            if !value.can_fail || (is_like_value || value.scale() > 0) && !is_product_of_zero {
                 return constant;
             }
         }
@@ -385,7 +416,7 @@ impl Expressions<'_> {
                 let Some(duckdb) = value.is_null() else { return self.condition(0) };
                 let not = *self.random.pick(&["", "NOT "]);
                 let sql = boolean(&format!("({{}} IS {not}NULL)"), &[&value]);
-                Sql { duckdb: format!("({not}({duckdb}))"), can_fail: false, columns: None, ..sql }
+                Sql { duckdb: format!("({not}({duckdb}))"), can_fail: false, fallible_parts: vec![], columns: None, ..sql }
             }
             4 => {
                 let (value, constants) = (self.number(1), [self.number_constant(), self.number_constant()]);
@@ -393,6 +424,10 @@ impl Expressions<'_> {
             }
             5 => {
                 let value = self.compared();
+                // We may be able to check one of the two without calculating the value, and then that comes first.
+                if value.can_fail && value.exact.is_none() {
+                    return self.condition(0);
+                }
                 let [low, high] = self.constants_for(&value);
                 let not = self.pattern(&["", "NOT "]);
                 let sql = boolean(&format!("({{}} {not}BETWEEN {{}} AND {{}})"), &[&value, &low, &high]);
@@ -411,7 +446,8 @@ impl Expressions<'_> {
             7..10 => {
                 let value = self.compared();
                 let constant = self.constant_for(&value);
-                if self.chance(70) { boolean(&format!("({{}} {op} {{}})"), &[&value, &constant]) } else { boolean(&format!("({{}} {op} {{}})"), &[&constant, &value]) }
+                let sides = if self.chance(70) { [&value, &constant] } else { [&constant, &value] };
+                Sql { is_moved: value.can_fail, ..boolean(&format!("({{}} {op} {{}})"), &sides) }
             }
             10 => {
                 let inner = self.condition_as_value(depth - 1);
@@ -483,7 +519,7 @@ impl Expressions<'_> {
     /// Averages of these are the same in both engines, to the last bit.
     fn sortable_aggregate(&mut self) -> Sql {
         if self.chance(25) {
-            let small = |column: &&Sql| ["i_tiny", "i_small", "b_small", "price"].iter().any(|name| column.ours.starts_with(name));
+            let small = |column: &&Sql| ["i_tiny", "i_small", "b_small"].iter().any(|name| column.ours.starts_with(name));
             let small: Vec<Sql> = self.columns.iter().filter(small).cloned().collect();
             return Sql::of("avg({})", &[self.random.pick(&small)], Type::Float);
         }
@@ -495,12 +531,11 @@ impl Expressions<'_> {
         }
     }
 
-    /// Something for the result that DuckDB can try to calculate. It can't do that if we make it fail with a function,
-    /// and it has to be clear whether the result is null because of that.
+    /// Something for the result where DuckDB can tell which rows fail.
     fn output(&mut self) -> Sql {
         loop {
             let output = if self.chance(30) { self.column(|_| true).unwrap() } else { self.any(2) };
-            if !output.can_fail || output.columns.is_some() && !output.duckdb.contains("error(") {
+            if output.fails().is_some() {
                 return output;
             }
         }
@@ -531,7 +566,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
         outputs.push(Sql::new("count(*)", Type::Int64));
     }
     let numbers = outputs.iter().filter(|output| output.ty != Type::Float);
-    let numbers = numbers.map(|output| Sql { columns: Some(vec![output.duckdb.clone()]), exact: None, is_constant: false, ..output.clone() }).collect();
+    let numbers = numbers.map(|output| Sql { columns: Some(vec![output.duckdb.clone()]), exact: None, is_constant: false, guarded: None, both: None, ..output.clone() }).collect();
     let mut groups = Expressions { random, columns: numbers, earlier: vec![] };
     // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.
     let can_fail = outputs.iter().chain(&filter).any(|sql| sql.can_fail);
@@ -551,19 +586,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
 }
 
 /// A query for rows or groups that are sorted, limited, both or neither.
-struct Ordered {
-    ours: String,
-    /// All rows that the result could have, in order. After the columns of the result, a row says whether one of them
-    /// can't be calculated, and then come the keys to sort by.
-    all: String,
-    outputs: usize,
-    sorts: bool,
-    grouped: bool,
-    offset: usize,
-    limit: Option<usize>,
-}
-
-fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> Ordered {
+fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery {
     let rows = columns[0].values.len();
     let columns = columns.iter().map(|c| Sql::column(&c.name, c.ty)).collect();
     let mut table = Expressions { random, columns, earlier: vec![] };
@@ -571,6 +594,7 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> Ordered 
     let where_ = |text: fn(&Sql) -> &str| filter.as_ref().map_or(String::new(), |filter| format!(" WHERE {}", text(filter)));
     let (mut ours, mut from) = (format!(" FROM t{}", where_(|sql| &sql.ours)), format!("t{}", where_(|sql| &sql.duckdb)));
     let mut input = table;
+    let mut sums: Vec<(String, String)> = vec![];
     if keys > 0 {
         let mut group: Vec<Sql> = (0..keys).map(|_| if input.chance(50) { input.column(|_| true).unwrap() } else { input.any(2) }).collect();
         group.retain(|key| !key.is_constant);
@@ -586,7 +610,8 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> Ordered 
         let list = |all: &mut dyn Iterator<Item = String>| all.collect::<Vec<_>>().join(", ");
         from = format!("(SELECT {} FROM {from} GROUP BY {})", list(&mut { named }), list(&mut group.iter().map(|key| key.duckdb.clone())));
         ours += &format!(" GROUP BY {}", list(&mut group.iter().map(|key| key.ours.clone())));
-        let columns = all.iter().enumerate().map(|(i, sql)| Sql { ours: sql.ours.clone(), huge: sql.huge && sql.ty != Type::Int64, ..Sql::column(&format!("c{i}"), sql.ty) });
+        let columns = all.iter().enumerate().map(|(i, sql)| Sql { ours: sql.ours.clone(), huge: sql.huge && sql.ty != Type::Int64, can_fail: sql.can_fail, ..Sql::column(&format!("c{i}"), sql.ty) });
+        sums.extend(all[group.len()..].iter().zip(group.len()..).filter(|(sql, _)| sql.can_fail).map(|(sql, i)| (sql.ours.clone(), format!("c{i}"))));
         input = Expressions { random: input.random, columns: columns.collect(), earlier: vec![] };
         // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.
         if input.chance(30) && !all.iter().chain(&filter).any(|sql| sql.can_fail) && let Some(having) = input.filter() {
@@ -619,65 +644,21 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> Ordered 
 
     let list = |values: Vec<String>| values.join(", ");
     ours = format!("SELECT {}{ours}", list(outputs.iter().enumerate().map(|(i, output)| format!("{} AS x{i}", output.ours)).collect()));
-    let value = |output: &Sql| if output.can_fail { format!("TRY({})", output.duckdb) } else { output.duckdb.clone() };
-    let fails = outputs.iter().filter(|output| output.can_fail).map(|output| {
-        format!("(TRY({}) IS NULL AND NOT ({})) OR ", output.duckdb, output.is_null().expect("it's known when it's null"))
-    });
-    let mut all = format!("SELECT {}, {}false{} FROM {from}", list(outputs.iter().map(value).collect()), fails.collect::<String>(), sort_keys.concat());
     let sorts = !sort.is_empty();
     if sorts {
         ours += &format!(" ORDER BY {}", list(sort));
+    }
+    let value = |output: &Sql| if output.can_fail { format!("TRY({})", output.duckdb) } else { output.duckdb.clone() };
+    // All aggregates in the query are calculated, but DuckDB leaves out those that make no difference. This does.
+    let used = sums.iter().filter(|(sum, _)| ours.contains(sum)).map(|(_, name)| format!("coalesce({name}::VARCHAR, '') = 'x'"));
+    let fails: Vec<String> = outputs.iter().filter_map(Sql::fails).chain(used).collect();
+    let mut all = format!("SELECT {}, {}{} FROM {from}", list(outputs.iter().map(value).collect()), fails.join(" OR "), sort_keys.concat());
+    if sorts {
         all += &format!(" ORDER BY {}", list(order));
     }
     ours += &limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"));
     ours += &if offset > 0 { format!(" OFFSET {offset}") } else { String::new() };
-    Ordered { ours, all, outputs: outputs.len(), sorts, grouped: keys > 0, offset, limit }
-}
-
-impl Ordered {
-    /// Checks the rows, or whether it's right that there are none. Rows with the same keys can come in any order, and
-    /// with a limit, any of them can be left out.
-    fn check(&self, name: &str, ours: runtime::Result<runtime::QueryResult>, all: &Result<Vec<Row>, String>) {
-        let context = || format!("{}\n-- in DuckDB: {}\n-- {name}", self.ours, self.all);
-        let takes_any = !self.sorts && self.limit.is_some();
-        let ours = match ours {
-            Ok(result) => Some(cells(&result)),
-            Err(Compiler(OutOfRange | SumOverflow)) => None,
-            Err(error) => panic!("{}: {error}", context()),
-        };
-        let (rows, ours) = match (all, ours) {
-            // Nothing has to be calculated.
-            (_, Some(ours)) if self.limit == Some(0) => return assert!(ours.is_empty(), "{}", context()),
-            // The filter, a sum or a key fails, which always counts, unless other rows are just as good.
-            (Err(_), None) => return,
-            (Err(error), Some(ours)) => return assert!(takes_any && ours.len() == self.limit.unwrap(), "{}: {error}", context()),
-            (Ok(rows), ours) => (rows, ours),
-        };
-        let fails = |row: &&Row| row[self.outputs] == Some(Cell::Text("true".into()));
-        let range = self.offset.min(rows.len())..self.limit.map_or(rows.len(), |limit| (self.offset + limit).min(rows.len()));
-        let (mut start, mut must_fail, mut can_fail) = (0, false, false);
-        for same in rows.chunk_by(|a, b| a[self.outputs + 1..] == b[self.outputs + 1..]) {
-            let part = start.clamp(range.start, range.end)..(start + same.len()).clamp(range.start, range.end);
-            start += same.len();
-            // Without an order, there have to be enough rows, including those that `OFFSET` skips.
-            let needed = if takes_any { range.end } else { part.len() };
-            must_fail |= same.iter().filter(|row| !fails(row)).count() < needed;
-            can_fail |= !part.is_empty() && same.iter().any(|row| fails(&row));
-            let Some(ours) = &ours else { continue };
-            assert_eq!(ours.len(), range.len(), "{}: the number of rows", context());
-            let mut found = ours[part.start - range.start..part.end - range.start].to_vec();
-            let mut possible: Vec<&[Option<Cell>]> = same.iter().filter(|row| !fails(row)).map(|row| &row[..self.outputs]).collect();
-            found.sort();
-            possible.sort();
-            let mut possible = possible.into_iter();
-            for row in found {
-                assert!(possible.any(|p| p == row), "{}: there are too many of {row:?} at {part:?}", context());
-            }
-        }
-        // Whether a batch of the table fails is only known for all of its rows together.
-        let is_exact = self.grouped && takes_any;
-        assert!(if ours.is_some() { !must_fail } else { must_fail || can_fail && !is_exact }, "{}: whether it fails", context());
-    }
+    RowQuery { sql: ours, all, outputs: outputs.len(), sorts, grouped: keys > 0, offset, limit }
 }
 
 /// Runs something for each query and each engine, on several threads.
@@ -714,9 +695,9 @@ fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) 
 }
 
 /// Returns how many could fail for some row.
-fn compare_ordered(queries: &[Ordered], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
-    let expected = results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>());
-    for_each(queries, engines, |i, name, engine| queries[i].check(name, engine.query(&queries[i].ours), &expected[i]));
+fn compare_ordered(queries: &[RowQuery], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
+    let expected = expected_in_order(setup, queries);
+    for_each(queries, engines, |i, name, engine| check_rows(name, &queries[i], engine.query(&queries[i].sql), &expected[i]));
     expected.iter().filter(|result| result.is_err()).count()
 }
 
@@ -740,7 +721,7 @@ fn sorted_and_limited() {
     for (rows, count) in [(0, 50), (9, 400), (3000, 400), (20_000, 100)] {
         let mut random = Random(rows as u64 + 1);
         let columns = columns(rows, &mut random);
-        let queries: Vec<Ordered> = (0..count).map(|i| ordered(&mut random, &columns, i % 3)).collect();
+        let queries: Vec<RowQuery> = (0..count).map(|i| ordered(&mut random, &columns, i % 3)).collect();
         let directory = Directory::new(&format!("expressions-test-sorted-{rows}"));
         let mut engines = sorting_engines();
         engines.push(grouping_engines().swap_remove(3));
@@ -756,7 +737,7 @@ fn files() {
     let mut random = Random(5);
     let columns: Vec<TestColumn> = columns(9000, &mut random).into_iter().filter(|c| c.ty != Type::Boolean).collect();
     let queries: Vec<Query> = (0..300).map(|i| query(&mut random, &columns, i % 3)).collect();
-    let sorted: Vec<Ordered> = (0..150).map(|i| ordered(&mut random, &columns, i % 3)).collect();
+    let sorted: Vec<RowQuery> = (0..150).map(|i| ordered(&mut random, &columns, i % 3)).collect();
     let directory = Directory::new("expressions-test-files");
     let setup = create_table(&columns, &directory.0);
     let engines = ["v1", "v2"].map(|version| {
@@ -848,12 +829,13 @@ fn failures_with_limits() {
     let numbers: Vec<i64> = (0..ROWS).collect();
     let is_last = |k: &i64| *k == ROWS - 1;
     let i: Vec<i64> = numbers.iter().map(|k| if is_last(k) { i32::MAX as i64 } else { 5 }).collect();
-    let b: Vec<i64> = numbers.iter().map(|k| if *k >= ROWS - 2 { i64::MAX } else { 5 }).collect();
+    let b: Vec<i64> = numbers.iter().map(|k| if *k >= ROWS - 2 { i64::MAX } else { *k }).collect();
     let columns = [
         ("k", MemoryColumn::typed(Type::Int32, &numbers)),
         ("half", MemoryColumn::typed(Type::Int32, &numbers.iter().map(|k| k / 2).collect::<Vec<_>>())),
         ("i", MemoryColumn::typed(Type::Int32, &i)),
         ("b", MemoryColumn::int64(&b)),
+        ("reversed", MemoryColumn::int64(&b.iter().rev().copied().collect::<Vec<_>>())),
     ];
     let mut engines = grouping_engines();
     engines.append(&mut sorting_engines());
@@ -872,6 +854,9 @@ fn failures_with_limits() {
         // Rows only fail together with the rest of their batch.
         ("SELECT i + 1 FROM t LIMIT 1", Some(1)),
         ("SELECT i + 1 FROM t LIMIT 5000", None),
+        // Here, the first row that could be used is one of those.
+        ("SELECT reversed + 1 FROM t LIMIT 1", Some(1)),
+        ("SELECT CAST(reversed AS INTEGER) FROM t LIMIT 1", Some(1)),
         ("SELECT i + 1 FROM t", None),
         ("SELECT k FROM t WHERE i + i > 0 LIMIT 1", Some(1)),
         ("SELECT k FROM t WHERE i + i > 0 LIMIT 5000", None),
@@ -886,6 +871,8 @@ fn failures_with_limits() {
         ("SELECT half, sum(b) * 0 FROM t GROUP BY half LIMIT 1", None),
         ("SELECT half, sum(b) FROM t GROUP BY half ORDER BY half LIMIT 1", None),
         ("SELECT half FROM t GROUP BY half ORDER BY half, sum(b) LIMIT 1", None),
+        // The key fills a word of the row, so the sum isn't needed to tell which rows are the best.
+        ("SELECT half, sum(b) FROM t GROUP BY half ORDER BY max(b) LIMIT 1", None),
         ("SELECT i + 1 FROM t ORDER BY k LIMIT 0", Some(0)),
     ];
     for (sql, expected) in queries {
@@ -942,6 +929,27 @@ fn dependent_keys() {
     let mut engines = grouping_engines();
     engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
     assert_eq!(compare(&queries, &create_table(&columns, &directory.0), &engines), 0);
+}
+
+/// Keys can be the names or positions of columns in the result, which can be expressions or even constants.
+#[test]
+fn names_and_positions_of_keys() {
+    let mut random = Random(4);
+    let columns = columns(500, &mut random);
+    let queries = [
+        "SELECT i_tiny + 1 AS x, count(*) AS n FROM t GROUP BY x HAVING n > 2 AND x < 3",
+        "SELECT i_tiny_n * 2, sum(b_small) AS s FROM t GROUP BY 1 HAVING s > 0 OR s IS NULL",
+        "SELECT i_tiny > 0 AS positive, day_n IS NULL, avg(i_small) FROM t GROUP BY positive, 2",
+        "SELECT 7, i_tiny, count(*) FROM t GROUP BY 1, i_tiny",
+        "SELECT 7, count(*) FROM t GROUP BY 1",
+        "SELECT 7, count(*) FROM t WHERE i_tiny > 5 GROUP BY 1",
+        "SELECT max(i_tiny) + 1 AS largest FROM t HAVING largest > 0",
+    ];
+    let queries = queries.map(|sql| Query { ours: sql.into(), duckdb: sql.into() });
+    let directory = Directory::new("expressions-test-names");
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    assert_eq!(compare(&queries, &create_table(&columns, &directory.0), &[("default", engine)]), 0);
 }
 
 #[test]

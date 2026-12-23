@@ -479,6 +479,34 @@ impl Expressions<'_> {
     }
 }
 
+impl Expressions<'_> {
+    /// Averages of these are the same in both engines, to the last bit.
+    fn sortable_aggregate(&mut self) -> Sql {
+        if self.chance(25) {
+            let small = |column: &&Sql| ["i_tiny", "i_small", "b_small", "price"].iter().any(|name| column.ours.starts_with(name));
+            let small: Vec<Sql> = self.columns.iter().filter(small).cloned().collect();
+            return Sql::of("avg({})", &[self.random.pick(&small)], Type::Float);
+        }
+        loop {
+            let aggregate = self.aggregate();
+            if aggregate.ty != Type::Float {
+                return aggregate;
+            }
+        }
+    }
+
+    /// Something for the result that DuckDB can try to calculate. It can't do that if we make it fail with a function,
+    /// and it has to be clear whether the result is null because of that.
+    fn output(&mut self) -> Sql {
+        loop {
+            let output = if self.chance(30) { self.column(|_| true).unwrap() } else { self.any(2) };
+            if !output.can_fail || output.columns.is_some() && !output.duckdb.contains("error(") {
+                return output;
+            }
+        }
+    }
+}
+
 /// A query for both engines.
 struct Query {
     ours: String,
@@ -522,10 +550,138 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     Query { ours: text(|sql| &sql.ours), duckdb: text(|sql| &sql.duckdb) }
 }
 
-/// Runs queries in several engines, and returns how many failed.
-fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
-    let theirs: Vec<String> = queries.iter().map(|query| query.duckdb.clone()).collect();
-    let expected = results(setup, &theirs);
+/// A query for rows or groups that are sorted, limited, both or neither.
+struct Ordered {
+    ours: String,
+    /// All rows that the result could have, in order. After the columns of the result, a row says whether one of them
+    /// can't be calculated, and then come the keys to sort by.
+    all: String,
+    outputs: usize,
+    sorts: bool,
+    grouped: bool,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> Ordered {
+    let rows = columns[0].values.len();
+    let columns = columns.iter().map(|c| Sql::column(&c.name, c.ty)).collect();
+    let mut table = Expressions { random, columns, earlier: vec![] };
+    let filter = table.filter();
+    let where_ = |text: fn(&Sql) -> &str| filter.as_ref().map_or(String::new(), |filter| format!(" WHERE {}", text(filter)));
+    let (mut ours, mut from) = (format!(" FROM t{}", where_(|sql| &sql.ours)), format!("t{}", where_(|sql| &sql.duckdb)));
+    let mut input = table;
+    if keys > 0 {
+        let mut group: Vec<Sql> = (0..keys).map(|_| if input.chance(50) { input.column(|_| true).unwrap() } else { input.any(2) }).collect();
+        group.retain(|key| !key.is_constant);
+        if group.is_empty() {
+            group.extend(input.column(|_| true));
+        }
+        let aggregates = (0..1 + input.random.below(3)).map(|_| input.sortable_aggregate());
+        let all: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();
+        let named = all.iter().enumerate().map(|(i, sql)| {
+            let cast = if sql.huge && sql.ty == Type::Int64 { "::BIGINT" } else { "" };
+            format!("{}{cast} AS c{i}", sql.duckdb)
+        });
+        let list = |all: &mut dyn Iterator<Item = String>| all.collect::<Vec<_>>().join(", ");
+        from = format!("(SELECT {} FROM {from} GROUP BY {})", list(&mut { named }), list(&mut group.iter().map(|key| key.duckdb.clone())));
+        ours += &format!(" GROUP BY {}", list(&mut group.iter().map(|key| key.ours.clone())));
+        let columns = all.iter().enumerate().map(|(i, sql)| Sql { ours: sql.ours.clone(), huge: sql.huge && sql.ty != Type::Int64, ..Sql::column(&format!("c{i}"), sql.ty) });
+        input = Expressions { random: input.random, columns: columns.collect(), earlier: vec![] };
+        // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.
+        if input.chance(30) && !all.iter().chain(&filter).any(|sql| sql.can_fail) && let Some(having) = input.filter() {
+            ours += &format!(" HAVING {}", having.ours);
+            from += &format!(" WHERE {}", having.duckdb);
+        }
+    }
+
+    let outputs: Vec<Sql> = (0..1 + input.random.below(3)).map(|_| input.output()).collect();
+    let (mut sort, mut order, mut sort_keys) = (vec![], vec![], vec![]);
+    for _ in 0..if input.chance(80) { 1 + input.random.below(3) } else { 0 } {
+        let output = input.random.below(outputs.len());
+        let (key, text) = match input.random.below(6) {
+            0 => (outputs[output].clone(), format!("{}", output + 1)),
+            1 => (outputs[output].clone(), format!("x{output}")),
+            2..4 => (input.any(2), String::new()),
+            _ => (input.column(|_| true).unwrap(), String::new()),
+        };
+        if key.is_constant {
+            continue;
+        }
+        let options = format!("{}{}", input.pattern(&["", " DESC"]), input.pattern(&["", " NULLS FIRST", " NULLS LAST"]));
+        sort.push(format!("{}{options}", if text.is_empty() { &key.ours } else { &text }));
+        order.push(format!("{}{options}", key.duckdb));
+        sort_keys.push(format!(", {}", key.duckdb));
+    }
+    let sizes = [0, 1, 10, 100, 2048, rows / 2, rows, rows + 5];
+    let limit = input.chance(60).then(|| *input.random.pick(&sizes));
+    let offset = if input.chance(20) { *input.random.pick(&sizes) } else { 0 };
+
+    let list = |values: Vec<String>| values.join(", ");
+    ours = format!("SELECT {}{ours}", list(outputs.iter().enumerate().map(|(i, output)| format!("{} AS x{i}", output.ours)).collect()));
+    let value = |output: &Sql| if output.can_fail { format!("TRY({})", output.duckdb) } else { output.duckdb.clone() };
+    let fails = outputs.iter().filter(|output| output.can_fail).map(|output| {
+        format!("(TRY({}) IS NULL AND NOT ({})) OR ", output.duckdb, output.is_null().expect("it's known when it's null"))
+    });
+    let mut all = format!("SELECT {}, {}false{} FROM {from}", list(outputs.iter().map(value).collect()), fails.collect::<String>(), sort_keys.concat());
+    let sorts = !sort.is_empty();
+    if sorts {
+        ours += &format!(" ORDER BY {}", list(sort));
+        all += &format!(" ORDER BY {}", list(order));
+    }
+    ours += &limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"));
+    ours += &if offset > 0 { format!(" OFFSET {offset}") } else { String::new() };
+    Ordered { ours, all, outputs: outputs.len(), sorts, grouped: keys > 0, offset, limit }
+}
+
+impl Ordered {
+    /// Checks the rows, or whether it's right that there are none. Rows with the same keys can come in any order, and
+    /// with a limit, any of them can be left out.
+    fn check(&self, name: &str, ours: runtime::Result<runtime::QueryResult>, all: &Result<Vec<Row>, String>) {
+        let context = || format!("{}\n-- in DuckDB: {}\n-- {name}", self.ours, self.all);
+        let takes_any = !self.sorts && self.limit.is_some();
+        let ours = match ours {
+            Ok(result) => Some(cells(&result)),
+            Err(Compiler(OutOfRange | SumOverflow)) => None,
+            Err(error) => panic!("{}: {error}", context()),
+        };
+        let (rows, ours) = match (all, ours) {
+            // Nothing has to be calculated.
+            (_, Some(ours)) if self.limit == Some(0) => return assert!(ours.is_empty(), "{}", context()),
+            // The filter, a sum or a key fails, which always counts, unless other rows are just as good.
+            (Err(_), None) => return,
+            (Err(error), Some(ours)) => return assert!(takes_any && ours.len() == self.limit.unwrap(), "{}: {error}", context()),
+            (Ok(rows), ours) => (rows, ours),
+        };
+        let fails = |row: &&Row| row[self.outputs] == Some(Cell::Text("true".into()));
+        let range = self.offset.min(rows.len())..self.limit.map_or(rows.len(), |limit| (self.offset + limit).min(rows.len()));
+        let (mut start, mut must_fail, mut can_fail) = (0, false, false);
+        for same in rows.chunk_by(|a, b| a[self.outputs + 1..] == b[self.outputs + 1..]) {
+            let part = start.clamp(range.start, range.end)..(start + same.len()).clamp(range.start, range.end);
+            start += same.len();
+            // Without an order, there have to be enough rows, including those that `OFFSET` skips.
+            let needed = if takes_any { range.end } else { part.len() };
+            must_fail |= same.iter().filter(|row| !fails(row)).count() < needed;
+            can_fail |= !part.is_empty() && same.iter().any(|row| fails(&row));
+            let Some(ours) = &ours else { continue };
+            assert_eq!(ours.len(), range.len(), "{}: the number of rows", context());
+            let mut found = ours[part.start - range.start..part.end - range.start].to_vec();
+            let mut possible: Vec<&[Option<Cell>]> = same.iter().filter(|row| !fails(row)).map(|row| &row[..self.outputs]).collect();
+            found.sort();
+            possible.sort();
+            let mut possible = possible.into_iter();
+            for row in found {
+                assert!(possible.any(|p| p == row), "{}: there are too many of {row:?} at {part:?}", context());
+            }
+        }
+        // Whether a batch of the table fails is only known for all of its rows together.
+        let is_exact = self.grouped && takes_any;
+        assert!(if ours.is_some() { !must_fail } else { must_fail || can_fail && !is_exact }, "{}: whether it fails", context());
+    }
+}
+
+/// Runs something for each query and each engine, on several threads.
+fn for_each<Q: Sync>(queries: &[Q], engines: &[(&str, runtime::Engine)], run: impl Fn(usize, &str, &runtime::Engine) + Sync) {
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..6 {
@@ -533,20 +689,34 @@ fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) 
                 while let i = next.fetch_add(1, Relaxed)
                     && i < queries.len()
                 {
-                    for (name, engine) in engines {
-                        let query = format!("{}\n-- in DuckDB: {}\n-- {name}", queries[i].ours, queries[i].duckdb);
-                        match (engine.query(&queries[i].ours), &expected[i]) {
-                            (Ok(ours), Ok(expected)) => check_any_order(&query, &ours, expected),
-                            (Err(Compiler(OutOfRange | SumOverflow)), Err(_)) => {}
-                            (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
-                            (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),
-                            (Err(error), Err(expected)) => panic!("{query}: {error} instead of {expected}"),
-                        }
-                    }
+                    engines.iter().for_each(|(name, engine)| run(i, name, engine));
                 }
             });
         }
     });
+}
+
+/// Runs queries in several engines, and returns how many failed.
+fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
+    let theirs: Vec<String> = queries.iter().map(|query| query.duckdb.clone()).collect();
+    let expected = results(setup, &theirs);
+    for_each(queries, engines, |i, name, engine| {
+        let query = format!("{}\n-- in DuckDB: {}\n-- {name}", queries[i].ours, queries[i].duckdb);
+        match (engine.query(&queries[i].ours), &expected[i]) {
+            (Ok(ours), Ok(expected)) => check_any_order(&query, &ours, expected),
+            (Err(Compiler(OutOfRange | SumOverflow)), Err(_)) => {}
+            (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
+            (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),
+            (Err(error), Err(expected)) => panic!("{query}: {error} instead of {expected}"),
+        }
+    });
+    expected.iter().filter(|result| result.is_err()).count()
+}
+
+/// Returns how many could fail for some row.
+fn compare_ordered(queries: &[Ordered], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
+    let expected = results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>());
+    for_each(queries, engines, |i, name, engine| queries[i].check(name, engine.query(&queries[i].ours), &expected[i]));
     expected.iter().filter(|result| result.is_err()).count()
 }
 
@@ -564,12 +734,29 @@ fn compare_in_memory(rows: usize, count: usize, grouped: bool) {
     println!("{count} queries over {rows} rows, {failed} of them failed");
 }
 
+/// Rows or groups, sorted by up to three expressions, or limited, or both.
+#[test]
+fn sorted_and_limited() {
+    for (rows, count) in [(0, 50), (9, 400), (3000, 400), (20_000, 100)] {
+        let mut random = Random(rows as u64 + 1);
+        let columns = columns(rows, &mut random);
+        let queries: Vec<Ordered> = (0..count).map(|i| ordered(&mut random, &columns, i % 3)).collect();
+        let directory = Directory::new(&format!("expressions-test-sorted-{rows}"));
+        let mut engines = sorting_engines();
+        engines.push(grouping_engines().swap_remove(3));
+        engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
+        let failed = compare_ordered(&queries, &create_table(&columns, &directory.0), &engines);
+        println!("{count} queries over {rows} rows, {failed} of them failed for some row");
+    }
+}
+
 /// With small row groups, so that some of them can be skipped. That must not change what fails.
 #[test]
 fn files() {
     let mut random = Random(5);
     let columns: Vec<TestColumn> = columns(9000, &mut random).into_iter().filter(|c| c.ty != Type::Boolean).collect();
     let queries: Vec<Query> = (0..300).map(|i| query(&mut random, &columns, i % 3)).collect();
+    let sorted: Vec<Ordered> = (0..150).map(|i| ordered(&mut random, &columns, i % 3)).collect();
     let directory = Directory::new("expressions-test-files");
     let setup = create_table(&columns, &directory.0);
     let engines = ["v1", "v2"].map(|version| {
@@ -581,6 +768,7 @@ fn files() {
     });
     let failed = compare(&queries, &setup, &engines);
     println!("{} queries over files, {failed} of them failed", queries.len());
+    compare_ordered(&sorted, &setup, &engines);
 }
 
 #[test]
@@ -649,6 +837,65 @@ fn only_rows_that_pass_can_fail() {
         ("SELECT sum(i - 7) - 1 FROM t", "2147483631"),
     ] {
         assert_eq!(run(sql).unwrap(), [expected], "{sql}");
+    }
+}
+
+/// What the result doesn't need can't fail, but filters, keys and sums always count. With only a limit, other rows are
+/// just as good as those that fail.
+#[test]
+fn failures_with_limits() {
+    const ROWS: i64 = 5000;
+    let numbers: Vec<i64> = (0..ROWS).collect();
+    let is_last = |k: &i64| *k == ROWS - 1;
+    let i: Vec<i64> = numbers.iter().map(|k| if is_last(k) { i32::MAX as i64 } else { 5 }).collect();
+    let b: Vec<i64> = numbers.iter().map(|k| if *k >= ROWS - 2 { i64::MAX } else { 5 }).collect();
+    let columns = [
+        ("k", MemoryColumn::typed(Type::Int32, &numbers)),
+        ("half", MemoryColumn::typed(Type::Int32, &numbers.iter().map(|k| k / 2).collect::<Vec<_>>())),
+        ("i", MemoryColumn::typed(Type::Int32, &i)),
+        ("b", MemoryColumn::int64(&b)),
+    ];
+    let mut engines = grouping_engines();
+    engines.append(&mut sorting_engines());
+    let columns: Vec<_> = columns.into_iter().map(|(name, column)| (name.to_string(), column)).collect();
+    engines.iter_mut().for_each(|(_, engine)| engine.add("t", MemoryTable::new(columns.clone())));
+    let queries = [
+        ("SELECT i + 1 FROM t ORDER BY k LIMIT 4999", Some(4999)),
+        ("SELECT i + 1 FROM t ORDER BY k LIMIT 5000", None),
+        ("SELECT i + 1 FROM t ORDER BY k DESC LIMIT 1", None),
+        ("SELECT i + 1 FROM t ORDER BY k DESC LIMIT 1 OFFSET 1", Some(1)),
+        ("SELECT i + 1 FROM t ORDER BY k", None),
+        ("SELECT k FROM t ORDER BY i + 1, k LIMIT 1", None),
+        // The statistics say that all rows have the same key.
+        ("SELECT k FROM t ORDER BY (i + 1) * 0 LIMIT 1", None),
+        ("SELECT k FROM t WHERE i + i > 0 ORDER BY k LIMIT 1", None),
+        // Rows only fail together with the rest of their batch.
+        ("SELECT i + 1 FROM t LIMIT 1", Some(1)),
+        ("SELECT i + 1 FROM t LIMIT 5000", None),
+        ("SELECT i + 1 FROM t", None),
+        ("SELECT k FROM t WHERE i + i > 0 LIMIT 1", Some(1)),
+        ("SELECT k FROM t WHERE i + i > 0 LIMIT 5000", None),
+        ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 4999", Some(4999)),
+        ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 1 OFFSET 4999", None),
+        ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 5000", None),
+        ("SELECT k, max(i) + 1 FROM t GROUP BY k ORDER BY k LIMIT 4999", Some(4999)),
+        ("SELECT k, max(i) + 1 FROM t GROUP BY k ORDER BY k DESC LIMIT 1", None),
+        ("SELECT k FROM t GROUP BY k ORDER BY max(i) + 1 LIMIT 1", None),
+        ("SELECT k, max(i + 1) FROM t GROUP BY k LIMIT 1", None),
+        ("SELECT half, sum(b) FROM t GROUP BY half LIMIT 1", None),
+        ("SELECT half, sum(b) * 0 FROM t GROUP BY half LIMIT 1", None),
+        ("SELECT half, sum(b) FROM t GROUP BY half ORDER BY half LIMIT 1", None),
+        ("SELECT half FROM t GROUP BY half ORDER BY half, sum(b) LIMIT 1", None),
+        ("SELECT i + 1 FROM t ORDER BY k LIMIT 0", Some(0)),
+    ];
+    for (sql, expected) in queries {
+        for (name, engine) in &engines {
+            match (engine.query(sql), expected) {
+                (Ok(result), Some(rows)) => assert_eq!(result.rows.len(), rows, "{sql} -- {name}"),
+                (Err(Compiler(OutOfRange | SumOverflow)), None) => {}
+                (result, _) => panic!("{sql} -- {name}: {:?}", result.map(|result| result.rows.len())),
+            }
+        }
     }
 }
 
@@ -748,5 +995,33 @@ fn many_aggregates() {
         }
         let expected: Vec<i64> = (0..count).map(|i| squares - total * i).collect();
         assert_eq!(added, expected, "{count} in groups");
+    }
+}
+
+/// Neither is there one on how many columns can be sorted, apart from the size of a row.
+#[test]
+fn many_sorted_columns() {
+    let numbers: Vec<i64> = (0..5000).map(|n| n * 7919 % 5000).collect();
+    let columns = vec![("k".to_string(), MemoryColumn::typed(Type::Int32, &numbers)), ("wide".into(), MemoryColumn::int64(&numbers.iter().map(|n| n << 40).collect::<Vec<_>>()))];
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(columns));
+    for (count, limit) in [(100, 2), (400, 2), (400, 5000), (3000, 2)] {
+        let list = |item: &dyn Fn(i64) -> String| (0..count).map(item).collect::<Vec<_>>().join(", ");
+        for (sql, error) in [
+            (format!("SELECT k, {} FROM t ORDER BY wide LIMIT {limit}", list(&|i| format!("wide + k * {i}"))), ""),
+            (format!("SELECT k, {} FROM t GROUP BY k ORDER BY max(wide) LIMIT {limit}", list(&|i| format!("sum(wide + k * {i})"))), "groups with more than 1000 numbers"),
+            (format!("SELECT k FROM t ORDER BY {} LIMIT {limit}", list(&|i| format!("wide + k * {i}"))), "sorting by more than 1000 keys"),
+        ] {
+            if count > 1000 && !error.is_empty() {
+                assert_eq!(engine.query(&sql).unwrap_err().to_string(), format!("not supported: {error}"));
+                continue;
+            }
+            let result = engine.query(&sql).unwrap();
+            assert_eq!(result.rows.len(), limit);
+            for (row, k) in result.rows.iter().zip(0..) {
+                let row: Vec<i64> = row.map(|value| if let Some(Value::Integer(value)) = value { value } else { panic!() }).collect();
+                assert!(row[0] == k && row[1..].iter().zip(0..).all(|(value, i)| *value == (k << 40) + k * i), "{sql}");
+            }
+        }
     }
 }

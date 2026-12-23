@@ -79,13 +79,18 @@ impl Packing {
     /// Adds the steps that append a row to those that are sorted, unless it isn't good enough.
     pub fn append(&self, steps: &mut Steps, is_checked: bool, column: &mut ColumnStep) {
         let mut of = self.key_values(steps, column);
-        for (number, pieces) in &self.others {
-            let value = column(steps, *number);
-            of.extend(pieces.iter().map(|piece| (value, *piece)));
-        }
-        let words: Vec<Value> = (0..self.words).map(|word| pack(steps, word, &of)).collect();
-        if self.keeps_best && !is_checked {
-            steps.push(Step::KeepBest { words: words[..self.key_words()].to_vec() });
+        let mut others = self.others.iter().peekable();
+        let mut words = vec![];
+        for word in 0..self.words {
+            // Only gets the columns of this word, so that not all of them need a register at the same time.
+            while let Some((number, pieces)) = others.next_if(|(_, pieces)| pieces[0].start / 64 == word) {
+                let value = column(steps, *number);
+                of.extend(pieces.iter().map(|piece| (value, *piece)));
+            }
+            words.push(pack(steps, word, &of));
+            if self.keeps_best && !is_checked && words.len() == self.key_words() {
+                steps.push(Step::KeepBest { words: words.clone() });
+            }
         }
         steps.push(Step::Output { cells: words });
     }
@@ -99,11 +104,17 @@ impl Packing {
         of
     }
 
-    /// Adds the steps that get back a column with these bounds from the words of a row.
-    pub fn column(&self, steps: &mut Steps, words: &[Value], number: usize, bounds: Bounds) -> Value {
+    /// Adds the steps that get back a column with these bounds from the words of a row. `loaded` has those that were
+    /// needed so far.
+    pub fn column(&self, steps: &mut Steps, loaded: &mut [Option<Value>], number: usize, bounds: Bounds) -> Value {
         let other = || self.others.iter().find(|(other, _)| *other == number).map(|(_, pieces)| pieces);
         let pieces = self.key(number).or_else(other).expect("all columns that the result needs are packed");
-        let mut unpack = |packed, bounds| steps.add_bounded(bounds, |out| Step::Unpack { out, words: words.to_vec(), packed });
+        let mut unpack = |packed: Packed, bounds| {
+            let mut load = |word: usize| *loaded[word].get_or_insert_with(|| steps.add(|out| Step::Field { out, field: word }));
+            let words = packed.words().map(&mut load).collect();
+            let packed = Packed { start: packed.start % 64, ..packed };
+            steps.add_bounded(bounds, |out| Step::Unpack { out, words, packed })
+        };
         match pieces[..] {
             [piece] => unpack(piece, bounds),
             [is_null, Packed { code: Code::Distance { from, descending, .. }, start, bits }] => {

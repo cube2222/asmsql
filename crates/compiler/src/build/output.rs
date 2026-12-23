@@ -34,11 +34,14 @@ pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored)
     let mut steps = Steps::default();
     let mut groups = Groups::new(&mut steps, query, table, stored);
     let bounds = |number: usize| bounds(query, table, number);
-    // Before filtering, because a sum that doesn't fit is an error for every group. Without a filter, most
-    // aggregates can wait until they're needed, so that a row doesn't keep all of them in registers.
+    // A single row doesn't have to be sorted.
+    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, table.schema.rows, &bounds) };
+    // Before filtering, because a sum that doesn't fit is an error for every group. If nothing is filtered, most
+    // aggregates can wait until they're needed, so that not all of them need a register at the same time.
+    let is_filtered = query.having.is_some() || packing.as_ref().is_some_and(|packing| packing.keeps_best);
     let needed = columns(ending.sort.iter().map(|key| &key.expr).chain(ending.outputs), &bounds);
     for number in 0..query.keys.len() + query.aggregates.len() {
-        if query.having.is_some() || !needed.contains(&number) {
+        if is_filtered || !needed.contains(&number) {
             groups.column(&mut steps, number);
         }
     }
@@ -47,8 +50,6 @@ pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored)
             steps.keep(&predicate, &mut |steps, number| groups.column(steps, number));
         }
     }
-    // A single row doesn't have to be sorted.
-    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, table.schema.rows, &bounds) };
     let mut output = finish(&mut steps, ending, packing, false, &mut |steps, number| groups.column(steps, number), &bounds);
     output.pipeline = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
     output
@@ -61,8 +62,8 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<Packing>, is_check
     if let Some(packing) = packing {
         packing.append(steps, is_checked, column);
         let mut steps = Steps::default();
-        let words: Vec<Value> = (0..packing.words).map(|field| steps.add(|out| Step::Field { out, field })).collect();
-        (columns, width) = row(&mut steps, ending, &mut |steps, number| packing.column(steps, &words, number, bounds(number)), bounds);
+        let mut loaded = vec![None; packing.words];
+        (columns, width) = row(&mut steps, ending, &mut |steps, number| packing.column(steps, &mut loaded, number, bounds(number)), bounds);
         // Moving rows around costs more than following pointers if they are large.
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };

@@ -16,6 +16,9 @@ use steps::Steps;
 /// In 64-bit numbers. That's as far from a pointer as instructions can load from.
 const LARGEST_ROW: usize = 4095;
 
+/// All of them have to fit into a stack frame.
+const MOST_SORT_KEYS: usize = 1000;
+
 impl Pipelines {
     /// Only the bits in `hash_mask` are used of each hash. Anything but all of them is for tests.
     pub fn new(plan: &Plan, hash_mask: u32) -> Result<Pipelines> {
@@ -28,6 +31,9 @@ impl Pipelines {
             Plan::Sort { input, keys } => (&keys[..], &**input),
             input => (&[][..], input),
         };
+        if sort.len() > MOST_SORT_KEYS {
+            return Err(Error::Unsupported(format!("sorting by more than {MOST_SORT_KEYS} keys")));
+        }
         let ending = Ending { sort, offset, limit, outputs };
         // Of the groups, if there are any, or else of the table.
         let (last_filter, input) = below_filter(input);

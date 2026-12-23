@@ -44,6 +44,36 @@ Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodi
 
 Sources: [Logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md), `parquet_schema` in DuckDB on our own files, ClickBench's scripts for [DuckDB](https://github.com/ClickHouse/ClickBench/blob/main/duckdb-parquet/create.sql) and [DataFusion](https://github.com/ClickHouse/ClickBench/blob/main/datafusion/create.sql)
 
+### What writers and readers get wrong
+
+Found while building [random test files](../current_status.md#random-parquet-files), with small hand-made files. What Java's library does comes from its source code and from comments in Arrow's. We had no real files from it.
+
+**Java's Parquet library** (`parquet-java`, used by Spark, for example):
+
+- Its pages of version 1 name the old encoding for levels, even for required columns, which have no levels.
+- Its pages of version 2 with only nulls claim to be compressed, but have no bytes after the levels.
+- For fixed-length bytes, version 2 can fall back to `DELTA_BYTE_ARRAY`, which we can't read yet.
+
+**DuckDB** still writes differences of 32-bit columns with more than 32 bits, which the specification now rules out.
+
+**Readers disagree** on files that are unusual or contradict themselves:
+
+| | DuckDB 2.0.1 | DataFusion 56.0.0 | Ours |
+|---|---|---|---|
+| Only the newer label says that it's a date | Reads an integer | Date | Date |
+| Only the newer label says that it's a decimal | Reads an integer | Rejects the file | Decimal |
+| The older and the newer label contradict each other | Follows the older one | Rejects the file | Rejects the column |
+| Decimal without a scale | Rejects it | Rejects it | Scale 0, as specified |
+| Decimal with 12 digits in 32 bits | Reads it | Rejects it | Rejects it, as specified |
+| Unknown types of pages | Rejects them | Rejects them | Skips them, as specified |
+| Index pages with content | Fails | Skips them | Skips them |
+| Older fields for `min` and `max`, integers | Uses them | Uses them | Uses them |
+| Older fields for `min` and `max`, bytes | Uses them | Uses them | Ignores them, as writers didn't agree on their order |
+
+All three use the newer bounds even if a file doesn't say how they're ordered, although the specification requires that.
+
+Sources: [parquet-java](https://github.com/apache/parquet-java), [Arrow](https://github.com/apache/arrow) and [arrow-rs](https://github.com/apache/arrow-rs) (excerpts), the tests in `crates/runtime/src/parquet/metadata.rs`
+
 ## What real Parquet files look like
 
 We inspected ClickBench partitions 0 and 50 (1M rows each) with DuckDB's `parquet_metadata` and a small page-header parser, and compared them with files written by DuckDB 1.5.6. DuckDB 2.0.1 wrote our integer files with the same encodings.

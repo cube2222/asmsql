@@ -57,7 +57,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | Track | What it does |
 |---|---|
 | **Base** (done) | Types, typed expressions in the plan, sorting and limits in the plan, results that aren't only integers. Also `HAVING` without `GROUP BY`, which came for free |
-| **Parquet** | The random writer for tests, then dates and decimals from both writers |
+| **Parquet** (done) | The [random writer for tests](#random-parquet-files), then dates and decimals from both writers |
 | **Expressions** | Arithmetic, `AND`, `OR`, `IN` and so on, `min`, `max` and `avg`, casts, and more than 94 sums |
 | **Rows** | `ORDER BY`, `LIMIT`, `OFFSET`, and queries without aggregates |
 
@@ -70,6 +70,14 @@ This is about how many benchmark queries can run after each step, from a rough c
 - **Sort keys become plain unsigned numbers** that are compared from left to right, whatever their type, direction, and where nulls go. So the code that sorts doesn't know about any of that.
 - **With `ORDER BY` and `LIMIT`,** every thread keeps a small buffer of its best rows, and generated code drops rows that can't make it anymore. Without a limit, all rows are sorted by several threads.
 - **With only `LIMIT`,** threads claim rows from a shared counter once per batch. When it's used up, nothing more is read. This isn't an error, unlike cancelling a query.
+
+#### Random Parquet files
+
+`cargo test -p runtime random_files` writes 200 random tables, reads them with the engine and with DuckDB, and compares both with the values that were written. If it fails, it prints how the file is built and how to repeat it. For a longer hunt, set `PARQUET_SEED` and `PARQUET_TABLES`.
+
+- **It found three bugs,** all fixed. The engine rejected files that Java's Parquet library can write, crashed on some of its pages with only nulls, and rejected dictionary codes that are wider than necessary. None of them gave wrong results.
+- **About 27,000 tables** were checked after that, without a failure.
+- **We broke the code in 95 places,** and the tests noticed every change that could lead to a wrong result. One of them was the bug that was only found by accident before.
 
 **Choices.** Kuba agreed to these on 2026-12-23:
 
@@ -222,6 +230,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/result.rs               the rows of a result, and their values with types
   src/allocator.rs            settings for Linux's memory allocator, for programs to call when they start
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
+  tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
 
 crates/cli/                 the `sqlasm` tool
   benches/engines.rs          the benchmark against DuckDB and DataFusion
@@ -322,6 +331,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it.
 - **At most 94 sums without `GROUP BY`.** With more, the compiler panics, because their registers don't fit into the stack frame. One ClickBench query has 90.
+- **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, and columns that use the encodings `DELTA_BYTE_ARRAY` or `BYTE_STREAM_SPLIT`. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
 

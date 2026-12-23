@@ -2,7 +2,7 @@
 
 Decisions made on top of `idea.md`. Where the two disagree, this file wins.
 
-This file is written by Agents based on decisions made in conversations.
+This file is written by Agents based on decisions made in conversations. Only decisions belong here. Ideas for operators live in the [operators note](research/20261223-operators-architecture.md), and are not decisions until they show up here.
 
 ---
 
@@ -14,8 +14,9 @@ This file is written by Agents based on decisions made in conversations.
 ## Code generation
 
 - There is a thin IR: ARM64 instructions over virtual registers, plus blocks and a few pseudo-ops (calls, constants, parallel moves). It is not a portable IR, so operator code can use any M4 instruction directly.
-- A pipeline is one loop by default. It is split into several loops over a small batch where that pays off, mainly after selective filters (compact first) and before probing large hash tables (hash, prefetch, then probe).
-- The number of rows per loop iteration is not fixed globally. The compiler may choose it per loop.
+- A pipeline is one loop by default. It is split into several loops over a small batch where that pays off, mainly after selective filters (compact first) and before probing hash tables too large for the L2 cache (hash, prefetch, then probe).
+- Rows per loop iteration and rows per batch start out as fixed sizes. The compiler may choose them per loop or pipeline later, but in the prototype this made [little difference](research/20261223-prototype-results.md#loop-shape).
+- The instruction encoder can be structured however works best. It doesn't have to follow the 2025 prototype.
 
 ## Parquet
 
@@ -26,5 +27,6 @@ This file is written by Agents based on decisions made in conversations.
 
 - ClickBench is a benchmark, not the goal. The engine must not be tuned to it at the expense of other workloads. Integer workloads in particular matter too.
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins.
+- Performance is compared with the latest versions of both DuckDB and DataFusion.
 - In-memory sources are used to benchmark operators without IO or decoding.
 - End-to-end tests check results for equivalence with other engines, starting with DuckDB.

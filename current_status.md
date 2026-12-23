@@ -59,12 +59,9 @@ Other things that came up and are still open:
 
 Beyond what's in `clarifications.md`:
 
-- Designs at this point are ideas, not decisions.
-- The structure of the encoder is up to Claude. It doesn't have to resemble the 2025 one.
 - OctoSQL often pushed predicates down into data sources such as PostgreSQL, and Kuba likes the same idea for Parquet (filtering on dictionary codes, skipping values).
 - It's worth thinking about how `LIMIT` stops the operators below it. The operators note has a design.
 - HyPer's papers are worth reading on merging aggregates between threads. That turned out well.
-- Benchmarks should use the latest DuckDB, and include DataFusion.
 
 ## Practical notes
 

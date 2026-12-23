@@ -251,7 +251,7 @@ impl Expressions<'_> {
             return left;
         }
         // Not all types have that many digits after the point.
-        if op == "*" && left.scale() + right.scale() > 30 {
+        if op == "*" && left.scale() + right.scale() > 18 {
             return left;
         }
         // It also turns `x * 10 * 10` into `x * 100`, which can fail even if x is 0, and never calculates x for
@@ -354,13 +354,17 @@ impl Expressions<'_> {
     }
 
     /// A value that is compared with a constant. We move constants to the other side, so `x + 1 < 5` can't fail.
-    /// DuckDB does the same, but not always, and rarely for `5 - x`. It also turns `4 * x * y = 8` into `x * y = 2`.
+    /// DuckDB does the same, but not always, and rarely for `5 - x`. With products, it only does that in simple cases.
     fn compared(&mut self) -> Sql {
         loop {
             let value = self.number(1);
             let starts_with_constant = value.ours.starts_with("((-7)") || value.ours[1..].starts_with(|c: char| c.is_ascii_digit());
-            let is_simple = !starts_with_constant && value.ours.matches('*').count() < 2;
-            if !value.can_fail || value.exact.is_some() || is_simple {
+            let is_simple = match value.ours.matches('*').count() {
+                0 => value.exact.is_some() || !starts_with_constant,
+                1 => value.exact.is_none() && !starts_with_constant && !value.duckdb.contains("error("),
+                _ => false,
+            };
+            if !value.can_fail || is_simple {
                 return Sql { duckdb: value.exact.clone().unwrap_or(value.duckdb), ..value };
             }
         }
@@ -569,8 +573,9 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     if outputs.iter().all(|output| output.ty == Type::Float) {
         outputs.push(Sql::new("count(*)", Type::Int64));
     }
-    // DuckDB doesn't recognize a key with `AND` if it's part of a larger `AND`.
-    let numbers = outputs.iter().filter(|output| output.ty != Type::Float && !(output.ty == Type::Boolean && output.duckdb.contains(" AND ")));
+    // DuckDB doesn't recognize a key with `AND` or `OR` if it's part of a larger one.
+    let is_merged = |sql: &Sql| sql.ty == Type::Boolean && (sql.duckdb.contains(" AND ") || sql.duckdb.contains(" OR "));
+    let numbers = outputs.iter().filter(|output| output.ty != Type::Float && !is_merged(output));
     let numbers = numbers.map(|output| Sql { columns: Some(vec![output.duckdb.clone()]), exact: None, is_constant: false, guarded: None, both: None, ..output.clone() }).collect();
     let mut groups = Expressions { random, columns: numbers, earlier: vec![] };
     // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.

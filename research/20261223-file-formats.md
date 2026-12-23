@@ -163,7 +163,7 @@ We put a single unusual row into a file with 40,000 rows of integers, inside of 
 | New field, in the sample | Exists, and is null elsewhere | The same |
 | New field, after it | "Not found" if a query uses it | The same |
 
-**Plan.** We do the same as these two, in the interest of performance. (Kuba, 2026-12-24) Where they differ, a float becomes the closest integer, as in DuckDB. (Claude)
+**Plan.** Our parser will be generated for the types in the plan. So if a later value doesn't fit, the result can be anything, as long as it's safe. If it costs nothing, we do the same as the other two. (Kuba, 2026-12-24)
 
 **Loose idea.** If a value doesn't fit, make the column wider instead: generate new code for the larger type, and start the query over. That would take longer, but give the right result. (Claude, and Kuba is fine with it as a loose idea)
 

@@ -51,7 +51,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 ## JSON and CSV
 
 - Column names and types come from a sample of the first rows while planning, 1,000 by default.
-- Later rows that don't fit the sample are handled as in DuckDB and DataFusion, in the interest of performance. Text in a column of numbers is an error, a float in a column of integers becomes an integer without an error, and fields that aren't in the sample don't exist.
+- The parser is generated for these types, and may rely on them. If a later value doesn't fit, the result can be anything, as long as it's safe: no crash, and no access to memory that isn't ours. Fields that aren't in the sample don't exist.
 
 ## Benchmarks and correctness
 

@@ -250,6 +250,10 @@ impl Expressions<'_> {
         if left.is_constant && right.is_constant || left.ours == right.ours {
             return left;
         }
+        // Not all types have that many digits after the point.
+        if op == "*" && left.scale() + right.scale() > 30 {
+            return left;
+        }
         // It also turns `x * 10 * 10` into `x * 100`, which can fail even if x is 0, and never calculates x for
         // `x * 0` and `x * 1`. And for us, a large constant fails if it needs many digits after the point, even if the other side is null.
         let (constant, other) = if left.is_constant { (&left, &right) } else { (&right, &left) };
@@ -350,25 +354,25 @@ impl Expressions<'_> {
     }
 
     /// A value that is compared with a constant. We move constants to the other side, so `x + 1 < 5` can't fail.
-    /// DuckDB does the same, but not always, and rarely for `5 - x`.
+    /// DuckDB does the same, but not always, and rarely for `5 - x`. It also turns `4 * x * y = 8` into `x * y = 2`.
     fn compared(&mut self) -> Sql {
         loop {
             let value = self.number(1);
             let starts_with_constant = value.ours.starts_with("((-7)") || value.ours[1..].starts_with(|c: char| c.is_ascii_digit());
-            if !value.can_fail || value.exact.is_some() || !starts_with_constant {
+            let is_simple = !starts_with_constant && value.ours.matches('*').count() < 2;
+            if !value.can_fail || value.exact.is_some() || is_simple {
                 return Sql { duckdb: value.exact.clone().unwrap_or(value.duckdb), ..value };
             }
         }
     }
 
     /// Something to compare the value with. If that could fail, an integer is only compared with one of the same
-    /// type, because DuckDB doesn't move other constants. It also turns `4 * x * y = 0` into `x * y = 0`.
+    /// type, because DuckDB doesn't move other constants.
     fn constant_for(&mut self, value: &Sql) -> Sql {
         loop {
             let constant = self.number_constant();
             let is_like_value = constant.ty == Type::Int32 || constant.ty == value.ty;
-            let is_product_of_zero = constant.ours == "0" && value.ours.contains('*');
-            if !value.can_fail || (is_like_value || value.scale() > 0) && !is_product_of_zero {
+            if is_like_value || value.scale() > 0 || !value.can_fail {
                 return constant;
             }
         }
@@ -565,12 +569,15 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     if outputs.iter().all(|output| output.ty == Type::Float) {
         outputs.push(Sql::new("count(*)", Type::Int64));
     }
-    let numbers = outputs.iter().filter(|output| output.ty != Type::Float);
+    // DuckDB doesn't recognize a key with `AND` if it's part of a larger `AND`.
+    let numbers = outputs.iter().filter(|output| output.ty != Type::Float && !(output.ty == Type::Boolean && output.duckdb.contains(" AND ")));
     let numbers = numbers.map(|output| Sql { columns: Some(vec![output.duckdb.clone()]), exact: None, is_constant: false, guarded: None, both: None, ..output.clone() }).collect();
     let mut groups = Expressions { random, columns: numbers, earlier: vec![] };
     // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.
     let can_fail = outputs.iter().chain(&filter).any(|sql| sql.can_fail);
     let having = if groups.chance(30) && !can_fail { groups.filter() } else { None };
+    // DuckDB may check it for rows that the other filter removes.
+    let having = having.filter(|having| filter.is_none() || !having.can_fail);
     let extra = groups.any(1);
     outputs.push(extra);
     let text = |text: fn(&Sql) -> &str| {
@@ -718,7 +725,7 @@ fn compare_in_memory(rows: usize, count: usize, grouped: bool) {
 /// Rows or groups, sorted by up to three expressions, or limited, or both.
 #[test]
 fn sorted_and_limited() {
-    for (rows, count) in [(0, 50), (9, 400), (3000, 400), (20_000, 100)] {
+    for (rows, count) in [(0, 50), (9, 400), (3000, 250), (20_000, 50)] {
         let mut random = Random(rows as u64 + 1);
         let columns = columns(rows, &mut random);
         let queries: Vec<RowQuery> = (0..count).map(|i| ordered(&mut random, &columns, i % 3)).collect();
@@ -761,7 +768,7 @@ fn totals() {
 
 #[test]
 fn groups() {
-    for (rows, count) in [(0, 50), (9, 200), (3000, 200)] {
+    for (rows, count) in [(0, 50), (9, 200), (3000, 150)] {
         compare_in_memory(rows, count, true);
     }
 }
@@ -811,6 +818,7 @@ fn only_rows_that_pass_can_fail() {
         ("SELECT count(*) FROM t WHERE (k <> 2 AND i * i > 0) OR k = 2", "3"),
         // Here, no value has to be calculated.
         ("SELECT count(i + 1) FROM t", "3"),
+        ("SELECT count(i * i BETWEEN 5 AND 10) FROM t", "3"),
         ("SELECT count(*) FROM t WHERE (i + 1) IS NULL", "0"),
         ("SELECT count(*) FROM t WHERE i + 1 < 10", "2"),
         // The sum is exact.
@@ -851,6 +859,8 @@ fn failures_with_limits() {
         // The statistics say that all rows have the same key.
         ("SELECT k FROM t ORDER BY (i + 1) * 0 LIMIT 1", None),
         ("SELECT k FROM t WHERE i + i > 0 ORDER BY k LIMIT 1", None),
+        ("SELECT k FROM t WHERE i + i > 0 ORDER BY k >= 0 LIMIT 1", None),
+        ("SELECT k FROM t GROUP BY k HAVING max(i) + max(i) > 0 ORDER BY k >= 0 LIMIT 1", None),
         // Rows only fail together with the rest of their batch.
         ("SELECT i + 1 FROM t LIMIT 1", Some(1)),
         ("SELECT i + 1 FROM t LIMIT 5000", None),

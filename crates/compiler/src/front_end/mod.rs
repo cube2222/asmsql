@@ -176,7 +176,7 @@ fn number_of_rows(expr: &ast::Expr) -> Result<Option<usize>> {
     if let ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Null, .. }) = expr {
         return Ok(None);
     }
-    let value = expression(expr, &mut NoColumns)?.simplified(&|_| unreachable!("there are no columns"));
+    let value = expression(expr, &mut NoColumns)?;
     match value.kind {
         ExprKind::Constant(rows @ 0..) if matches!(value.ty, Type::Int32 | Type::Int64) => Ok(Some(rows as usize)),
         _ => unsupported(format!("`{expr}` as a number of rows")),

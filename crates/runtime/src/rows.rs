@@ -245,11 +245,11 @@ impl<'a> Worker<'a> {
 
 impl Sink for Worker<'_> {
     unsafe fn batch(&mut self, columns: &mut [ColumnBatch], rows: usize) -> Result<()> {
-        // Without a filter, all rows are in the result, and generated code doesn't count them.
-        let mut state = GroupState { rows: self.numbers.as_mut_ptr(), buffered: rows as u64, ..self.writer.state(rows)? };
+        // If nothing is filtered, generated code doesn't count the rows.
+        let mut state = GroupState { rows: self.numbers.as_mut_ptr(), passed: rows as u64, ..self.writer.state(rows)? };
         match unsafe { self.kernel.run(columns, rows, self.few_pass, &raw mut state) } {
             Ok(()) => {
-                self.few_pass = few_pass(state.buffered as usize, rows);
+                self.few_pass = few_pass(state.passed as usize, rows);
                 self.writer.add(&state);
             }
             Err(error) => self.writer.leave_out(error)?,

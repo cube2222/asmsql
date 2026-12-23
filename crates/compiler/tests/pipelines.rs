@@ -565,6 +565,7 @@ impl Memory {
             hashes: memory.hashes.as_mut_ptr(),
             rows: memory.rows.as_mut_ptr(),
             buffered: 0,
+            passed: 0,
             output: memory.output.as_mut_ptr(),
             bound: memory.bound.as_ptr(),
         });

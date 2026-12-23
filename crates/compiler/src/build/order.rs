@@ -17,8 +17,9 @@ pub struct Packing {
 }
 
 impl Packing {
-    /// `None` if there's nothing to sort by, so that any order is right. `rows` is the most that there can be.
-    pub fn new(ending: &Ending, rows: usize, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
+    /// `None` if there's nothing to sort by, so that any order is right. `rows` is the most that there can be, and
+    /// `can_fail` says whether something before sorting can fail for some of them.
+    pub fn new(ending: &Ending, rows: usize, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = 0;
         let mut keys: Vec<(SortKey, Pieces)> = vec![];
         for &SortKey { ref expr, descending, nulls_first } in ending.sort {
@@ -30,8 +31,9 @@ impl Packing {
                 keys.push((SortKey { expr, descending, nulls_first }, pieces));
             }
         }
-        // Neither does one that's the same for all rows, but it still has to be calculated if that can fail.
-        if keys.iter().any(|(key, _)| key.expr.can_fail(bounds)) {
+        // Neither does one that's the same for all rows. But errors count for all rows if there's an order, and only
+        // the statistics know that there is none.
+        if keys.iter().any(|(key, _)| can_fail || key.expr.can_fail(bounds)) {
             bits = bits.max(1);
         }
         let key_bits = bits;

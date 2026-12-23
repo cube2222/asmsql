@@ -330,14 +330,15 @@ impl Expr {
     pub fn strict_columns(&self) -> BTreeSet<usize> {
         match &self.kind {
             ExprKind::Column(number) => BTreeSet::from([*number]),
-            ExprKind::And(..) | ExprKind::Or(..) | ExprKind::IsNull(_) => BTreeSet::new(),
+            ExprKind::And(left, right) | ExprKind::Or(left, right) => &left.strict_columns() & &right.strict_columns(),
+            ExprKind::IsNull(_) => BTreeSet::new(),
             _ => self.parts().into_iter().flat_map(|part| part.strict_columns()).collect(),
         }
     }
 
-    /// Whether it's only null if one of its columns is.
+    /// Whether it's null exactly if one of its columns is.
     pub fn is_strict(&self) -> bool {
-        !matches!(self.kind, ExprKind::And(..) | ExprKind::Or(..) | ExprKind::IsNull(_)) && self.parts().into_iter().all(Expr::is_strict)
+        self.strict_columns() == self.column_numbers()
     }
 
     /// Splits it at every `AND` that isn't inside of something else.

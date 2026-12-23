@@ -364,8 +364,8 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
     };
     let fails = |row: &&Row| row[query.outputs] == Some(Cell::Text("true".into()));
     let range = query.offset.min(rows.len())..query.limit.map_or(rows.len(), |limit| (query.offset + limit).min(rows.len()));
-    // Then it's up to chance which rows are skipped, so all of them count.
-    let skips_any = !query.sorts && query.limit.is_none();
+    // Then it's up to chance which rows are skipped, so all of them can count.
+    let skips_any = rows.windows(2).all(|pair| pair[0][query.outputs + 1..] == pair[1][query.outputs + 1..]);
     let (mut start, mut must_fail, mut can_fail) = (0, false, false);
     for same in rows.chunk_by(|a, b| a[query.outputs + 1..] == b[query.outputs + 1..]) {
         let part = start.clamp(range.start, range.end)..(start + same.len()).clamp(range.start, range.end);

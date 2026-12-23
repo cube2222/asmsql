@@ -8,7 +8,8 @@ use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, Input, Order, Output, Ou
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Output {
     let passing = table.bounds.clone();
     let bounds = |number: usize| passing[number];
-    let packing = Packing::new(ending, table.schema.rows, &bounds);
+    let filter_can_fail = table.filter.iter().any(|expr| expr.can_fail(&|number| table.schema.columns[number].bounds()));
+    let packing = Packing::new(ending, table.schema.rows, filter_can_fail, &bounds);
     let best = packing.as_ref().filter(|packing| packing.keeps_best);
 
     let (mut loops, mut is_checked) = (vec![], false);
@@ -35,7 +36,8 @@ pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored)
     let mut groups = Groups::new(&mut steps, query, table, stored);
     let bounds = |number: usize| bounds(query, table, number);
     // A single row doesn't have to be sorted.
-    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, table.schema.rows, &bounds) };
+    let having_can_fail = query.having.is_some_and(|having| having.can_fail(&bounds));
+    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, table.schema.rows, having_can_fail, &bounds) };
     // Before filtering, because a sum that doesn't fit is an error for every group. If nothing is filtered, most
     // aggregates can wait until they're needed, so that not all of them need a register at the same time.
     let is_filtered = query.having.is_some() || packing.as_ref().is_some_and(|packing| packing.keeps_best);

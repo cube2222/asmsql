@@ -50,8 +50,10 @@ pub struct GroupState {
     /// has rows.
     pub hashes: *mut u32,
     pub rows: *mut u32,
-    /// How many there are, so how many rows passed the filter.
+    /// How many there are.
     pub buffered: u64,
+    /// How many rows passed the filter. If there is none, how many were good enough to be sorted.
+    pub passed: u64,
     /// Where the next row of the result goes, or the next one to sort. There must be room for the whole
     /// input.
     pub output: *mut i64,

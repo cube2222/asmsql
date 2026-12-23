@@ -59,6 +59,8 @@ struct Buffer {
     hashes: Option<Var<P>>,
     /// Unless there is no filter. Then all rows are active.
     rows: Option<BufferedRows>,
+    /// How many rows passed the filter, if some of them aren't buffered because others are better.
+    passed: Option<Var<S4>>,
 }
 
 struct BufferedRows {
@@ -172,16 +174,25 @@ impl Generator<'_> {
             });
             BufferedRows { out, end, current }
         });
-        self.buffer = Some(Buffer { hashes, rows });
+        let is_keep = |step: &Step| matches!(step, Step::Keep(_));
+        let keeps_best = self.body.steps.iter().any(|s| matches!(s, Step::KeepBest { .. }));
+        let passed = (keeps_best && self.body.steps.iter().any(is_keep)).then(|| {
+            let zero = f.constant([0; 4]);
+            f.variable(zero)
+        });
+        self.buffer = Some(Buffer { hashes, rows, passed });
     }
 
     fn finish_buffer(&mut self, parameters: Parameters) {
-        let count = match self.buffer {
-            Some(Buffer { rows: Some(BufferedRows { end, .. }), .. }) => self.f.lsr_x(end, 2),
-            Some(_) => parameters.rows.fixed(),
-            None => return,
-        };
-        self.f.str_x(count, parameters.state, offset_of!(GroupState, buffered));
+        let Some(Buffer { rows, passed, .. }) = &self.buffer else { return };
+        let f = &mut *self.f;
+        let buffered = rows.as_ref().map_or(parameters.rows.fixed(), |rows| f.lsr_x(rows.end, 2));
+        let passed = passed.map_or(buffered, |passed| {
+            let sum = f.uaddlv_4s(passed);
+            f.fmov_x_d(sum)
+        });
+        f.str_x(buffered, parameters.state, offset_of!(GroupState, buffered));
+        f.str_x(passed, parameters.state, offset_of!(GroupState, passed));
     }
 
     fn start_totals(&mut self) {
@@ -406,6 +417,13 @@ impl Generator<'_> {
                     (out, groups)
                 }
                 Step::KeepBest { words } => {
+                    if let Some(passed) = self.buffer.as_ref().and_then(|buffer| buffer.passed) {
+                        for active in active.into_iter().flatten() {
+                            // Active lanes are -1.
+                            let next = self.f.sub_4s(passed, active);
+                            self.f.set(passed, next);
+                        }
+                    }
                     let bound = self.bound.unwrap();
                     active = from_fn(|g| {
                         let within = pack::lanes_within(self.f, values[&words[0]][g].lanes, bound);

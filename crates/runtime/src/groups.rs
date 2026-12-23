@@ -411,7 +411,7 @@ impl Sink for Worker<'_> {
         };
         (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
         unsafe { kernel.run(columns, rows, self.few_pass, &raw mut state)? };
-        self.few_pass = few_pass(state.buffered as usize, rows);
+        self.few_pass = few_pass(state.passed as usize, rows);
         if direct {
             self.direct = self.direct.saturating_sub(state.buffered as usize);
             self.window.rows += state.buffered as usize;

@@ -85,6 +85,7 @@ pub const NO_STATE: GroupState = GroupState {
     hashes: null_mut(),
     rows: null_mut(),
     buffered: 0,
+    passed: 0,
     output: null_mut(),
     bound: null(),
 };

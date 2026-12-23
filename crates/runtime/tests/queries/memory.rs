@@ -93,7 +93,7 @@ fn compare_rows(rows: usize, count: usize) {
     let columns = columns(rows, rows as u64);
     let queries = row_queries(&columns, "t", count, rows as u64);
     let directory = Directory::new(&format!("rows-test-{rows}"));
-    let expected = expected_rows(&create_table(&columns, &directory.0), &queries);
+    let expected = expected_in_order(&create_table(&columns, &directory.0), &queries);
     let next = AtomicUsize::new(0);
     let mut engines = sorting_engines();
     engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
@@ -265,7 +265,7 @@ fn types_and_orders() {
     let queries = [row_queries(&columns, "t", 300, 5), row_queries(&columns[..columns.len() - 1], "t", 300, 6)].concat();
     // Both kinds of zero are the same to sort by, and so are both kinds of NaN.
     let directory = Directory::new("types-and-orders-test");
-    let mut expected = expected_rows(&create_table(&columns, &directory.0), &queries);
+    let mut expected = expected_in_order(&create_table(&columns, &directory.0), &queries);
     let mut engine = engine();
     engine.add("t", table(&columns));
     for (query, expected) in queries.iter().zip(&mut expected) {

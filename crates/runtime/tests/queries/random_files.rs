@@ -154,11 +154,9 @@ fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
 }
 
 /// Every row with all its values. Without aggregates, no value can be hidden by another one.
-fn all_rows(columns: &[TestColumn], rows: usize) -> (String, Vec<Row>) {
-    let names: Vec<&str> = columns.iter().map(|c| &c.name[..]).collect();
-    let sql = format!("SELECT {0} FROM t GROUP BY {0}", names.join(", "));
+fn all_rows(columns: &[TestColumn], rows: usize) -> Vec<Row> {
     let cell = |c: &TestColumn, row: usize| c.values[row].map(|v| Cell::new(Value::new(v, c.ty)));
-    (sql, (0..rows).map(|row| columns.iter().map(|c| cell(c, row)).collect()).collect())
+    (0..rows).map(|row| columns.iter().map(|c| cell(c, row)).collect()).collect()
 }
 
 fn check_table(seed: u64) {
@@ -174,8 +172,17 @@ fn check_table(seed: u64) {
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());
     engine.add("t", opened);
-    let (sql, rows) = all_rows(columns, table.rows());
+    let rows = all_rows(columns, table.rows());
+    let names: Vec<&str> = columns.iter().map(|c| &c.name[..]).collect();
+    let sql = format!("SELECT {} FROM t", names.join(", "));
     check(&sql, engine.query(&sql), &rows);
+    let (limit, offset) = (seed as usize % 7 * 300, seed as usize % 3 * 100);
+    let sorted = format!("SELECT * FROM t ORDER BY id DESC LIMIT {limit} OFFSET {offset}");
+    // The files can have their columns in any order.
+    let sorted = sorted.replace('*', &names.join(", "));
+    let first: Vec<&Row> = rows.iter().rev().skip(offset).take(limit).collect();
+    let ours = engine.query(&sorted).unwrap();
+    assert!(cells(&ours).iter().eq(first), "{sorted}");
 
     let mut queries = queries(columns, "t", 2, seed);
     queries.extend(grouping_queries(columns, "t", 1, seed));
@@ -183,6 +190,10 @@ fn check_table(seed: u64) {
     let expected_rows = expected(&setup, &queries);
     for (query, expected) in queries.iter().zip(&expected_rows) {
         check(query, engine.query(query), expected);
+    }
+    let sorted = row_queries(columns, "t", 5, seed);
+    for (query, expected) in sorted.iter().zip(expected_in_order(&setup, &sorted)) {
+        check_rows("random files", query, engine.query(&query.sql), &expected);
     }
     if !table.exotic {
         let files: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();

@@ -32,7 +32,7 @@ fn compare(files: &[&str], per_column: usize) {
     queries.extend(grouping_queries(&columns, "t", 1, 1).into_iter().step_by(per_column));
     let expected = expected(&view, &queries);
     let first = first_rows(&columns, "t", 30, 1);
-    let expected_first = expected_rows(&view, &first);
+    let expected_first = expected_in_order(&view, &first);
     engine.add("t", table);
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {

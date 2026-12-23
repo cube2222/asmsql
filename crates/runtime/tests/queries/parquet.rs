@@ -40,7 +40,7 @@ fn compare(rows: usize, per_column: usize) {
     let files = write_files(&columns, &directory.0);
     let expected = expected(&create_table(&columns, &directory.0), &queries);
     let sorted = row_queries(&columns, "t", 60, rows as u64);
-    let expected_rows = expected_rows(&create_table(&columns, &directory.0), &sorted);
+    let expected_rows = expected_in_order(&create_table(&columns, &directory.0), &sorted);
     std::thread::scope(|scope| {
         for file in &files {
             let (queries, expected, sorted, expected_rows) = (&queries, &expected, &sorted, &expected_rows);

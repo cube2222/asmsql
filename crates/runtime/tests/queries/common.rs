@@ -241,7 +241,8 @@ fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Rand
         let small: Vec<&TestColumn> = columns.iter().filter(|c| c.ty == Type::Int32).collect();
         let keys: Vec<String> = (0..1 + random.below(2)).map(|i| if i == 0 { first.into() } else { random.pick(columns).name.clone() }).collect();
         rest += &format!(" GROUP BY {}", keys.join(", "));
-        available = [keys, vec!["count(*)".into(), format!("sum({})", random.pick(&small).name)]].concat();
+        let sum = if small.is_empty() { "count(*)".into() } else { format!("sum({})", random.pick(&small).name) };
+        available = [keys, vec!["count(*)".into(), sum]].concat();
         if random.below(3) == 0 {
             rest += &format!(" HAVING count(*) {} {}", random.pick(&["<", ">"]), random.below(5));
         }
@@ -305,7 +306,7 @@ pub fn first_rows(columns: &[TestColumn], table: &str, count: usize, seed: u64) 
 }
 
 /// All rows that could be in each result, in order.
-pub fn expected_rows(setup: &str, queries: &[RowQuery]) -> Vec<Vec<Row>> {
+pub fn expected_in_order(setup: &str, queries: &[RowQuery]) -> Vec<Vec<Row>> {
     results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>())
 }
 
@@ -313,7 +314,7 @@ pub fn expected_rows(setup: &str, queries: &[RowQuery]) -> Vec<Vec<Row>> {
 /// any order, and with a limit, any of them can be left out.
 pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::QueryResult>, all: &[Row]) {
     let result = ours.unwrap_or_else(|error| panic!("{} -- {name}: {error}", query.sql));
-    let ours: Vec<Row> = result.rows.iter().map(|row| row.map(|value| value.map(cell)).collect()).collect();
+    let ours = cells(&result);
     let range = query.offset.min(all.len())..query.offset.saturating_add(query.limit).min(all.len());
     assert_eq!(ours.len(), range.len(), "{} -- {name}: the number of rows", query.sql);
     let mut start = 0;
@@ -410,6 +411,11 @@ impl Cell {
 
 pub type Row = Vec<Option<Cell>>;
 
+/// Our rows, in the order that they came.
+pub fn cells(result: &runtime::QueryResult) -> Vec<Row> {
+    result.rows.iter().map(|row| row.map(|value| value.map(Cell::new)).collect()).collect()
+}
+
 /// Runs queries, and returns the sorted rows of each.
 pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
     let mut results = results(setup, queries);
@@ -443,18 +449,11 @@ pub fn rows(result: &runtime::QueryResult) -> Vec<Vec<Option<i128>>> {
     rows
 }
 
-fn cell(value: Value) -> Cell {
-    match value {
-        Value::Integer(value) => Cell::Number(value as i128),
-        other => Cell::parse(&other.to_string()),
-    }
-}
-
 /// Compares our result with DuckDB's, whose sums have 128 bits.
 pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected: &[Row]) {
     match ours {
         Ok(result) => {
-            let mut rows: Vec<Row> = result.rows.iter().map(|row| row.map(|value| value.map(Cell::new)).collect()).collect();
+            let mut rows = cells(&result);
             rows.sort();
             if rows != expected {
                 let differs = rows.iter().zip(expected).position(|(a, b)| a != b).unwrap_or(rows.len().min(expected.len()));

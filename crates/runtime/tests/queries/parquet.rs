@@ -1,7 +1,6 @@
 //! Whole queries over Parquet files from different writers, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{ParquetTable, Tables};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -43,10 +42,11 @@ fn compare(rows: usize, per_column: usize) {
         for file in &files {
             let (queries, expected) = (&queries, &expected);
             scope.spawn(move || {
-                let mut tables = Tables::new();
-                tables.add("t", ParquetTable::open(&[file]).unwrap());
+                let mut engine = engine();
+                let table = engine.open(&[file]).unwrap();
+                engine.add("t", table);
                 for (query, expected) in queries.iter().zip(expected) {
-                    check(&format!("{query} -- {}", file.display()), tables.query(query), expected);
+                    check(&format!("{query} -- {}", file.display()), engine.query(query), expected);
                 }
             });
         }

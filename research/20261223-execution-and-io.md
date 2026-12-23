@@ -27,6 +27,18 @@ CPU workers:                              → decompress → kernels → sink
 - **Decompression hands over pieces of a page,** not necessarily whole pages. At first the piece can simply be the whole page. This leaves room for the ideas below.
 - **Testing:** a fake slow source delays and reorders responses, which tests the orchestration without needing S3.
 
+## Mapping files or reading them
+
+**Reading into reused buffers is faster than mapping the file.** We went through a 345 MB Parquet file that was already in the page cache, in 1 MB pieces, and touched every cache line. Best of 7 runs, on the M4:
+
+| | 1 thread | 4 threads | 10 threads |
+|---|---|---|---|
+| Mapped (`mmap`) | 5.4 GB/s | 18.7 GB/s | 28.5 GB/s |
+| Read into new buffers | 17.5 GB/s | 32.6 GB/s | 41.0 GB/s |
+| Read into reused buffers | 19.8 GB/s | 44.6 GB/s | 49.4 GB/s |
+
+Page faults are the likely reason: mapping causes one for every 16 KB, which costs more than copying the data. The script wasn't kept.
+
 ## Loose ideas: decompression as part of the scan
 
 The usual way is to decompress a whole page and then decode it. Decompression is still the largest part of the prototype's time on plain Parquet, even with the faster Snappy below.
@@ -39,7 +51,6 @@ The numbers behind this are in [file formats](20261223-file-formats.md#what-snap
 
 ## Open questions
 
-- Is it better to map local files or to read them into reused buffers? Page faults on mapped files block CPU workers.
 - Why does interleaving pages gain less with all cores busy?
 - Does the same approach work for zstd?
 - What does DuckDB do today when reading many remote files, and where does its time go?

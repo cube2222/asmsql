@@ -2,9 +2,10 @@
 
 use crate::{
     Column, ColumnType, Schema,
-    program::{BATCH, Program, Worker},
+    program::{BATCH, Worker},
 };
 use compiler::{ColumnBatch, ROWS_PER_STEP};
+use std::ops::Range;
 
 const MORSEL: usize = 128 * 1024;
 
@@ -60,21 +61,23 @@ impl MemoryTable {
         Schema { columns: self.names.iter().zip(&self.columns).map(column).collect(), unsupported: vec![] }
     }
 
-    pub(crate) fn scan(&self, program: &Program, worker: &mut Worker) {
-        for morsel in (0..self.rows).step_by(MORSEL) {
-            let end = self.rows.min(morsel + MORSEL);
-            for start in (morsel..end).step_by(BATCH) {
-                let rows = BATCH.min(end - start);
-                let batch = program.pipeline.columns.iter().map(|c| {
-                    let column = &self.columns[c.number];
-                    ColumnBatch {
-                        values: column.values[start * column.ty.width()..].as_ptr(),
-                        valid: column.valid.as_ref().map_or(std::ptr::null(), |valid| valid[start / 8..].as_ptr()),
-                    }
-                });
-                unsafe { worker.run(&mut batch.collect::<Vec<_>>(), rows) };
-            }
-            worker.end_morsel();
+    pub(crate) fn morsels(&self) -> impl Iterator<Item = Range<usize>> {
+        (0..self.rows).step_by(MORSEL).map(|start| start..self.rows.min(start + MORSEL))
+    }
+
+    pub(crate) fn run(&self, morsel: Range<usize>, worker: &mut Worker) {
+        let mut batch = vec![];
+        for start in morsel.clone().step_by(BATCH) {
+            batch.clear();
+            batch.extend(worker.program.pipeline.columns.iter().map(|c| {
+                let column = &self.columns[c.number];
+                ColumnBatch {
+                    values: column.values[start * column.ty.width()..].as_ptr(),
+                    valid: column.valid.as_ref().map_or(std::ptr::null(), |valid| valid[start / 8..].as_ptr()),
+                }
+            }));
+            unsafe { worker.run(&mut batch, BATCH.min(morsel.end - start)) };
         }
+        worker.end_morsel();
     }
 }

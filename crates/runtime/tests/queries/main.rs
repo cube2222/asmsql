@@ -4,3 +4,4 @@ mod common;
 mod memory;
 mod parquet;
 mod real_files;
+mod slow_storage;

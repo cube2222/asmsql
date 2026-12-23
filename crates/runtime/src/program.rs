@@ -34,7 +34,7 @@ impl Program {
 
 /// What a single thread has computed so far.
 pub struct Worker<'a> {
-    program: &'a Program,
+    pub program: &'a Program,
     state: Vec<i64>,
     totals: Vec<i128>,
 }

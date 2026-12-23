@@ -1,11 +1,16 @@
 //! Test data, and DuckDB to compare with.
 
-use runtime::ColumnType;
+use runtime::{ColumnType, Engine, Options};
 use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+/// An engine with few threads, because many tests run at once.
+pub fn engine() -> Engine {
+    Engine::new(Options { threads: 3, ..Default::default() })
+}
 
 /// SplitMix64.
 pub struct Random(pub u64);

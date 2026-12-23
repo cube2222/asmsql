@@ -1,0 +1,260 @@
+//! Gets data from storage to the threads that process it:
+//!
+//! ```text
+//! IO tasks (Tokio) → ready queue → workers (our own threads)
+//! ```
+//!
+//! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
+//! anything but the queue.
+
+use crate::{Error, Result, storage::Storage};
+use crossbeam_channel::{Receiver, Sender};
+use std::{
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+};
+use tokio::{
+    sync::{Notify, Semaphore},
+    task::JoinSet,
+};
+
+/// Stops a query. Clones belong to the same query.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<(AtomicBool, Notify)>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.0.store(true, Relaxed);
+        self.0.1.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.0.load(Relaxed)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            // Created before looking at the flag, so that it can't miss a call in between.
+            let notified = self.0.1.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// How much memory fetched data may take, over all morsels that are being read, waiting or being
+/// processed.
+///
+/// It starts small and grows with every morsel that's processed, up to a maximum. So a query that
+/// stops early doesn't read far ahead.
+pub struct Budget {
+    permits: Arc<Semaphore>,
+    /// In units of `UNIT` bytes, like the permits.
+    size: AtomicUsize,
+    max: usize,
+}
+
+const UNIT: usize = 1024;
+
+impl Budget {
+    pub fn new(start: usize, max: usize) -> Arc<Self> {
+        let (start, max) = (start.min(max).div_ceil(UNIT), max.div_ceil(UNIT));
+        Arc::new(Budget { permits: Arc::new(Semaphore::new(start)), size: AtomicUsize::new(start), max })
+    }
+
+    /// Waits until there's room. Something that's larger than the whole budget gets all of it.
+    async fn reserve(self: &Arc<Self>, bytes: usize) -> Reservation {
+        let units = bytes.div_ceil(UNIT).min(self.size.load(Relaxed));
+        let permits = self.permits.acquire_many(units as u32).await.expect("the budget is never closed");
+        permits.forget();
+        Reservation { budget: self.clone(), units }
+    }
+}
+
+/// A part of the budget, which is given back on drop.
+pub struct Reservation {
+    budget: Arc<Budget>,
+    units: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let Budget { permits, size, max } = &*self.budget;
+        let before = size.fetch_update(Relaxed, Relaxed, |size| Some((size + self.units).min(*max))).unwrap();
+        permits.add_permits(self.units + (before + self.units).min(*max) - before);
+    }
+}
+
+/// Buffers that aren't in use. New ones cost page faults, so it's worth keeping them.
+#[derive(Default)]
+pub struct BufferPool(Mutex<Vec<Vec<u8>>>);
+
+impl BufferPool {
+    /// A buffer of the given length, with any contents.
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut buffers = self.0.lock().unwrap();
+        // The smallest one that's large enough, or else the largest.
+        let fitting = buffers.iter().enumerate().filter(|(_, b)| b.capacity() >= len).min_by_key(|(_, b)| b.capacity());
+        let best = fitting.or_else(|| buffers.iter().enumerate().max_by_key(|(_, b)| b.capacity())).map(|(i, _)| i);
+        let mut buffer = best.map_or(vec![], |i| buffers.swap_remove(i));
+        drop(buffers);
+        if buffer.capacity() < len {
+            // Growing it would copy what's in there.
+            buffer = Vec::with_capacity(len);
+        }
+        buffer.resize(len, 0);
+        buffer
+    }
+}
+
+/// The byte ranges that a morsel needs, all from one file.
+pub struct Fetch {
+    pub file: Arc<dyn Storage>,
+    pub ranges: Vec<Range<u64>>,
+    /// Readable bytes after each range.
+    pub padding: usize,
+}
+
+/// The bytes of a morsel. When it's dropped, its memory goes back to the budget.
+pub struct Fetched {
+    /// One for each range, followed by the padding.
+    pub buffers: Vec<Vec<u8>>,
+    pool: Arc<BufferPool>,
+    _reservation: Reservation,
+}
+
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        self.pool.0.lock().unwrap().append(&mut self.buffers);
+    }
+}
+
+/// Reads one range after the other into the ready queue, several at once, as far as the budget
+/// allows. `make` combines a morsel with its data. Stops when all are done or the query is
+/// cancelled.
+pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
+    morsels: Vec<(M, Fetch)>,
+    make: fn(M, Fetched) -> R,
+    ready: Sender<Result<R>>,
+    budget: Arc<Budget>,
+    pool: Arc<BufferPool>,
+    cancel: Cancel,
+) {
+    // Dropping this aborts all reads that aren't done.
+    let mut reads = JoinSet::new();
+    let all = async {
+        for (morsel, fetch) in morsels {
+            let bytes = fetch.ranges.iter().map(|r| (r.end - r.start) as usize + fetch.padding).sum();
+            let reservation = budget.reserve(bytes).await;
+            let (ready, pool) = (ready.clone(), pool.clone());
+            reads.spawn(async move {
+                let fetched = fetch.run(pool, reservation).await.map(|fetched| make(morsel, fetched));
+                // Nobody is left to receive it if the query was cancelled.
+                let _ = ready.send(fetched);
+            });
+            while reads.try_join_next().is_some() {}
+        }
+        while reads.join_next().await.is_some() {}
+    };
+    tokio::select! {
+        () = all => {}
+        () = cancel.cancelled() => {}
+    }
+}
+
+impl Fetch {
+    async fn run(self, pool: Arc<BufferPool>, reservation: Reservation) -> Result<Fetched> {
+        let mut reads = JoinSet::new();
+        for (i, range) in self.ranges.iter().cloned().enumerate() {
+            let read = self.file.read(range.clone(), pool.take((range.end - range.start) as usize + self.padding));
+            reads.spawn(async move { (i, read.await) });
+        }
+        let mut buffers = vec![vec![]; self.ranges.len()];
+        while let Some(read) = reads.join_next().await {
+            let (i, buffer) = read.expect("reading doesn't panic");
+            buffers[i] = buffer.map_err(|source| Error::Io { name: self.file.name(), source })?;
+        }
+        Ok(Fetched { buffers, pool, _reservation: reservation })
+    }
+}
+
+/// Runs a function on several threads, which all take morsels from the queue, and returns their
+/// results. The first error cancels the query.
+pub fn run_workers<M: Send, S: Send>(
+    threads: usize,
+    ready: Receiver<Result<M>>,
+    cancel: &Cancel,
+    start: impl Fn() -> S + Sync,
+    process: impl Fn(&mut S, M) -> Result<()> + Sync,
+) -> Result<Vec<S>> {
+    let work = || {
+        let mut state = start();
+        // The queue ends when the last sender is dropped, which also happens after cancelling.
+        for morsel in &ready {
+            if cancel.is_cancelled() {
+                break;
+            }
+            morsel.and_then(|morsel| process(&mut state, morsel)).inspect_err(|_| cancel.cancel())?;
+        }
+        Ok(state)
+    };
+    let results: Vec<Result<S>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    let states = results.into_iter().collect::<Result<_>>()?;
+    if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(states) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+    }
+
+    #[test]
+    fn budget_grows_up_to_its_maximum() {
+        runtime().block_on(async {
+            let budget = Budget::new(10 * UNIT, 25 * UNIT);
+            let available = || budget.permits.available_permits();
+            let a = budget.reserve(4 * UNIT).await;
+            let b = budget.reserve(5 * UNIT + 1).await;
+            assert_eq!(available(), 0);
+            drop(a);
+            assert_eq!(available(), 8);
+            drop(b);
+            assert_eq!(available(), 20);
+            // More than there is.
+            let all = budget.reserve(100 * UNIT).await;
+            assert_eq!(available(), 0);
+            drop(all);
+            assert_eq!(available(), 25);
+        });
+    }
+
+    #[test]
+    fn cancelling_wakes_up_everything_that_waits() {
+        runtime().block_on(async {
+            let cancel = Cancel::new();
+            let waiting: Vec<_> = (0..3).map(|_| tokio::spawn({ let c = cancel.clone(); async move { c.cancelled().await } })).collect();
+            tokio::task::yield_now().await;
+            cancel.cancel();
+            for task in waiting {
+                task.await.unwrap();
+            }
+            // Also afterwards.
+            cancel.cancelled().await;
+        });
+    }
+}

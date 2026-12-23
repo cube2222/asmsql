@@ -6,4 +6,6 @@ edition.workspace = true
 [dependencies]
 backend = { path = "../backend" }
 compiler = { path = "../compiler" }
+crossbeam-channel = "0.5.17"
 thiserror = "2"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time"] }

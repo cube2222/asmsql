@@ -8,16 +8,15 @@ pub mod thrift;
 use crate::{
     Column, Error, Result, Schema,
     program::{BATCH, Program, Worker},
+    schedule::{Cancel, Fetch, Fetched},
     snappy,
+    storage::{LocalFile, Storage},
 };
-use column::{Buffers, ColumnReader, PADDING};
-use metadata::{Metadata, Page, TAIL, footer_len};
-use std::{
-    fs::File,
-    ops::Range,
-    os::unix::fs::FileExt,
-    path::{Path, PathBuf},
-};
+use column::{ColumnReader, PADDING};
+use metadata::{FileColumn, Metadata, Page, TAIL, footer_len};
+use std::{io, ops::Range, path::Path, sync::Arc};
+
+pub use column::Buffers;
 
 /// One or more files with the same columns.
 pub struct ParquetTable {
@@ -25,52 +24,45 @@ pub struct ParquetTable {
 }
 
 struct ParquetFile {
-    path: PathBuf,
-    file: File,
+    storage: Arc<dyn Storage>,
     metadata: Metadata,
 }
 
 /// Row groups that are processed together, so that pages of the same column can be decompressed
 /// together.
-struct Morsel {
+pub struct Morsel {
     file: usize,
     row_groups: Range<usize>,
 }
 
-/// The bytes of a morsel: for each column, those of each row group.
-struct MorselData {
-    columns: Vec<Vec<Vec<u8>>>,
-}
-
 impl ParquetFile {
-    fn open(path: &Path) -> Result<Self> {
-        let error = |source| Error::Io { path: path.to_owned(), source };
-        let file = File::open(path).map_err(error)?;
-        let len = file.metadata().map_err(error)?.len();
-        let last = |n: usize| {
-            let mut bytes = vec![0; n.min(len as usize)];
-            let start = len - bytes.len() as u64;
-            file.read_exact_at(&mut bytes, start).map(|()| bytes).map_err(error)
+    async fn open(storage: Arc<dyn Storage>) -> Result<Self> {
+        let error = |source| Error::Io { name: storage.name(), source };
+        let size = storage.size().await.map_err(error)?;
+        let last = async |n: usize| {
+            let start = size.saturating_sub(n as u64);
+            storage.read(start..size, vec![0; (size - start) as usize]).await.map_err(error)
         };
-        let footer = last(footer_len(&last(TAIL)?)? + TAIL)?;
-        let footer = &footer[..footer.len() - TAIL];
-        Ok(ParquetFile { path: path.to_owned(), file, metadata: Metadata::parse(footer) })
+        let footer_len = footer_len(&last(TAIL).await?)?;
+        let footer = last(footer_len + TAIL).await?;
+        Ok(ParquetFile { metadata: Metadata::parse(&footer[..footer_len]), storage })
     }
 
-    /// Reads bytes with some padding after them.
-    fn read(&self, range: Range<u64>) -> Result<Vec<u8>> {
-        let len = (range.end - range.start) as usize;
-        let mut bytes = vec![0; len + PADDING];
-        let read = self.file.read_exact_at(&mut bytes[..len], range.start);
-        read.map_err(|source| Error::Io { path: self.path.clone(), source })?;
-        Ok(bytes)
+    /// The columns that a program reads.
+    fn columns(&self, program: &Program) -> impl Iterator<Item = &FileColumn> {
+        let supported: Vec<&FileColumn> = self.metadata.columns.iter().filter(|c| c.ty.is_some()).collect();
+        program.pipeline.columns.iter().map(move |c| supported[c.number])
     }
 }
 
 impl ParquetTable {
-    pub fn open(paths: &[impl AsRef<Path>]) -> Result<Self> {
-        let files = paths.iter().map(|path| ParquetFile::open(path.as_ref())).collect::<Result<Vec<_>>>()?;
+    pub(crate) async fn open(files: Vec<Arc<dyn Storage>>) -> Result<Self> {
         assert!(!files.is_empty(), "a table needs at least one file");
+        let opening: Vec<_> = files.into_iter().map(|f| tokio::spawn(ParquetFile::open(f))).collect();
+        let mut files = vec![];
+        for file in opening {
+            files.push(file.await.expect("opening doesn't panic")?);
+        }
         Ok(ParquetTable { files })
     }
 
@@ -85,35 +77,30 @@ impl ParquetTable {
         schema
     }
 
-    fn morsels(&self) -> Vec<Morsel> {
+    /// Splits the table into morsels, with the data that each one needs. For every column, that's
+    /// one range per row group.
+    pub(crate) fn morsels(&self, program: &Program) -> Vec<(Morsel, Fetch)> {
         let mut morsels = vec![];
-        for (file, ParquetFile { metadata, .. }) in self.files.iter().enumerate() {
-            let count = metadata.row_groups.len();
-            let row_groups = (0..count).step_by(snappy::TOGETHER).map(|start| start..count.min(start + snappy::TOGETHER));
-            morsels.extend(row_groups.map(|row_groups| Morsel { file, row_groups }));
+        for (i, file) in self.files.iter().enumerate() {
+            let columns: Vec<&FileColumn> = file.columns(program).collect();
+            let all = &file.metadata.row_groups;
+            for start in (0..all.len()).step_by(snappy::TOGETHER) {
+                let row_groups = start..all.len().min(start + snappy::TOGETHER);
+                let ranges = columns.iter().flat_map(|c| all[row_groups.clone()].iter().map(|g| g.range(c.leaf)));
+                let fetch = Fetch { file: file.storage.clone(), ranges: ranges.collect(), padding: PADDING };
+                morsels.push((Morsel { file: i, row_groups }, fetch));
+            }
         }
         morsels
     }
 
-    /// The columns of a file that the pipeline reads.
-    fn columns<'a>(&self, program: &'a Program, file: &'a ParquetFile) -> impl Iterator<Item = &'a metadata::FileColumn> {
-        let supported: Vec<_> = file.metadata.columns.iter().filter(|c| c.ty.is_some()).collect();
-        program.pipeline.columns.iter().map(move |c| supported[c.number])
-    }
-
-    fn read(&self, program: &Program, morsel: &Morsel) -> Result<MorselData> {
+    pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, worker: &mut Worker, buffers: &mut Vec<Buffers>, cancel: &Cancel) -> Result<()> {
         let file = &self.files[morsel.file];
-        let row_groups = &file.metadata.row_groups[morsel.row_groups.clone()];
-        let columns = self.columns(program, file);
-        let columns = columns.map(|c| row_groups.iter().map(|g| file.read(g.range(c.leaf))).collect());
-        Ok(MorselData { columns: columns.collect::<Result<_>>()? })
-    }
-
-    fn run(&self, program: &Program, morsel: &Morsel, data: &MorselData, buffers: &mut [Buffers], worker: &mut Worker) -> Result<()> {
-        let file = &self.files[morsel.file];
-        let row_groups = &file.metadata.row_groups[morsel.row_groups.clone()];
+        let row_groups = &file.metadata.row_groups[morsel.row_groups];
+        let columns: Vec<&FileColumn> = file.columns(worker.program).collect();
+        buffers.resize_with(columns.len(), Buffers::default);
         let mut readers = vec![];
-        for ((column, bytes), buffers) in self.columns(program, file).zip(&data.columns).zip(buffers) {
+        for ((column, bytes), buffers) in columns.iter().zip(data.buffers.chunks(row_groups.len())).zip(buffers) {
             let pages = row_groups.iter().zip(bytes).map(|(g, bytes)| g.pages(column.leaf, &bytes[..bytes.len() - PADDING]));
             let pages: Vec<Vec<Page>> = pages.collect::<Result<_>>()?;
             readers.push(ColumnReader::new(column.ty.unwrap(), column.optional, pages, buffers));
@@ -121,6 +108,9 @@ impl ParquetTable {
         let rows: usize = row_groups.iter().map(|g| g.rows).sum();
         let mut batch = Vec::with_capacity(readers.len());
         for start in (0..rows).step_by(BATCH) {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
             let rows = BATCH.min(rows - start);
             batch.clear();
             for reader in &mut readers {
@@ -131,13 +121,11 @@ impl ParquetTable {
         worker.end_morsel();
         Ok(())
     }
+}
 
-    pub(crate) fn scan(&self, program: &Program, worker: &mut Worker) -> Result<()> {
-        let mut buffers: Vec<Buffers> = program.pipeline.columns.iter().map(|_| Buffers::default()).collect();
-        for morsel in self.morsels() {
-            let data = self.read(program, &morsel)?;
-            self.run(program, &morsel, &data, &mut buffers, worker)?;
-        }
-        Ok(())
-    }
+/// Local files as storage.
+pub(crate) fn local_files(paths: &[impl AsRef<Path>]) -> Result<Vec<Arc<dyn Storage>>> {
+    let open = |path: &Path| -> io::Result<Arc<dyn Storage>> { Ok(Arc::new(LocalFile::open(path)?)) };
+    let error = |path: &Path, source| Error::Io { name: path.display().to_string(), source };
+    paths.iter().map(|path| open(path.as_ref()).map_err(|source| error(path.as_ref(), source))).collect()
 }

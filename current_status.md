@@ -46,7 +46,7 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 
 ## Plan: the first slice of the compiler
 
-**In progress.** Kuba gave the go-ahead on 2026-12-23. Steps 1 to 3 are done: SQL runs as generated code over tables in memory and Parquet files, on one thread. Step 4, the runtime, is next.
+**In progress.** Kuba gave the go-ahead on 2026-12-23. Steps 1 to 4 are done: SQL runs as generated code over tables in memory and Parquet files, with async IO and all cores. Step 5, the benchmarks, is next.
 
 The slice is the smallest version of the real engine that takes a SQL query and runs it as generated ARM64 code:
 

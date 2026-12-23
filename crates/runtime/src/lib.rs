@@ -4,14 +4,19 @@ mod kernels;
 mod memory;
 mod parquet;
 mod program;
+mod schedule;
 mod snappy;
+mod storage;
 
 pub use compiler::{Column, ColumnType, Schema};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
+pub use schedule::Cancel;
+pub use storage::{BoxFuture, LocalFile, Storage};
 
 use program::{Program, Worker};
-use std::{collections::HashMap, path::PathBuf};
+use schedule::{Budget, BufferPool, Fetched};
+use std::{collections::HashMap, io, ops::Range, path::Path, sync::Arc};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -19,11 +24,13 @@ pub enum Error {
     Compiler(#[from] compiler::Error),
     #[error("there is no table `{0}`")]
     UnknownTable(String),
-    #[error("{}: {source}", path.display())]
-    Io { path: PathBuf, source: std::io::Error },
+    #[error("{name}: {source}")]
+    Io { name: String, source: io::Error },
     /// Something about a Parquet file that we can't read.
     #[error("{0}")]
     File(String),
+    #[error("the query was cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -58,41 +65,106 @@ impl Table {
             Table::Parquet(table) => table.schema(),
         }
     }
+}
 
-    fn scan(&self, program: &Program, worker: &mut Worker) -> Result<()> {
-        match self {
-            Table::Memory(table) => table.scan(program, worker),
-            Table::Parquet(table) => return table.scan(program, worker),
-        }
-        Ok(())
+/// A piece of a table that a worker processes at once.
+enum Morsel {
+    Memory(Range<usize>),
+    Parquet(parquet::Morsel, Fetched),
+}
+
+pub struct Options {
+    pub threads: usize,
+    /// The most memory that data from files may take, before decompressing it. A single morsel can
+    /// still take more.
+    pub memory: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Options { threads, memory: 1 << 30 }
     }
 }
 
-/// The tables that queries can use, by name.
-#[derive(Default)]
-pub struct Tables(HashMap<String, Table>);
+/// How much of the memory for files a query may use at first.
+const START_MEMORY: usize = 32 << 20;
 
-impl Tables {
-    pub fn new() -> Self {
-        Self::default()
+/// Runs queries over the tables that were added to it.
+pub struct Engine {
+    options: Options,
+    io: tokio::runtime::Runtime,
+    tables: HashMap<String, Table>,
+    buffers: Arc<BufferPool>,
+}
+
+impl Engine {
+    pub fn new(options: Options) -> Self {
+        let mut io = tokio::runtime::Builder::new_multi_thread();
+        // Reading local files that are cached mostly copies memory, so more threads don't help.
+        io.enable_all().worker_threads(2).max_blocking_threads(options.threads);
+        let io = io.build().expect("the operating system can start threads");
+        Engine { options, io, tables: HashMap::new(), buffers: Default::default() }
     }
 
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
-        self.0.insert(name.into(), table.into());
+        self.tables.insert(name.into(), table.into());
+    }
+
+    /// Opens local Parquet files as a single table.
+    pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<ParquetTable> {
+        self.open_storage(parquet::local_files(paths)?)
+    }
+
+    pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
+        self.io.block_on(ParquetTable::open(files))
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
+        self.query_with(sql, &Cancel::new())
+    }
+
+    /// Runs a query that can be cancelled from another thread.
+    pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
         let mut table = None;
         let query = compiler::parse(sql, |name| {
-            let found = self.0.get(name).ok_or_else(|| Error::UnknownTable(name.into()))?;
+            let found = self.tables.get(name).ok_or_else(|| Error::UnknownTable(name.into()))?;
             table = Some(found);
             Ok::<_, Error>(found.schema())
         })?;
         let table = table.expect("the query has a table");
-
         let program = Program::new(&query.plan);
-        let mut worker = Worker::new(&program);
-        table.scan(&program, &mut worker)?;
-        Ok(QueryResult { names: query.names, rows: vec![program.finish(&worker.totals())?] })
+        let totals = self.run(&program, table, cancel)?;
+        Ok(QueryResult { names: query.names, rows: vec![program.finish(&totals)?] })
+    }
+
+    /// Runs a program over a whole table, and returns the added up states of all workers.
+    fn run(&self, program: &Program, table: &Table, cancel: &Cancel) -> Result<Vec<i128>> {
+        let (sender, ready) = crossbeam_channel::unbounded();
+        match table {
+            Table::Memory(table) => {
+                table.morsels().for_each(|m| sender.send(Ok(Morsel::Memory(m))).expect("the queue is open"));
+                drop(sender);
+            }
+            Table::Parquet(table) => {
+                let budget = Budget::new(START_MEMORY, self.options.memory);
+                let make = |morsel, fetched| Morsel::Parquet(morsel, fetched);
+                self.io.spawn(schedule::fetch_all(table.morsels(program), make, sender, budget, self.buffers.clone(), cancel.clone()));
+            }
+        }
+        let start = || (Worker::new(program), vec![]);
+        let workers = schedule::run_workers(self.options.threads, ready, cancel, start, |(worker, buffers), morsel| {
+            match (table, morsel) {
+                (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, worker),
+                (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, worker, buffers, cancel)?,
+                _ => unreachable!("morsels belong to their table"),
+            }
+            Ok(())
+        })?;
+        let mut totals = vec![0; program.pipeline.slots];
+        for (worker, _) in workers {
+            totals.iter_mut().zip(worker.totals()).for_each(|(total, part)| *total += part);
+        }
+        Ok(totals)
     }
 }

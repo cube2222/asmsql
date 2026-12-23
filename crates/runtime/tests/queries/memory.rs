@@ -1,7 +1,7 @@
 //! Whole queries over tables in memory, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{ColumnType, Error, MemoryColumn, MemoryTable, Tables};
+use runtime::{ColumnType, Error, MemoryColumn, MemoryTable};
 
 fn table(columns: &[TestColumn]) -> MemoryTable {
     let columns = columns.iter().map(|c| {
@@ -21,10 +21,10 @@ fn compare(rows: usize) {
     let queries = queries(&columns, "t", 6, rows as u64);
     let directory = Directory::new(&format!("memory-test-{rows}"));
     let expected = expected(&create_table(&columns, &directory.0), &queries);
-    let mut tables = Tables::new();
-    tables.add("t", table(&columns));
+    let mut engine = engine();
+    engine.add("t", table(&columns));
     for (query, expected) in queries.iter().zip(&expected) {
-        check(query, tables.query(query), expected);
+        check(query, engine.query(query), expected);
     }
     let overflows = expected.iter().flatten().flatten().filter(|v| i64::try_from(**v).is_err()).count();
     println!("{} queries over {rows} rows, {overflows} sums that don't fit", queries.len());
@@ -53,9 +53,9 @@ fn many_batches() {
 #[test]
 fn only_the_final_sum_can_overflow() {
     let sum = |values: &[i64]| {
-        let mut tables = Tables::new();
-        tables.add("t", MemoryTable::new(vec![("v".into(), MemoryColumn::int64(values))]));
-        tables.query("SELECT sum(v) FROM t")
+        let mut engine = engine();
+        engine.add("t", MemoryTable::new(vec![("v".into(), MemoryColumn::int64(values))]));
+        engine.query("SELECT sum(v) FROM t")
     };
     let (max, min) = (i64::MAX, i64::MIN);
     assert_eq!(sum(&[max, max, min, min]).unwrap().rows, [[Some(-2)]]);

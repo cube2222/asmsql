@@ -48,6 +48,11 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Generated code works directly on the raw Parquet value buffers, including the various types and encodings. We don't want a type-generic Rust Parquet reader that hands decoded arrays to generated code.
 - Byte columns that a file doesn't label as text are read as text anyway. Both DuckDB and DataFusion need an option for that. If somebody needs it for data that really is binary, an option can be added later.
 
+## JSON and CSV
+
+- Column names and types come from a sample of the first rows while planning, 1,000 by default.
+- Later rows that don't fit the sample are handled as in DuckDB and DataFusion, in the interest of performance. Text in a column of numbers is an error, a float in a column of integers becomes an integer without an error, and fields that aren't in the sample don't exist.
+
 ## Benchmarks and correctness
 
 - The goal is an engine that's fast on general and diverse workloads. ClickBench and TPC-H are only indicators of that, and we must not overfit to either of them.

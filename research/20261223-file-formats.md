@@ -163,6 +163,10 @@ We put a single unusual row into a file with 40,000 rows of integers, inside of 
 | New field, in the sample | Exists, and is null elsewhere | The same |
 | New field, after it | "Not found" if a query uses it | The same |
 
+**Plan.** We do the same as these two, in the interest of performance. (Kuba, 2026-12-24) Where they differ, a float becomes the closest integer, as in DuckDB. (Claude)
+
+**Loose idea.** If a value doesn't fit, make the column wider instead: generate new code for the larger type, and start the query over. That would take longer, but give the right result. (Claude, and Kuba is fine with it as a loose idea)
+
 Sources: `datasources/json/impl.go` in [OctoSQL](https://github.com/cube2222/octosql), and a test on 2026-12-24 whose script wasn't kept
 
 ### OctoSQL's JSON reader
@@ -178,4 +182,3 @@ Source: `datasources/json/execution.go` and `workers.go` in [OctoSQL](https://gi
 
 - What do Parquet files from Spark, Arrow and pandas look like in terms of encodings, page sizes and nulls?
 - How does zstd compare to Snappy on the M4?
-- What should happen with rows in JSON and CSV files that don't fit the types from the sample?

@@ -113,10 +113,10 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 #### Floats
 
 - **Columns with 32 and 64-bit floats,** in filters, calculations, aggregates, as keys, and for sorting.
-- **Division,** where [`5 / 2` is 2.5](research/20261223-sql-semantics.md). Whole numbers can get their own operator, `//`. What `1 / 0` returns is still open.
+- **Division,** where [`5 / 2` is 2.5](research/20261223-sql-semantics.md), and `//` for whole numbers, where `5 // 2` is 2.
 - **Parquet's encodings for them:** plain, dictionary, and [`BYTE_STREAM_SPLIT`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet).
 - **The unusual values:** `NaN`, infinity, and 0 and -0, which are equal but have different bits. They matter for grouping, sorting, `min` and `max`, and for skipping row groups, because statistics may not mention `NaN`.
-- **Sums depend on the order of the values,** so the last digits can differ between runs. Whether we want to avoid that is open.
+- **Sums depend on the order of the values,** so the last digits can differ between runs. We accept that, as [other engines do](research/20261223-sql-semantics.md). (Kuba)
 
 **Goals:** results match DuckDB's and DataFusion's up to the last digits, on data with all of the unusual values. It's faster than both, on columns in memory and in files. The detailed plan isn't written yet.
 
@@ -167,9 +167,11 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Requests that fail or hang are tried again.**
 - **Tests** use a small S3 server of our own that is slow, fails and reorders answers. Benchmarks use a real bucket, from the Graviton machine in the same region, against DuckDB, DataFusion, and downloading everything first.
 
-### Not in any step yet
+### 8. Spilling to disk
 
-Spilling to disk.
+- **Groups, sorts and joins that don't fit in memory** move to disk, and the query still succeeds. So far, a query that needs more memory than its limit fails.
+
+**Goals:** queries that need several times the memory limit work, and get slower gradually, not suddenly. Queries that fit in memory don't get slower. Kuba put this last on 2026-12-23.
 
 ## Where to find things
 

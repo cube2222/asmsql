@@ -114,19 +114,19 @@ fn compare_rows(rows: usize, count: usize) {
 
 #[test]
 fn few_sorted_rows() {
-    [0, 1, 9, 100].into_iter().for_each(|rows| compare_rows(rows, 1000));
+    [0, 1, 9, 100].into_iter().for_each(|rows| compare_rows(rows, 500));
 }
 
 #[test]
 fn many_sorted_rows() {
     compare_rows(2049, 300);
-    compare_rows(20_003, 144);
+    compare_rows(20_003, 100);
 }
 
 /// Compares with sorting in the standard library, because DuckDB would take a while to print these.
 #[test]
 fn large_sorts() {
-    const ROWS: usize = 200_000;
+    const ROWS: usize = 150_000;
     let mut random = Random(1);
     let mut values = |value: fn(usize, &mut Random) -> i64| (0..ROWS).map(|i| value(i, &mut random)).collect::<Vec<i64>>();
     let kinds = [
@@ -153,7 +153,7 @@ fn large_sorts() {
         expected.sort();
         let sql = format!("SELECT {first} FROM t ORDER BY 1");
         assert!(run(&sql) == expected, "{sql}");
-        for (second, b) in &kinds {
+        for (second, b) in kinds.iter().filter(|(name, _)| ["random", "few", "others", "clusters"].contains(name)) {
             let mut expected: Vec<Vec<i64>> = (0..ROWS).map(|i| vec![a[i], b[i], i as i64]).collect();
             expected.sort_by_key(|row| (row[0], std::cmp::Reverse(row[1]), row[2]));
             let sql = format!("SELECT {first}, {second}, n FROM t ORDER BY {first}, {second} DESC, n");

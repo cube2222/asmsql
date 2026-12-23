@@ -132,7 +132,7 @@ const MOST_LEVELS: usize = 10;
 const SAMPLES: usize = 16;
 /// How many bits of a row to look at, and the most splitters to compare with after that.
 const RANGE_BITS: usize = 13;
-const MOST_IN_RANGE: usize = 3;
+const MOST_IN_RANGE: usize = 5;
 
 impl Splitters {
     /// For about this many parts of similar size.

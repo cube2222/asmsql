@@ -21,25 +21,29 @@ Sources: [ClickBench README](https://github.com/ClickHouse/ClickBench/blob/main/
 
 ## Prototype results
 
-**Facts.** The [prototype](../poc/README.md) has hand-written Rust and NEON versions of four queries. All results were checked against DuckDB 1.5.6. Times are the best of 7 warm runs on this M4 with 10 threads. DuckDB's timer only has 1 ms resolution.
+**Facts.** The [prototype](../poc/README.md) has hand-written Rust and NEON versions of four queries. All results were checked against DuckDB. Times are the best of 7 warm runs with 10 threads on this M4, against DuckDB 2.0.1 (Homebrew) and DataFusion 56.0.0 (built for the local CPU), both with default settings. Their timers only have 1 ms resolution.
 
-| Query | Source | DuckDB | Prototype |
-|---|---|---|---|
-| Integer filter (50% pass), sum and count, 20M rows | memory | 8 ms | 2.2 ms |
-| | Parquet, plain + Snappy | 20 ms | 16 ms |
-| | Parquet, delta + Snappy | 13 ms | 4.6 ms |
-| Same filter, five aggregates | memory | 17 ms | 3.6 ms |
-| | Parquet, plain + Snappy | 34 ms | 20 ms |
-| | Parquet, delta + Snappy | 31 ms | 8.8 ms |
-| `GROUP BY` integer, 2M groups, 20M rows | memory | 150 ms | 22 ms |
-| | Parquet, plain + Snappy | 179 ms | 38 ms |
-| | Parquet, delta + Snappy | 173 ms | 25 ms |
-| `URL LIKE '%google%'`, 10M ClickBench rows | memory | 42 ms | 8.2 ms |
-| | Parquet | 107 ms | 48 ms |
-| Top 10 `SearchPhrase`, 10M ClickBench rows | memory | 25 ms | 15 ms |
-| | Parquet | 45 ms | 22 ms |
+| Query | Source | DuckDB | DataFusion | Prototype |
+|---|---|---|---|---|
+| Integer filter (50% pass), sum and count, 20M rows | memory | 7 ms | 4 ms | 2.2 ms |
+| | Parquet, plain + Snappy | 23 ms | 23 ms | 16 ms |
+| | Parquet, delta + Snappy | 15 ms | 12 ms | 5.4 ms |
+| Same filter, five aggregates | memory | 17 ms | 9 ms | 3.7 ms |
+| | Parquet, plain + Snappy | 37 ms | 40 ms | 20 ms |
+| | Parquet, delta + Snappy | 31 ms | 27 ms | 8.7 ms |
+| `GROUP BY` integer, 2M groups, 20M rows | memory | 134 ms | 136 ms | 28 ms |
+| | Parquet, plain + Snappy | 162 ms | 165 ms | 41 ms |
+| | Parquet, delta + Snappy | 155 ms | 150 ms | 32 ms |
+| `URL LIKE '%google%'`, 10M ClickBench rows | memory | 46 ms | 16 ms | 8.3 ms |
+| | Parquet | 109 ms | 93 ms | 47 ms |
+| Top 10 `SearchPhrase`, 10M ClickBench rows | memory | 22 ms | 23 ms | 15 ms |
+| | Parquet | 45 ms | 36 ms | 22 ms |
 
-These show the best variant for each query, so they are an upper bound, not a prediction. The comparison also favors the prototype: it doesn't check for overflow, only supports null-free data, can't spill to disk, and "memory" means plain arrays for it but DuckDB's own compressed storage for DuckDB.
+The prototype uses one fixed variant per query, but it's still an upper bound, not a prediction. It doesn't check for overflow, only supports null-free data and can't spill to disk. "Memory" means plain arrays for the prototype, DuckDB's own compressed table, and DataFusion's in-memory table.
+
+**Measuring on this machine.** It's a MacBook Air without a fan. Under sustained load, unchanged code ran up to 40% slower. The table comes from a benchmark that pauses between measurements, and whose control query took the same time at the start and the end.
+
+The findings below come from the first runs of the prototype:
 
 - **Decompression is most of the plain Parquet time.** Snappy alone takes 12 of the 16 ms in the first query, and 36 of the 48 ms for `URL`. It uses the Rust `snap` crate; other implementations weren't tried.
 - **The simple filter is limited by memory bandwidth.** It reads 240 MB in 2.2 ms, or about 110 GB/s. One thread already manages 73 GB/s.
@@ -217,16 +221,17 @@ Generated code handles inserting, updating *and* merging, specialized to the key
 
 **Facts from the prototype.** 20M in-memory rows, 10 threads, best of 7 runs in ms:
 
-| Keys | DuckDB | Partition all rows | Pre-aggregate (HyPer) | Adaptive | Shared, atomic |
-|---|---|---|---|---|---|
-| 1,000 groups | 12 | 16 | 4.5 | 4.7 | 110 |
-| 2M groups | 150 | 22 | 47 | 29 | 38 |
-| Half the rows in one group | 108 | 38 | 34 | 34 | 802 |
-| All distinct | 214 | 45 | 71 | 53 | 71 |
+| Keys | DuckDB | DataFusion | Partition all rows | Pre-aggregate (HyPer) | Adaptive | Shared, atomic |
+|---|---|---|---|---|---|---|
+| 1,000 groups | 15 | 11 | 16 | 4.5 | 4.7 | 110 |
+| 2M groups | 134 | 136 | 22 | 47 | 29 | 38 |
+| Half the rows in one group | 97 | 141 | 38 | 34 | 34 | 802 |
+| All distinct | 189 | 157 | 45 | 71 | 53 | 71 |
 
+- The two engines were measured in a separate run from our strategies.
 - Partitioning uses 256 partitions here, and the per-thread table has 64K slots.
 - **Adaptive** starts with pre-aggregation. If a thread's first full table has more than 7 groups per 10 rows, that thread sends its remaining rows straight to the partitions. It stayed within about 35% of the best on every key distribution, without knowing anything up front.
-- The shared table is a simplified version with only atomic updates, not the paper's design, and it was told the number of groups.
+- The shared table is not the paper's design. It keeps the sums inside the table and updates them atomically, so all threads fight over a hot group. The paper keeps them in separate arrays, optionally one per thread, which avoids that. Ours was also told the number of groups.
 
 ## Hash tables: when to prefetch
 

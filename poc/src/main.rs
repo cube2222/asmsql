@@ -1,6 +1,6 @@
-//! Benchmarks. Usage: `cargo run --release -- <filter|filter-kernels|decompress|group|probe|strings>`
+//! Benchmarks. Usage: `cargo run --release -- <compare|filter|filter-kernels|decompress|group|probe|strings>`
 
-use poc::{duck, filter::{self, Plan}, group::{self, KEY_SHAPES, Probe, Strategy, Table}, par, parquet::{Page, ParquetFile}, strings::{self, Search}};
+use poc::{datafusion, duck, filter::{self, Plan}, group::{self, KEY_SHAPES, Probe, Strategy, Table}, par, parquet::{Page, ParquetFile}, strings::{self, Search}};
 use std::{hint::black_box, time::Instant};
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../local/data");
@@ -27,10 +27,6 @@ fn time<R>(mut f: impl FnMut() -> R) -> Time {
     summarize((0..RUNS).map(|_| { let start = Instant::now(); black_box(f()); start.elapsed().as_secs_f64() * 1000.0 }).collect())
 }
 
-fn duck_time(database: Option<&str>, sql: &str) -> Time {
-    summarize(duck::time(database, THREADS, RUNS, sql))
-}
-
 fn cell(t: Time) -> String {
     format!("{:.1} ({:.1})", t.best, t.median)
 }
@@ -55,23 +51,16 @@ fn ints(name: &str) -> ParquetFile {
 }
 
 fn filter_bench() {
-    let db = format!("{DATA}/ints.db");
     let memory = filter::Source::Memory(filter::load(&ints("plain")));
-    let sources = [
-        ("memory", "ints".to_string()),
-        ("plain", format!("'{DATA}/ints_plain.parquet'")),
-        ("delta", format!("'{DATA}/ints_delta.parquet'")),
-    ];
     for (wide, select) in [(false, "sum(v), count(*)"), (true, "sum(v), sum(b::bigint * k), min(v), max(b), count(*)")] {
         println!("\n{select}, {THREADS} threads, 20M rows. Best (median) ms.");
-        header(&["source", "selected", "DuckDB", "fused 4", "fused 8", "fused 16", "split"]);
-        for (name, table) in &sources {
+        header(&["source", "selected", "fused 4", "fused 8", "fused 16", "split"]);
+        for name in ["memory", "plain", "delta"] {
             for percent in [1, 10, 50, 90] {
                 let limit = percent * 10_000;
                 let mut cells = vec![name.to_string(), format!("{percent}%")];
-                cells.push(cell(duck_time(Some(&db), &format!("SELECT {select} FROM {table} WHERE a < {limit}"))));
-                // Like DuckDB, open the file again for every run.
-                cells.extend(PLANS.map(|(_, plan)| cell(time(|| match *name {
+                // Like the engines, open the file again for every run.
+                cells.extend(PLANS.map(|(_, plan)| cell(time(|| match name {
                     "memory" => filter::run(&memory, limit, wide, plan, 2048, THREADS),
                     file => filter::run(&filter::Source::Parquet(ints(file)), limit, wide, plan, 2048, THREADS),
                 }))));
@@ -85,7 +74,6 @@ fn filter_bench() {
 fn decompress_bench() {
     println!("\nDecompression only, {THREADS} threads. Best (median) ms.");
     header(&["file", "columns", "compressed MB", "uncompressed MB", "time"]);
-    let hits = || HITS.map(|i| ParquetFile::open(format!("{DATA}/hits/hits_{i}.parquet"))).into_iter().collect::<Vec<_>>();
     let cases: [(&str, Vec<ParquetFile>, &[&str]); 6] = [
         ("ints plain", vec![ints("plain")], &["a", "v"]),
         ("ints plain", vec![ints("plain")], &["k", "v"]),
@@ -156,15 +144,14 @@ fn filter_kernels() {
 }
 
 fn group_sql(table: &str, key: &str) -> String {
-    format!("SELECT count(*), max(s), min(s), sum(s::hugeint * n) FROM (SELECT sum(v) AS s, count(*) AS n FROM {table} GROUP BY {key})")
+    format!("SELECT count(*), max(s), min(s), sum(s::double * n) FROM (SELECT sum(v) AS s, count(*) AS n FROM {table} GROUP BY {key})")
 }
 
 fn group_bench() {
-    let db = format!("{DATA}/ints.db");
     let columns = filter::load(&ints("plain"));
     println!("\nGROUP BY, {THREADS} threads, 20M rows, split probe with prefetch. Best (median) ms.");
-    header(&["source", "keys", "DuckDB", "partition 256", "partition 1024", "pre-agg 4K slots", "pre-agg 64K slots", "adaptive 64K slots", "shared"]);
-    let run = |group: &dyn Fn(Strategy) -> group::Summary, table: &str, key: &str, groups: usize| {
+    header(&["source", "keys", "partition 256", "partition 1024", "pre-agg 4K slots", "pre-agg 64K slots", "adaptive 64K slots", "shared"]);
+    let run = |group: &dyn Fn(Strategy) -> group::Summary, groups: usize| {
         let strategies = [
             Strategy::Partition { bits: 8 },
             Strategy::Partition { bits: 10 },
@@ -173,22 +160,20 @@ fn group_bench() {
             Strategy::Adaptive { bits: 8, slots: 1 << 16 },
             Strategy::Shared { groups },
         ];
-        let mut cells = vec![cell(duck_time(Some(&db), &group_sql(table, key)))];
-        cells.extend(strategies.map(|s| cell(time(|| group(s)))));
-        cells
+        strategies.map(|s| cell(time(|| group(s))))
     };
     for shape in KEY_SHAPES {
         let keys = group::shape_keys(shape, &columns.k, &columns.v);
         let source = group::Source::Memory { keys: &keys, values: &columns.v };
         let groups = group::run(&source, Strategy::Partition { bits: 8 }, Probe::Split, THREADS).groups;
         let mut cells = vec!["memory".to_string(), format!("{shape} ({groups})")];
-        cells.extend(run(&|s| group::run(&source, s, Probe::SplitPrefetch, THREADS), "keys", shape, groups as usize));
+        cells.extend(run(&|s| group::run(&source, s, Probe::SplitPrefetch, THREADS), groups as usize));
         row(&cells);
     }
     for name in ["plain", "delta"] {
         let mut cells = vec![name.to_string(), "high".to_string()];
         let group = |s| group::run(&group::Source::Parquet(&ints(name)), s, Probe::SplitPrefetch, THREADS);
-        cells.extend(run(&group, &format!("'{DATA}/ints_{name}.parquet'"), "k", 2_000_000));
+        cells.extend(run(&group, 2_000_000));
         row(&cells);
     }
 }
@@ -215,42 +200,107 @@ fn probe_bench() {
     }
 }
 
-fn strings_bench() {
-    let files = || HITS.map(|i| ParquetFile::open(format!("{DATA}/hits/hits_{i}.parquet"))).into_iter().collect::<Vec<_>>();
-    let list = HITS.map(|i| format!("'{DATA}/hits/hits_{i}.parquet'")).join(", ");
-    let parquet = format!("read_parquet([{list}], binary_as_string = true)");
-    let db = format!("{DATA}/hits.db");
+fn hits() -> Vec<ParquetFile> {
+    HITS.map(|i| ParquetFile::open(format!("{DATA}/hits/hits_{i}.parquet"))).into_iter().collect()
+}
 
+fn strings_bench() {
     println!("\nWHERE URL LIKE '%google%', {THREADS} threads, 10M rows. Best (median) ms.");
-    header(&["source", "DuckDB", "per value", "whole page"]);
-    let sql = |table: &str| format!("SELECT count(*) FROM {table} WHERE URL LIKE '%google%'");
-    let memory = strings::load(&files(), "URL");
+    header(&["source", "per value", "whole page"]);
+    let memory = strings::load(&hits(), "URL");
     let like = |source: &strings::Source, search| strings::count_like(source, "URL", "google", search, THREADS);
     let searches = [Search::PerValue, Search::WholePage];
-    let mut cells = vec!["memory".to_string(), cell(duck_time(Some(&db), &sql("hits")))];
+    let mut cells = vec!["memory".to_string()];
     cells.extend(searches.map(|s| cell(time(|| like(&memory, s)))));
     row(&cells);
-    let mut cells = vec!["parquet".to_string(), cell(duck_time(None, &sql(&parquet)))];
-    cells.extend(searches.map(|s| cell(time(|| like(&strings::Source::Parquet(files()), s)))));
+    let mut cells = vec!["parquet".to_string()];
+    cells.extend(searches.map(|s| cell(time(|| like(&strings::Source::Parquet(hits()), s)))));
     row(&cells);
+}
 
-    println!("\nTop 10 SearchPhrase by count, {THREADS} threads, 10M rows. Best (median) ms.");
-    header(&["source", "DuckDB", "hand-written"]);
-    let sql = |table: &str| format!("SELECT SearchPhrase, count(*) AS c FROM {table} WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10");
-    let memory = strings::load(&files(), "SearchPhrase");
-    let top = |source: &strings::Source| strings::top_counts(source, "SearchPhrase", 10, THREADS);
-    row(&["memory".to_string(), cell(duck_time(Some(&db), &sql("hits"))), cell(time(|| top(&memory)))]);
-    row(&["parquet".to_string(), cell(duck_time(None, &sql(&parquet))), cell(time(|| top(&strings::Source::Parquet(files()))))]);
+/// The best variant of each query against both engines. Pauses before every measurement, because
+/// a hot laptop slows down enough to change the results.
+fn compare_bench() {
+    let cool = || std::thread::sleep(std::time::Duration::from_millis(1500));
+    let ints_db = format!("{DATA}/ints.db");
+    let hits_db = format!("{DATA}/hits.db");
+    let compare = |name: &str, source: &str, database: Option<&str>, setup: &str, [duck_sql, df_sql]: [&str; 2], ours: &dyn Fn()| {
+        cool();
+        let duck = summarize(duck::time(database, THREADS, RUNS, duck_sql));
+        cool();
+        let df = summarize(datafusion::time(setup, THREADS, RUNS, df_sql));
+        cool();
+        row(&[name.to_string(), source.to_string(), cell(duck), cell(df), cell(time(ours))]);
+    };
+
+    println!("\n{THREADS} threads. Best (median) ms.");
+    header(&["query", "source", "DuckDB", "DataFusion", "hand-written"]);
+
+    let columns = filter::load(&ints("plain"));
+    let (k, v) = (columns.k.clone(), columns.v.clone());
+    let memory = filter::Source::Memory(columns);
+    let plan = Plan::Fused { step: 8 };
+    // Run at the start and at the end. If the times differ, the machine got slower in between.
+    let control = || cell(time(|| filter::run(&filter::Source::Parquet(ints("plain")), 500_000, true, plan, 2048, THREADS)));
+    let control_before = control();
+
+    for (name, wide, select) in [
+        ("filter, 2 aggregates", false, "sum(v), count(*)"),
+        ("filter, 5 aggregates", true, "sum(v), sum(b::bigint * k), min(v), max(b), count(*)"),
+    ] {
+        let sql = |table: &str| format!("SELECT {select} FROM {table} WHERE a < 500000");
+        let load = format!("CREATE TABLE ints AS SELECT * FROM '{DATA}/ints_plain.parquet';");
+        compare(name, "memory", Some(&ints_db), &load, [&sql("ints"); 2], &|| { black_box(filter::run(&memory, 500_000, wide, plan, 2048, THREADS)); });
+        for file in ["plain", "delta"] {
+            let sql = sql(&format!("'{DATA}/ints_{file}.parquet'"));
+            compare(name, file, None, "", [&sql; 2], &|| { black_box(filter::run(&filter::Source::Parquet(ints(file)), 500_000, wide, plan, 2048, THREADS)); });
+        }
+    }
+
+    let load = format!("CREATE TABLE keys AS SELECT * FROM '{DATA}/keys.parquet';");
+    let strategy = Strategy::Adaptive { bits: 8, slots: 1 << 16 };
+    for shape in KEY_SHAPES {
+        let keys = group::shape_keys(shape, &k, &v);
+        let source = group::Source::Memory { keys: &keys, values: &v };
+        let sql = group_sql("keys", shape);
+        compare(&format!("group by, {shape} keys"), "memory", Some(&ints_db), &load, [&sql; 2], &|| { black_box(group::run(&source, strategy, Probe::SplitPrefetch, THREADS)); });
+    }
+    for file in ["plain", "delta"] {
+        let sql = group_sql(&format!("'{DATA}/ints_{file}.parquet'"), "k");
+        compare("group by, high keys", file, None, "", [&sql; 2], &|| { black_box(group::run(&group::Source::Parquet(&ints(file)), strategy, Probe::SplitPrefetch, THREADS)); });
+    }
+
+    let list = HITS.map(|i| format!("'{DATA}/hits/hits_{i}.parquet'")).join(", ");
+    let duck_files = format!("read_parquet([{list}], binary_as_string = true)");
+    let external = format!(
+        "SET datafusion.execution.parquet.binary_as_string = true;
+         CREATE EXTERNAL TABLE hits_files STORED AS PARQUET LOCATION '{DATA}/hits/';");
+    let like = |table: &str| format!("SELECT count(*) FROM {table} WHERE \"URL\" LIKE '%google%'");
+    let top = |table: &str| format!("SELECT \"SearchPhrase\", count(*) AS c FROM {table} WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY c DESC LIMIT 10");
+    let run_like = |s: &strings::Source| { black_box(strings::count_like(s, "URL", "google", Search::WholePage, THREADS)); };
+    let run_top = |s: &strings::Source| { black_box(strings::top_counts(s, "SearchPhrase", 10, THREADS)); };
+    let queries: [(&str, &str, &dyn Fn(&str) -> String, &dyn Fn(&strings::Source)); 2] =
+        [("URL LIKE '%google%'", "URL", &like, &run_like), ("top 10 SearchPhrase", "SearchPhrase", &top, &run_top)];
+    for (name, column, sql, run) in queries {
+        let load = format!("{external}\nCREATE TABLE hits AS SELECT \"{column}\" FROM hits_files;");
+        let memory = strings::load(&hits(), column);
+        compare(name, "memory", Some(&hits_db), &load, [&sql("hits"); 2], &|| run(&memory));
+        compare(name, "parquet", None, &external, [&sql(&duck_files), &sql("hits_files")], &|| run(&strings::Source::Parquet(hits())));
+    }
+
+    cool();
+    println!("\nControl query: {control_before} ms at the start, {} ms at the end.", control());
 }
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("compare") => compare_bench(),
         Some("filter") => filter_bench(),
         Some("filter-kernels") => filter_kernels(),
         Some("decompress") => decompress_bench(),
         Some("group") => group_bench(),
         Some("probe") => probe_bench(),
         Some("strings") => strings_bench(),
-        _ => panic!("expected one of: filter, filter-kernels, decompress, group, probe, strings"),
+        _ => panic!("expected one of: compare, filter, filter-kernels, decompress, group, probe, strings"),
     }
 }

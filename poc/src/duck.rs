@@ -4,7 +4,7 @@ use std::{io::Write, process::{Command, Stdio}};
 
 fn run(database: Option<&str>, script: &str) -> String {
     let mut command = Command::new("duckdb");
-    command.arg("-batch").args(database.into_iter().flat_map(|d| ["-readonly", d]));
+    command.args(["-no-agent", "-batch"]).args(database.into_iter().flat_map(|d| ["-readonly", d]));
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("duckdb must be installed");
     child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();

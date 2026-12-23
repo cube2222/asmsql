@@ -19,10 +19,19 @@ done
 duckdb local/data/hits.db -c "CREATE TABLE hits AS SELECT URL, SearchPhrase FROM read_parquet('local/data/hits/*.parquet', binary_as_string = true)"
 ```
 
+The benchmarks also compare with DataFusion. This builds its CLI for the local CPU, which takes a few minutes:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo install --locked --root local/tools datafusion-cli
+```
+
 ## Running
 
 ```sh
 cd poc
 cargo test --release               # compares every variant with DuckDB
-cargo run --release -- filter      # or filter-kernels, decompress, group, probe, strings
+cargo run --release -- compare     # against DuckDB and DataFusion, takes about 100 seconds
+cargo run --release -- filter      # our variants only. Also: filter-kernels, decompress, group, probe, strings
 ```
+
+Run one benchmark at a time on an otherwise idle machine. Laptops without a fan slow down under sustained load, so `compare` pauses between measurements and repeats a control query at the end. If its two times differ much, let the machine cool down and run it again.

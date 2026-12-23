@@ -18,4 +18,5 @@ create table keys as select k % 1000 as low, k as high, case when v % 2 = 0 then
   (rowid * 48271 % $rows)::int as uniq, v from ints;
 copy ints to '$dir/ints_plain.parquet' (format parquet, compression snappy);
 copy ints to '$dir/ints_delta.parquet' (format parquet, compression snappy, parquet_version v2);
+copy keys to '$dir/keys.parquet' (format parquet, compression snappy);
 SQL

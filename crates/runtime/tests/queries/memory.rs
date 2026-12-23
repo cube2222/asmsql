@@ -1,7 +1,7 @@
 //! Whole queries over tables in memory, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, SortOptions, Type};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 fn table(columns: &[TestColumn]) -> MemoryTable {
@@ -126,7 +126,7 @@ fn many_sorted_rows() {
 /// Compares with sorting in the standard library, because DuckDB would take a while to print these.
 #[test]
 fn large_sorts() {
-    const ROWS: usize = 150_000;
+    const ROWS: usize = 100_000;
     let mut random = Random(1);
     let mut values = |value: fn(usize, &mut Random) -> i64| (0..ROWS).map(|i| value(i, &mut random)).collect::<Vec<i64>>();
     let kinds = [
@@ -140,34 +140,38 @@ fn large_sorts() {
         // They only differ in their first and last bits.
         ("clusters", values(|_, random| (random.below(50) as i64) << 56 | random.below(1 << 12) as i64)),
     ];
-    let mut columns: Vec<(String, MemoryColumn)> = kinds.iter().map(|(name, values)| (name.to_string(), MemoryColumn::int64(values))).collect();
-    columns.push(("n".into(), MemoryColumn::int64(&values(|i, _| i as i64))));
-    let mut engine = Engine::new(Options::default());
-    engine.add("t", MemoryTable::new(columns));
-    let run = |sql: &str| -> Vec<Vec<i64>> {
+    let numbers = values(|i, _| i as i64);
+    // With many small parts, there are some where all rows have the same first two words.
+    let engines = [SortOptions::default(), SortOptions { part_size: 4096, ..Default::default() }].map(|sort| {
+        let mut columns: Vec<(String, MemoryColumn)> = kinds.iter().map(|(name, values)| (name.to_string(), MemoryColumn::int64(values))).collect();
+        columns.push(("n".into(), MemoryColumn::int64(&numbers)));
+        let mut engine = Engine::new(Options { sort, ..Default::default() });
+        engine.add("t", MemoryTable::new(columns));
+        engine
+    });
+    let check = |sql: String, expected: &[Vec<i64>]| {
         let number = |value| if let Some(runtime::Value::Integer(value)) = value { value } else { panic!("{sql}") };
-        engine.query(sql).unwrap().rows.iter().map(|row| row.map(number).collect()).collect()
+        for engine in &engines {
+            let rows: Vec<Vec<i64>> = engine.query(&sql).unwrap().rows.iter().map(|row| row.map(number).collect()).collect();
+            assert!(rows == expected, "{sql}");
+        }
     };
     for (first, a) in &kinds {
         let mut expected: Vec<Vec<i64>> = a.iter().map(|a| vec![*a]).collect();
         expected.sort();
-        let sql = format!("SELECT {first} FROM t ORDER BY 1");
-        assert!(run(&sql) == expected, "{sql}");
+        check(format!("SELECT {first} FROM t ORDER BY 1"), &expected);
         for (second, b) in kinds.iter().filter(|(name, _)| ["random", "few", "others", "clusters"].contains(name)) {
             let mut expected: Vec<Vec<i64>> = (0..ROWS).map(|i| vec![a[i], b[i], i as i64]).collect();
             expected.sort_by_key(|row| (row[0], std::cmp::Reverse(row[1]), row[2]));
-            let sql = format!("SELECT {first}, {second}, n FROM t ORDER BY {first}, {second} DESC, n");
-            assert!(run(&sql) == expected, "{sql}");
+            check(format!("SELECT {first}, {second}, n FROM t ORDER BY {first}, {second} DESC, n"), &expected);
             // The rows of this one are small enough to be moved, but the key doesn't fit into 64 bits.
-            let sql = format!("SELECT {first}, {second} FROM t ORDER BY 1, 2 DESC");
             expected.iter_mut().for_each(|row| row.truncate(2));
-            assert!(run(&sql) == expected, "{sql}");
+            check(format!("SELECT {first}, {second} FROM t ORDER BY 1, 2 DESC"), &expected);
             // Here, the first two words are often not enough.
             let c = &kinds[0].1;
             let mut expected: Vec<Vec<i64>> = (0..ROWS).map(|i| vec![a[i], b[i], c[i]]).collect();
             expected.sort();
-            let sql = format!("SELECT {first}, {second}, random FROM t ORDER BY {first}, {second}, random");
-            assert!(run(&sql) == expected, "{sql}");
+            check(format!("SELECT {first}, {second}, random FROM t ORDER BY {first}, {second}, random"), &expected);
         }
     }
 }

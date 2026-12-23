@@ -418,7 +418,8 @@ impl Writer<'_> {
         let mut statistics = Struct::new();
         let mut noted = String::new();
         if let Some((min, max)) = bounds.filter(|_| old) {
-            // It was never clear how to compare bytes for these, so the bounds can be the wrong way around.
+            // It was never clear how to compare bytes for these, so they can be the wrong way around. DuckDB and
+            // DataFusion trust them anyway.
             let (min, max) = if physical.is_integer() || !self.exotic { (min, max) } else { (max, min) };
             statistics = statistics.binary(1, &encode(*max)).binary(2, &encode(*min));
         }
@@ -483,7 +484,8 @@ impl Writer<'_> {
 
     /// Readers have to ignore pages of types that they don't know.
     fn skipped_page(&mut self) {
-        // DuckDB rejects unknown types, and mistakes the content of index pages for the next page.
+        // DuckDB and DataFusion reject unknown types, although the specification says that they can be skipped.
+        // DuckDB also mistakes the content of index pages for the next page.
         let ty = if self.exotic { *self.random.pick(&[INDEX_PAGE, 4, 100]) } else { INDEX_PAGE };
         let content = if self.exotic { self.garbage(200) } else { vec![] };
         note!(self, "      page of type {ty} with {} bytes", content.len());

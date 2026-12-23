@@ -71,12 +71,15 @@ impl Statistics {
                 _ => Some(big_endian(bytes)),
             }
         };
+        let is_integer = matches!(ty, INT32 | INT64);
         let mut statistics = Statistics::default();
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
+                // What older writers have instead of 5 and 6. For bytes, they didn't agree on the order.
+                1 if is_integer => statistics.max = integer(r),
+                2 if is_integer => statistics.min = integer(r),
                 3 => statistics.nulls = Some(r.zigzag() as usize),
-                // Older writers only set fields 1 and 2, whose order isn't clearly defined, least of all for bytes.
                 5 => statistics.max = integer(r),
                 6 => statistics.min = integer(r),
                 _ => r.skip(field.kind),
@@ -135,38 +138,36 @@ struct SchemaElement {
     /// The type of what's stored, and what it stands for. There's an older and a newer way to say the
     /// latter, and many files use both.
     physical: Option<i64>,
-    converted: Option<Meaning>,
+    converted: Option<i64>,
     logical: Option<Meaning>,
     /// The size of a value that consists of bytes.
     len: i64,
     /// Only for decimals, together with the older way to declare them.
-    scale: i64,
-    digits: i64,
+    decimal: Decimal,
     repetition: Option<i64>,
     children: i64,
 }
 
 /// What a stored number stands for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Meaning {
     /// Itself. Unsigned integers count as well if they are small enough to be the same.
     Integer,
     Date,
-    /// `None` if the details are elsewhere.
-    Decimal(Option<Decimal>),
+    Decimal(Decimal),
     Other,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Decimal {
     digits: i64,
     scale: i64,
 }
 
 impl Meaning {
-    fn converted(number: i64) -> Self {
+    fn converted(number: i64, decimal: Decimal) -> Self {
         match number {
-            5 => Meaning::Decimal(None),
+            5 => Meaning::Decimal(decimal),
             6 => Meaning::Date,
             11 | 12 | 15..=18 => Meaning::Integer,
             _ => Meaning::Other,
@@ -192,7 +193,7 @@ impl Meaning {
     }
 
     fn decimal(r: &mut Reader) -> Self {
-        let mut decimal = Decimal { digits: 0, scale: 0 };
+        let mut decimal = Decimal::default();
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -201,7 +202,7 @@ impl Meaning {
                 _ => r.skip(field.kind),
             }
         }
-        Meaning::Decimal(Some(decimal))
+        Meaning::Decimal(decimal)
     }
 
     fn integer(r: &mut Reader) -> Self {
@@ -229,9 +230,9 @@ impl SchemaElement {
                 3 => element.repetition = Some(r.zigzag()),
                 4 => element.name = r.string(),
                 5 => element.children = r.zigzag(),
-                6 => element.converted = Some(Meaning::converted(r.zigzag())),
-                7 => element.scale = r.zigzag(),
-                8 => element.digits = r.zigzag(),
+                6 => element.converted = Some(r.zigzag()),
+                7 => element.decimal.scale = r.zigzag(),
+                8 => element.decimal.digits = r.zigzag(),
                 10 => element.logical = Some(Meaning::logical(r)),
                 _ => r.skip(field.kind),
             }
@@ -245,16 +246,19 @@ impl SchemaElement {
         if self.children > 0 || is_repeated {
             return Err("which is nested");
         }
-        let physical = self.physical.ok_or(UNKNOWN)?;
-        match (physical, self.logical.or(self.converted).unwrap_or(Meaning::Integer)) {
+        let converted = self.converted.map(|number| Meaning::converted(number, self.decimal));
+        let meaning = match (converted, self.logical) {
+            (Some(older), Some(newer)) if older != newer => return Err("whose type is declared in two ways that contradict each other"),
+            (older, newer) => newer.or(older).unwrap_or(Meaning::Integer),
+        };
+        match (self.physical.ok_or(UNKNOWN)?, meaning) {
             (INT32, Meaning::Integer) => Ok(Type::Int32),
             (INT64, Meaning::Integer) => Ok(Type::Int64),
             (INT32, Meaning::Date) => Ok(Type::Date),
-            (INT32 | INT64 | BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(decimal)) => {
-                let Decimal { digits, scale } = decimal.unwrap_or(Decimal { digits: self.digits, scale: self.scale });
-                if digits > 18 {
-                    return Err("a decimal with more than 18 digits");
-                }
+            (_, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more than 18 digits"),
+            // The specification rules this out.
+            (INT32, Meaning::Decimal(Decimal { digits: 10.., .. })) => Err("a decimal with more digits than 32 bits can have"),
+            (INT32 | INT64 | BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(Decimal { digits, scale })) => {
                 Ok(Type::Decimal { digits: digits as u8, scale: scale as u8 })
             }
             _ => Err(UNKNOWN),
@@ -486,6 +490,31 @@ fn encoding(number: i64) -> Result<Encoding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DuckDB only looks at the older way to declare a type, and DataFusion rejects files where the two
+    /// differ.
+    #[test]
+    fn declared_types() {
+        let decimal = |digits, scale| Decimal { digits, scale };
+        let ty = |physical, converted, details, logical| {
+            SchemaElement { physical: Some(physical), converted, decimal: details, logical, ..Default::default() }.column_type()
+        };
+        let none = Decimal::default();
+        assert_eq!(ty(INT32, None, none, None), Ok(Type::Int32));
+        assert_eq!(ty(INT32, None, none, Some(Meaning::Date)), Ok(Type::Date));
+        assert_eq!(ty(INT32, Some(6), none, Some(Meaning::Date)), Ok(Type::Date));
+        assert_eq!(ty(INT64, None, none, Some(Meaning::Decimal(decimal(9, 2)))), Ok(Type::Decimal { digits: 9, scale: 2 }));
+        // Without a scale, it's 0. Both others insist on one.
+        assert_eq!(ty(INT32, Some(5), decimal(9, 0), None), Ok(Type::Decimal { digits: 9, scale: 0 }));
+
+        let contradiction = Err("whose type is declared in two ways that contradict each other");
+        assert_eq!(ty(INT32, Some(17), none, Some(Meaning::Date)), contradiction);
+        assert_eq!(ty(INT32, Some(5), decimal(9, 2), Some(Meaning::Decimal(decimal(9, 3)))), contradiction);
+        // An unsigned integer, and a signed one.
+        assert_eq!(ty(INT32, Some(13), none, Some(Meaning::Integer)), contradiction);
+        assert_eq!(ty(INT32, Some(5), decimal(12, 2), None), Err("a decimal with more digits than 32 bits can have"));
+        assert_eq!(ty(INT32, Some(13), none, None), Err("whose type can't be read yet"));
+    }
 
     /// A v1 page of parquet-java with the number 7. Its levels have the old encoding, if there are any.
     #[test]

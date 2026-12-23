@@ -32,7 +32,8 @@ It's within 10% of the hand-written prototype, and 1.5 to 2.7x faster than the b
 | Measurements of the prototype | [prototype results](research/20261223-prototype-results.md) |
 | What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
-| Papers | `research/papers/` |
+| Papers and articles we've read, and what we took from them | [references](research/references.md) |
+| Copies of some papers | `research/papers/` |
 | OctoSQL's source, for reference | `local/octosql` (not checked in) |
 
 The notes mark everything as either a **plan** (agreed, we intend to build it) or a **loose idea** (might try it, no commitment). Keep it that way, and only turn an idea into a plan when Kuba agrees.

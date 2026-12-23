@@ -12,6 +12,8 @@ Research notes in @./research/ record what we've learned: facts, each with a sou
 
 Be very proactive about correcting misconceptions or mistakes you discover in our research notes. Make sure every file you put into ./research/ is prefixed with the creation date, like ./research/20261223-file-name.md
 
+Whenever you read a paper, article or piece of documentation and it influences our reasoning at all, add it to ./research/references.md: a link with its title, and a short note on the takeaway or what we used it for. Also say so if you only read the abstract or parts of it. This file is a living list, so it has no date prefix.
+
 There's also some relevant papers in ./research/papers, though don't overfocus on them. They're more as "relevant stuff" but my goal is that with our agent-first approach we can improve on their results a lot.
 
 Also, note the current state of our project as well as additional learnings I bring you in @current_status.md

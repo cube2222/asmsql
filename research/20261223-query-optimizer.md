@@ -33,9 +33,11 @@ Source: `optimizer/optimize.go` and `remove_unused_*.go` in [OctoSQL](https://gi
 - **DataFusion** describes its projection pushdown as two passes: one visits the plan and collects state, and the second one uses it to change the plan. ([Query optimizer guide](https://datafusion.apache.org/library-user-guide/query-optimizer.html))
 - **DuckDB 2.0.1** lists 47 optimizer passes, among them `unused_columns`, `column_lifetime` and `late_materialization`. We only looked at the names. (`SELECT * FROM duckdb_optimizers()`)
 
-## Rules, e-graphs, or both
+## Rules first, e-graphs maybe later
 
-**Loose ideas.** From [idea.md](../idea.md): use e-graphs with [egg](https://github.com/egraphs-good/egg) or [egglog](https://github.com/egraphs-good/egglog), or rules, or both.
+**Plan.** The optimizer starts out with rules, plus a proper way to choose the join order. [idea.md](../idea.md) had left open whether to use rules, e-graphs, or both. Claude suggested deferring e-graphs in the first conversation, because raw files often lack good statistics, so adapting while a query runs may matter more than a better search. Kuba also sees e-graphs as mostly off the table for now.
+
+**Loose idea.** Come back to e-graphs, with [egg](https://github.com/egraphs-good/egg) or [egglog](https://github.com/egraphs-good/egglog), if rules turn out to be too limiting.
 
 An optimizer with rules changes the plan step by step, so the order of the rules matters. An e-graph keeps all versions of a plan that the rules can produce, and picks the cheapest one at the end. This is called equality saturation.
 

@@ -1,0 +1,42 @@
+# References
+
+Papers, articles and documentation that we read and that influenced our thinking, with what we took from each. "Abstract" or "parts" says how much of it was read, so it's clear what's worth another look.
+
+## Papers
+
+### Generating code for queries
+
+- [Bringing Compiling Databases to RISC Architectures](https://www.vldb.org/pvldb/vol16/p1222-gruber.pdf) (Gruber et al., 2023, [local copy](papers/bringing-compiling-databases-to-risc-architectures.pdf)). Umbra's ARM backend, FireARM. Emitting ARM64 directly works and compiles in milliseconds, but a generic IR hides useful instructions. That's why our IR consists of ARM64 instructions.
+- [Tidy Tuples and Flying Start](https://doi.org/10.1007/s00778-020-00643-4) (Kersten et al., 2021, parts, [local copy](papers/tidy-tuples-and-flying-start.pdf)). Umbra's direct x86 backend. Its main gain is compile time, and register allocation matters most. A simple allocator is nearly as good as linear scan, so we built a simple one.
+- [How to Architect a Query Compiler, Revisited](https://doi.org/10.1145/3183713.3196893) (Tahboub et al., 2018, parts, [local copy](papers/how-to-architect-a-query-compiler-revisited.pdf)). LB2, a query compiler written like an interpreter. We kept its symbolic values, but describe pipelines as lists of loops instead of using callbacks.
+
+### Executing queries
+
+- [Morsel-Driven Parallelism](https://db.in.tum.de/~leis/papers/morsels.pdf) (Leis et al., 2014, parts). Threads take small pieces of work from a queue. We use this for scheduling and cancelling. Its two-phase `GROUP BY` is one of the strategies in the prototype. Kuba suggested reading HyPer's papers on merging aggregates.
+- [Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf) (Kersten et al., 2018, parts). Compiled code is better at computation, and vectorized code at hiding cache misses. One reason why we work in batches and can split a pipeline into several loops.
+- [Relaxed Operator Fusion for In-Memory Databases](https://www.vldb.org/pvldb/vol11/p1-menon.pdf) (Menon et al., 2017, parts). Splits compiled pipelines into stages with small buffers in between, for prefetching and SIMD. The other reason for splitting pipelines.
+- [Global Hash Tables Strike Back!](https://www.vldb.org/pvldb/vol19/p523-marcus.pdf) (Xue and Marcus, 2025, most of it). A single shared table with "tickets" can match partitioning in `GROUP BY`. It's a loose idea for us, and the paper's conclusion that no method is always best fits what the prototype showed.
+- [Micro Adaptivity in Vectorwise](https://ir.cwi.nl/pub/21351) (Răducanu et al., 2013, abstract). Keeps several versions of a function and learns which one is fastest. Behind our loose idea of racing compiled variants.
+
+### Optimizing queries
+
+- [Unnesting Arbitrary Queries](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625) (Neumann and Kemper, 2015, abstract). A general way to decorrelate subqueries. To be read properly before we work on subqueries.
+- [egg: Fast and Extensible Equality Saturation](https://arxiv.org/abs/2004.03082) (Willsey et al., 2021, abstract). The e-graph library that `idea.md` mentions.
+- [Better Together: Unifying Datalog and Equality Saturation](https://arxiv.org/abs/2304.04332) (Zhang et al., 2023, abstract). egglog, the other one.
+
+## Articles and talks
+
+- [Write a SQL Optimizer using Egg](https://rustmagazine.org/issue-2/write-a-sql-optimizer-using-egg) (RisingLight, parts). An e-graph optimizer for SQL takes little code, but queries with many joins easily explode, and optimizing took about 100 ms. Supports starting with rules.
+- [Building an SQL Optimizer with Egg](https://pldi23.sigplan.org/details/egraphs-2023-papers/13/Building-an-SQL-Optimizer-with-Egg) (RisingLight, 2023, abstract of a talk). The same optimizer later, at "tens of milliseconds" for TPC-H queries.
+- [Dynamic Filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/) (DataFusion, 2025, parts). One mechanism lets both top-N and hash joins skip data in the scan. Behind our loose idea of predicates that change at runtime.
+- [Announcing DuckDB 1.1.0](https://duckdb.org/2024/09/09/announcing-duckdb-110) (2024, parts). DuckDB's version of the same for joins.
+
+## Documentation and specifications
+
+- [Parquet encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), [format overview](https://github.com/apache/parquet-format/blob/master/README.md) and [metadata definition](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift). What our Parquet reader and decode kernels implement.
+- [Snappy format description](https://github.com/google/snappy/blob/main/format_description.txt). What our decompressor implements. Matches may reach further back than current compressors make them.
+- [Procedure call standard for ARM64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) (parts). Which registers generated code has to restore, and that only the low halves of `v8`-`v15` survive a call.
+- [Writing ARM64 code for Apple platforms](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms) (parts). `x18` is reserved.
+- [Porting just-in-time compilers to Apple silicon](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon) (parts). How to get executable memory, and that making it writable only affects the current thread.
+- [ClickBench](https://github.com/ClickHouse/ClickBench/blob/main/README.md) and its [queries](https://github.com/ClickHouse/ClickBench/blob/main/duckdb-parquet/queries.sql). What the benchmark covers, and that it has no joins, which is why we'll add TPC-H queries.
+- [DataFusion's query optimizer guide](https://datafusion.apache.org/library-user-guide/query-optimizer.html) (parts). How a rule-based optimizer is organized, and that rules must not compete with each other.

@@ -1,4 +1,5 @@
-//! Compares our encoding with what `clang` makes of the printed instructions.
+//! Compares our encoding with what `clang` makes of the printed instructions, for the M4 and for
+//! Graviton5 (Neoverse V3).
 
 use super::Random;
 use crate::{
@@ -54,8 +55,10 @@ fn matches_clang() {
     let literals = (0..LITERALS).map(|_| random.vector()).collect();
     let code = Code { blocks, parameters: vec![], literals, positions: (0..BLOCKS).collect() };
 
+    // It rejects instructions that one of these doesn't have.
+    let [clang, graviton] = ["apple-m4", "neoverse-v3"].map(|cpu| assemble(&code.to_string(), cpu));
+    assert_eq!(clang, graviton);
     let ours = code.encode();
-    let clang = assemble(&code.to_string());
     let mut at = 0;
     for inst in code.blocks.iter().flat_map(|b| &b.insts) {
         let words = at..at + inst.words() as usize;
@@ -66,14 +69,14 @@ fn matches_clang() {
     assert_eq!(ours[at..], clang[at..]);
 }
 
-fn assemble(text: &str) -> Vec<u32> {
+fn assemble(text: &str, cpu: &str) -> Vec<u32> {
     // Finding markers in the object file is easier than parsing it.
     const MARKER: &str = ".quad 0x0123456789abcdef, 0xfedcba9876543210\n";
     let directory = std::env::temp_dir().join(format!("encoder-test-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let (source, object) = (directory.join("test.s"), directory.join("test.o"));
     std::fs::write(&source, format!(".text\n.p2align 4\n{MARKER}{text}{MARKER}")).unwrap();
-    let status = Command::new("clang").args(["-c", "-mcpu=apple-m4", "-o"]).args([&object, &source]).status().unwrap();
+    let status = Command::new("clang").args(["-c", &format!("-mcpu={cpu}"), "-o"]).args([&object, &source]).status().unwrap();
     assert!(status.success());
     let bytes = std::fs::read(&object).unwrap();
     std::fs::remove_dir_all(&directory).unwrap();

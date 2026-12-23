@@ -64,14 +64,17 @@ impl Map {
     }
 
     /// Whether the range is probably in the page cache. It only looks at some of the pages, because
-    /// looking at all of them takes about 0.6 µs each.
+    /// looking at all of them takes about 0.6 µs each. For files that the user can't write to, Linux
+    /// always says yes.
     fn is_resident(&self, range: &Range<usize>) -> bool {
         const DISTANCE: usize = 256 << 10;
+        /// The lowest bit, on both macOS and Linux.
+        const RESIDENT: i32 = 1;
         let page = page_size();
         range.clone().step_by(DISTANCE).chain([range.end - 1]).all(|at| {
             let mut state = 0;
             let result = unsafe { libc::mincore(self.start.add(at / page * page), 1, &mut state) };
-            result == 0 && state as i32 & libc::MINCORE_INCORE != 0
+            result == 0 && state as i32 & RESIDENT != 0
         })
     }
 }
@@ -142,16 +145,24 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// Writes a file that isn't in the page cache.
+    fn write_uncached(path: &Path, bytes: &[u8]) {
+        let mut file = File::create(path).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_ne!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) }, -1);
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+    }
+
     #[test]
     fn only_cached_bytes_are_mapped() {
-        let path = std::env::temp_dir().join(format!("storage-test-{}", std::process::id()));
+        // Linux often keeps the other directory for temporary files in memory.
+        let path = Path::new("/var/tmp").join(format!("storage-test-{}", std::process::id()));
         let page = page_size();
         let bytes: Vec<u8> = (0..100 * page).map(|i| (i / 1000) as u8).collect();
-        let mut new = File::create(&path).unwrap();
-        // Writes past the page cache.
-        assert_ne!(unsafe { libc::fcntl(new.as_raw_fd(), libc::F_NOCACHE, 1) }, -1);
-        new.write_all(&bytes).unwrap();
-        new.sync_all().unwrap();
+        write_uncached(&path, &bytes);
 
         let file = LocalFile::open(&path).unwrap();
         let range = 10..50 * page as u64;

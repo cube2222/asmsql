@@ -1,2 +1,3 @@
+# Everything is compiled for the machine that it's built on, as generated code is too.
 [build]
-rustflags = ["-C", "target-cpu=apple-m4"]
+rustflags = ["-C", "target-cpu=native"]

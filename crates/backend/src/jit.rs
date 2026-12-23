@@ -3,10 +3,6 @@
 use crate::allocate::Allocated;
 use std::{ffi::c_void, ptr::null_mut};
 
-unsafe extern "C" {
-    fn sys_icache_invalidate(start: *mut c_void, len: usize);
-}
-
 /// A function in executable memory, which is freed on drop.
 pub struct Kernel {
     start: *mut c_void,
@@ -20,18 +16,7 @@ unsafe impl Sync for Kernel {}
 impl Kernel {
     pub fn new(function: &Allocated) -> Self {
         let words = function.code.encode();
-        let len = size_of_val(&words[..]);
-        unsafe {
-            let access = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-            let start = libc::mmap(null_mut(), len, access, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0);
-            assert_ne!(start, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-            // This only makes it writable for the current thread, so others can keep running code.
-            libc::pthread_jit_write_protect_np(0);
-            words.as_ptr().copy_to_nonoverlapping(start.cast(), words.len());
-            libc::pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(start, len);
-            Kernel { start, len }
-        }
+        Kernel { start: unsafe { executable(&words) }, len: size_of_val(&words[..]) }
     }
 
     /// The code as a function pointer.
@@ -48,5 +33,46 @@ impl Kernel {
 impl Drop for Kernel {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.start, self.len) };
+    }
+}
+
+unsafe fn map(len: usize, access: i32, flags: i32) -> *mut c_void {
+    let start = unsafe { libc::mmap(null_mut(), len, access, libc::MAP_PRIVATE | libc::MAP_ANON | flags, -1, 0) };
+    assert_ne!(start, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+    start
+}
+
+/// Copies code to new executable memory.
+#[cfg(target_os = "macos")]
+unsafe fn executable(words: &[u32]) -> *mut c_void {
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut c_void, len: usize);
+    }
+    let len = size_of_val(words);
+    unsafe {
+        let start = map(len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_JIT);
+        // This only makes it writable for the current thread, so others can keep running code.
+        libc::pthread_jit_write_protect_np(0);
+        words.as_ptr().copy_to_nonoverlapping(start.cast(), words.len());
+        libc::pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(start, len);
+        start
+    }
+}
+
+/// Copies code to new executable memory.
+#[cfg(target_os = "linux")]
+unsafe fn executable(words: &[u32]) -> *mut c_void {
+    unsafe extern "C" {
+        fn __clear_cache(start: *mut c_void, end: *mut c_void);
+    }
+    let len = size_of_val(words);
+    unsafe {
+        let start = map(len, libc::PROT_READ | libc::PROT_WRITE, 0);
+        words.as_ptr().copy_to_nonoverlapping(start.cast(), words.len());
+        __clear_cache(start, start.byte_add(len));
+        let result = libc::mprotect(start, len, libc::PROT_READ | libc::PROT_EXEC);
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        start
     }
 }

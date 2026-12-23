@@ -94,7 +94,7 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 
 ### Numeric columns
 
-**Plan.** Integers often won't have a dictionary, so they need their own fast paths. The first slice of the compiler needs these two:
+**Plan, built.** Integers often won't have a dictionary, so they need their own fast paths:
 
 - **Plain:** values are already an array. Load them straight into vector registers and fuse the scan with the filter and aggregate.
 - **Delta-packed:** unpack miniblocks and compute the running sum with SIMD.

@@ -89,7 +89,7 @@ pub struct Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let Budget { permits, size, max } = &*self.budget;
-        let before = size.fetch_update(Relaxed, Relaxed, |size| Some((size + self.units).min(*max))).unwrap();
+        let before = size.try_update(Relaxed, Relaxed, |size| Some((size + self.units).min(*max))).unwrap();
         permits.add_permits(self.units + (before + self.units).min(*max) - before);
     }
 }

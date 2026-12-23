@@ -10,6 +10,7 @@ However, the main vision is that I would like it to be
 
 Some extra notes / ideas, which are very loose and may not actually be the way to go:
 - Embrace data parallelism, presumably do multiple loop iterations at once. Both for multiple instructions simultaneously and where possible, simd.
+  - Possibly process tuples in batches of 4 in the loop, and then the tail in batches of 1? We can probably come up with something better.
 - re OctoSQL, we can probably do much better, but e.g.
   - It used a parallelised jsonlines file parses, which distributed lines among multiple goroutines, and thus beat many other engines on json files due to this. The fastjson library also allowed only reading fields from the json lines that the optimizers kept in the plan (so effectively only fields that are used somewhere)
 - Parquet decoding also via JIT, same for JSON

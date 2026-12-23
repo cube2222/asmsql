@@ -1,0 +1,222 @@
+//! Sorts the rows of a part, which fit in the cache, by the first digits of their keys that differ.
+
+use super::{NO_SORT_STATE, SortOptions, Task, overlap, parts::split, run, tasks};
+use crate::{Result, kernels::sorter, limit::QueryMemory, rows::Chunk, schedule::Cancel};
+use compiler::{MOST_WORDS_TO_MOVE, Order, SortFn, SortState, Sorter};
+use std::{ops::Range, ptr::null_mut};
+
+/// What a thread needs for sorting parts.
+pub struct Sorting<'a> {
+    order: &'a Order,
+    options: &'a SortOptions,
+    memory: &'a QueryMemory,
+    /// Whether it sorts pairs of a word and a pointer, because rows are too large to be moved.
+    pairs: bool,
+    /// The size of what is moved: a row, or a pair.
+    words: usize,
+    kernels: Kernels,
+    counts: Vec<u32>,
+    ends: Vec<*mut u64>,
+    /// As large as the largest part so far.
+    scratch: Option<Chunk<'a>>,
+}
+
+struct Kernels {
+    inspect: SortFn,
+    count: SortFn,
+    scatter: SortFn,
+    insert: SortFn,
+    count_same: SortFn,
+}
+
+// The pointers are only used during a call of a kernel.
+unsafe impl Send for Sorting<'_> {}
+
+/// Rows in the right order.
+pub enum Sorted<'r> {
+    Rows(&'r [i64]),
+    /// Pairs of a word and a pointer to the row.
+    Pairs(&'r [i64]),
+}
+
+/// Up to this many rows are sorted by moving them one by one.
+const FEW_ROWS: usize = 32;
+/// A part is split again if it's this many times larger than it should be.
+const TOO_LARGE: usize = 4;
+
+impl<'a> Sorting<'a> {
+    pub fn new(order: &'a Order, options: &'a SortOptions, memory: &'a QueryMemory) -> Self {
+        let pairs = order.words > MOST_WORDS_TO_MOVE;
+        let words = order.words.min(2);
+        let compared = if pairs { 1 } else { order.key_bits.div_ceil(64) };
+        let kernels = Kernels {
+            inspect: sorter(Sorter::Inspect { words }),
+            count: sorter(Sorter::Count { words }),
+            scatter: sorter(Sorter::Scatter { words }),
+            insert: sorter(Sorter::Insert { words, compared }),
+            count_same: sorter(Sorter::CountSame { words }),
+        };
+        let digits = 1 << options.digit_bits;
+        let (counts, ends) = (vec![0; 2 * digits], vec![null_mut(); digits]);
+        Sorting { order, options, memory, pairs, words, kernels, counts, ends, scratch: None }
+    }
+
+    /// Sorts the rows of a task, and passes on all that are wanted, in one or more pieces.
+    pub fn run(&mut self, task: Task, wanted: &Range<usize>, done: &mut dyn FnMut(usize, Sorted) -> Result<()>) -> Result<()> {
+        let Task { start, rows, is_constant } = task;
+        let words = self.order.words;
+        if !overlap(wanted, start, rows.len() / words) {
+            return Ok(());
+        }
+        if is_constant && !self.pairs {
+            return done(start, Sorted::Rows(rows));
+        }
+        if !is_constant && rows.len() > TOO_LARGE * self.options.part_size {
+            let (mut all, parts) = split(&[rows], self.order, self.options, self.memory, 1, &Cancel::new())?;
+            // Unless they can't be told apart by the words that splitters look at.
+            if parts.iter().all(|(size, _)| *size < rows.len()) {
+                return tasks(start, &mut all.numbers, words, parts).try_for_each(|task| self.run(task, wanted, done));
+            }
+        }
+
+        let size = if self.pairs { rows.len() / words * 4 } else { rows.len() };
+        if self.scratch.as_ref().is_none_or(|scratch| scratch.numbers.capacity() < size) {
+            self.scratch = None;
+            self.scratch = Some(Chunk::new(size, self.memory)?);
+        }
+        let mut scratch = self.scratch.take().expect("it was just made");
+        let free = unsafe { std::slice::from_raw_parts_mut(scratch.numbers.as_mut_ptr(), size) };
+        let sorted = if self.pairs {
+            let (pairs, other) = free.split_at_mut(size / 2);
+            let mut state = SortState { output: pairs.as_mut_ptr().cast(), ..NO_SORT_STATE };
+            unsafe { run(Sorter::Refer { words }, rows, words, &mut state) };
+            Sorted::Pairs(if is_constant { pairs } else { self.sort(pairs, other, 0) })
+        } else {
+            Sorted::Rows(self.sort(rows, free, 0))
+        };
+        let result = done(start, sorted);
+        self.scratch = Some(scratch);
+        result
+    }
+
+    /// Sorts rows or pairs by this word and the ones after it. All words before it are the same. The result is in
+    /// one of the two slices.
+    fn sort<'r>(&mut self, rows: &'r mut [i64], other: &'r mut [i64], word: usize) -> &'r mut [i64] {
+        let count = rows.len() / self.words;
+        let is_last = word + 1 == self.order.key_bits.div_ceil(64);
+        // Pairs only have one word at a time, but others are compared as a whole.
+        let compares_all = is_last || !self.pairs;
+        // The last bits of the last word aren't part of the key.
+        let ignored = self.order.key_bits.next_multiple_of(64) - self.order.key_bits;
+        let lowest = if is_last { ignored } else { 0 };
+        let ignored = if self.pairs { lowest } else { ignored };
+        if count <= FEW_ROWS && compares_all {
+            self.insert(rows, ignored, u64::MAX);
+            return rows;
+        }
+
+        let at = if self.pairs { 0 } else { word };
+        let mut found = SortState { ignored: lowest as u64, previous: rows[at] as u64 >> lowest, ..NO_SORT_STATE };
+        self.call(self.kernels.inspect, &rows[at..], &mut found);
+        let (least, largest) = (found.least >> lowest, found.largest >> lowest);
+        if least == largest {
+            return if is_last { rows } else { self.sort_by_next(rows, other, word + 1) };
+        }
+        // Rows where this word is the same could still be out of order.
+        if is_last || found.smaller + found.larger + 1 == count as u64 {
+            if found.smaller == 0 {
+                return rows;
+            }
+            if found.larger == 0 {
+                rows.chunks_exact(self.words).zip(other.rchunks_exact_mut(self.words)).for_each(|(row, to)| to.copy_from_slice(row));
+                return other;
+            }
+        }
+
+        // Starts with the first two digits of the bits that differ. That's often enough to tell most rows apart.
+        let base = least << lowest;
+        let end = lowest + 64 - (largest - least).leading_zeros() as usize;
+        let digit_bits = (count.ilog2() as usize / 2 + 2).min(self.options.digit_bits);
+        let start = lowest.max(end.saturating_sub(2 * digit_bits));
+        let (rows, other) = self.scatter(rows, other, at, base, start..end, digit_bits);
+        if is_last && start == lowest {
+            return rows;
+        }
+        let few_moves = self.insert(rows, ignored, (count * self.options.moves / 100) as u64 + 1);
+        if few_moves && compares_all {
+            return rows;
+        }
+
+        // Sorts those where the bits so far are the same by the ones after them.
+        let same_from = if few_moves { lowest } else { start };
+        // Where the rows start that are still to be moved one by one.
+        let (mut few, mut first) = (0, 0);
+        while first < rows.len() {
+            let output = rows[first + at..].as_mut_ptr().cast();
+            let mut state = SortState { base, shifts: [same_from as u64, 0], output, ..NO_SORT_STATE };
+            let same = self.call(self.kernels.count_same, &rows[first + at..], &mut state) as usize;
+            let next = first + same * self.words;
+            if same > FEW_ROWS || same > 1 && !compares_all {
+                self.insert(&mut rows[few..first], ignored, u64::MAX);
+                let (rows, other) = (&mut rows[first..next], &mut other[first..next]);
+                let in_place = rows.as_ptr();
+                let sorted = if same_from > lowest { self.sort(rows, other, word) } else { self.sort_by_next(rows, other, word + 1) };
+                if sorted.as_ptr() != in_place {
+                    rows.copy_from_slice(other);
+                }
+                few = next;
+            }
+            first = next;
+        }
+        self.insert(&mut rows[few..], ignored, u64::MAX);
+        rows
+    }
+
+    fn sort_by_next<'r>(&mut self, rows: &'r mut [i64], other: &'r mut [i64], word: usize) -> &'r mut [i64] {
+        if self.pairs {
+            rows.chunks_exact_mut(2).for_each(|pair| pair[0] = unsafe { *(pair[1] as *const i64).add(word) });
+        }
+        self.sort(rows, other, word)
+    }
+
+    /// The slice may start at some other word of the first row.
+    fn call(&self, kernel: SortFn, rows: &[i64], state: &mut SortState) -> u64 {
+        unsafe { kernel(rows.as_ptr().cast(), rows.len().div_ceil(self.words), state) }
+    }
+
+    /// Moves rows that are smaller than the ones before them. Returns whether this many moves were enough.
+    fn insert(&self, rows: &mut [i64], ignored: usize, moves: u64) -> bool {
+        let mut state = SortState { ignored: ignored as u64, output: rows.as_mut_ptr().cast(), moves, ..NO_SORT_STATE };
+        self.call(self.kernels.insert, rows, &mut state) == 0
+    }
+
+    /// Sorts rows by some bits of a word, from the last digit to the first. If these are the same, rows stay in
+    /// their order. What counts is the distance to `base`. Returns the slice with the result first.
+    fn scatter<'r>(
+        &mut self,
+        mut from: &'r mut [i64],
+        mut to: &'r mut [i64],
+        word: usize,
+        base: u64,
+        bits: Range<usize>,
+        digit_bits: usize,
+    ) -> (&'r mut [i64], &'r mut [i64]) {
+        let values = 1 << digit_bits;
+        let digits = SortState { base, mask: values as u64 - 1, digit_word: word as u64, ..NO_SORT_STATE };
+        let shifts = [bits.start as u64, (bits.start + digit_bits) as u64];
+        self.counts.fill(0);
+        let mut state = SortState { counts: self.counts.as_mut_ptr(), shifts, ..digits.clone() };
+        self.call(self.kernels.count, &from[word..], &mut state);
+        for (number, shift) in shifts.into_iter().enumerate().take(bits.len().div_ceil(digit_bits)) {
+            let mut end = to.as_mut_ptr().cast::<u64>();
+            for (count, place) in self.counts[number * values..][..values].iter().zip(&mut self.ends) {
+                *place = end;
+                end = unsafe { end.add(*count as usize * self.words) };
+            }
+            let mut state = SortState { ends: self.ends.as_mut_ptr(), shifts: [shift, 0], ..digits.clone() };
+            self.call(self.kernels.scatter, from, &mut state);
+            (from, to) = (to, from);
+        }
+        (from, to)
+    }
+}

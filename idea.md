@@ -6,7 +6,7 @@ However, the main vision is that I would like it to be
 - in Rust
 - with well-structured async for IO (I had issues with DuckDB, described below)
 - doing JIT compilation of queries to raw assembly code for almost all hot path operations - this includes operator routines (expressions, pipelines, inserting into hashtables, merging aggregates of different morsels, basically everything)
-- We focus on ARM64 on Apple Sillicon, as the primary target. So you can treat this machine as the primary optimization target. We will likely want to also support amd64 at some point
+- We focus on ARM64 on Apple Sillicon, as the primary target. So you can treat this machine (Macbook Air M4) as the primary optimization target. We will likely want to also support amd64 at some point
 
 Some extra notes / ideas, which are very loose and may not actually be the way to go:
 - Embrace data parallelism, presumably do multiple loop iterations at once. Both for multiple instructions simultaneously and where possible, simd.

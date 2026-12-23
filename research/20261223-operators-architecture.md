@@ -181,6 +181,10 @@ With several predicates, first run the ones that drop the most rows per unit of 
 - **DuckDB 2.0.1** always returns a 128-bit integer (`HUGEINT`), so the result is right. A plain `+` on 64-bit integers fails with an error instead.
 - **DataFusion 56.0.0** returns a 64-bit integer that silently wraps around to a negative number. So does its plain `+`.
 
+Both do the same with `+` on 32-bit integers.
+
+**Facts: averages.** In DuckDB 2.0.1, `avg` returns a 64-bit float for integers and decimals. In DataFusion 56.0.0, the average of a decimal is a decimal with four more digits after the point. For ClickBench's `UserID`, the sum over our 10 files is about 2.5 * 10^25, which is far too large for 64 bits.
+
 **Facts from papers** (Kuba suggested looking at HyPer's approach to merging):
 
 - HyPer has the same two phases. Each thread pre-aggregates into a small fixed-size table to catch heavy hitters, and flushes it to overflow partitions when it's full. Threads then aggregate one partition at a time, and push its result into the next operator right away. It doesn't rely on optimizer estimates. ([Leis et al. 2014](https://db.in.tum.de/~leis/papers/morsels.pdf), section 4.4)

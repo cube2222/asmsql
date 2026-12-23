@@ -44,10 +44,18 @@ This is about how many benchmark queries can run after each step, from a rough c
 - **`ORDER BY` and `LIMIT`,** together and on their own, also with `OFFSET`. With both, a thread only has to keep the best rows.
 - **Expressions:** arithmetic, `AND`, `OR` and `IN`, in filters, aggregates and keys. So far, there's only one comparison and `sum(column)`.
 - **`min`, `max` and `avg`,** and queries without any aggregates.
-- **Dates and decimals,** as far as files store them as integers.
+- **Dates and decimals.** Decimals can be stored as integers, as DuckDB does, or as [bytes of a fixed length](research/20261223-file-formats.md#dates-and-decimals), as PyArrow does.
 - **A small Parquet writer for the tests.** It creates random valid files, with everything that the format allows but DuckDB and PyArrow don't write. A bug that gave wrong sums was only found by a hand-made page.
+- **More than 94 sums without `GROUP BY`,** which [crash the compiler](#known-limits) today.
 
-**Goals:** the 13 ClickBench queries and TPC-H's Q6 run. The test writer covers all encodings, kinds of pages and nulls that we support. `LIMIT` stops the work below it early.
+**Goals:** the 13 ClickBench queries and TPC-H's Q6 run, the latter on the files from both DuckDB and PyArrow. The test writer covers all encodings, kinds of pages and nulls that we support. `LIMIT` stops the work below it early.
+
+**Choices.** Kuba agreed to these on 2026-12-23. The detailed plan isn't written yet:
+
+- **PyArrow's decimals are included,** although they aren't stored as integers. They need one more decode kernel. Without it, Q6 would only run on DuckDB's file.
+- **`CAST(EventDate AS DATE)` is supported,** for integers that count days since 1970. ClickBench stores its dates like this, and its setup scripts [convert them in a view](research/20261223-file-formats.md#dates-and-decimals). We don't have views, so the cast goes into our version of the queries. 3 of the 13 use this column.
+- **`avg` returns a 64-bit float,** as in DuckDB. The sum stays exact, and is only divided at the end. If it doesn't fit in 64 bits, that's not an error, unlike for `sum`. The sum of ClickBench's `UserID` doesn't, for example. Columns with floats still have to wait.
+- **Arithmetic that overflows is an error,** as in DuckDB. DataFusion silently wraps around. The check is left out where statistics prove that it can't happen, and a row that the filter removes never causes an error.
 
 ### 2. Strings
 
@@ -97,7 +105,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 ### Not in any step yet
 
-Floats and spilling to disk.
+Columns with floats, and spilling to disk.
 
 ## Where to find things
 

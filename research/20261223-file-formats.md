@@ -35,6 +35,15 @@ Differences of 32-bit columns can take more than 32 bits. The format asks writer
 
 Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md#DELTAENC), own files written by DuckDB
 
+### Dates and decimals
+
+- **Dates** are 32-bit integers that count the days since 1970-01-01.
+- **Decimals** are whole numbers with a fixed number of digits after the point, which is in the file's schema. They can be stored as 32 or 64-bit integers, or as bytes, with the most significant one first.
+- **Writers choose differently.** For TPC-H's `DECIMAL(15, 2)`, DuckDB 2.0.1 writes 64-bit integers, and PyArrow 27 writes 7 bytes per value.
+- **ClickBench's `EventDate` isn't marked as a date.** It's an unsigned 16-bit number of days. DuckDB refuses to compare it with a string like `'2013-07-01'`. The benchmark's setup scripts for DuckDB and DataFusion create a view that converts the column.
+
+Sources: [Logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md), `parquet_schema` in DuckDB on our own files, ClickBench's scripts for [DuckDB](https://github.com/ClickHouse/ClickBench/blob/main/duckdb-parquet/create.sql) and [DataFusion](https://github.com/ClickHouse/ClickBench/blob/main/datafusion/create.sql)
+
 ## What real Parquet files look like
 
 We inspected ClickBench partitions 0 and 50 (1M rows each) with DuckDB's `parquet_metadata` and a small page-header parser, and compared them with files written by DuckDB 1.5.6. DuckDB 2.0.1 wrote our integer files with the same encodings.

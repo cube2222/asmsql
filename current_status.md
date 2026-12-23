@@ -37,7 +37,11 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
 
-## Plan: the next step
+## Plan: first, a Snappy experiment
+
+Kuba agreed to try this early, before the compiler slice. It lives in `poc/`, and asks how much faster Snappy can be decompressed on the M4: with Google's C++ version, with a decompressor tuned for short copies, and by working on several independent blocks at once.
+
+## Plan: then, the compiler
 
 Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration. The idea of turning pipelines into lists of loops was tested with an interpreter (`poc/src/loops.rs`), and held up. **The slice itself hasn't been started, so check with Kuba before you begin.**
 
@@ -61,10 +65,9 @@ Not discussed yet:
 
 ## Loose ideas
 
-Kuba likes these, but there's no commitment to build them, and none has been tried:
+Kuba likes these and is happy for us to try them, but there's no commitment to build them, and none has been tried:
 
-- decompressing Snappy in cache-sized pieces, with a decompressor tuned for short copies. This can be a separate experiment in `poc/`, and has the biggest known upside
-- applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to our own kernels, with Snappy as the best candidate
+- applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to other kernels, if it works for Snappy
 - racing compiled variants on real morsels
 - having agents search for the best kernels offline
 - specializing code for a file's statistics

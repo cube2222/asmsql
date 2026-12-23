@@ -102,7 +102,14 @@ The builder method, the encoder, the allocator's operand info, the disassembly a
 
 ### Register allocation
 
-A simple allocator should be enough, given that linear scan gained Umbra only 1%. It has to handle:
+Values come in two kinds, as in the compiler of Kuba's [FNV project](20261223-fast-fnv-lessons.md):
+
+- **Long-lived:** running sums, constants and pointers. Each gets its own register for a whole loop.
+- **Short-lived:** everything else. Each is defined once, gets any free register, and gives it back after its last use.
+
+One pass from top to bottom handles a loop body, because it has no branches apart from skipping the rest of a step. If long-lived values take up too many registers, some have to live in memory.
+
+A simple allocator like this should be enough, given that linear scan gained Umbra only 1%. It has to handle:
 
 - **Two register classes,** general purpose and vector.
 - **Consecutive registers** for multi-register `tbl` and similar instructions.

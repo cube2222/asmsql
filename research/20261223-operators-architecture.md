@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. Nothing here is built or benchmarked yet. Each section keeps **Design** (what we want to do, and why) apart from **Facts** (things with a source or a measurement). Settled decisions live in [clarifications.md](../clarifications.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. Nothing here is built or benchmarked yet. Each section keeps **Design** apart from **Facts** (things with a source or a measurement). Designs here are ideas to try, not decisions, and may well change once we measure them. Settled decisions live in [clarifications.md](../clarifications.md).
 
 ## Workloads
 
@@ -81,7 +81,7 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 **Design.** Each value is a 4-byte length followed by its bytes, so finding row N means walking all lengths before it. Dictionary tricks don't help here. Ideas so far:
 
 - compare length and first bytes before looking at the rest
-- for a rare `LIKE '%x%'`, search the page buffer as one block, then map matches back to rows, rejecting matches that cross a value boundary or touch a length field
+- for a rare `LIKE '%x%'`, search the page buffer as one block. A page without matches is skipped without walking its lengths. Otherwise walk them to map matches to rows, rejecting any match that isn't fully inside one value. Per-value search is better when matches are common or few rows are left to check, so we'd need both
 - keep references into the page buffer instead of copying, and copy only what outlives it, such as new group keys
 
 ### What real files look like
@@ -145,23 +145,24 @@ They can apply at several levels: file, row group, page, dictionary, then row.
 - **Few survive:** compact into dense buffers or row indexes and continue in a new loop. NEON has no compress instruction, so this needs table lookups or a scalar path.
 - **None survive in a batch:** skip decoding the remaining columns.
 
-With several predicates, run the cheap and selective ones first. The best order depends on the data, so it could be adjusted between morsels.
+With several predicates, first run the ones that drop the most rows per unit of cost. Estimates for raw files are often poor, so workers could measure this and reorder between morsels. With a kernel per column, that mostly means calling them in a different order. Only predicates that can't raise errors are safe to reorder: swapping `x <> 0 AND 10 / x > 2` could make a working query fail.
 
 ## Aggregation
 
 **Design.** The right strategy depends on the key, and one hash table design won't cover everything:
 
 - **No key:** accumulators stay in registers, with several per aggregate to break dependency chains.
-- **Few groups or small integer range:** index an array directly.
+- **Small integer range:** use `key - min` as an array index, with no hashing or key comparison. Parquet min/max statistics can give the range up front.
 - **Dictionary-encoded key:** map codes to groups once per row group, as above.
-- **Many groups:** a hash table per thread, partitioned by hash and then merged partition by partition in parallel. Hash, prefetch, then update, in batches.
+- **Many groups:** each thread aggregates into a small, cache-sized table. When it fills up, its partial groups are split into partitions by hash bits. Threads then merge whole partitions, so they never contend for a group. Hash, prefetch, then update, in batches.
+- **Nearly unique keys:** the first table combines almost nothing, so detect this and partition rows directly.
 - **String keys:** store the hash and length inline, so most mismatches never touch the string.
 
 Generated code handles inserting, updating *and* merging, specialized to the key layout and aggregates. Integer sums need a defined overflow behavior.
 
 ## Hash join
 
-**Design.** Build and probe are separate pipelines. The probe runs in stages over a batch: hash, prefetch, compare keys, then fetch the payload. When the build side fits in cache, staging isn't worth it and the probe can stay fused. Whether that is decided at compile time or at runtime is open.
+**Design.** Build and probe are separate pipelines. The probe runs in stages over a batch: hash, prefetch, compare keys, then fetch the payload. When the build side fits in cache, staging isn't worth it and the probe can stay fused. One way to decide is to compile the probe pipeline only after the build finishes, when the table's exact size is known.
 
 A finished build publishes a runtime predicate to the probe-side scan.
 
@@ -196,6 +197,6 @@ Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 - What do Parquet files from Spark, Arrow and pandas look like in terms of encodings, page sizes and nulls?
 - How do we split a large single-page row group between threads?
 - At what selectivity does compacting beat carrying a mask on the M4?
-- At what hash table size does prefetching start to pay off on the M4?
+- At what hash table size do prefetching and a staged probe start to pay off on the M4?
 - How long does generating one column kernel take, and how many distinct ones does a typical query need?
 - What happens when aggregation or join state doesn't fit in memory?

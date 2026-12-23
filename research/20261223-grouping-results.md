@@ -6,7 +6,7 @@ How `GROUP BY` works in the engine, how fast it is, and what we learned while bu
 
 1. **Each thread groups its rows in a hash table of its own,** of up to 1 MB. This is all that happens if there are few groups.
 2. **A full table is emptied into 256 partitions,** chosen by the first 8 bits of the key's hash.
-3. **If few rows shared a group** (at least 70 groups per 100 rows), the thread sends the next rows straight to the partitions, each as a group of its own. After 32 times as many rows, it tries the table again.
+3. **Unless most rows shared a group** (at least 40 groups per 100 rows), the thread sends the next rows straight to the partitions, each as a group of its own. After 32 times as many rows, it tries the table again. If one partition gets more than a third of the rows, it goes back to the table right away, because only one thread can merge that partition later.
 4. **Once all rows are read, each partition is merged by one thread,** the largest first. If a partition has too many groups for the cache, it's first split again, by the next bits of the hash.
 5. **Then `HAVING` runs,** and the groups that are left become rows of the result.
 
@@ -111,6 +111,26 @@ The engine does more than the prototype: it parses SQL, compiles, handles nulls,
 - **Splitting large partitions again.** Merging 20M distinct keys used tables of 4 MB per thread, which don't fit in the cache for all ten threads. Splitting partitions until a table takes at most 512 KB took it from 55 to 44 ms. With 100M distinct keys it matters more: 234 instead of 398 ms.
 - **Using null counts.** Many columns are [declared as nullable but have no nulls](20261223-file-formats.md#how-parquet-stores-values), and the footer says how many there really are. Without any, groups need no null bits and no separate counts. With 100M distinct keys, that took it from 280 to 234 ms, and from 2.9 to 2.0 GB of memory.
 - **Trying the table again.** If a table has distinct keys first and a single one later, a thread that never goes back to its table sends all of the later rows to one partition, which one thread then has to merge. Trying again took such a case from 75 to 43 ms, and merging the largest partition first, with a better estimate of its groups, to about 30 ms.
+
+### When to give up on the table
+
+At first, rows only went straight to the partitions from 70 groups per 100 rows on. The third slice made keys smaller, so tables hold more groups, and queries with two keys got slower. Now it's 40, together with the check for uneven partitions. On Graviton5, with 20M rows and best times in ms, for groups of 8, 16 and about 40 bytes:
+
+| Keys | From 70 on | From 40 on |
+|---|---|---|
+| 1,000 | 3.8 / 5.0 / 7.3 | 3.8 / 4.9 / 7.3 |
+| 20,000 | 7.8 / 9.0 / 28.4 | 7.8 / 9.1 / 18.4 |
+| 45,000 | 9.0 / 23.9 / 19.0 | 9.0 / 14.7 / 18.9 |
+| 80,000 | 21.1 / 14.9 / 19.2 | 11.0 / 14.9 / 19.1 |
+| 2M | 17.4 / 21.2 / 26.5 | 17.5 / 21.3 / 26.5 |
+| All distinct | 35.2 / 39.2 / 48.1 | 35.4 / 39.2 / 48.4 |
+| 10% of the rows in one group | 21.5 / 14.1 / 19.6 | 11.2 / 14.1 / 19.6 |
+| Long tail (Zipf 1, 100M keys) | 29.8 / 36.4 / 44.4 | 20.5 / 31.1 / 38.3 |
+| Half distinct, then a single one | 45.1 / 40.8 / 31.4 | 21.9 / 23.5 / 28.1 |
+| 60% in 3 groups, the others distinct | 23.8 / 27.0 / 33.7 | 27.3 / 29.2 / 40.8 |
+| 60% in 10 groups, the others distinct | 23.5 / 26.9 / 33.7 | 23.1 / 29.2 / 40.2 |
+
+**The last two are the price,** with up to 21% more. Tens of thousands of groups and long tails are common in real data, and a few huge groups among otherwise distinct keys are rare. An even lower threshold of 20 didn't help. The script for this wasn't kept.
 
 ### What didn't help
 

@@ -1,6 +1,6 @@
 # Sorting: results
 
-How `ORDER BY`, `LIMIT` and `OFFSET` work in the engine, how fast they are, and what we learned while building them. They are part of the [third slice](../current_status.md#1-third-slice-sorting-expressions-and-tougher-parquet-tests). Everything here was measured on 2026-12-23 on an AWS Graviton5 (`m9g.2xlarge`, 8 cores), because several agents were using the M4 at the same time. The M4 is still missing.
+How `ORDER BY`, `LIMIT` and `OFFSET` work in the engine, how fast they are, and what we learned while building them. They are part of the [third slice](../current_status.md#the-third-slice). Everything here was measured on 2026-12-23 on an AWS Graviton5 (`m9g.2xlarge`, 8 cores), because several agents were using the M4 at the same time. It got its own benchmark [at the end](#on-the-m4).
 
 ## How it works
 
@@ -123,6 +123,30 @@ TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 
 
 **What DataFusion can do, and we can't yet,** is to leave out values of the other columns in the row groups that are left. When we still read all of them, `LIMIT 10` took 14.8 ms with 8 columns, and 3.3 with only the key.
 
+### On the M4
+
+Measured on 2026-12-24 with nothing else running, best (median) of 9 runs in ms. Sorting all rows is 2.0 to 17.9x faster there, on all 25 queries:
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| Random, 10M different ones | 369 | 748 | 27.3 (28.9) | 13.5x |
+| Sorted already | 76 | 343 | 13.1 (13.2) | 5.8x |
+| Random, all 64 bits | 436 | 705 | 40.6 (42.2) | 10.7x |
+| Three keys | 501 | 1,323 | 34.4 (36.9) | 14.6x |
+| 1,000 clusters of close numbers | 464 | 655 | 53.7 (57.1) | 8.6x |
+| 8 sorted runs | 137 | 277 | 32.7 (33.9) | 4.2x |
+| Random, 8 columns in the result | 878 | 959 | 108.1 (116.5) | 8.1x |
+| Random, only 1% pass a filter | 30 | 26 | 8.6 (8.7) | 3.0x |
+| TPC-H `lineitem`, PyArrow's file | 142 | 258 | 17.2 (17.3) | 8.3x |
+| `LIMIT 10`, random | 11 | 5 | 1.7 (2.1) | 2.9x |
+| `LIMIT 10`, sorted already | 4 | 1 | 0.7 (0.7) | 1.4x |
+| `LIMIT 10 OFFSET 10000` | 32 | 270 | 5.0 (5.1) | 6.4x |
+| `LIMIT 1000000` | 205 | 3,628 | 17.9 (19.3) | 11.5x |
+| `LIMIT 10`, from memory | 1 | 2 | 1.6 (1.6) | 0.6x |
+| 10% of the rows, without an order | 32 | 28 | 8.4 (8.5) | 3.3x |
+
+**The only query that's slower** is the one for the first rows of a table in memory, on both machines. DuckDB's own tables know the smallest and largest values of each part, and ours only those of the whole table.
+
 Source: `cargo bench -p cli -- "sort, "`, and the same with `"top, "` and `"rows, "`
 
 ## What made it faster
@@ -158,6 +182,6 @@ Whether a query fails never depends on which thread is faster:
 
 ## Open questions
 
-- How fast is it on the M4, and which size of parts is best there?
+- Which size of parts is best on the M4?
 - How much would it help to move rows to their parts right after reading them? The splitters would have to be known before most of the rows, which goes wrong if a table is partly sorted.
 - Moving rows takes about a third of the time. Would it help to collect a few of each part, and write them at once without first loading what's there?

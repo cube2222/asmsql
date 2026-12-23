@@ -1,25 +1,28 @@
 # Current status
 
-Last updated: 2026-12-23. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
+Last updated: 2026-12-24. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
 
 ## Where we are
 
-**The first two slices of the engine work.** It takes a SQL query, turns it into ARM64 code, and runs it on all cores over tables in memory, and Parquet files that are local or on S3:
+**The first three slices of the engine work.** It takes a SQL query over one table, turns it into ARM64 code, and runs it on all cores over tables in memory, and Parquet files that are local or on S3:
 
 ```sh
-cargo run --release -- "SELECT k, sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20"
+cargo run --release -- "SELECT k, sum(v * a), count(*) AS n FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20 ORDER BY n DESC LIMIT 10"
 ```
 
-It runs on macOS, and on Linux on ARM64. It's faster than both DuckDB 2.0.1 and DataFusion 56 on all 59 benchmark queries, except for one on Graviton5 that takes equally long. Compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates and true or false, but no strings or floats in columns yet, and no joins. It's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
-| Without groups, 38 queries | 1.2 to 3.3x | 1.0 to 3.8x |
-| With `GROUP BY`, 21 queries | 2.1 to 5.6x | 2.0 to 5.0x |
+| Simple filters and sums, 40 queries | 1.4 to 3.7x | 1.0 to 3.5x |
+| Expressions, 31 queries | 1.5 to 24.0x | 1.8 to 7.0x |
+| `GROUP BY`, 21 queries | 2.0 to 5.6x | 2.2 to 5.0x |
+| Sorting all rows, 22 queries | 3.0 to 17.9x | 2.6 to 11.5x |
+| The best rows, limits, and plain `SELECT`s, 17 queries | 0.6 to 11.5x | 0.9 to 9.0x |
 
-More in the results of the [first slice](research/20261223-first-slice-results.md), the [faster Snappy](research/20261223-snappy-experiments.md), [grouping](research/20261223-grouping-results.md), and [Graviton5](research/20261223-graviton-results.md).
+The exception is the best 10 rows of a [table in memory](research/20261223-sorting-results.md#on-the-m4), where DuckDB takes 1.0 ms and we take 1.6 on the M4, and 1.1 on Graviton5.
 
-**The three [Snappy experiments](#snappy-experiments) are done.** Two of them are in the engine. What comes after that is in [next up](#next-up).
+More in the results of the [first slice](research/20261223-first-slice-results.md), the [faster Snappy](research/20261223-snappy-experiments.md), [grouping](research/20261223-grouping-results.md), [sorting](research/20261223-sorting-results.md), [expressions](research/20261224-expressions-results.md), and [Graviton5](research/20261223-graviton-results.md).
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only string queries, and an interpreter for more complicated lists of loops, such as joins.
 
@@ -27,74 +30,22 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**In progress since 2026-12-23: the third slice.** Several agents work on it at once, which Kuba gave the go-ahead for, and only expressions are missing. Next to it, they also built most of [step 7](#7-files-on-s3), files on S3. Steps 2 to 4 have to wait, because they change the same files and build on each other. [How we work in parallel](#working-in-parallel) has the rules.
+**Next are [strings and floats](#2-strings-and-floats).** The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
 | | ClickBench (43) | TPC-H (22) |
 |---|---|---|
-| Today | 5 | 0 |
-| After the third slice | 13 | 1 |
+| Today, after the third slice | 13 | 1 |
 | After strings and floats | 30 | 2 |
 | After joins | 30 | 6 |
 | After distinct counts, functions and subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
 
-### 1. Third slice: sorting, expressions, and tougher Parquet tests
+### 1. Third slice
 
-- **`ORDER BY` and `LIMIT`,** together and on their own, also with `OFFSET`. With both, a thread only has to keep the best rows.
-- **Expressions:** arithmetic, `AND`, `OR` and `IN`, in filters, aggregates and keys. So far, there's only one comparison and `sum(column)`.
-- **`min`, `max` and `avg`,** and queries without any aggregates.
-- **Dates and decimals.** Decimals can be stored as integers, as DuckDB does, or as [bytes of a fixed length](research/20261223-file-formats.md#dates-and-decimals), as PyArrow does.
-- **A small Parquet writer for the tests.** It creates random valid files, with everything that the format allows but DuckDB and PyArrow don't write. A bug that gave wrong sums was only found by a hand-made page.
-- **More than 94 sums without `GROUP BY`,** which [crash the compiler](#known-limits) today.
-
-**Goals:** the 13 ClickBench queries and TPC-H's Q6 run, the latter on the files from both DuckDB and PyArrow. The test writer covers all encodings, kinds of pages and nulls that we support. `LIMIT` stops the work below it early.
-
-**Tracks.** The base comes first, and then the other two can be built at the same time. The first one doesn't need it, except for decimals:
-
-| Track | What it does |
-|---|---|
-| **Base** (done) | Types, typed expressions in the plan, sorting and limits in the plan, results that aren't only integers. Also `HAVING` without `GROUP BY`, which came for free |
-| **Parquet** (done) | The [random writer for tests](#random-parquet-files), then dates and decimals from both writers |
-| **Expressions** | Arithmetic, `AND`, `OR`, `IN` and so on, `min`, `max` and `avg`, casts, and more than 94 sums |
-| **Rows** (done) | [`ORDER BY`, `LIMIT`, `OFFSET`](#sorting-and-limits), and queries without aggregates |
-
-**Design:**
-
-- **A type says what a number means, and separately, how it's stored.** Generated code still only sees 32 and 64-bit integers. A date is a number of days, and a decimal is its value without the point. Decimals can have up to 18 digits, and columns with more can't be read yet.
-- **Arithmetic means `+`, `-`, `*` and negation.** `5 / 2` will be [2.5](research/20261223-sql-semantics.md), so division comes with [floats](#floats).
-- **A plan is a chain:** scan → filter → aggregate → filter → sort → limit → project. Each part has typed expressions over the columns of the one before.
-- **One pipeline makes the results.** Queries without groups go through the same code as a single group. So `avg`, `HAVING` and expressions over aggregates only exist once.
-- **Rows that are sorted become large unsigned numbers,** first the bits of the keys and then those of the other columns. So the code that sorts doesn't know about types, directions, or where nulls go.
-- **With `ORDER BY` and `LIMIT`,** every thread keeps a small buffer of its best rows, and generated code drops rows that can't make it anymore. Without a limit, all rows are sorted by several threads.
-- **With only `LIMIT`,** threads claim rows from a shared counter once per batch. When it's used up, nothing more is read. This isn't an error, unlike cancelling a query.
-
-#### Sorting and limits
-
-How it works, and all measurements, are in the [sorting results](research/20261223-sorting-results.md). So far, they're only from Graviton5.
-
-- **Sorting all rows is 2.7 to 12x faster** than the better of DuckDB and DataFusion, on all 22 queries of the benchmark.
-- **The first few rows of a file** are 1.7 to 5.9x faster. DataFusion was faster at first. What changed that is to [start with the best row groups](research/20261223-sorting-results.md#the-best-rows) and to skip those that can't matter, which Kuba agreed to on 2026-12-23. Decoding other columns only where they're needed comes with [strings](#strings).
-- **`LIMIT` stops the work below it.** `LIMIT 10` reads 1 of 98 row groups, and with a filter and three threads at most 3.
-- **Whether a query fails never depends on which thread is faster.** The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) are in the results.
-- **There's one memory limit for a query,** which covers groups, rows that are sorted, and the result. It's half of the machine's memory by default, and `sqlasm --query-memory` changes it.
-
-#### Random Parquet files
-
-`cargo test -p runtime random_files` writes 200 random tables, reads them with the engine and with DuckDB, and compares both with the values that were written. If it fails, it prints how the file is built and how to repeat it. For a longer hunt, set `PARQUET_SEED` and `PARQUET_TABLES`.
-
-- **It found three bugs,** all fixed. The engine rejected files that Java's Parquet library can write, crashed on some of its pages with only nulls, and rejected dictionary codes that are wider than necessary. None of them gave wrong results.
-- **About 27,000 tables** were checked after that, without a failure.
-- **We broke the code in 95 places,** and the tests noticed every change that could lead to a wrong result. One of them was the bug that was only found by accident before.
-
-**Choices.** Kuba agreed to these on 2026-12-23:
-
-- **PyArrow's decimals are included,** although they aren't stored as integers. They need one more decode kernel. Without it, Q6 would only run on DuckDB's file.
-- **`CAST(EventDate AS DATE)` is supported,** for integers that count days since 1970. ClickBench stores its dates like this, and its setup scripts [convert them in a view](research/20261223-file-formats.md#dates-and-decimals). We don't have views, so the cast goes into our version of the queries. 3 of the 13 use this column.
-- **`avg` returns a 64-bit float,** as in DuckDB. The sum stays exact, and is only divided at the end. If it doesn't fit in 64 bits, that's not an error, unlike for `sum`. The sum of ClickBench's `UserID` doesn't, for example. Columns with floats still have to wait.
-- **Arithmetic that overflows is an error,** as in DuckDB. DataFusion silently wraps around. The check is left out where statistics prove that it can't happen, and a row that the filter removes never causes an error.
+[Done](#the-third-slice) on 2026-12-24.
 
 ### 2. Strings and floats
 
@@ -108,7 +59,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **Goals:** 30 ClickBench queries run. The two string queries of the [prototype](research/20261223-prototype-results.md#against-duckdb-and-datafusion) are within 10% of it. Also measured on strings that aren't from ClickBench, and with nulls.
 
-**Design.** Kuba agreed to this on 2026-12-23. Building it starts once the third slice is merged. The reasons are in the [operators note](research/20261223-operators-architecture.md#strings):
+**Design.** Kuba agreed to this on 2026-12-23. The reasons are in the [operators note](research/20261223-operators-architecture.md#strings):
 
 - **A string takes 16 bytes,** with the same layout as in DuckDB and DataFusion: the length, and then either the whole string if it has at most 12 bytes, or its first 4 bytes and an address. The address points right into the page or dictionary, so nothing is copied while filtering. Pages stay in memory until their batch is done.
 - **Functions of a single string column run while that column is read,** such as `LIKE`, `= 'x'`, the length, and the hash for `GROUP BY`. If the page has a dictionary, they can run once per entry instead of once per row. The rest of the query then only sees numbers.
@@ -202,6 +153,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
 | The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
+| The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |
@@ -231,9 +183,11 @@ crates/backend/             ARM64 instructions → machine code. Knows nothing a
 
 crates/compiler/            SQL → functions for the backend
   src/front_end/mod.rs        SQL → plan. Rejects everything that isn't supported
-  src/front_end/expression.rs   expressions: names, types, constants, aggregates
-  src/plan.rs                 plans, schemas, types, typed expressions, conditions
+  src/front_end/expression.rs   expressions: names, constants, aggregates
+  src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
+  src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
   src/build/mod.rs            plan → pipelines
+  src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
   src/build/steps.rs            the steps of a loop, from expressions
   src/build/states.rs           what is kept for each group, and how it's laid out in memory
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups
@@ -243,6 +197,7 @@ crates/compiler/            SQL → functions for the backend
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
   src/generate/batch.rs         loops over batches, with SIMD
+  src/generate/lanes.rs         calculations on four rows at once, for these loops
   src/generate/rows.rs          loops over single rows and groups, including hash table lookups
   src/generate/pack.rs          the steps of both that pack rows for sorting, and unpack them
   src/hash.rs                 the hash function that both of these have to match
@@ -292,6 +247,8 @@ local/                      data and tools, not checked in
 - **On Linux, getting memory from the system is slow.** It took half of the time of a `GROUP BY` with many groups, until we changed two settings of its allocator. ([Details](research/20261223-graviton-results.md#getting-memory-took-half-of-the-time-for-grouping))
 - **`GROUP BY` with many groups is our biggest lead,** at about 5x over both engines, and up to 5.6x on the M4. No strategy wins everywhere, but choosing at runtime works. ([Details](research/20261223-grouping-results.md#what-made-it-faster))
 - **Branches that the CPU can't predict cost more than extra instructions,** also in the Rust code around kernels, and memory that doesn't fit in the cache costs more than extra copies.
+- **Knowing how large values can be helps everywhere.** It makes calculations and groups narrower, removes checks, and lets a whole row fit into one or two numbers for sorting. The risk is that a wrong bound gives wrong results, so the tests check them. ([Details](research/20261224-expressions-results.md#overflow-costs-little-and-often-nothing))
+- **Not reading beats reading fast.** Starting with the row groups that can have the best rows made some `LIMIT` queries [7 times faster](research/20261223-sorting-results.md#the-best-rows-and-limits).
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
 
@@ -366,12 +323,11 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 
 - **Rust reads the headers of runs** in dictionary codes and definition levels, and fills in repeated values. Kernels handle the bit-packed parts. So generated code doesn't touch every value yet. In columns with many short runs, this took [almost half of the CPU time](research/20261223-snappy-experiments.md#results), and still takes a good part of it.
 - **Some planned parts of the backend are missing,** because nothing needs them: calls, parallel moves and a peephole pass. Instructions that need consecutive registers use a few fixed ones instead.
-- **Generated code can only fail in one way,** if the sum of a group doesn't fit in 64 bits.
+- **Generated code can only fail in one way,** if a number doesn't fit: the sum of a group, or since the third slice, the result of a calculation.
 
 ### Known limits
 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
-- **At most 94 sums without `GROUP BY`.** With more, the compiler panics, because their registers don't fit into the stack frame. One ClickBench query has 90.
 - **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, and columns that use the encodings `DELTA_BYTE_ARRAY` or `BYTE_STREAM_SPLIT`. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
@@ -484,6 +440,66 @@ Kuba agreed to all of these:
 - **Tables in memory get statistics too:** the smallest and largest value of each column, computed when the table is created. Without them, sums over these tables would always take 128 bits.
 - **`ORDER BY` with `LIMIT` waits for a third slice,** although most ClickBench queries with `GROUP BY` need it.
 
+## The third slice
+
+**Done** on 2026-12-24. It adds sorting, limits, expressions, dates and decimals, and tougher tests for Parquet files. Kuba agreed to the plan and gave the go-ahead. Several agents [built it in parallel](#working-in-parallel), next to files on S3.
+
+### What it added
+
+- **`ORDER BY`, `LIMIT` and `OFFSET`,** and queries without aggregates.
+- **Expressions everywhere:** `+`, `-`, `*`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `IS NULL` and casts, in filters, aggregates, keys and results.
+- **`min`, `max`, `avg` and `count(x)`,** and hundreds of aggregates in one query.
+- **Dates and decimals,** also those that PyArrow stores as [bytes of a fixed length](research/20261223-file-formats.md#dates-and-decimals).
+- **A writer for [random Parquet files](#random-parquet-files)** in the tests.
+
+### Design
+
+- **A type says what a number means, and separately, how it's stored.** Generated code still only sees 32 and 64-bit integers. A date is a number of days, and a decimal is its value without the point. Decimals can have up to 18 digits, and columns with more can't be read yet.
+- **A plan is a chain:** scan → filter → aggregate → filter → sort → limit → project. Each part has typed expressions over the columns of the one before.
+- **One pipeline makes the results.** Queries without groups go through the same code as a single group. So `avg`, `HAVING` and expressions over aggregates only exist once.
+- **Every value has bounds,** from statistics, filters, and the calculations before it. They decide whether a calculation takes 32 or 64 bits, whether it needs a check, and how many bits a value gets when it's sorted. So a mistake there gives wrong results.
+
+### Expressions
+
+How they work, and all measurements, are in the [expressions results](research/20261224-expressions-results.md).
+
+- **It's 1.5 to 24.0x faster** than the better of DuckDB and DataFusion on the M4, and 1.8 to 7.0x on Graviton5, on all 31 queries of the benchmark.
+- **Checking for overflow costs little,** because the CPU remembers whether any number was cut off. If the statistics prove that everything fits, there's no check at all.
+- **A row that another condition rules out never causes an error,** no matter in which order the conditions are written.
+
+### Sorting and limits
+
+How it works, and all measurements, are in the [sorting results](research/20261223-sorting-results.md).
+
+- **Sorting all rows is 3.0 to 17.9x faster** than the better of DuckDB and DataFusion on the M4, and 2.6 to 11.5x on Graviton5, on all 22 queries of the benchmark.
+- **The first few rows of a file** are 1.7 to 5.9x faster. DataFusion was faster at first. What changed that is to [start with the best row groups](research/20261223-sorting-results.md#the-best-rows) and to skip those that can't matter, which Kuba agreed to on 2026-12-23. Decoding other columns only where they're needed comes with [strings](#strings).
+- **`LIMIT` stops the work below it.** `LIMIT 10` reads 1 of 98 row groups, and with a filter and three threads at most 3.
+- **Whether a query fails never depends on which thread is faster.** The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) are in the results.
+- **There's one memory limit for a query,** which covers groups, rows that are sorted, and the result. It's half of the machine's memory by default, and `sqlasm --query-memory` changes it.
+
+### Random Parquet files
+
+`cargo test -p runtime random_files` writes 200 random tables, reads them with the engine and with DuckDB, and compares both with the values that were written. If it fails, it prints how the file is built and how to repeat it. For a longer hunt, set `PARQUET_SEED` and `PARQUET_TABLES`.
+
+- **It found three bugs,** all fixed. The engine rejected files that Java's Parquet library can write, crashed on some of its pages with only nulls, and rejected dictionary codes that are wider than necessary. None of them gave wrong results.
+- **About 27,000 tables** were checked after that, without a failure.
+- **We broke the code in 95 places,** and the tests noticed every change that could lead to a wrong result. One of them was the bug that was only found by accident before.
+
+### Goals
+
+- **The 13 ClickBench queries and TPC-H's Q6 run:** done, with the same results as DuckDB, and Q6 on files from both writers. ClickBench's dates are cast with `CAST("EventDate" AS DATE)`.
+- **The test writer covers all encodings, kinds of pages and nulls that we support:** done.
+- **`LIMIT` stops the work below it early:** done.
+
+### Choices
+
+Kuba agreed to these on 2026-12-23:
+
+- **PyArrow's decimals are included,** although they aren't stored as integers. They need one more decode kernel. Without it, Q6 would only run on DuckDB's file.
+- **`CAST(EventDate AS DATE)` is supported,** for integers that count days since 1970. ClickBench stores its dates like this, and its setup scripts [convert them in a view](research/20261223-file-formats.md#dates-and-decimals). We don't have views, so the cast goes into our version of the queries. 3 of the 13 use this column.
+- **`avg` returns a 64-bit float,** as in DuckDB. The sum stays exact, and is only divided at the end. If it doesn't fit in 64 bits, that's not an error, unlike for `sum`. The sum of ClickBench's `UserID` doesn't, for example. Columns with floats still have to wait.
+- **Arithmetic that overflows is an error,** as in DuckDB. DataFusion silently wraps around. The check is left out where statistics prove that it can't happen, and a row that the filter removes never causes an error.
+
 ## Loose ideas
 
 Kuba likes these and is happy for us to try them, but there's no commitment to build them, and hardly any has been tried:
@@ -521,7 +537,7 @@ Beyond what's in `clarifications.md`:
 cargo test                       # takes seconds; run it after every change
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name
-cargo bench -p cli -- all        # everything, several minutes
+cargo bench -p cli -- all        # everything, about 11 minutes
 
 # Files on S3, from a machine in the same region as the bucket. Takes several minutes.
 S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
@@ -547,7 +563,8 @@ While several agents work at once (Kuba, 2026-12-23):
 - **Agents use the same model as the main session,** Opus 5.6 with `xhigh` effort.
 - **Benchmarks only run on the Graviton machine, one at a time.** `local/aws/run.sh cargo bench -p cli -- tpch` waits for `local/benchmark.lock`, copies the workspace there, and runs the command. It also starts the machine if it's paused. After an hour without use, the machine stops by itself. The M4 is still the primary target, so it gets a full benchmark once the agents are done.
 - **Each agent has its own copy of the repository,** made with `local/add_workspace.sh <name>`. It's a `jj` workspace in `local/workspaces/`, with links to the shared data and tools.
-- **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`.
+- **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`. Changes can merge without a conflict and still not fit together: one track narrowed the bounds of values, and another one relied on the old ones. So after each merge, look for what one side assumes and the other one changes, and test both together.
+- **Tracks shouldn't change the same files.** Expressions and rows overlapped in 20 of them, and moving one on top of the other was a good part of the work. A smaller base with more of the shared parts would have helped.
 - **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.
 
 ### Other notes
@@ -561,7 +578,7 @@ While several agents work at once (Kuba, 2026-12-23):
 **Things that cost time before:**
 
 - Short queries need a warm-up of about 0.1 s before measuring, and the same one for all engines. Without it, the CPU isn't at full speed yet, and a query of 1.4 ms looked like 2.7 ms.
-- On Linux, how a file got into the page cache matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory. Dropping the file from the cache (`posix_fadvise` with `DONTNEED`) and reading it again from start to end fixed it. Do this for all files before a full benchmark, and compare versions in turns, not with older numbers.
+- On Linux, how a file got into the page cache matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory. Dropping the file from the cache (`posix_fadvise` with `DONTNEED`) and reading it again from start to end fixed it. Do this for all files before a full benchmark. Other queries got up to 17% slower after that, with the same code, so always compare versions in turns, and never with older numbers.
 - The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that the query that's repeated at the end takes about as long as at the start.
 - DuckDB 2.0 changes its CLI output when it detects an AI agent. Pass `-no-agent`.
 - No PDF tools are installed, and the Read tool can't open PDFs without them. Text can be extracted with a few lines of Swift using PDFKit (`PDFDocument(url:)`, then `page(at:)?.string`).

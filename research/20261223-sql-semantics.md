@@ -28,6 +28,11 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 | The same in `HAVING` | Alias | Column | Column |
 | Sorting `-0.0` and `0.0` | Equal | `-0.0` first | Equal |
 | `ORDER BY -1` | Error | Ignored | Error |
+| A calculation overflows in a row that another condition rules out | Sometimes an error | Wraps around | Never an error |
+| `sum(x + 5)` | Exact in some cases | 64 bits | Exact |
+| A date plus a `BIGINT`, or a date as a number | Not supported | Works | Works |
+| `sum` of true and false | Counts what's true | Not supported | Counts what's true |
+| Comparing true or false with a number, `WHERE` with a number | Works | Not supported | Not supported |
 | `LIMIT 1.7`, `LIMIT '1'` | Works | Error | Error |
 | `ORDER BY ALL`, results with two columns of the same name | Works | Error | Works |
 
@@ -46,6 +51,9 @@ Why we chose what we did, where it isn't obvious:
   - Sums are the same in any order, so they can be split between SIMD lanes and threads. Float sums can't without changing the result slightly.
   - Multiplying large 64-bit integers is slower, because NEON has no instruction for it, and overflow has to be checked if statistics don't rule it out.
 - **Aliases in `ORDER BY` and `HAVING`.** If the name is all there is, both engines sort by the alias, so it shouldn't mean something else in `ORDER BY x + 1`. `HAVING` runs before there's a result, like `GROUP BY`, where both engines pick the column. (Claude)
+- **Rows that another condition rules out** never fail, because the result shouldn't depend on the order in which conditions happen to run. (Claude)
+- **In a comparison, constants move to the other side,** so `x + 1 < 5` becomes `x < 4` and can't overflow. DuckDB does this in some cases, and we always do. (Claude)
+- **Dates and numbers** mix where the meaning is clear, which is counting days. True and false can't be compared with numbers, as that's probably a mistake. (Claude)
 - **`ORDER BY -1`** is probably a mistake, as there's no such position. (Claude)
 - **Casting numbers to dates** and **unlabelled text** are there because real files need them, and Kuba agreed to both.
 

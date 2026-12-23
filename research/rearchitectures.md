@@ -4,4 +4,4 @@ A history of major changes to how the codebase is organized, such as its layout 
 
 Newest first. Each entry has a date and one or two sentences on what changed and why:
 
-- *YYYY-MM-DD: placeholder, there are no entries yet*
+- **2026-12-23:** What a value means is now separate from how it's stored, plans are a chain of operators with typed expressions, and queries with and without groups make their results in the same pipeline. Before, everything was an integer column, and each kind of query had its own way to the result, so every new type or expression would have been built twice.

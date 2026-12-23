@@ -22,7 +22,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Account {
     pub options: S3Options,
     context: Context,
-    current: Mutex<Option<Credential>>,
+    /// What was found when it was needed for the first time, or when the previous ones ran out. The inner
+    /// `None` means that there are no credentials.
+    current: Mutex<Option<Option<Credential>>>,
 }
 
 impl Account {
@@ -54,14 +56,19 @@ impl Account {
         if !self.options.sign {
             return Ok(false);
         }
-        let mut current = self.current.lock().await;
-        if !current.as_ref().is_some_and(|credential| credential.is_valid()) {
-            *current = self.provider().await?.provide_credential(&self.context).await?;
-        }
-        let credential = current.clone();
-        drop(current);
+        let credential = self.credential().await?;
         RequestSigner::new("s3", region).sign_request(&self.context, request, credential.as_ref(), None).await?;
         Ok(credential.is_some())
+    }
+
+    async fn credential(&self) -> Result<Option<Credential>> {
+        let mut current = self.current.lock().await;
+        if let Some(found) = &*current
+            && found.as_ref().is_none_or(|credential| credential.is_valid())
+        {
+            return Ok(found.clone());
+        }
+        Ok(current.insert(self.provider().await?.provide_credential(&self.context).await?).clone())
     }
 
     async fn provider(&self) -> Result<DefaultCredentialProvider> {

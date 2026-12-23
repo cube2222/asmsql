@@ -1,4 +1,4 @@
-//! Settings of the system's memory allocator.
+//! Settings for the whole process.
 
 /// Makes the system's allocator take memory in large regions, and as a result, also keep what's freed.
 /// This is for programs to call when they start, because it affects everything in the process.
@@ -12,5 +12,20 @@ pub fn use_large_regions() {
     // The second one is from which size on buffers are separate.
     for (setting, value) in [(libc::M_TOP_PAD, 64 << 20), (libc::M_MMAP_THRESHOLD, i32::MAX)] {
         assert_eq!(unsafe { libc::mallopt(setting, value) }, 1);
+    }
+}
+
+/// Allows this process to have as many open files and connections as the system lets it. By default,
+/// that's often only 256 or 1024, which is too few for tables that consist of many files. This is also
+/// for programs to call when they start.
+pub fn allow_many_files() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    // macOS says that there's no upper limit, but may not accept that. It always allows 10240.
+    for files in [limit.rlim_max, limit.rlim_max.min(10240)] {
+        let more = libc::rlimit { rlim_cur: files, ..limit };
+        if files > limit.rlim_cur && unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &more) } == 0 {
+            break;
+        }
     }
 }

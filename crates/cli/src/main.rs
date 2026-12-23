@@ -4,7 +4,7 @@
 //! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
 //! ```
 
-use runtime::{Engine, Options, QueryResult, use_large_regions};
+use runtime::{Engine, Options, QueryResult, allow_many_files, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
@@ -19,6 +19,7 @@ Groups, sorting and the result may take half of the machine's memory, unless the
 
 fn main() -> ExitCode {
     use_large_regions();
+    allow_many_files();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
     let mut options = Options::default();

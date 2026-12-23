@@ -1,11 +1,11 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
-mod allocator;
 mod groups;
 mod kernels;
 mod limit;
 mod memory;
 mod parquet;
+mod process;
 mod result;
 mod rows;
 mod s3;
@@ -16,12 +16,12 @@ mod sort;
 mod storage;
 mod totals;
 
-pub use allocator::use_large_regions;
 pub use compiler::{Column, ColumnType, Schema, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use kernels::Compiled;
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
+pub use process::{allow_many_files, use_large_regions};
 pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;

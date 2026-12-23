@@ -60,3 +60,16 @@ fn errors() {
     }
     assert_eq!(sqlasm(&[]).status.code(), Some(2));
 }
+
+#[test]
+fn more_files_than_allowed_by_default() {
+    let directory = std::env::temp_dir().join(format!("cli-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = data("tpch/orders_duckdb.parquet");
+    (0..300).for_each(|i| std::os::unix::fs::symlink(&file, directory.join(format!("{i}.parquet"))).unwrap());
+    let sql = format!("SELECT count(*) FROM '{}/*.parquet'", directory.display());
+    let shell = format!("ulimit -Sn 256; '{}' \"{sql}\"", env!("CARGO_BIN_EXE_sqlasm"));
+    let output = Command::new("sh").args(["-c", &shell]).output().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "count(*)\n450000000\n");
+}

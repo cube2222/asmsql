@@ -235,7 +235,7 @@ impl RowGroup {
     }
 
     /// The pages of a column, given the bytes in its range.
-    pub fn pages<'a>(&self, leaf: usize, data: &'a [u8]) -> Result<Vec<Page<'a>>> {
+    pub fn pages<'a>(&self, leaf: usize, optional: bool, data: &'a [u8]) -> Result<Vec<Page<'a>>> {
         let snappy = match self.chunks[leaf].codec {
             0 => false,
             1 => true,
@@ -244,7 +244,7 @@ impl RowGroup {
         let mut reader = Reader::new(data);
         let mut pages = vec![];
         while !reader.is_empty() {
-            pages.extend(Page::parse(&mut reader, snappy)?);
+            pages.extend(Page::parse(&mut reader, optional, snappy)?);
         }
         Ok(pages)
     }
@@ -309,7 +309,7 @@ impl PageBody {
 
 impl<'a> Page<'a> {
     /// Reads the next page. Returns `None` for kinds that readers may ignore.
-    fn parse(reader: &mut Reader<'a>, snappy: bool) -> Result<Option<Self>> {
+    fn parse(reader: &mut Reader<'a>, optional: bool, snappy: bool) -> Result<Option<Self>> {
         let (mut kind, mut uncompressed_len, mut len) = (0, 0, 0);
         let mut body = PageBody::default();
         let mut field = Field::default();
@@ -325,7 +325,8 @@ impl<'a> Page<'a> {
         let data = reader.bytes(len);
         let values = body.values as usize;
         Ok(Some(match kind {
-            0 if body.level_encoding != 3 => {
+            // Required columns have no levels, but parquet-java still says that they have this encoding.
+            0 if optional && body.level_encoding != 3 => {
                 return Err(Error::File("the old encoding of definition levels is not supported".into()));
             }
             0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, snappy, uncompressed_len },
@@ -351,5 +352,21 @@ fn encoding(number: i64) -> Result<Encoding> {
         2 | 8 => Ok(Encoding::Dictionary),
         5 => Ok(Encoding::Delta),
         other => Err(Error::File(format!("encoding {other} is not supported for integers"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A v1 page of parquet-java with the number 7. Its levels have the old encoding, if there are any.
+    #[test]
+    fn required_columns_have_no_levels() {
+        // The type of page, its length twice, and then the values, the encoding, and the encoding of both
+        // kinds of levels.
+        let page = [0x15, 0, 0x15, 8, 0x15, 8, 0x2c, 0x15, 2, 0x15, 0, 0x15, 8, 0x15, 8, 0, 0, 7, 0, 0, 0];
+        let read = |optional| Page::parse(&mut Reader::new(&page), optional, false);
+        assert_eq!(read(false).unwrap().unwrap().data, [7, 0, 0, 0]);
+        assert!(read(true).is_err());
     }
 }

@@ -135,7 +135,7 @@ impl ParquetTable {
         for ((column, bytes), buffers) in columns.iter().zip(&data.ranges).zip(buffers) {
             let column = &self.columns[column.number];
             let in_file = &column.files[morsel.file];
-            let pages = row_group.pages(in_file.leaf, bytes)?;
+            let pages = row_group.pages(in_file.leaf, in_file.optional, bytes)?;
             readers.push(ColumnReader::new(column.ty.stored(), in_file.optional, pages, buffers));
         }
         let mut batch = Vec::with_capacity(readers.len());

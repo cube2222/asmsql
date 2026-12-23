@@ -20,8 +20,8 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 | `CAST(15901 AS DATE)` | Not supported | `2013-07-15` | `2013-07-15` |
 | Byte columns without a label | `BLOB`. `LIKE` fails | Binary. `LIKE` works | Text |
 | `5 / 2` | 2.5 | 2 | 2.5, once we have floats |
-| `1 / 0` with integers or decimals | Infinity | Error | Open |
-| Type of a decimal divided by a decimal | 64-bit float | Decimal with six digits after the point | Open |
+| `1 / 0` with integers or decimals | Infinity | Error | Infinity |
+| Type of a decimal divided by a decimal | 64-bit float | Decimal with six digits after the point | 64-bit float |
 | `5 // 2` | 2 | Not supported | 2 |
 | `1 // 0` | Error | Not supported | Error |
 
@@ -31,6 +31,7 @@ Why we chose what we did, where it isn't obvious:
 - **Errors instead of wrong numbers.** Kuba agreed to this for sums and arithmetic.
 - **`avg` as a float,** also for decimals. An average usually has no exact decimal form, so both ways have to round, and a float keeps about 16 digits wherever the point is. Four more digits also wouldn't fit into our decimals, because a `DECIMAL(15, 2)` would then need 19. The downsides are that it looks less tidy, and that comparing it for equality is risky. The sum stays exact until the end. Kuba agreed to this, also after hearing that DataFusion returns a decimal.
 - **A date plus months stays a date,** because nothing in the result needs a time of day. (Claude)
+- **Division always returns a float,** for the same reasons as `avg`: `1 / 3` has no exact decimal form. That's also why `1 / 0` is infinity, which decimals couldn't represent. Kuba agreed to this. The downside is that dividing by zero by mistake doesn't fail.
 - **`5 / 2` is 2.5,** because silently losing the `.5` surprises people. Kuba agreed to this. Whole numbers get their own operator, `//`, as in DuckDB, where `-7 // 2` is -3. In DuckDB, `7.5 // 2` is 3.75.
 - **`1.5` is a decimal,** so it stays exact, and filters such as `l_discount BETWEEN 0.05 AND 0.07` include the right rows. Kuba asked whether this is slower than a float, and agreed after this reasoning, which we haven't measured yet:
   - Our decimals take 32 or 64 bits, so calculating with them is integer arithmetic. DataFusion's take 128 bits.

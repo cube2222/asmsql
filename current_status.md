@@ -113,7 +113,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 #### Floats
 
 - **Columns with 32 and 64-bit floats,** in filters, calculations, aggregates, as keys, and for sorting.
-- **Division,** where [`5 / 2` is 2.5](research/20261223-sql-semantics.md), and `//` for whole numbers, where `5 // 2` is 2.
+- **Division,** which always returns a float. [`5 / 2` is 2.5](research/20261223-sql-semantics.md), and `1 / 0` is infinity. For whole numbers, there's `//`, where `5 // 2` is 2 and `1 // 0` is an error.
 - **Parquet's encodings for them:** plain, dictionary, and [`BYTE_STREAM_SPLIT`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet).
 - **The unusual values:** `NaN`, infinity, and 0 and -0, which are equal but have different bits. They matter for grouping, sorting, `min` and `max`, and for skipping row groups, because statistics may not mention `NaN`.
 - **Sums depend on the order of the values,** so the last digits can differ between runs. We accept that, as [other engines do](research/20261223-sql-semantics.md). (Kuba)
@@ -170,8 +170,10 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 ### 8. Spilling to disk
 
 - **Groups, sorts and joins that don't fit in memory** move to disk, and the query still succeeds. So far, a query that needs more memory than its limit fails.
+- **It's behind a flag, and off by default.** (Kuba, 2026-12-23) Spilling makes a query much slower, machines can have a lot of memory these days, and needing more should be rare. Without the flag, the query fails, and the error mentions the flag and the limit.
+- **Queries that fit in memory run the same code as before.** Whether to spill is only decided when the limit is reached.
 
-**Goals:** queries that need several times the memory limit work, and get slower gradually, not suddenly. Queries that fit in memory don't get slower. Kuba put this last on 2026-12-23.
+**Goals:** with the flag, queries that need several times the memory limit work, and get slower gradually, not suddenly. Queries that fit in memory don't get slower at all. Kuba put this last on 2026-12-23. How [other engines](research/20261223-execution-and-io.md#when-memory-runs-out-other-engines) do it is in the notes.
 
 ## Where to find things
 

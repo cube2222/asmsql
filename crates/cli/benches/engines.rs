@@ -97,6 +97,30 @@ fn synthetic(writer: &str) -> PathBuf {
     output
 }
 
+/// Columns to sort by, whose values are spread in different ways. `n` is a random number between 0 and 1.
+const SPREADS: [(&str, &str); 8] = [
+    ("exponential", "-ln(1 - n) * 1000000000"),
+    ("heavy_tail", "1000 / pow(1 - n, 1.5)"),
+    ("clusters", "hash(i, 1) % 1000 * 1000000000000 + hash(i) % 4096"),
+    ("nearly_sorted", "i * 100 + hash(i) % 1000000"),
+    ("sorted_runs", "i % 2500000 * 8 + i // 2500000"),
+    ("duplicates", "hash(i) % 5000 * 1000000007"),
+    ("two_scales", "hash(i) % 1000000 * (CASE WHEN hash(i, 1) % 100 = 0 THEN 1000000000 ELSE 1 END)"),
+    ("full_range", "hash(i)::HUGEINT - 9223372036854775808"),
+];
+
+/// Writes these columns to a file, unless it exists.
+fn spreads() -> PathBuf {
+    let output = data().join("bench/spreads.parquet");
+    if !output.exists() {
+        let columns: Vec<String> = SPREADS.iter().map(|(name, sql)| format!("({sql})::BIGINT AS {name}")).collect();
+        let from = "(SELECT i, (hash(i, 7) >> 11) / 9007199254740992 AS n FROM range(20000000) t(i))";
+        let select = format!("SELECT (hash(i, 3) % 1000000)::INTEGER AS a, {} FROM {from}", columns.join(", "));
+        duckdb(None, &format!("COPY ({select}) TO '{}' (FORMAT parquet, PARQUET_VERSION v2);\n", output.display()));
+    }
+    output
+}
+
 fn queries() -> Vec<Query> {
     let query = |name: String, sql: &str, source| Query { name, sql: sql.into(), source };
     let filter = "SELECT sum(v), count(*) FROM {} WHERE a < 500000";
@@ -166,6 +190,9 @@ fn sorting_queries(queries: &mut Vec<Query>) {
         ("1% pass", "SELECT random, wide FROM {} WHERE a < 10000 ORDER BY random"),
     ] {
         add(&format!("sort, {name}"), sql, kinds());
+    }
+    for (spread, _) in SPREADS {
+        add(&format!("sort, {spread}"), &format!("SELECT {spread}, a FROM {{}} ORDER BY {spread}"), Source::Files(spreads()));
     }
     for writer in ["duckdb", "pyarrow"] {
         let sql = "SELECT l_orderkey, l_partkey, l_suppkey, l_linenumber FROM {} ORDER BY l_partkey, l_orderkey";

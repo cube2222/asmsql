@@ -14,9 +14,9 @@ pub enum Sorter {
     /// Finds the part that each row belongs to, and counts the rows of each. There are `1 << levels` parts,
     /// and `compared` words in each splitter, one or two. This searches the splitters step by step.
     Assign { words: usize, compared: usize, levels: usize },
-    /// The same if splitters have one word and are spread rather evenly. This looks at the first bits of a row,
-    /// which leave at most `splitters` of them to compare with.
-    AssignDirectly { words: usize, splitters: usize },
+    /// The same if splitters have one word and are spread rather evenly, or on a logarithmic scale. This looks at
+    /// the first bits of a row, which leave at most `splitters` of them to compare with.
+    AssignDirectly { words: usize, splitters: usize, logarithmic: bool },
     /// Moves rows to the parts that were found.
     Distribute { words: usize },
     /// Finds the smallest and largest first word, and whether the rows are in order already.
@@ -30,6 +30,8 @@ pub enum Sorter {
     /// Moves rows that are smaller than the ones before them. It's only fast if that's rare. Returns 0, or 1 if
     /// there was more to move than allowed. Then the rows are in some other order.
     Insert { words: usize, compared: usize },
+    /// Returns how many rows at the start have the same bits from the shift on.
+    CountSame { words: usize },
 }
 
 /// What the kernels work with. Each one only uses some of it.
@@ -42,7 +44,8 @@ pub struct SortState {
     /// position 1. For `AssignDirectly`, this has the largest row before each splitter, in order. They start after
     /// as many unused numbers as there are parts, and the largest possible number comes last.
     pub splitters: *const u64,
-    /// For each range of rows, the number of its first part, plus how many parts there are.
+    /// For each range of rows, the number of its first part, plus how many parts there are. The number of a
+    /// range is the distance to `base`, shifted. If the scale is logarithmic, it's as [`float_bits`] says.
     pub ranges: *const u16,
     /// The part of each row, plus how many parts there are.
     pub parts: *mut u16,
@@ -72,6 +75,12 @@ pub struct SortState {
     pub mask: u64,
     /// How far rows can be moved in total.
     pub moves: u64,
+}
+
+/// A number that grows with the logarithm of a distance, but isn't exact. Doesn't matter for distances of 63 bits
+/// and more, as long as they all get the same.
+pub fn float_bits(distance: u64) -> u64 {
+    (distance.min(i64::MAX as u64) as f64).to_bits()
 }
 
 /// Takes rows, how many there are, and what it needs.
@@ -130,7 +139,8 @@ impl Sorter {
     pub fn generate(self) -> Function {
         match self {
             Sorter::Assign { words, compared, levels } => assign(words, compared, levels),
-            Sorter::AssignDirectly { words, splitters } => assign_directly(words, splitters),
+            Sorter::AssignDirectly { words, splitters, logarithmic } => assign_directly(words, splitters, logarithmic),
+            Sorter::CountSame { words } => count_same(words),
             Sorter::Distribute { words } => distribute(words),
             Sorter::Inspect { words } => inspect(words),
             Sorter::Refer { words } => refer(words),
@@ -170,7 +180,7 @@ fn assign(words: usize, compared: usize, levels: usize) -> Function {
     l.finish()
 }
 
-fn assign_directly(words: usize, splitters: usize) -> Function {
+fn assign_directly(words: usize, splitters: usize, logarithmic: bool) -> Function {
     let (mut l, (all, parts, counts, ranges, base, shift, last)) = Loop::new(|f, state| {
         (
             pointer(f, state, offset_of!(SortState, splitters)),
@@ -184,7 +194,12 @@ fn assign_directly(words: usize, splitters: usize) -> Function {
     });
     let f = &mut l.f;
     let word = f.ldr_x(l.row, 0);
-    let distance = f.sub_or_zero_x(word, base);
+    let mut distance = f.sub_or_zero_x(word, base);
+    if logarithmic {
+        let largest = f.constant::<X>(i64::MAX as u64);
+        let small = f.select_x(distance, Cond::Below, largest, distance, largest);
+        distance = f.float_bits(small);
+    }
     let range = f.lsr_x_by(distance, shift);
     let range = f.select_x(range, Cond::Below, last, range, last);
     let mut part = f.ldrh_at(ranges, range);
@@ -341,6 +356,29 @@ fn scatter(words: usize) -> Function {
     f.str_p_at(end, ends, digit);
     l.next(words);
     l.finish()
+}
+
+fn count_same(words: usize) -> Function {
+    let (mut l, (digit, first, rows)) = Loop::new(|f, state| {
+        let digit = Digit::new(f, state, 0);
+        let first = f.ldr_p(state, offset_of!(SortState, output));
+        let first = f.ldr_x(first, 0);
+        let first = f.sub_x(first, digit.base);
+        let first = f.lsr_x_by(first, digit.shift);
+        let zero = f.mov_x_imm(0);
+        (digit, f.variable(first), f.variable(zero))
+    });
+    let f = &mut l.f;
+    let word = f.ldr_x(l.row, 0);
+    let distance = f.sub_x(word, digit.base);
+    let bits = f.lsr_x_by(distance, digit.shift);
+    f.branch_x(bits, Cond::Ne, first, l.done);
+    let more = f.add_x_imm(rows, 1);
+    f.set(rows, more);
+    l.next(words);
+    let rows = l.f.get(rows);
+    l.f.ret(rows);
+    l.f.finish()
 }
 
 /// The words of a row, of which the first ones are compared.

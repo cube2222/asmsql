@@ -32,7 +32,7 @@ impl Scope for TableScope<'_> {
             return unsupported(format!("column `{}`, {}", column.name, column.reason));
         }
         let columns = self.schema.columns.iter().enumerate();
-        Ok(columns.map(|(i, c)| Output { expr: Expr::column(i, c.ty), name: c.name.clone(), has_alias: false }).collect())
+        Ok(columns.map(|(i, c)| Output { expr: Expr::column(i, c.ty), name: c.name.clone() }).collect())
     }
 }
 
@@ -86,7 +86,7 @@ impl Scope for GroupScope<'_> {
     }
 }
 
-/// Names can also be aliases from the `SELECT`.
+/// Names can also be those of columns in the result, which are mostly aliases.
 pub struct AliasScope<'a> {
     pub input: &'a mut dyn Scope,
     pub outputs: &'a [Output],
@@ -99,7 +99,7 @@ pub struct AliasScope<'a> {
 impl Scope for AliasScope<'_> {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         let ast::Expr::Identifier(name) = expr else { return self.input.column(expr) };
-        let is_named = |output: &&Output| output.has_alias && output.name.eq_ignore_ascii_case(&name.value);
+        let is_named = |output: &&Output| output.name.eq_ignore_ascii_case(&name.value);
         let alias = self.outputs.iter().find(is_named).map(|output| output.expr.clone());
         match alias {
             Some(alias) if self.alias_first => Ok(Some(alias)),

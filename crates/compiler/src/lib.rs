@@ -26,7 +26,7 @@ pub use pipeline::{
 };
 pub use plan::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
-pub use sort::{SortFn, SortState, Sorter};
+pub use sort::{SortFn, SortState, Sorter, float_bits};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

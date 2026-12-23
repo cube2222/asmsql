@@ -157,6 +157,10 @@ fn large_sorts() {
             expected.sort_by_key(|row| (row[0], std::cmp::Reverse(row[1]), row[2]));
             let sql = format!("SELECT {first}, {second}, n FROM t ORDER BY {first}, {second} DESC, n");
             assert!(run(&sql) == expected, "{sql}");
+            // The rows of this one are small enough to be moved, but the key doesn't fit into 64 bits.
+            let sql = format!("SELECT {first}, {second} FROM t ORDER BY 1, 2 DESC");
+            expected.iter_mut().for_each(|row| row.truncate(2));
+            assert!(run(&sql) == expected, "{sql}");
         }
     }
 }

@@ -41,8 +41,6 @@ struct Clauses {
 struct Output {
     expr: Expr,
     name: String,
-    /// Whether the query chose the name.
-    has_alias: bool,
 }
 
 impl Clauses {
@@ -228,13 +226,13 @@ fn keys(select: &ast::Select) -> Result<&[ast::Expr]> {
 }
 
 fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Vec<Output>> {
-    let (expr, name, has_alias) = match item {
-        SelectItem::UnnamedExpr(expr) => (expr, expr.to_string(), false),
-        SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone(), true),
+    let (expr, name) = match item {
+        SelectItem::UnnamedExpr(expr) => (expr, expr.to_string()),
+        SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
         SelectItem::Wildcard(_) if item.to_string() == "*" => return scope.all(),
         _ => return unsupported(item),
     };
-    Ok(vec![Output { expr: expression(expr, scope)?, name, has_alias }])
+    Ok(vec![Output { expr: expression(expr, scope)?, name }])
 }
 
 fn filtered(input: Plan, predicate: Option<Expr>) -> Plan {

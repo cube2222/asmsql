@@ -28,7 +28,7 @@ impl<R: Register> Inst<R> {
     /// Vector registers that the instruction changes apart from its outputs. The allocator doesn't use
     /// them in functions with such an instruction.
     pub fn scratch(self) -> std::ops::Range<u8> {
-        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } = self { SCRATCH } else { 0..0 }
+        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } = self { SCRATCH } else { 0..0 }
     }
 }
 
@@ -267,6 +267,9 @@ instructions! { cpu;
         "cmp x{a}, x{b}\ncinc x{d}, x{n}, hi"
         [0xeb00001f | b << 16 | a << 5, 0x9a809400 | n << 16 | n << 5 | d]
         { n.wrapping_add((a > b) as u64) }
+    /// The bits of the closest 64-bit float. Larger numbers never have smaller bits.
+    float_bits(n: X) -> (d: X)
+        "scvtf d31, x{n}\nfmov x{d}, d31" [0x9e620000 | n << 5 | 31, 0x9e6603e0 | d] { (n as i64 as f64).to_bits() }
     /// One step down a binary tree that's stored level by level: `2 * i`, and 1 more if `a >= b`.
     descend_x(i: X, a: X, b: X) -> (d: X)
         "cmp x{a}, x{b}\nadc x{d}, x{i}, x{i}"

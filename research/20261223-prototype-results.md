@@ -65,6 +65,8 @@ Source: `filter-kernels` benchmark
 
 ## Grouping strategies
 
+The engine now has its own version of the adaptive strategy, which is [faster in most of these cases](20261223-grouping-results.md).
+
 20M in-memory rows, 10 threads, ms:
 
 | Keys | Partition all rows | Pre-aggregate (HyPer) | Adaptive | Shared, atomic | DuckDB | DataFusion |

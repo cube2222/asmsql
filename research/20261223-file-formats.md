@@ -8,7 +8,8 @@ Facts about the files the engine has to read: how Parquet stores values, what re
 - **Dictionary encoding:** a chunk can start with a dictionary page, and its data pages then store codes. The first value byte of each data page is the bit width of its codes. If the dictionary grows too big, the writer switches to plain values partway through the chunk.
 - **Codes are a mix of runs and bit-packed groups.** The same encoding is used for definition levels.
 - **Plain strings** are a 4-byte length followed by the bytes, so finding row N means walking all lengths before it.
-- **Files of the same table can declare a column differently.** DuckDB 2.0.1 marks a column as required in files where it has no nulls, and as optional in others. So whether a column can be null has to be checked in every file.
+- **Files of the same table can declare a column differently.** DuckDB 2.0.1 marks some columns without nulls as required, and those with nulls as optional. So whether a column can be null has to be checked in every file.
+- **Optional often doesn't mean that there are nulls.** In our DuckDB files, only columns copied straight from a table are required. Calculated ones are optional, even without a single null, and so are all columns in the ClickBench files. The null counts in the footer tell the difference, and all files we looked at have them.
 - **Row groups can be empty.** PyArrow writes one for a table without rows, with a data page offset of 0 that doesn't point to anything.
 - **Nulls** aren't stored among the values. They only exist in the definition levels, so a nullable column's values don't line up with row numbers.
 

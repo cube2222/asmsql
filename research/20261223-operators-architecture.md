@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine only has scans, simple filters, and sums and counts without groups. See the [first slice's results](20261223-first-slice-results.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, simple filters, and sums and counts, with or without groups. See the results of the [first slice](20261223-first-slice-results.md) and of [grouping](20261223-grouping-results.md).
 
 **How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 
@@ -158,7 +158,7 @@ With several predicates, first run the ones that drop the most rows per unit of 
 - **Feeding the next operator:** push each finished partition onward while it's still in cache.
 - **String keys:** store the hash and length inline, so most mismatches never touch the string.
 
-**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. The [second slice](../current_status.md#plan-the-second-slice) builds the two for many groups from the list above: pre-aggregation in a small table per thread, and switching to partitioning rows directly. The other strategies stay loose ideas. A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes.
+**Plan, built.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. The engine has the two for many groups from the list above: pre-aggregation in a small table per thread, and switching to partitioning rows directly. How that works and what we learned is in the [grouping results](20261223-grouping-results.md). The other strategies stay loose ideas. A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes.
 
 **Facts: overflowing sums.** Other engines disagree on `sum` over 64-bit integers when the result doesn't fit. We tried adding 1 to the largest one:
 
@@ -182,7 +182,7 @@ If a row can have several matches, the probe goes in rounds. Each round follows 
 
 A finished build could also publish a runtime predicate to the probe-side scan.
 
-**Facts.** When updating a hash table for grouping, prefetching only paid off from about 16 MB, the size of the L2 cache. Join probes weren't tested. ([Numbers](20261223-prototype-results.md#prefetching-in-hash-tables))
+**Facts.** When updating a hash table for grouping, prefetching only paid off from about 16 MB, the size of the L2 cache. In the engine, where all cores are busy, it hardly helped with tables of 4 MB per thread, and keeping them small [worked much better](20261223-grouping-results.md#what-didnt-help). Join probes weren't tested. ([Numbers](20261223-prototype-results.md#prefetching-in-hash-tables))
 
 ## Sort and top-N
 

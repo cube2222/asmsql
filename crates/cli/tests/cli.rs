@@ -20,6 +20,16 @@ fn several_files() {
 }
 
 #[test]
+fn groups() {
+    let sql = format!("SELECT AdvEngineID, count(*) FROM '{}' GROUP BY AdvEngineID HAVING count(*) > 900000", data("hits/hits_0.parquet"));
+    let output = sqlasm(&["--group-memory", "100", &sql]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success() && text.starts_with("AdvEngineID\tcount(*)\n0\t") && text.lines().count() == 2, "{text}");
+    let output = sqlasm(&["--group-memory", "0", &sql]);
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: the groups need more than the limit of 0 MB of memory\n");
+}
+
+#[test]
 fn errors() {
     let hits = data("hits/hits_0.parquet");
     for (sql, message) in [

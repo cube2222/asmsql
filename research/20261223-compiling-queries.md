@@ -1,6 +1,6 @@
 # Compiling queries to machine code
 
-What we learned from papers about generating code for queries, what we plan for our own compiler, and some looser ideas. The [first slice](20261223-first-slice-results.md) has built most of the plan for simple aggregates.
+What we learned from papers about generating code for queries, what we plan for our own compiler, and some looser ideas. Most of the plan is built, for [simple aggregates](20261223-first-slice-results.md) and for [grouping](20261223-grouping-results.md).
 
 **How to read this:** the *Plan* section is what we agreed to build. The *Loose ideas* section is things we might try, with no commitment. Decisions are in [clarifications.md](../clarifications.md).
 
@@ -35,7 +35,7 @@ Vectorwise kept several implementations ("flavors") of the same low-level functi
 
 ## Plan
 
-Not built yet, because the first slice doesn't need them: loops over buffers, repeated loops, calls into Rust, parallel moves, consecutive registers, and a peephole pass. Two things differ from the plan. Constants are loaded at the start of the function, not in front of each loop. And the run headers in dictionary codes and definition levels are read by Rust, which then calls a kernel for each bit-packed run.
+Not built yet, because nothing has needed them so far: repeated loops, calls into Rust, parallel moves, consecutive registers, and a peephole pass. Two things differ from the plan. Constants are loaded at the start of the function, not in front of each loop. And the run headers in dictionary codes and definition levels are read by Rust, which then calls a kernel for each bit-packed run.
 
 ```
 plan → lists of loops → IR (ARM64, virtual registers) → register allocation → peephole → encode
@@ -61,7 +61,7 @@ loop over batch                        loop over batch
 Then each loop is emitted from top to bottom. Every step takes the current rows and a mask of active ones, and returns the new ones. We keep LB2's idea of code that looks like it processes rows but has symbolic values, so how a column is stored is decided while emitting. We don't use its callbacks, because they hide the loop structure in which function calls which.
 
 - **Variants are different lists,** so trying another shape doesn't need new code generation.
-- **Loop bodies have no branches,** except for skipping the rest of a step when no row is active. So a value loaded in one place is valid everywhere after it, and instructions can be reordered freely.
+- **Loop bodies have no branches,** except for skipping the rest of a step when no row is active. So a value loaded in one place is valid everywhere after it, and instructions can be reordered freely. Looking up a group is the other exception, as the slots of a hash table have to be searched one by one. This only happens in loops that handle one row at a time.
 - **Testing:** lists can be printed, and run by a slow interpreter.
 
 We tried this with an interpreter in the [prototype](../poc/src/loops.rs), and checked it against DuckDB. It handled a string filter with `GROUP BY`, a join with several matches per row, a `CASE` with a division that can fail, mixed column widths, and a `LIMIT`. This is what it took beyond plain loops:
@@ -71,7 +71,7 @@ We tried this with an interpreter in the [prototype](../poc/src/loops.rs), and c
 - **A mask per step that can fail.** In a `CASE`, the division may only fail for rows that take its branch.
 - **Rows per step differ per loop.** Strings go one row at a time, so they get their own loop after the SIMD filter.
 
-Not tried: nulls, columns whose encoding changes between pages, running on several threads, and how fast any of this is as machine code.
+The engine has since built the part for [grouping](20261223-grouping-results.md#loops), where a second loop goes through the buffered rows. Growing a table is left to Rust, between two calls of the generated code.
 
 ### Emitting code
 
@@ -142,7 +142,7 @@ Kuba likes these, but there's no commitment to build them, and hardly any of it 
 - **Race variants instead of estimating.** Raw files rarely have good statistics. Compile two or three versions (mask or compact, different predicate orders), try each on a few real morsels, and keep the fastest. The adaptive `GROUP BY` in the prototype is a simple case of this.
 - **Search for the best kernels offline.** For small, hot pieces like bit unpacking and hashing, agents try many instruction sequences on the M4, check that they are correct, and keep the winners as templates. Compiling a query stays fast, because the search is already done. A tuner like this gave Kuba's [FNV project](20261223-fast-fnv-lessons.md) its last 12%, but only 3% for [Snappy](20261223-snappy-experiments.md#what-didnt-help).
 - **Interleave several stages in one loop,** so that the CPU always has independent work. This was a big part of the FNV project's speedup, and needs loop bodies without branches, which ours mostly are. It only helps loops limited by dependencies, not by memory.
-- **Specialize for the file, not just the query.** If min/max statistics prove that a sum can't overflow, use 64 bits and leave out the checks. If keys span a small range, skip hashing. The first of these is now [planned](../current_status.md#agreed-choices) for sums in `GROUP BY`.
+- **Specialize for the file, not just the query.** If min/max statistics prove that a sum can't overflow, use 64 bits and leave out the checks. If keys span a small range, skip hashing. The first of these is built for sums in `GROUP BY`, and null counts are [used in the same way](20261223-grouping-results.md#what-made-it-faster).
 - **Compile a probe pipeline after its build side has finished,** when the hash table's size is known.
 
 ## Open questions

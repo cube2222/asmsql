@@ -24,7 +24,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Rows per loop iteration and rows per batch start out as fixed sizes. The compiler may choose them per loop or pipeline later, but in the prototype this made [little difference](research/20261223-prototype-results.md#loop-shape).
 - The instruction encoder can be structured however works best. It doesn't have to follow the 2025 prototype.
 - Register allocation is one pass per loop. Long-lived values keep a register for the whole loop, and short-lived ones take any free register until their last use.
-- A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`, where sums take 128 bits, or 64 if statistics prove that's enough. Tables in memory have min/max statistics for this as well.
+- A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`, even if `HAVING` would remove it. There, sums take 128 bits, or 64 if statistics prove that's enough. Tables in memory have min/max statistics for this as well.
 - Each instruction is defined once. The builder, encoder, allocator info, disassembly and test interpreter come from that definition.
 
 ## Execution and IO
@@ -34,7 +34,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - The optimizer starts out rule-based. E-graphs are deferred.
 - Scans only read the fields that a query uses. The eventual optimizer has to make sure of that for all queries, not only simple ones.
 - Anything that has to wait mid-query, such as a lookup in an external database, splits the pipeline.
-- `GROUP BY` first groups in a small table per thread, then merges partitions, and switches to partitioning rows directly if few of them share a group. Groups have to fit in memory for now, or the query fails.
+- `GROUP BY` first groups in a small table per thread, then merges partitions, and switches to partitioning rows directly if few of them share a group. Groups have to fit in memory for now, or the query fails. By default, they may take half of the machine's memory.
 
 ## Parquet
 

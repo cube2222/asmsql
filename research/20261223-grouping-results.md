@@ -1,0 +1,133 @@
+# Grouping: results
+
+How `GROUP BY` works in the engine, how fast it is, and what we learned while building it. It was planned as the [second slice](../current_status.md#the-second-slice). Everything here was measured on 2026-12-23 on Kuba's MacBook Air (M4, 10 cores). The basic approach comes from HyPer and was tried in the [prototype](20261223-prototype-results.md#grouping-strategies) first.
+
+## How it works
+
+1. **Each thread groups its rows in a hash table of its own,** of up to 1 MB. This is all that happens if there are few groups.
+2. **A full table is emptied into 256 partitions,** chosen by the first 8 bits of the key's hash.
+3. **If few rows shared a group** (at least 70 groups per 100 rows), the thread sends the next rows straight to the partitions, each as a group of its own. After 32 times as many rows, it tries the table again.
+4. **Once all rows are read, each partition is merged by one thread,** the largest first. If a partition has too many groups for the cache, it's first split again, by the next bits of the hash.
+5. **Then `HAVING` runs,** and the groups that are left become rows of the result.
+
+### Groups are rows of plain numbers
+
+A group is stored the same way everywhere: first its key, and then numbers that can simply be added up to merge two parts of the group. So emptying a table, growing it, splitting a partition and merging all work on the same rows, and the code that moves them knows nothing about SQL.
+
+| Part of the query | What's stored |
+|---|---|
+| Key column | The value, or 0 if it's null |
+| Any key column that can be null | One shared number for all of them, with a bit for each that's null |
+| `count(*)` | 32 bits, or 64 for tables with more than 4 billion rows |
+| `sum`, if the statistics prove that it fits in 64 bits | The sum |
+| `sum`, otherwise | Two sums, one of the low and one of the high halves of the values. They are only put together at the end |
+| `sum` of a column that can be null | Also how many values there were |
+
+An empty slot is all zeros, and one of these numbers is never 0 in a group. For the prototype's query, a group takes 16 bytes, just like there.
+
+### A table's slots are in the order of the hashes
+
+Slots are chosen by the first bits of the hash, and so are partitions. So each partition has its own range of slots in every table. When all rows are read, nobody has to empty the last tables, and threads merge their partition right from there. With few groups, that's the whole second phase, and it takes 0.15 ms.
+
+### Loops
+
+A batch goes through two loops. The first one filters and hashes with SIMD, and writes the row numbers and hashes of the rows that pass to a small buffer. The second one goes through these row by row and updates the table. Printed by the engine, for `SELECT k, sum(v), count(*) FROM t WHERE a < 500000 GROUP BY k`:
+
+```
+loop over batch                        loop over buffered rows
+  %0 = column 0                          %0 = buffered hash
+  %1 = 500000 as Int32                   %1 = column 1
+  %2 = %0 Lt %1                          find group %1 at %0
+  keep %2                                %2 = column 2
+  %3 = column 1                          group.1 += %2
+  %4 = hash of %3                        %3 = 1 as Int64
+  append row and %4 to buffer            group.2 += %3
+```
+
+The second loop takes about 20 instructions per row, if the group is in its own slot.
+
+Source: `crates/compiler/src/build.rs`, `crates/runtime/src/groups.rs`
+
+## Against DuckDB and DataFusion
+
+DuckDB 2.0.1 and DataFusion 56.0.0 with default settings. Best (median) of 9 runs in ms, and "speedup" compares with the better of the two. Each query has at least one aggregate, and a `HAVING` that only leaves a few groups. Otherwise this would measure how fast each engine prints them.
+
+20M rows of synthetic data, with 32-bit keys unless noted otherwise:
+
+| Keys | Source | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|---|
+| 1,000 groups | memory | 15.0 (15.0) | 12.0 (12.0) | 4.3 (4.4) | 2.8x |
+|  | Parquet, plain | 31.0 (31.0) | 30.0 (31.0) | 13.1 (13.2) | 2.3x |
+| 2M groups | memory | 139.0 (144.0) | 134.0 (137.0) | 24.1 (24.5) | 5.6x |
+|  | Parquet, plain | 178.0 (183.0) | 164.0 (170.0) | 32.0 (32.9) | 5.1x |
+|  | Parquet, delta-packed | 179.0 (182.0) | 150.0 (154.0) | 28.6 (29.0) | 5.2x |
+| 2M groups, 10% pass a filter | Parquet, delta-packed | 44.0 (45.0) | 36.0 (36.0) | 11.9 (12.7) | 3.0x |
+| Half of the rows in one group | memory | 102.0 (106.0) | 139.0 (145.0) | 29.7 (30.1) | 3.4x |
+|  | Parquet, plain | 136.0 (138.0) | 173.0 (176.0) | 44.1 (44.8) | 3.1x |
+| All distinct | memory | 201.0 (203.0) | 155.0 (163.0) | 46.1 (47.2) | 3.4x |
+|  | Parquet, plain | 228.0 (230.0) | 183.0 (193.0) | 55.2 (55.8) | 3.3x |
+| All distinct, sorted, 64 bits | Parquet, delta-packed | 151.0 (153.0) | 150.0 (162.0) | 46.7 (47.0) | 3.2x |
+| 10% nulls in keys, 90% in values | Parquet, delta-packed | 229.0 (234.0) | 178.0 (181.0) | 65.6 (66.6) | 2.7x |
+| 100,000 groups, half in one, and 128-bit sums | Parquet, delta-packed | 90.0 (94.0) | 78.0 (81.0) | 35.8 (37.0) | 2.2x |
+| Two keys, one of them skewed | Parquet, delta-packed | 104.0 (106.0) | 167.0 (172.0) | 50.0 (50.6) | 2.1x |
+
+Real data:
+
+| Keys | Source | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|---|
+| TPC-H `lineitem` by order, 1.5M groups | from DuckDB | 34.0 (35.0) | 30.0 (30.0) | 13.4 (13.6) | 2.2x |
+|  | from PyArrow | 42.0 (45.0) | 36.0 (37.0) | 14.9 (16.0) | 2.4x |
+| TPC-H `lineitem` by supplier and line, 70,000 groups | from DuckDB | 29.0 (30.0) | 25.0 (26.0) | 8.3 (8.7) | 3.0x |
+|  | from PyArrow | 31.0 (32.0) | 22.0 (24.0) | 9.0 (9.4) | 2.4x |
+| ClickBench by region, 4,583 groups | 10 files | 21.0 (22.0) | 20.0 (21.0) | 6.5 (6.6) | 3.1x |
+| ClickBench by user, 1.8M groups | 10 files | 29.0 (30.0) | 27.0 (28.0) | 11.8 (12.7) | 2.3x |
+| ClickBench by two keys, nearly all distinct | 10 files | 131.0 (135.0) | 95.0 (100.0) | 33.8 (36.0) | 2.8x |
+
+**It's 2.1 to 5.6x faster on all 21 queries.** The lead is largest with many groups that repeat a few times.
+
+With 100M distinct 32-bit keys in a delta-packed file, it takes 234 ms (median: 247), against 967 ms (982) in DuckDB and 989 ms (1,157) in DataFusion.
+
+Source: `cargo bench -p cli -- group`. The script for 100M keys wasn't kept.
+
+## Against the prototype
+
+The goal was to be within 10% of the prototype's adaptive strategy. Both ran in the same process, taking turns, on 20M rows. Best (median) of 15 runs in ms:
+
+| Keys | Source | Engine | Prototype |
+|---|---|---|---|
+| 1,000 groups | memory | 4.4 (4.4) | 4.3 (4.3) |
+| 2M groups | memory | 24.0 (24.3) | 26.3 (28.6) |
+| | Parquet, plain | 32.0 (33.2) | 39.4 (41.7) |
+| | Parquet, delta-packed | 26.4 (27.5) | 31.7 (33.8) |
+| Half of the rows in one group | memory | 27.7 (28.5) | 31.4 (31.9) |
+| All distinct | memory | 43.8 (44.4) | 49.8 (51.4) |
+| First all distinct, then a single one | memory | 32.3 (35.4) | 35.3 (36.5) |
+
+The engine does more than the prototype: it parses SQL, compiles, handles nulls, and its sums can't overflow. From Parquet, part of the gain is the [faster Snappy](20261223-snappy-experiments.md#1-a-faster-loop). The script wasn't kept.
+
+## What made it faster
+
+- **Not branching on whether a group is new.** If a slot is empty, the key has to be stored there, and otherwise compared. With half of the rows in one group and the others mostly new, the CPU can't predict which one it is. Always storing the key avoids the question, and took that case from 34 to 28 ms. But with few groups, where it's easy to predict, it's 13% slower. So there are two versions of the code, and a thread switches to this one once its table was full for the first time.
+- **Splitting large partitions again.** Merging 20M distinct keys used tables of 4 MB per thread, which don't fit in the cache for all ten threads. Splitting partitions until a table takes at most 512 KB took it from 55 to 44 ms. With 100M distinct keys it matters more: 234 instead of 398 ms.
+- **Using null counts.** Many columns are [declared as nullable but have no nulls](20261223-file-formats.md#how-parquet-stores-values), and the footer says how many there really are. Without any, groups need no null bits and no separate counts. With 100M distinct keys, that took it from 280 to 234 ms, and from 2.9 to 2.0 GB of memory.
+- **Trying the table again.** If a table has distinct keys first and a single one later, a thread that never goes back to its table sends all of the later rows to one partition, which one thread then has to merge. Trying again took such a case from 75 to 43 ms, and merging the largest partition first, with a better estimate of its groups, to about 30 ms.
+
+### What didn't help
+
+- **Prefetching slots while merging,** with a loop that hashes and prefetches before the one that looks up. It was 2 ms slower with 2M groups, and at best 3 ms faster with distinct keys. Splitting partitions helps far more there.
+- **Fuller tables.** Filling them up to three quarters instead of half made 2M groups 4 ms slower, although the tables are smaller. Our explanation, which we haven't verified, is that more groups then end up outside of their own slot, which the CPU can't predict either.
+- **More partitions from the start.** 1,024 instead of 256 are faster for distinct keys (43 instead of 54 ms), but slower with 2M groups (27 instead of 23 ms) and with a hot key (40 instead of 33 ms). Splitting only when it's needed gets both.
+
+The scripts for these comparisons weren't kept.
+
+## Limits
+
+- **All groups have to fit in memory.** By default they may take half of the machine's memory, and a query that needs more fails. The limit doesn't include files and buffers for decompressing.
+- **More than 4 billion rows** can only be grouped if the statistics prove that all sums fit in 64 bits.
+- **At most 31 key columns that can be null.**
+
+## Open questions
+
+- How much would it help to store rows that go straight to the partitions without counts and with narrower values? The prototype did that, with 12 bytes per row instead of 16.
+- Would it pay off to group by dictionary codes or, for small ranges of keys, without hashing? Both are [loose ideas](20261223-operators-architecture.md#aggregation).
+- How well does this work with keys that are much larger, such as strings?

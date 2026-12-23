@@ -12,7 +12,7 @@ cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parq
 
 It's 1.7 to 3.0x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries. (These numbers are from before the benchmark got its longer warm-up. With it, two of the three are at 1.4x and 2.0x.) (Results of the [first slice](research/20261223-first-slice-results.md), and of the [faster Snappy](research/20261223-snappy-experiments.md) since then)
 
-**The [second slice](#plan-the-second-slice) is on hold.** It skips row groups and adds `GROUP BY`. Skipping works, but Kuba asked to wait with `GROUP BY` (2026-12-23), so don't start on it without a go-ahead. After the slice come the other two [Snappy experiments](#plan-snappy-experiments). The first one is done. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
+**The [second slice](#plan-the-second-slice) is in progress.** It skips row groups and adds `GROUP BY`. Skipping is done, and Kuba gave the go-ahead for the rest on 2026-12-23. After the slice come the other two [Snappy experiments](#plan-snappy-experiments). The first one is done. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -153,7 +153,7 @@ The remaining two need the same change to the architecture: decompression hands 
 
 ## Plan: the second slice
 
-**On hold after the first step.** It skips row groups using their statistics, and adds `GROUP BY`:
+**In progress.** It skips row groups using their statistics, and adds `GROUP BY`:
 
 ```sql
 SELECT k, sum(v), count(*) FROM ints WHERE a < 500000 GROUP BY k HAVING count(*) > 25

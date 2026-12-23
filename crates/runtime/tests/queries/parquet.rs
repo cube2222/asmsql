@@ -34,7 +34,8 @@ fn write_files(columns: &[TestColumn], directory: &Path) -> Vec<PathBuf> {
 
 fn compare(rows: usize, per_column: usize) {
     let columns = columns(rows, rows as u64);
-    let queries = queries(&columns, "t", per_column, rows as u64);
+    let mut queries = queries(&columns, "t", per_column, rows as u64);
+    queries.extend(grouping_queries(&columns, "t", 1, rows as u64));
     let directory = Directory::new(&format!("parquet-test-{rows}"));
     let files = write_files(&columns, &directory.0);
     let expected = expected(&create_table(&columns, &directory.0), &queries);

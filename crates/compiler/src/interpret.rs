@@ -1,48 +1,160 @@
 //! A slow interpreter for pipelines, to test the generated code against.
+//!
+//! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
-use crate::{Pipeline, Step};
-use std::collections::HashMap;
+use crate::{Error, Input, Layout, Pipeline, Result, Step, hash};
+use std::collections::{BTreeMap, HashMap};
+
+/// What a pipeline runs over.
+#[derive(Clone, Copy)]
+pub enum Rows<'a> {
+    /// Columns in the order of `Pipeline::columns`, and the number of rows.
+    Batch(&'a [&'a [Option<i64>]], usize),
+    /// The fields of each group.
+    Groups(&'a [Vec<i64>]),
+}
+
+/// What a pipeline changes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Results {
+    pub slots: Vec<i64>,
+    /// The key fields of each group in the hash table, and its other fields.
+    pub table: BTreeMap<Vec<i64>, Vec<i64>>,
+    /// The groups that were added to each partition.
+    pub partitions: BTreeMap<usize, Vec<Vec<i64>>>,
+    /// The cells of each row.
+    pub output: Vec<Vec<i64>>,
+    /// The partition to merge, and how many bits its number has.
+    pub partition: (usize, usize),
+    /// The rows that passed the filter, and their hashes.
+    pub buffer: Vec<(usize, i64)>,
+}
 
 impl Pipeline {
-    /// Adds a batch of rows to the state. `columns` are in the order of `Pipeline::columns`.
-    pub fn interpret(&self, columns: &[&[Option<i64>]], rows: usize, state: &mut [i64]) {
+    pub fn interpret(&self, input: Rows, results: &mut Results) -> Result<()> {
         for l in &self.loops {
-            (0..rows).for_each(|row| run(&l.steps, |column| columns[column][row], state));
+            let mut row = Row { layout: &self.layout, input, row: 0, hash: None, group: None };
+            let rows = match (l.input, input) {
+                (Input::Batch, Rows::Batch(_, rows)) => rows,
+                (Input::Buffer { .. }, _) => results.buffer.len(),
+                (Input::Groups, Rows::Groups(groups)) => groups.len(),
+                _ => unreachable!("pipelines get the input that they are made for"),
+            };
+            for i in 0..rows {
+                (row.row, row.hash) = if let Input::Buffer { .. } = l.input { (results.buffer[i].0, Some(results.buffer[i].1)) } else { (i, None) };
+                row.run(&l.steps, results)?;
+            }
         }
+        results.buffer.clear();
+        Ok(())
     }
 }
 
-fn run(steps: &[Step], column: impl Fn(usize) -> Option<i64>, state: &mut [i64]) {
-    let mut values = HashMap::new();
-    for step in steps {
-        match *step {
-            Step::Column { out, column: number } => {
-                values.insert(out, column(number));
-            }
-            Step::Constant { out, value, .. } => {
-                values.insert(out, Some(value));
-            }
-            Step::Compare { out, op, left, right } => {
-                let result = values[&left].zip(values[&right]).map(|(left, right)| op.holds(left, right) as i64);
-                values.insert(out, result);
-            }
-            Step::Keep(value) => {
-                if values[&value] != Some(1) {
-                    return;
+/// The current row of a loop.
+struct Row<'a> {
+    layout: &'a Layout,
+    input: Rows<'a>,
+    row: usize,
+    hash: Option<i64>,
+    /// The key of the group that was found.
+    group: Option<Vec<i64>>,
+}
+
+impl Row<'_> {
+    fn run(&mut self, steps: &[Step], results: &mut Results) -> Result<()> {
+        let mut values = HashMap::new();
+        for step in steps {
+            let get = |value| -> Option<i64> { values[value] };
+            let number = |value| get(value).expect("fields are never null");
+            let (out, value) = match step {
+                Step::Column { out, column } => {
+                    let Rows::Batch(columns, _) = self.input else { unreachable!() };
+                    (out, columns[*column][self.row])
                 }
-            }
-            Step::CountRows { slot } => state[slot] += 1,
-            Step::CountValues { value, slot } => state[slot] += values[&value].is_some() as i64,
-            Step::Sum { value, low, high } => {
-                let value = values[&value].unwrap_or(0);
-                match high {
-                    None => state[low] += value,
-                    Some(high) => {
-                        state[low] += value as u32 as i64;
-                        state[high] += value >> 32;
+                Step::Field { out, field } => {
+                    let Rows::Groups(groups) = self.input else { unreachable!() };
+                    (out, Some(groups[self.row][*field]))
+                }
+                Step::BufferedHash(out) => (out, self.hash),
+                Step::Constant { out, value, .. } => (out, Some(*value)),
+                Step::Compare { out, op, left, right } => {
+                    (out, get(left).zip(get(right)).map(|(left, right)| op.holds(left, right) as i64))
+                }
+                Step::Hash { out, of, mask } => {
+                    let words = of.iter().flat_map(|(value, ty)| {
+                        let value = get(value).unwrap_or(0);
+                        [value as u32, (value >> 32) as u32].into_iter().take(ty.width() / 4)
+                    });
+                    (out, Some((hash::hash(words) & mask) as i64))
+                }
+                Step::Present { out, value } => (out, Some(get(value).is_some() as i64)),
+                Step::OrZero { out, value } => (out, Some(get(value).unwrap_or(0))),
+                Step::Low { out, value } => (out, Some(number(value) as u32 as i64)),
+                Step::High { out, value } => (out, Some(number(value) >> 32)),
+                Step::Tag { out, of } => {
+                    let nulls = of.iter().enumerate().map(|(i, value)| (get(value).is_none() as i64) << (i + 1));
+                    (out, Some(1 + nulls.sum::<i64>()))
+                }
+                Step::Untag { out, value, tag, bit } => (out, get(value).filter(|_| number(tag) >> bit & 1 == 0)),
+                Step::NullIfNone { out, value, count } => (out, get(value).filter(|_| number(count) != 0)),
+                Step::Whole { out, low, high } => {
+                    let sum = ((number(high) as i128) << 32) + number(low) as u64 as i128;
+                    (out, Some(sum.try_into().map_err(|_| Error::SumOverflow)?))
+                }
+                Step::Keep(value) => match get(value) {
+                    Some(1) => continue,
+                    _ => return Ok(()),
+                },
+                Step::KeepPartition { hash } => {
+                    let (partition, bits) = results.partition;
+                    match number(hash) >> (32 - bits) == partition as i64 {
+                        true => continue,
+                        false => return Ok(()),
                     }
                 }
-            }
+                Step::CountRows { slot } => {
+                    results.slots[*slot] += 1;
+                    continue;
+                }
+                Step::CountValues { value, slot } => {
+                    results.slots[*slot] += get(value).is_some() as i64;
+                    continue;
+                }
+                Step::Sum { value, low, high } => {
+                    let value = get(value).unwrap_or(0);
+                    results.slots[*low] += if high.is_some() { value as u32 as i64 } else { value };
+                    if let Some(high) = high {
+                        results.slots[*high] += value >> 32;
+                    }
+                    continue;
+                }
+                Step::Buffer { hash } => {
+                    results.buffer.push((self.row, number(hash)));
+                    continue;
+                }
+                Step::FindGroup { keys, .. } => {
+                    let key: Vec<i64> = keys.iter().map(number).collect();
+                    results.table.entry(key.clone()).or_insert_with(|| vec![0; self.layout.fields.len() - self.layout.keys]);
+                    self.group = Some(key);
+                    continue;
+                }
+                Step::Add { field, value } => {
+                    let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
+                    group[field - self.layout.keys] += number(value);
+                    continue;
+                }
+                Step::Push { hash, fields } => {
+                    let partition = (number(hash) as u32 >> (32 - hash::PARTITION_BITS)) as usize;
+                    results.partitions.entry(partition).or_default().push(fields.iter().map(number).collect());
+                    continue;
+                }
+                Step::Output { cells } => {
+                    results.output.push(cells.iter().map(number).collect());
+                    continue;
+                }
+            };
+            values.insert(*out, value);
         }
+        Ok(())
     }
 }

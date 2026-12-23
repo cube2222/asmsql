@@ -1,29 +1,14 @@
-//! Generates the code of a pipeline.
+//! Loops over a batch.
 //!
 //! Each step handles 8 rows, in two groups of 4. A mask with one 32-bit lane per row says which
 //! rows are active. What a value looks like in registers is only decided here, while generating.
 
-use crate::{ColumnType, Comparison, Pipeline, Step, Value};
-use backend::{Builder, Cond, D2, Function, P, S4, Val, Var, X};
-use std::{array::from_fn, collections::HashMap};
+use super::{GroupState, Parameters, ROWS_PER_STEP, column_pointers};
+use crate::{ColumnType, Comparison, Pipeline, Step, Value, hash};
+use backend::{BitRange, Builder, Cond, D2, P, S4, Val, Var, X};
+use std::{array::from_fn, collections::{BTreeMap, HashMap}, mem::offset_of};
 
-pub const ROWS_PER_STEP: usize = 8;
 const GROUPS: usize = 2;
-
-/// One column of a batch.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct ColumnBatch {
-    /// A value for each row, with anything in place of nulls. They don't have to be aligned, and
-    /// it must be possible to read up to the next multiple of [`ROWS_PER_STEP`].
-    pub values: *const u8,
-    /// A bit for each row, set if it isn't null. Only used by the code for batches with nulls.
-    pub valid: *const u8,
-}
-
-/// Generated code for a pipeline. Takes the columns of a batch, the number of rows, and the state.
-/// Returns 0, as nothing can fail yet.
-pub type PipelineFn = unsafe extern "C" fn(*const ColumnBatch, usize, *mut i64) -> u64;
 
 /// Four rows of a value.
 #[derive(Clone, Copy)]
@@ -45,7 +30,7 @@ struct Group {
 /// Rows that are active, or `None` for all.
 type Active = Option<Val<S4>>;
 
-struct Input {
+struct Column {
     values: Var<P>,
     valid: Option<Var<P>>,
     ty: ColumnType,
@@ -59,39 +44,105 @@ enum Total {
     Sum { sums: Vec<Var<D2>>, slot: usize },
 }
 
+/// Where the active rows are appended to.
+struct Buffer {
+    hashes: Var<P>,
+    /// Unless there is no filter. Then all rows are active.
+    rows: Option<BufferedRows>,
+}
+
+struct BufferedRows {
+    out: Var<P>,
+    /// How many bytes have been appended.
+    end: Var<X>,
+    /// The numbers of the current rows.
+    current: [Var<S4>; GROUPS],
+}
+
 struct Generator<'a> {
     steps: &'a [Step],
-    f: Builder,
-    inputs: Vec<Input>,
+    f: &'a mut Builder,
+    /// The ones that this loop reads, by number.
+    columns: BTreeMap<usize, Column>,
     totals: Vec<Total>,
+    buffer: Option<Buffer>,
 }
 
-impl Pipeline {
-    /// `nulls` says whether batches may contain nulls. Without them, the code is faster.
-    pub fn generate(&self, nulls: bool) -> Function {
-        let [body] = &self.loops[..] else { unimplemented!("pipelines with several loops") };
-        let mut f = Builder::new();
-        let (columns, rows, state) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
-        let inputs = self.columns.iter().enumerate().map(|(i, column)| {
-            let mut pointer = |field| {
-                let pointer = f.ldr_p(columns, i * size_of::<ColumnBatch>() + field);
-                f.variable(pointer)
-            };
-            let values = pointer(0);
-            Input { values, valid: (nulls && column.nullable).then(|| pointer(8)), ty: column.ty }
-        });
-        let inputs = inputs.collect();
-        let mut g = Generator { steps: &body.steps, f, inputs, totals: vec![] };
-        g.start_totals();
-        g.run(rows);
-        g.add_totals(state);
-        let ok = g.f.mov_x_imm(0);
-        g.f.ret(ok);
-        g.f.finish()
+pub fn generate(f: &mut Builder, pipeline: &Pipeline, steps: &[Step], nulls: bool, parameters: Parameters) {
+    let mut columns = BTreeMap::new();
+    for step in steps {
+        if let Step::Column { column: number, .. } = *step {
+            let column = &pipeline.columns[number];
+            let (values, valid) = column_pointers(f, parameters.input, number, column, nulls);
+            columns.insert(number, Column { values, valid, ty: column.ty });
+        }
     }
+    let mut g = Generator { steps, f, columns, totals: vec![], buffer: None };
+    if steps.iter().any(|s| matches!(s, Step::Buffer { .. })) {
+        g.start_buffer(parameters.state);
+    } else {
+        g.start_totals();
+    }
+    g.run(parameters.rows);
+    g.add_totals(parameters.state);
+    g.finish_buffer(parameters);
 }
+
+/// The memory that generated code reads apart from what it gets as arguments.
+pub fn constants() -> std::ops::Range<usize> {
+    let range = MOVE_TO_FRONT.as_ptr_range();
+    range.start as usize..range.end as usize
+}
+
+/// For each combination of 4 active lanes, how to move them to the front.
+static MOVE_TO_FRONT: [[u8; 16]; 16] = {
+    let mut table = [[0; 16]; 16];
+    let mut active = 0;
+    while active < 16 {
+        let (mut from, mut to) = (0, 0);
+        while from < 16 {
+            if active >> (from / 4) & 1 == 1 {
+                table[active][to] = from as u8;
+                to += 1;
+            }
+            from += 1;
+        }
+        active += 1;
+    }
+    table
+};
 
 impl Generator<'_> {
+    fn start_buffer(&mut self, state: Var<P>) {
+        let f = &mut *self.f;
+        let pointer = |f: &mut Builder, field| {
+            let pointer = f.ldr_p(state, field);
+            f.variable(pointer)
+        };
+        let hashes = pointer(f, offset_of!(GroupState, hashes));
+        let filtered = self.steps.iter().any(|s| matches!(s, Step::Keep(_)));
+        let rows = filtered.then(|| {
+            let out = pointer(f, offset_of!(GroupState, rows));
+            let end = f.mov_x_imm(0);
+            let end = f.variable(end);
+            let current = from_fn(|group| {
+                let first = f.constant(from_fn(|i| (group * 4 + i) as u32));
+                f.variable(first)
+            });
+            BufferedRows { out, end, current }
+        });
+        self.buffer = Some(Buffer { hashes, rows });
+    }
+
+    fn finish_buffer(&mut self, parameters: Parameters) {
+        let count = match self.buffer {
+            Some(Buffer { rows: Some(BufferedRows { end, .. }), .. }) => self.f.lsr_x(end, 2),
+            Some(_) => parameters.rows.fixed(),
+            None => return,
+        };
+        self.f.str_x(count, parameters.state, offset_of!(GroupState, buffered));
+    }
+
     fn start_totals(&mut self) {
         let sums = self.steps.iter().filter(|s| matches!(s, Step::Sum { .. })).count();
         // With little else to do, a single running sum would be what the loop waits for.
@@ -109,9 +160,9 @@ impl Generator<'_> {
             self.totals.push(Total::Sum { sums, slot });
         }
         let mut counts: Vec<(Option<usize>, Vec<usize>)> = vec![];
-        for &step in self.steps {
+        for step in self.steps {
             // Values that can't be null here are counted together with the rows.
-            let (what, slot) = match step {
+            let (what, slot) = match *step {
                 Step::CountRows { slot } => (None, slot),
                 Step::CountValues { value, slot } => (self.nullable_column(value), slot),
                 _ => continue,
@@ -133,7 +184,7 @@ impl Generator<'_> {
             Step::Column { out, column } if *out == value => Some(*column),
             _ => None,
         });
-        column.filter(|&c| self.inputs[c].valid.is_some())
+        column.filter(|c| self.columns[c].valid.is_some())
     }
 
     /// Generates the loop over all rows.
@@ -145,13 +196,19 @@ impl Generator<'_> {
 
         let start = self.f.place_here();
         self.step([None; GROUPS]);
-        for i in 0..self.inputs.len() {
-            let Input { values, valid, ty } = self.inputs[i];
+        for &Column { values, valid, ty } in self.columns.values() {
             let next = self.f.add_p_imm(values, ROWS_PER_STEP * ty.width());
             self.f.set(values, next);
             if let Some(valid) = valid {
                 let next = self.f.add_p_imm(valid, 1);
                 self.f.set(valid, next);
+            }
+        }
+        if let Some(Buffer { rows: Some(rows), .. }) = &self.buffer {
+            for current in rows.current {
+                let step = self.f.constant([ROWS_PER_STEP as u32; 4]);
+                let next = self.f.add_4s(current, step);
+                self.f.set(current, next);
             }
         }
         let next = self.f.sub_x_imm(left, ROWS_PER_STEP);
@@ -174,8 +231,8 @@ impl Generator<'_> {
     /// Generates the steps of the loop once.
     fn step(&mut self, mut active: [Active; GROUPS]) {
         let mut values: HashMap<Value, [Group; GROUPS]> = HashMap::new();
-        for &step in self.steps {
-            match step {
+        for step in self.steps {
+            match *step {
                 Step::Column { out, column } => {
                     values.insert(out, self.column(column));
                 }
@@ -213,13 +270,25 @@ impl Generator<'_> {
                         self.sum(g, group.lanes, mask, low, high);
                     }
                 }
+                Step::Hash { out, ref of, mask } => {
+                    let groups = from_fn(|g| {
+                        let of: Vec<Group> = of.iter().map(|(value, _)| values[value][g]).collect();
+                        Group { lanes: Lanes::Narrow(self.hash(&of, mask)), valid: None }
+                    });
+                    values.insert(out, groups);
+                }
+                Step::Buffer { hash } => {
+                    let hashes = values[&hash].map(|group| if let Lanes::Narrow(lanes) = group.lanes { lanes } else { unreachable!() });
+                    self.append(hashes, active);
+                }
+                _ => unreachable!("`{step}` is only for single rows"),
             }
         }
     }
 
     fn column(&mut self, column: usize) -> [Group; GROUPS] {
-        let Input { values, valid, ty } = self.inputs[column];
-        let f = &mut self.f;
+        let Column { values, valid, ty } = self.columns[&column];
+        let f = &mut *self.f;
         let valid = valid.map(|valid| f.ld1r_16b(valid));
         let lanes = match ty {
             ColumnType::Int32 => {
@@ -241,7 +310,7 @@ impl Generator<'_> {
     }
 
     fn compare(&mut self, op: Comparison, left: Lanes, right: Lanes) -> Val<S4> {
-        let f = &mut self.f;
+        let f = &mut *self.f;
         let mask = match (left, right) {
             (Lanes::Narrow(l), Lanes::Narrow(r)) => match op {
                 Comparison::Eq | Comparison::Ne => f.cmeq_4s(l, r),
@@ -263,6 +332,62 @@ impl Generator<'_> {
             _ => unreachable!("both sides have the same type"),
         };
         if op == Comparison::Ne { f.not_q(mask).cast() } else { mask }
+    }
+
+    /// The same as [`hash::hash`].
+    fn hash(&mut self, of: &[Group], mask: u32) -> Val<S4> {
+        let mut words = vec![];
+        for group in of {
+            let lanes = match group.lanes {
+                Lanes::Wide([a, b]) => vec![self.f.uzp1_4s(a.cast(), b.cast()), self.f.uzp2_4s(a.cast(), b.cast())],
+                Lanes::Narrow(lanes) | Lanes::Mask(lanes) => vec![lanes],
+            };
+            words.extend(lanes.into_iter().map(|lanes| group.valid.map_or(lanes, |valid| self.f.and(lanes, valid))));
+        }
+        let f = &mut *self.f;
+        let multiplier = f.constant::<S4>([hash::MULTIPLIER; 4]);
+        let mut mixed: Option<Val<S4>> = None;
+        for word in words {
+            let input = mixed.map_or(word, |mixed| f.eor(mixed, word));
+            let product = f.mul_4s(input, multiplier);
+            let high = f.ushr_4s(product, hash::SHIFT);
+            mixed = Some(f.eor(product, high));
+        }
+        let last = f.constant::<S4>([hash::LAST_MULTIPLIER; 4]);
+        let hash = f.mul_4s(mixed.expect("there is at least one key"), last);
+        if mask == u32::MAX {
+            return hash;
+        }
+        let mask = f.constant::<S4>([mask; 4]);
+        f.and(hash, mask)
+    }
+
+    fn append(&mut self, hashes: [Val<S4>; GROUPS], active: [Active; GROUPS]) {
+        let f = &mut *self.f;
+        let buffer = self.buffer.as_ref().unwrap();
+        let Some(rows) = &buffer.rows else {
+            f.stp_q(hashes[0], hashes[1], buffer.hashes, 0);
+            let next = f.add_p_imm(buffer.hashes, ROWS_PER_STEP * 4);
+            return f.set(buffer.hashes, next);
+        };
+        for (g, active) in active.into_iter().enumerate() {
+            // Adds up which lanes are active in the low 4 bits, and how many above.
+            let numbers = f.constant::<S4>([16 + 1, 16 + 2, 16 + 4, 16 + 8]);
+            let numbers = f.and(active.expect("there is a filter"), numbers);
+            let sum = f.uaddlv_4s(numbers);
+            let sum = f.fmov_x_d(sum);
+            let lanes = f.and_x_imm(sum, backend::Mask(BitRange { start: 0, len: 4 }));
+            let count = f.lsr_x(sum, 4);
+            let table = f.constant::<P>(MOVE_TO_FRONT.as_ptr() as u64);
+            let order = f.ldr_q_at(table, lanes);
+            let hashes = f.tbl_16b(hashes[g].cast(), order.cast());
+            let numbers = rows.current[g].fixed();
+            let numbers = f.tbl_16b(numbers.cast(), order.cast());
+            f.str_q_byte(hashes, buffer.hashes, rows.end);
+            f.str_q_byte(numbers, rows.out, rows.end);
+            let end = f.add_x_lsl(rows.end, count, 2);
+            f.set(rows.end, end);
+        }
     }
 
     fn both(&mut self, a: Active, b: Active) -> Active {

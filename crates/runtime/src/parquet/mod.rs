@@ -7,11 +7,12 @@ pub mod thrift;
 
 use crate::{
     Column, ColumnType, Error, Result, Schema,
-    program::{BATCH, Program, Worker},
     schedule::{Cancel, Fetch, Fetched},
+    sink::{BATCH, Sink},
     storage::{LocalFile, Storage},
 };
 use column::{ColumnReader, PADDING};
+use compiler::{Condition, PipelineColumn};
 use metadata::{Metadata, TAIL, footer_len};
 use std::{io, path::Path, sync::Arc};
 
@@ -86,26 +87,26 @@ impl ParquetTable {
         Ok(ParquetTable { files, columns, unsupported })
     }
 
-    /// The columns that a program reads.
-    fn columns(&self, program: &Program) -> Vec<&TableColumn> {
-        program.pipeline.columns.iter().map(|c| &self.columns[c.number]).collect()
-    }
-
     pub fn schema(&self) -> Schema {
-        let column = |c: &TableColumn| Column { name: c.name.clone(), ty: c.ty, nullable: c.files.iter().any(|f| f.optional) };
-        Schema { columns: self.columns.iter().map(column).collect(), unsupported: self.unsupported.clone() }
+        let groups = || self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().map(move |group| (i, group)));
+        let column = |c: &TableColumn| {
+            let ranges = groups().filter_map(|(i, group)| group.values(c.files[i].leaf, c.ty));
+            // Without any values, all bounds are right.
+            let (min, max) = ranges.reduce(|(min, max), (a, b)| (min.min(a), max.max(b))).unwrap_or((0, 0));
+            Column { name: c.name.clone(), ty: c.ty, nullable: c.files.iter().any(|f| f.optional), min, max }
+        };
+        let columns = self.columns.iter().map(column).collect();
+        Schema { rows: groups().map(|(_, group)| group.rows).sum(), columns, unsupported: self.unsupported.clone() }
     }
 
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
     /// groups where no row can pass the filter, according to the footer.
-    pub(crate) fn morsels(&self, program: &Program) -> Vec<(Morsel, Fetch)> {
-        let columns = self.columns(program);
-        let conditions = &program.pipeline.conditions;
+    pub(crate) fn morsels(&self, columns: &[PipelineColumn], conditions: &[Condition]) -> Vec<(Morsel, Fetch)> {
         let mut morsels = vec![];
         for (i, file) in self.files.iter().enumerate() {
             for (row_group, group) in file.metadata.row_groups.iter().enumerate() {
                 if conditions.iter().all(|c| group.can_match(c, self.columns[c.column].files[i].leaf)) {
-                    let ranges = columns.iter().map(|c| group.range(c.files[i].leaf)).collect();
+                    let ranges = columns.iter().map(|c| group.range(self.columns[c.number].files[i].leaf)).collect();
                     let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING };
                     morsels.push((Morsel { file: i, row_group }, fetch));
                 }
@@ -114,13 +115,21 @@ impl ParquetTable {
         morsels
     }
 
-    pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, worker: &mut Worker, buffers: &mut Vec<Buffers>, cancel: &Cancel) -> Result<()> {
+    pub(crate) fn run(
+        &self,
+        morsel: Morsel,
+        data: &Fetched,
+        columns: &[PipelineColumn],
+        buffers: &mut Vec<Buffers>,
+        sink: &mut impl Sink,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
-        let columns = self.columns(worker.program);
         buffers.resize_with(columns.len(), Buffers::default);
         let mut readers = vec![];
         for ((column, bytes), buffers) in columns.iter().zip(&data.ranges).zip(buffers) {
+            let column = &self.columns[column.number];
             let in_file = &column.files[morsel.file];
             let pages = row_group.pages(in_file.leaf, bytes)?;
             readers.push(ColumnReader::new(column.ty, in_file.optional, pages, buffers));
@@ -135,9 +144,9 @@ impl ParquetTable {
             for reader in &mut readers {
                 batch.push(reader.read(rows)?);
             }
-            unsafe { worker.run(&mut batch, rows) };
+            unsafe { sink.batch(&mut batch, rows)? };
         }
-        worker.end_morsel();
+        sink.end_morsel();
         Ok(())
     }
 }

@@ -5,7 +5,7 @@ use super::{
     runs::{Levels, Run, Runs},
     thrift::Reader,
 };
-use crate::{ColumnType, Error, Result, kernels::decode, program::BATCH, snappy};
+use crate::{ColumnType, Error, Result, kernels::decode, sink::BATCH, snappy};
 use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_CODE_WIDTH, ROWS_PER_STEP};
 use std::{iter::Peekable, vec::IntoIter};
 

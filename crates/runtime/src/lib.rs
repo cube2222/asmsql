@@ -1,22 +1,28 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
+mod groups;
 mod kernels;
 mod memory;
 mod parquet;
-mod program;
+mod result;
 mod schedule;
+mod sink;
 mod snappy;
 mod storage;
+mod totals;
 
 pub use compiler::{Column, ColumnType, Schema};
+pub use groups::{GroupOptions, Strategy};
 pub use kernels::Compiled;
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
+pub use result::{QueryResult, Rows};
 pub use schedule::Cancel;
 pub use storage::{BoxFuture, LocalFile, MappedBytes, Storage};
 
-use program::{Program, Worker};
+use compiler::{Kind, Pipelines};
 use schedule::{Budget, BufferPool, Fetched};
+use sink::{BatchKernel, Sink};
 use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 #[derive(Debug, thiserror::Error)]
@@ -30,20 +36,13 @@ pub enum Error {
     /// Something about a Parquet file that we can't read.
     #[error("{0}")]
     File(String),
+    #[error("the groups need more than the limit of {} MB of memory", .0 >> 20)]
+    GroupMemory(usize),
     #[error("the query was cancelled")]
     Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Debug)]
-pub struct QueryResult {
-    pub names: Vec<String>,
-    pub rows: Vec<Vec<Option<i64>>>,
-    /// The kernels that had to be generated. If several queries run at once, it can include some of
-    /// the others'.
-    pub compiled: Compiled,
-}
 
 pub enum Table {
     Memory(MemoryTable),
@@ -82,12 +81,16 @@ pub struct Options {
     /// The most memory that data from files may take, before decompressing it. A single morsel can
     /// still take more.
     pub memory: usize,
+    /// The most memory that the groups of a query may take. If they need more, the query fails.
+    pub group_memory: usize,
+    pub groups: GroupOptions,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Options { threads, memory: 1 << 30 }
+        let installed = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as usize * libc::sysconf(libc::_SC_PAGESIZE) as usize };
+        Options { threads, memory: 1 << 30, group_memory: installed / 2, groups: GroupOptions::default() }
     }
 }
 
@@ -139,11 +142,21 @@ impl Engine {
             Ok::<_, Error>(table.schema())
         })?;
         let table = table.expect("the query has a table");
-        let program = Program::new(&query.plan);
-        let totals = self.run(&program, &table, cancel)?;
+        let pipelines = Pipelines::new(&query.plan, self.options.groups.hash_mask)?;
+        let rows = match &pipelines.kind {
+            Kind::Totals(totals) => {
+                let kernel = BatchKernel::new(&totals.pipeline);
+                let workers = self.scan(&table, &pipelines, cancel, || Ok(totals::Worker::new(totals, &kernel)))?;
+                totals::finish(totals, workers)?
+            }
+            Kind::Groups(grouping) => {
+                let shared = groups::Groups::new(grouping, &self.options);
+                let workers = self.scan(&table, &pipelines, cancel, || groups::Worker::new(&shared))?;
+                groups::finish(&shared, workers, cancel)?
+            }
+        };
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(table));
-        let rows = vec![program.finish(&totals)?];
         Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before) })
     }
 
@@ -163,8 +176,15 @@ impl Engine {
         Ok(Arc::new(self.open(&paths)?.into()))
     }
 
-    /// Runs a program over a whole table, and returns the added up states of all workers.
-    fn run(&self, program: &Program, table: &Table, cancel: &Cancel) -> Result<Vec<i128>> {
+    /// Reads a whole table with several threads, and returns the sinks that they filled.
+    fn scan<S: Sink + Send>(
+        &self,
+        table: &Table,
+        pipelines: &Pipelines,
+        cancel: &Cancel,
+        start: impl Fn() -> Result<S> + Sync,
+    ) -> Result<Vec<S>> {
+        let Pipelines { columns, conditions, .. } = pipelines;
         let (sender, ready) = crossbeam_channel::unbounded();
         let mut fetching = None;
         match table {
@@ -174,29 +194,23 @@ impl Engine {
             }
             Table::Parquet(table) => {
                 let budget = Budget::new(START_MEMORY, self.options.memory);
-                let (morsels, pool) = (table.morsels(program), self.read_buffers.clone());
+                let (morsels, pool) = (table.morsels(columns, conditions), self.read_buffers.clone());
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, cancel.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
         }
-        let start = || (Worker::new(program), self.column_buffers.lock().unwrap().pop().unwrap_or_default());
-        let workers = schedule::run_workers(self.options.threads, ready, cancel, start, |(worker, buffers), morsel| {
-            match (table, morsel) {
-                (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, worker),
-                (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, worker, buffers, cancel)?,
-                _ => unreachable!("morsels belong to their table"),
-            }
-            Ok(())
+        let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default()));
+        let workers = schedule::run_workers(self.options.threads, ready, cancel, start, |(sink, buffers), morsel| match (table, morsel) {
+            (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, columns, sink),
+            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, columns, buffers, sink, cancel),
+            _ => unreachable!("morsels belong to their table"),
         });
         if let Some(fetching) = fetching {
             // If it panicked, the queue ended early, and the result would be missing rows.
             self.io.block_on(fetching).unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         }
-        let mut totals = vec![0; program.pipeline.slots];
-        for (worker, buffers) in workers? {
-            totals.iter_mut().zip(worker.totals()).for_each(|(total, part)| *total += part);
-            self.column_buffers.lock().unwrap().push(buffers);
-        }
-        Ok(totals)
+        let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().unzip();
+        self.column_buffers.lock().unwrap().append(&mut buffers);
+        Ok(sinks)
     }
 }

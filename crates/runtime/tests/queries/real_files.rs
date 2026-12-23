@@ -21,11 +21,13 @@ fn compare(files: &[&str], per_column: usize) {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let values = sample.iter().map(|row| row[i].map(|v| v as i64)).collect();
+            let values = sample.iter().map(|row| row[0][i].map(|v| v as i64)).collect();
             TestColumn { name: c.name, ty: c.ty, values, nullable: c.nullable }
         })
         .collect();
-    let queries = queries(&columns, "t", per_column, 1);
+    let mut queries = queries(&columns, "t", per_column, 1);
+    // Fewer of these, because their results can be large.
+    queries.extend(grouping_queries(&columns, "t", 1, 1).into_iter().step_by(per_column));
     let expected = expected(&view, &queries);
     engine.add("t", table);
     let next = std::sync::atomic::AtomicUsize::new(0);

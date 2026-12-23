@@ -221,11 +221,11 @@ pub fn run_workers<M: Send, S: Send>(
     threads: usize,
     ready: Receiver<Result<M>>,
     cancel: &Cancel,
-    start: impl Fn() -> S + Sync,
+    start: impl Fn() -> Result<S> + Sync,
     process: impl Fn(&mut S, M) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
     let work = || {
-        let mut state = start();
+        let mut state = start().inspect_err(|_| cancel.cancel())?;
         // The queue ends when the last sender is dropped, which also happens after cancelling.
         for morsel in &ready {
             if cancel.is_cancelled() {
@@ -235,6 +235,10 @@ pub fn run_workers<M: Send, S: Send>(
         }
         Ok(state)
     };
+    if threads == 1 {
+        let state = work()?;
+        return if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(vec![state]) };
+    }
     let results: Vec<Result<S>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
         threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()

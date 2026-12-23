@@ -1,12 +1,14 @@
 //! Turns SQL into code for the backend:
 //!
 //! ```text
-//! SQL → front end → Plan → pipeline builder → Pipeline (loops, as plain data) → code generator → Function
+//! SQL → front end → Plan → pipeline builder → Pipelines (loops, as plain data) → code generator → Function
 //! ```
 
+mod build;
 mod decode;
 mod front_end;
 mod generate;
+mod hash;
 mod interpret;
 mod pipeline;
 mod plan;
@@ -14,8 +16,12 @@ mod snappy;
 
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH};
 pub use front_end::parse;
-pub use generate::{ColumnBatch, PipelineFn, ROWS_PER_STEP};
-pub use pipeline::{Output, Pipeline, PipelineColumn, Step, Value};
+pub use generate::{ColumnBatch, DONE, GroupState, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
+pub use hash::{PARTITION_BITS, PARTITIONS};
+pub use interpret::{Results, Rows};
+pub use pipeline::{
+    Cell, Field, FieldType, Grouping, Input, Kind, Layout, Loop, Output, Pipeline, PipelineColumn, Pipelines, Step, Totals, Value,
+};
 pub use plan::{Aggregate, Column, ColumnType, Comparison, Condition, Expr, Plan, Schema};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 
@@ -27,6 +33,8 @@ pub enum Error {
     Unsupported(String),
     #[error("there is no column `{0}`")]
     UnknownColumn(String),
+    #[error("column `{0}` is neither in `GROUP BY` nor in an aggregate")]
+    NotGrouped(String),
     #[error("the result of a sum doesn't fit in 64 bits")]
     SumOverflow,
 }

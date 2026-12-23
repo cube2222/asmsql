@@ -1,6 +1,6 @@
 //! Test data, and DuckDB to compare with.
 
-use runtime::{ColumnType, Engine, Options};
+use runtime::{ColumnType, Engine, GroupOptions, Options, Strategy};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -10,6 +10,23 @@ use std::{
 /// An engine with few threads, because many tests run at once.
 pub fn engine() -> Engine {
     Engine::new(Options { threads: 3, ..Default::default() })
+}
+
+/// Engines that group in different ways, which are chosen so that rare cases happen all the time.
+pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
+    let groups = |strategy, table_size, hash_mask| GroupOptions { strategy, table_size, hash_mask };
+    let all = u32::MAX;
+    let options = [
+        ("default", GroupOptions::default()),
+        ("tiny tables", groups(Strategy::Adaptive, 0, all)),
+        ("tiny tables, never direct", groups(Strategy::Aggregate, 0, all)),
+        ("always direct", groups(Strategy::Partition, 0, all)),
+        // Only 4 partitions, each with 64 different slots at most.
+        ("bad hashes", groups(Strategy::Adaptive, 0, 0xc0fc_0000)),
+        ("bad hashes, always direct", groups(Strategy::Partition, 0, 0xc0fc_0000)),
+    ];
+    let engine = |groups| Engine::new(Options { threads: 3, groups, ..Default::default() });
+    options.into_iter().map(|(name, options)| (name, engine(options))).collect()
 }
 
 /// SplitMix64.
@@ -103,6 +120,44 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
     queries
 }
 
+/// Queries with one to three keys. Each column is the first key of `per_column` of them.
+pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
+    let mut random = Random(seed);
+    let mut queries = vec![];
+    for first in columns {
+        for _ in 0..per_column {
+            let mut keys = vec![&first.name];
+            keys.extend((0..random.below(4) / 2).map(|_| &random.pick(columns).name));
+            // `HAVING` hides groups, but they still fail if their sum doesn't fit. That has its own test.
+            let having = random.below(3) == 0;
+            let fits = |c: &&TestColumn| !having || c.ty == ColumnType::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
+            let values: Vec<&TestColumn> = columns.iter().filter(fits).collect();
+            let mut aggregates: Vec<String> = (0..random.below(4)).map(|_| format!("sum({})", random.pick(&values).name)).collect();
+            if random.below(3) > 0 {
+                aggregates.push("count(*)".into());
+            }
+            let mut outputs: Vec<&str> = keys.iter().map(|k| &k[..]).filter(|_| random.below(5) > 0).collect();
+            outputs.extend(aggregates.iter().map(|a| &a[..]));
+            if outputs.is_empty() {
+                outputs.push(keys[0]);
+            }
+            let mut sql = format!("SELECT {} FROM {table}", outputs.join(", "));
+            if random.below(2) == 0 {
+                let column = random.pick(columns);
+                let constant = if column.values.is_empty() { 5 } else { random.pick(&column.values).unwrap_or(1) };
+                sql += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
+            }
+            sql += &format!(" GROUP BY {}", keys.iter().map(|k| &k[..]).collect::<Vec<_>>().join(", "));
+            if having {
+                let what = if aggregates.is_empty() { keys[0] } else { random.pick(&aggregates) };
+                sql += &format!(" HAVING {what} {} {}", random.pick(&["=", "<>", "<", "<=", ">", ">="]), random.below(20));
+            }
+            queries.push(sql);
+        }
+    }
+    queries
+}
+
 /// Runs statements in DuckDB, one per line, and returns what they print.
 pub fn duckdb(script: &str) -> String {
     let mut child = Command::new("duckdb")
@@ -148,26 +203,46 @@ pub fn create_table(columns: &[TestColumn], directory: &Path) -> String {
 
 pub type Row = Vec<Option<i128>>;
 
-/// Runs queries that return a single row each.
-pub fn expected(setup: &str, queries: &[String]) -> Vec<Row> {
-    let script: String = queries.iter().map(|q| format!("{q};\n")).collect();
+/// Runs queries, and returns the sorted rows of each.
+pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
+    let script: String = queries.iter().map(|q| format!("{q};\nSELECT 'end';\n")).collect();
     let output = duckdb(&format!("{setup}{script}"));
     let cell = |cell: &str| (cell != "NULL").then(|| cell.parse().unwrap());
-    let rows: Vec<Row> = output.lines().map(|line| line.split(',').map(cell).collect()).collect();
-    assert_eq!(rows.len(), queries.len());
+    let mut results = vec![];
+    let mut rows = vec![];
+    for line in output.lines() {
+        if line == "end" {
+            rows.sort();
+            results.push(std::mem::take(&mut rows));
+        } else {
+            rows.push(line.split(',').map(cell).collect());
+        }
+    }
+    assert_eq!(results.len(), queries.len());
+    results
+}
+
+/// Our rows, sorted.
+pub fn rows(result: &runtime::QueryResult) -> Vec<Row> {
+    let mut rows: Vec<Row> = result.rows.iter().map(|row| row.map(|v| v.map(i128::from)).collect()).collect();
+    rows.sort();
     rows
 }
 
 /// Compares our result with DuckDB's, whose sums have 128 bits.
-pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected: &Row) {
+pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected: &[Row]) {
     let fits = |v: &Option<i128>| v.is_none_or(|v| i64::try_from(v).is_ok());
     match ours {
         Ok(result) => {
-            let rows: Vec<Row> = result.rows.iter().map(|row| row.iter().map(|v| v.map(i128::from)).collect()).collect();
-            assert_eq!(rows, std::slice::from_ref(expected), "{query}");
+            let rows = rows(&result);
+            if rows != expected {
+                let differs = rows.iter().zip(expected).position(|(a, b)| a != b).unwrap_or(rows.len().min(expected.len()));
+                let (ours, theirs) = (rows.get(differs), expected.get(differs));
+                panic!("{query}: {} rows instead of {}, and row {differs} is {ours:?} instead of {theirs:?}", rows.len(), expected.len());
+            }
         }
         Err(runtime::Error::Compiler(compiler::Error::SumOverflow)) => {
-            assert!(!expected.iter().all(fits), "{query}: overflowed, but the result is {expected:?}")
+            assert!(!expected.iter().flatten().all(fits), "{query}: overflowed, but all results fit")
         }
         Err(error) => panic!("{query}: {error}"),
     }

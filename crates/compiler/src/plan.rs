@@ -36,10 +36,22 @@ pub struct Column {
     pub name: String,
     pub ty: ColumnType,
     pub nullable: bool,
+    /// All values are between these two.
+    pub min: i64,
+    pub max: i64,
+}
+
+impl Column {
+    /// A column that can have any value of its type.
+    pub fn new(name: impl Into<String>, ty: ColumnType, nullable: bool) -> Self {
+        Column { name: name.into(), ty, nullable, min: ty.min(), max: ty.max() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
+    /// The number of rows in the table.
+    pub rows: usize,
     pub columns: Vec<Column>,
     /// Names of columns that exist, but have a type we can't handle, or not the same one in all files.
     pub unsupported: Vec<String>,
@@ -50,13 +62,16 @@ pub enum Plan {
     Scan { schema: Schema },
     /// Keeps the rows for which the predicate is true, so neither false nor null.
     Filter { input: Box<Plan>, predicate: Expr },
-    /// Without groups, so it always returns one row.
-    Aggregate { input: Box<Plan>, aggregates: Vec<Aggregate> },
+    /// Makes a row for each distinct combination of the keys, or a single one if there are no keys.
+    /// Its columns are the keys, which are columns of the input, and then the aggregates.
+    Aggregate { input: Box<Plan>, keys: Vec<usize>, aggregates: Vec<Aggregate> },
+    /// Picks columns of the input, by number.
+    Project { input: Box<Plan>, columns: Vec<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    /// By its number in the scanned table.
+    /// By its number in the input.
     Column(usize),
     Constant(i64),
     /// Both sides have the same type.
@@ -118,7 +133,7 @@ impl Condition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Aggregate {
     CountRows,
     /// The sum of a column, or null if there are no values.

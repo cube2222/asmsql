@@ -206,15 +206,32 @@ instructions! { cpu;
     /// `n & (m >> by)`
     and_x_lsr(n: X, m: X, by: Shift64) -> (d: X)
         "and x{d}, x{n}, x{m}, lsr #{by}" [0x8a400000 | m << 16 | by << 10 | n << 5 | d] { n & m >> by }
+    /// The low 32 bits of the product.
+    mul_w(n: X, m: X) -> (d: X)
+        "mul w{d}, w{n}, w{m}" [0x1b007c00 | m << 16 | n << 5 | d] { (n as u32).wrapping_mul(m as u32) as u64 }
+    /// `n ^ (m >> by)`, on the low 32 bits.
+    eor_w_lsr(n: X, m: X, by: Left32) -> (d: X)
+        "eor w{d}, w{n}, w{m}, lsr #{by}" [0x4a400000 | m << 16 | by << 10 | n << 5 | d] { (n as u32 ^ m as u32 >> by) as u64 }
     orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
     eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
     lsl_x(n: X, by: Shift64) -> (d: X)
         "lsl x{d}, x{n}, #{by}" [0xd3400000 | ((64 - by) % 64) << 16 | (63 - by) << 10 | n << 5 | d] { n << by }
     lsr_x(n: X, by: Shift64) -> (d: X) "lsr x{d}, x{n}, #{by}" [0xd340fc00 | by << 16 | n << 5 | d] { n >> by }
 
+    /// Only looks at the low 6 bits of `by`.
+    lsr_x_by(n: X, by: X) -> (d: X) "lsr x{d}, x{n}, x{by}" [0x9ac02400 | by << 16 | n << 5 | d] { n >> (by & 63) }
+    /// Keeps the sign.
+    asr_x(n: X, by: Shift64) -> (d: X)
+        "asr x{d}, x{n}, #{by}" [0x9340fc00 | by << 16 | n << 5 | d] { (n as i64 >> by) as u64 }
+
     /// The given bits, moved to the bottom.
     ubfx_x(n: X, bits: BitRange) -> (d: X) "ubfx x{d}, x{n}, {bits}" [0xd3400000 | bits | n << 5 | d] { bits.of(n) }
 
+    /// 1 if the comparison holds, else 0.
+    compare_x(a: X, cond: Cond, b: X) -> (d: X)
+        "cmp x{a}, x{b}\ncset x{d}, {cond}"
+        [0xeb00001f | b << 16 | a << 5, 0x9a9f07e0 | (cond ^ 1) << 12 | d]
+        { cond.holds(a, b) as u64 }
     /// Picks `yes` if the comparison holds, else `no`.
     select_x(a: X, cond: Cond, b: X, yes: X, no: X) -> (d: X)
         "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
@@ -224,6 +241,11 @@ instructions! { cpu;
         "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
         [0xeb00001f | b << 16 | a << 5, 0x9a800000 | no << 16 | cond << 12 | yes << 5 | d]
         { if cond.holds(a, b) { yes } else { no } }
+    /// Picks `yes` if `a` and `b` are the same, else `no`.
+    select_same_p(a: P, b: P, yes: P, no: P) -> (d: P)
+        "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, eq"
+        [0xeb00001f | b << 16 | a << 5, 0x9a800000 | no << 16 | yes << 5 | d]
+        { if a == b { yes } else { no } }
     /// Picks `yes` if any of the bits in the mask are set, else `no`.
     select_bits_p(a: X, mask: Mask, yes: P, no: P) -> (d: P)
         "tst x{a}, #{mask}\ncsel x{d}, x{yes}, x{no}, ne"
@@ -258,13 +280,21 @@ instructions! { cpu;
     /// Adds an index that counts elements of 1, 2, 4, 8 or 16 bytes.
     add_p_scaled(p: P, i: Index, by: Lane<4>) -> (d: P)
         "add x{d}, x{p}, x{i}, lsl #{by}" [0x8b000000 | i << 16 | by << 10 | p << 5 | d] { p.wrapping_add(i << by) }
+    /// `p + i * size`
+    madd_p(p: P, i: Index, size: X) -> (d: P)
+        "madd x{d}, x{i}, x{size}, x{p}" [0x9b000000 | size << 16 | p << 10 | i << 5 | d] { p.wrapping_add(i.wrapping_mul(size)) }
     ldr_p(p: P, off: Offset8) -> (d: P) "ldr x{d}, [x{p}, #{off}]" [0xf9400000 | off << 10 | p << 5 | d] { cpu.load(p + off) }
+
+    ldr_p_at(p: P, i: Index) -> (d: P)
+        "ldr x{d}, [x{p}, x{i}, lsl #3]" [0xf8607800 | i << 16 | p << 5 | d] { cpu.load(p + i * 8) }
 
     // ---- Loads and stores ----
 
     ldr_x(p: P, off: Offset8) -> (t: X) "ldr x{t}, [x{p}, #{off}]" [0xf9400000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
     str_x(t: X, p: P, off: Offset8) -> () "str x{t}, [x{p}, #{off}]" [0xf9000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
     str_p(t: P, p: P, off: Offset8) -> () "str x{t}, [x{p}, #{off}]" [0xf9000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
+    str_p_at(t: P, p: P, i: Index) -> ()
+        "str x{t}, [x{p}, x{i}, lsl #3]" [0xf8207800 | i << 16 | p << 5 | t] { cpu.store(p + i * 8, t) }
     ldr_x_at(p: P, i: Index) -> (t: X)
         "ldr x{t}, [x{p}, x{i}, lsl #3]" [0xf8607800 | i << 16 | p << 5 | t] { cpu.load(p + i * 8) }
     /// Loads 64 bits from any offset below 256.
@@ -279,6 +309,14 @@ instructions! { cpu;
         "ldrb w{t}, [x{p}, #{off}]" [0x39400000 | off << 10 | p << 5 | t] { cpu.load::<u8>(p + off) as u64 }
     ldrb_at(p: P, i: Index) -> (t: X)
         "ldrb w{t}, [x{p}, x{i}]" [0x38606800 | i << 16 | p << 5 | t] { cpu.load::<u8>(p + i) as u64 }
+    /// Loads 32 bits without extending the sign.
+    ldr_w(p: P, off: Offset4) -> (t: X)
+        "ldr w{t}, [x{p}, #{off}]" [0xb9400000 | off << 10 | p << 5 | t] { cpu.load::<u32>(p + off) as u64 }
+    /// Loads 32 bits and extends the sign.
+    ldrsw(p: P, off: Offset4) -> (t: X)
+        "ldrsw x{t}, [x{p}, #{off}]" [0xb9800000 | off << 10 | p << 5 | t] { cpu.load::<i32>(p + off) as u64 }
+    /// Stores the low 32 bits.
+    str_w(t: X, p: P, off: Offset4) -> () "str w{t}, [x{p}, #{off}]" [0xb9000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t as u32) }
     /// Loads 32 bits without extending the sign.
     ldr_w_at(p: P, i: Index) -> (t: X)
         "ldr w{t}, [x{p}, x{i}, lsl #2]" [0xb8607800 | i << 16 | p << 5 | t] { cpu.load::<u32>(p + i * 4) as u64 }
@@ -342,6 +380,10 @@ instructions! { cpu;
         "add v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
     sub_4s(n: S4, m: S4) -> (d: S4)
         "sub v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
+    mul_4s(n: S4, m: S4) -> (d: S4)
+        "mul v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea09c00 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_mul(m[i])) }
+    ushr_4s(n: S4, by: Right32) -> (d: S4)
+        "ushr v{d}.4s, v{n}.4s, #{by}" [0x6f000400 | (64 - by) << 16 | n << 5 | d] { n.map(|n| (n as u64 >> by) as u32) }
     sub_2d(n: D2, m: D2) -> (d: D2)
         "sub v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
     /// Adds neighboring lanes, which are signed, to the wider lanes of `a`.

@@ -107,6 +107,13 @@ impl<T: Vector> Val<T> {
     }
 }
 
+impl<T: Type> Var<T> {
+    /// The variable as a value, without copying it. It must not be set while the result is in use.
+    pub fn fixed(self) -> Val<T> {
+        Val { register: self.register, ty: PhantomData }
+    }
+}
+
 /// What can be passed for an operand of type `O`.
 pub trait Argument<O: Operand> {
     fn field(self) -> O::Field<Virtual>;
@@ -300,6 +307,11 @@ impl Builder {
     pub fn orr<T: Vector>(&mut self, n: impl Argument<T>, m: impl Argument<T>) -> Val<T> {
         let (n, m): (Val<Q>, Val<Q>) = (any(n), any(m));
         self.orr_q(n, m).cast()
+    }
+
+    pub fn eor<T: Vector>(&mut self, n: impl Argument<T>, m: impl Argument<T>) -> Val<T> {
+        let (n, m): (Val<Q>, Val<Q>) = (any(n), any(m));
+        self.eor_q(n, m).cast()
     }
 
     /// `yes` where the mask is set, `no` elsewhere.

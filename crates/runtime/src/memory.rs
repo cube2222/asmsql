@@ -1,10 +1,10 @@
 //! Tables in memory, for testing and for measuring queries without IO and decoding.
 
 use crate::{
-    Column, ColumnType, Schema,
-    program::{BATCH, Worker},
+    Column, ColumnType, Result, Schema,
+    sink::{BATCH, Sink},
 };
-use compiler::{ColumnBatch, ROWS_PER_STEP};
+use compiler::{ColumnBatch, PipelineColumn, ROWS_PER_STEP};
 use std::ops::Range;
 
 const MORSEL: usize = 128 * 1024;
@@ -14,28 +14,38 @@ pub struct MemoryColumn {
     rows: usize,
     /// With room to read up to the next multiple of `ROWS_PER_STEP`.
     values: Vec<u8>,
-    /// A bit for each row, set if it isn't null.
+    /// A bit for each row, set if it isn't null. Has whole groups of 64.
     valid: Option<Vec<u8>>,
+    /// The smallest and largest value.
+    min: i64,
+    max: i64,
 }
 
 impl MemoryColumn {
-    fn from_bytes(ty: ColumnType, rows: usize, mut values: Vec<u8>) -> Self {
+    fn new(ty: ColumnType, rows: usize, bytes: impl Iterator<Item = u8>, present: impl Iterator<Item = i64>) -> Self {
+        let mut values = Vec::with_capacity(rows.next_multiple_of(ROWS_PER_STEP) * ty.width());
+        values.extend(bytes);
         values.resize(rows.next_multiple_of(ROWS_PER_STEP) * ty.width(), 0);
-        MemoryColumn { ty, rows, values, valid: None }
+        let range = |(min, max): (i64, i64), v: i64| (min.min(v), max.max(v));
+        let (min, max) = present.fold((i64::MAX, i64::MIN), range);
+        // Without any values, all bounds are right.
+        let (min, max) = if min > max { (0, 0) } else { (min, max) };
+        MemoryColumn { ty, rows, values, valid: None, min, max }
     }
 
     pub fn int32(values: &[i32]) -> Self {
-        Self::from_bytes(ColumnType::Int32, values.len(), values.iter().flat_map(|v| v.to_le_bytes()).collect())
+        let numbers = values.iter().map(|v| *v as i64);
+        Self::new(ColumnType::Int32, values.len(), values.iter().flat_map(|v| v.to_le_bytes()), numbers)
     }
 
     pub fn int64(values: &[i64]) -> Self {
-        Self::from_bytes(ColumnType::Int64, values.len(), values.iter().flat_map(|v| v.to_le_bytes()).collect())
+        Self::new(ColumnType::Int64, values.len(), values.iter().flat_map(|v| v.to_le_bytes()), values.iter().copied())
     }
 
     pub fn nullable(ty: ColumnType, values: &[Option<i64>]) -> Self {
         let bytes = values.iter().flat_map(|v| v.unwrap_or(0).to_le_bytes().into_iter().take(ty.width()));
-        let mut column = Self::from_bytes(ty, values.len(), bytes.collect());
-        let mut valid = vec![0; values.len().div_ceil(8)];
+        let mut column = Self::new(ty, values.len(), bytes, values.iter().copied().flatten());
+        let mut valid = vec![0; values.len().div_ceil(64) * 8];
         values.iter().enumerate().for_each(|(i, v)| valid[i / 8] |= (v.is_some() as u8) << (i % 8));
         column.valid = Some(valid);
         column
@@ -57,27 +67,31 @@ impl MemoryTable {
     }
 
     pub fn schema(&self) -> Schema {
-        let column = |(name, c): (&String, &MemoryColumn)| Column { name: name.clone(), ty: c.ty, nullable: c.valid.is_some() };
-        Schema { columns: self.names.iter().zip(&self.columns).map(column).collect(), unsupported: vec![] }
+        let column = |(name, c): (&String, &MemoryColumn)| {
+            Column { name: name.clone(), ty: c.ty, nullable: c.valid.is_some(), min: c.min, max: c.max }
+        };
+        let columns = self.names.iter().zip(&self.columns).map(column).collect();
+        Schema { rows: self.rows, columns, unsupported: vec![] }
     }
 
     pub(crate) fn morsels(&self) -> impl Iterator<Item = Range<usize>> {
         (0..self.rows).step_by(MORSEL).map(|start| start..self.rows.min(start + MORSEL))
     }
 
-    pub(crate) fn run(&self, morsel: Range<usize>, worker: &mut Worker) {
+    pub(crate) fn run(&self, morsel: Range<usize>, columns: &[PipelineColumn], sink: &mut impl Sink) -> Result<()> {
         let mut batch = vec![];
         for start in morsel.clone().step_by(BATCH) {
             batch.clear();
-            batch.extend(worker.program.pipeline.columns.iter().map(|c| {
+            batch.extend(columns.iter().map(|c| {
                 let column = &self.columns[c.number];
                 ColumnBatch {
                     values: column.values[start * column.ty.width()..].as_ptr(),
                     valid: column.valid.as_ref().map_or(std::ptr::null(), |valid| valid[start / 8..].as_ptr()),
                 }
             }));
-            unsafe { worker.run(&mut batch, BATCH.min(morsel.end - start)) };
+            unsafe { sink.batch(&mut batch, BATCH.min(morsel.end - start))? };
         }
-        worker.end_morsel();
+        sink.end_morsel();
+        Ok(())
     }
 }

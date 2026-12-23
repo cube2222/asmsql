@@ -114,7 +114,7 @@ fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engi
         in_progress: Default::default(),
         most: Default::default(),
     }));
-    let mut engine = Engine::new(Options { threads: 3, memory });
+    let mut engine = Engine::new(Options { threads: 3, memory, ..Default::default() });
     let table = engine.open_storage(vec![Arc::new(slow.clone())]).unwrap();
     engine.add("t", table);
     (engine, slow)

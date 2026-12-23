@@ -218,6 +218,12 @@ impl RowGroup {
         nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
     }
 
+    /// Bounds for the values of a column, or `None` if there are only nulls.
+    pub fn values(&self, leaf: usize, ty: ColumnType) -> Option<(i64, i64)> {
+        let Statistics { min, max, nulls } = self.chunks[leaf].statistics;
+        (nulls != Some(self.rows)).then(|| (min.unwrap_or(ty.min()), max.unwrap_or(ty.max())))
+    }
+
     /// Where the pages of a column are in the file.
     pub fn range(&self, leaf: usize) -> Range<u64> {
         self.chunks[leaf].range.clone()

@@ -40,7 +40,10 @@ fn select(mut statements: Vec<Statement>) -> Result<ast::Select> {
     let items = list(select.projection.iter().map(|i| i.to_string()).collect());
     let from = list(select.from.iter().map(|f| f.to_string()).collect());
     let filter = select.selection.as_ref().map_or(String::new(), |s| format!(" WHERE {s}"));
-    if text != format!("SELECT {items} FROM {from}{filter}") {
+    let keys = list(keys(&select)?.iter().map(|k| k.to_string()).collect());
+    let group_by = if keys.is_empty() { keys } else { format!(" GROUP BY {keys}") };
+    let having = select.having.as_ref().map_or(String::new(), |h| format!(" HAVING {h}"));
+    if text != format!("SELECT {items} FROM {from}{filter}{group_by}{having}") {
         return unsupported(format!("a clause in `{text}`"));
     }
     Ok(*select)
@@ -57,25 +60,77 @@ fn table(select: &ast::Select) -> Result<String> {
     }
 }
 
+fn keys(select: &ast::Select) -> Result<&[ast::Expr]> {
+    match &select.group_by {
+        ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => Ok(keys),
+        other => unsupported(other),
+    }
+}
+
 fn resolve(select: &ast::Select, schema: Schema) -> Result<Query> {
-    let mut names = vec![];
-    let mut aggregates = vec![];
+    let mut groups = Groups { schema: &schema, keys: vec![], aggregates: vec![] };
+    for key in keys(select)? {
+        let ast::Expr::Identifier(name) = key else { return unsupported(format!("grouping by `{key}`")) };
+        let (key, _) = column(name, &schema)?;
+        if !groups.keys.contains(&key) {
+            groups.keys.push(key);
+        }
+    }
+    let (mut names, mut columns) = (vec![], vec![]);
     for item in &select.projection {
         let (expr, name) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, expr.to_string()),
             SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
             _ => return unsupported(item),
         };
-        aggregates.push(aggregate(expr, &schema)?);
+        columns.push(groups.output(expr)?.0);
         names.push(name);
     }
-    let predicate = select.selection.as_ref().map(|s| comparison(s, &schema)).transpose()?;
+    let having = match &select.having {
+        Some(having) if groups.keys.is_empty() => return unsupported(format!("`HAVING {having}` without `GROUP BY`")),
+        having => having.as_ref().map(|h| comparison(h, &mut |side| groups.output(side))).transpose()?,
+    };
+    let filter = |side: &ast::Expr| match side {
+        ast::Expr::Identifier(name) => column(name, &schema).map(|(number, column)| (number, column.ty)),
+        _ => unsupported(side),
+    };
+    let predicate = select.selection.as_ref().map(|s| comparison(s, &mut { filter })).transpose()?;
 
-    let mut plan = Plan::Scan { schema };
-    if let Some(predicate) = predicate {
-        plan = Plan::Filter { input: Box::new(plan), predicate };
+    let Groups { keys, aggregates, .. } = groups;
+    let filtered = |input, predicate| match predicate {
+        Some(predicate) => Plan::Filter { input: Box::new(input), predicate },
+        None => input,
+    };
+    let input = Box::new(filtered(Plan::Scan { schema }, predicate));
+    let input = Box::new(filtered(Plan::Aggregate { input, keys, aggregates }, having));
+    Ok(Query { plan: Plan::Project { input, columns }, names })
+}
+
+/// Collects what the query needs to know about each group.
+struct Groups<'a> {
+    schema: &'a Schema,
+    keys: Vec<usize>,
+    aggregates: Vec<Aggregate>,
+}
+
+impl Groups<'_> {
+    /// The number and type of the column that `Plan::Aggregate` has for an expression.
+    fn output(&mut self, expr: &ast::Expr) -> Result<(usize, ColumnType)> {
+        if let ast::Expr::Identifier(name) = expr
+            && !self.keys.is_empty()
+        {
+            let (number, column) = column(name, self.schema)?;
+            let key = self.keys.iter().position(|k| *k == number);
+            return key.map(|key| (key, column.ty)).ok_or_else(|| Error::NotGrouped(name.value.clone()));
+        }
+        let aggregate = aggregate(expr, self.schema)?;
+        let known = self.aggregates.iter().position(|a| *a == aggregate);
+        let number = known.unwrap_or_else(|| {
+            self.aggregates.push(aggregate);
+            self.aggregates.len() - 1
+        });
+        Ok((self.keys.len() + number, ColumnType::Int64))
     }
-    Ok(Query { plan: Plan::Aggregate { input: Box::new(plan), aggregates }, names })
 }
 
 fn column<'a>(name: &Ident, schema: &'a Schema) -> Result<(usize, &'a Column)> {
@@ -102,9 +157,10 @@ fn aggregate(expr: &ast::Expr, schema: &Schema) -> Result<Aggregate> {
     }
 }
 
-fn comparison(expr: &ast::Expr, schema: &Schema) -> Result<Expr> {
+/// A comparison between a constant and something that `resolve` knows the number and type of.
+fn comparison(expr: &ast::Expr, resolve: &mut impl FnMut(&ast::Expr) -> Result<(usize, ColumnType)>) -> Result<Expr> {
     let (left, op, right) = match expr {
-        ast::Expr::Nested(inner) => return comparison(inner, schema),
+        ast::Expr::Nested(inner) => return comparison(inner, resolve),
         ast::Expr::BinaryOp { left, op, right } => (left, op, right),
         _ => return unsupported(expr),
     };
@@ -117,13 +173,13 @@ fn comparison(expr: &ast::Expr, schema: &Schema) -> Result<Expr> {
         BinaryOperator::GtEq => Comparison::Ge,
         _ => return unsupported(expr),
     };
-    let (name, op, constant) = match (&**left, &**right) {
-        (ast::Expr::Identifier(name), other) => (name, op, other),
-        (other, ast::Expr::Identifier(name)) => (name, op.swapped(), other),
+    let (side, op, constant) = match (integer(left), integer(right)) {
+        (_, Ok(constant)) => (left, op, constant),
+        (Ok(constant), _) => (right, op.swapped(), constant),
         _ => return unsupported(expr),
     };
-    let (number, column) = column(name, schema)?;
-    let (op, constant) = fit(op, integer(constant)?, column.ty);
+    let (number, ty) = resolve(side)?;
+    let (op, constant) = fit(op, constant, ty);
     Ok(Expr::Compare { op, left: Box::new(Expr::Column(number)), right: Box::new(Expr::Constant(constant)) })
 }
 
@@ -162,29 +218,63 @@ mod tests {
     use super::*;
 
     fn plan(sql: &str) -> Result<Query> {
-        let column = |name: &str, ty| Column { name: name.into(), ty, nullable: false };
-        let columns = vec![column("a", ColumnType::Int32), column("v", ColumnType::Int64)];
+        let columns = vec![Column::new("a", ColumnType::Int32, false), Column::new("v", ColumnType::Int64, false)];
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            Ok(Schema { columns, unsupported: vec!["url".into()] })
+            Ok(Schema { rows: 10, columns, unsupported: vec!["url".into()] })
         })
     }
 
-    fn predicate(sql: &str) -> (Comparison, i64) {
-        let Ok(Query { plan: Plan::Aggregate { input, .. }, .. }) = plan(&format!("SELECT count(*) FROM ints WHERE {sql}")) else {
-            panic!("{sql}")
+    /// What the query does with the table and with the groups, and which columns it picks at the end.
+    struct Parts {
+        filter: Option<(Comparison, i64)>,
+        keys: Vec<usize>,
+        aggregates: Vec<Aggregate>,
+        /// Starts with the number of the column.
+        having: Option<(usize, Comparison, i64)>,
+        columns: Vec<usize>,
+    }
+
+    fn parts(sql: &str) -> Parts {
+        let filter = |plan: Plan| match plan {
+            Plan::Filter { input, predicate: Expr::Compare { op, left, right } } => {
+                let (Expr::Column(column), Expr::Constant(constant)) = (*left, *right) else { panic!("{sql}") };
+                (*input, Some((column, op, constant)))
+            }
+            plan => (plan, None),
         };
-        let Plan::Filter { predicate: Expr::Compare { op, right, .. }, .. } = *input else { panic!("{sql}") };
-        let Expr::Constant(constant) = *right else { panic!("{sql}") };
-        (op, constant)
+        let Plan::Project { input, columns } = plan(sql).unwrap().plan else { panic!("{sql}") };
+        let (Plan::Aggregate { input, keys, aggregates }, having) = filter(*input) else { panic!("{sql}") };
+        let filter = filter(*input).1.map(|(_, op, constant)| (op, constant));
+        Parts { filter, keys, aggregates, having, columns }
+    }
+
+    fn predicate(sql: &str) -> (Comparison, i64) {
+        parts(&format!("SELECT count(*) FROM ints WHERE {sql}")).filter.unwrap()
     }
 
     #[test]
     fn names_and_aggregates() {
-        let query = plan("select SUM(V), count(*) as n, sum(a) from ints").unwrap();
-        assert_eq!(query.names, ["SUM(V)", "n", "sum(a)"]);
-        let Plan::Aggregate { aggregates, .. } = query.plan else { panic!() };
-        assert_eq!(aggregates, [Aggregate::Sum(1), Aggregate::CountRows, Aggregate::Sum(0)]);
+        let sql = "select SUM(V), count(*) as n, sum(a), sum(v) from ints";
+        assert_eq!(plan(sql).unwrap().names, ["SUM(V)", "n", "sum(a)", "sum(v)"]);
+        let parts = parts(sql);
+        assert_eq!(parts.aggregates, [Aggregate::Sum(1), Aggregate::CountRows, Aggregate::Sum(0)]);
+        assert_eq!(parts.columns, [0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn groups() {
+        let all = parts("select count(*), A, sum(v) from ints where v > 5 group by v, a, V having sum(a) < 3000000000");
+        assert_eq!(all.filter, Some((Comparison::Gt, 5)));
+        assert_eq!(all.keys, [1, 0]);
+        assert_eq!(all.aggregates, [Aggregate::CountRows, Aggregate::Sum(1), Aggregate::Sum(0)]);
+        assert_eq!(all.having, Some((4, Comparison::Lt, 3_000_000_000)));
+        assert_eq!(all.columns, [2, 1, 3]);
+        // Keys keep their own type.
+        assert_eq!(parts("select v from ints group by a, v having 3000000000 > a").having, Some((0, Comparison::Le, i32::MAX as i64)));
+        assert!(matches!(plan("select a, count(*) from ints group by v"), Err(Error::NotGrouped(_))));
+        assert!(matches!(plan("select v from ints group by v having a = 1"), Err(Error::NotGrouped(_))));
+        assert!(matches!(plan("select count(*) from ints group by b"), Err(Error::UnknownColumn(_))));
     }
 
     #[test]
@@ -213,8 +303,21 @@ mod tests {
             "select count(a) from ints",
             "select sum(a) from ints limit 1",
             "select sum(a) from ints order by 1",
-            "select sum(a) from ints group by v",
             "select sum(a) from ints having sum(a) > 1",
+            "select a from ints having a > 1",
+            "select sum(a) from ints group by 1",
+            "select sum(a) from ints group by a + 1",
+            "select sum(a) from ints group by url",
+            "select sum(a) from ints group by all",
+            "select sum(a) from ints group by ()",
+            "select sum(a) from ints group by rollup (a)",
+            "select sum(a) from ints group by grouping sets ((a), ())",
+            "select v + 1 from ints group by v",
+            "select v from ints group by v having sum(a) > 1 and v > 2",
+            "select v from ints group by v having sum(a) > v",
+            "select v from ints group by v having min(a) > 1",
+            "select v from ints group by v order by v",
+            "select v from ints group by v limit 1",
             "select sum(a) from ints, ints",
             "select sum(a) from ints join ints on true",
             "select sum(a) from ints as t",

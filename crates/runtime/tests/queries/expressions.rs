@@ -154,6 +154,18 @@ impl Sql {
         self.fallible().iter().map(fails).collect::<Option<String>>().map(|all| all + "false")
     }
 
+    /// Whether it has a constant in it, or something that looks like one.
+    fn has_constant(&self) -> bool {
+        self.ours.split([' ', '(', ')']).any(|word| word.parse::<f64>().is_ok())
+    }
+
+    /// Whether several of these can be multiplied in any order without failing.
+    fn is_small(&self) -> bool {
+        let is_small = |name: &String| ["i_tiny", "b_small", "discount", "price"].iter().any(|small| name.starts_with(small));
+        let has_large_constant = ["2147483647", "3000000000"].iter().any(|large| self.ours.contains(large));
+        !has_large_constant && self.ours.matches("price").count() < 2 && self.columns.as_ref().is_some_and(|columns| columns.iter().all(is_small))
+    }
+
     fn scale(&self) -> u8 {
         if let Type::Decimal { scale, .. } = self.ty { scale } else { 0 }
     }
@@ -249,6 +261,14 @@ impl Expressions<'_> {
         // DuckDB may calculate the first ones even if there are no rows, and `x - x` never.
         if left.is_constant && right.is_constant || left.ours == right.ours {
             return left;
+        }
+        // DuckDB changes the order of products, and adds constants to each other first. Then other parts can fail.
+        let is_nested = left.ours.contains('*') || right.ours.contains('*');
+        if op == "*" && is_nested && !(left.is_small() && right.is_small() && left.ours.matches("price").count() + right.ours.matches("price").count() < 2) {
+            return left;
+        }
+        if op != "*" && (left.is_constant && right.has_constant() || right.is_constant && left.has_constant()) {
+            return if left.is_constant { right } else { left };
         }
         // Not all types have that many digits after the point.
         if op == "*" && left.scale() + right.scale() > 18 {
@@ -360,7 +380,7 @@ impl Expressions<'_> {
             let value = self.number(1);
             let starts_with_constant = value.ours.starts_with("((-7)") || value.ours[1..].starts_with(|c: char| c.is_ascii_digit());
             let is_simple = match value.ours.matches('*').count() {
-                0 => value.exact.is_some() || !starts_with_constant,
+                0 => value.exact.is_some() || !(starts_with_constant || value.ours.starts_with("(-") && value.duckdb.contains("error(")),
                 1 => value.exact.is_none() && !starts_with_constant && !value.duckdb.contains("error("),
                 _ => false,
             };
@@ -550,6 +570,13 @@ impl Expressions<'_> {
     }
 }
 
+/// Leaves out keys that could fail, but only depend on other ones, because DuckDB doesn't calculate them.
+fn independent(keys: Vec<Sql>) -> Vec<Sql> {
+    let is_key = |name: &String| keys.iter().any(|key| key.ours == *name);
+    let depends = |key: &Sql| key.columns.as_ref().is_none_or(|columns| columns.iter().all(is_key));
+    keys.iter().filter(|key| !key.can_fail || !depends(key)).cloned().collect()
+}
+
 /// A query for both engines.
 struct Query {
     ours: String,
@@ -568,6 +595,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
             group.push(key);
         }
     }
+    let group = independent(group);
     let aggregates = (0..1 + table.random.below(4)).map(|_| table.aggregate());
     let mut outputs: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();
     // DuckDB doesn't recognize a key with `AND` or `OR` if it's part of a larger one.
@@ -611,6 +639,7 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
     if keys > 0 {
         let mut group: Vec<Sql> = (0..keys).map(|_| if input.chance(50) { input.column(|_| true).unwrap() } else { input.any(2) }).collect();
         group.retain(|key| !key.is_constant);
+        group = independent(group);
         if group.is_empty() {
             group.extend(input.column(|_| true));
         }

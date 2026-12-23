@@ -373,6 +373,47 @@ fn conditions_with_nulls() {
     }
 }
 
+/// Skipping parts of the table early depends on this. Whatever comes before sorting counts for all rows, and what comes
+/// after it only for those in the result.
+#[test]
+fn pipelines_know_whether_they_can_fail() {
+    let column = |name: &str, ty, min, max| Column { min, max, ..Column::new(name, ty, true) };
+    let (small, large) = ((0, 9), (i32::MIN as i64, i32::MAX as i64));
+    let columns = vec![column("small", Type::Int32, small.0, small.1), column("large", Type::Int32, large.0, large.1), column("wide", Type::Int64, i64::MIN, i64::MAX)];
+    let can_fail = |sql: &str| {
+        let query = parse(&format!("SELECT {sql}"), |_| Ok::<_, Error>(Schema { rows: 1000, columns: columns.clone(), unsupported: vec![] })).unwrap();
+        let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+        pipelines.kind.output().pipeline.can_fail()
+    };
+    for sql in [
+        "small FROM t WHERE large + large > 5 ORDER BY small LIMIT 3",
+        "small FROM t WHERE large > 5 AND wide * small > 9 ORDER BY small LIMIT 3",
+        "small FROM t WHERE small > 5 OR large * small > 9 ORDER BY small LIMIT 3",
+        "small FROM t WHERE CAST(wide AS INTEGER) + small > 5 ORDER BY small LIMIT 3",
+        "small FROM t WHERE large + large > 5 ORDER BY small >= 0 LIMIT 3",
+        "small FROM t ORDER BY large + small LIMIT 3",
+        "small FROM t ORDER BY small, CAST(wide AS INTEGER) LIMIT 3",
+        "small FROM t ORDER BY -wide, small LIMIT 3",
+        // The statistics say that all rows have the same key.
+        "small FROM t ORDER BY (large + small) * 0 LIMIT 3",
+        "large + small FROM t LIMIT 3",
+        "small, sum(wide) FROM t GROUP BY small LIMIT 3",
+        "small FROM t GROUP BY small ORDER BY max(large) + 1 LIMIT 3",
+    ] {
+        assert!(can_fail(sql), "{sql}");
+    }
+    for sql in [
+        "small FROM t WHERE small * small > 5 ORDER BY small + 1, large LIMIT 3",
+        "small FROM t WHERE large + 1 > 5 ORDER BY CAST(small AS INTEGER) LIMIT 3",
+        // The filter only leaves numbers for which this fits.
+        "small FROM t WHERE large BETWEEN 1 AND 5 ORDER BY large * large LIMIT 3",
+        "large + small FROM t ORDER BY small LIMIT 3",
+        "small, sum(large) FROM t GROUP BY small LIMIT 3",
+    ] {
+        assert!(!can_fail(sql), "{sql}");
+    }
+}
+
 /// With this many rows, not even the sum of 32-bit numbers has to fit.
 #[test]
 fn sums_over_huge_tables() {

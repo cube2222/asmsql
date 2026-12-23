@@ -46,7 +46,7 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 
 ## Plan: the first slice of the compiler
 
-**Not started. Check with Kuba before you begin.** Kuba agreed to the overall approach and asked for this description. The points under [Needs Kuba's OK](#needs-kubas-ok) are Claude's proposals.
+**Not started. Kuba agreed to this plan, but asked not to build it yet, so wait for a go-ahead.**
 
 The slice is the smallest version of the real engine that takes a SQL query and runs it as generated ARM64 code:
 
@@ -134,12 +134,14 @@ Each step ends with something that runs and is tested.
 
 `GROUP BY`, joins, sorting, `LIMIT`, strings, floats, expressions, JSON, CSV, zstd, S3, and all loose ideas. Two things only leave room for later: decompression may hand over pieces of a page, and a pipeline's code can be swapped between morsels.
 
-### Needs Kuba's OK
+### Choices
 
-- **Nulls and dictionary encoding.** Both make the slice bigger. Without dictionary support it can't read ClickBench's integer columns, or most columns with repeated values.
-- **SQL parser:** use the `sqlparser` crate instead of writing one.
+Kuba agreed to all of these:
+
+- **Nulls and dictionary encoding are part of the slice,** although both make it bigger. Nulls affect how every filter and sum is generated. Without dictionary support, it couldn't read ClickBench's integer columns, or most columns with repeated values.
+- **SQL parser:** the `sqlparser` crate.
 - **Crates:** one each for the backend, the compiler (front end, pipeline builder and code generator), the runtime, and the command line tool. The backend depends on none of the others.
-- **Overflowing sums:** return an error if a sum doesn't fit in 64 bits. DuckDB returns a 128-bit number instead.
+- **Overflowing sums:** a sum that doesn't fit in 64 bits is an error. DuckDB returns a 128-bit number and DataFusion silently wraps around, so tests can't compare this case directly.
 
 ## Loose ideas
 

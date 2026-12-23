@@ -158,7 +158,12 @@ With several predicates, first run the ones that drop the most rows per unit of 
 - **Feeding the next operator:** push each finished partition onward while it's still in cache.
 - **String keys:** store the hash and length inline, so most mismatches never touch the string.
 
-**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. Which strategies we build isn't decided. Integer sums need a defined overflow behavior.
+**Plan.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. Which strategies we build isn't decided. A sum of integers that doesn't fit in 64 bits is an error.
+
+**Facts: overflowing sums.** Other engines disagree on `sum` over 64-bit integers when the result doesn't fit. We tried adding 1 to the largest one:
+
+- **DuckDB 2.0.1** always returns a 128-bit integer (`HUGEINT`), so the result is right. A plain `+` on 64-bit integers fails with an error instead.
+- **DataFusion 56.0.0** returns a 64-bit integer that silently wraps around to a negative number. So does its plain `+`.
 
 **Facts from papers** (Kuba suggested looking at HyPer's approach to merging):
 

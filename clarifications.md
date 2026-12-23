@@ -11,6 +11,11 @@ This file is written by Agents based on decisions made in conversations. Only de
 - ARM64 only for the foreseeable future, specifically the instruction set of the Apple M4.
 - If amd64 comes later, it gets its own lowering. Duplicated work there is fine. Equivalence tests between the two lowerings keep them honest.
 
+## Structure
+
+- The code is split into four crates: the backend (instructions, IR, register allocation, encoding), the compiler (SQL to IR), the runtime (IO, scheduling, Parquet files), and the command line tool. The backend depends on none of the others.
+- SQL is parsed with the `sqlparser` crate.
+
 ## Code generation
 
 - There is a thin IR: ARM64 instructions over virtual registers, plus blocks and a few pseudo-ops (calls, constants, parallel moves). It is not a portable IR, so operator code can use any M4 instruction directly.
@@ -19,6 +24,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Rows per loop iteration and rows per batch start out as fixed sizes. The compiler may choose them per loop or pipeline later, but in the prototype this made [little difference](research/20261223-prototype-results.md#loop-shape).
 - The instruction encoder can be structured however works best. It doesn't have to follow the 2025 prototype.
 - Register allocation is one pass per loop. Long-lived values keep a register for the whole loop, and short-lived ones take any free register until their last use.
+- A sum of integers that doesn't fit in 64 bits is an error.
 - Each instruction is defined once. The builder, encoder, allocator info, disassembly and test interpreter come from that definition.
 
 ## Execution and IO

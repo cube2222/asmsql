@@ -107,7 +107,7 @@ impl<'a> Content<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snappy::{random_snappy::random_page, tests::{Guarded, Random}};
+    use crate::snappy::tests::{Guarded, Random, random_page};
 
     /// Goes through the content in steps of random sizes.
     fn check(mut content: Content, expected: &[u8], random: &mut Random) {
@@ -139,7 +139,7 @@ mod tests {
         let mut random = Random(2);
         let mut buffer = vec![];
         for _ in 0..1000 {
-            let (page, output) = random_page(&mut |n| random.below(n));
+            let (page, output) = random_page(&mut random);
             let (_guard, page) = Guarded::at_end(&page, PADDING);
             check(unsafe { Content::snappy(page, output.len(), &mut buffer) }, &output, &mut random);
             let (_guard, output) = Guarded::at_end(&output, PADDING);

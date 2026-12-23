@@ -1,26 +1,7 @@
-//! Random Snappy pages, with everything that the format allows. The unit tests of the decompressor also
-//! use this file.
+//! Writes Snappy with random elements of all kinds that the format allows. The unit tests of the
+//! decompressor also use this file.
 //!
 //! `below` returns random numbers that are smaller than its argument.
-
-/// A page with elements that compressors rarely write, and its output.
-pub fn random_page(below: &mut impl FnMut(usize) -> usize) -> (Vec<u8>, Vec<u8>) {
-    let (mut elements, mut output) = (vec![], vec![]);
-    let literals = 1 + below(3);
-    for _ in 0..below(60) {
-        if output.is_empty() || below(3) < literals {
-            let len = literal_len(below);
-            let bytes: Vec<u8> = (0..len).map(|_| below(256) as u8).collect();
-            literal(&bytes, &mut elements, below);
-            output.extend(bytes);
-        } else {
-            let (offset, len) = (random_offset(output.len(), below), 1 + below(64));
-            copy(offset, len, &mut elements, below);
-            (0..len).for_each(|_| output.push(output[output.len() - offset]));
-        }
-    }
-    (page(output.len(), &elements), output)
-}
 
 /// Compresses data into random elements, not necessarily well.
 pub fn compress(data: &[u8], below: &mut impl FnMut(usize) -> usize) -> Vec<u8> {
@@ -62,7 +43,7 @@ pub fn compress(data: &[u8], below: &mut impl FnMut(usize) -> usize) -> Vec<u8> 
     page(data.len(), &elements)
 }
 
-fn literal_len(below: &mut impl FnMut(usize) -> usize) -> usize {
+pub fn literal_len(below: &mut impl FnMut(usize) -> usize) -> usize {
     1 + match below(10) {
         0..5 => below(60),
         5 => below(1000),
@@ -72,12 +53,13 @@ fn literal_len(below: &mut impl FnMut(usize) -> usize) -> usize {
 }
 
 /// How far back a copy goes. Most of them are near.
-fn random_offset(output: usize, below: &mut impl FnMut(usize) -> usize) -> usize {
+pub fn random_offset(output: usize, below: &mut impl FnMut(usize) -> usize) -> usize {
     let far = [1, 20, 2000, 70_000, usize::MAX][below(5)].min(output);
     1 + below(far)
 }
 
-fn literal(bytes: &[u8], elements: &mut Vec<u8>, below: &mut impl FnMut(usize) -> usize) {
+/// Adds a literal.
+pub fn literal(bytes: &[u8], elements: &mut Vec<u8>, below: &mut impl FnMut(usize) -> usize) {
     // The length can take more bytes than it needs.
     let len = bytes.len();
     let needed = [60, 1 << 8, 1 << 16].iter().filter(|most| len > **most).count();
@@ -87,7 +69,8 @@ fn literal(bytes: &[u8], elements: &mut Vec<u8>, below: &mut impl FnMut(usize) -
     elements.extend(bytes);
 }
 
-fn copy(offset: usize, len: usize, elements: &mut Vec<u8>, below: &mut impl FnMut(usize) -> usize) {
+/// Adds a copy of up to 64 bytes.
+pub fn copy(offset: usize, len: usize, elements: &mut Vec<u8>, below: &mut impl FnMut(usize) -> usize) {
     if offset < 2048 && (4..12).contains(&len) && below(10) > 0 {
         elements.extend([(offset >> 8 << 5 | (len - 4) << 2 | 1) as u8, offset as u8]);
     } else if offset < 1 << 16 && below(20) > 0 {
@@ -99,7 +82,8 @@ fn copy(offset: usize, len: usize, elements: &mut Vec<u8>, below: &mut impl FnMu
     }
 }
 
-fn page(mut len: usize, elements: &[u8]) -> Vec<u8> {
+/// Puts the elements after the length of their output.
+pub fn page(mut len: usize, elements: &[u8]) -> Vec<u8> {
     let mut page = vec![];
     while len >= 0x80 {
         page.push(len as u8 | 0x80);

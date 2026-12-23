@@ -252,11 +252,14 @@ fn choose(data: &[u8]) -> Snappy {
 
 #[cfg(test)]
 #[path = "../tests/queries/random_snappy.rs"]
-pub mod random_snappy;
+mod random_snappy;
 
 #[cfg(test)]
 pub mod tests {
-    use super::*;
+    use super::{
+        random_snappy::{compress, copy, literal_len, page, random_offset},
+        *,
+    };
     use std::ptr::null_mut;
 
     pub struct Random(pub u64);
@@ -337,6 +340,26 @@ pub mod tests {
         ]
     }
 
+    /// A page with elements that compressors rarely write, and its output.
+    pub fn random_page(random: &mut Random) -> (Vec<u8>, Vec<u8>) {
+        let below = &mut |n| random.below(n);
+        let (mut elements, mut output) = (vec![], vec![]);
+        let literals = 1 + below(3);
+        for _ in 0..below(60) {
+            if output.is_empty() || below(3) < literals {
+                let len = literal_len(below);
+                let bytes: Vec<u8> = (0..len).map(|_| below(256) as u8).collect();
+                random_snappy::literal(&bytes, &mut elements, below);
+                output.extend(bytes);
+            } else {
+                let (offset, len) = (random_offset(output.len(), below), 1 + below(64));
+                copy(offset, len, &mut elements, below);
+                (0..len).for_each(|_| output.push(output[output.len() - offset]));
+            }
+        }
+        (page(output.len(), &elements), output)
+    }
+
     /// Decompresses a page in both ways. Returns how many bytes were used in place.
     fn check(page: &[u8], expected: &[u8], name: &str) -> usize {
         let (_guard, page) = Guarded::at_end(page, 64);
@@ -379,7 +402,7 @@ pub mod tests {
         for len in [0, 1, 7, 100, 5000, 70_000, 200_000] {
             for (i, sample) in samples(len).into_iter().enumerate() {
                 for _ in 0..5 {
-                    let page = random_snappy::compress(&sample, &mut |n| random.below(n));
+                    let page = compress(&sample, &mut |n| random.below(n));
                     assert!(snap::raw::Decoder::new().decompress_vec(&page).unwrap() == sample);
                     check(&page, &sample, &format!("sample {i} with {len} bytes"));
                 }
@@ -391,7 +414,7 @@ pub mod tests {
     fn random_pages() {
         let mut random = Random(1);
         for i in 0..1000 {
-            let (page, output) = random_snappy::random_page(&mut |n| random.below(n));
+            let (page, output) = random_page(&mut random);
             assert!(snap::raw::Decoder::new().decompress_vec(&page).unwrap() == output);
             check(&page, &output, &format!("page {i}"));
         }

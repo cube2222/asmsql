@@ -3,5 +3,8 @@
 mod common;
 mod memory;
 mod parquet;
+mod parquet_writer;
+mod random_files;
+mod random_snappy;
 mod real_files;
 mod slow_storage;

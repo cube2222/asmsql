@@ -1,0 +1,216 @@
+//! Whole queries over random files, which use everything that the format allows.
+//!
+//! The writer knows the values, so the results don't depend on another reader. DuckDB still reads the
+//! files as well, to make sure that they are valid.
+//!
+//! `PARQUET_SEED` and `PARQUET_TABLES` choose the first table and how many there are. A failure prints the
+//! seed of its table.
+
+use crate::{
+    common::*,
+    parquet_writer::{RandomFile, write},
+};
+use runtime::{BoxFuture, ColumnType, Engine, Options, ParquetTable, Storage, Type};
+use std::{
+    io,
+    ops::Range,
+    path::PathBuf,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
+
+struct RandomTable {
+    seed: u64,
+    columns: Vec<TestColumn>,
+    files: Vec<RandomFile>,
+    /// Whether DuckDB can't read some of the files, although they are valid.
+    exotic: bool,
+}
+
+/// Prints how to reproduce a failure.
+impl Drop for RandomTable {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let layouts: String = self.files.iter().map(|f| &f.layout[..]).collect();
+            eprintln!("{layouts}To repeat this: PARQUET_SEED={} PARQUET_TABLES=1 cargo test -p runtime random_files", self.seed);
+        }
+    }
+}
+
+impl RandomTable {
+    fn new(seed: u64) -> Self {
+        let mut random = Random(seed);
+        let most = *random.pick(&[10, 300, 3000, 3000, 10_000, 50_000]);
+        let rows = random.below(most + 1);
+        // With a number for each row, results show which one is wrong.
+        let numbers = (0..rows as i64).map(Some).collect();
+        let mut columns = vec![TestColumn { name: "id".into(), ty: Type::Int64, values: numbers, nullable: false }];
+        columns.extend((0..1 + random.below(4)).map(|i| random_column(i, rows, &mut random)));
+
+        let exotic = random.below(4) == 0;
+        let mut files = vec![];
+        let mut start = 0;
+        for left in (0..1 + random.below(3)).rev() {
+            let end = if left == 0 { rows } else { start + random.below(rows - start + 1) };
+            files.push(write(&columns, start..end, exotic, &mut random));
+            start = end;
+        }
+        RandomTable { seed, columns, files, exotic }
+    }
+
+    fn rows(&self) -> usize {
+        self.columns[0].values.len()
+    }
+}
+
+/// A column whose values and nulls change their character along the way.
+fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
+    let ty = *random.pick(&[Type::Int32, Type::Int64]);
+    let stored = ty.stored();
+    let most_bits = 1 + random.below(stored.width() * 8);
+    let limits = [stored.min(), stored.min() + 1, -1, 0, 1, stored.max() - 1, stored.max()];
+    let has_limits = random.below(4) == 0;
+    let mut values = vec![];
+    while values.len() < rows {
+        let bits = 1 + random.below(most_bits);
+        let number = |random: &mut Random| {
+            let number = random.next() as i64 >> (64 - bits);
+            if has_limits && random.below(3) == 0 { *random.pick(&limits) } else { number }
+        };
+        let few = [(); 5].map(|()| number(random));
+        let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(20)) as i64);
+        let mut previous = few[0];
+        let most = *random.pick(&[10, 300, 3000, 50_000]);
+        for _ in 0..1 + random.below(most) {
+            let value = match kind {
+                0 => few[0],
+                1 => *random.pick(&few),
+                2 => {
+                    // Sorted, unless the type ends.
+                    previous = previous.wrapping_add(random.below(step as usize + 1) as i64);
+                    if stored == ColumnType::Int32 { previous as i32 as i64 } else { previous }
+                }
+                _ => number(random),
+            };
+            let is_null = match null_kind {
+                0 => true,
+                1 => random.below(2) == 0,
+                2 => random.below(20) == 0,
+                // Kernels always decode 8 values, even if a whole batch has fewer.
+                3 | 4 => random.below(500) > 0,
+                _ => false,
+            };
+            values.push((!is_null).then_some(value));
+        }
+    }
+    values.truncate(rows);
+    let nullable = random.below(3) > 0;
+    if !nullable {
+        values.iter_mut().for_each(|v| *v = v.or(Some(7)));
+    }
+    // Queries leave out sums that could overflow where they can't be compared.
+    let kind = if most_bits > 40 || has_limits { "random" } else { "small" };
+    TestColumn { name: format!("{kind}{number}"), ty, values, nullable }
+}
+
+/// A file that isn't mapped. What comes after the bytes that were asked for is garbage.
+struct InMemory(Arc<Vec<u8>>);
+
+impl Storage for InMemory {
+    fn name(&self) -> String {
+        "a file in memory".into()
+    }
+
+    fn size(&self) -> BoxFuture<io::Result<u64>> {
+        let size = self.0.len() as u64;
+        Box::pin(async move { Ok(size) })
+    }
+
+    fn read(&self, range: Range<u64>, mut buffer: Vec<u8>) -> BoxFuture<io::Result<Vec<u8>>> {
+        let file = self.0.clone();
+        Box::pin(async move {
+            let len = (range.end - range.start) as usize;
+            buffer[..len].copy_from_slice(&file[range.start as usize..range.end as usize]);
+            buffer[len..].fill(0xff);
+            Ok(buffer)
+        })
+    }
+}
+
+fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
+    let schema = table.schema();
+    assert_eq!(schema.rows, rows);
+    for column in columns {
+        let promised = schema.columns.iter().find(|c| c.name == column.name).unwrap();
+        assert_eq!(promised.ty, column.ty);
+        assert!(promised.nullable || !column.values.contains(&None), "{} has nulls", column.name);
+        let is_between = |v: &i64| (promised.min..=promised.max).contains(v);
+        assert!(column.values.iter().flatten().all(is_between), "{} has values outside of {}..={}", column.name, promised.min, promised.max);
+    }
+}
+
+/// Every row with all its values. Without aggregates, no value can be hidden by another one.
+fn all_rows(columns: &[TestColumn], rows: usize) -> (String, Vec<Row>) {
+    let names: Vec<&str> = columns.iter().map(|c| &c.name[..]).collect();
+    let sql = format!("SELECT {0} FROM t GROUP BY {0}", names.join(", "));
+    let cell = |c: &TestColumn, row: usize| c.values[row].map(|v| Cell::Number(v as i128));
+    (sql, (0..rows).map(|row| columns.iter().map(|c| cell(c, row)).collect()).collect())
+}
+
+fn check_table(seed: u64) {
+    let table = RandomTable::new(seed);
+    let columns = &table.columns;
+    let directory = Directory::new(&format!("random-files-{seed}"));
+    let paths: Vec<PathBuf> = (0..table.files.len()).map(|i| directory.0.join(format!("{i}.parquet"))).collect();
+    table.files.iter().zip(&paths).for_each(|(file, path)| std::fs::write(path, &file.bytes).unwrap());
+
+    // With a single thread, the same seed always does the same.
+    let mut engine = Engine::new(Options { threads: 1, ..Default::default() });
+    let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
+    let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
+    check_schema(&opened, columns, table.rows());
+    engine.add("t", opened);
+    let (sql, rows) = all_rows(columns, table.rows());
+    check(&sql, engine.query(&sql), &rows);
+
+    let mut queries = queries(columns, "t", 2, seed);
+    queries.extend(grouping_queries(columns, "t", 1, seed));
+    let setup = create_table(columns, &directory.0);
+    let expected_rows = expected(&setup, &queries);
+    for (query, expected) in queries.iter().zip(&expected_rows) {
+        check(query, engine.query(query), expected);
+    }
+    if !table.exotic {
+        let files: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
+        let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}], union_by_name = true);\n", files.join(", "));
+        queries.push(sql);
+        let from_files = expected(&view, &queries);
+        for (query, (theirs, expected)) in queries.iter().zip(from_files.iter().zip(expected_rows.iter().chain([&rows]))) {
+            assert!(theirs == expected, "DuckDB reads something else from the files: {query}");
+        }
+    }
+}
+
+#[test]
+fn random_files() {
+    fn setting<T: FromStr>(name: &str, default: T) -> T {
+        std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+    }
+    let first = setting("PARQUET_SEED", 1);
+    let next = AtomicU64::new(first);
+    let end = first + setting("PARQUET_TABLES", 200);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while let seed = next.fetch_add(1, Relaxed)
+                    && seed < end
+                {
+                    check_table(seed);
+                }
+            });
+        }
+    });
+}

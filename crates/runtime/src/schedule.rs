@@ -310,6 +310,25 @@ mod tests {
     }
 
     #[test]
+    fn enough_ends_the_work_without_an_error() {
+        let (sender, ready) = crossbeam_channel::unbounded();
+        (0..1000).for_each(|morsel| sender.send(Ok(morsel)).unwrap());
+        drop(sender);
+        let cancel = Cancel::new();
+        let stop = Stop::new(&cancel);
+        let process = |done: &mut usize, morsel| {
+            *done += 1;
+            if morsel == 10 {
+                stop.enough();
+            }
+            Ok(())
+        };
+        let done: usize = run_workers(1, ready, &stop, || Ok(0), process).unwrap().iter().sum();
+        assert_eq!(done, 11);
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[test]
     fn cancelling_wakes_up_everything_that_waits() {
         runtime().block_on(async {
             let cancel = Cancel::new();

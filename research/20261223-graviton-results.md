@@ -85,12 +85,33 @@ Times in ms, for the first query in a new process (best of 5 or 7) and for the b
 | | Own pool, small pages | 69.3 | 49.1 | 1,238 MB |
 
 - **For repeated queries, mimalloc is as good as a pool.** Both keep the memory.
-- **For the first query, the pool is much better:** almost twice as fast as today, and about 1.4x as fast as mimalloc. Most of that already comes from taking memory in large regions, even without large pages.
+- **For the first query, the pool is much better,** at 1.7 to 2x as fast as today. Why is explained [below](#why-the-first-query-gets-faster-as-well).
 - **jemalloc gave the memory back after each query,** also with settings that should make it keep it (`dirty_decay_ms:-1`). We don't know why.
 - **Queries without groups don't care.** They were equally fast with all of them, and so was the pool with mimalloc added.
 - **On the M4, only jemalloc makes a difference,** and a bad one: grouping got up to twice as slow. All others were within a few percent.
 
 The scripts for this weren't kept either.
+
+### Why the first query gets faster as well
+
+Kuba asked why keeping memory for later would help the first query. It doesn't, but two other things do. These are first queries in a new process, best of 9 in ms. "Whole process" includes its end, when the system takes all memory back:
+
+| Query | Memory | Query | Whole process | Page faults |
+|---|---|---|---|---|
+| 20M rows, 2M groups | The system's allocator | 63.8 | 67.6 | 90,818 |
+| | Own pool, small pages | 34.7 | 57.5 | 93,338 |
+| | Own pool, large pages | 33.6 | 36.7 | 2,148 |
+| | The system's allocator, with three settings | 29.2 | 32.1 | 1,499 |
+| 20M rows, 8.6M groups | The system's allocator | 103.0 | 105.6 | 177,308 |
+| | Own pool, small pages | 69.6 | 115.3 | 186,063 |
+| | Own pool, large pages | 62.5 | 67.1 | 3,438 |
+| | The system's allocator, with three settings | 58.2 | 62.6 | 2,404 |
+
+- **Large pages are the main reason.** There are 40 to 50 times fewer pages to set up.
+- **Not giving memory back during the query** looks just as good if only the query is timed, but most of that cost just moves to the end of the process. Today, the smaller query asks the system for memory 4,158 times and gives it back 4,126 times (`strace`), as every larger buffer is handled on its own.
+- **The system's allocator can do all of this by itself.** The settings tell it to take memory in regions of at least 64 MB, to never treat a large buffer separately, and to keep what's freed (`MALLOC_TOP_PAD_`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`). Ubuntu 26.04 then uses large pages without being asked. It's the fastest of all versions here, also when [queries are repeated](#half-of-the-time-for-grouping-goes-to-getting-memory).
+
+We haven't measured how much memory these settings keep in use.
 
 ## What the port needed
 

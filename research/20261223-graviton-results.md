@@ -87,6 +87,25 @@ Best runs in ms. "Whole process" is for a process that only runs this query, and
 - **Time the whole process, not just the query.** A pool with small pages looked nearly as good at first (34.7 ms), but most of the cost had only moved to the end of the process (57.5 ms).
 - **Queries without groups** take the same time with all of them.
 
+### What each setting does
+
+Kuba asked how much of this comes from large pages, and how much from keeping memory. Best runs in ms, for 2M groups / 8.6M groups / ClickBench by two keys:
+
+| | Whole process, one query | Repeated |
+|---|---|---|
+| Default | 65 / 106 / 56 | 47 / 102 / 32 |
+| All three settings, but large pages turned off in Linux | 54 / 108 / 57 | 25 / 48 / 26 |
+| All three settings | 32 / 63 / 34 | 23 / 46 / 26 |
+| Without the setting to keep what's freed | 32 / 63 / 34 | 23 / 46 / 26 |
+| Only regions of 64 MB | 36 / 86 / 39 | 27 / 79 / 29 |
+| Only no separate buffers | 53 / 105 / 55 | 45 / 93 / 28 |
+| Only keeping what's freed | 67 / 137 / 56 | 58 / 129 / 34 |
+
+- **The first query gets faster because of large pages.** Without them, the settings gain little or nothing there.
+- **Repeated queries get faster because memory is kept.** Large pages add at most 7%.
+- **The setting to keep what's freed has no effect.** With the other two, the process keeps the same amount without it (1,017 instead of 1,061 MB with 2M groups, 2,123 instead of 2,126 MB with 8.6M). On its own, it makes things slower.
+- **So these settings can't be used to get large pages, but still give memory back.** Only jemalloc did that here, and it was slower when queries were repeated (see above).
+
 ### How much memory it takes
 
 - **The peak is about twice as high as before,** for example 1,100 instead of 521 MB with 2M groups. Our buffers are often larger than what's used of them. With small pages, the unused parts cost nothing.

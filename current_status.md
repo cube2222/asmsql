@@ -10,11 +10,9 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000"
 ```
 
-It's within 10% of the hand-written prototype, and 1.5 to 2.7x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. ([Results](research/20261223-first-slice-results.md))
+By the best run it's within 10% of the hand-written prototype (the medians are usually 3-13% behind), and 1.5 to 2.7x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. ([Results](research/20261223-first-slice-results.md))
 
-**Next come two things,** and neither is started: the [Snappy experiments](#plan-snappy-experiments), and the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`. Kuba asked for both plans on 2026-12-23 and agreed to all [choices](#agreed-choices) in them. Wait for a go-ahead before building.
-
-**Order:** the measurement and the first Snappy experiment, then the second slice, then the other two experiments.
+**In progress:** the measurement and the first of the [Snappy experiments](#plan-snappy-experiments). Next is the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`, and then the other two experiments. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -143,7 +141,7 @@ Kuba agreed to all of these:
 
 ## Plan: Snappy experiments
 
-**Not started.** For plain Parquet, Snappy takes about 85% of the CPU time that a simple query spends after reading, even with our own decompressor. These are three separate experiments. Each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data. We write down the result either way.
+**The first one is in progress.** For plain Parquet, Snappy takes about 85% of the CPU time that a simple query spends after reading, even with our own decompressor. These are three separate experiments. Each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data. We write down the result either way.
 
 **Before that, one measurement.** To let threads finish together, the engine handles the last 20 row groups one by one. If they have a single page per column, there's nothing to interleave. We don't know yet whether that costs more than it gains.
 
@@ -173,6 +171,7 @@ SELECT k, sum(v), count(*) FROM ints WHERE a < 500000 GROUP BY k HAVING count(*)
 - **`HAVING`** with one comparison.
 - **Results with many rows,** in any order.
 - **Skipping row groups** whose min/max statistics rule out the filter. All integer columns in our test files have them.
+- **Min/max statistics for tables in memory,** which show when 64-bit sums are enough.
 
 ### Architecture
 
@@ -236,7 +235,8 @@ Kuba agreed to all of these:
 - **Several key columns from the start.** It's more work, but the layout and the comparisons then depend on the query, which is where generated code should help.
 - **`HAVING` is included,** mainly for the benchmarks. Without it, they'd measure how fast each engine prints millions of groups.
 - **Groups have to fit in memory.** A query that needs more than its limit fails with an error.
-- **Sums per group stay exact,** which takes 128 bits per sum instead of the prototype's 64, and so more memory traffic. Where the statistics prove that a sum can't overflow, the code uses 64 bits.
+- **Sums per group stay exact,** which takes 128 bits per sum instead of the prototype's 64, and so more memory traffic. Where the statistics prove that a sum can't overflow, the code uses 64 bits. In the same way, the number of rows can prove that 32 bits are enough for a count.
+- **Tables in memory get statistics too:** the smallest and largest value of each column, computed when the table is created. Without them, sums over these tables would always take 128 bits. Groups would then be about twice as big as the prototype's 16 bytes, and most of the [speed goals](#done-when) are for tables in memory.
 - **`ORDER BY` with `LIMIT` waits for a third slice,** although most ClickBench queries with `GROUP BY` need it.
 
 ## Loose ideas

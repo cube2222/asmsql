@@ -24,7 +24,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Rows per loop iteration and rows per batch start out as fixed sizes. The compiler may choose them per loop or pipeline later, but in the prototype this made [little difference](research/20261223-prototype-results.md#loop-shape).
 - The instruction encoder can be structured however works best. It doesn't have to follow the 2025 prototype.
 - Register allocation is one pass per loop. Long-lived values keep a register for the whole loop, and short-lived ones take any free register until their last use.
-- A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`, where sums take 128 bits, or 64 if statistics prove that's enough.
+- A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`, where sums take 128 bits, or 64 if statistics prove that's enough. Tables in memory have min/max statistics for this as well.
 - Each instruction is defined once. The builder, encoder, allocator info, disassembly and test interpreter come from that definition.
 
 ## Execution and IO

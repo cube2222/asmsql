@@ -26,7 +26,7 @@ Why we chose what we did, where it isn't obvious:
 
 - **Nulls last, in both directions.** `ORDER BY x DESC LIMIT 10` should return the ten largest values, and not ten nulls. `NULLS FIRST` is there for everything else. (Claude)
 - **Errors instead of wrong numbers.** Kuba agreed to this for sums and arithmetic.
-- **`avg` as a float.** Kuba agreed to this. Its sum stays exact until the end.
+- **`avg` as a float,** also for decimals. An average usually has no exact decimal form, so both ways have to round, and a float keeps about 16 digits wherever the point is. Four more digits also wouldn't fit into our decimals, because a `DECIMAL(15, 2)` would then need 19. The downsides are that it looks less tidy, and that comparing it for equality is risky. The sum stays exact until the end. Kuba agreed to this, also after hearing that DataFusion returns a decimal.
 - **A date plus months stays a date,** because nothing in the result needs a time of day. (Claude)
 - **`5 / 2` is 2.5,** because silently losing the `.5` surprises people. Kuba agreed to this. Division has to wait for floats, and whole numbers can get their own operator, `//`, as in DuckDB.
 - **`1.5` is a decimal,** so it stays exact, and filters such as `l_discount BETWEEN 0.05 AND 0.07` include the right rows. Kuba asked whether this is slower than a float, and agreed after this reasoning, which we haven't measured yet:

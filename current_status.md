@@ -35,7 +35,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 |---|---|---|
 | Today | 2 | 0 |
 | After the third slice | 13 | 1 |
-| After strings | 30 | 2 |
+| After strings and floats | 30 | 2 |
 | After joins | 30 | 6 |
 | After distinct counts, functions and subqueries | 43 | 22 |
 
@@ -64,7 +64,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 **Design:**
 
 - **A type says what a number means, and separately, how it's stored.** Generated code still only sees 32 and 64-bit integers. A date is a number of days, and a decimal is its value without the point. Decimals can have up to 18 digits, and columns with more can't be read yet.
-- **Arithmetic means `+`, `-`, `*` and negation.** `5 / 2` will be [2.5](research/20261223-sql-semantics.md), so division has to wait for floats.
+- **Arithmetic means `+`, `-`, `*` and negation.** `5 / 2` will be [2.5](research/20261223-sql-semantics.md), so division comes with [floats](#floats).
 - **A plan is a chain:** scan → filter → aggregate → filter → sort → limit → project. Each part has typed expressions over the columns of the one before.
 - **One pipeline makes the results.** Queries without groups go through the same code as a single group. So `avg`, `HAVING` and expressions over aggregates only exist once.
 - **Sort keys become plain unsigned numbers** that are compared from left to right, whatever their type, direction, and where nulls go. So the code that sorts doesn't know about any of that.
@@ -86,7 +86,11 @@ This is about how many benchmark queries can run after each step, from a rough c
 - **`avg` returns a 64-bit float,** as in DuckDB. The sum stays exact, and is only divided at the end. If it doesn't fit in 64 bits, that's not an error, unlike for `sum`. The sum of ClickBench's `UserID` doesn't, for example. Columns with floats still have to wait.
 - **Arithmetic that overflows is an error,** as in DuckDB. DataFusion silently wraps around. The check is left out where statistics prove that it can't happen, and a row that the filter removes never causes an error.
 
-### 2. Strings
+### 2. Strings and floats
+
+Both can be built at the same time (Kuba, 2026-12-23), after a small base with both types. Otherwise, they'd change the same files.
+
+#### Strings
 
 - **Everywhere:** as results, in filters including `LIKE`, as keys in `GROUP BY`, in `min` and `max`, and for sorting.
 - **All of Parquet's usual encodings for them:** plain, dictionary, delta-length, and [`DELTA_BYTE_ARRAY`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet), which Java's library uses. With the last one, strings have to be put together in a buffer, and can't be used in the page.
@@ -105,6 +109,16 @@ This is about how many benchmark queries can run after each step, from a rough c
 - **Byte columns without a label are text,** see the [decision](clarifications.md#parquet).
 
 **Tracks,** after a small base: reading pages, functions, grouping with `min` and `max`, and sorting.
+
+#### Floats
+
+- **Columns with 32 and 64-bit floats,** in filters, calculations, aggregates, as keys, and for sorting.
+- **Division,** where [`5 / 2` is 2.5](research/20261223-sql-semantics.md). Whole numbers can get their own operator, `//`. What `1 / 0` returns is still open.
+- **Parquet's encodings for them:** plain, dictionary, and [`BYTE_STREAM_SPLIT`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet).
+- **The unusual values:** `NaN`, infinity, and 0 and -0, which are equal but have different bits. They matter for grouping, sorting, `min` and `max`, and for skipping row groups, because statistics may not mention `NaN`.
+- **Sums depend on the order of the values,** so the last digits can differ between runs. Whether we want to avoid that is open.
+
+**Goals:** results match DuckDB's and DataFusion's up to the last digits, on data with all of the unusual values. It's faster than both, on columns in memory and in files. The detailed plan isn't written yet.
 
 ### 3. Joins
 
@@ -155,7 +169,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 ### Not in any step yet
 
-Columns with floats, and spilling to disk. Floats also need the encoding [`BYTE_STREAM_SPLIT`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet).
+Spilling to disk.
 
 ## Where to find things
 

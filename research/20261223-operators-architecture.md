@@ -106,7 +106,7 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 
 ### Strings
 
-**Plan.** Kuba agreed to this on 2026-12-23. The short version is in [current_status.md](../current_status.md#2-strings).
+**Plan.** Kuba agreed to this on 2026-12-23. The short version is in [current_status.md](../current_status.md#strings).
 
 **16 bytes per string.** The length comes first. Strings of up to 12 bytes follow right after it, and longer ones have their first 4 bytes and an address there.
 

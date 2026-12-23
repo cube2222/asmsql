@@ -49,12 +49,12 @@ Sources: [Logical types](https://github.com/apache/parquet-format/blob/master/Lo
 **`DELTA_BYTE_ARRAY`** stores how many bytes a value shares with the start of the one before, and then only the rest. So each value depends on the previous one.
 
 - Java's library uses it if it writes version 2, for strings and fixed-length bytes whose dictionary gets too large. By default, it writes version 1, which doesn't.
-- **Plan:** we'll read it as part of [strings](../current_status.md#2-strings). (Kuba agreed on 2026-12-23)
+- **Plan:** we'll read it as part of [strings](../current_status.md#strings). (Kuba agreed on 2026-12-23)
 
 **`BYTE_STREAM_SPLIT`** stores the first bytes of all values together, then all second bytes, and so on. That doesn't save space by itself, but similar bytes end up next to each other and compress better.
 
 - DuckDB uses it for doubles with many different values, [if it writes version 2](#what-real-parquet-files-look-like). Java's library only uses it if it's turned on, also for integers.
-- **Plan:** we'll need it once we have floats. (Kuba agreed on 2026-12-23)
+- **Plan:** we'll read it as part of [floats](../current_status.md#floats). (Kuba agreed on 2026-12-23)
 
 Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), [`DefaultV2ValuesWriterFactory`](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/column/values/factory/DefaultV2ValuesWriterFactory.java) and [`ParquetProperties`](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/column/ParquetProperties.java) in parquet-java
 

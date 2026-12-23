@@ -63,6 +63,35 @@ A fresh page of memory has to be set up by the system when it's first used, and 
 
 The scripts for this weren't kept.
 
+### Other allocators, or a pool of our own
+
+Kuba suggested trying another memory allocator, as DuckDB does. DuckDB's Linux build for ARM64 contains jemalloc, and DataFusion's command line tool [uses mimalloc](https://docs.rs/crate/datafusion-cli/53.1.0/source/src/main.rs). We compared both with a simple pool: it takes memory for groups from regions of 32 MB, asks Linux for large pages, and keeps everything for the next query.
+
+Times in ms, for the first query in a new process (best of 5 or 7) and for the best run when it's repeated. Memory is what the process still holds afterwards:
+
+| Query | Allocator | First | Repeated | Memory |
+|---|---|---|---|---|
+| 20M rows, 2M groups | The system's | 64.3 | 47.0 | 77 MB |
+| | mimalloc 3.7.3 | 49.4 | 23.8 | 1,313 MB |
+| | jemalloc 5.4 | 43.5 | 42.0 | 77 MB |
+| | jemalloc, large pages | 33.7 | 33.0 | 114 MB |
+| | Own pool | 32.9 | 23.5 | 947 MB |
+| | Own pool, small pages | 34.8 | 24.7 | 507 MB |
+| 20M rows, 8.6M groups | The system's | 106.1 | 100.6 | 135 MB |
+| | mimalloc 3.7.3 | 83.6 | 47.0 | 2,305 MB |
+| | jemalloc 5.4 | 86.0 | 85.1 | 100 MB |
+| | jemalloc, large pages | 71.6 | 68.6 | 154 MB |
+| | Own pool | 62.1 | 46.4 | 1,887 MB |
+| | Own pool, small pages | 69.3 | 49.1 | 1,238 MB |
+
+- **For repeated queries, mimalloc is as good as a pool.** Both keep the memory.
+- **For the first query, the pool is much better:** almost twice as fast as today, and about 1.4x as fast as mimalloc. Most of that already comes from taking memory in large regions, even without large pages.
+- **jemalloc gave the memory back after each query,** also with settings that should make it keep it (`dirty_decay_ms:-1`). We don't know why.
+- **Queries without groups don't care.** They were equally fast with all of them, and so was the pool with mimalloc added.
+- **On the M4, only jemalloc makes a difference,** and a bad one: grouping got up to twice as slow. All others were within a few percent.
+
+The scripts for this weren't kept either.
+
 ## What the port needed
 
 - **Executable memory:** on Linux, code is written to normal memory first, which then becomes executable.

@@ -344,11 +344,12 @@ cargo bench -p cli -- all        # everything, several minutes
 
 **Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them when a slice or an experiment is finished.
 
-**Linux and Graviton5.** Copy the repository to an Ubuntu machine on ARM64, without `local/` and `target/`, and run `./scripts/linux_setup.sh` in it. After that, the same commands work. We create such a machine now and then, for a full benchmark:
+**Linux and Graviton5.** Copy the repository to an Ubuntu machine on ARM64, without `local/` and `target/`, and run `./scripts/linux_setup.sh` in it. After that, the same commands work. We have such a machine for a full benchmark now and then:
 
 - **Where:** profile `go-performance-testing`, region `eu-north-1` (Kuba, 2026-12-23). The organization blocks the profile in the other regions we tried. Kuba picked `m9g.2xlarge`, because there's no `r9gd` there.
 - **Inventory:** `local/aws_resources.md` lists everything we have in AWS. Add a resource as `creating` before creating it, mark it as `removing` before deleting it, and only remove it from the list once it's really gone. (Kuba, 2026-12-23)
-- **Scripts:** `local/aws/create.sh` creates the machine and `local/aws/remove.sh` deletes it, both with the inventory. `local/aws/sync.sh` copies the code there. SSH keys stay in `local/`, which isn't checked in.
+- **Pause it when it isn't needed, instead of deleting it** (Kuba, 2026-12-23), with `local/aws/stop.sh`. `local/aws/start.sh` starts it again, with all data and tools still there. A pause is recorded as `stopped`.
+- **Other scripts:** `local/aws/sync.sh` copies the code there, and `ssh -F local/aws/ssh_config graviton` connects. `create.sh` and `remove.sh` create and delete everything. SSH keys stay in `local/`, which isn't checked in.
 
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
 

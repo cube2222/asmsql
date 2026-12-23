@@ -23,6 +23,7 @@ pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use result::{QueryResult, Rows, Value};
 pub use schedule::Cancel;
+pub use sort::SortOptions;
 pub use storage::{BoxFuture, LocalFile, MappedBytes, Storage};
 
 use compiler::{Kind, Pipelines};
@@ -91,13 +92,14 @@ pub struct Options {
     /// it needs more, it fails.
     pub query_memory: usize,
     pub groups: GroupOptions,
+    pub sort: SortOptions,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let installed = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as usize * libc::sysconf(libc::_SC_PAGESIZE) as usize };
-        Options { threads, memory: 1 << 30, query_memory: installed / 2, groups: GroupOptions::default() }
+        Options { threads, memory: 1 << 30, query_memory: installed / 2, groups: GroupOptions::default(), sort: SortOptions::default() }
     }
 }
 
@@ -172,7 +174,7 @@ impl Engine {
                 let kernel = BatchKernel::new(&output.pipeline);
                 let shared = rows::Results::new(output, &memory, &stop, output.order.is_none());
                 let workers = self.scan(table, pipelines, &stop, || Ok(rows::Worker::new(&shared, &kernel)))?;
-                rows::finish(&shared, workers, self.options.threads, cancel)
+                rows::finish(&shared, workers, &self.options, cancel)
             }
             Kind::Totals(totals) => {
                 let kernel = BatchKernel::new(&totals.aggregate);
@@ -220,8 +222,11 @@ impl Engine {
                 drop(sender);
             }
             Table::Parquet(table) => {
-                let budget = Budget::new(START_MEMORY, self.options.memory);
                 let (morsels, pool) = (table.morsels(columns, conditions, *enough), self.read_buffers.clone());
+                // With a limit, the first morsel of each thread can be enough.
+                let first: usize = morsels.iter().take(self.options.threads).map(|(_, fetch)| fetch.bytes()).sum();
+                let start = if pipelines.can_end_early() { first.min(START_MEMORY) } else { START_MEMORY };
+                let budget = Budget::new(start, self.options.memory);
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }

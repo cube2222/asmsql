@@ -1,6 +1,6 @@
 //! Test data, and DuckDB to compare with.
 
-use runtime::{ColumnType, Engine, GroupOptions, Options, Strategy, Type, Value};
+use runtime::{ColumnType, Engine, GroupOptions, Options, SortOptions, Strategy, Type, Value};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -28,6 +28,17 @@ pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
         ("bad hashes, always direct", groups(Strategy::Partition, large, 0xc0fc_0000)),
     ];
     let engine = |groups| Engine::new(Options { threads: 3, groups, ..Default::default() });
+    options.into_iter().map(|(name, options)| (name, engine(options))).collect()
+}
+
+/// Engines that sort in different ways, so that rare cases happen all the time.
+pub fn sorting_engines() -> Vec<(&'static str, Engine)> {
+    let options = [
+        ("default", SortOptions::default()),
+        ("tiny parts", SortOptions { part_size: 100, ..Default::default() }),
+        ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0 }),
+    ];
+    let engine = |sort| Engine::new(Options { threads: 3, sort, ..Default::default() });
     options.into_iter().map(|(name, options)| (name, engine(options))).collect()
 }
 

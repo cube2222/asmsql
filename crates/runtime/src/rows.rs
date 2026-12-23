@@ -5,7 +5,7 @@
 //! writer then only keeps the best ones, and generated code skips all that can't be among them anymore.
 
 use crate::{
-    Error, Result,
+    Error, Options, Result,
     limit::{QueryMemory, Reservation},
     result::Rows,
     schedule::{Cancel, Stop},
@@ -65,15 +65,27 @@ impl<'a> Results<'a> {
 /// Rows, or parts of them, in 64-bit numbers.
 pub struct Chunk<'a> {
     pub numbers: Vec<i64>,
+    /// Where rows start that are from somewhere else in the table than those before.
+    starts: Vec<usize>,
     _reservation: Reservation<'a>,
 }
 
 impl<'a> Chunk<'a> {
     pub fn new(numbers: usize, memory: &'a QueryMemory) -> Result<Self> {
         let reservation = memory.reserve(numbers * 8)?;
-        Ok(Chunk { numbers: Vec::with_capacity(numbers), _reservation: reservation })
+        Ok(Chunk { numbers: Vec::with_capacity(numbers), starts: vec![0], _reservation: reservation })
+    }
+
+    /// Splits the rows into pieces of at most this many numbers, which has to be a multiple of their size. All rows
+    /// of a piece are from the same part of the table.
+    pub fn pieces(&self, most: usize) -> impl Iterator<Item = &[i64]> {
+        let ends = self.starts[1..].iter().copied().chain([self.numbers.len()]);
+        self.starts.iter().zip(ends).flat_map(move |(start, end)| self.numbers[*start..end].chunks(most))
     }
 }
+
+/// How many numbers there have to be before the next ones start a new piece.
+const SMALLEST_PIECE: usize = 1 << 12;
 
 /// The largest size of a new chunk, in numbers, unless a single batch needs more.
 const LARGEST_CHUNK: usize = 1 << 17;
@@ -126,6 +138,20 @@ impl<'a> Writer<'a> {
             if before + new >= *needed {
                 self.enough();
             }
+        } else if let Some(order) = self.shared.best()
+            && numbers.len() / self.width >= self.shared.needed.saturating_mul(2)
+        {
+            self.tighten(order);
+        }
+    }
+
+    /// The next rows are from somewhere else.
+    fn end_morsel(&mut self) {
+        if let Some(chunk) = self.chunks.last_mut()
+            && self.shared.best().is_none()
+            && chunk.numbers.len() >= chunk.starts.last().unwrap() + SMALLEST_PIECE
+        {
+            chunk.starts.push(chunk.numbers.len());
         }
     }
 
@@ -142,19 +168,10 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         let last = self.chunks.last().map_or(0, |chunk| chunk.numbers.capacity());
-        let Some(order) = self.shared.best() else {
+        if self.shared.best().is_none() {
             // Starts small, for queries with few rows.
             self.chunks.push(Chunk::new(size.max((2 * last).min(LARGEST_CHUNK)), self.shared.memory)?);
             return Ok(());
-        };
-        if let Some(chunk) = self.chunks.last_mut()
-            && chunk.numbers.len() / self.width >= self.shared.needed.saturating_mul(2)
-        {
-            sort::select(&mut chunk.numbers, order, self.shared.needed);
-            self.tighten(order);
-            if self.chunks.last().is_some_and(has_room) {
-                return Ok(());
-            }
         }
         let mut larger = Chunk::new((2 * last).max(2 * size), self.shared.memory)?;
         larger.numbers.extend(self.chunks.pop().map_or(vec![], |chunk| chunk.numbers));
@@ -162,9 +179,10 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Only the best rows are left, and the last one of them is the worst.
+    /// Only keeps the best rows, and from now on, skips those that aren't better than the worst of them.
     fn tighten(&mut self, order: &Order) {
-        let numbers = &self.chunks[0].numbers;
+        let numbers = &mut self.chunks[0].numbers;
+        sort::select(numbers, order.words, self.shared.needed);
         let mut bound = sort::key(&numbers[numbers.len() - self.width..], order.key_bits);
         // Rows with the same key aren't better.
         if sort::decrement(&mut bound) {
@@ -202,24 +220,28 @@ impl Sink for Worker<'_> {
         }
         Ok(())
     }
+
+    fn end_morsel(&mut self) {
+        self.writer.end_morsel();
+    }
 }
 
 /// Puts together what all threads have.
-pub fn finish(shared: &Results, workers: Vec<Worker>, threads: usize, cancel: &Cancel) -> Result<Rows> {
+pub fn finish(shared: &Results, workers: Vec<Worker>, options: &Options, cancel: &Cancel) -> Result<Rows> {
     if let Some(error) = shared.failed.lock().unwrap().take()
         && shared.made.load(Relaxed) < shared.needed
     {
         return Err(error);
     }
-    collect(shared, workers.into_iter().map(|worker| worker.writer).collect(), threads, cancel)
+    collect(shared, workers.into_iter().map(|worker| worker.writer).collect(), options, cancel)
 }
 
 /// The result, from the rows that all threads made.
-pub fn collect(shared: &Results, writers: Vec<Writer>, threads: usize, cancel: &Cancel) -> Result<Rows> {
+pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel: &Cancel) -> Result<Rows> {
     let Output { order, columns, width, offset, .. } = shared.query;
     let chunks: Vec<Chunk> = writers.into_iter().flat_map(|writer| writer.chunks).collect();
     let parts = match order {
-        Some(order) => sort::sort(shared, order, chunks, threads, cancel)?,
+        Some(order) => sort::sort(shared, order, &options.sort, chunks, options.threads, cancel)?,
         None => skip(chunks.into_iter().map(|chunk| chunk.numbers).collect(), offset.saturating_mul(*width)),
     };
     Ok(Rows::new(columns.clone(), *width, parts))

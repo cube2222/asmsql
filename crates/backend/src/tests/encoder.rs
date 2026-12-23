@@ -47,7 +47,7 @@ fn matches_clang() {
         let insts = (0..5).map(|i| {
             let sample = || Inst::sample((b * 5 + i) % kinds, &mut random).unwrap();
             // An instruction can't write two results to the same register.
-            std::iter::repeat_with(sample).find(|inst| !matches!(inst, Inst::ldp_q { t, u, .. } if t == u)).unwrap()
+            std::iter::repeat_with(sample).find(|inst| !matches!(inst, Inst::ldp_q { t, u, .. } | Inst::ldp_x { t, u, .. } if t == u)).unwrap()
         });
         Block { label: Label(b as u32), insts: insts.collect() }
     });

@@ -11,7 +11,7 @@ pub trait Scope {
 
     /// What `*` stands for.
     fn all(&self) -> Result<Vec<Output>> {
-        unsupported("`*` for anything but the columns of a table")
+        unsupported("`*` without a table")
     }
 }
 
@@ -37,7 +37,7 @@ impl Scope for TableScope<'_> {
 }
 
 impl TableScope<'_> {
-    fn named(&self, name: &Ident) -> Result<Expr> {
+    pub fn named(&self, name: &Ident) -> Result<Expr> {
         let is_named = |column: &str| column.eq_ignore_ascii_case(&name.value);
         if let Some(column) = self.schema.unsupported.iter().find(|c| is_named(&c.name)) {
             return unsupported(format!("column `{name}`, {}", column.reason));
@@ -76,30 +76,48 @@ impl Scope for GroupScope<'_> {
         };
         Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
     }
+
+    fn all(&self) -> Result<Vec<Output>> {
+        let key = |output: Output| {
+            let number = self.keys.iter().position(|key| *key == output.expr).ok_or_else(|| Error::NotGrouped(output.name.clone()))?;
+            Ok(Output { expr: Expr::column(number, output.expr.ty), ..output })
+        };
+        self.table.all()?.into_iter().map(key).collect()
+    }
 }
 
-/// Names in `ORDER BY` can also be those of columns in the result.
-pub struct OrderScope<'a> {
+/// Names can also be aliases from the `SELECT`.
+pub struct AliasScope<'a> {
     pub input: &'a mut dyn Scope,
     pub outputs: &'a [Output],
+    /// Whether an alias is meant if the input has a column with the same name. That's the case in `ORDER BY`, which
+    /// is about the result. DuckDB and DataFusion agree if the name is all there is. In larger expressions, only
+    /// DataFusion does the same, but the name shouldn't suddenly mean something else there.
+    pub alias_first: bool,
 }
 
-impl Scope for OrderScope<'_> {
+impl Scope for AliasScope<'_> {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
-        match (self.input.column(expr), expr) {
-            (Err(Error::UnknownColumn(name)), ast::Expr::Identifier(_)) => match self.named(&name) {
-                Some(output) => Ok(Some(output)),
-                None => Err(Error::UnknownColumn(name)),
+        let ast::Expr::Identifier(name) = expr else { return self.input.column(expr) };
+        let is_named = |output: &&Output| output.has_alias && output.name.eq_ignore_ascii_case(&name.value);
+        let alias = self.outputs.iter().find(is_named).map(|output| output.expr.clone());
+        match alias {
+            Some(alias) if self.alias_first => Ok(Some(alias)),
+            Some(alias) => match self.input.column(expr) {
+                Err(Error::UnknownColumn(_)) => Ok(Some(alias)),
+                column => column,
             },
-            (column, _) => column,
+            None => self.input.column(expr),
         }
     }
 }
 
-impl OrderScope<'_> {
-    pub fn named(&self, name: &str) -> Option<Expr> {
-        let is_named = |output: &&Output| output.has_alias && output.name.eq_ignore_ascii_case(name);
-        self.outputs.iter().find(is_named).map(|output| output.expr.clone())
+/// For expressions that don't depend on any rows.
+pub struct NoColumns;
+
+impl Scope for NoColumns {
+    fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
+        if let ast::Expr::Identifier(name) = expr { Err(Error::UnknownColumn(name.value.clone())) } else { Ok(None) }
     }
 }
 

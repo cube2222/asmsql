@@ -13,6 +13,7 @@ mod interpret;
 mod pipeline;
 mod plan;
 mod snappy;
+mod sort;
 
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
 pub use front_end::parse;
@@ -24,6 +25,7 @@ pub use pipeline::{
 };
 pub use plan::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
+pub use sort::{SortFn, SortState, Sorter};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

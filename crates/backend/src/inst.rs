@@ -252,6 +252,22 @@ instructions! { cpu;
         [0xf240001f | mask | a << 5, 0x9a801000 | no << 16 | yes << 5 | d]
         { if a & mask != 0 { yes } else { no } }
 
+    /// 1 if the first number is smaller, else 0. Both have 128 bits, and the high ones come first.
+    is_below_xx(a: X, b: X, c: X, d: X) -> (e: X)
+        "cmp x{b}, x{d}\nsbcs xzr, x{a}, x{c}\ncset x{e}, lo"
+        [0xeb00001f | d << 16 | b << 5, 0xfa00001f | c << 16 | a << 5, 0x9a9f27e0 | e]
+        { ((a, b) < (c, d)) as u64 }
+    /// One step down a binary tree that's stored level by level: `2 * i`, and 1 more if `a >= b`.
+    descend_x(i: X, a: X, b: X) -> (d: X)
+        "cmp x{a}, x{b}\nadc x{d}, x{i}, x{i}"
+        [0xeb00001f | b << 16 | a << 5, 0x9a000000 | i << 16 | i << 5 | d]
+        { i.wrapping_mul(2).wrapping_add((a >= b) as u64) }
+    /// The same for numbers with 128 bits, first the high ones of both.
+    descend_xx(i: X, a: X, b: X, c: X, d: X) -> (e: X)
+        "cmp x{b}, x{d}\nsbcs xzr, x{a}, x{c}\nadc x{e}, x{i}, x{i}"
+        [0xeb00001f | d << 16 | b << 5, 0xfa00001f | c << 16 | a << 5, 0x9a000000 | i << 16 | i << 5 | e]
+        { i.wrapping_mul(2).wrapping_add(((a, b) >= (c, d)) as u64) }
+
     // ---- Control flow ----
 
     jump(to: Label) -> () "b {to}" [0x14000000 | to & 0x3ffffff] { cpu.jump(to) }
@@ -327,6 +343,13 @@ instructions! { cpu;
     ldrsw_at(p: P, i: Index) -> (t: X)
         "ldrsw x{t}, [x{p}, x{i}, lsl #2]" [0xb8a07800 | i << 16 | p << 5 | t] { cpu.load::<i32>(p + i * 4) as u64 }
 
+    /// Stores the low 32 bits.
+    str_w_at(t: X, p: P, i: Index) -> ()
+        "str w{t}, [x{p}, x{i}, lsl #2]" [0xb8207800 | i << 16 | p << 5 | t] { cpu.store(p + i * 4, t as u32) }
+    /// Stores the low 16 bits.
+    strh(t: X, p: P, off: Offset2) -> () "strh w{t}, [x{p}, #{off}]" [0x79000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t as u16) }
+    ldp_x(p: P, off: PairOffset8) -> (t: X, u: X)
+        "ldp x{t}, x{u}, [x{p}, #{off}]" [0xa9400000 | off << 15 | u << 10 | p << 5 | t] { cpu.load::<[u64; 2]>(p + off).into() }
     stp_x(t: X, u: X, p: P, off: PairOffset8) -> ()
         "stp x{t}, x{u}, [x{p}, #{off}]" [0xa9000000 | off << 15 | u << 10 | p << 5 | t] { cpu.store(p + off, [t, u]) }
     /// Stores the low 32 bits of both.

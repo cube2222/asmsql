@@ -199,8 +199,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     let mut reads = JoinSet::new();
     let all = async {
         for (morsel, fetch) in morsels {
-            let bytes = fetch.ranges.iter().map(|r| (r.end - r.start) as usize + fetch.padding).sum();
-            let reservation = budget.reserve(bytes).await;
+            let reservation = budget.reserve(fetch.bytes()).await;
             let (ready, pool) = (ready.clone(), pool.clone());
             reads.spawn(async move {
                 let fetched = fetch.run(pool, reservation).await.map(|fetched| make(morsel, fetched));
@@ -222,6 +221,11 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
 }
 
 impl Fetch {
+    /// How much memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.ranges.iter().map(|r| (r.end - r.start) as usize + self.padding).sum()
+    }
+
     async fn run(self, pool: Arc<BufferPool>, reservation: Reservation) -> Result<Fetched> {
         let mut ranges: Vec<Option<Bytes>> = vec![];
         let mut reads = JoinSet::new();

@@ -283,7 +283,7 @@ fn check_rows(
     }
 
     let numbers = rows.concat();
-    let pointers: Vec<*const i64> = numbers.chunks_exact(words).map(|row| row.as_ptr()).collect();
+    let pointers: Vec<(u64, *const i64)> = numbers.chunks_exact(words).map(|row| (0, row.as_ptr())).collect();
     let mut memory = Memory::new(&order.output.layout, output.width, room, random);
     let mut expected = Results::default();
     order.output.interpret(Rows::Groups(&rows), &mut expected).unwrap();

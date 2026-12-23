@@ -95,15 +95,17 @@ fn compare_rows(rows: usize, count: usize) {
     let directory = Directory::new(&format!("rows-test-{rows}"));
     let expected = expected_rows(&create_table(&columns, &directory.0), &queries);
     let next = AtomicUsize::new(0);
-    let mut engine = engine();
-    engine.add("t", table(&columns));
+    let mut engines = sorting_engines();
+    engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
     std::thread::scope(|scope| {
         for _ in 0..6 {
             scope.spawn(|| {
                 while let i = next.fetch_add(1, Relaxed)
                     && i < queries.len()
                 {
-                    check_rows(&format!("{rows} rows"), &queries[i], engine.query(&queries[i].sql), &expected[i]);
+                    for (name, engine) in &engines {
+                        check_rows(&format!("{name}, {rows} rows"), &queries[i], engine.query(&queries[i].sql), &expected[i]);
+                    }
                 }
             });
         }
@@ -119,6 +121,44 @@ fn few_sorted_rows() {
 fn many_sorted_rows() {
     compare_rows(2049, 300);
     compare_rows(20_003, 144);
+}
+
+/// Compares with sorting in the standard library, because DuckDB would take a while to print these.
+#[test]
+fn large_sorts() {
+    const ROWS: usize = 200_000;
+    let mut random = Random(1);
+    let mut values = |value: fn(usize, &mut Random) -> i64| (0..ROWS).map(|i| value(i, &mut random)).collect::<Vec<i64>>();
+    let kinds = [
+        ("random", values(|_, random| random.next() as i64)),
+        ("sorted", values(|i, _| i as i64)),
+        ("reversed", values(|i, _| -(i as i64) << 32)),
+        ("few", values(|_, random| random.below(3) as i64 * (i64::MAX / 3))),
+        ("same", values(|_, _| 5)),
+        ("skewed", values(|_, random| random.next() as i64 >> random.below(64))),
+        // They only differ in their first and last bits.
+        ("clusters", values(|_, random| (random.below(50) as i64) << 56 | random.below(1 << 12) as i64)),
+    ];
+    let mut columns: Vec<(String, MemoryColumn)> = kinds.iter().map(|(name, values)| (name.to_string(), MemoryColumn::int64(values))).collect();
+    columns.push(("n".into(), MemoryColumn::int64(&values(|i, _| i as i64))));
+    let mut engine = Engine::new(Options::default());
+    engine.add("t", MemoryTable::new(columns));
+    let run = |sql: &str| -> Vec<Vec<i64>> {
+        let number = |value| if let Some(runtime::Value::Integer(value)) = value { value } else { panic!("{sql}") };
+        engine.query(sql).unwrap().rows.iter().map(|row| row.map(number).collect()).collect()
+    };
+    for (first, a) in &kinds {
+        let mut expected: Vec<Vec<i64>> = a.iter().map(|a| vec![*a]).collect();
+        expected.sort();
+        let sql = format!("SELECT {first} FROM t ORDER BY 1");
+        assert!(run(&sql) == expected, "{sql}");
+        for (second, b) in &kinds {
+            let mut expected: Vec<Vec<i64>> = (0..ROWS).map(|i| vec![a[i], b[i], i as i64]).collect();
+            expected.sort_by_key(|row| (row[0], std::cmp::Reverse(row[1]), row[2]));
+            let sql = format!("SELECT {first}, {second}, n FROM t ORDER BY {first}, {second} DESC, n");
+            assert!(run(&sql) == expected, "{sql}");
+        }
+    }
 }
 
 fn query(columns: Vec<(&str, MemoryColumn)>, options: Options, sql: &str) -> runtime::Result<runtime::QueryResult> {

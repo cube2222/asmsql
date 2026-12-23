@@ -1,0 +1,410 @@
+//! Generates the kernels for sorting rows, which are large numbers of one or more words. See
+//! [`Order`](crate::Order).
+//!
+//! What's sorted in the end are small parts of the rows that fit in the cache. To get these, a tree of
+//! splitters says which part a row belongs to. A part is sorted by the first digits that differ, and the few
+//! rows that are still in the wrong place are then moved one by one.
+
+use backend::{Builder, Cond, D2, Function, Label, P, Q, Val, Var, X};
+use std::mem::offset_of;
+
+/// Rows have a number of words, and the first ones are compared if there's a choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sorter {
+    /// Finds the part that each row belongs to, and counts the rows of each. There are `1 << levels` parts,
+    /// and `compared` words in each splitter, one or two.
+    Assign { words: usize, compared: usize, levels: usize },
+    /// Moves rows to the parts that were found.
+    Distribute { words: usize },
+    /// Finds the smallest and largest first word, and whether the rows are in order already.
+    Inspect { words: usize },
+    /// Makes a pair for each row: its first word, and a pointer to it.
+    Refer { words: usize },
+    /// Counts how often each value of two digits occurs.
+    Count { words: usize },
+    /// Moves rows to where they belong by a digit. Those with the same digit stay in their order.
+    Scatter { words: usize },
+    /// Moves rows that are smaller than the ones before them. It's only fast if that's rare. Returns 0, or 1 if
+    /// there was more to move than allowed. Then the rows are in some other order.
+    Insert { words: usize, compared: usize },
+}
+
+/// What the kernels work with. Each one only uses some of it.
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct SortState {
+    /// A tree with one splitter less than there are parts, level by level, starting at position 1. A row is
+    /// in the part whose number is how many splitters aren't larger.
+    pub splitters: *const u64,
+    /// The part of each row, plus how many parts there are.
+    pub parts: *mut u16,
+    /// The number of rows of each part, or for each value of the first and then of the second digit. Those of
+    /// parts start after as many unused ones.
+    pub counts: *mut u32,
+    /// Where the next row of a part goes, or the next one with a digit. For parts, this also starts after as
+    /// many unused ones.
+    pub ends: *mut *mut u64,
+    /// Where pairs go.
+    pub output: *mut u64,
+    /// The lowest bits of the last compared word that don't count.
+    pub ignored: u64,
+    /// The first words are between these two.
+    pub least: u64,
+    pub largest: u64,
+    /// The key of the row before the first one, and how often a row was smaller or larger than the one before.
+    pub previous: u64,
+    pub smaller: u64,
+    pub larger: u64,
+    /// Which word has the digit, from 0.
+    pub digit_word: u64,
+    /// Subtracted from a word before looking at its digits.
+    pub base: u64,
+    pub shifts: [u64; 2],
+    /// The value of the largest digit.
+    pub mask: u64,
+    /// How far rows can be moved in total.
+    pub moves: u64,
+}
+
+/// Takes rows, how many there are, and what it needs.
+pub type SortFn = unsafe extern "C" fn(rows: *const u64, count: usize, state: *mut SortState) -> u64;
+
+/// A loop over rows.
+struct Loop {
+    f: Builder,
+    state: Var<P>,
+    row: Var<P>,
+    left: Var<X>,
+    start: Label,
+    done: Label,
+}
+
+impl Loop {
+    /// `before` runs once, before the first row.
+    fn new<T>(before: impl FnOnce(&mut Builder, Var<P>) -> T) -> (Loop, T) {
+        let mut f = Builder::new();
+        let (row, left, state) = (f.parameter(), f.parameter(), f.parameter());
+        let values = before(&mut f, state);
+        let done = f.label();
+        f.branch_zero(left, done);
+        let start = f.place_here();
+        (Loop { f, state, row, left, start, done }, values)
+    }
+
+    /// Continues with the next row. What comes after the loop can still use its variables.
+    fn next(&mut self, words: usize) {
+        let next = self.f.add_p_imm(self.row, words * 8);
+        self.f.set(self.row, next);
+        let left = self.f.sub_x_imm(self.left, 1);
+        self.f.set(self.left, left);
+        self.f.branch_not_zero(self.left, self.start);
+        self.f.place(self.done);
+    }
+
+    fn finish(mut self) -> Function {
+        let done = self.f.constant(0);
+        self.f.ret(done);
+        self.f.finish()
+    }
+}
+
+fn number(f: &mut Builder, state: Var<P>, field: usize) -> Var<X> {
+    let number = f.ldr_x(state, field);
+    f.variable(number)
+}
+
+fn pointer(f: &mut Builder, state: Var<P>, field: usize) -> Var<P> {
+    let pointer = f.ldr_p(state, field);
+    f.variable(pointer)
+}
+
+impl Sorter {
+    pub fn generate(self) -> Function {
+        match self {
+            Sorter::Assign { words, compared, levels } => assign(words, compared, levels),
+            Sorter::Distribute { words } => distribute(words),
+            Sorter::Inspect { words } => inspect(words),
+            Sorter::Refer { words } => refer(words),
+            Sorter::Count { words } => count(words),
+            Sorter::Scatter { words } => scatter(words),
+            Sorter::Insert { words, compared } => insert(words, compared),
+        }
+    }
+}
+
+fn assign(words: usize, compared: usize, levels: usize) -> Function {
+    let (mut l, (splitters, parts, counts)) = Loop::new(|f, state| {
+        let splitters = pointer(f, state, offset_of!(SortState, splitters));
+        (splitters, pointer(f, state, offset_of!(SortState, parts)), pointer(f, state, offset_of!(SortState, counts)))
+    });
+    let f = &mut l.f;
+    let mut part: Val<X> = f.constant(1);
+    if compared == 1 {
+        let word = f.ldr_x(l.row, 0);
+        for _ in 0..levels {
+            let splitter = f.ldr_x_at(splitters, part);
+            part = f.descend_x(part, word, splitter);
+        }
+    } else {
+        let (high, low) = f.ldp_x(l.row, 0);
+        for _ in 0..levels {
+            let splitter = f.add_p_scaled(splitters, part, 4);
+            let (splitter_high, splitter_low) = f.ldp_x(splitter, 0);
+            part = f.descend_xx(part, high, low, splitter_high, splitter_low);
+        }
+    }
+    f.strh(part, parts, 0);
+    let next = f.add_p_imm(parts, 2);
+    f.set(parts, next);
+    add_one(f, counts, part);
+    l.next(words);
+    l.finish()
+}
+
+fn add_one(f: &mut Builder, counts: Var<P>, at: Val<X>) {
+    let before = f.ldr_w_at(counts, at);
+    let after = f.add_x_imm(before, 1);
+    f.str_w_at(after, counts, at);
+}
+
+fn distribute(words: usize) -> Function {
+    let (mut l, (parts, ends)) =
+        Loop::new(|f, state| (pointer(f, state, offset_of!(SortState, parts)), pointer(f, state, offset_of!(SortState, ends))));
+    let f = &mut l.f;
+    let part = f.ldurh(parts, 0);
+    let next = f.add_p_imm(parts, 2);
+    f.set(parts, next);
+    let end = f.ldr_p_at(ends, part);
+    copy(f, l.row, end, words);
+    let end = f.add_p_imm(end, words * 8);
+    f.str_p_at(end, ends, part);
+    l.next(words);
+    l.finish()
+}
+
+fn copy(f: &mut Builder, from: Var<P>, to: Val<P>, words: usize) {
+    let mut at = 0;
+    while words - at >= 4 && at * 8 <= 1000 {
+        let (a, b) = f.ldp_q(from, at * 8);
+        f.stp_q(a, b, to, at * 8);
+        at += 4;
+    }
+    while words - at >= 2 {
+        let two: Val<Q> = f.ldr_q(from, at * 8);
+        f.str_q(two.cast::<D2>(), to, at * 8);
+        at += 2;
+    }
+    if at < words {
+        let one = f.ldr_x(from, at * 8);
+        f.str_x(one, to, at * 8);
+    }
+}
+
+fn inspect(words: usize) -> Function {
+    let (mut l, (least, largest, previous, smaller, larger, ignored)) = Loop::new(|f, state| {
+        (
+            number(f, state, offset_of!(SortState, least)),
+            number(f, state, offset_of!(SortState, largest)),
+            number(f, state, offset_of!(SortState, previous)),
+            number(f, state, offset_of!(SortState, smaller)),
+            number(f, state, offset_of!(SortState, larger)),
+            number(f, state, offset_of!(SortState, ignored)),
+        )
+    });
+    let f = &mut l.f;
+    let word = f.ldr_x(l.row, 0);
+    let new = f.select_x(word, Cond::Below, least, word, least);
+    f.set(least, new);
+    let new = f.select_x(word, Cond::Above, largest, word, largest);
+    f.set(largest, new);
+    let key = f.lsr_x_by(word, ignored);
+    for (count, cond) in [(smaller, Cond::Below), (larger, Cond::Above)] {
+        let one = f.compare_x(key, cond, previous);
+        let more = f.add_x(count, one);
+        f.set(count, more);
+    }
+    f.set(previous, key);
+    l.next(words);
+    let (f, state) = (&mut l.f, l.state);
+    f.str_x(least, state, offset_of!(SortState, least));
+    f.str_x(largest, state, offset_of!(SortState, largest));
+    f.str_x(previous, state, offset_of!(SortState, previous));
+    f.str_x(smaller, state, offset_of!(SortState, smaller));
+    f.str_x(larger, state, offset_of!(SortState, larger));
+    l.finish()
+}
+
+fn refer(words: usize) -> Function {
+    let (mut l, output) = Loop::new(|f, state| pointer(f, state, offset_of!(SortState, output)));
+    let f = &mut l.f;
+    let word = f.ldr_x(l.row, 0);
+    f.str_x(word, output, 0);
+    f.str_p(l.row, output, 8);
+    let next = f.add_p_imm(output, 16);
+    f.set(output, next);
+    l.next(words);
+    l.f.str_p(output, l.state, offset_of!(SortState, output));
+    l.finish()
+}
+
+/// How far to shift for a digit, and what else it takes to get it.
+struct Digit {
+    base: Var<X>,
+    shift: Var<X>,
+    mask: Var<X>,
+}
+
+impl Digit {
+    fn new(f: &mut Builder, state: Var<P>, number_of_digit: usize) -> Digit {
+        Digit {
+            base: number(f, state, offset_of!(SortState, base)),
+            shift: number(f, state, offset_of!(SortState, shifts) + number_of_digit * 8),
+            mask: number(f, state, offset_of!(SortState, mask)),
+        }
+    }
+
+    fn of(&self, f: &mut Builder, word: Val<X>) -> Val<X> {
+        let distance = f.sub_x(word, self.base);
+        let digit = f.lsr_x_by(distance, self.shift);
+        f.and_x(digit, self.mask)
+    }
+}
+
+fn count(words: usize) -> Function {
+    let (mut l, (digits, first, second)) = Loop::new(|f, state| {
+        let digits = [Digit::new(f, state, 0), Digit::new(f, state, 1)];
+        let first = pointer(f, state, offset_of!(SortState, counts));
+        let values = f.add_x_imm(digits[0].mask, 1);
+        let second = f.add_p_scaled(first, values, 2);
+        (digits, first, f.variable(second))
+    });
+    let f = &mut l.f;
+    let word = f.ldr_x(l.row, 0);
+    for (digit, counts) in digits.iter().zip([first, second]) {
+        let digit = digit.of(f, word);
+        add_one(f, counts, digit);
+    }
+    l.next(words);
+    l.finish()
+}
+
+fn scatter(words: usize) -> Function {
+    let (mut l, (digit, digit_word, ends)) = Loop::new(|f, state| {
+        let digit = Digit::new(f, state, 0);
+        (digit, number(f, state, offset_of!(SortState, digit_word)), pointer(f, state, offset_of!(SortState, ends)))
+    });
+    let f = &mut l.f;
+    let word = f.ldr_x_at(l.row, digit_word);
+    let digit = digit.of(f, word);
+    let end = f.ldr_p_at(ends, digit);
+    copy(f, l.row, end, words);
+    let end = f.add_p_imm(end, words * 8);
+    f.str_p_at(end, ends, digit);
+    l.next(words);
+    l.finish()
+}
+
+/// The words of a row, of which the first ones are compared.
+struct Row {
+    words: Vec<Val<X>>,
+    compared: usize,
+}
+
+impl Row {
+    fn load(f: &mut Builder, from: Var<P>, words: usize, compared: usize) -> Row {
+        let words = if words == 1 {
+            vec![f.ldr_x(from, 0)]
+        } else {
+            let (a, b) = f.ldp_x(from, 0);
+            vec![a, b]
+        };
+        Row { words, compared }
+    }
+
+    fn store(&self, f: &mut Builder, to: impl backend::Argument<P>) {
+        match self.words[..] {
+            [word] => f.str_x(word, to, 0),
+            [a, b] => f.stp_x(a, b, to, 0),
+            _ => unreachable!("larger rows aren't moved"),
+        }
+    }
+
+    /// The words that are compared, without the bits that don't count.
+    fn key(&self, f: &mut Builder, ignored: Var<X>) -> Vec<Val<X>> {
+        let last = f.lsr_x_by(self.words[self.compared - 1], ignored);
+        [&self.words[..self.compared - 1], &[last]].concat()
+    }
+}
+
+/// 1 if the first key is smaller, else 0.
+fn is_smaller(f: &mut Builder, a: &[Val<X>], b: &[Val<X>]) -> Val<X> {
+    match (a, b) {
+        (&[a], &[b]) => f.compare_x(a, Cond::Below, b),
+        (&[a, b], &[c, d]) => f.is_below_xx(a, b, c, d),
+        _ => unreachable!("one or two words are compared"),
+    }
+}
+
+fn insert(words: usize, compared: usize) -> Function {
+    let ((mut l, (ignored, moves, previous)), size) = (
+        Loop::new(|f, state| {
+            let previous: Vec<Var<X>> = (0..compared).map(|_| { let zero = f.mov_x_imm(0); f.variable(zero) }).collect();
+            (number(f, state, offset_of!(SortState, ignored)), number(f, state, offset_of!(SortState, moves)), previous)
+        }),
+        words * 8,
+    );
+    let (misplaced, next) = (l.f.label(), l.f.label());
+    let fixed = |variables: &[Var<X>]| variables.iter().map(|v| v.fixed()).collect::<Vec<_>>();
+    let f = &mut l.f;
+    let row = Row::load(f, l.row, words, compared);
+    let key = row.key(f, ignored);
+    let smaller = is_smaller(f, &key, &fixed(&previous));
+    f.branch_not_zero(smaller, misplaced);
+    previous.iter().zip(&key).for_each(|(previous, key)| f.set(*previous, *key));
+    f.place(next);
+    l.next(words);
+
+    let (f, state) = (&mut l.f, l.state);
+    let done = f.constant::<X>(0);
+    f.ret(done);
+
+    // The rows before this one move up until its place is free. The first row is never smaller than the zeros
+    // that it's compared with, but there's nothing before the start to stop at.
+    f.place(misplaced);
+    let row = Row::load(f, l.row, words, compared);
+    let key = row.key(f, ignored);
+    let key: Vec<Var<X>> = key.into_iter().map(|key| f.variable(key)).collect();
+    let moved = Row { words: row.words.iter().map(|word| f.variable(*word).fixed()).collect(), compared };
+    let place = f.get(l.row);
+    let place = f.variable(place);
+    let first = f.ldr_p(state, offset_of!(SortState, output));
+    let first = f.variable(first);
+    let (move_up, found, too_many) = (f.label(), f.label(), f.label());
+    f.place(move_up);
+    let before = f.sub_p_imm(place, size);
+    let before = f.variable(before);
+    let row = Row::load(f, before, words, compared);
+    row.store(f, place);
+    let copied = f.get(before);
+    f.set(place, copied);
+    let fewer = f.sub_x_imm(moves, 1);
+    f.set(moves, fewer);
+    f.branch_zero(moves, too_many);
+    let distance = f.distance(place, first);
+    f.branch_zero(distance, found);
+    let before = f.sub_p_imm(place, size);
+    let before = f.variable(before);
+    let row = Row::load(f, before, words, compared);
+    let other = row.key(f, ignored);
+    let smaller = is_smaller(f, &fixed(&key), &other);
+    f.branch_not_zero(smaller, move_up);
+    f.place(found);
+    moved.store(f, place);
+    f.jump(next);
+
+    f.place(too_many);
+    moved.store(f, place);
+    let failed = f.constant::<X>(1);
+    f.ret(failed);
+    l.f.finish()
+}

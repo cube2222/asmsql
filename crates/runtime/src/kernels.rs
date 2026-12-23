@@ -1,10 +1,11 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{DecodeFn, Decoder, Snappy, SnappyFn};
+use compiler::{DecodeFn, Decoder, Snappy, SnappyFn, SortFn, Sorter};
 use std::{
+    collections::HashMap,
     sync::{
-        OnceLock,
+        LazyLock, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -49,4 +50,14 @@ pub fn decode(decoder: Decoder) -> DecodeFn {
 pub fn snappy(variant: Snappy) -> SnappyFn {
     static KERNELS: [OnceLock<Kernel>; Snappy::ALL.len()] = [const { OnceLock::new() }; Snappy::ALL.len()];
     unsafe { KERNELS[variant as usize].get_or_init(|| compile(|| variant.generate())).function() }
+}
+
+/// The kernel for a step of sorting. The first caller generates it.
+pub fn sorter(sorter: Sorter) -> SortFn {
+    static KERNELS: LazyLock<RwLock<HashMap<Sorter, Kernel>>> = LazyLock::new(Default::default);
+    if let Some(kernel) = KERNELS.read().unwrap().get(&sorter) {
+        return unsafe { kernel.function() };
+    }
+    let mut kernels = KERNELS.write().unwrap();
+    unsafe { kernels.entry(sorter).or_insert_with(|| compile(|| sorter.generate())).function() }
 }

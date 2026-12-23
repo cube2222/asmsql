@@ -506,7 +506,7 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
     let stop = Stop::new(cancel);
     let results = Results::new(&shared.query.output, shared.memory, &stop, false);
     let start = || Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), writer: Writer::new(&results) });
-    let threads = shared.options.threads;
-    let mergers = run_workers(threads.min(1 << bits), ready, &stop, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
-    collect(&results, mergers.into_iter().map(|merger| merger.writer).collect(), threads, cancel)
+    let threads = shared.options.threads.min(1 << bits);
+    let mergers = run_workers(threads, ready, &stop, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
+    collect(&results, mergers.into_iter().map(|merger| merger.writer).collect(), shared.options, cancel)
 }

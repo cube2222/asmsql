@@ -25,7 +25,7 @@ enum Position {
     /// The number of a row in the batch, and where its hash is in the buffer, if it has one.
     Batch { row: Var<X>, index: Var<X>, hashes: Option<Var<P>> },
     Group(Var<P>),
-    /// Where the pointer to the row is, and the row itself.
+    /// Where the pair with the pointer to the row is, and the row itself.
     Pointer { next: Var<P>, row: Var<P> },
 }
 
@@ -170,7 +170,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             }
         }
         Position::Pointer { next, row } => {
-            let pointer = f.ldr_p(next, 0);
+            let pointer = f.ldr_p(next, 8);
             f.set(row, pointer);
         }
     }
@@ -198,7 +198,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             f.set(*group, after);
         }
         Position::Pointer { next, .. } => {
-            let after = f.add_p_imm(*next, size_of::<*const u8>());
+            let after = f.add_p_imm(*next, 16);
             f.set(*next, after);
         }
     }

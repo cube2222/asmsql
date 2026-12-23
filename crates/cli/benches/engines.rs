@@ -29,7 +29,7 @@ const RUNS: usize = 9;
 const WARMUP: f64 = 0.1;
 
 /// The queries that run by default.
-const QUICK: [&str; 10] = [
+const QUICK: [&str; 14] = [
     "ints, plain, 2 aggregates",
     "ints, delta, 5 aggregates",
     "skewed, duckdb_v1",
@@ -40,6 +40,10 @@ const QUICK: [&str; 10] = [
     "clickbench, sums",
     "group, many, plain",
     "group, l_orderkey, pyarrow",
+    "sort, random",
+    "sort, large rows",
+    "top, 10 of 10,000",
+    "rows, some rows",
 ];
 
 struct Query {
@@ -138,7 +142,66 @@ fn queries() -> Vec<Query> {
         queries.push(query(format!("clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet"))));
     }
     grouping_queries(&mut queries);
+    sorting_queries(&mut queries);
     queries
+}
+
+/// Sorts all rows, or finds the first ones. The results of the former are large, but none of the engines prints
+/// them.
+fn sorting_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source| queries.push(Query { name: name.into(), sql: sql.into(), source });
+    add("sort, one column, memory", "SELECT v FROM {} ORDER BY v", Source::Memory("ints"));
+    add("sort, four columns, memory", "SELECT v, a, b, k FROM {} ORDER BY v", Source::Memory("ints"));
+    let kinds = || Source::Files(synthetic("duckdb_v2"));
+    for (name, sql) in [
+        ("random", "SELECT random, a FROM {} ORDER BY random"),
+        ("sorted", "SELECT sorted, a FROM {} ORDER BY sorted"),
+        ("reversed", "SELECT sorted, a FROM {} ORDER BY sorted DESC"),
+        ("few keys", "SELECT repeated, a FROM {} ORDER BY repeated"),
+        ("skewed", "SELECT skewed, a FROM {} ORDER BY skewed"),
+        ("wide keys", "SELECT wide, a FROM {} ORDER BY wide"),
+        ("nulls", "SELECT some_nulls, a FROM {} ORDER BY some_nulls DESC NULLS FIRST"),
+        ("three keys", "SELECT repeated, skewed, a FROM {} ORDER BY repeated, skewed DESC, a"),
+        ("large rows", "SELECT wide, random, sorted, repeated, skewed, some_nulls, mostly_nulls, a FROM {} ORDER BY random"),
+        ("1% pass", "SELECT random, wide FROM {} WHERE a < 10000 ORDER BY random"),
+    ] {
+        add(&format!("sort, {name}"), sql, kinds());
+    }
+    for writer in ["duckdb", "pyarrow"] {
+        let sql = "SELECT l_orderkey, l_partkey, l_suppkey, l_linenumber FROM {} ORDER BY l_partkey, l_orderkey";
+        add(&format!("sort, tpch lineitem, {writer}"), sql, Source::Files(data().join(format!("tpch/lineitem_{writer}.parquet"))));
+    }
+
+    add("top, 10, memory", "SELECT v, a FROM {} ORDER BY v LIMIT 10", Source::Memory("ints"));
+    for (name, sql) in [
+        ("10", "SELECT random, a FROM {} ORDER BY random LIMIT 10"),
+        ("10 of 10,000", "SELECT random, a FROM {} ORDER BY random LIMIT 10 OFFSET 10000"),
+        ("1,000,000", "SELECT random, a FROM {} ORDER BY random LIMIT 1000000"),
+        ("sorted", "SELECT sorted, a FROM {} ORDER BY sorted LIMIT 10"),
+        ("reversed", "SELECT sorted, a FROM {} ORDER BY sorted DESC LIMIT 10"),
+        ("few keys", "SELECT repeated, a FROM {} ORDER BY repeated DESC, a LIMIT 10"),
+        ("large rows", "SELECT wide, random, sorted, repeated, skewed, some_nulls, mostly_nulls, a FROM {} ORDER BY random LIMIT 10"),
+        ("filter", "SELECT random, wide FROM {} WHERE a < 100000 ORDER BY wide DESC LIMIT 100"),
+        ("groups", "SELECT random, count(*) FROM {} GROUP BY random ORDER BY count(*) DESC, random LIMIT 10"),
+    ] {
+        add(&format!("top, {name}"), sql, kinds());
+    }
+    for (name, sql) in [
+        ("UserID", "SELECT \"UserID\", count(*) FROM {} GROUP BY \"UserID\" ORDER BY count(*) DESC LIMIT 10"),
+        ("window", "SELECT \"WindowClientWidth\", \"WindowClientHeight\", count(*) AS n FROM {} GROUP BY \"WindowClientWidth\", \"WindowClientHeight\" ORDER BY n DESC LIMIT 10 OFFSET 10000"),
+    ] {
+        add(&format!("top, clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet")));
+    }
+
+    for (name, sql) in [
+        ("all rows", "SELECT random, a FROM {}"),
+        ("some rows", "SELECT random, wide FROM {} WHERE a < 100000"),
+        ("limit", "SELECT random, wide FROM {} LIMIT 10"),
+        ("limit, filter", "SELECT random, wide FROM {} WHERE a = 5 LIMIT 10"),
+    ] {
+        add(&format!("rows, {name}"), sql, kinds());
+    }
+    add("rows, clickbench", "SELECT \"UserID\" FROM {} WHERE \"UserID\" = 435090932899640449", Source::Files(data().join("hits/*.parquet")));
 }
 
 /// `HAVING` only leaves a few groups, so that this doesn't measure how fast they are printed.
@@ -229,7 +292,7 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
         Source::Files(path) => (None, format!("'{}'", path.display())),
     };
     let sql = query.sql.replace("{}", &table);
-    let mut script = String::from("SET enable_progress_bar = false;\n.mode list\n.headers off\n.timer on\n");
+    let mut script = String::from("SET enable_progress_bar = false;\n.mode trash\n.timer on\n");
     script += &format!("{sql};\n").repeat(warmups + RUNS);
     Times::new(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
 }
@@ -244,8 +307,8 @@ fn time_datafusion(query: &Query, warmups: usize) -> Times {
     };
     let queries = format!("{};\n", query.sql.replace("{}", &table)).repeat(warmups + RUNS);
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
-    // It leaves its history in the current directory.
-    command.args(["--format", "csv"]).current_dir(std::env::temp_dir());
+    // It leaves its history in the current directory. This format only prints how many rows there are.
+    command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());
     let output = run(&mut command, &(setup + &queries));
     Times::new(milliseconds(&output, "Elapsed "))
 }

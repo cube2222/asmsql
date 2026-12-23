@@ -192,8 +192,15 @@ pub enum Input {
     Groups,
     /// Rows that another pipeline made, one at a time. The layout says where their numbers are.
     Rows,
-    /// The same, but the input has pointers to them.
+    /// The same, but the input has pairs of a number and a pointer to the row.
     RowPointers,
+}
+
+impl Pipelines {
+    /// Whether the query probably doesn't need all of the table.
+    pub fn can_end_early(&self) -> bool {
+        matches!(&self.kind, Kind::Rows(output) if output.order.is_none() && output.limit.is_some())
+    }
 }
 
 /// Where a value is in a row that can be sorted.

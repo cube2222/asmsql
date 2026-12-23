@@ -2,8 +2,8 @@
 
 mod expression;
 
-use crate::{Error, Expr, Plan, Result, Schema, SortKey};
-use expression::{GroupScope, OrderScope, Scope, TableScope, expression, integer, predicate};
+use crate::{Error, Expr, ExprKind, Plan, Result, Schema, SortKey, Type};
+use expression::{AliasScope, GroupScope, NoColumns, Scope, TableScope, expression, integer, predicate};
 use sqlparser::{
     ast::{self, SelectItem, SetExpr, Statement},
     dialect::DuckDbDialect,
@@ -89,6 +89,7 @@ impl Clauses {
         let filter = self.select.selection.as_ref().map(|filter| predicate(filter, &mut table)).transpose()?;
         let mut grouped = vec![];
         for key in keys(&self.select)? {
+            let key = self.grouped_by(key, &table)?;
             let ast::Expr::Identifier(_) = key else { return unsupported(format!("grouping by `{key}`")) };
             let key = expression(key, &mut table)?;
             if !grouped.contains(&key) {
@@ -108,7 +109,8 @@ impl Clauses {
                     (Err(Error::NotGrouped(_)), Some(Err(error))) if groups.aggregates.is_empty() => return Err(error),
                     (result, _) => result?,
                 };
-                let having = self.select.having.as_ref().map(|having| predicate(having, &mut groups)).transpose()?;
+                let mut scope = AliasScope { input: &mut groups, outputs: &result.0, alias_first: false };
+                let having = self.select.having.as_ref().map(|having| predicate(having, &mut scope)).transpose()?;
                 let GroupScope { keys, aggregates, .. } = groups;
                 let input = Box::new(filtered(Plan::Scan { schema }, filter));
                 (filtered(Plan::Aggregate { input, keys, aggregates }, having), result)
@@ -118,6 +120,25 @@ impl Clauses {
         let input = self.limited(input)?;
         let (columns, names) = outputs.into_iter().map(|output| (output.expr, output.name)).unzip();
         Ok(Query { plan: Plan::Project { input: Box::new(input), columns }, names })
+    }
+
+    /// What a key in `GROUP BY` stands for, which can also be an alias or the position of a column in the result.
+    fn grouped_by<'a>(&'a self, key: &'a ast::Expr, table: &TableScope) -> Result<&'a ast::Expr> {
+        let items = &self.select.projection;
+        let item = match key {
+            ast::Expr::Identifier(name) if matches!(table.named(name), Err(Error::UnknownColumn(_))) => {
+                items.iter().find(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value)))
+            }
+            _ => match integer(key) {
+                Ok(position) => Some(at(position, items)?),
+                Err(_) => None,
+            },
+        };
+        match item {
+            Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) => Ok(expr),
+            Some(item) => unsupported(format!("grouping by `{item}`")),
+            None => Ok(key),
+        }
     }
 
     /// The columns of the result, and what it's sorted by.
@@ -132,7 +153,7 @@ impl Clauses {
         }
         let sort: Result<Vec<SortKey>> = match &self.order_by {
             Some(ast::OrderByKind::Expressions(keys)) => {
-                let mut scope = OrderScope { input: scope, outputs: &outputs };
+                let mut scope = AliasScope { input: scope, outputs: &outputs, alias_first: true };
                 keys.iter().map(|key| sort_key(sorted_by(&key.expr, &mut scope)?, &key.options)).collect()
             }
             Some(ast::OrderByKind::All(options)) => outputs.iter().map(|output| sort_key(output.expr.clone(), options)).collect(),
@@ -146,31 +167,39 @@ impl Clauses {
         if self.limit.is_none() && self.offset.is_none() {
             return Ok(input);
         }
-        let count = |expr: &ast::Expr| {
-            let count = integer(expr).ok().and_then(|count| usize::try_from(count).ok());
-            count.map_or_else(|| unsupported(format!("`{expr}` as a number of rows")), Ok)
-        };
-        let offset = self.offset.as_ref().map_or(Ok(0), count)?;
-        Ok(Plan::Limit { input: Box::new(input), offset, rows: self.limit.as_ref().map(count).transpose()? })
+        let rows = |expr: &Option<ast::Expr>| expr.as_ref().map_or(Ok(None), number_of_rows);
+        Ok(Plan::Limit { input: Box::new(input), offset: rows(&self.offset)?.unwrap_or(0), rows: rows(&self.limit)? })
     }
+}
+
+/// The value of an expression in `LIMIT` or `OFFSET`. Null means that there's no limit.
+fn number_of_rows(expr: &ast::Expr) -> Result<Option<usize>> {
+    if let ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Null, .. }) = expr {
+        return Ok(None);
+    }
+    let value = expression(expr, &mut NoColumns)?;
+    match value.kind {
+        ExprKind::Constant(rows @ 0..) if matches!(value.ty, Type::Int32 | Type::Int64) => Ok(Some(rows as usize)),
+        _ => unsupported(format!("`{expr}` as a number of rows")),
+    }
+}
+
+/// An item by its position in the result, which starts at 1.
+fn at<T>(position: i128, items: &[T]) -> Result<&T> {
+    let item = usize::try_from(position - 1).ok().and_then(|number| items.get(number));
+    item.map_or_else(|| unsupported(format!("column {position} of the result, which has {}", items.len())), Ok)
 }
 
 /// The expression for a key in `ORDER BY`, which can also be the position of a column in the result.
-fn sorted_by(key: &ast::Expr, scope: &mut OrderScope) -> Result<Expr> {
-    if let Ok(position) = integer(key) {
-        let output = usize::try_from(position - 1).ok().and_then(|number| scope.outputs.get(number));
-        return output.map_or_else(|| unsupported(format!("sorting by column {position} of the result")), |output| Ok(output.expr.clone()));
+fn sorted_by(key: &ast::Expr, scope: &mut AliasScope) -> Result<Expr> {
+    match integer(key) {
+        Ok(position) => Ok(at(position, scope.outputs)?.expr.clone()),
+        Err(_) => expression(key, scope),
     }
-    // Only a name on its own means a column of the result, if the table has one with that name as well.
-    if let ast::Expr::Identifier(name) = key
-        && let Some(output) = scope.named(&name.value)
-    {
-        return Ok(output);
-    }
-    expression(key, scope)
 }
 
-/// Nulls come last by default, in both directions, as in DuckDB.
+/// Nulls come last by default, in both directions. In DataFusion, they come first if the order is descending, but
+/// `ORDER BY x DESC LIMIT 10` should return the largest values, and not nulls.
 fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
     let descending = match options.sort {
         None | Some(ast::OrderBySort::Asc) => false,
@@ -218,14 +247,17 @@ fn filtered(input: Plan, predicate: Option<Expr>) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Column, Comparison, ExprKind, Type, UnsupportedColumn};
+    use crate::{Aggregate, Column, Comparison, UnsupportedColumn};
 
     fn plan(sql: &str) -> Result<Query> {
+        plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
+    }
+
+    fn plan_with(sql: &str, unsupported: Vec<UnsupportedColumn>) -> Result<Query> {
         let columns = vec![Column::new("a", Type::Int32, false), Column::new("v", Type::Int64, false)];
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            let url = UnsupportedColumn { name: "url".into(), reason: "which is text".into() };
-            Ok(Schema { rows: 10, columns, unsupported: vec![url] })
+            Ok(Schema { rows: 10, columns, unsupported })
         })
     }
 
@@ -321,11 +353,11 @@ mod tests {
         let up = |expr| (expr, false, false);
         assert_eq!(keys("select a from ints order by a, v desc, 1 desc nulls first"), [up(int(0)), (long(1), true, false), (int(0), true, true)]);
         assert_eq!(keys("select v, a from ints order by all desc"), [(long(1), true, false), (int(0), true, false)]);
-        // A name that's all there is means a column of the result first, and otherwise the one of the table.
-        assert_eq!(keys("select a as v from ints order by v"), [up(int(0))]);
+        // An alias is meant before a column of the table. In DuckDB, that's only the case in the first query.
         let less = |expr: Expr| up(compare(Comparison::Lt, expr, 5).unwrap());
-        assert_eq!(keys("select a as v from ints order by v < 5"), [less(long(1))]);
-        assert_eq!(keys("select a as x from ints order by X, x < 5"), [up(int(0)), less(int(0))]);
+        assert_eq!(keys("select a as v from ints order by v"), [up(int(0))]);
+        assert_eq!(keys("select a as v from ints order by v < 5"), [less(int(0))]);
+        assert_eq!(keys("select a as x from ints order by X, v"), [up(int(0)), up(long(1))]);
         assert!(matches!(plan("select a as x from ints order by y"), Err(Error::UnknownColumn(_))));
 
         // Aggregates don't have to be part of the result.
@@ -333,6 +365,38 @@ mod tests {
         assert_eq!(keys, [(long(1), true, false), up(long(2)), up(int(0))]);
         let Plan::Aggregate { aggregates, .. } = input else { panic!("{input:?}") };
         assert_eq!(aggregates, [Aggregate::CountRows, Aggregate::Sum(long(1))]);
+    }
+
+    /// Before the result exists, a name means a column of the table first.
+    #[test]
+    fn aliases_and_positions_of_groups() {
+        let query = |sql| {
+            let Parts { keys, having, .. } = parts(sql);
+            (keys, having)
+        };
+        assert_eq!(query("select a as x, count(*) as n from ints group by X having n > 5").0, [int(0)]);
+        assert_eq!(query("select a as x, count(*) as n from ints group by 1 having n > 5").1, compare(Comparison::Gt, long(1), 5));
+        assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(0), 5)));
+        let all = |sql| plan_with(sql, vec![]).map(|query| query.plan);
+        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a") else { panic!() };
+        assert_eq!(columns, [int(1), long(0)]);
+        assert!(matches!(all("select * from ints group by v"), Err(Error::NotGrouped(name)) if name == "a"));
+        let Ok(Plan::Project { columns, .. }) = all("select *, a from ints") else { panic!() };
+        assert_eq!(columns, [int(0), long(1), int(0)]);
+        assert!(matches!(plan("select a, count(*) as v from ints group by a having v > 5"), Err(Error::NotGrouped(_))));
+    }
+
+    #[test]
+    fn limits() {
+        let limit = |sql: &str| {
+            let Plan::Project { input, .. } = plan(&format!("select a from ints {sql}")).unwrap().plan else { panic!("{sql}") };
+            let Plan::Limit { offset, rows, .. } = *input else { panic!("{sql}") };
+            (offset, rows)
+        };
+        assert_eq!(limit("limit 0"), (0, Some(0)));
+        assert_eq!(limit("offset 7"), (7, None));
+        assert_eq!(limit("limit null offset null"), (0, None));
+        assert_eq!(limit("limit (5000000000) offset 1"), (1, Some(5_000_000_000)));
     }
 
     #[test]
@@ -355,7 +419,6 @@ mod tests {
             "select *, a from ints",
             "select * exclude (url) from ints",
             "select ints.* from ints",
-            "select * from ints group by a",
             "select distinct sum(a) from ints",
             "select sum(distinct a) from ints",
             "select sum(a) filter (where a > 1) from ints",
@@ -364,8 +427,7 @@ mod tests {
             "select count(a) from ints",
             "select a from ints limit -1",
             "select a from ints limit 1.5",
-            "select a from ints limit 1 + 1",
-            "select a from ints limit null",
+            "select a from ints limit '1'",
             "select a from ints limit 99999999999999999999",
             "select a from ints offset -1",
             "select a from ints fetch first 5 rows only",
@@ -374,6 +436,8 @@ mod tests {
             "select a from ints order by -1",
             "select a from ints order by url",
             "select sum(a) from ints group by 1",
+            "select a from ints group by 2",
+            "select a from ints group by 0",
             "select sum(a) from ints group by a + 1",
             "select sum(a) from ints group by url",
             "select sum(a) from ints group by all",

@@ -86,7 +86,7 @@ impl Storage for Shared {
 }
 
 /// Columns `a` and `v`, which don't compress well.
-fn rows() -> String {
+fn table() -> String {
     format!("SELECT (hash(range) % 1000)::INTEGER a, (hash(range) % 1000000007)::BIGINT v FROM range({ROWS})")
 }
 
@@ -100,7 +100,7 @@ fn file(rows: &str) -> Vec<u8> {
 }
 
 fn setup(delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
-    setup_with(&rows(), delay, fails, memory)
+    setup_with(&table(), delay, fails, memory)
 }
 
 fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
@@ -123,7 +123,7 @@ fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engi
 const QUERY: &str = "SELECT count(*), sum(v) FROM t WHERE a < 500";
 
 fn assert_correct(result: QueryResult) {
-    let expected = expected(&format!("CREATE VIEW t AS {};\n", rows()), &[QUERY.into()]);
+    let expected = expected(&format!("CREATE VIEW t AS {};\n", table()), &[QUERY.into()]);
     check(QUERY, Ok(result), &expected[0]);
 }
 
@@ -160,6 +160,45 @@ fn only_used_columns_are_read() {
     assert_eq!(read("SELECT sum(a), count(*) FROM t WHERE a < 500"), column);
     assert_eq!(read(QUERY), 2 * column);
     assert_eq!(read("SELECT count(*) FROM t"), 0);
+}
+
+#[test]
+fn a_limit_stops_reading() {
+    let (engine, slow) = setup(Duration::from_millis(5), Fails::Never, 1 << 30);
+    // The number of rows, and of reads.
+    let run = |sql: &str| {
+        let before = slow.0.started.load(SeqCst);
+        let rows = engine.query(sql).unwrap().rows.len();
+        wait_until("dropping the reads", || slow.0.reads.load(SeqCst) == 0);
+        (rows, slow.0.started.load(SeqCst) - before)
+    };
+    assert_eq!(run("SELECT a, v FROM t LIMIT 0"), (0, 0));
+    assert_eq!(run("SELECT count(*), sum(a) FROM t LIMIT 0"), (0, 0));
+    // Without a filter, it knows how many row groups it needs.
+    assert_eq!(run("SELECT a, v FROM t LIMIT 10"), (10, 2));
+    assert_eq!(run("SELECT v FROM t LIMIT 2048"), (2048, 1));
+    assert_eq!(run("SELECT v FROM t LIMIT 1 OFFSET 2048"), (1, 2));
+    assert_eq!(run(&format!("SELECT a FROM t LIMIT 5 OFFSET {ROWS}")), (0, ROWS.div_ceil(2048)));
+    // Otherwise, it starts with a row group for each of the 3 threads.
+    let (rows, reads) = run("SELECT v FROM t WHERE a < 500 LIMIT 10");
+    assert!(rows == 10 && reads <= 2 * 3, "{reads} reads for {rows} rows");
+    let (rows, reads) = run("SELECT v FROM t WHERE a < 500 LIMIT 20000");
+    assert!(rows == 20_000 && (2 * 20..2 * 60).contains(&reads), "{reads} reads for {rows} rows");
+    // Groups need all rows.
+    assert_eq!(run("SELECT a, count(*) FROM t GROUP BY a LIMIT 7"), (7, ROWS.div_ceil(2048)));
+}
+
+/// Nothing comes before the smallest value, so once there are enough rows with it, the rest doesn't matter.
+#[test]
+fn the_best_possible_rows_stop_reading() {
+    // Enough for 7 row groups at once.
+    let (engine, slow) = setup(Duration::from_millis(5), Fails::Never, 20_000);
+    for (sql, value) in [("SELECT a FROM t ORDER BY a LIMIT 5", 0), ("SELECT a FROM t ORDER BY a DESC LIMIT 5", 999)] {
+        let before = slow.0.started.load(SeqCst);
+        assert_eq!(rows(&engine.query(sql).unwrap()), vec![vec![Some(value)]; 5]);
+        let reads = slow.0.started.load(SeqCst) - before;
+        assert!(reads < ROWS.div_ceil(2048) / 2, "{reads} reads");
+    }
 }
 
 #[test]

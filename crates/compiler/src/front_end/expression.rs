@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::unsupported;
+use super::{Output, unsupported};
 use crate::{Aggregate, ColumnType, Comparison, Error, Expr, ExprKind, Result, Schema, Type};
 use sqlparser::ast::{self, BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, UnaryOperator};
 
@@ -8,6 +8,11 @@ use sqlparser::ast::{self, BinaryOperator, FunctionArg, FunctionArgExpr, Functio
 pub trait Scope {
     /// The column of the input that has the value of this expression. `None` if it has to be calculated.
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>>;
+
+    /// What `*` stands for.
+    fn all(&self) -> Result<Vec<Output>> {
+        unsupported("`*` for anything but the columns of a table")
+    }
 }
 
 /// The columns of the table.
@@ -19,6 +24,15 @@ impl Scope for TableScope<'_> {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         let ast::Expr::Identifier(name) = expr else { return Ok(None) };
         self.named(name).map(Some)
+    }
+
+    fn all(&self) -> Result<Vec<Output>> {
+        // Leaving them out would be a wrong result.
+        if let Some(column) = self.schema.unsupported.first() {
+            return unsupported(format!("column `{}`, {}", column.name, column.reason));
+        }
+        let columns = self.schema.columns.iter().enumerate();
+        Ok(columns.map(|(i, c)| Output { expr: Expr::column(i, c.ty), name: c.name.clone(), has_alias: false }).collect())
     }
 }
 
@@ -61,6 +75,31 @@ impl Scope for GroupScope<'_> {
             _ => expression(expr, &mut self.table).ok().and_then(key),
         };
         Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
+    }
+}
+
+/// Names in `ORDER BY` can also be those of columns in the result.
+pub struct OrderScope<'a> {
+    pub input: &'a mut dyn Scope,
+    pub outputs: &'a [Output],
+}
+
+impl Scope for OrderScope<'_> {
+    fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
+        match (self.input.column(expr), expr) {
+            (Err(Error::UnknownColumn(name)), ast::Expr::Identifier(_)) => match self.named(&name) {
+                Some(output) => Ok(Some(output)),
+                None => Err(Error::UnknownColumn(name)),
+            },
+            (column, _) => column,
+        }
+    }
+}
+
+impl OrderScope<'_> {
+    pub fn named(&self, name: &str) -> Option<Expr> {
+        let is_named = |output: &&Output| output.has_alias && output.name.eq_ignore_ascii_case(name);
+        self.outputs.iter().find(is_named).map(|output| output.expr.clone())
     }
 }
 
@@ -126,7 +165,7 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
 }
 
 /// Integers of any size, because a constant doesn't have to fit in the column's type.
-fn integer(expr: &ast::Expr) -> Result<i128> {
+pub fn integer(expr: &ast::Expr) -> Result<i128> {
     match expr {
         ast::Expr::UnaryOp { op: UnaryOperator::Minus, expr } => Ok(-integer(expr)?),
         ast::Expr::Nested(inner) => integer(inner),

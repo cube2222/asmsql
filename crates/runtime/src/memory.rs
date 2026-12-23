@@ -2,6 +2,7 @@
 
 use crate::{
     Column, Result, Schema, Type,
+    schedule::Stop,
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, PipelineColumn, ROWS_PER_STEP};
@@ -80,13 +81,18 @@ impl MemoryTable {
         Schema { rows: self.rows, columns, unsupported: vec![] }
     }
 
-    pub(crate) fn morsels(&self) -> impl Iterator<Item = Range<usize>> {
-        (0..self.rows).step_by(MORSEL).map(|start| start..self.rows.min(start + MORSEL))
+    /// Leaves out the last ones if fewer rows are enough.
+    pub(crate) fn morsels(&self, enough: Option<usize>) -> impl Iterator<Item = Range<usize>> {
+        let rows = self.rows.min(enough.unwrap_or(usize::MAX));
+        (0..rows).step_by(MORSEL).map(move |start| start..rows.min(start + MORSEL))
     }
 
-    pub(crate) fn run(&self, morsel: Range<usize>, columns: &[PipelineColumn], sink: &mut impl Sink) -> Result<()> {
+    pub(crate) fn run(&self, morsel: Range<usize>, columns: &[PipelineColumn], sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let mut batch = vec![];
         for start in morsel.clone().step_by(BATCH) {
+            if stop.is_stopped() {
+                return Ok(());
+            }
             batch.clear();
             batch.extend(columns.iter().map(|c| {
                 let column = &self.columns[c.number];

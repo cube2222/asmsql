@@ -1,31 +1,53 @@
 //! Makes pipelines from a plan.
 
 mod groups;
+mod order;
 mod output;
 mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, Condition, Expr, ExprKind, Kind, PipelineColumn, Pipelines, Plan, Result, Schema, Step, Value};
+use crate::{Aggregate, Bounds, Condition, Expr, ExprKind, Kind, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, Value};
+pub use order::INFINITY;
 use steps::Steps;
 
 impl Pipelines {
     /// Only the bits in `hash_mask` are used of each hash. Anything but all of them is for tests.
     pub fn new(plan: &Plan, hash_mask: u32) -> Result<Pipelines> {
         let Plan::Project { input, columns: outputs } = plan else { unreachable!("the front end picks columns at the end") };
-        let (having, input) = filter(input);
-        let Plan::Aggregate { input, keys, aggregates } = input else { unreachable!("the front end only makes aggregates") };
-        let (filter, input) = filter(input);
-        let Plan::Scan { schema } = input else { unreachable!("aggregates are of a table") };
+        let (offset, limit, input) = match &**input {
+            Plan::Limit { input, offset, rows } => (*offset, *rows, &**input),
+            input => (0, None, input),
+        };
+        let (sort, input) = match input {
+            Plan::Sort { input, keys } => (&keys[..], &**input),
+            input => (&[][..], input),
+        };
+        let ending = Ending { sort, offset, limit, outputs };
+        // Of the groups, if there are any, or else of the table.
+        let (last_filter, input) = filter(input);
+        let (query, filter, input) = match input {
+            Plan::Aggregate { input, keys, aggregates } => {
+                let (filter, input) = filter(input);
+                (Some(Query { keys, aggregates, having: last_filter }), filter, input)
+            }
+            input => (None, last_filter, input),
+        };
+        let Plan::Scan { schema } = input else { unreachable!("the front end starts with a table") };
 
         let mut table = Table { schema, filter, columns: vec![] };
-        let query = Query { keys, aggregates, having, outputs };
-        let kind = if keys.is_empty() {
-            Kind::Totals(Box::new(totals::build(&query, &mut table)))
-        } else {
-            Kind::Groups(Box::new(groups::build(&query, &mut table, hash_mask)?))
+        let kind = match query {
+            None => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
+            Some(query) if query.keys.is_empty() => Kind::Totals(Box::new(totals::build(&query, &ending, &mut table))),
+            Some(query) => Kind::Groups(Box::new(groups::build(&query, &ending, &mut table, hash_mask)?)),
         };
-        Ok(Pipelines { conditions: filter.into_iter().filter_map(condition).collect(), columns: table.columns, kind })
+        let enough = match &kind {
+            Kind::Rows(output) if filter.is_none() && output.order.is_none() && !output.pipeline.can_fail() => {
+                limit.map(|limit| limit.saturating_add(offset))
+            }
+            _ => None,
+        };
+        Ok(Pipelines { conditions: filter.into_iter().filter_map(condition).collect(), enough, columns: table.columns, kind })
     }
 }
 
@@ -53,7 +75,28 @@ struct Query<'a> {
     aggregates: &'a [Aggregate],
     /// Of the keys and aggregates, which are numbered in this order.
     having: Option<&'a Expr>,
+}
+
+/// What happens to the rows or groups that pass all filters.
+struct Ending<'a> {
+    sort: &'a [SortKey],
+    offset: usize,
+    limit: Option<usize>,
     outputs: &'a [Expr],
+}
+
+impl Ending<'_> {
+    /// The columns that the result is made of, by number.
+    fn columns(&self) -> Vec<usize> {
+        let (mut steps, mut columns) = (Steps::default(), vec![]);
+        for expr in self.outputs {
+            steps.expression(expr, &mut |steps, field| {
+                columns.push(field);
+                steps.add(|out| Step::Field { out, field })
+            });
+        }
+        columns
+    }
 }
 
 /// What all loops over the table have in common.
@@ -67,10 +110,12 @@ struct Table<'a> {
 impl Table<'_> {
     /// Adds the steps for an expression over the table's columns.
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
-        steps.expression(expr, &mut |steps, number| {
-            let column = self.column(number);
-            steps.add(|out| Step::Column { out, column })
-        })
+        steps.expression(expr, &mut |steps, number| self.column_value(steps, number))
+    }
+
+    fn column_value(&mut self, steps: &mut Steps, number: usize) -> Value {
+        let column = self.column(number);
+        steps.add(|out| Step::Column { out, column })
     }
 
     /// The position of a column in the batches.

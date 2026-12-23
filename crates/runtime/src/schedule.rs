@@ -51,6 +51,35 @@ impl Cancel {
     }
 }
 
+/// Ends one part of a query early. Either the whole query is cancelled, or this part has done enough, which
+/// isn't an error. Clones belong to the same part.
+#[derive(Clone)]
+pub struct Stop {
+    cancel: Cancel,
+    enough: Cancel,
+}
+
+impl Stop {
+    pub fn new(cancel: &Cancel) -> Self {
+        Stop { cancel: cancel.clone(), enough: Cancel::new() }
+    }
+
+    pub fn enough(&self) {
+        self.enough.cancel();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.cancel.is_cancelled() || self.enough.is_cancelled()
+    }
+
+    async fn stopped(&self) {
+        tokio::select! {
+            () = self.cancel.cancelled() => {}
+            () = self.enough.cancelled() => {}
+        }
+    }
+}
+
 /// How much memory fetched data may take, over all morsels that are being read, waiting or being
 /// processed.
 ///
@@ -157,15 +186,14 @@ impl Drop for Fetched {
 }
 
 /// Reads one range after the other into the ready queue, several at once, as far as the budget
-/// allows. `make` combines a morsel with its data. Stops when all are done or the query is
-/// cancelled.
+/// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed.
 pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     morsels: Vec<(M, Fetch)>,
     make: fn(M, Fetched) -> R,
     ready: Sender<Result<R>>,
     budget: Arc<Budget>,
     pool: Arc<BufferPool>,
-    cancel: Cancel,
+    stop: Stop,
 ) {
     // Dropping this aborts all reads that aren't done.
     let mut reads = JoinSet::new();
@@ -176,7 +204,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
             let (ready, pool) = (ready.clone(), pool.clone());
             reads.spawn(async move {
                 let fetched = fetch.run(pool, reservation).await.map(|fetched| make(morsel, fetched));
-                // Nobody is left to receive it if the query was cancelled.
+                // Nobody is left to receive it if the workers have stopped.
                 let _ = ready.send(fetched);
             });
             while let Some(read) = reads.try_join_next() {
@@ -189,7 +217,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     };
     tokio::select! {
         () = all => {}
-        () = cancel.cancelled() => {}
+        () = stop.stopped() => {}
     }
 }
 
@@ -220,31 +248,31 @@ impl Fetch {
 pub fn run_workers<M: Send, S: Send>(
     threads: usize,
     ready: Receiver<Result<M>>,
-    cancel: &Cancel,
+    stop: &Stop,
     start: impl Fn() -> Result<S> + Sync,
     process: impl Fn(&mut S, M) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
     let work = || {
-        let mut state = start().inspect_err(|_| cancel.cancel())?;
-        // The queue ends when the last sender is dropped, which also happens after cancelling.
+        let mut state = start().inspect_err(|_| stop.cancel.cancel())?;
+        // The queue ends when the last sender is dropped, which also happens after stopping.
         for morsel in &ready {
-            if cancel.is_cancelled() {
+            if stop.is_stopped() {
                 break;
             }
-            morsel.and_then(|morsel| process(&mut state, morsel)).inspect_err(|_| cancel.cancel())?;
+            morsel.and_then(|morsel| process(&mut state, morsel)).inspect_err(|_| stop.cancel.cancel())?;
         }
         Ok(state)
     };
     if threads == 1 {
         let state = work()?;
-        return if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(vec![state]) };
+        return if stop.cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(vec![state]) };
     }
     let results: Vec<Result<S>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
         threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
     let states = results.into_iter().collect::<Result<_>>()?;
-    if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(states) }
+    if stop.cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(states) }
 }
 
 #[cfg(test)]

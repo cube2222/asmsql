@@ -16,6 +16,9 @@
 //!       │ partition_rows            ↓                  │
 //!       └─────────────────────→ partitions ────────────┘
 //! ```
+//!
+//! Plain queries only have the last one, straight from the batches of the table. If the result is sorted,
+//! that pipeline makes rows to sort instead, and another one turns them into rows of the result.
 
 use crate::{ColumnType, Comparison, Condition, Type};
 use std::fmt;
@@ -28,11 +31,15 @@ pub struct Pipelines {
     /// Rows only matter if all of these are true. The loops check that as well, but the scan can use
     /// them to skip parts of the table.
     pub conditions: Vec<Condition>,
+    /// If set, this many rows of the table are enough, no matter which ones.
+    pub enough: Option<usize>,
     pub kind: Kind,
 }
 
 #[derive(Debug)]
 pub enum Kind {
+    /// A query without groups or aggregates.
+    Rows(Box<Output>),
     Totals(Box<Totals>),
     Groups(Box<Grouping>),
 }
@@ -67,14 +74,36 @@ pub struct Grouping {
     pub output: Output,
 }
 
-/// From groups that are complete to rows of the result.
+/// From batches of the table, or from groups that are complete, to rows of the result.
 #[derive(Debug)]
 pub struct Output {
+    /// Makes the rows of the result or, if there's an order, rows to sort.
     pub pipeline: Pipeline,
+    /// Not for the totals of a table, which are a single row.
+    pub order: Option<Order>,
+    /// How many rows to skip, and how many of the others to keep.
+    pub offset: usize,
+    pub limit: Option<usize>,
     /// Where each column is in a row.
     pub columns: Vec<OutputColumn>,
     /// The size of a row, in 64-bit integers.
     pub width: usize,
+}
+
+/// How rows are sorted.
+///
+/// Each one is a large unsigned number: its bits are first those of the keys, and then those of the other
+/// columns that the result needs. So comparing two rows doesn't depend on the types of the keys, their
+/// directions, or where nulls go. Every column only gets as many bits as its smallest and largest value
+/// need, and a key that's also part of the result isn't stored twice.
+#[derive(Debug)]
+pub struct Order {
+    /// The size of a row, in 64-bit integers. The first one has the highest bits.
+    pub words: usize,
+    /// How many of the first bits belong to the keys. The order of rows where these are the same doesn't matter.
+    pub key_bits: usize,
+    /// From sorted rows to rows of the result.
+    pub output: Pipeline,
 }
 
 /// For a column that can be null, another number says whether there's a value (1) or not (0).
@@ -86,7 +115,7 @@ pub struct OutputColumn {
 }
 
 /// What happens to each piece of the input.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Pipeline {
     /// The columns of a batch, which steps refer to by position.
     pub columns: Vec<PipelineColumn>,
@@ -161,6 +190,28 @@ pub enum Input {
     /// Groups, one at a time: slots of a hash table, where empty ones are skipped, or groups in a
     /// partition, where there are none.
     Groups,
+    /// Rows that another pipeline made, one at a time. The layout says where their numbers are.
+    Rows,
+    /// The same, but the input has pointers to them.
+    RowPointers,
+}
+
+/// Where a value is in a row that can be sorted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Packed {
+    pub code: Code,
+    /// Its first bit, counted from the highest one of the first word.
+    pub start: usize,
+    pub bits: usize,
+}
+
+/// How a value becomes an unsigned number whose order is the one of a key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Code {
+    /// `value - from`, or `from - value` if the order is descending. Null has its own number.
+    Distance { from: i64, descending: bool, null: Option<u64> },
+    /// Only whether it's null, as 1 or 0. For the rare case that the other one would need 65 bits.
+    Null { last: bool },
 }
 
 /// A value that exists during one iteration of a loop, for each of its rows. It may be null.
@@ -178,6 +229,13 @@ pub enum Step {
     Keep(Value),
     /// The [`hash`](crate::hash::hash) of several values. Null counts as 0.
     Hash { out: Value, of: Vec<(Value, ColumnType)>, mask: u32 },
+    /// The bits of a 64-bit float as a signed integer with the same order. The largest is NaN.
+    FloatOrder { out: Value, value: Value },
+    /// One word of a row that can be sorted, with the bits that these values have there.
+    Pack { out: Value, word: usize, of: Vec<(Value, Packed)> },
+    /// Skips rows that are larger than the bound, given their first words. Loops over a batch only look at
+    /// one word.
+    KeepBest { words: Vec<Value> },
 
     // ---- Only in loops over a batch ----
 
@@ -188,8 +246,8 @@ pub enum Step {
     /// Adds up the active values that aren't null. For 64-bit ones, `high` is the sum of their high
     /// halves, and `low` that of their low halves without a sign, so neither can overflow.
     Sum { value: Value, low: usize, high: Option<usize> },
-    /// Puts the active rows into the buffer, together with their hash.
-    Buffer { hash: Value },
+    /// Puts the active rows into the buffer, together with their hash if they have one.
+    Buffer { hash: Option<Value> },
 
     // ---- Only in loops over single rows ----
 
@@ -222,11 +280,36 @@ pub enum Step {
     Add { field: usize, value: Value },
     /// Appends a group with these fields to a partition.
     Push { hash: Value, fields: Vec<Value> },
-    /// Appends a row to the result.
+    /// The value that was packed into a row, given all words of the row.
+    Unpack { out: Value, words: Vec<Value>, packed: Packed },
+    /// Appends a row to the result, or to the rows to sort.
     Output { cells: Vec<Value> },
 }
 
+impl Packed {
+    /// The words of a row that have some of its bits.
+    pub fn words(&self) -> std::ops::Range<usize> {
+        self.start / 64..(self.start + self.bits).div_ceil(64)
+    }
+
+    /// How far its last bit is from the last one of a word. Negative if it's in the next word.
+    pub fn shift(&self, word: usize) -> isize {
+        (64 * (word + 1)) as isize - (self.start + self.bits) as isize
+    }
+}
+
+impl Pipeline {
+    /// Whether it can end with an error, which depends on the data.
+    pub fn can_fail(&self) -> bool {
+        self.loops.iter().flat_map(|l| &l.steps).any(|step| step.can_fail())
+    }
+}
+
 impl Step {
+    fn can_fail(&self) -> bool {
+        matches!(self, Step::Whole { .. })
+    }
+
     /// The values that it reads.
     pub fn uses(&self) -> Vec<Value> {
         match self {
@@ -236,7 +319,11 @@ impl Step {
             Step::Keep(value) | Step::CountValues { value, .. } | Step::Sum { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } => vec![*value],
-            Step::Buffer { hash } | Step::KeepPartition { hash } => vec![*hash],
+            Step::Buffer { hash } => hash.iter().copied().collect(),
+            Step::KeepPartition { hash } => vec![*hash],
+            Step::FloatOrder { value, .. } => vec![*value],
+            Step::Pack { of, .. } => of.iter().map(|(value, _)| *value).collect(),
+            Step::KeepBest { words } | Step::Unpack { words, .. } => words.clone(),
             Step::Tag { of, .. } => of.clone(),
             Step::Untag { value, tag, .. } => vec![*value, *tag],
             Step::NullIfNone { value, count, .. } => vec![*value, *count],
@@ -251,17 +338,22 @@ impl Step {
 
 impl fmt::Display for Pipelines {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let all = match &self.kind {
-            Kind::Totals(t) => vec![("aggregate", &t.aggregate), ("output", &t.output.pipeline)],
-            Kind::Groups(g) => vec![
-                ("aggregate", &g.aggregate),
-                ("aggregate, new", &g.aggregate_new),
-                ("partition rows", &g.partition_rows),
-                ("partition groups", &g.partition_groups),
-                ("merge", &g.merge),
-                ("output", &g.output.pipeline),
-            ],
+        let (mut all, output) = match &self.kind {
+            Kind::Rows(output) => (vec![], &**output),
+            Kind::Totals(t) => (vec![("aggregate", &t.aggregate)], &t.output),
+            Kind::Groups(g) => {
+                let pipelines = vec![
+                    ("aggregate", &g.aggregate),
+                    ("aggregate, new", &g.aggregate_new),
+                    ("partition rows", &g.partition_rows),
+                    ("partition groups", &g.partition_groups),
+                    ("merge", &g.merge),
+                ];
+                (pipelines, &g.output)
+            }
         };
+        all.push(("output", &output.pipeline));
+        all.extend(output.order.as_ref().map(|order| ("output, sorted", &order.output)));
         all.iter().try_for_each(|(name, pipeline)| write!(f, "{name}:\n{pipeline}"))
     }
 }
@@ -274,6 +366,7 @@ impl fmt::Display for Pipeline {
                 Input::Buffer { filtered: true } => writeln!(f, "loop over buffered rows")?,
                 Input::Buffer { filtered: false } => writeln!(f, "loop over rows")?,
                 Input::Groups => writeln!(f, "loop over groups")?,
+                Input::Rows | Input::RowPointers => writeln!(f, "loop over sorted rows")?,
             }
             l.steps.iter().try_for_each(|step| writeln!(f, "  {step}"))?;
         }
@@ -284,6 +377,12 @@ impl fmt::Display for Pipeline {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "%{}", self.0)
+    }
+}
+
+impl fmt::Display for Packed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}+{} ({:?})", self.start, self.bits, self.code)
     }
 }
 
@@ -300,7 +399,15 @@ impl fmt::Display for Step {
             Step::CountValues { value, slot } => write!(f, "slot {slot} += 1 if {value} is not null"),
             Step::Sum { value, low, high: None } => write!(f, "slot {low} += {value}"),
             Step::Sum { value, low, high: Some(high) } => write!(f, "slots {low} and {high} += halves of {value}"),
-            Step::Buffer { hash } => write!(f, "append row and {hash} to buffer"),
+            Step::Buffer { hash: Some(hash) } => write!(f, "append row and {hash} to buffer"),
+            Step::Buffer { hash: None } => write!(f, "append row to buffer"),
+            Step::FloatOrder { out, value } => write!(f, "{out} = float {value} as an integer"),
+            Step::Pack { out, word, of } => {
+                let parts = of.iter().map(|(value, packed)| format!("{value} at {packed}")).collect::<Vec<_>>().join(", ");
+                write!(f, "{out} = word {word} with {parts}")
+            }
+            Step::KeepBest { words } => write!(f, "keep if {} is within bound", list(words)),
+            Step::Unpack { out, words, packed } => write!(f, "{out} = {packed} of {}", list(words)),
             Step::BufferedHash(out) => write!(f, "{out} = buffered hash"),
             Step::Field { out, field } => write!(f, "{out} = field {field}"),
             Step::Present { out, value } => write!(f, "{out} = 1 if {value} is not null, else 0"),

@@ -3,7 +3,7 @@
 //! Each step handles 8 rows, in two groups of 4. A mask with one 32-bit lane per row says which
 //! rows are active. What a value looks like in registers is only decided here, while generating.
 
-use super::{GroupState, Parameters, ROWS_PER_STEP, column_pointers};
+use super::{GroupState, Parameters, ROWS_PER_STEP, column_pointers, pack};
 use crate::{ColumnType, Comparison, Pipeline, Step, Value, hash};
 use backend::{BitRange, Builder, Cond, D2, P, S4, Val, Var, X};
 use std::{array::from_fn, collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -12,7 +12,7 @@ const GROUPS: usize = 2;
 
 /// Four rows of a value.
 #[derive(Clone, Copy)]
-enum Lanes {
+pub enum Lanes {
     Narrow(Val<S4>),
     Wide([Val<D2>; 2]),
     /// All bits of a lane are set for true, and none for false.
@@ -21,10 +21,10 @@ enum Lanes {
 
 /// Four rows of a value that may be null.
 #[derive(Clone, Copy)]
-struct Group {
-    lanes: Lanes,
+pub struct Group {
+    pub lanes: Lanes,
     /// Where it isn't null, or `None` if it never is.
-    valid: Option<Val<S4>>,
+    pub valid: Option<Val<S4>>,
 }
 
 /// Rows that are active, or `None` for all.
@@ -46,7 +46,7 @@ enum Total {
 
 /// Where the active rows are appended to.
 struct Buffer {
-    hashes: Var<P>,
+    hashes: Option<Var<P>>,
     /// Unless there is no filter. Then all rows are active.
     rows: Option<BufferedRows>,
 }
@@ -66,6 +66,8 @@ struct Generator<'a> {
     columns: BTreeMap<usize, Column>,
     totals: Vec<Total>,
     buffer: Option<Buffer>,
+    /// The first word of the largest row that's good enough, in all lanes.
+    bound: Option<Var<D2>>,
 }
 
 pub fn generate(f: &mut Builder, pipeline: &Pipeline, steps: &[Step], nulls: bool, parameters: Parameters) {
@@ -77,11 +79,17 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, steps: &[Step], nulls: boo
             columns.insert(number, Column { values, valid, ty: column.ty });
         }
     }
-    let mut g = Generator { steps, f, columns, totals: vec![], buffer: None };
+    let mut g = Generator { steps, f, columns, totals: vec![], buffer: None, bound: None };
     if steps.iter().any(|s| matches!(s, Step::Buffer { .. })) {
         g.start_buffer(parameters.state);
     } else {
         g.start_totals();
+    }
+    if steps.iter().any(|s| matches!(s, Step::KeepBest { .. })) {
+        let bound = g.f.ldr_p(parameters.state, offset_of!(GroupState, bound));
+        let bound = g.f.ldr_x(bound, 0);
+        let bound = g.f.dup_2d(bound);
+        g.bound = Some(g.f.variable(bound));
     }
     g.run(parameters.rows);
     g.add_totals(parameters.state);
@@ -119,8 +127,9 @@ impl Generator<'_> {
             let pointer = f.ldr_p(state, field);
             f.variable(pointer)
         };
-        let hashes = pointer(f, offset_of!(GroupState, hashes));
-        let filtered = self.steps.iter().any(|s| matches!(s, Step::Keep(_)));
+        let has_hashes = self.steps.iter().any(|s| matches!(s, Step::Buffer { hash: Some(_) }));
+        let hashes = has_hashes.then(|| pointer(f, offset_of!(GroupState, hashes)));
+        let filtered = self.steps.iter().any(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. }));
         let rows = filtered.then(|| {
             let out = pointer(f, offset_of!(GroupState, rows));
             let end = f.mov_x_imm(0);
@@ -278,8 +287,25 @@ impl Generator<'_> {
                     values.insert(out, groups);
                 }
                 Step::Buffer { hash } => {
-                    let hashes = values[&hash].map(|group| if let Lanes::Narrow(lanes) = group.lanes { lanes } else { unreachable!() });
-                    self.append(hashes, active);
+                    let lanes = |group: Group| if let Lanes::Narrow(lanes) = group.lanes { lanes } else { unreachable!() };
+                    self.append(hash.map(|hash| values[&hash].map(lanes)), active);
+                }
+                Step::FloatOrder { out, value } => {
+                    let groups = values[&value].map(|group| pack::float_order_lanes(self.f, group));
+                    values.insert(out, groups);
+                }
+                Step::Pack { out, word, ref of } => {
+                    let groups = from_fn(|g| {
+                        let of: Vec<_> = of.iter().map(|(value, piece)| (values[value][g], *piece)).collect();
+                        Group { lanes: pack::pack_lanes(self.f, word, &of), valid: None }
+                    });
+                    values.insert(out, groups);
+                }
+                Step::KeepBest { ref words } => {
+                    for (g, word) in values[&words[0]].into_iter().enumerate() {
+                        let within = pack::lanes_within(self.f, word.lanes, self.bound.unwrap());
+                        active[g] = self.both(active[g], Some(within));
+                    }
                 }
                 _ => unreachable!("`{step}` is only for single rows"),
             }
@@ -362,13 +388,15 @@ impl Generator<'_> {
         f.and(hash, mask)
     }
 
-    fn append(&mut self, hashes: [Val<S4>; GROUPS], active: [Active; GROUPS]) {
+    fn append(&mut self, hashes: Option<[Val<S4>; GROUPS]>, active: [Active; GROUPS]) {
         let f = &mut *self.f;
         let buffer = self.buffer.as_ref().unwrap();
+        let hashes = hashes.zip(buffer.hashes);
         let Some(rows) = &buffer.rows else {
-            f.stp_q(hashes[0], hashes[1], buffer.hashes, 0);
-            let next = f.add_p_imm(buffer.hashes, ROWS_PER_STEP * 4);
-            return f.set(buffer.hashes, next);
+            let (hashes, to) = hashes.expect("without a filter, there's nothing else to buffer");
+            f.stp_q(hashes[0], hashes[1], to, 0);
+            let next = f.add_p_imm(to, ROWS_PER_STEP * 4);
+            return f.set(to, next);
         };
         for (g, active) in active.into_iter().enumerate() {
             // Adds up which lanes are active in the low 4 bits, and how many above.
@@ -380,10 +408,12 @@ impl Generator<'_> {
             let count = f.lsr_x(sum, 4);
             let table = f.constant::<P>(MOVE_TO_FRONT.as_ptr() as u64);
             let order = f.ldr_q_at(table, lanes);
-            let hashes = f.tbl_16b(hashes[g].cast(), order.cast());
+            if let Some((hashes, to)) = hashes {
+                let hashes = f.tbl_16b(hashes[g].cast(), order.cast());
+                f.str_q_byte(hashes, to, rows.end);
+            }
             let numbers = rows.current[g].fixed();
             let numbers = f.tbl_16b(numbers.cast(), order.cast());
-            f.str_q_byte(hashes, buffer.hashes, rows.end);
             f.str_q_byte(numbers, rows.out, rows.end);
             let end = f.add_x_lsl(rows.end, count, 2);
             f.set(rows.end, end);

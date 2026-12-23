@@ -28,12 +28,15 @@ impl Random {
     fn value(&mut self, column: &Column) -> i64 {
         match self.below(4) {
             _ if column.max < 100 => self.below(10) as i64 - 5,
+            _ if column.ty == Type::Float && self.below(2) == 0 => self.pick(&FLOATS).to_bits() as i64,
             0 => self.below(10) as i64 - 5,
             1 => self.pick(&[column.min, column.min + 1, column.max - 1, column.max]),
             _ => self.next() as i64 >> if column.ty.stored() == ColumnType::Int32 { 32 } else { 0 },
         }
     }
 }
+
+const FLOATS: [f64; 10] = [0.0, -0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::MIN, f64::MIN_POSITIVE];
 
 const OPS: [Comparison; 6] =
     [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];
@@ -73,19 +76,44 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
         keys.extend((0..1 + random.below(3.min(count))).map(|i| column((first + i) % count)));
     }
 
-    let mut input = Plan::Scan { schema: schema.clone() };
-    if random.below(5) > 0 {
-        let filtered = random.below(count);
-        let constant = random.value(&schema.columns[filtered]);
-        input = Plan::Filter { input: Box::new(input), predicate: compare(random, column(filtered), constant) };
-    }
+    let input = scan(random, schema);
     let columns: Vec<Expr> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(|a| a.ty())).enumerate().map(|(i, ty)| Expr::column(i, ty)).collect();
     let mut plan = Plan::Aggregate { input: Box::new(input), keys, aggregates };
     if random.below(2) == 0 {
         let (column, constant) = (random.pick(&columns), random.below(12) as i64 - 4);
         plan = Plan::Filter { input: Box::new(plan), predicate: compare(random, column, constant) };
     }
-    let columns = (0..1 + random.below(6)).map(|_| random.pick(&columns)).collect();
+    ending(random, plan, &columns)
+}
+
+/// The table, usually with a filter.
+fn scan(random: &mut Random, schema: &Schema) -> Plan {
+    let input = Plan::Scan { schema: schema.clone() };
+    let filtered = random.below(schema.columns.len());
+    let column = &schema.columns[filtered];
+    if random.below(5) == 0 || column.ty == Type::Float {
+        return input;
+    }
+    let constant = random.value(column);
+    Plan::Filter { input: Box::new(input), predicate: compare(random, Expr::column(filtered, column.ty), constant) }
+}
+
+/// Adds the rest of a query, which often sorts the rows.
+fn ending(random: &mut Random, mut plan: Plan, columns: &[Expr]) -> Plan {
+    if random.below(4) > 0 {
+        let count = 1 + random.below(4);
+        let key = |_| {
+            let column = random.pick(columns);
+            let expr = if column.ty != Type::Float && random.below(6) == 0 { compare(random, column, 1) } else { column };
+            SortKey { expr, descending: random.below(2) == 0, nulls_first: random.below(2) == 0 }
+        };
+        let keys = (0..count).map(key).collect();
+        plan = Plan::Sort { input: Box::new(plan), keys };
+    }
+    if random.below(2) == 0 {
+        plan = Plan::Limit { input: Box::new(plan), offset: 0, rows: Some(10) };
+    }
+    let columns = (0..1 + random.below(6)).map(|_| random.pick(columns)).collect();
     Plan::Project { input: Box::new(plan), columns }
 }
 
@@ -178,34 +206,128 @@ fn totals() {
 
         // The tag is never 0.
         state[0] = 1;
-        make_larger(&mut state, &output.pipeline.layout, &mut random);
+        make_larger(&mut state, &output.pipeline, &mut random);
         check_output(output, &[state], &mut random, &|| format!("seed {seed}\n{pipelines}"));
     }
 }
 
-/// Replaces some of the numbers that are kept for a group, so that sums may not fit.
-fn make_larger(group: &mut [i64], layout: &Layout, random: &mut Random) {
-    for (value, field) in group.iter_mut().zip(&layout.fields).skip(layout.keys) {
-        if field.ty == FieldType::Int64 && random.below(4) == 0 {
-            *value = random.next() as i64 >> 1 >> random.below(40);
+/// Replaces some of the numbers that are kept for a group, so that sums may not fit. Leaves alone what the
+/// statistics have proven to be small.
+fn make_larger(group: &mut [i64], output: &Pipeline, random: &mut Random) {
+    let steps = &output.loops[0].steps;
+    let field = |of: &Value| steps.iter().find_map(|s| if let Step::Field { out, field } = s { (out == of).then_some(*field) } else { None });
+    for step in steps {
+        if let Step::Whole { low, high, .. } = step {
+            for half in [low, high] {
+                if random.below(4) == 0 {
+                    group[field(half).unwrap()] = random.next() as i64 >> 1 >> random.below(40);
+                }
+            }
         }
     }
 }
 
 /// Returns whether all sums fit.
 fn check_output(output: &Output, groups: &[Vec<i64>], random: &mut Random, context: &dyn Fn() -> String) -> bool {
-    let Output { pipeline, width, .. } = output;
-    let mut memory = Memory::new(&pipeline.layout, *width, groups.len(), random);
-    let mut expected = Results::default();
-    let status = if pipeline.interpret(Rows::Groups(groups), &mut expected).is_ok() { DONE } else { SUM_OVERFLOW };
+    let Output { pipeline, .. } = output;
     let bytes = write(&pipeline.layout, groups);
-    let ranges = [vec![range(&bytes)], memory.ranges()].concat();
-    assert_eq!(run(pipeline, false, &bytes, groups.len(), &mut memory.state, ranges, random), status, "{}", context());
-    if status == DONE {
-        let written = (memory.state[0].output as usize - memory.output.as_ptr() as usize) / 8;
-        assert_eq!(memory.output[..written], expected.output.concat(), "{}", context());
+    let run = |memory: &mut Memory, random: &mut Random| {
+        let mut expected = memory.results();
+        let status = if pipeline.interpret(Rows::Groups(groups), &mut expected).is_ok() { DONE } else { SUM_OVERFLOW };
+        let ranges = [vec![range(&bytes)], memory.ranges()].concat();
+        assert_eq!(run(pipeline, false, &bytes, groups.len(), &mut memory.state, ranges, random), status, "{}", context());
+        (status == DONE).then_some(expected.output)
+    };
+    check_rows(output, groups.len(), random, context, run)
+}
+
+/// The first bits of a row, with zeros after them.
+fn key(row: &[i64], bits: usize) -> Vec<u64> {
+    let words = row[..bits.div_ceil(64)].iter().enumerate();
+    words.map(|(i, word)| *word as u64 & !u64::MAX.checked_shr((bits - i * 64) as u32).unwrap_or(0)).collect()
+}
+
+/// The next smaller number.
+fn before(number: &[u64]) -> Option<Vec<u64>> {
+    let last = number.iter().rposition(|word| *word > 0)?;
+    let words = number.iter().enumerate();
+    Some(words.map(|(i, word)| if i < last { *word } else if i == last { word - 1 } else { u64::MAX }).collect())
+}
+
+/// Checks the rows that a pipeline makes, first without a bound and then with one. If they are sorted, also
+/// checks what they become in the end. Returns whether there was no error.
+fn check_rows(
+    output: &Output,
+    room: usize,
+    random: &mut Random,
+    context: &dyn Fn() -> String,
+    run: impl Fn(&mut Memory, &mut Random) -> Option<Vec<Vec<i64>>>,
+) -> bool {
+    let words = output.order.as_ref().map_or(output.width, |order| order.words);
+    let mut memory = Memory::new(&output.pipeline.layout, words, room, random);
+    let Some(rows) = run(&mut memory, random) else { return false };
+    assert_eq!(memory.written(), rows.concat(), "{}", context());
+    let Some(order) = output.order.as_ref().filter(|_| !rows.is_empty()) else { return true };
+
+    if output.limit.is_some() {
+        // Only rows with a smaller key than this one are good enough.
+        let end = key(&random.pick(&rows), order.key_bits);
+        let mut bounded = Memory::new(&output.pipeline.layout, words, room, random);
+        if let Some(bound) = before(&end) {
+            bounded.bound[..bound.len()].copy_from_slice(&bound);
+            let best = run(&mut bounded, random).unwrap();
+            assert_eq!(bounded.written(), best.concat(), "{}", context());
+            let expected = rows.iter().filter(|row| key(row, order.key_bits) < end);
+            assert!(best.iter().eq(expected), "{}", context());
+        }
     }
-    status == DONE
+
+    let numbers = rows.concat();
+    let pointers: Vec<*const i64> = numbers.chunks_exact(words).map(|row| row.as_ptr()).collect();
+    let mut memory = Memory::new(&order.output.layout, output.width, room, random);
+    let mut expected = Results::default();
+    order.output.interpret(Rows::Groups(&rows), &mut expected).unwrap();
+    let ranges = [vec![range(&numbers), range(&pointers)], memory.ranges()].concat();
+    let status = if order.output.loops[0].input == Input::RowPointers {
+        self::run(&order.output, false, &pointers, rows.len(), &mut memory.state, ranges, random)
+    } else {
+        self::run(&order.output, false, &numbers, rows.len(), &mut memory.state, ranges, random)
+    };
+    assert_eq!((status, memory.written()), (DONE, &expected.output.concat()[..]), "{}", context());
+    true
+}
+
+#[test]
+fn plain_rows() {
+    let (mut wide, mut keys) = (0, 0);
+    for seed in 0..3000 {
+        let mut random = Random(seed);
+        let random = &mut random;
+        let mut schema = schema(random);
+        for column in &mut schema.columns {
+            if column.ty == Type::Int64 && random.below(3) == 0 {
+                *column = Column::new(column.name.clone(), Type::Float, column.nullable);
+            }
+        }
+        let columns: Vec<Expr> = schema.columns.iter().enumerate().map(|(i, c)| Expr::column(i, c.ty)).collect();
+        let input = scan(random, &schema);
+        let pipelines = Pipelines::new(&ending(random, input, &columns), u32::MAX).unwrap();
+        let Kind::Rows(output) = &pipelines.kind else { panic!() };
+        let nulls = random.below(2) == 0;
+        let batch = Batch::new(&output.pipeline, &schema, nulls, random);
+        let context = || format!("seed {seed}\n{pipelines}");
+        let done = check_rows(output, batch.rows, random, &context, |memory, random| {
+            let mut expected = memory.results();
+            batch.interpret(&output.pipeline, &mut expected);
+            let ranges = [batch.memory(), memory.ranges()].concat();
+            assert_eq!(run(&output.pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), DONE);
+            Some(expected.output)
+        });
+        assert!(done);
+        wide += output.order.as_ref().is_some_and(|order| order.words > 2) as usize;
+        keys += output.order.as_ref().is_some_and(|order| order.key_bits > 64) as usize;
+    }
+    assert!(wide > 500 && keys > 500, "{wide} with large rows, {keys} with large keys");
 }
 
 const PARTITIONS: usize = 64;
@@ -219,6 +341,7 @@ struct Memory {
     hashes: Vec<u32>,
     rows: Vec<u32>,
     output: Vec<i64>,
+    bound: Vec<u64>,
     state: Vec<GroupState>,
 }
 
@@ -235,6 +358,7 @@ impl Memory {
             hashes: vec![0; 48],
             rows: vec![0; 48],
             output: vec![0; room * cells],
+            bound: vec![u64::MAX; cells],
             state: vec![],
         };
         memory.ends = memory.partitions.iter_mut().map(|p| p.as_mut_ptr()).collect();
@@ -252,6 +376,7 @@ impl Memory {
             rows: memory.rows.as_mut_ptr(),
             buffered: 0,
             output: memory.output.as_mut_ptr(),
+            bound: memory.bound.as_ptr(),
         });
         memory
     }
@@ -259,11 +384,16 @@ impl Memory {
     /// The settings that the interpreter needs as well.
     fn results(&self) -> Results {
         let GroupState { partition, partition_shift, partition_mask, .. } = self.state[0];
-        Results { partition, partition_shift, partition_mask, ..Default::default() }
+        Results { partition, partition_shift, partition_mask, bound: self.bound.clone(), ..Default::default() }
+    }
+
+    /// What was appended to the output.
+    fn written(&self) -> &[i64] {
+        &self.output[..(self.state[0].output as usize - self.output.as_ptr() as usize) / 8]
     }
 
     fn ranges(&self) -> Vec<Range<usize>> {
-        let all = [range(&self.table), range(&self.ends), range(&self.hashes), range(&self.rows), range(&self.output)];
+        let all = [range(&self.table), range(&self.ends), range(&self.hashes), range(&self.rows), range(&self.output), range(&self.bound)];
         all.into_iter().chain(self.partitions.iter().map(|p| range(p))).collect()
     }
 
@@ -380,7 +510,7 @@ fn groups() {
 
         // The result, also of groups with much larger sums.
         let mut groups = rows(&expected_merged.table);
-        groups.iter_mut().for_each(|group| make_larger(group, layout, random));
+        groups.iter_mut().for_each(|group| make_larger(group, &output.pipeline, random));
         overflows += !check_output(output, &groups, random, &context) as usize;
     }
     println!("{tested} queries, {overflows} with sums that don't fit");

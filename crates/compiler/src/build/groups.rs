@@ -1,11 +1,11 @@
 //! Pipelines for queries with groups.
 
-use super::{Query, Table, output, states::{State, Stored}, steps::Steps};
+use super::{Ending, Query, Table, output, states::{State, Stored}, steps::Steps};
 use crate::{ColumnType, Expr, Grouping, Input, Loop, Pipeline, Result, Step, Value};
 
-pub fn build(query: &Query, table: &mut Table, hash_mask: u32) -> Result<Grouping> {
+pub fn build(query: &Query, ending: &Ending, table: &mut Table, hash_mask: u32) -> Result<Grouping> {
     let stored = Stored::grouped(query, table)?;
-    let output = output::build(query, table, &stored);
+    let output = output::of_groups(query, ending, table, &stored);
     Ok(Builder { query, table, stored, hash_mask }.build(output))
 }
 
@@ -42,7 +42,7 @@ impl Builder<'_, '_> {
         self.table.filter(&mut steps);
         let keys: Vec<Value> = self.query.keys.iter().map(|key| self.table.expression(&mut steps, key)).collect();
         let hash = self.hash(&mut steps, &keys);
-        steps.push(Step::Buffer { hash });
+        steps.push(Step::Buffer { hash: Some(hash) });
         steps.build(Input::Batch)
     }
 

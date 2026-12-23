@@ -7,7 +7,7 @@ use std::fmt;
 #[derive(Debug)]
 pub struct QueryResult {
     pub names: Vec<String>,
-    /// In any order.
+    /// In any order, unless the query says how to sort them.
     pub rows: Rows,
     /// The kernels that had to be generated. If several queries run at once, it can include some of
     /// the others'.
@@ -15,7 +15,7 @@ pub struct QueryResult {
 }
 
 /// Rows as generated code writes them.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Rows {
     columns: Vec<OutputColumn>,
     /// The size of a row, in numbers.
@@ -85,7 +85,13 @@ impl fmt::Display for Value {
                 let (sign, one) = (if value < 0 { "-" } else { "" }, 10u64.pow(scale as u32));
                 write!(f, "{sign}{}.{:0width$}", value.unsigned_abs() / one, value.unsigned_abs() % one, width = scale as usize)
             }
-            Value::Float(value) => write!(f, "{value:?}"),
+            Value::Float(value) if value.is_nan() => f.write_str(if value.is_sign_negative() { "-nan" } else { "nan" }),
+            Value::Float(value) => {
+                // Rust has as few digits in the exponent as possible, and DuckDB at least two and always a sign.
+                let text = format!("{value:?}");
+                let Some((number, exponent)) = text.split_once('e') else { return f.write_str(&text) };
+                write!(f, "{number}e{:+03}", exponent.parse::<i32>().expect("it's a number"))
+            }
         }
     }
 }
@@ -119,6 +125,20 @@ mod tests {
             assert_eq!(Value::Decimal(value, scale).to_string(), text);
         }
         assert_eq!(Value::Boolean(true).to_string(), "true");
-        assert_eq!(Value::Float(2.0).to_string(), "2.0");
+        let floats = [
+            (2.0, "2.0"),
+            (1e15, "1000000000000000.0"),
+            (1.5e17, "1.5e+17"),
+            (1e100, "1e+100"),
+            (0.0001, "0.0001"),
+            (-1.25e-7, "-1.25e-07"),
+            (-0.0, "-0.0"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+            (-f64::NAN, "-nan"),
+        ];
+        for (value, text) in floats {
+            assert_eq!(Value::Float(value).to_string(), text);
+        }
     }
 }

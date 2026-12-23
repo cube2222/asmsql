@@ -1,7 +1,8 @@
 //! Generates the code of pipelines: `batch.rs` for loops that use SIMD, and `rows.rs` for those that
-//! go row by row.
+//! go row by row. `pack.rs` has the steps of both that are for sorting.
 
 mod batch;
+mod pack;
 mod rows;
 
 pub use batch::constants;
@@ -24,7 +25,7 @@ pub struct ColumnBatch {
     pub valid: *const u8,
 }
 
-/// Memory for pipelines with groups. Each one only uses some of it.
+/// Memory that pipelines work with. Each one only uses some of it.
 #[repr(C)]
 #[derive(Debug)]
 pub struct GroupState {
@@ -50,8 +51,11 @@ pub struct GroupState {
     pub rows: *mut u32,
     /// How many there are, so how many rows passed the filter.
     pub buffered: u64,
-    /// Where the next row of the result goes. There must be room for the whole input.
+    /// Where the next row of the result goes, or the next one to sort. There must be room for the whole
+    /// input.
     pub output: *mut i64,
+    /// The largest row that's still good enough to be sorted. Has as many words as there are for keys.
+    pub bound: *const u64,
 }
 
 /// Generated code for a pipeline. Takes its input, the number of rows or slots in there, and what it
@@ -81,7 +85,7 @@ impl Pipeline {
         for l in &self.loops {
             match l.input {
                 Input::Batch => batch::generate(&mut f, self, &l.steps, nulls, parameters),
-                Input::Buffer { .. } | Input::Groups => rows::generate(&mut f, self, l, nulls, parameters, overflow),
+                _ => rows::generate(&mut f, self, l, nulls, parameters, overflow),
             }
         }
         let done = f.mov_x_imm(DONE as usize);

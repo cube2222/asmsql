@@ -10,17 +10,15 @@
 //! Generated code does all of the work on rows and groups. This makes sure that it has the memory.
 
 use crate::{
-    Error, Options, Result,
+    Options, Result,
+    limit::{QueryMemory, Reservation},
     result::Rows,
-    schedule::{Cancel, run_workers},
-    sink::{BATCH, BatchKernel, GroupKernel, NO_STATE, Sink},
+    rows::{Results, Writer, collect},
+    schedule::{Cancel, Stop, run_workers},
+    sink::{BATCH, BatchKernel, GroupKernel, NO_STATE, Sink, check},
 };
 use compiler::{ColumnBatch, DONE, FieldType, GroupState, Grouping, Layout};
-use std::{
-    ops::Range,
-    ptr::null_mut,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
-};
+use std::{ops::Range, ptr::null_mut};
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
 #[derive(Clone, Debug)]
@@ -82,37 +80,11 @@ impl Part {
     }
 }
 
-/// How much memory groups take, over all threads.
-struct Memory {
-    used: AtomicUsize,
-    limit: usize,
-}
-
-impl Memory {
-    fn reserve(&self, bytes: usize) -> Result<Reservation<'_>> {
-        let reservation = Reservation { memory: self, bytes };
-        let used = self.used.fetch_add(bytes, Relaxed) + bytes;
-        if used > self.limit { Err(Error::GroupMemory(self.limit)) } else { Ok(reservation) }
-    }
-}
-
-/// A part of the memory, which is given back on drop.
-struct Reservation<'a> {
-    memory: &'a Memory,
-    bytes: usize,
-}
-
-impl Drop for Reservation<'_> {
-    fn drop(&mut self) {
-        self.memory.used.fetch_sub(self.bytes, Relaxed);
-    }
-}
-
 /// What all threads share.
 pub struct Groups<'a> {
     query: &'a Grouping,
     options: &'a Options,
-    memory: Memory,
+    memory: &'a QueryMemory,
     aggregate: BatchKernel<'a>,
     aggregate_new: BatchKernel<'a>,
     partition_rows: BatchKernel<'a>,
@@ -122,11 +94,11 @@ pub struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    pub fn new(query: &'a Grouping, options: &'a Options) -> Self {
+    pub fn new(query: &'a Grouping, options: &'a Options, memory: &'a QueryMemory) -> Self {
         Groups {
             query,
             options,
-            memory: Memory { used: AtomicUsize::new(0), limit: options.group_memory },
+            memory,
             aggregate: BatchKernel::new(&query.aggregate),
             aggregate_new: BatchKernel::new(&query.aggregate_new),
             partition_rows: BatchKernel::new(&query.partition_rows),
@@ -167,7 +139,7 @@ impl<'a> Groups<'a> {
         let size = self.layout().size;
         for start in (0..count).step_by(BATCH) {
             let count = BATCH.min(count - start);
-            partitions.make_room(count, size, &self.memory)?;
+            partitions.make_room(count, size, self.memory)?;
             let status = unsafe { self.partition_groups.run(groups.add(start * size), count, &mut partitions.state()) };
             assert_eq!(status, DONE);
         }
@@ -284,7 +256,7 @@ impl<'a> Partitions<'a> {
     }
 
     /// Makes sure that this many groups fit into every partition.
-    fn make_room(&mut self, groups: usize, size: usize, memory: &'a Memory) -> Result<()> {
+    fn make_room(&mut self, groups: usize, size: usize, memory: &'a QueryMemory) -> Result<()> {
         let bytes = groups * size;
         for p in 0..self.next.len() {
             if self.end[p] as usize - self.next[p] as usize >= bytes {
@@ -385,7 +357,7 @@ impl Sink for Worker<'_> {
         let direct = self.direct > 0;
         let (kernel, mut state) = if direct {
             let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
-            partitions.make_room(rows, shared.layout().size, &shared.memory)?;
+            partitions.make_room(rows, shared.layout().size, shared.memory)?;
             (&shared.partition_rows, partitions.state())
         } else {
             // Once a table was full, a good part of the rows start a new group.
@@ -414,8 +386,7 @@ struct Merger<'a> {
     groups: usize,
     /// For splitting a part. Kept for the next one, because new memory is expensive.
     split: Partitions<'a>,
-    output: Vec<i64>,
-    parts: Vec<(Vec<i64>, Reservation<'a>)>,
+    writer: Writer<'a>,
 }
 
 impl<'a> Merger<'a> {
@@ -500,11 +471,11 @@ impl<'a> Merger<'a> {
     /// Turns the merged groups of a part into rows of the result.
     fn finish(&mut self, part: Part) -> Result<()> {
         self.groups = self.table.used << part.bits;
-        let (Groups { output, query, .. }, table) = (self.shared, &self.table);
-        unsafe { output.output(table.pointer(0), table.slots, table.used, query.output.width, &mut self.output)? };
-        if !self.output.is_empty() {
-            let reservation = self.shared.memory.reserve(self.output.len() * 8)?;
-            self.parts.push((self.output.clone(), reservation));
+        for start in (0..self.table.slots).step_by(BATCH) {
+            let slots = BATCH.min(self.table.slots - start);
+            let mut state = self.writer.state(slots)?;
+            check(unsafe { self.shared.output.run(self.table.pointer(start), slots, &mut state) })?;
+            self.writer.add(&state);
         }
         Ok(())
     }
@@ -532,10 +503,10 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
     parts.into_iter().for_each(|part| sender.send(Ok(part)).expect("the queue is open"));
     drop(sender);
 
-    let start = || Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), output: vec![], parts: vec![] });
-    let threads = shared.options.threads.min(1 << bits);
-    let mergers = run_workers(threads, ready, cancel, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
-    let parts = mergers.into_iter().flat_map(|m| m.parts).map(|(part, _)| part).collect();
-    let output = &shared.query.output;
-    Ok(Rows::new(output.columns.clone(), output.width, parts))
+    let stop = Stop::new(cancel);
+    let results = Results::new(&shared.query.output, shared.memory, &stop, false);
+    let start = || Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), writer: Writer::new(&results) });
+    let threads = shared.options.threads;
+    let mergers = run_workers(threads.min(1 << bits), ready, &stop, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
+    collect(&results, mergers.into_iter().map(|merger| merger.writer).collect(), threads, cancel)
 }

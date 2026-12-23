@@ -1,9 +1,9 @@
 //! Pipelines for queries without groups.
 
-use super::{Query, Table, output, states::{State, Stored}, steps::Steps};
+use super::{Ending, Query, Table, output, states::{State, Stored}, steps::Steps};
 use crate::{ColumnType, Input, Layout, Pipeline, Step, Totals};
 
-pub fn build(query: &Query, table: &mut Table) -> Totals {
+pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let stored = Stored::total(query, table);
     let mut steps = Steps::default();
     table.filter(&mut steps);
@@ -28,5 +28,5 @@ pub fn build(query: &Query, table: &mut Table) -> Totals {
     }
     let loops = vec![steps.build(Input::Batch)];
     let aggregate = Pipeline { columns: table.columns.clone(), layout: Layout::default(), loops };
-    Totals { aggregate, halves, output: output::build(query, table, &stored) }
+    Totals { aggregate, halves, output: output::of_groups(query, ending, table, &stored) }
 }

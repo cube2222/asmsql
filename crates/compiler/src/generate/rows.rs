@@ -2,16 +2,16 @@
 //!
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
-use super::{GroupState, Parameters, column_pointers};
+use super::{GroupState, Parameters, column_pointers, pack};
 use crate::{ColumnType, Comparison, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Value, hash};
 use backend::{BitRange, Builder, Cond, Label, Mask, P, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
 
 #[derive(Clone, Copy)]
-struct Scalar {
-    number: Val<X>,
+pub struct Scalar {
+    pub number: Val<X>,
     /// 1, or 0 if it's null. `None` if it never is.
-    present: Option<Val<X>>,
+    pub present: Option<Val<X>>,
 }
 
 struct Column {
@@ -22,9 +22,11 @@ struct Column {
 
 /// Which row the loop is at.
 enum Position {
-    /// The number of a row in the batch, and where its hash is in the buffer.
-    Batch { row: Var<X>, index: Var<X>, hashes: Var<P> },
+    /// The number of a row in the batch, and where its hash is in the buffer, if it has one.
+    Batch { row: Var<X>, index: Var<X>, hashes: Option<Var<P>> },
     Group(Var<P>),
+    /// Where the pointer to the row is, and the row itself.
+    Pointer { next: Var<P>, row: Var<P> },
 }
 
 struct Table {
@@ -72,6 +74,7 @@ struct Generator<'a> {
     /// The number of the partition that's merged, and how far to shift a hash to compare it.
     partition: Option<(Var<X>, Var<X>)>,
     output: Option<Var<P>>,
+    bound: Vec<Var<X>>,
     values: HashMap<Value, Scalar>,
     /// Continues with the next row.
     next: Label,
@@ -118,10 +121,16 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         .then(|| (number(f, offset_of!(GroupState, partition)), number(f, offset_of!(GroupState, partition_shift))));
     let output = uses(|s| matches!(s, Step::Output { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
 
+    let bound_words = steps.iter().find_map(|s| if let Step::KeepBest { words } = s { Some(words.len()) } else { None });
+    let bound = bound_words.map_or(vec![], |words| {
+        let from = f.ldr_p(state, offset_of!(GroupState, bound));
+        pack::bound(f, from, words)
+    });
+
     let (done, next) = (f.label(), f.label());
     let left = match body.input {
-        Input::Groups => f.get(rows),
-        _ => f.ldr_x(state, offset_of!(GroupState, buffered)),
+        Input::Buffer { filtered: true } => f.ldr_x(state, offset_of!(GroupState, buffered)),
+        _ => f.get(rows),
     };
     let left = f.variable(left);
     f.branch_zero(left, done);
@@ -130,16 +139,20 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let position = match body.input {
         Input::Batch => unreachable!("batches have their own kind of loop"),
         Input::Buffer { filtered } => {
-            let hashes = pointer(f, offset_of!(GroupState, hashes));
+            let hashes = uses(|s| matches!(s, Step::BufferedHash(_))).then(|| pointer(f, offset_of!(GroupState, hashes)));
             let zero = f.mov_x_imm(0);
             let index = f.variable(zero);
             numbers = filtered.then(|| pointer(f, offset_of!(GroupState, rows)));
             let row = if filtered { f.uninitialized() } else { index };
             Position::Batch { row, index, hashes }
         }
-        Input::Groups => {
+        Input::Groups | Input::Rows => {
             let first = f.get(input);
             Position::Group(f.variable(first))
+        }
+        Input::RowPointers => {
+            let first = f.get(input);
+            Position::Pointer { next: f.variable(first), row: f.uninitialized() }
         }
     };
     let start = f.place_here();
@@ -151,8 +164,14 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             }
         }
         Position::Group(group) => {
-            let marker = load(f, group, pipeline.layout.fields[pipeline.layout.marker]);
-            f.branch_zero(marker, next);
+            if body.input == Input::Groups {
+                let marker = load(f, group, pipeline.layout.fields[pipeline.layout.marker]);
+                f.branch_zero(marker, next);
+            }
+        }
+        Position::Pointer { next, row } => {
+            let pointer = f.ldr_p(next, 0);
+            f.set(row, pointer);
         }
     }
 
@@ -160,7 +179,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let layout = &pipeline.layout;
     let search = None;
     let mut g =
-        Generator { f, steps, layout, state, columns, position, table, search, partitions, partition, output, values, next, overflow };
+        Generator { f, steps, layout, state, columns, position, table, search, partitions, partition, output, bound, values, next, overflow };
     for i in 0..steps.len() {
         g.step(i);
     }
@@ -177,6 +196,10 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         Position::Group(group) => {
             let after = f.add_p_imm(*group, layout.size);
             f.set(*group, after);
+        }
+        Position::Pointer { next, .. } => {
+            let after = f.add_p_imm(*next, size_of::<*const u8>());
+            f.set(*next, after);
         }
     }
     f.branch_not_zero(left, start);
@@ -232,11 +255,11 @@ impl Generator<'_> {
                 (out, some(self.hash(&of, *mask)))
             }
             Step::BufferedHash(out) => {
-                let Position::Batch { index, hashes, .. } = self.position else { unreachable!("groups aren't buffered") };
+                let Position::Batch { index, hashes: Some(hashes), .. } = self.position else { unreachable!("only rows have a buffered hash") };
                 (out, some(f.ldr_w_at(hashes, index)))
             }
             Step::Field { out, field } => {
-                let Position::Group(group) = self.position else { unreachable!("rows have no fields") };
+                let (Position::Group(group) | Position::Pointer { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
                 (out, some(load(f, group, self.layout.fields[*field])))
             }
             Step::Present { out, value } => {
@@ -283,6 +306,20 @@ impl Generator<'_> {
                     f.branch_zero(present, self.next);
                 }
                 return;
+            }
+            Step::FloatOrder { out, value } => (out, pack::float_order(f, get(value))),
+            Step::Pack { out, word, of } => {
+                let of: Vec<_> = of.iter().map(|(value, piece)| (get(value), *piece)).collect();
+                (out, some(pack::pack(f, *word, &of)))
+            }
+            Step::Unpack { out, words, packed } => {
+                let words: Vec<_> = words.iter().map(|word| get(word).number).collect();
+                (out, pack::unpack(f, &words, *packed))
+            }
+            Step::KeepBest { words } => {
+                let words: Vec<_> = words.iter().map(|word| get(word).number).collect();
+                let within = pack::is_within(f, &words, &self.bound);
+                return f.branch_zero(within, self.next);
             }
             Step::KeepPartition { hash } => {
                 let (partition, shift) = self.partition.unwrap();

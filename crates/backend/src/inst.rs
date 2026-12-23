@@ -430,6 +430,12 @@ instructions! { cpu;
     cmge_2d(n: D2, m: D2) -> (d: D2)
         "cmge v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee03c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] as i64 >= m[i] as i64)) }
 
+    /// For unsigned lanes.
+    cmhs_4s(n: S4, m: S4) -> (d: S4)
+        "cmhs v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea03c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] >= m[i])) }
+    cmhs_2d(n: D2, m: D2) -> (d: D2)
+        "cmhs v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee03c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] >= m[i])) }
+
     // ---- Bitwise. See the methods of `Builder` for versions that keep the type ----
 
     and_q(n: Q, m: Q) -> (d: Q) "and v{d}.16b, v{n}.16b, v{m}.16b" [0x4e201c00 | m << 16 | n << 5 | d] { n & m }

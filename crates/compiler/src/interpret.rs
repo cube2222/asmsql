@@ -2,7 +2,7 @@
 //!
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
-use crate::{Error, Input, Layout, Pipeline, Result, Step, hash};
+use crate::{Code, Error, Input, Layout, Packed, Pipeline, Result, Step, Value, hash};
 use std::collections::{BTreeMap, HashMap};
 
 /// What a pipeline runs over.
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 pub enum Rows<'a> {
     /// Columns in the order of `Pipeline::columns`, and the number of rows.
     Batch(&'a [&'a [Option<i64>]], usize),
-    /// The fields of each group.
+    /// The fields of each group, or of each row that was sorted.
     Groups(&'a [Vec<i64>]),
 }
 
@@ -31,7 +31,9 @@ pub struct Results {
     pub partition_shift: u64,
     pub partition_mask: u64,
     /// The rows that passed the filter, and their hashes.
-    pub buffer: Vec<(usize, i64)>,
+    pub buffer: Vec<(usize, Option<i64>)>,
+    /// The first words of the largest row that's still good enough.
+    pub bound: Vec<u64>,
 }
 
 impl Pipeline {
@@ -39,13 +41,15 @@ impl Pipeline {
         for l in &self.loops {
             let mut row = Row { layout: &self.layout, input, row: 0, hash: None, group: None };
             let rows = match (l.input, input) {
-                (Input::Batch, Rows::Batch(_, rows)) => rows,
-                (Input::Buffer { .. }, _) => results.buffer.len(),
-                (Input::Groups, Rows::Groups(groups)) => groups.len(),
+                (Input::Batch | Input::Buffer { filtered: false }, Rows::Batch(_, rows)) => rows,
+                (Input::Buffer { filtered: true }, _) => results.buffer.len(),
+                (Input::Groups | Input::Rows | Input::RowPointers, Rows::Groups(groups)) => groups.len(),
                 _ => unreachable!("pipelines get the input that they are made for"),
             };
             for i in 0..rows {
-                (row.row, row.hash) = if let Input::Buffer { .. } = l.input { (results.buffer[i].0, Some(results.buffer[i].1)) } else { (i, None) };
+                // Without a filter, only rows with a hash are in the buffer.
+                let buffered = if let Input::Buffer { .. } = l.input { results.buffer.get(i) } else { None };
+                (row.row, row.hash) = buffered.copied().unwrap_or((i, None));
                 row.run(&l.steps, results)?;
             }
         }
@@ -132,7 +136,30 @@ impl Row<'_> {
                     continue;
                 }
                 Step::Buffer { hash } => {
-                    results.buffer.push((self.row, number(hash)));
+                    results.buffer.push((self.row, hash.as_ref().map(number)));
+                    continue;
+                }
+                Step::FloatOrder { out, value } => (out, get(value).map(|bits| {
+                    let float = f64::from_bits(bits as u64);
+                    // Adding 0 turns -0 into 0.
+                    let bits = if float.is_nan() { f64::INFINITY.to_bits() as i64 + 1 } else { (float + 0.0).abs().to_bits() as i64 };
+                    if float < 0.0 { -bits } else { bits }
+                })),
+                Step::Pack { out, word, of } => {
+                    // Together with the next word, because pieces can continue there.
+                    let bits = |(value, piece): &(Value, Packed)| (piece.code.encode(values[value]) as u128) << (piece.shift(*word) + 64);
+                    (out, Some((of.iter().map(bits).fold(0, |row, bits| row | bits) >> 64) as i64))
+                }
+                Step::Unpack { out, words, packed } => {
+                    let row = words.iter().map(|word| number(word) as u64);
+                    let bits = row.flat_map(|word| (0..64).rev().map(move |bit| word >> bit & 1));
+                    let code = bits.skip(packed.start).take(packed.bits).fold(0, |code, bit| code << 1 | bit);
+                    (out, packed.code.decode(code))
+                }
+                Step::KeepBest { words } => {
+                    if words.iter().map(|word| number(word) as u64).gt(results.bound.iter().take(words.len()).copied()) {
+                        return Ok(());
+                    }
                     continue;
                 }
                 Step::FindGroup { keys, .. } => {
@@ -159,5 +186,25 @@ impl Row<'_> {
             values.insert(*out, value);
         }
         Ok(())
+    }
+}
+
+impl Code {
+    fn encode(self, value: Option<i64>) -> u64 {
+        match (self, value) {
+            (Code::Null { last }, value) => (value.is_some() != last) as u64,
+            (Code::Distance { null, .. }, None) => null.expect("only some values can be null"),
+            (Code::Distance { from, descending: false, .. }, Some(value)) => value.wrapping_sub(from) as u64,
+            (Code::Distance { from, descending: true, .. }, Some(value)) => from.wrapping_sub(value) as u64,
+        }
+    }
+
+    fn decode(self, code: u64) -> Option<i64> {
+        match self {
+            Code::Null { last } => Some(((code == 1) != last) as i64),
+            Code::Distance { null, .. } if null == Some(code) => None,
+            Code::Distance { from, descending: false, .. } => Some(from.wrapping_add(code as i64)),
+            Code::Distance { from, descending: true, .. } => Some(from.wrapping_sub(code as i64)),
+        }
     }
 }

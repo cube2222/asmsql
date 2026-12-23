@@ -180,6 +180,112 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
     queries
 }
 
+/// A query whose rows are sorted, or where only some of them are in the result.
+pub struct RowQuery {
+    pub sql: String,
+    /// All rows that it could return, in order. The keys to sort by come after the columns of the result.
+    all: String,
+    outputs: usize,
+    offset: usize,
+    limit: usize,
+}
+
+/// Queries that sort rows or groups by up to four keys, and often limit them. All columns are the first key of
+/// some of them if there are enough queries.
+pub fn row_queries(columns: &[TestColumn], table: &str, count: usize, seed: u64) -> Vec<RowQuery> {
+    let mut random = Random(seed);
+    (0..count).map(|i| row_query(columns, &columns[i % columns.len()].name, table, &mut random)).collect()
+}
+
+fn row_query(columns: &[TestColumn], first: &str, table: &str, random: &mut Random) -> RowQuery {
+    let rows = columns[0].values.len();
+    // What there is after grouping, or else the columns of the table.
+    let mut available: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let mut rest = String::new();
+    if random.below(3) == 0 {
+        let column = random.pick(columns);
+        let constant = if column.values.is_empty() { 5 } else { random.pick(&column.values).unwrap_or(1) };
+        rest += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
+    }
+    if random.below(3) == 0 {
+        // Sums of these always fit.
+        let small: Vec<&TestColumn> = columns.iter().filter(|c| c.ty.stored() == ColumnType::Int32).collect();
+        let keys: Vec<String> = (0..1 + random.below(2)).map(|i| if i == 0 { first.into() } else { random.pick(columns).name.clone() }).collect();
+        rest += &format!(" GROUP BY {}", keys.join(", "));
+        available = [keys, vec!["count(*)".into(), format!("sum({})", random.pick(&small).name)]].concat();
+        if random.below(3) == 0 {
+            rest += &format!(" HAVING count(*) {} {}", random.pick(&["<", ">"]), random.below(5));
+        }
+    }
+
+    let outputs: Vec<String> = (0..1 + random.below(5)).map(|_| random.pick(&available).clone()).collect();
+    let (mut keys, mut texts) = (vec![], vec![]);
+    let sorts = random.below(5) > 0;
+    for i in 0..if sorts { 1 + random.below(4) } else { 0 } {
+        let output = random.below(outputs.len());
+        // The key itself, and how the query writes it.
+        let (key, text) = match random.below(6) {
+            0 => (outputs[output].clone(), format!("{}", output + 1)),
+            1 => (outputs[output].clone(), format!("x{output}")),
+            2 => {
+                let compared = format!("({} {} {})", random.pick(&available), random.pick(&["<", ">=", "="]), random.below(100));
+                (compared.clone(), compared)
+            }
+            _ => {
+                let key = if i == 0 { &available[available.iter().position(|a| a == first).unwrap()] } else { random.pick(&available) };
+                (key.clone(), key.clone())
+            }
+        };
+        let options = format!("{}{}", random.pick(&["", " ASC", " DESC"]), random.pick(&["", "", " NULLS FIRST", " NULLS LAST"]));
+        texts.push(format!("{text}{options}"));
+        keys.push((key, options));
+    }
+
+    let sizes = [0, 1, 2, 10, 100, 2048, 2049, rows / 2, rows.saturating_sub(1), rows, rows + 5];
+    let limit = if random.below(3) > 0 { Some(*random.pick(&sizes)) } else { None };
+    let offset = if random.below(3) == 0 { Some(*random.pick(&sizes)) } else { None };
+    let named: Vec<String> = outputs.iter().enumerate().map(|(i, output)| format!("{output} AS x{i}")).collect();
+    let list = |items: Vec<String>| items.join(", ");
+    let mut sql = format!("SELECT {} FROM {table}{rest}", list(named.clone()));
+    let with_keys = [named, keys.iter().map(|(key, _)| key.clone()).collect()].concat();
+    let mut all = format!("SELECT {} FROM {table}{rest}", list(with_keys));
+    if sorts {
+        sql += &format!(" ORDER BY {}", list(texts));
+        all += &format!(" ORDER BY {}", list(keys.iter().map(|(key, options)| format!("{key}{options}")).collect()));
+    }
+    sql += &limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"));
+    sql += &offset.map_or(String::new(), |offset| format!(" OFFSET {offset}"));
+    RowQuery { sql, all, outputs: outputs.len(), offset: offset.unwrap_or(0), limit: limit.unwrap_or(usize::MAX) }
+}
+
+/// All rows that could be in each result, in order.
+pub fn expected_rows(setup: &str, queries: &[RowQuery]) -> Vec<Vec<Row>> {
+    results(setup, &queries.iter().map(|query| query.all.clone()).collect::<Vec<_>>())
+}
+
+/// Checks that the rows have the right keys, and that each of them exists. Rows with the same keys can come in
+/// any order, and with a limit, any of them can be left out.
+pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::QueryResult>, all: &[Row]) {
+    let result = ours.unwrap_or_else(|error| panic!("{} -- {name}: {error}", query.sql));
+    let ours: Vec<Row> = result.rows.iter().map(|row| row.map(|value| value.map(cell)).collect()).collect();
+    let range = query.offset.min(all.len())..query.offset.saturating_add(query.limit).min(all.len());
+    assert_eq!(ours.len(), range.len(), "{} -- {name}: the number of rows", query.sql);
+    let mut start = 0;
+    for same in all.chunk_by(|a, b| a[query.outputs..] == b[query.outputs..]) {
+        let end = start + same.len();
+        let part = start.clamp(range.start, range.end)..end.clamp(range.start, range.end);
+        let mut found = ours[part.start - range.start..part.end - range.start].to_vec();
+        let mut possible: Vec<&[Option<Cell>]> = same.iter().map(|row| &row[..query.outputs]).collect();
+        found.sort();
+        possible.sort();
+        let mut possible = possible.into_iter();
+        for row in found {
+            assert!(possible.any(|p| p == row), "{} -- {name}: there are too many of {row:?} at {part:?}", query.sql);
+        }
+        start = end;
+    }
+}
+
 /// Runs statements in DuckDB, one per line, and returns what they print.
 pub fn duckdb(script: &str) -> String {
     let mut child = Command::new("duckdb")
@@ -188,8 +294,12 @@ pub fn duckdb(script: &str) -> String {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    // Both sides would wait for each other if nobody reads the output meanwhile.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || input.write_all(script.as_bytes()).unwrap());
+        child.wait_with_output().unwrap()
+    });
     assert!(output.status.success(), "duckdb failed");
     String::from_utf8(output.stdout).unwrap()
 }
@@ -256,6 +366,13 @@ pub type Row = Vec<Option<Cell>>;
 
 /// Runs queries, and returns the sorted rows of each.
 pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
+    let mut results = results(setup, queries);
+    results.iter_mut().for_each(|rows| rows.sort());
+    results
+}
+
+/// Runs queries, and returns the rows of each.
+fn results(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
     let script: String = queries.iter().map(|q| format!("{q};\nSELECT 'end';\n")).collect();
     let output = duckdb(&format!("{setup}{script}"));
     let cell = |cell: &str| (cell != "NULL").then(|| Cell::parse(cell));
@@ -263,7 +380,6 @@ pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
     let mut rows = vec![];
     for line in output.lines() {
         if line == "end" {
-            rows.sort();
             results.push(std::mem::take(&mut rows));
         } else {
             rows.push(line.split(',').map(cell).collect());
@@ -279,6 +395,13 @@ pub fn rows(result: &runtime::QueryResult) -> Vec<Vec<Option<i128>>> {
     let mut rows: Vec<_> = result.rows.iter().map(|row| row.map(|value| value.map(integer)).collect()).collect();
     rows.sort();
     rows
+}
+
+fn cell(value: Value) -> Cell {
+    match value {
+        Value::Integer(value) => Cell::Number(value as i128),
+        other => Cell::parse(&other.to_string()),
+    }
 }
 
 /// Compares our result with DuckDB's, whose sums have 128 bits.

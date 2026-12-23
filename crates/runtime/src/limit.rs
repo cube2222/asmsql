@@ -1,0 +1,35 @@
+//! The limit for the memory of a query.
+
+use crate::{Error, Result};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+/// How much memory a query takes for its groups, for rows that are sorted, and for its result, over all
+/// threads.
+pub struct QueryMemory {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl QueryMemory {
+    pub fn new(limit: usize) -> Self {
+        QueryMemory { used: AtomicUsize::new(0), limit }
+    }
+
+    pub fn reserve(&self, bytes: usize) -> Result<Reservation<'_>> {
+        let reservation = Reservation { memory: self, bytes };
+        let used = self.used.fetch_add(bytes, Relaxed) + bytes;
+        if used > self.limit { Err(Error::QueryMemory(self.limit)) } else { Ok(reservation) }
+    }
+}
+
+/// A part of the memory, which is given back on drop.
+pub struct Reservation<'a> {
+    memory: &'a QueryMemory,
+    bytes: usize,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.memory.used.fetch_sub(self.bytes, Relaxed);
+    }
+}

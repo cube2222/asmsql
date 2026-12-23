@@ -3,7 +3,7 @@
 use crate::{Result, kernels::compile};
 use backend::Kernel;
 use compiler::{ColumnBatch, DONE, Error, GroupState, Pipeline, PipelineFn, SUM_OVERFLOW};
-use std::{ptr::null_mut, sync::OnceLock};
+use std::{ptr::{null, null_mut}, sync::OnceLock};
 
 /// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
 /// words of a bitmap.
@@ -19,6 +19,15 @@ pub trait Sink {
 
     /// Called after the last batch of a morsel, which can have up to 2^31 rows.
     fn end_morsel(&mut self) {}
+}
+
+/// The error that generated code returned, if there was one.
+pub fn check(status: u64) -> Result<()> {
+    match status {
+        DONE => Ok(()),
+        SUM_OVERFLOW => Err(Error::SumOverflow.into()),
+        _ => unreachable!("there is no such status"),
+    }
 }
 
 /// The code of a pipeline over batches. Each of its versions is only generated once it's needed.
@@ -70,6 +79,7 @@ pub const NO_STATE: GroupState = GroupState {
     rows: null_mut(),
     buffered: 0,
     output: null_mut(),
+    bound: null(),
 };
 
 impl<'a> GroupKernel<'a> {
@@ -82,23 +92,5 @@ impl<'a> GroupKernel<'a> {
     pub unsafe fn run(&self, groups: *const u8, count: usize, state: &mut GroupState) -> u64 {
         let kernel = self.kernel.get_or_init(|| compile(|| self.pipeline.generate(false)));
         unsafe { kernel.function::<PipelineFn>()(groups, count, (&raw mut *state).cast()) }
-    }
-
-    /// Replaces what's in `rows` with the rows of the result for these groups. `used` is how many of the
-    /// slots aren't empty.
-    ///
-    /// # Safety
-    /// See `run`. The pipeline must be one that makes rows of this width.
-    pub unsafe fn output(&self, groups: *const u8, count: usize, used: usize, width: usize, rows: &mut Vec<i64>) -> Result<()> {
-        rows.clear();
-        rows.reserve(used * width);
-        let start = rows.as_mut_ptr();
-        let mut state = GroupState { output: start, ..NO_STATE };
-        match unsafe { self.run(groups, count, &mut state) } {
-            SUM_OVERFLOW => return Err(Error::SumOverflow.into()),
-            status => assert_eq!(status, DONE),
-        }
-        unsafe { rows.set_len(state.output.offset_from(start) as usize) };
-        Ok(())
     }
 }

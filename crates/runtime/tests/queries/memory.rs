@@ -89,6 +89,38 @@ fn groups_of_many_rows() {
     compare_groups(100_003, 2);
 }
 
+fn compare_rows(rows: usize, count: usize) {
+    let columns = columns(rows, rows as u64);
+    let queries = row_queries(&columns, "t", count, rows as u64);
+    let directory = Directory::new(&format!("rows-test-{rows}"));
+    let expected = expected_rows(&create_table(&columns, &directory.0), &queries);
+    let next = AtomicUsize::new(0);
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                while let i = next.fetch_add(1, Relaxed)
+                    && i < queries.len()
+                {
+                    check_rows(&format!("{rows} rows"), &queries[i], engine.query(&queries[i].sql), &expected[i]);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn few_sorted_rows() {
+    [0, 1, 9, 100].into_iter().for_each(|rows| compare_rows(rows, 1000));
+}
+
+#[test]
+fn many_sorted_rows() {
+    compare_rows(2049, 300);
+    compare_rows(20_003, 144);
+}
+
 fn query(columns: Vec<(&str, MemoryColumn)>, options: Options, sql: &str) -> runtime::Result<runtime::QueryResult> {
     let mut engine = Engine::new(options);
     engine.add("t", MemoryTable::new(columns.into_iter().map(|(name, column)| (name.into(), column)).collect()));
@@ -134,11 +166,11 @@ fn groups_that_change_along_the_way() {
 #[test]
 fn groups_need_memory() {
     let columns = || vec![("k", MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))];
-    let run = |megabytes: usize, sql| query(columns(), Options { group_memory: megabytes << 20, ..Default::default() }, sql);
+    let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, ..Default::default() }, sql);
     let sql = "SELECT k, count(*) FROM t GROUP BY k";
     assert_eq!(run(1000, sql).unwrap().rows.len(), 1_000_000);
     let error = run(30, sql).unwrap_err();
-    assert_eq!(error.to_string(), "the groups need more than the limit of 30 MB of memory");
+    assert_eq!(error.to_string(), "the query needs more than the limit of 30 MB of memory");
     // Only the groups count, not the rows.
     assert_eq!(run(30, "SELECT count(*) FROM t WHERE k < 1000 GROUP BY k").unwrap().rows.len(), 1000);
 }

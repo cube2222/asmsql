@@ -3,9 +3,9 @@
 use crate::{
     Result,
     result::Rows,
-    sink::{BatchKernel, GroupKernel, Sink},
+    sink::{BatchKernel, GroupKernel, NO_STATE, Sink, check},
 };
-use compiler::{ColumnBatch, DONE, Totals};
+use compiler::{ColumnBatch, DONE, GroupState, Output, Totals};
 
 /// What a single thread has added up so far.
 pub struct Worker<'a> {
@@ -36,7 +36,7 @@ impl Sink for Worker<'_> {
     }
 }
 
-/// The query's only row, or none if a filter removes it.
+/// The query's only row, or none if a filter or `OFFSET` removes it.
 pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
     let layout = &query.output.pipeline.layout;
     let mut totals = vec![0; layout.fields.len()];
@@ -50,7 +50,11 @@ pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
     // Something that says that the group exists.
     totals[layout.marker] = 1;
     let group: Vec<i64> = totals.into_iter().map(|total| total.try_into().expect("even the largest sum has a small high half")).collect();
-    let mut row = vec![];
-    unsafe { GroupKernel::new(&query.output.pipeline).output(group.as_ptr().cast(), 1, 1, query.output.width, &mut row)? };
-    Ok(Rows::new(query.output.columns.clone(), query.output.width, vec![row]))
+    let Output { pipeline, columns, width, offset, .. } = &query.output;
+    let mut row = Vec::with_capacity(*width);
+    let mut state = GroupState { output: row.as_mut_ptr(), ..NO_STATE };
+    check(unsafe { GroupKernel::new(pipeline).run(group.as_ptr().cast(), 1, &mut state) })?;
+    unsafe { row.set_len(state.output.offset_from(row.as_ptr()) as usize) };
+    let parts = if *offset == 0 { vec![row] } else { vec![] };
+    Ok(Rows::new(columns.clone(), *width, parts))
 }

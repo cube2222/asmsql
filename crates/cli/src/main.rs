@@ -11,20 +11,20 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "usage: sqlasm [--timing] [--group-memory <megabytes>] <query>
+const USAGE: &str = "usage: sqlasm [--timing] [--query-memory <megabytes>] <query>
 
 Tables are paths of Parquet files, such as 'hits.parquet' or 'hits_*.parquet'.
-Groups may take half of the machine's memory, unless there's another limit.";
+Groups, sorting and the result may take half of the machine's memory, unless there's another limit.";
 
 fn main() -> ExitCode {
     use_large_regions();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
     let mut options = Options::default();
-    if let Some(at) = args.iter().position(|a| a == "--group-memory")
+    if let Some(at) = args.iter().position(|a| a == "--query-memory")
         && let Some(Ok(megabytes)) = args.get(at + 1).map(|a| a.parse::<usize>())
     {
-        options.group_memory = megabytes << 20;
+        options.query_memory = megabytes << 20;
         args.drain(at..at + 2);
     }
     let [sql] = &args[..] else {

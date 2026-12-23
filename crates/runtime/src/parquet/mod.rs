@@ -8,7 +8,7 @@ pub mod thrift;
 
 use crate::{
     Column, Error, Result, Schema, Type,
-    schedule::{Cancel, Fetch, Fetched},
+    schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
     storage::{LocalFile, Storage},
 };
@@ -106,11 +106,16 @@ impl ParquetTable {
     }
 
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
-    /// groups where no row can pass the filter, according to the footer.
-    pub(crate) fn morsels(&self, columns: &[PipelineColumn], conditions: &[Condition]) -> Vec<(Morsel, Fetch)> {
-        let mut morsels = vec![];
+    /// groups where no row can pass the filter, according to the footer, and the last ones if the others
+    /// have enough rows.
+    pub(crate) fn morsels(&self, columns: &[PipelineColumn], conditions: &[Condition], enough: Option<usize>) -> Vec<(Morsel, Fetch)> {
+        let (mut morsels, mut rows) = (vec![], 0);
         for (i, file) in self.files.iter().enumerate() {
             for (row_group, group) in file.metadata.row_groups.iter().enumerate() {
+                if enough.is_some_and(|enough| rows >= enough) {
+                    return morsels;
+                }
+                rows += group.rows;
                 if conditions.iter().all(|c| group.can_match(c, self.columns[c.column].files[i].leaf)) {
                     let ranges = columns.iter().map(|c| group.range(self.columns[c.number].files[i].leaf)).collect();
                     let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING };
@@ -128,7 +133,7 @@ impl ParquetTable {
         columns: &[PipelineColumn],
         buffers: &mut Vec<Buffers>,
         sink: &mut impl Sink,
-        cancel: &Cancel,
+        stop: &Stop,
     ) -> Result<()> {
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
@@ -142,7 +147,7 @@ impl ParquetTable {
         }
         let mut batch = Vec::with_capacity(readers.len());
         for start in (0..row_group.rows).step_by(BATCH) {
-            if cancel.is_cancelled() {
+            if stop.is_stopped() {
                 return Ok(());
             }
             let rows = BATCH.min(row_group.rows - start);

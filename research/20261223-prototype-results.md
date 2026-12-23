@@ -107,6 +107,8 @@ Source: `strings` benchmark
 
 ## Snappy
 
+This is about our first version. The engine now has a [faster one](20261223-snappy-experiments.md#1-a-faster-loop), which only needs a single page.
+
 We compared the Rust `snap` crate 1.1.2, Google's C++ library 1.3.1 from Homebrew, and our own decompressor. One performance core, GB/s of output:
 
 | Column | Output per element | Rust | C++ | Ours, 1 page | Ours, 3 pages at once |

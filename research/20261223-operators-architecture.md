@@ -73,7 +73,7 @@ Generated code never waits for IO. See [execution and IO](20261223-execution-and
 
 A single fused loop over all columns is often impossible, because columns can differ in encoding, bit width and page boundaries. So the unit is a **kernel per column**, specialized to encoding, bit width, type, nullability *and what the query does with the column*. Kernels are generated when first needed and cached.
 
-Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress a few pages of one column at a time, which is what makes [our Snappy](20261223-prototype-results.md#snappy) fast, and reuse the buffers. Never decompress a whole column chunk at once.
+Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress one page of a column at a time, and reuse the buffer. Never decompress a whole column chunk at once.
 
 **Loose ideas.**
 

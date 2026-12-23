@@ -1,6 +1,6 @@
 # The first slice: results
 
-The first slice of the compiler takes a SQL query and runs it as generated ARM64 code. What it covers is in [current_status.md](../current_status.md#the-first-slice). Everything here was measured on 2026-12-23 on Kuba's MacBook Air (M4, 10 cores).
+The first slice of the compiler takes a SQL query and runs it as generated ARM64 code. What it covers is in [current_status.md](../current_status.md#the-first-slice). Everything here was measured on 2026-12-23 on Kuba's MacBook Air (M4, 10 cores), before the [faster Snappy](20261223-snappy-experiments.md#1-a-faster-loop).
 
 ## Against the hand-written prototype
 
@@ -91,7 +91,7 @@ What happens once per query, on the delta-packed file: 0.04 ms for parsing the S
 - **Exact sums are free.** The kernel adds up the low and high halves of 64-bit values separately, so nothing can overflow until the final total. It's as fast as the prototype's plain additions (11.4 ns per 100 cached rows), because the masks from a 32-bit filter can be used directly, without widening them first.
 - **Mapping cached files beats copying them,** but only inside a real query. See [execution and IO](20261223-execution-and-io.md#mapping-files-or-reading-them).
 - **Small things around the query add up.** Reading the footer through a generic tree took 0.4 ms, and unmapping the file 0.6 ms, out of 7 ms in total. The footer is now read in one pass, and files are unmapped in the background.
-- **Threads finish up to 0.6 ms apart,** because a morsel is a lot of work for an efficiency core. We first fixed this by making the last morsels small, but a later measurement showed that this costs more than it gains. The [size of a morsel](20261223-snappy-experiments.md#how-many-row-groups-to-take-at-once) now depends on the data instead. The times in this note are from before that change.
+- **Threads finish up to 0.6 ms apart,** because a morsel is a lot of work for an efficiency core. We first fixed this by making the last morsels small, but a later measurement showed that this costs more than it gains. A morsel is now always [one row group](20261223-snappy-experiments.md#what-didnt-help).
 - **Testing found what reading the code didn't.** Real files had 32-bit columns with differences wider than 32 bits, and empty row groups with meaningless offsets.
 - **Two bugs gave wrong results without an error, and no test had caught them.** A panic in an IO task dropped rows, which we noticed by accident. And a table of several files took its columns from the first file, so it went wrong if another one had a different column order or type, or was the only one with nulls. Both have tests now. All earlier tests with several files used files that looked the same.
 

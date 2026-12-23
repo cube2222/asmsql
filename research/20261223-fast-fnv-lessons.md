@@ -50,7 +50,7 @@ Source: `mc/ir.go`, `emit.go`, `regalloc.go`, `spill.go`
 
 ## Loose ideas
 
-- **Look for serial chains first.** This kind of win needs work that is limited by dependencies, not by memory. Snappy was the first case we tried: each element's position depends on the one before, and interleaving three pages made it 1.75x faster than Google's version on one core. ([Results](20261223-prototype-results.md#snappy)) Memory-limited loops, like the simple filter, can't gain this way.
+- **Look for serial chains first.** This kind of win needs work that is limited by dependencies, not by memory. Snappy was the first case we tried: each element's position depends on the one before. Interleaving three pages helped, but changing the calculation, so that most of the work doesn't depend on the previous element, helped more. A single page is now about twice as fast as with Google's version. ([Results](20261223-snappy-experiments.md#1-a-faster-loop)) Memory-limited loops, like the simple filter, can't gain this way.
 - **Interleave stages in generated loops.** Loop bodies without branches make this possible.
 - **Use the tuner approach for our kernels,** as evidence that [searching offline](20261223-compiling-queries.md#loose-ideas) can work.
 - **Borrow from `mc/` rather than port it:** the split into variables and temporaries, interleaving within a register limit, and the measured latencies.

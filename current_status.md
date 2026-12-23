@@ -10,9 +10,9 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000"
 ```
 
-By the best run it's within 10% of the hand-written prototype (the medians are usually 3-13% behind), and 1.5 to 2.7x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. ([Results](research/20261223-first-slice-results.md))
+It's 1.7 to 3.0x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. (Results of the [first slice](research/20261223-first-slice-results.md), and of the [faster Snappy](research/20261223-snappy-experiments.md) since then)
 
-**In progress:** the first of the [Snappy experiments](#plan-snappy-experiments). Next is the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`, and then the other two experiments. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
+**Next is the [second slice](#plan-the-second-slice),** which skips row groups and adds `GROUP BY`. After that come the other two [Snappy experiments](#plan-snappy-experiments). The first one is done. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -41,10 +41,10 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 
 ## What we learned, in short
 
-- **Reading files is a big part of the work.** For JSON and CSV it was about 95% of DuckDB's time in a simple query. For Snappy-compressed plain Parquet, decompression is the largest part of our prototype's time.
-- **Our own Snappy decompressor beats Google's** by interleaving three pages on one core. `URL LIKE` went from 47 to 27 ms, while integer queries gained little. Even just using Google's C++ version would be a big step up from the Rust crate for strings.
+- **Reading files is a big part of the work.** For JSON and CSV it was about 95% of DuckDB's time in a simple query. For Snappy-compressed plain Parquet, decompression is the largest part of the time.
+- **Our own Snappy decompressor is about twice as fast as Google's** on most columns. It finds out with SIMD where elements could be before it follows them, instead of waiting for one element after the other. ([Details](research/20261223-snappy-experiments.md#1-a-faster-loop))
 - **Emitting assembly isn't a runtime win by itself.** Umbra's direct backends mainly gained compile time, and in the FNV project, better instructions alone gained nothing. Its 7.4x came from removing dependencies and interleaving work, with exotic instructions on top.
-- **That works where code waits on its own results, not on memory.** Snappy fits, as we've now seen. Our simple filter doesn't.
+- **That works where code waits on its own results, not on memory.** It worked for Snappy, but our simple filter can't gain this way.
 - **High-cardinality `GROUP BY` was our biggest lead,** at 4-5x over both engines. No strategy wins everywhere, but choosing at runtime works.
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
@@ -81,7 +81,7 @@ runtime:   IO tasks → ready queue → CPU workers → merged result
 |---|---|---|
 | **Front end** | Parses SQL, looks up columns and types, produces a typed plan | Loops, files' encodings |
 | **Pipeline builder** | Turns the plan into a list of loops, as plain data | Registers, instructions |
-| **Code generator** | Emits IR for each loop, and for the kernels that decode columns | SQL |
+| **Code generator** | Emits IR for each loop, and for the kernels that decode columns and decompress | SQL |
 | **Backend** | Instruction table, register allocation, encoding, JIT memory, IR interpreter | Queries, Parquet |
 | **Runtime** | Reads files, schedules morsels, decompresses, calls generated code, merges results | How the code was generated |
 
@@ -90,12 +90,12 @@ Generated code and Rust meet in one place: plain functions that take pointers to
 Code is generated at two moments:
 
 - **When the query starts:** the pipeline body, which filters and aggregates one batch.
-- **While scanning:** a decode kernel whenever a worker meets a new combination of type, encoding and bit width. All workers share it afterwards.
+- **While scanning:** a decode kernel whenever a worker meets a new combination of type, encoding and bit width, and the Snappy kernels when they're first needed. All workers share it afterwards.
 
 ### What happens to a morsel
 
-1. An IO task reserves memory from the budget, gets the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is up to three row groups if they're small and compress well, and otherwise a single one. Ranges that are in the page cache are [used in place](research/20261223-execution-and-io.md#mapping-files-or-reading-them), and others are read into a buffer.
-2. A CPU worker takes it, and decompresses pages of the same column together, three at a time. This uses the prototype's Snappy.
+1. An IO task reserves memory from the budget, gets the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is a row group. Ranges that are in the page cache are [used in place](research/20261223-execution-and-io.md#mapping-files-or-reading-them), and others are read into a buffer.
+2. A CPU worker takes it, and decompresses one page of each column at a time. The Snappy kernels are generated too, in four variants, and the worker picks one for each page.
 3. For each batch of 2K rows, every column gets ready. Plain values are used in place, and the others are decoded into a small buffer. Each column keeps its own position, because page boundaries and encodings can differ between columns.
 4. The pipeline body runs over the batch and updates the worker's own sums and counts.
 5. The morsel's memory goes back to the budget. When all morsels are done, the workers' results are merged.
@@ -109,6 +109,7 @@ Parquet stores nulls apart from the values, so the values of a nullable column d
 - **Encoder:** random instructions against `clang`.
 - **Backend:** random programs in the IR interpreter and as machine code, sometimes with very few registers.
 - **Loops:** the same list in a slow interpreter and as machine code.
+- **Decoding and Snappy kernels:** random data, compared with a simple implementation. The interpreter also checks that they stay within their memory.
 - **Runtime:** a fake source that delays and reorders reads, and cancelling in the middle of a query.
 - **Whole queries against DuckDB:** random, sorted, repeated and skewed integers, very wide values, nulls (none, some, all), and empty results. Also integer columns from TPC-H and ClickBench. Files come from DuckDB and PyArrow.
 
@@ -117,7 +118,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 ### Where it differs from the plan
 
 - **Rust reads the headers of runs** in dictionary codes and definition levels, and fills in repeated values. Kernels handle the bit-packed parts. So generated code doesn't touch every value yet. This might cost time in columns with many short runs, which we haven't measured.
-- **Some planned parts of the backend are missing,** because nothing needs them: calls, parallel moves, consecutive registers and a peephole pass.
+- **Some planned parts of the backend are missing,** because nothing needs them: calls, parallel moves and a peephole pass. Instructions that need consecutive registers use a few fixed ones instead.
 - **Generated code always returns success,** as nothing in it can fail so far.
 
 ### Known limits
@@ -142,15 +143,13 @@ Kuba agreed to all of these:
 
 ## Plan: Snappy experiments
 
-**The first one is in progress.** For plain Parquet, Snappy takes about 85% of the CPU time that a simple query spends after reading, even with our own decompressor. These are three separate experiments. Each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data. We write down the result either way.
+**The first one is done, and the other two come after the second slice.** For plain Parquet, Snappy took about 85% of the CPU time that a simple query spends after reading, before the first experiment. These are three separate experiments. Each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data. We write down the result either way.
 
-**Before that, one measurement, which is done.** To let threads finish together, the engine handled the last 20 row groups one by one, which left nothing to interleave. That cost more than it gained. The engine now decides from the footer whether to take one row group at a time or three, which made queries 6-15% faster. ([Results](research/20261223-snappy-experiments.md#how-many-row-groups-to-take-at-once))
-
-1. **A faster loop, also for a single page.** Interleaving only helps if there are several pages at hand. For a single one, Google's C++ version is up to 1.4x faster than ours. Kuba suggested optimizing that case too, as the other libraries only ever work on one page. The goal is to beat C++ with one page, and our current version with three. We'd first read how the C++ version works. Then we'd write the loop with our own backend instead of in Rust, so that a tuner can try many versions, as in the FNV project: the order of instructions, how many pages, and how much to copy at once. Each version is checked against a simple decompressor.
+1. **A faster loop, also for a single page. Done, and in the engine.** The goal was to beat Google's C++ version with one page, and our earlier version with three. It does both, with one clear exception. Interleaving several pages doesn't gain anything anymore, so a morsel is a single row group again. ([Results](research/20261223-snappy-experiments.md#1-a-faster-loop))
 2. **Using uncompressed stretches in place.** Snappy stores data that it can't compress as it is, and we still copy it. In delta-packed files that's nearly everything, and takes about 40% of the CPU time. The goal is to let kernels read those stretches directly. They are at most 64 KB long, so some values continue in the next one.
-3. **Decompressing in cache-sized pieces.** The goal is that values are still in cache when they're used, and that less goes through memory. This may also explain why interleaving gains less with all cores busy. Copies can refer to the last 64 KB, so those have to stay around, and a rare longer distance needs a fallback.
+3. **Decompressing in cache-sized pieces.** The goal is that values are still in cache when they're used, and that less goes through memory. Copies can refer to the last 64 KB, so those have to stay around, and a rare longer distance needs a fallback.
 
-The last two need the same change to the architecture: decompression hands over pieces of a page instead of whole pages, and a column's reader deals with values that cross from one piece to the next. The first one doesn't depend on it.
+The remaining two need the same change to the architecture: decompression hands over pieces of a page instead of whole pages, and a column's reader deals with values that cross from one piece to the next.
 
 ## Plan: the second slice
 
@@ -244,7 +243,7 @@ Kuba agreed to all of these:
 
 Kuba likes these and is happy for us to try them, but there's no commitment to build them, and none has been tried:
 
-- an interleaved decompressor for zstd
+- a decompressor of our own for zstd
 - applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to more kernels than Snappy
 - racing compiled variants on real morsels
 - having agents search for the best kernels offline

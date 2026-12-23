@@ -35,6 +35,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After the third slice | 13 | 1 |
 | After strings | 30 | 2 |
 | After joins | 30 | 6 |
+| After distinct counts, functions and subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on.
 
@@ -64,7 +65,15 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 **Goals:** TPC-H joins the regular benchmark, with the 6 queries that work by then. Joins over plain integers are measured as well, with small and large tables, skewed keys, and few or many matches.
 
-### 4. JSON and CSV
+### 4. Distinct counts, functions and subqueries
+
+- **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it.
+- **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions.
+- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle the last kind is [still open](research/20261223-operators-architecture.md#subqueries-and-lateral-joins), and the paper on it needs to be read properly first.
+
+**Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.
+
+### 5. JSON and CSV
 
 - **Generated code does the parsing,** as [idea.md](idea.md) asks for, and only converts fields that a query uses.
 - **One large file is split between all threads.** In OctoSQL, splitting lines ran on a single core.
@@ -72,13 +81,13 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 **Goals:** the same queries as on Parquet give the same results. In DuckDB, about 95% of the time of a simple query goes to [reading such files](research/20261223-file-formats.md#json-and-csv), so that's what has to be faster.
 
-### 5. zstd
+### 6. zstd
 
 - **Parquet files with zstd** can be read. Whether that uses a library or [our own decompressor](#loose-ideas) is open.
 
 **Goals:** as with Snappy, first measure how much of a query's time it takes, and compare with the libraries that others use.
 
-### 6. Files on S3
+### 7. Files on S3
 
 - **Reading from S3,** for all formats that we have by then.
 - **Especially many small files,** such as a very large number of CSV files. (Kuba)
@@ -88,7 +97,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 ### Not in any step yet
 
-`COUNT(DISTINCT)`, which 8 ClickBench queries need, `CASE` and other functions, and subqueries, which 14 TPC-H queries need. Also floats and spilling to disk.
+Floats and spilling to disk.
 
 ## Where to find things
 

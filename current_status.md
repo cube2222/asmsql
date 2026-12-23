@@ -12,7 +12,7 @@ cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parq
 
 It's within 10% of the hand-written prototype, and 1.5 to 2.7x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. ([Results](research/20261223-first-slice-results.md))
 
-**What comes next isn't decided.** Kuba has only agreed to the first slice so far.
+**Next come two things,** and neither is started: the [Snappy experiments](#plan-snappy-experiments), and the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`. Kuba asked for both plans on 2026-12-23. Wait for a go-ahead, and for an answer to the [choices](#choices-that-need-kubas-ok).
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -139,13 +139,109 @@ Kuba agreed to all of these:
 - **Crates:** one each for the backend, the compiler (front end, pipeline builder and code generator), the runtime, and the command line tool. The backend depends on none of the others.
 - **Overflowing sums:** a sum that doesn't fit in 64 bits is an error. Only the final total decides, so partial sums have to be exact. Otherwise the same query could fail or succeed depending on how its rows were split between threads. DuckDB returns a 128-bit number, which our tests use to check that we fail exactly when we should. DataFusion silently wraps around.
 
+## Plan: Snappy experiments
+
+**Not started.** For plain Parquet, Snappy takes about 85% of the CPU time that a simple query spends after reading, even with our own decompressor. These are three separate experiments. Each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data. We write down the result either way.
+
+**Before that, one measurement.** To let threads finish together, the engine handles the last 20 row groups one by one. If they have a single page per column, there's nothing to interleave. We don't know yet whether that costs more than it gains.
+
+1. **A faster loop, also for a single page.** Interleaving only helps if there are several pages at hand. For a single one, Google's C++ version is up to 1.4x faster than ours. Kuba suggested optimizing that case too, as the other libraries only ever work on one page. The goal is to beat C++ with one page, and our current version with three. We'd first read how the C++ version works. Then we'd write the loop with our own backend instead of in Rust, so that a tuner can try many versions, as in the FNV project: the order of instructions, how many pages, and how much to copy at once. Each version is checked against a simple decompressor.
+2. **Using uncompressed stretches in place.** Snappy stores data that it can't compress as it is, and we still copy it. In delta-packed files that's nearly everything, and takes about 40% of the CPU time. The goal is to let kernels read those stretches directly. They are at most 64 KB long, so some values continue in the next one.
+3. **Decompressing in cache-sized pieces.** The goal is that values are still in cache when they're used, and that less goes through memory. This may also explain why interleaving gains less with all cores busy. Copies can refer to the last 64 KB, so those have to stay around, and a rare longer distance needs a fallback.
+
+The last two need the same change to the architecture: decompression hands over pieces of a page instead of whole pages, and a column's reader deals with values that cross from one piece to the next. The first one doesn't depend on it.
+
+## Plan: the second slice
+
+**Not started.** It skips row groups using their statistics, and adds `GROUP BY`:
+
+```sql
+SELECT k, sum(v), count(*) FROM ints WHERE a < 500000 GROUP BY k HAVING count(*) > 25
+```
+
+### Goals
+
+1. **Don't read what can't match.** This is a small job, and should fix the ClickBench query where we're slower than the others.
+2. **Bring the prototype's biggest lead into the engine:** `GROUP BY` that's fast with few, many, skewed and all distinct keys, without knowing in advance which it is.
+3. **Show that the design holds beyond a single loop:** several loops in a pipeline, several pipelines in a query, hash tables in generated code, and code that's swapped while a query runs.
+
+### What it adds
+
+- **`GROUP BY`** on one or more integer columns. Nulls form a group of their own.
+- **`HAVING`** with one comparison.
+- **Results with many rows,** in any order.
+- **Skipping row groups** whose min/max statistics rule out the filter. All integer columns in our test files have them.
+
+### Architecture
+
+```
+pipeline 1, over the table:     scan → filter → group in the thread's small table → partitions
+pipeline 2, over partitions:    merge the groups of one partition → HAVING → result
+```
+
+This is the prototype's adaptive strategy, based on HyPer's:
+
+1. **Each thread groups into its own small table,** which fits in its cache. That handles few or skewed keys.
+2. **When the table is full, its groups move to partitions,** chosen by bits of the key's hash.
+3. **If the first full table shows that few rows share a group,** the thread switches to code that sends rows straight to the partitions.
+4. **When all threads are done, each partition becomes a morsel** of the second pipeline. No other thread has groups with the same keys, so nothing is shared.
+
+What changes in each part:
+
+| Part | Change |
+|---|---|
+| **Front end** | `GROUP BY` and `HAVING`. The plan's aggregate gets keys |
+| **Pipeline builder** | Makes several pipelines, each with several loops: filter and hash with SIMD into a small buffer, then update the table row by row. Also decides the layout of rows in tables and partitions |
+| **Code generator** | Loops over buffers, looking up and updating groups. Merging partial groups is generated too |
+| **Backend** | Only new instructions |
+| **Runtime** | Runs pipelines one after the other, owns the memory of tables and partitions, chooses between versions of a pipeline, and drops row groups before anything is read |
+
+**Generated code still never allocates.** Between two loops, the runtime makes sure that there's room for a whole batch of new groups, by growing or emptying the table. The [loop experiment](research/20261223-compiling-queries.md#lists-of-loops) showed that this works.
+
+**Skipping is a decision of the scan.** It gets the filter in a simple form, a column with a range of values, and applies it to the footer's statistics. Filters that only become known while a query runs could later use the same path.
+
+### Testing
+
+As in the first slice, plus:
+
+- **Groups against DuckDB,** regardless of order: few, many, skewed and all distinct keys, several keys, nulls, extreme values, and columns from TPC-H and ClickBench.
+- **Every strategy is forced,** with tiny tables and a deliberately bad hash function, so that the rare paths run as well: full tables, collisions, and switching in the middle.
+- **Skipping:** counts what is read, and compares results on files where statistics are missing or only cover nulls.
+
+### Done when
+
+- all of these tests pass
+- `GROUP BY` is within 10% of the prototype's adaptive strategy on the same 20M rows. From memory: 4.7 ms for 1,000 groups, 29 ms for 2M groups, 34 ms with half of the rows in one group, and 53 ms for all distinct keys. With 2M groups from Parquet: 41 ms plain, and 32 ms delta-packed
+- the ClickBench query with `CounterID = 62` is faster than in both other engines
+- it's compared with DuckDB and DataFusion on all kinds of keys and files
+
+### Order of work
+
+1. **Skipping row groups.**
+2. **`GROUP BY` from memory on one thread,** with a table that simply grows. From here on, whole queries are tested.
+3. **Partitions and the second pipeline,** on all threads.
+4. **Switching strategies** while running.
+5. **`HAVING`, then the benchmarks.**
+
+### Not in the slice
+
+`ORDER BY`, `LIMIT`, joins, strings, expressions, subqueries, spilling to disk, sharing one table between threads, using small key ranges as array positions, and grouping by dictionary codes.
+
+### Choices that need Kuba's OK
+
+- **Several key columns from the start.** It's more work, but the layout and the comparisons then depend on the query, which is where generated code should help.
+- **`HAVING` is included,** mainly for the benchmarks. Without it, they'd measure how fast each engine prints millions of groups.
+- **Groups have to fit in memory.** A query that needs more than its limit fails with an error.
+- **Sums per group stay exact,** which takes 128 bits per sum instead of the prototype's 64, and so more memory traffic. Where the statistics prove that a sum can't overflow, the code would use 64 bits. That's a first use of the loose idea to specialize code for a file's statistics.
+- **`ORDER BY` with `LIMIT` waits for a third slice,** although most ClickBench queries with `GROUP BY` need it.
+- **Snappy or the slice first?** Claude suggests the measurement and the first Snappy experiment, then the slice, then the other two experiments.
+
 ## Loose ideas
 
 Kuba likes these and is happy for us to try them, but there's no commitment to build them, and none has been tried:
 
-- decompressing in cache-sized pieces
 - an interleaved decompressor for zstd
-- applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to more kernels, now that it worked for Snappy
+- applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to more kernels than Snappy
 - racing compiled variants on real morsels
 - having agents search for the best kernels offline
 - specializing code for a file's statistics

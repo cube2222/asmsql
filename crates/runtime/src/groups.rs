@@ -1,8 +1,9 @@
 //! Queries with groups.
 //!
 //! 1. Each thread groups its rows in a small hash table. When that's full, its groups move to
-//!    partitions, which are chosen by the first bits of the key's hash. If few of the rows shared a
-//!    group, the thread sends the next ones straight to the partitions, and then tries the table again.
+//!    partitions, which are chosen by the first bits of the key's hash. Unless most of the rows shared a
+//!    group, the thread sends the next ones straight to the partitions, and then tries the table again. It
+//!    also goes back if one partition gets a large part of the rows, because only one thread can merge that.
 //! 2. Once all rows are read, each partition is merged by one thread. No other partition has groups
 //!    with the same keys. Groups that are still in the threads' tables are merged from there. If a
 //!    partition has too many groups for the cache, it's split into smaller ones first.
@@ -51,8 +52,15 @@ impl Default for GroupOptions {
 
 /// How many bits of the hash choose the partition in the first phase.
 const PARTITION_BITS: usize = 8;
-/// With at least this many groups per 100 rows in a full table, it isn't worth having.
-const FEW_SHARED: usize = 70;
+/// With at least this many groups per 100 rows in a full table, it isn't worth having. Even fewer would be
+/// better if all groups are about equally large, but worse if a few of them have most of the rows.
+const FEW_SHARED: usize = 40;
+/// After this many rows that go straight to the partitions, a thread looks how even they are.
+const WINDOW: usize = 16 * BATCH;
+/// They aren't if one of them got more than one in this many rows.
+const UNEVEN: usize = 3;
+/// How many more tables have to be full before a thread tries it again after that.
+const PATIENCE: usize = 32;
 /// How many rows then go straight to the partitions, per row that was in the table. Rows that come later
 /// can be different.
 const TRY_AGAIN: usize = 32;
@@ -243,6 +251,8 @@ struct Partitions<'a> {
     next: Vec<*mut u8>,
     end: Vec<*mut u8>,
     chunks: Vec<Vec<Chunk<'a>>>,
+    /// How much is in all chunks but the last one, in bytes.
+    full: Vec<usize>,
 }
 
 // The pointers are to memory that it owns.
@@ -251,7 +261,7 @@ unsafe impl Send for Partitions<'_> {}
 impl<'a> Partitions<'a> {
     fn new(skip: usize, bits: usize) -> Self {
         let none = || vec![null_mut(); 1 << bits];
-        Partitions { skip, bits, next: none(), end: none(), chunks: (0..1 << bits).map(|_| vec![]).collect() }
+        Partitions { skip, bits, next: none(), end: none(), chunks: (0..1 << bits).map(|_| vec![]).collect(), full: vec![0; 1 << bits] }
     }
 
     /// Makes sure that this many groups fit into every partition.
@@ -261,6 +271,7 @@ impl<'a> Partitions<'a> {
             if self.end[p] as usize - self.next[p] as usize >= bytes {
                 continue;
             }
+            self.full[p] = self.bytes(p);
             self.close(p);
             // Starts small, for queries with few groups.
             let chunks = &mut self.chunks[p];
@@ -291,6 +302,12 @@ impl<'a> Partitions<'a> {
         }
     }
 
+    /// How much is in a partition.
+    fn bytes(&self, partition: usize) -> usize {
+        let start = self.chunks[partition].last().map_or(0, |chunk| chunk.memory.as_ptr() as usize);
+        self.full[partition] + self.next[partition] as usize - start
+    }
+
     /// The groups in each partition.
     fn finish(&mut self) -> &mut [Vec<Chunk<'a>>] {
         (0..self.next.len()).for_each(|p| self.close(p));
@@ -302,8 +319,31 @@ impl<'a> Partitions<'a> {
         for (p, chunks) in self.chunks.iter_mut().enumerate() {
             // The last one is the largest.
             chunks.drain(..chunks.len().saturating_sub(1));
+            self.full[p] = 0;
             self.next[p] = chunks.last_mut().map_or(null_mut(), |chunk| chunk.memory.as_mut_ptr().cast());
         }
+    }
+}
+
+/// Some rows that go straight to the partitions.
+#[derive(Default)]
+struct Window {
+    rows: usize,
+    /// What was in each partition at its start, in bytes.
+    before: Vec<usize>,
+}
+
+impl Window {
+    fn start(&mut self, partitions: &Partitions) {
+        self.rows = 0;
+        self.before.clear();
+        self.before.extend((0..partitions.next.len()).map(|p| partitions.bytes(p)));
+    }
+
+    /// Whether a partition got a large part of the rows.
+    fn is_uneven(&self, partitions: &Partitions, size: usize) -> bool {
+        let most = self.before.iter().enumerate().map(|(p, before)| partitions.bytes(p) - before).max();
+        most.unwrap() / size * UNEVEN > self.rows
     }
 }
 
@@ -314,6 +354,9 @@ pub struct Worker<'a> {
     partitions: Option<Partitions<'a>>,
     /// How many of the next rows go straight to the partitions.
     direct: usize,
+    window: Window,
+    /// How many tables have to be full before that's an option again.
+    patience: usize,
     /// How many rows are in the table's groups.
     rows: usize,
     few_pass: bool,
@@ -327,7 +370,7 @@ impl<'a> Worker<'a> {
         let table = shared.table(START_SLOTS)?;
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let buffer = || vec![0; BATCH + 8];
-        Ok(Worker { shared, table, partitions: None, direct, rows: 0, few_pass: false, hashes: buffer(), numbers: buffer() })
+        Ok(Worker { shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, few_pass: false, hashes: buffer(), numbers: buffer() })
     }
 
     /// Makes room in the table, or decides not to use it for a while.
@@ -336,12 +379,14 @@ impl<'a> Worker<'a> {
         if self.table.bytes() * 2 <= options.table_size {
             return self.shared.grow(&mut self.table, Part::ALL);
         }
-        if options.strategy == Strategy::Adaptive && self.table.used * 100 >= self.rows * FEW_SHARED {
-            self.direct = self.rows * TRY_AGAIN;
-        }
         let Worker { shared, table, .. } = self;
         let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
         unsafe { shared.partition(table.pointer(0), table.slots, partitions)? };
+        if options.strategy == Strategy::Adaptive && self.patience == 0 && table.used * 100 >= self.rows * FEW_SHARED {
+            self.direct = self.rows * TRY_AGAIN;
+            self.window.start(partitions);
+        }
+        self.patience = self.patience.saturating_sub(1);
         table.clear();
         self.rows = 0;
         Ok(())
@@ -369,6 +414,14 @@ impl Sink for Worker<'_> {
         self.few_pass = few_pass(state.buffered as usize, rows);
         if direct {
             self.direct = self.direct.saturating_sub(state.buffered as usize);
+            self.window.rows += state.buffered as usize;
+            if self.window.rows >= WINDOW && shared.options.groups.strategy == Strategy::Adaptive {
+                let partitions = self.partitions.as_ref().expect("rows were just added to them");
+                if self.window.is_uneven(partitions, shared.layout().size) {
+                    (self.direct, self.patience) = (0, PATIENCE);
+                }
+                self.window.start(partitions);
+            }
         } else {
             table.used = state.used as usize;
             self.rows += state.buffered as usize;

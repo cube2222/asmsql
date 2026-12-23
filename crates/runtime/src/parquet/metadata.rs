@@ -107,13 +107,62 @@ impl Metadata {
 #[derive(Default)]
 struct SchemaElement {
     name: String,
-    /// The type of what's stored, and what it stands for. The newer way to say the latter is a
-    /// logical type.
+    /// The type of what's stored, and what it stands for. There's an older and a newer way to say the
+    /// latter, and many files use both.
     physical: Option<i64>,
-    converted: Option<i64>,
-    has_logical: bool,
+    converted: Option<Meaning>,
+    logical: Option<Meaning>,
     repetition: Option<i64>,
     children: i64,
+}
+
+/// What a stored number stands for.
+#[derive(Clone, Copy)]
+enum Meaning {
+    /// Itself. Unsigned integers count as well if they are small enough to be the same.
+    Integer,
+    Date,
+    Other,
+}
+
+impl Meaning {
+    fn converted(number: i64) -> Self {
+        match number {
+            6 => Meaning::Date,
+            11 | 12 | 15..=18 => Meaning::Integer,
+            _ => Meaning::Other,
+        }
+    }
+
+    /// Each logical type is a different field of the same struct.
+    fn logical(r: &mut Reader) -> Self {
+        let mut meaning = Meaning::Other;
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                6 => {
+                    meaning = Meaning::Date;
+                    r.skip(field.kind);
+                }
+                10 => meaning = Meaning::integer(r),
+                _ => r.skip(field.kind),
+            }
+        }
+        meaning
+    }
+
+    fn integer(r: &mut Reader) -> Self {
+        let (mut bits, mut signed) = (0, true);
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                1 => bits = r.byte(),
+                2 => signed = field.kind.is_true(),
+                _ => r.skip(field.kind),
+            }
+        }
+        if signed || bits <= 16 { Meaning::Integer } else { Meaning::Other }
+    }
 }
 
 impl SchemaElement {
@@ -126,11 +175,9 @@ impl SchemaElement {
                 3 => element.repetition = Some(r.zigzag()),
                 4 => element.name = r.string(),
                 5 => element.children = r.zigzag(),
-                6 => element.converted = Some(r.zigzag()),
-                id => {
-                    element.has_logical |= id == 10;
-                    r.skip(field.kind);
-                }
+                6 => element.converted = Some(Meaning::converted(r.zigzag())),
+                10 => element.logical = Some(Meaning::logical(r)),
+                _ => r.skip(field.kind),
             }
         }
         element
@@ -141,17 +188,11 @@ impl SchemaElement {
         if self.children > 0 || repeated {
             return None;
         }
-        let ty = match self.physical? {
-            1 => Type::Int32,
-            2 => Type::Int64,
-            _ => return None,
-        };
-        match self.converted {
-            // Signed integers, and unsigned ones that are small enough to fit.
-            Some(11 | 12 | 15..=18) => Some(ty),
-            Some(_) => None,
-            // Some newer types, such as timestamps in nanoseconds, only have a logical type.
-            None => (!self.has_logical).then_some(ty),
+        match (self.physical?, self.logical.or(self.converted).unwrap_or(Meaning::Integer)) {
+            (1, Meaning::Integer) => Some(Type::Int32),
+            (2, Meaning::Integer) => Some(Type::Int64),
+            (1, Meaning::Date) => Some(Type::Date),
+            _ => None,
         }
     }
 }

@@ -101,8 +101,14 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     columns
 }
 
+/// The columns that can be filtered and summed up. So far, dates and decimals can only be keys.
+fn integers(columns: &[TestColumn]) -> Vec<&TestColumn> {
+    columns.iter().filter(|c| matches!(c.ty, Type::Int32 | Type::Int64)).collect()
+}
+
 /// Queries that filter on every column in several ways, and sum up some of the others.
 pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
+    let columns = &integers(columns);
     let mut random = Random(seed);
     let mut queries = vec![format!("SELECT count(*) FROM {table}")];
     for column in columns {
@@ -135,7 +141,8 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
             // `HAVING` hides groups, but they still fail if their sum doesn't fit. That has its own test.
             let having = random.below(3) == 0;
             let fits = |c: &&TestColumn| !having || c.ty == Type::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
-            let values: Vec<&TestColumn> = columns.iter().filter(fits).collect();
+            let integers = integers(columns);
+            let values: Vec<&TestColumn> = integers.iter().copied().filter(fits).collect();
             let mut aggregates: Vec<String> = (0..random.below(4)).map(|_| format!("sum({})", random.pick(&values).name)).collect();
             if random.below(3) > 0 {
                 aggregates.push("count(*)".into());
@@ -147,13 +154,14 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
             }
             let mut sql = format!("SELECT {} FROM {table}", outputs.join(", "));
             if random.below(2) == 0 {
-                let column = random.pick(columns);
+                let column = random.pick(&integers);
                 let constant = if column.values.is_empty() { 5 } else { random.pick(&column.values).unwrap_or(1) };
                 sql += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
             }
             sql += &format!(" GROUP BY {}", keys.iter().map(|k| &k[..]).collect::<Vec<_>>().join(", "));
             if having {
-                let what = if aggregates.is_empty() { keys[0] } else { random.pick(&aggregates) };
+                let key = if integers.iter().any(|c| c.name == first.name) { keys[0] } else { "count(*)" };
+                let what = if aggregates.is_empty() { key } else { random.pick(&aggregates) };
                 sql += &format!(" HAVING {what} {} {}", random.pick(&["=", "<>", "<", "<=", ">", ">="]), random.below(20));
             }
             queries.push(sql);
@@ -218,6 +226,10 @@ pub enum Cell {
 }
 
 impl Cell {
+    pub fn new(value: Value) -> Cell {
+        if let Value::Integer(value) = value { Cell::Number(value as i128) } else { Cell::parse(&value.to_string()) }
+    }
+
     fn parse(text: &str) -> Cell {
         text.parse().map_or_else(|_| Cell::Text(text.into()), Cell::Number)
     }
@@ -225,11 +237,6 @@ impl Cell {
     /// Whether it's not an integer with more than 64 bits, which can only be a sum.
     pub fn fits(&self) -> bool {
         if let Cell::Number(number) = self { i64::try_from(*number).is_ok() } else { true }
-    }
-
-    pub fn number(&self) -> i64 {
-        let Cell::Number(number) = self else { panic!("{self:?} is not a number") };
-        (*number).try_into().unwrap()
     }
 }
 
@@ -264,13 +271,9 @@ pub fn rows(result: &runtime::QueryResult) -> Vec<Vec<Option<i128>>> {
 
 /// Compares our result with DuckDB's, whose sums have 128 bits.
 pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected: &[Row]) {
-    let cell = |value| match value {
-        Value::Integer(value) => Cell::Number(value as i128),
-        other => Cell::parse(&other.to_string()),
-    };
     match ours {
         Ok(result) => {
-            let mut rows: Vec<Row> = result.rows.iter().map(|row| row.map(|value| value.map(cell)).collect()).collect();
+            let mut rows: Vec<Row> = result.rows.iter().map(|row| row.map(|value| value.map(Cell::new)).collect()).collect();
             rows.sort();
             if rows != expected {
                 let differs = rows.iter().zip(expected).position(|(a, b)| a != b).unwrap_or(rows.len().min(expected.len()));

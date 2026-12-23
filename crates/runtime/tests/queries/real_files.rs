@@ -21,7 +21,9 @@ fn compare(files: &[&str], per_column: usize) {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let values = sample.iter().map(|row| row[0][i].as_ref().map(Cell::number)).collect();
+            // Only integers are needed as constants.
+            let number = |cell: &Cell| if let Cell::Number(number) = cell { i64::try_from(*number).ok() } else { None };
+            let values = sample.iter().map(|row| row[0][i].as_ref().and_then(number)).collect();
             TestColumn { name: c.name, ty: c.ty, values, nullable: c.nullable }
         })
         .collect();

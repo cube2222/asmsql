@@ -10,7 +10,7 @@ use crate::{
     common::*,
     parquet_writer::{RandomFile, write},
 };
-use runtime::{BoxFuture, ColumnType, Engine, Options, ParquetTable, Storage, Type};
+use runtime::{BoxFuture, Engine, Options, ParquetTable, Storage, Type, Value};
 use std::{
     io,
     ops::Range,
@@ -68,17 +68,21 @@ impl RandomTable {
 
 /// A column whose values and nulls change their character along the way.
 fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
-    let ty = *random.pick(&[Type::Int32, Type::Int64]);
-    let stored = ty.stored();
-    let most_bits = 1 + random.below(stored.width() * 8);
-    let limits = [stored.min(), stored.min() + 1, -1, 0, 1, stored.max() - 1, stored.max()];
+    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date]);
+    let (min, max) = match ty {
+        // DuckDB prints dates before the year 1 or after 9999 in another way than it reads them.
+        Type::Date => (-719_162, 2_932_896),
+        _ => (ty.stored().min(), ty.stored().max()),
+    };
+    let most_bits = 1 + random.below(ty.stored().width() * 8);
+    let limits = [min, min + 1, -1, 0, 1, max - 1, max];
     let has_limits = random.below(4) == 0;
     let mut values = vec![];
     while values.len() < rows {
         let bits = 1 + random.below(most_bits);
         let number = |random: &mut Random| {
             let number = random.next() as i64 >> (64 - bits);
-            if has_limits && random.below(3) == 0 { *random.pick(&limits) } else { number }
+            if has_limits && random.below(3) == 0 { *random.pick(&limits) } else { number.clamp(min, max) }
         };
         let few = [(); 5].map(|()| number(random));
         let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(20)) as i64);
@@ -89,9 +93,8 @@ fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn 
                 0 => few[0],
                 1 => *random.pick(&few),
                 2 => {
-                    // Sorted, unless the type ends.
-                    previous = previous.wrapping_add(random.below(step as usize + 1) as i64);
-                    if stored == ColumnType::Int32 { previous as i32 as i64 } else { previous }
+                    previous = previous.saturating_add(random.below(step as usize + 1) as i64).min(max);
+                    previous
                 }
                 _ => number(random),
             };
@@ -156,7 +159,7 @@ fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
 fn all_rows(columns: &[TestColumn], rows: usize) -> (String, Vec<Row>) {
     let names: Vec<&str> = columns.iter().map(|c| &c.name[..]).collect();
     let sql = format!("SELECT {0} FROM t GROUP BY {0}", names.join(", "));
-    let cell = |c: &TestColumn, row: usize| c.values[row].map(|v| Cell::Number(v as i128));
+    let cell = |c: &TestColumn, row: usize| c.values[row].map(|v| Cell::new(Value::new(v, c.ty)));
     (sql, (0..rows).map(|row| columns.iter().map(|c| cell(c, row)).collect()).collect())
 }
 

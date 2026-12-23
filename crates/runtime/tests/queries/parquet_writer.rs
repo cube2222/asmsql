@@ -8,7 +8,7 @@ use crate::{
     common::{Random, TestColumn},
     random_snappy::compress,
 };
-use runtime::ColumnType;
+use runtime::{ColumnType, Type};
 use std::{collections::HashMap, fmt::Write, ops::Range};
 
 pub struct RandomFile {
@@ -150,16 +150,34 @@ impl Writer<'_> {
         let stored = column.ty.stored();
         let repetition = if optional { OPTIONAL } else { REQUIRED };
         let mut element = Struct::new().i32(1, physical(stored)).i32(3, repetition).binary(4, column.name.as_bytes());
-        // Integers are signed unless the file says otherwise. If they are small, it can say that as well.
-        let bits = if stored == ColumnType::Int64 { 64u32 } else { *self.random.pick(&[8, 16, 32]) };
-        if self.chance(2) && column.values.iter().flatten().all(|v| *v >> (bits - 1) == *v >> 63) {
-            element = element.i32(6, 12 + bits.ilog2() as i64);
-            if self.chance(2) {
-                let integer = Struct::new().byte(1, bits as u8).bool(2, true);
-                element = element.i32(9, 7).structure(10, Struct::new().structure(10, integer));
+        // The older number for what the values mean, and the newer struct, which is a field of another one.
+        let meaning = match column.ty {
+            Type::Date => Some((6, 6, Struct::new())),
+            _ => self.integer(column),
+        };
+        if let Some((converted, logical, detail)) = meaning {
+            // The older one should always be there, and DuckDB ignores the other one without it.
+            let (has_converted, has_logical) = (!self.exotic || self.chance(2), self.chance(2));
+            if has_converted {
+                element = element.i32(6, converted);
+            }
+            if has_logical || !has_converted {
+                element = element.i32(9, 7).structure(10, Struct::new().structure(logical, detail));
             }
         }
         self.extended(element)
+    }
+
+    /// How a file can say that a column has integers. It can also not say anything, or that they are small.
+    fn integer(&mut self, column: &TestColumn) -> Option<(i64, i64, Struct)> {
+        let bits = if column.ty == Type::Int64 { 64u32 } else { *self.random.pick(&[8, 16, 32]) };
+        let unsigned = bits <= 16 && self.chance(2);
+        let (min, max) = if unsigned { (0, (1 << bits) - 1) } else { (i64::MIN >> (64 - bits), i64::MAX >> (64 - bits)) };
+        if self.chance(2) || !column.values.iter().flatten().all(|v| (min..=max).contains(v)) {
+            return None;
+        }
+        let converted = if unsigned { 8 } else { 12 } + bits.ilog2() as i64;
+        Some((converted, 10, Struct::new().byte(1, bits as u8).bool(2, !unsigned)))
     }
 
     fn other_field<'a>(&mut self, name: &str) -> Field<'a> {

@@ -223,8 +223,12 @@ pub type Offset2 = Number<0, 8190, 2>;
 pub type Offset4 = Number<0, 16380, 4>;
 pub type Offset8 = Number<0, 32760, 8>;
 pub type Offset16 = Number<0, 65520, 16>;
-/// The offset of a pair of 16-byte elements.
+/// The offset of a pair of elements.
 pub type PairOffset16 = Number<0, 1008, 16>;
+pub type PairOffset8 = Number<0, 504, 8>;
+pub type PairOffset4 = Number<0, 252, 4>;
+/// An offset that doesn't have to be a multiple of the size.
+pub type AnyOffset = Number<0, 255, 1>;
 /// Shifts by a constant. Left shifts start at 0 and right shifts at 1, except for `X`.
 pub type Shift64 = Number<0, 63, 1>;
 pub type Left32 = Number<0, 31, 1>;
@@ -250,6 +254,40 @@ impl<const MIN: u32, const MAX: u32, const STEP: u32> Operand for Number<MIN, MA
     }
     fn sample<R: Register>(from: &mut impl Sampler<R>) -> Option<u32> {
         Some(MIN + from.below((MAX - MIN) / STEP + 1) * STEP)
+    }
+}
+
+/// Some neighboring bits of a 64-bit number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl BitRange {
+    pub fn of(self, value: u64) -> u64 {
+        value << (64 - self.start - self.len) >> (64 - self.len)
+    }
+}
+
+impl Operand for BitRange {
+    type Field<R: Register> = BitRange;
+    type Value = BitRange;
+    fn bits(field: BitRange, _: &Layout) -> u32 {
+        field.start << 16 | (field.start + field.len - 1) << 10
+    }
+    fn show<R: Register>(field: BitRange) -> impl Display {
+        format!("#{}, #{}", field.start, field.len)
+    }
+    fn value<R: Register>(field: BitRange, _: &Cpu) -> BitRange {
+        field
+    }
+    fn replace<R: Register, S: Register>(field: BitRange, _: impl FnMut() -> S) -> BitRange {
+        field
+    }
+    fn sample<R: Register>(from: &mut impl Sampler<R>) -> Option<BitRange> {
+        let start = from.below(64);
+        Some(BitRange { start, len: 1 + from.below(64 - start) })
     }
 }
 

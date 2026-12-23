@@ -1,0 +1,345 @@
+//! Generates the kernels that decode columns, one for each combination of type, encoding and bit
+//! width.
+//!
+//! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
+
+use crate::ColumnType;
+use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
+use std::array::from_fn;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decoder {
+    /// Unpacks codes and looks them up. `extra` is the dictionary, an array of values.
+    Dictionary { ty: ColumnType, width: usize },
+    /// Unpacks differences and adds them up. `extra` is a [`DeltaState`].
+    Delta { ty: ColumnType, width: usize },
+    /// Moves values to the rows that aren't null, and writes 0 for the others. `extra` is a bitmap
+    /// of the rows that aren't null.
+    Expand { ty: ColumnType },
+}
+
+/// Takes the input, how many groups of 8 values to write (at least one), `extra`, and the output.
+/// May read up to [`DECODE_SLACK`] bytes after the input. Always returns 0.
+pub type DecodeFn = unsafe extern "C" fn(*const u8, usize, *mut u8, *mut u8) -> u64;
+
+pub const DECODE_SLACK: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeltaState {
+    /// The next value to write. A difference is added after writing.
+    pub next: i64,
+    /// What to add to each unpacked difference.
+    pub min_delta: i64,
+}
+
+impl Decoder {
+    pub const COUNT: usize = 2 * (MAX_CODE_WIDTH + 1 + 65 + 1);
+
+    /// A different number below `COUNT` for each decoder.
+    pub fn number(self) -> usize {
+        let (ty, kind) = match self {
+            Decoder::Dictionary { ty, width } => (ty, width),
+            Decoder::Delta { ty, width } => (ty, MAX_CODE_WIDTH + 1 + width),
+            Decoder::Expand { ty } => (ty, MAX_CODE_WIDTH + 1 + 65),
+        };
+        kind * 2 + (ty == ColumnType::Int64) as usize
+    }
+
+    pub fn generate(self) -> Function {
+        let mut f = Builder::new();
+        let (input, groups) = (f.parameter::<P>(), f.parameter::<X>());
+        let (extra, out) = (f.parameter::<P>(), f.parameter::<P>());
+        match self {
+            Decoder::Dictionary { ty, width } => {
+                assert!(width <= MAX_CODE_WIDTH);
+                repeat(&mut f, groups, |f| {
+                    dictionary(f, ty, width, input, extra, out);
+                    advance(f, input, width);
+                    advance(f, out, 8 * ty.width());
+                });
+            }
+            Decoder::Delta { ty, width } => {
+                assert!(width <= 8 * ty.width());
+                let (next, min_delta) = (f.ldr_x(extra, 0), f.ldr_x(extra, 8));
+                // The next value is in all lanes.
+                let next = match ty {
+                    ColumnType::Int32 => {
+                        let (next, min) = (f.dup_4s(next), f.dup_4s(min_delta));
+                        let (next, min) = (f.variable(next), f.variable(min));
+                        repeat(&mut f, groups, |f| {
+                            delta32(f, width, input, min, next, out);
+                            advance(f, input, width);
+                            advance(f, out, 32);
+                        });
+                        f.get(next).cast()
+                    }
+                    ColumnType::Int64 => {
+                        let (next, min) = (f.dup_2d(next), f.dup_2d(min_delta));
+                        let (next, min) = (f.variable(next), f.variable(min));
+                        repeat(&mut f, groups, |f| {
+                            delta64(f, width, input, min, next, out);
+                            advance(f, input, width);
+                            advance(f, out, 64);
+                        });
+                        f.get(next)
+                    }
+                };
+                let next = f.fmov_x_d(next.cast());
+                f.str_x(next, extra, 0);
+            }
+            Decoder::Expand { ty } => {
+                repeat(&mut f, groups, |f| {
+                    expand(f, ty, input, extra, out);
+                    advance(f, extra, 1);
+                    advance(f, out, 8 * ty.width());
+                });
+            }
+        }
+        let ok = f.mov_x_imm(0);
+        f.ret(ok);
+        f.finish()
+    }
+}
+
+/// Codes with more bits would need a dictionary of more than 16 million values.
+pub const MAX_CODE_WIDTH: usize = 24;
+
+fn repeat(f: &mut Builder, times: Var<X>, body: impl FnOnce(&mut Builder)) {
+    let start = f.place_here();
+    body(f);
+    let left = f.sub_x_imm(times, 1);
+    f.set(times, left);
+    f.branch_x_imm(times, Cond::Ne, 0, start);
+}
+
+fn advance(f: &mut Builder, pointer: Var<P>, by: usize) {
+    let next = f.add_p_imm(pointer, by);
+    f.set(pointer, next);
+}
+
+// ---- Bit-packed values ----
+
+/// Whether all 8 values fit in lanes that start at a whole byte.
+fn fits(width: usize, lane_bits: usize) -> bool {
+    (0..8).all(|i| i * width % 8 + width <= lane_bits)
+}
+
+/// The 8 values as 32-bit lanes.
+fn unpack32(f: &mut Builder, input: Var<P>, width: usize) -> [Val<S4>; 2] {
+    from_fn(|half| {
+        if width == 0 {
+            return f.constant([0; 4]);
+        }
+        // Four values always fit in 16 bytes, because they start at bit 0 or 4 of a byte.
+        let first = half * 4;
+        let load_at = first * width / 8;
+        let bytes: Val<B16> = f.ldur_q(input, load_at).cast();
+        if width == 32 {
+            return bytes.cast();
+        }
+        let bit = |lane: usize| (first + lane) * width - load_at * 8;
+        let lanes = if fits(width, 32) {
+            let table = f.constant(shuffle(4, bit));
+            let lanes: Val<S4> = f.tbl_16b(bytes, table).cast();
+            let shifts = f.constant::<S4>(from_fn(|i| ((bit(i) % 8) as u32).wrapping_neg()));
+            f.ushl_4s(lanes, shifts)
+        } else {
+            let [a, b] = from_fn(|pair| {
+                let bit = |lane: usize| bit(pair * 2 + lane);
+                let table = f.constant(shuffle(8, bit));
+                let lanes: Val<D2> = f.tbl_16b(bytes, table).cast();
+                let shifts = f.constant::<D2>(from_fn(|i| ((bit(i) % 8) as u64).wrapping_neg()));
+                f.ushl_2d(lanes, shifts)
+            });
+            f.uzp1_4s(a.cast(), b.cast())
+        };
+        let mask = f.constant([(1 << width) - 1; 4]);
+        f.and(lanes, mask)
+    })
+}
+
+/// A table that moves the bytes where each value starts into its lane. `bit` is where that is.
+fn shuffle(lane_bytes: usize, bit: impl Fn(usize) -> usize) -> [u8; 16] {
+    from_fn(|i| {
+        let byte = bit(i / lane_bytes) / 8 + i % lane_bytes;
+        // Numbers above 15 give 0. Those bytes are never part of a value.
+        if byte < 16 { byte as u8 } else { 0xff }
+    })
+}
+
+/// The 8 values as 64-bit lanes.
+fn unpack64(f: &mut Builder, input: Var<P>, width: usize) -> [Val<D2>; 4] {
+    if width <= 32 {
+        let [a, b] = unpack32(f, input, width);
+        return [f.uxtl_2d(a), f.uxtl2_2d(a), f.uxtl_2d(b), f.uxtl2_2d(b)];
+    }
+    from_fn(|pair| {
+        let first = pair * 2;
+        let load_at = first * width / 8;
+        if width == 64 {
+            return f.ldur_q(input, load_at).cast();
+        }
+        if !fits(width, 64) {
+            // Some values reach into a ninth byte.
+            let [a, b] = [first, first + 1].map(|i| unpack_scalar(f, input, width, i));
+            let low = f.fmov_d_x(a);
+            return f.ins_high(low.cast(), b);
+        }
+        let bit = |lane: usize| (first + lane) * width - load_at * 8;
+        let bytes = f.ldur_q(input, load_at);
+        let table = f.constant(shuffle(8, bit));
+        let lanes: Val<D2> = f.tbl_16b(bytes.cast(), table).cast();
+        let shifts = f.constant::<D2>(from_fn(|i| ((bit(i) % 8) as u64).wrapping_neg()));
+        let lanes = f.ushl_2d(lanes, shifts);
+        let mask = f.constant([(1 << width) - 1; 2]);
+        f.and(lanes, mask)
+    })
+}
+
+fn unpack_scalar(f: &mut Builder, input: Var<P>, width: usize, i: usize) -> Val<X> {
+    let (byte, bit) = (i * width / 8, i * width % 8);
+    let low = f.ldur_x(input, byte);
+    if bit + width <= 64 {
+        return f.ubfx_x(low, BitRange { start: bit as u32, len: width as u32 });
+    }
+    let high = f.ldrb(input, byte + 8);
+    let (low, high) = (f.lsr_x(low, bit), f.lsl_x(high, 64 - bit));
+    let value = f.orr_x(low, high);
+    f.ubfx_x(value, BitRange { start: 0, len: width as u32 })
+}
+
+// ---- The decoders ----
+
+/// There are no vector lookups in memory, so the codes are unpacked to general purpose registers.
+fn dictionary(f: &mut Builder, ty: ColumnType, width: usize, input: Var<P>, dictionary: Var<P>, out: Var<P>) {
+    let mut loaded = None;
+    let values: [Val<X>; 8] = from_fn(|i| {
+        let code = if width == 0 {
+            f.mov_x_imm(0)
+        } else {
+            // One load covers as many codes as possible.
+            let start = i * width;
+            let (word, at) = loaded.filter(|(_, at)| start + width <= at * 8 + 64).unwrap_or_else(|| {
+                let at = start / 8;
+                (f.ldur_x(input, at), at)
+            });
+            loaded = Some((word, at));
+            f.ubfx_x(word, BitRange { start: (start - at * 8) as u32, len: width as u32 })
+        };
+        match ty {
+            ColumnType::Int32 => f.ldr_w_at(dictionary, code),
+            ColumnType::Int64 => f.ldr_x_at(dictionary, code),
+        }
+    });
+    for (i, pair) in values.as_chunks::<2>().0.iter().enumerate() {
+        match ty {
+            ColumnType::Int32 => f.stp_w(pair[0], pair[1], out, i * 8),
+            ColumnType::Int64 => f.stp_x(pair[0], pair[1], out, i * 16),
+        }
+    }
+}
+
+fn delta32(f: &mut Builder, width: usize, input: Var<P>, min: Var<S4>, next: Var<S4>, out: Var<P>) {
+    let zero = f.constant::<B16>([0; 16]);
+    let values = unpack32(f, input, width).map(|packed| {
+        let d = f.add_4s(packed, min);
+        // Each lane becomes the sum of itself and the ones before it.
+        let one = f.ext_16b(zero, d.cast(), 12);
+        let d = f.add_4s(d, one.cast());
+        let two = f.ext_16b(zero, d.cast(), 8);
+        let d = f.add_4s(d, two.cast());
+        // Values are written before their difference is added, so these are off by one lane.
+        let before = f.ext_16b(zero, d.cast(), 12);
+        let values = f.add_4s(next, before.cast());
+        let all = f.dup_lane_4s(d, 3);
+        let after = f.add_4s(next, all);
+        f.set(next, after);
+        values
+    });
+    f.stp_q(values[0], values[1], out, 0);
+}
+
+fn delta64(f: &mut Builder, width: usize, input: Var<P>, min: Var<D2>, next: Var<D2>, out: Var<P>) {
+    let zero = f.constant::<B16>([0; 16]);
+    let values = unpack64(f, input, width).map(|packed| {
+        let d = f.add_2d(packed, min);
+        let before = f.ext_16b(zero, d.cast(), 8);
+        let values = f.add_2d(next, before.cast());
+        let d = f.add_2d(d, before.cast());
+        let all = f.dup_lane_2d(d, 1);
+        let after = f.add_2d(next, all);
+        f.set(next, after);
+        values
+    });
+    f.stp_q(values[0], values[1], out, 0);
+    f.stp_q(values[2], values[3], out, 32);
+}
+
+/// For each mask of lanes, the table that moves the next values to those lanes.
+const fn expansions<const MASKS: usize>(lane_bytes: usize) -> [[u8; 16]; MASKS] {
+    let mut tables = [[0xff; 16]; MASKS];
+    let mut mask = 0;
+    while mask < MASKS {
+        let (mut lane, mut from) = (0, 0);
+        while lane < 16 / lane_bytes {
+            if mask >> lane & 1 == 1 {
+                let mut i = 0;
+                while i < lane_bytes {
+                    tables[mask][lane * lane_bytes + i] = (from * lane_bytes + i) as u8;
+                    i += 1;
+                }
+                from += 1;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    tables
+}
+
+static EXPAND_32: [[u8; 16]; 16] = expansions(4);
+static EXPAND_64: [[u8; 16]; 4] = expansions(8);
+static COUNT_ONES: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as u8).count_ones() as u8;
+        i += 1;
+    }
+    table
+};
+
+fn expand(f: &mut Builder, ty: ColumnType, input: Var<P>, valid: Var<P>, out: Var<P>) {
+    let (table, lanes) = match ty {
+        ColumnType::Int32 => (EXPAND_32.as_ptr() as u64, 4),
+        ColumnType::Int64 => (EXPAND_64.as_ptr() as u64, 2),
+    };
+    let table = f.constant::<P>(table);
+    let count_ones = f.constant::<P>(COUNT_ONES.as_ptr() as u64);
+    let size = ty.width().ilog2() as usize;
+
+    let rows = f.ldrb(valid, 0);
+    let vectors: Vec<_> = (0..8 / lanes)
+        .map(|v| {
+            let first = v * lanes;
+            let bytes = if v == 0 {
+                f.ldr_q(input, 0)
+            } else {
+                let before = f.ubfx_x(rows, BitRange { start: 0, len: first as u32 });
+                let count = f.ldrb_at(count_ones, before);
+                let from = f.add_p_scaled(input, count, size);
+                f.ldr_q(from, 0)
+            };
+            let mask = f.ubfx_x(rows, BitRange { start: first as u32, len: lanes as u32 });
+            let table = f.ldr_q_at(table, mask);
+            f.tbl_16b(bytes.cast(), table.cast())
+        })
+        .collect();
+    for (i, pair) in vectors.as_chunks::<2>().0.iter().enumerate() {
+        f.stp_q(pair[0], pair[1], out, i * 32);
+    }
+    let count = f.ldrb_at(count_ones, rows);
+    let next = f.add_p_scaled(input, count, size);
+    f.set(input, next);
+}

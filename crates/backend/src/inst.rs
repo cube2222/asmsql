@@ -195,6 +195,9 @@ instructions! { cpu;
         "lsl x{d}, x{n}, #{by}" [0xd3400000 | ((64 - by) % 64) << 16 | (63 - by) << 10 | n << 5 | d] { n << by }
     lsr_x(n: X, by: Shift64) -> (d: X) "lsr x{d}, x{n}, #{by}" [0xd340fc00 | by << 16 | n << 5 | d] { n >> by }
 
+    /// The given bits, moved to the bottom.
+    ubfx_x(n: X, bits: BitRange) -> (d: X) "ubfx x{d}, x{n}, {bits}" [0xd3400000 | bits | n << 5 | d] { bits.of(n) }
+
     /// Picks `yes` if the comparison holds, else `no`.
     select_x(a: X, cond: Cond, b: X, yes: X, no: X) -> (d: X)
         "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
@@ -222,6 +225,9 @@ instructions! { cpu;
 
     add_p(p: P, i: Index) -> (d: P) "add x{d}, x{p}, x{i}" [0x8b000000 | i << 16 | p << 5 | d] { p.wrapping_add(i) }
     add_p_imm(p: P, imm: U12) -> (d: P) "add x{d}, x{p}, #{imm}" [0x91000000 | imm << 10 | p << 5 | d] { p + imm }
+    /// Adds an index that counts elements of 1, 2, 4, 8 or 16 bytes.
+    add_p_scaled(p: P, i: Index, by: Lane<4>) -> (d: P)
+        "add x{d}, x{p}, x{i}, lsl #{by}" [0x8b000000 | i << 16 | by << 10 | p << 5 | d] { p.wrapping_add(i << by) }
     ldr_p(p: P, off: Offset8) -> (d: P) "ldr x{d}, [x{p}, #{off}]" [0xf9400000 | off << 10 | p << 5 | d] { cpu.load(p + off) }
 
     // ---- Loads and stores ----
@@ -230,11 +236,30 @@ instructions! { cpu;
     str_x(t: X, p: P, off: Offset8) -> () "str x{t}, [x{p}, #{off}]" [0xf9000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
     ldr_x_at(p: P, i: Index) -> (t: X)
         "ldr x{t}, [x{p}, x{i}, lsl #3]" [0xf8607800 | i << 16 | p << 5 | t] { cpu.load(p + i * 8) }
+    /// Loads 64 bits from any offset below 256.
+    ldur_x(p: P, off: AnyOffset) -> (t: X) "ldur x{t}, [x{p}, #{off}]" [0xf8400000 | off << 12 | p << 5 | t] { cpu.load(p + off) }
+    ldrb(p: P, off: Offset1) -> (t: X)
+        "ldrb w{t}, [x{p}, #{off}]" [0x39400000 | off << 10 | p << 5 | t] { cpu.load::<u8>(p + off) as u64 }
+    ldrb_at(p: P, i: Index) -> (t: X)
+        "ldrb w{t}, [x{p}, x{i}]" [0x38606800 | i << 16 | p << 5 | t] { cpu.load::<u8>(p + i) as u64 }
+    /// Loads 32 bits without extending the sign.
+    ldr_w_at(p: P, i: Index) -> (t: X)
+        "ldr w{t}, [x{p}, x{i}, lsl #2]" [0xb8607800 | i << 16 | p << 5 | t] { cpu.load::<u32>(p + i * 4) as u64 }
     /// Loads 32 bits and extends the sign.
     ldrsw_at(p: P, i: Index) -> (t: X)
         "ldrsw x{t}, [x{p}, x{i}, lsl #2]" [0xb8a07800 | i << 16 | p << 5 | t] { cpu.load::<i32>(p + i * 4) as u64 }
 
+    stp_x(t: X, u: X, p: P, off: PairOffset8) -> ()
+        "stp x{t}, x{u}, [x{p}, #{off}]" [0xa9000000 | off << 15 | u << 10 | p << 5 | t] { cpu.store(p + off, [t, u]) }
+    /// Stores the low 32 bits of both.
+    stp_w(t: X, u: X, p: P, off: PairOffset4) -> ()
+        "stp w{t}, w{u}, [x{p}, #{off}]" [0x29000000 | off << 15 | u << 10 | p << 5 | t] { cpu.store(p + off, [t as u32, u as u32]) }
+
     ldr_q(p: P, off: Offset16) -> (t: Q) "ldr q{t}, [x{p}, #{off}]" [0x3dc00000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
+    /// Loads from any offset below 256.
+    ldur_q(p: P, off: AnyOffset) -> (t: Q) "ldur q{t}, [x{p}, #{off}]" [0x3cc00000 | off << 12 | p << 5 | t] { cpu.load(p + off) }
+    ldr_q_at(p: P, i: Index) -> (t: Q)
+        "ldr q{t}, [x{p}, x{i}, lsl #4]" [0x3ce07800 | i << 16 | p << 5 | t] { cpu.load(p + i * 16) }
     str_q(t: Q, p: P, off: Offset16) -> () "str q{t}, [x{p}, #{off}]" [0x3d800000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
     ldp_q(p: P, off: PairOffset16) -> (t: Q, u: Q)
         "ldp q{t}, q{u}, [x{p}, #{off}]" [0xad400000 | off << 15 | u << 10 | p << 5 | t] { (cpu.load(p + off), cpu.load(p + off + 16)) }
@@ -253,6 +278,12 @@ instructions! { cpu;
     fmov_d_x(n: X) -> (d: D) "fmov d{d}, x{n}" [0x9e670000 | n << 5 | d] { n }
     dup_4s(n: X) -> (d: S4) "dup v{d}.4s, w{n}" [0x4e040c00 | n << 5 | d] { [n as u32; 4] }
     dup_2d(n: X) -> (d: D2) "dup v{d}.2d, x{n}" [0x4e080c00 | n << 5 | d] { [n; 2] }
+    dup_lane_4s(n: S4, lane: Lane<3>) -> (d: S4)
+        "dup v{d}.4s, v{n}.s[{lane}]" [0x4e040400 | lane << 19 | n << 5 | d] { [n[lane as usize]; 4] }
+    dup_lane_2d(n: D2, lane: Lane<1>) -> (d: D2)
+        "dup v{d}.2d, v{n}.d[{lane}]" [0x4e080400 | lane << 20 | n << 5 | d] { [n[lane as usize]; 2] }
+    /// Replaces the high lane.
+    ins_high(a: D2, n: X) -> (d: D2 = a) "mov v{d}.d[1], x{n}" [0x4e181c00 | n << 5 | d] { [a[0], n] }
 
     // ---- Vector arithmetic ----
 
@@ -319,6 +350,12 @@ instructions! { cpu;
     sxtl_2d(n: S4) -> (d: D2) "sxtl v{d}.2d, v{n}.2s" [0x0f20a400 | n << 5 | d] { from_fn(|i| n[i] as i32 as u64) }
     /// The high two lanes, with their sign extended.
     sxtl2_2d(n: S4) -> (d: D2) "sxtl2 v{d}.2d, v{n}.4s" [0x4f20a400 | n << 5 | d] { from_fn(|i| n[i + 2] as i32 as u64) }
+    uxtl_2d(n: S4) -> (d: D2) "uxtl v{d}.2d, v{n}.2s" [0x2f20a400 | n << 5 | d] { from_fn(|i| n[i] as u64) }
+    uxtl2_2d(n: S4) -> (d: D2) "uxtl2 v{d}.2d, v{n}.4s" [0x6f20a400 | n << 5 | d] { from_fn(|i| n[i + 2] as u64) }
+    /// 16 bytes from the middle of `n` followed by `m`, starting at byte `at`.
+    ext_16b(n: B16, m: B16, at: Lane<15>) -> (d: B16)
+        "ext v{d}.16b, v{n}.16b, v{m}.16b, #{at}" [0x6e000000 | m << 16 | at << 11 | n << 5 | d]
+        { from_fn(|i| *n.iter().chain(&m).nth(at as usize + i).unwrap()) }
     /// Picks bytes of `n` by number. Numbers above 15 give 0.
     tbl_16b(n: B16, at: B16) -> (d: B16)
         "tbl v{d}.16b, {{v{n}.16b}}, v{at}.16b" [0x4e000000 | at << 16 | n << 5 | d] { at.map(|at| *n.get(at as usize).unwrap_or(&0)) }

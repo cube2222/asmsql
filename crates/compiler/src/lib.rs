@@ -4,12 +4,14 @@
 //! SQL → front end → Plan → pipeline builder → Pipeline (loops, as plain data) → code generator → Function
 //! ```
 
+mod decode;
 mod front_end;
 mod generate;
 mod interpret;
 mod pipeline;
 mod plan;
 
+pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH};
 pub use front_end::parse;
 pub use generate::{ColumnBatch, PipelineFn, ROWS_PER_STEP};
 pub use pipeline::{Output, Pipeline, PipelineColumn, Step, Value};

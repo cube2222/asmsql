@@ -51,7 +51,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 ## JSON and CSV
 
 - Column names and types come from a sample of the first rows while planning, 1,000 by default.
-- The parser is generated for these types, and may rely on them. If a later value doesn't fit, the result can be anything, as long as it's safe: no crash, and no access to memory that isn't ours. Fields that aren't in the sample don't exist.
+- The parser is generated for these types, and may rely on them. If a later value doesn't fit, the query may fail or even crash with a good error message, or return anything for that value. It must never access memory that isn't ours. Fields that aren't in the sample don't exist.
 
 ## Benchmarks and correctness
 

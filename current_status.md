@@ -102,7 +102,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **Generated code does the parsing,** as [idea.md](idea.md) asks for, and only converts fields that a query uses.
 - **One large file is split between all threads.** In OctoSQL, splitting lines ran on a single core.
-- **Column names and types come from a sample,** such as the first 1,000 rows, and the number can be changed. This happens while planning, because generated code depends on them. (Kuba, 2026-12-24) The parser is generated for these types, so for later values that don't fit, [anything goes that's safe](research/20261223-file-formats.md#column-types).
+- **Column names and types come from a sample,** such as the first 1,000 rows, and the number can be changed. This happens while planning, because generated code depends on them. (Kuba, 2026-12-24) The parser is generated for these types, so for later values that don't fit, [a good error message or any safe result is fine](research/20261223-file-formats.md#column-types).
 
 **Goals:** the same queries as on Parquet give the same results. In DuckDB, about 95% of the time of a simple query goes to [reading such files](research/20261223-file-formats.md#json-and-csv), so that's what has to be faster.
 

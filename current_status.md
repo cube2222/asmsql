@@ -27,13 +27,13 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**In progress since 2026-12-23: the third slice, and S3 next to it.** Several agents work on them at once, which Kuba gave the go-ahead for. Steps 2 to 4 have to wait, because they change the same files and build on each other. [How we work in parallel](#working-in-parallel) has the rules.
+**In progress since 2026-12-23: the third slice, and S3 next to it.** Several agents work on them at once, which Kuba gave the go-ahead for. Of the third slice, only expressions are missing. Steps 2 to 4 have to wait, because they change the same files and build on each other. [How we work in parallel](#working-in-parallel) has the rules.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
 | | ClickBench (43) | TPC-H (22) |
 |---|---|---|
-| Today | 2 | 0 |
+| Today | 5 | 0 |
 | After the third slice | 13 | 1 |
 | After strings and floats | 30 | 2 |
 | After joins | 30 | 6 |
@@ -59,7 +59,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | **Base** (done) | Types, typed expressions in the plan, sorting and limits in the plan, results that aren't only integers. Also `HAVING` without `GROUP BY`, which came for free |
 | **Parquet** (done) | The [random writer for tests](#random-parquet-files), then dates and decimals from both writers |
 | **Expressions** | Arithmetic, `AND`, `OR`, `IN` and so on, `min`, `max` and `avg`, casts, and more than 94 sums |
-| **Rows** | `ORDER BY`, `LIMIT`, `OFFSET`, and queries without aggregates |
+| **Rows** (done) | [`ORDER BY`, `LIMIT`, `OFFSET`](#sorting-and-limits), and queries without aggregates |
 
 **Design:**
 
@@ -67,9 +67,19 @@ This is about how many benchmark queries can run after each step, from a rough c
 - **Arithmetic means `+`, `-`, `*` and negation.** `5 / 2` will be [2.5](research/20261223-sql-semantics.md), so division comes with [floats](#floats).
 - **A plan is a chain:** scan → filter → aggregate → filter → sort → limit → project. Each part has typed expressions over the columns of the one before.
 - **One pipeline makes the results.** Queries without groups go through the same code as a single group. So `avg`, `HAVING` and expressions over aggregates only exist once.
-- **Sort keys become plain unsigned numbers** that are compared from left to right, whatever their type, direction, and where nulls go. So the code that sorts doesn't know about any of that.
+- **Rows that are sorted become large unsigned numbers,** first the bits of the keys and then those of the other columns. So the code that sorts doesn't know about types, directions, or where nulls go.
 - **With `ORDER BY` and `LIMIT`,** every thread keeps a small buffer of its best rows, and generated code drops rows that can't make it anymore. Without a limit, all rows are sorted by several threads.
 - **With only `LIMIT`,** threads claim rows from a shared counter once per batch. When it's used up, nothing more is read. This isn't an error, unlike cancelling a query.
+
+#### Sorting and limits
+
+How it works, and all measurements, are in the [sorting results](research/20261223-sorting-results.md). So far, they're only from Graviton5.
+
+- **Sorting all rows is 2.7 to 12x faster** than the better of DuckDB and DataFusion, on all 22 queries of the benchmark.
+- **The goal isn't met for the first few rows of a file.** DataFusion is faster on 4 of 12 such queries, for example with 1 instead of 4.5 ms if the file is sorted already. It skips row groups that can't have better rows, and only reads the other columns where it has to. Both are [loose ideas](research/20261223-operators-architecture.md#sort-and-top-n) for us so far.
+- **`LIMIT` stops the work below it.** `LIMIT 10` reads 1 of 98 row groups, and with a filter and three threads at most 3.
+- **Whether a query fails never depends on which thread is faster.** The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) are in the results.
+- **There's one memory limit for a query,** which covers groups, rows that are sorted, and the result. It's half of the machine's memory by default, and `sqlasm --query-memory` changes it.
 
 #### Random Parquet files
 
@@ -190,6 +200,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | The engine | `crates/`, with its [files](#project-layout) and [architecture](#architecture) below |
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
+| The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |
 | Measurements of the prototype | [prototype results](research/20261223-prototype-results.md) |
@@ -224,27 +235,33 @@ crates/compiler/            SQL → functions for the backend
   src/build/steps.rs            the steps of a loop, from expressions
   src/build/states.rs           what is kept for each group, and how it's laid out in memory
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups
-  src/build/output.rs           the pipeline from complete groups to rows of the result, for both
+  src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
+  src/build/order.rs            how rows are packed into numbers for sorting
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
   src/generate/batch.rs         loops over batches, with SIMD
   src/generate/rows.rs          loops over single rows and groups, including hash table lookups
+  src/generate/pack.rs          the steps of both that pack rows for sorting, and unpack them
   src/hash.rs                 the hash function that both of these have to match
   src/decode.rs, snappy.rs    generate the kernels for Parquet encodings and for Snappy
-  tests/                      random pipelines, encoded data and Snappy pages, compared with simple versions
+  src/sort.rs                 generates the kernels for sorting
+  tests/                      random pipelines, encoded data, Snappy pages and rows to sort, compared with simple versions
 
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches
   src/memory.rs               tables in memory
   src/storage.rs              where bytes come from. Uses cached files in place
-  src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling
+  src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling, stopping early
   src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
   src/kernels.rs              compiles kernels, and keeps the shared ones
-  src/sink.rs                 what a scan passes its batches to: either of the next two. Also runs the code of pipelines
-  src/totals.rs               queries without groups
+  src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
+  src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
+  src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
+  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part
+  src/limit.rs                the memory limit of a query
   src/result.rs               the rows of a result, and their values with types
   src/allocator.rs            settings for Linux's memory allocator, for programs to call when they start
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
@@ -347,7 +364,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 
 ### Known limits
 
-- **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it.
+- **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
 - **At most 94 sums without `GROUP BY`.** With more, the compiler panics, because their registers don't fit into the stack frame. One ClickBench query has 90.
 - **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, and columns that use the encodings `DELTA_BYTE_ARRAY` or `BYTE_STREAM_SPLIT`. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
@@ -456,7 +473,7 @@ Kuba agreed to all of these:
 - **Several key columns from the start.** It's more work, but the layout and the comparisons then depend on the query, which is where generated code should help.
 - **`HAVING` is included,** mainly for the benchmarks. Without it, they'd measure how fast each engine prints millions of groups.
 - **Every group's sum has to fit in 64 bits, or the query fails,** even if `HAVING` would remove that group. This way, `HAVING` is a normal filter over finished values.
-- **Groups have to fit in memory.** They may take half of the machine's memory by default, and a query that needs more fails with an error. `sqlasm --group-memory` changes the limit.
+- **Groups have to fit in memory.** They may take half of the machine's memory by default, and a query that needs more fails with an error. The third slice extended this [limit](#sorting-and-limits) to sorting and results.
 - **Sums per group stay exact,** which takes 128 bits per sum, and so more memory traffic. Where the statistics prove that a sum can't overflow, the code uses 64 bits. In the same way, the number of rows can prove that 32 bits are enough for a count.
 - **Tables in memory get statistics too:** the smallest and largest value of each column, computed when the table is created. Without them, sums over these tables would always take 128 bits.
 - **`ORDER BY` with `LIMIT` waits for a third slice,** although most ClickBench queries with `GROUP BY` need it.

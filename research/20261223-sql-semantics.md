@@ -24,6 +24,12 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 | Type of a decimal divided by a decimal | 64-bit float | Decimal with six digits after the point | 64-bit float |
 | `5 // 2` | 2 | Not supported | 2 |
 | `1 // 0` | Error | Not supported | Error |
+| Name of both an alias and a column, in an `ORDER BY` expression such as `x + 1` | Column | Alias | Alias |
+| The same in `HAVING` | Alias | Column | Column |
+| Sorting `-0.0` and `0.0` | Equal | `-0.0` first | Equal |
+| `ORDER BY -1` | Error | Ignored | Error |
+| `LIMIT 1.7`, `LIMIT '1'` | Works | Error | Error |
+| `ORDER BY ALL`, results with two columns of the same name | Works | Error | Works |
 
 Why we chose what we did, where it isn't obvious:
 
@@ -39,6 +45,8 @@ Why we chose what we did, where it isn't obvious:
   - Together with a float column, the constant becomes a float.
   - Sums are the same in any order, so they can be split between SIMD lanes and threads. Float sums can't without changing the result slightly.
   - Multiplying large 64-bit integers is slower, because NEON has no instruction for it, and overflow has to be checked if statistics don't rule it out.
+- **Aliases in `ORDER BY` and `HAVING`.** If the name is all there is, both engines sort by the alias, so it shouldn't mean something else in `ORDER BY x + 1`. `HAVING` runs before there's a result, like `GROUP BY`, where both engines pick the column. (Claude)
+- **`ORDER BY -1`** is probably a mistake, as there's no such position. (Claude)
 - **Casting numbers to dates** and **unlabelled text** are there because real files need them, and Kuba agreed to both.
 
 ## They agree
@@ -52,7 +60,8 @@ So we do the same:
 - Comparing a date with a string converts the string.
 - Adding two `DECIMAL(15, 2)` returns `DECIMAL(16, 2)`.
 - Converting 1.25 to one digit after the point rounds away from zero, to 1.3, and -1.25 to -1.3.
-- `GROUP BY` can use an alias from the `SELECT`, and `ORDER BY` a position.
+- `GROUP BY` and `ORDER BY` can use an alias from the `SELECT`, or the position of a column.
+- `LIMIT NULL` means no limit.
 - `NaN` comes after all other floats when sorting.
 - `1 / 0` with 64-bit floats is infinity, and `0 / 0` is `NaN`.
 - **A sum of floats can change between runs,** because threads add up the values in a different order. We summed 5M values from a Parquet file with many row groups 8 times. DuckDB returned 8 different results, which differed from the 15th digit on. DataFusion returned the same result 7 times and another one once. Kuba is fine with this for our engine too.

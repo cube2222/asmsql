@@ -46,7 +46,7 @@ loop over batch                        loop over buffered rows
 
 The second loop takes about 20 instructions per row, if the group is in its own slot.
 
-Source: `crates/compiler/src/build.rs`, `crates/runtime/src/groups.rs`
+Source: `crates/compiler/src/build/groups.rs` and `states.rs`, `crates/runtime/src/groups.rs`
 
 ## Against DuckDB and DataFusion
 

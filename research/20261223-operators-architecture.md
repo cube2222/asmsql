@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, simple filters, and sums and counts, with or without groups. See the results of the [first slice](20261223-first-slice-results.md) and of [grouping](20261223-grouping-results.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, simple filters, sums and counts with or without groups, sorting, and limits. See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), and of [sorting](20261223-sorting-results.md).
 
 **How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 
@@ -236,17 +236,25 @@ A finished build could also publish a runtime predicate to the probe-side scan.
 
 ## Sort and top-N
 
-**Loose ideas.** `ORDER BY x LIMIT n` keeps the best n rows per thread. The scan can't simply stop, but the shared nth-best value becomes a runtime predicate that tightens over time and can skip whole row groups using min/max statistics. Payload columns are fetched only for the final rows.
+**Plan, built.** Rows are packed into large numbers, so that sorting only compares numbers. For all rows, a sample splits them into parts, which are sorted on their own. `ORDER BY x LIMIT n` keeps the best n rows per thread, and generated code skips rows that can't be among them anymore. How that works in detail is in the [sorting results](20261223-sorting-results.md).
 
-This doesn't help when ordering by an aggregate such as `COUNT(*)`, because its value isn't known until the scan is done. A full sort hasn't been discussed yet.
+**Loose ideas,** for `ORDER BY` with `LIMIT`. DataFusion does both, and is faster than us [where they matter](20261223-sorting-results.md#the-best-rows-and-limits):
+
+- **Skip row groups.** The shared nth-best value becomes a [runtime predicate](#scan-predicates-that-change-at-runtime) that tightens over time, and is compared with min/max statistics. For a file that's sorted already, DataFusion needs 1 ms and we need 4.5.
+- **Only read the other columns where a row was good enough.** With 8 columns in the result, this could take a query from 14.8 to at best 3.3 ms, which is what it takes with only the key.
+
+Neither helps when ordering by an aggregate such as `COUNT(*)`, because its value isn't known until the scan is done.
 
 ## LIMIT
 
 Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 
-**Loose ideas.** Stopping early uses the general [cancel signal](20261223-execution-and-io.md#plan), which is planned. The rest is open. Each `LIMIT` has a shared row counter and a "done" flag. Workers claim output rows from the counter once per batch, after filtering, and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is cancelled.
+**Plan, built.** A `LIMIT` has a shared row counter and a "done" flag, next to the general [cancel signal](20261223-execution-and-io.md#plan). Workers add their rows to the counter once per batch, after filtering, and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is dropped.
 
-- **Start small.** `LIMIT 10` shouldn't fetch ten row groups from S3, so morsel size and prefetching ramp up.
+It also starts small. Without a filter, the footers say how many row groups are needed, and with one, reading starts with one row group per thread. ([Results](20261223-sorting-results.md#only-limit))
+
+**Loose ideas.** For parts of SQL that we don't have yet, or haven't optimized:
+
 - **Scope.** Only pipelines feeding that `LIMIT` stop. A hash join still has to finish its build side before probing.
 - **Grouping without ordering.** For `GROUP BY k LIMIT n`, once all workers agree on n groups, rows of other groups can be dropped. The scan must still finish.
 - **Laterals.** State is per outer row and has to be reset.
@@ -267,4 +275,3 @@ Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 - How do we split a large single-page row group between threads?
 - At what table size does prefetching pay off with all cores busy, and for join probes?
 - Does the ticket design beat adaptive pre-aggregation, for example when groups don't fit in a small table but still repeat a lot?
-- What happens when aggregation or join state doesn't fit in memory?

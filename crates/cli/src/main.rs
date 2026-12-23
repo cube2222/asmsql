@@ -13,7 +13,8 @@ use std::{
 
 const USAGE: &str = "usage: sqlasm [--timing] [--query-memory <megabytes>] <query>
 
-Tables are paths of Parquet files, such as 'hits.parquet' or 'hits_*.parquet'.
+Tables are paths of Parquet files, such as 'hits.parquet', 'hits_*.parquet' or
+'s3://bucket/hits/*.parquet'. For S3, it uses the same settings as AWS's own tools.
 Groups, sorting and the result may take half of the machine's memory, unless there's another limit.";
 
 fn main() -> ExitCode {

@@ -1,7 +1,8 @@
 //! Reads from a fake storage that is slow and answers out of order, like a remote one would.
 
 use crate::common::*;
-use runtime::{BoxFuture, Cancel, Engine, Error, Options, QueryResult, Storage};
+use futures_util::future::try_join_all;
+use runtime::{BoxFuture, Cancel, End, Engine, Error, Options, QueryResult, Storage};
 use std::{
     io,
     ops::Range,
@@ -57,12 +58,19 @@ impl Storage for Shared {
         "slow".into()
     }
 
-    fn size(&self) -> BoxFuture<io::Result<u64>> {
-        let size = self.0.bytes.len() as u64;
-        Box::pin(async move { Ok(size) })
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        let size = self.0.bytes.len();
+        let read = self.read_one((size - len) as u64..size as u64, vec![0; len]);
+        Box::pin(async move { Ok(End { size: size as u64, bytes: read.await? }) })
     }
 
-    fn read(&self, range: Range<u64>, mut buffer: Vec<u8>) -> BoxFuture<io::Result<Vec<u8>>> {
+    fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        Box::pin(try_join_all(ranges.into_iter().map(|(range, buffer)| self.read_one(range, buffer))))
+    }
+}
+
+impl Shared {
+    fn read_one(&self, range: Range<u64>, mut buffer: Vec<u8>) -> BoxFuture<io::Result<Vec<u8>>> {
         let file = self.0.clone();
         let number = file.started.fetch_add(1, SeqCst);
         let len = (range.end - range.start) as usize;

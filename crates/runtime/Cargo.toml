@@ -6,11 +6,23 @@ edition.workspace = true
 [dependencies]
 backend = { path = "../backend" }
 compiler = { path = "../compiler" }
+aws-lc-rs = "1.18.1"
+bytes = "1.12.2"
 crossbeam-channel = "0.5.17"
+futures-util = "0.3.34"
 glob = "0.3.4"
+http = "1.6.0"
+httparse = "1.10.1"
 libc = "0.2.192"
+percent-encoding = "2.3.2"
+quick-xml = { version = "0.42.0", features = ["serialize"] }
+reqsign-aws-v4 = "4.0.0"
+reqsign-core = "4.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util", "fs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+webpki-roots = "1.0.7"
 
 [dev-dependencies]
 snap = "1.1.2"

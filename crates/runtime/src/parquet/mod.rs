@@ -10,13 +10,21 @@ use crate::{
     Column, Error, Result, Schema, Type,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
-    storage::{LocalFile, Storage},
+    storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER},
 };
 use column::ColumnReader;
 use compiler::{Condition, PipelineColumn, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
+use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
 
 pub use column::Buffers;
 
@@ -25,6 +33,8 @@ pub struct ParquetTable {
     files: Vec<ParquetFile>,
     columns: Vec<TableColumn>,
     unsupported: Vec<UnsupportedColumn>,
+    /// The size of all files that are kept in memory.
+    in_memory: usize,
 }
 
 struct TableColumn {
@@ -54,27 +64,49 @@ pub struct Morsel {
 }
 
 impl ParquetFile {
-    async fn open(storage: Arc<dyn Storage>) -> Result<Self> {
+    /// Reads the footer. If that takes the whole file, it's kept in memory, as long as there's some left.
+    async fn open(mut storage: Arc<dyn Storage>, memory: Arc<AtomicUsize>) -> Result<Self> {
         let error = |source| Error::Io { name: storage.name(), source };
-        let size = storage.size().await.map_err(error)?;
-        let last = async |n: usize| {
-            let start = size.saturating_sub(n as u64);
-            storage.read(start..size, vec![0; (size - start) as usize]).await.map_err(error)
-        };
-        let footer_len = footer_len(&last(TAIL).await?)?;
-        let footer = last(footer_len + TAIL).await?;
-        Ok(ParquetFile { metadata: Metadata::parse(&footer[..footer_len]), storage })
+        let first = storage.first_read().max(TAIL);
+        let keep = memory.try_update(Relaxed, Relaxed, |left| left.checked_sub(first)).is_ok();
+        let first = if keep { first } else { first.min(USUAL_FOOTER) };
+        let mut end = storage.read_end(first).await.map_err(error)?;
+        let footer_len = footer_len(&end.bytes[end.bytes.len().saturating_sub(TAIL)..])?;
+        if end.bytes.len() < footer_len + TAIL {
+            end = storage.read_end(footer_len + TAIL).await.map_err(error)?;
+        }
+        let End { size, bytes } = end;
+        let metadata = Metadata::parse(&bytes[bytes.len() - footer_len - TAIL..bytes.len() - TAIL]);
+        if keep && bytes.len() as u64 == size {
+            storage = Arc::new(InMemory::new(storage.name(), bytes, PADDING));
+        } else if keep {
+            memory.fetch_add(first, Relaxed);
+        }
+        Ok(ParquetFile { metadata, storage })
     }
 }
 
 impl ParquetTable {
-    pub(crate) async fn open(files: Vec<Arc<dyn Storage>>) -> Result<Self> {
-        assert!(!files.is_empty(), "a table needs at least one file");
-        let opening: Vec<_> = files.into_iter().map(|f| tokio::spawn(ParquetFile::open(f))).collect();
-        let mut files = vec![];
-        for file in opening {
-            files.push(file.await.expect("opening doesn't panic")?);
+    /// Opens files while others are still being searched for. Small files may take the given number of
+    /// bytes in memory.
+    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, memory: usize) -> Result<Self> {
+        let left = Arc::new(AtomicUsize::new(memory));
+        // Dropping this stops opening the others, if one fails.
+        let mut opening = JoinSet::new();
+        let mut files: Vec<ParquetFile> = vec![];
+        while let Some(file) = found.recv().await {
+            opening.spawn(ParquetFile::open(file, left.clone()));
+            while let Some(file) = opening.try_join_next() {
+                files.push(file.expect("opening doesn't panic")?);
+            }
         }
+        while let Some(file) = opening.join_next().await {
+            files.push(file.expect("opening doesn't panic")?);
+        }
+        if files.is_empty() {
+            return Err(Error::NoFiles);
+        }
+        files.sort_by_cached_key(|file| file.storage.name());
         let (mut columns, mut unsupported) = (vec![], vec![]);
         for column in &files[0].metadata.columns {
             let in_file = |file: &ParquetFile| {
@@ -88,7 +120,12 @@ impl ParquetTable {
                 (Err(reason), _) => unsupported.push(UnsupportedColumn { name, reason: reason.into() }),
             }
         }
-        Ok(ParquetTable { files, columns, unsupported })
+        Ok(ParquetTable { files, columns, unsupported, in_memory: memory - left.load(Relaxed) })
+    }
+
+    /// How much memory the table takes while nothing is read from it.
+    pub(crate) fn in_memory(&self) -> usize {
+        self.in_memory
     }
 
     pub fn schema(&self) -> Schema {

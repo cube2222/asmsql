@@ -7,10 +7,10 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, storage::{MappedBytes, Storage}};
+use crate::{Error, Result, storage::{Bytes, Storage}};
 use crossbeam_channel::{Receiver, Sender};
 use std::{
-    ops::{Deref, Range},
+    ops::Range,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -39,7 +39,7 @@ impl Cancel {
         self.0.0.load(Relaxed)
     }
 
-    async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         loop {
             // Created before looking at the flag, so that it can't miss a call in between.
             let notified = self.0.1.notified();
@@ -153,23 +153,6 @@ pub struct Fetch {
     pub padding: usize,
 }
 
-/// The bytes of one range.
-pub enum Bytes {
-    /// A buffer that also has the padding, and the length without it.
-    Read(Vec<u8>, usize),
-    Mapped(MappedBytes),
-}
-
-impl Deref for Bytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Bytes::Read(buffer, len) => &buffer[..*len],
-            Bytes::Mapped(bytes) => bytes,
-        }
-    }
-}
-
 /// The bytes of a morsel. When it's dropped, its memory goes back to the budget.
 pub struct Fetched {
     /// One for each range. The padding after them is readable, but not included.
@@ -180,7 +163,7 @@ pub struct Fetched {
 
 impl Drop for Fetched {
     fn drop(&mut self) {
-        let buffers = self.ranges.drain(..).filter_map(|r| if let Bytes::Read(buffer, _) = r { Some(buffer) } else { None });
+        let buffers = self.ranges.drain(..).filter_map(|r| if let Bytes::Buffer(buffer, _) = r { Some(buffer) } else { None });
         self.pool.0.lock().unwrap().extend(buffers);
     }
 }
@@ -229,22 +212,16 @@ impl Fetch {
     }
 
     async fn run(self, pool: Arc<BufferPool>, reservation: Reservation) -> Result<Fetched> {
-        let mut ranges: Vec<Option<Bytes>> = vec![];
-        let mut reads = JoinSet::new();
-        for (i, range) in self.ranges.into_iter().enumerate() {
-            let cached = self.file.cached(range.clone(), self.padding).map(Bytes::Mapped);
-            if cached.is_none() {
-                let len = (range.end - range.start) as usize;
-                let read = self.file.read(range, pool.take(len + self.padding));
-                reads.spawn(async move { (i, read.await.map(|buffer| Bytes::Read(buffer, len))) });
-            }
-            ranges.push(cached);
+        let Fetch { file, ranges, padding } = self;
+        let mut fetched: Vec<Option<Bytes>> = ranges.iter().map(|range| file.cached(range.clone(), padding)).collect();
+        let len = |range: &Range<u64>| (range.end - range.start) as usize;
+        let missing = ranges.iter().zip(&fetched).filter(|(_, bytes)| bytes.is_none());
+        let missing = missing.map(|(range, _)| (range.clone(), pool.take(len(range) + padding))).collect();
+        let mut buffers = file.read(missing).await.map_err(|source| Error::Io { name: file.name(), source })?.into_iter();
+        for (range, bytes) in ranges.iter().zip(&mut fetched).filter(|(_, bytes)| bytes.is_none()) {
+            *bytes = buffers.next().map(|buffer| Bytes::Buffer(buffer, len(range)));
         }
-        while let Some(read) = reads.join_next().await {
-            let (i, bytes) = read.expect("reading doesn't panic");
-            ranges[i] = Some(bytes.map_err(|source| Error::Io { name: self.file.name(), source })?);
-        }
-        let ranges = ranges.into_iter().map(|r| r.expect("all ranges were read")).collect();
+        let ranges = fetched.into_iter().map(|bytes| bytes.expect("all ranges were read")).collect();
         Ok(Fetched { ranges, pool, _reservation: reservation })
     }
 }

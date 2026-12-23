@@ -7,4 +7,6 @@ mod parquet_writer;
 mod random_files;
 mod random_snappy;
 mod real_files;
+mod s3;
+mod s3_server;
 mod slow_storage;

@@ -10,7 +10,7 @@ use crate::{
     common::*,
     parquet_writer::{RandomFile, write},
 };
-use runtime::{BoxFuture, Engine, Options, ParquetTable, Storage, Type, Value};
+use runtime::{BoxFuture, End, Engine, Options, ParquetTable, Storage, Type, Value};
 use std::{
     io,
     ops::Range,
@@ -125,19 +125,18 @@ impl Storage for InMemory {
         "a file in memory".into()
     }
 
-    fn size(&self) -> BoxFuture<io::Result<u64>> {
-        let size = self.0.len() as u64;
-        Box::pin(async move { Ok(size) })
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        let end = End { size: self.0.len() as u64, bytes: self.0[self.0.len().saturating_sub(len)..].to_vec() };
+        Box::pin(async { Ok(end) })
     }
 
-    fn read(&self, range: Range<u64>, mut buffer: Vec<u8>) -> BoxFuture<io::Result<Vec<u8>>> {
-        let file = self.0.clone();
-        Box::pin(async move {
-            let len = (range.end - range.start) as usize;
-            buffer[..len].copy_from_slice(&file[range.start as usize..range.end as usize]);
-            buffer[len..].fill(0xff);
-            Ok(buffer)
-        })
+    fn read(&self, mut ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        for (range, buffer) in &mut ranges {
+            let (start, end) = (range.start as usize, range.end as usize);
+            buffer[..end - start].copy_from_slice(&self.0[start..end]);
+            buffer[end - start..].fill(0xff);
+        }
+        Box::pin(async { Ok(ranges.into_iter().map(|(_, buffer)| buffer).collect()) })
     }
 }
 

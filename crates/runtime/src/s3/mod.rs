@@ -1,0 +1,135 @@
+//! Files on S3, or on a server that works like it.
+
+mod account;
+mod bucket;
+mod connections;
+mod http;
+mod list;
+mod requests;
+
+use crate::{
+    Error, Result,
+    storage::{BoxFuture, End, Storage, USUAL_FOOTER},
+};
+use account::Account;
+use bucket::Bucket;
+use futures_util::future::try_join_all;
+use std::{
+    collections::HashMap,
+    io,
+    ops::{ControlFlow, Range},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::sync::{Mutex, mpsc::UnboundedSender};
+
+/// How to reach S3. What isn't set here comes from the environment and `~/.aws`, as for AWS's own tools.
+#[derive(Clone)]
+pub struct S3Options {
+    /// The URL of another server than Amazon's.
+    pub endpoint: Option<String>,
+    /// Where buckets probably are. If one is somewhere else, S3 says where, and that takes a bit longer.
+    pub region: Option<String>,
+    /// Whether to sign requests if there are credentials.
+    pub sign: bool,
+    /// How long to wait for the next bytes of a response before trying again.
+    pub patience: Duration,
+}
+
+impl Default for S3Options {
+    fn default() -> Self {
+        S3Options { endpoint: None, region: None, sign: std::env::var_os("AWS_SKIP_SIGNATURE").is_none(), patience: Duration::from_secs(5) }
+    }
+}
+
+/// Files up to this size are read at once when they are opened.
+const SMALL: u64 = 512 << 10;
+
+pub struct S3 {
+    account: Arc<Account>,
+    buckets: Mutex<HashMap<String, Arc<Bucket>>>,
+}
+
+impl S3 {
+    pub fn new(options: S3Options) -> Self {
+        S3 { account: Arc::new(Account::new(options)), buckets: Default::default() }
+    }
+
+    /// Finds all files that match a URL such as `s3://bucket/path/*.parquet`.
+    pub async fn find(&self, url: &str, found: UnboundedSender<Arc<dyn Storage>>) -> Result<()> {
+        let error = |source| Error::Io { name: url.into(), source };
+        let invalid = || error(io::Error::new(io::ErrorKind::InvalidInput, "it should look like `s3://bucket/path/*.parquet`"));
+        let (name, key) = url.strip_prefix("s3://").and_then(|path| path.split_once('/')).ok_or_else(invalid)?;
+        let bucket = self.bucket(name).await.map_err(error)?;
+        let file = |key, size, etag: OnceLock<String>| S3File(Arc::new(Object { bucket: bucket.clone(), key, size, etag }));
+        let Some(wildcard) = key.find(['*', '?', '[']) else {
+            // Its size is part of the answer to the first request.
+            let _ = found.send(Arc::new(file(key.into(), None, OnceLock::new())));
+            return Ok(());
+        };
+        let pattern = glob::Pattern::new(key).map_err(|_| invalid())?;
+        let options = glob::MatchOptions { require_literal_separator: true, ..Default::default() };
+        let send = |object: list::Object| {
+            if !pattern.matches_with(&object.key, options) {
+                return ControlFlow::Continue(());
+            }
+            // Nobody needs the others if opening one of the files failed.
+            match found.send(Arc::new(file(object.key, Some(object.size), object.etag.into()))) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(_) => ControlFlow::Break(()),
+            }
+        };
+        list::list(&bucket, &key[..wildcard], send).await.map_err(error)
+    }
+
+    async fn bucket(&self, name: &str) -> io::Result<Arc<Bucket>> {
+        let mut buckets = self.buckets.lock().await;
+        if let Some(bucket) = buckets.get(name) {
+            return Ok(bucket.clone());
+        }
+        let bucket = Arc::new(Bucket::open(name, self.account.clone()).await?);
+        buckets.insert(name.into(), bucket.clone());
+        Ok(bucket)
+    }
+}
+
+struct S3File(Arc<Object>);
+
+struct Object {
+    bucket: Arc<Bucket>,
+    key: String,
+    /// `None` if we only have its name.
+    size: Option<u64>,
+    /// The version of the file. It's known once a part of the file was read, and all others have to
+    /// come from the same version.
+    etag: OnceLock<String>,
+}
+
+impl Storage for S3File {
+    fn name(&self) -> String {
+        format!("s3://{}/{}", self.0.bucket.name, self.0.key)
+    }
+
+    fn first_read(&self) -> usize {
+        self.0.size.filter(|size| *size <= SMALL).map_or(USUAL_FOOTER, |size| size as usize)
+    }
+
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        let object = self.0.clone();
+        Box::pin(async move {
+            let (end, etag) = object.bucket.read_end(&object.key, object.etag.get().map(|etag| &etag[..]), len).await?;
+            object.etag.get_or_init(|| etag);
+            Ok(end)
+        })
+    }
+
+    fn read(&self, mut ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        let object = self.0.clone();
+        Box::pin(async move {
+            let etag = object.etag.get().expect("the end is read first");
+            let buffers = ranges.iter_mut().map(|(range, buffer)| (range.start, &mut buffer[..(range.end - range.start) as usize]));
+            try_join_all(requests::plan(buffers).into_iter().map(|part| object.bucket.read(&object.key, etag, part))).await?;
+            Ok(ranges.into_iter().map(|(_, buffer)| buffer).collect())
+        })
+    }
+}

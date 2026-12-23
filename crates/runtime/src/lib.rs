@@ -8,6 +8,7 @@ mod memory;
 mod parquet;
 mod result;
 mod rows;
+mod s3;
 mod schedule;
 mod sink;
 mod snappy;
@@ -22,15 +23,18 @@ pub use kernels::Compiled;
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use result::{QueryResult, Rows, Value};
+pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
-pub use storage::{BoxFuture, LocalFile, MappedBytes, Storage};
+pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use compiler::{Kind, Pipelines};
 use limit::QueryMemory;
+use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::{BatchKernel, Sink};
 use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use tokio::sync::mpsc::unbounded_channel;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -38,6 +42,8 @@ pub enum Error {
     Compiler(#[from] compiler::Error),
     #[error("there is no table `{0}`")]
     UnknownTable(String),
+    #[error("there are no files")]
+    NoFiles,
     #[error("{name}: {source}")]
     Io { name: String, source: io::Error },
     /// Something about a Parquet file that we can't read.
@@ -93,13 +99,21 @@ pub struct Options {
     pub query_memory: usize,
     pub groups: GroupOptions,
     pub sort: SortOptions,
+    pub s3: S3Options,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let installed = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as usize * libc::sysconf(libc::_SC_PAGESIZE) as usize };
-        Options { threads, memory: 1 << 30, query_memory: installed / 2, groups: GroupOptions::default(), sort: SortOptions::default() }
+        Options {
+            threads,
+            memory: 1 << 30,
+            query_memory: installed / 2,
+            groups: GroupOptions::default(),
+            sort: SortOptions::default(),
+            s3: S3Options::default(),
+        }
     }
 }
 
@@ -110,6 +124,7 @@ const START_MEMORY: usize = 32 << 20;
 pub struct Engine {
     options: Options,
     io: tokio::runtime::Runtime,
+    s3: S3,
     tables: HashMap<String, Arc<Table>>,
     /// Buffers that no query is using, for reading files, and for the columns that a worker reads.
     read_buffers: Arc<BufferPool>,
@@ -122,7 +137,8 @@ impl Engine {
         // Reading local files that are cached mostly copies memory, so more threads don't help.
         io.enable_all().worker_threads(2).max_blocking_threads(options.threads);
         let io = io.build().expect("the operating system can start threads");
-        Engine { options, io, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default() }
+        let s3 = S3::new(options.s3.clone());
+        Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default() }
     }
 
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
@@ -135,7 +151,27 @@ impl Engine {
     }
 
     pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
-        self.io.block_on(ParquetTable::open(files))
+        let (sender, found) = unbounded_channel();
+        files.into_iter().for_each(|file| sender.send(file).expect("the channel is open"));
+        drop(sender);
+        self.io.block_on(ParquetTable::open(found, self.memory_for_files()))
+    }
+
+    /// Opens all Parquet files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
+    pub fn open_s3(&self, url: &str, cancel: &Cancel) -> Result<ParquetTable> {
+        let (sender, found) = unbounded_channel();
+        let open = async { tokio::try_join!(self.s3.find(url, sender), ParquetTable::open(found, self.memory_for_files())) };
+        self.io.block_on(async {
+            tokio::select! {
+                opened = open => opened.map(|((), table)| table),
+                () = cancel.cancelled() => Err(Error::Cancelled),
+            }
+        })
+    }
+
+    /// How much memory files may take that are read as a whole when they are opened.
+    fn memory_for_files(&self) -> usize {
+        self.options.memory / 2
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
@@ -147,7 +183,7 @@ impl Engine {
         let before = Compiled::so_far();
         let mut table = None;
         let query = compiler::parse(sql, |name| {
-            let table = table.insert(self.table(name)?);
+            let table = table.insert(self.table(name, cancel)?);
             Ok::<_, Error>(table.schema())
         })?;
         let table = table.expect("the query has a table");
@@ -185,13 +221,17 @@ impl Engine {
     }
 
     /// A table that was added, or the Parquet files that a pattern such as `hits_*.parquet` matches.
-    fn table(&self, name: &str) -> Result<Arc<Table>> {
+    fn table(&self, name: &str, cancel: &Cancel) -> Result<Arc<Table>> {
         if let Some(table) = self.tables.get(name) {
             return Ok(table.clone());
         }
         let unknown = || Error::UnknownTable(name.into());
         if !name.ends_with(".parquet") {
             return Err(unknown());
+        }
+        if name.starts_with("s3://") {
+            let table = self.open_s3(name, cancel).map_err(|error| if matches!(error, Error::NoFiles) { unknown() } else { error });
+            return Ok(Arc::new(table?.into()));
         }
         let paths: Vec<PathBuf> = glob::glob(name).map_err(|_| unknown())?.flatten().collect();
         if paths.is_empty() {
@@ -221,7 +261,7 @@ impl Engine {
                 // With a limit, the first morsel of each thread can be enough.
                 let first: usize = morsels.iter().take(self.options.threads).map(|(_, fetch)| fetch.bytes()).sum();
                 let start = if pipelines.can_end_early() { first.min(START_MEMORY) } else { START_MEMORY };
-                let budget = Budget::new(start, self.options.memory);
+                let budget = Budget::new(start, self.options.memory - table.in_memory());
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }

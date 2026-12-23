@@ -1,5 +1,6 @@
 //! Where the bytes of files come from.
 
+use futures_util::future::try_join_all;
 use std::{
     ffi::c_void,
     fs::File,
@@ -21,16 +22,92 @@ pub trait Storage: Send + Sync {
     /// For error messages.
     fn name(&self) -> String;
 
-    /// The number of bytes in the file.
-    fn size(&self) -> BoxFuture<io::Result<u64>>;
+    /// How much to read from the end at first, before it's known how long the footer is. If every read
+    /// takes a while, it's worth reading more than necessary.
+    fn first_read(&self) -> usize {
+        0
+    }
 
-    /// Fills the start of `buffer` with the bytes in the range, and returns it.
-    fn read(&self, range: Range<u64>, buffer: Vec<u8>) -> BoxFuture<io::Result<Vec<u8>>>;
+    /// Reads the last `len` bytes, or the whole file if it's shorter.
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>>;
+
+    /// Fills the start of each buffer with the bytes in its range, and returns the buffers in the same
+    /// order.
+    fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>>;
 
     /// The bytes in the range, if they are in memory already, so that they don't have to be copied.
     /// It must be possible to read `padding` more bytes after them.
-    fn cached(&self, _range: Range<u64>, _padding: usize) -> Option<MappedBytes> {
+    fn cached(&self, _range: Range<u64>, _padding: usize) -> Option<Bytes> {
         None
+    }
+}
+
+/// Most footers of Parquet files are shorter than this.
+pub const USUAL_FOOTER: usize = 64 << 10;
+
+/// The end of a file.
+pub struct End {
+    /// The size of the whole file.
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// The bytes of a range.
+pub enum Bytes {
+    /// The start of a buffer.
+    Buffer(Vec<u8>, usize),
+    Shared(Arc<Vec<u8>>, Range<usize>),
+    Mapped(MappedBytes),
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Buffer(buffer, len) => &buffer[..*len],
+            Bytes::Shared(buffer, range) => &buffer[range.clone()],
+            Bytes::Mapped(bytes) => bytes,
+        }
+    }
+}
+
+/// A file that was read as a whole already.
+pub struct InMemory {
+    name: String,
+    len: usize,
+    /// The file and the padding after it.
+    bytes: Arc<Vec<u8>>,
+}
+
+impl InMemory {
+    pub fn new(name: String, mut bytes: Vec<u8>, padding: usize) -> Self {
+        let len = bytes.len();
+        bytes.resize(len + padding, 0);
+        InMemory { name, len, bytes: Arc::new(bytes) }
+    }
+}
+
+impl Storage for InMemory {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        let end = End { size: self.len as u64, bytes: self.bytes[self.len.saturating_sub(len)..self.len].to_vec() };
+        Box::pin(async { Ok(end) })
+    }
+
+    fn read(&self, mut ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        for (range, buffer) in &mut ranges {
+            let bytes = &self.bytes[range.start as usize..range.end as usize];
+            buffer[..bytes.len()].copy_from_slice(bytes);
+        }
+        Box::pin(async { Ok(ranges.into_iter().map(|(_, buffer)| buffer).collect()) })
+    }
+
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+        let range = range.start as usize..range.end as usize;
+        (range.end + padding <= self.bytes.len()).then(|| Bytes::Shared(self.bytes.clone(), range))
     }
 }
 
@@ -115,29 +192,41 @@ impl Storage for LocalFile {
         self.name.clone()
     }
 
-    fn size(&self) -> BoxFuture<io::Result<u64>> {
-        let size = self.file.metadata().map(|m| m.len());
-        Box::pin(async { size })
-    }
-
-    fn read(&self, range: Range<u64>, mut buffer: Vec<u8>) -> BoxFuture<io::Result<Vec<u8>>> {
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let file = self.file.clone();
-        Box::pin(async move {
-            let read = move || {
-                let len = (range.end - range.start) as usize;
-                file.read_exact_at(&mut buffer[..len], range.start).map(|()| buffer)
-            };
-            tokio::task::spawn_blocking(read).await.expect("reading doesn't panic")
+        in_background(move || {
+            let size = file.metadata()?.len();
+            let len = size.min(len as u64);
+            let mut bytes = vec![0; len as usize];
+            file.read_exact_at(&mut bytes, size - len)?;
+            Ok(End { size, bytes })
         })
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<MappedBytes> {
+    fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        let file = self.file.clone();
+        let read = move |(range, mut buffer): (Range<u64>, Vec<u8>)| {
+            let file = file.clone();
+            in_background(move || {
+                let len = (range.end - range.start) as usize;
+                file.read_exact_at(&mut buffer[..len], range.start).map(|()| buffer)
+            })
+        };
+        Box::pin(async move { try_join_all(ranges.into_iter().map(read)).await })
+    }
+
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
         let map = self.map.as_ref()?;
         let range = range.start as usize..range.end as usize;
         // The rest of the last page is readable, and full of zeros.
         let fits = range.end + padding <= map.len.next_multiple_of(page_size());
-        (fits && map.is_resident(&range)).then(|| MappedBytes { map: map.clone(), range })
+        (fits && map.is_resident(&range)).then(|| Bytes::Mapped(MappedBytes { map: map.clone(), range }))
     }
+}
+
+/// Runs a function that may have to wait for the disk.
+fn in_background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> BoxFuture<T> {
+    Box::pin(async { tokio::task::spawn_blocking(f).await.expect("reading doesn't panic") })
 }
 
 #[cfg(test)]

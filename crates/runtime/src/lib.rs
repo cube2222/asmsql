@@ -174,7 +174,7 @@ impl Engine {
             }
             Table::Parquet(table) => {
                 let budget = Budget::new(START_MEMORY, self.options.memory);
-                let (morsels, pool) = (table.morsels(program, self.options.threads), self.read_buffers.clone());
+                let (morsels, pool) = (table.morsels(program), self.read_buffers.clone());
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, cancel.clone());
                 fetching = Some(self.io.spawn(fetch));
             }

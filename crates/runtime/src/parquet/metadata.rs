@@ -27,6 +27,7 @@ pub struct RowGroup {
 struct Chunk {
     codec: i64,
     range: Range<u64>,
+    uncompressed: u64,
 }
 
 /// The end of a file: the footer's length, and a magic number.
@@ -132,7 +133,7 @@ fn skip_element(elements: &[SchemaElement], at: &mut usize) -> usize {
 
 impl Chunk {
     fn parse(r: &mut Reader) -> Self {
-        let mut chunk = Chunk { codec: 0, range: 0..0 };
+        let mut chunk = Chunk { codec: 0, range: 0..0, uncompressed: 0 };
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -144,11 +145,12 @@ impl Chunk {
     }
 
     fn parse_metadata(r: &mut Reader) -> Self {
-        let (mut codec, mut len, mut data, mut dictionary) = (0, 0, 0, 0);
+        let (mut codec, mut uncompressed, mut len, mut data, mut dictionary) = (0, 0, 0, 0, 0);
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
                 4 => codec = r.zigzag(),
+                6 => uncompressed = r.zigzag() as u64,
                 7 => len = r.zigzag() as u64,
                 9 => data = r.zigzag() as u64,
                 11 => dictionary = r.zigzag() as u64,
@@ -157,7 +159,7 @@ impl Chunk {
         }
         // Some writers set the dictionary's offset to 0 if there is none.
         let start = if dictionary > 0 { dictionary.min(data) } else { data };
-        Chunk { codec, range: start..start + len }
+        Chunk { codec, range: start..start + len, uncompressed }
     }
 }
 
@@ -177,6 +179,13 @@ impl RowGroup {
 }
 
 impl RowGroup {
+    /// Whether a column got at least 10% smaller. Otherwise nearly all of it is stored as it was, so
+    /// that decompressing just copies it.
+    pub fn is_compressed(&self, leaf: usize) -> bool {
+        let Chunk { range, uncompressed, .. } = &self.chunks[leaf];
+        (range.end - range.start) * 10 <= uncompressed * 9
+    }
+
     /// Where the pages of a column are in the file.
     pub fn range(&self, leaf: usize) -> Range<u64> {
         self.chunks[leaf].range.clone()

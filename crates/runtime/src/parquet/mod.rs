@@ -18,6 +18,9 @@ use std::{io, ops::Range, path::Path, sync::Arc};
 
 pub use column::Buffers;
 
+/// The most rows in a morsel, unless a single row group has more.
+const MAX_ROWS: usize = 400_000;
+
 /// One or more files. They can have their columns in a different order.
 pub struct ParquetTable {
     files: Vec<ParquetFile>,
@@ -101,18 +104,25 @@ impl ParquetTable {
     /// Splits the table into morsels, with the data that each one needs. For every column, that's
     /// one range per row group.
     ///
-    /// The last ones are small, so that all threads finish at about the same time.
-    pub(crate) fn morsels(&self, program: &Program, threads: usize) -> Vec<(Morsel, Fetch)> {
-        let mut left: usize = self.files.iter().map(|f| f.metadata.row_groups.len()).sum();
+    /// Several row groups go together if that makes decompressing them faster. They have to be small,
+    /// because large ones have several pages per column anyway, and leave less to share between threads.
+    pub(crate) fn morsels(&self, program: &Program) -> Vec<(Morsel, Fetch)> {
         let columns = self.columns(program);
         let mut morsels = vec![];
         for (i, file) in self.files.iter().enumerate() {
             let all = &file.metadata.row_groups;
             let mut start = 0;
             while start < all.len() {
-                let count = if left > 2 * threads { snappy::TOGETHER } else { 1 };
-                let row_groups = start..all.len().min(start + count);
-                (start, left) = (row_groups.end, left - row_groups.len());
+                let mut row_groups = start..start + 1;
+                if columns.iter().any(|c| all[start].is_compressed(c.files[i].leaf)) {
+                    let mut rows = 0;
+                    let small = all[start..].iter().take(snappy::TOGETHER).take_while(|g| {
+                        rows += g.rows;
+                        rows <= MAX_ROWS
+                    });
+                    row_groups.end = row_groups.end.max(start + small.count());
+                }
+                start = row_groups.end;
                 let ranges = columns.iter().flat_map(|c| all[row_groups.clone()].iter().map(|g| g.range(c.files[i].leaf)));
                 let fetch = Fetch { file: file.storage.clone(), ranges: ranges.collect(), padding: PADDING };
                 morsels.push((Morsel { file: i, row_groups }, fetch));

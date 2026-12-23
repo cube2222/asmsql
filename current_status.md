@@ -12,7 +12,7 @@ cargo run --release -- "SELECT sum(v), count(*) FROM 'local/data/ints_delta.parq
 
 By the best run it's within 10% of the hand-written prototype (the medians are usually 3-13% behind), and 1.5 to 2.7x faster than the better of DuckDB 2.0.1 and DataFusion 56 on 30 of 33 benchmark queries. The exceptions are three short ClickBench queries, and it's slower on one of them. ([Results](research/20261223-first-slice-results.md))
 
-**In progress:** the measurement and the first of the [Snappy experiments](#plan-snappy-experiments). Next is the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`, and then the other two experiments. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
+**In progress:** the first of the [Snappy experiments](#plan-snappy-experiments). Next is the [second slice](#plan-the-second-slice), which skips row groups and adds `GROUP BY`, and then the other two experiments. Kuba agreed to both plans and all [choices](#agreed-choices) in them, and gave the go-ahead on 2026-12-23.
 
 [poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only `GROUP BY` and string queries, and an interpreter for more complicated lists of loops.
 
@@ -29,6 +29,7 @@ By the best run it's within 10% of the hand-written prototype (the medians are u
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
 | The engine | `crates/`, described [below](#the-first-slice) |
 | Measurements of the engine | [first slice results](research/20261223-first-slice-results.md) |
+| Snappy experiments, as they get done | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | Measurements of the prototype | [prototype results](research/20261223-prototype-results.md) |
 | What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
@@ -93,7 +94,7 @@ Code is generated at two moments:
 
 ### What happens to a morsel
 
-1. An IO task reserves memory from the budget, gets the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is three row groups, or a single one near the end of the table. Ranges that are in the page cache are [used in place](research/20261223-execution-and-io.md#mapping-files-or-reading-them), and others are read into a buffer.
+1. An IO task reserves memory from the budget, gets the byte ranges of the needed columns, and puts the morsel in the ready queue. A morsel is up to three row groups if they're small and compress well, and otherwise a single one. Ranges that are in the page cache are [used in place](research/20261223-execution-and-io.md#mapping-files-or-reading-them), and others are read into a buffer.
 2. A CPU worker takes it, and decompresses pages of the same column together, three at a time. This uses the prototype's Snappy.
 3. For each batch of 2K rows, every column gets ready. Plain values are used in place, and the others are decoded into a small buffer. Each column keeps its own position, because page boundaries and encodings can differ between columns.
 4. The pipeline body runs over the batch and updates the worker's own sums and counts.
@@ -143,7 +144,7 @@ Kuba agreed to all of these:
 
 **The first one is in progress.** For plain Parquet, Snappy takes about 85% of the CPU time that a simple query spends after reading, even with our own decompressor. These are three separate experiments. Each one only goes into the engine if it makes whole queries faster with all cores busy, also on files it wasn't tuned on: ClickBench, TPC-H from both writers, and synthetic data. We write down the result either way.
 
-**Before that, one measurement.** To let threads finish together, the engine handles the last 20 row groups one by one. If they have a single page per column, there's nothing to interleave. We don't know yet whether that costs more than it gains.
+**Before that, one measurement, which is done.** To let threads finish together, the engine handled the last 20 row groups one by one, which left nothing to interleave. That cost more than it gained. The engine now decides from the footer whether to take one row group at a time or three, which made queries 6-15% faster. ([Results](research/20261223-snappy-experiments.md#how-many-row-groups-to-take-at-once))
 
 1. **A faster loop, also for a single page.** Interleaving only helps if there are several pages at hand. For a single one, Google's C++ version is up to 1.4x faster than ours. Kuba suggested optimizing that case too, as the other libraries only ever work on one page. The goal is to beat C++ with one page, and our current version with three. We'd first read how the C++ version works. Then we'd write the loop with our own backend instead of in Rust, so that a tuner can try many versions, as in the FNV project: the order of instructions, how many pages, and how much to copy at once. Each version is checked against a simple decompressor.
 2. **Using uncompressed stretches in place.** Snappy stores data that it can't compress as it is, and we still copy it. In delta-packed files that's nearly everything, and takes about 40% of the CPU time. The goal is to let kernels read those stretches directly. They are at most 64 KB long, so some values continue in the next one.

@@ -53,7 +53,8 @@ This file is written by Agents based on decisions made in conversations. Only de
 - The goal is an engine that's fast on general and diverse workloads. ClickBench and TPC-H are only indicators of that, and we must not overfit to either of them.
   - A design or an optimization needs a reason that holds beyond the two, and no query gets a special case.
   - Sizes, thresholds and choices between strategies are measured on varied synthetic data: different distributions, selectivities, numbers of groups, lengths, nulls and encodings. If the best choice depends on the data, it's made while the query runs.
-  - Something that's only faster on one of the benchmarks doesn't count as an improvement, and other workloads must not get slower for it. Integer workloads in particular matter too.
+  - Tradeoffs are fine if they make sense in general. For example, making one benchmark 50% faster and another 1% slower can be worth it, if the first one has a pattern that's common in the real world. What counts is how common the pattern is, not which benchmark it shows up in.
+  - Integer workloads in particular matter too.
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins.
 - Performance is compared with the latest versions of both DuckDB and DataFusion.
 - In-memory sources are used to benchmark operators without IO or decoding.

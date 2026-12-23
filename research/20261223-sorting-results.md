@@ -125,7 +125,7 @@ TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 
 
 ### On the M4
 
-Measured on 2026-12-24 with nothing else running, best (median) of 9 runs in ms. Sorting all rows is 2.0 to 17.9x faster there, on all 25 queries:
+Measured on 2026-12-24 with nothing else running, best (median) of 9 runs in ms. Sorting all rows is 3.0 to 17.9x faster there, on all 22 queries:
 
 | | DuckDB | DataFusion | Ours | Speedup |
 |---|---|---|---|---|

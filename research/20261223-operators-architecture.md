@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, simple filters, sums and counts with or without groups, sorting, and limits. See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), and of [sorting](20261223-sorting-results.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, filters, calculations, aggregates with or without groups, sorting, and limits. See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), of [sorting](20261223-sorting-results.md), and of [expressions](20261224-expressions-results.md).
 
 **How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 
@@ -74,10 +74,9 @@ A single fused loop over all columns is often impossible, because columns can di
 
 Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress one page of a column at a time, and reuse the buffer. Never decompress a whole column chunk at once.
 
-**Loose ideas.**
+**Plan,** starting with [strings](#strings). After a filter, later kernels only decode the surviving rows, where the encoding allows it. How that works together with `LIMIT` is under [sorting](#sort-and-top-n).
 
-- After a filter, later kernels only decode the surviving rows, where the encoding allows it.
-- Decompress in cache-sized pieces. We tried it, and it [didn't make queries faster](20261223-snappy-experiments.md#3-decompressing-in-cache-sized-pieces).
+**Tried, without success.** Decompressing in cache-sized pieces [didn't make queries faster](20261223-snappy-experiments.md#3-decompressing-in-cache-sized-pieces).
 
 **Facts.** The prototype's kernels, one per bit width, handle both dictionary codes and delta-packed integers. In one ClickBench row group, `Title` alone is 97 MB uncompressed over 85 pages. ([File formats](20261223-file-formats.md))
 
@@ -192,8 +191,6 @@ They can apply at several levels: file, row group, page, dictionary, then row.
 - **Few survive:** compact into dense buffers or row indexes and continue in a new loop. NEON has no compress instruction, so this needs table lookups or a scalar path.
 
 Within a loop, a step whose rows all fail skips straight to the next step.
-
-**Loose ideas.** If no row in a batch survives, skip decoding the remaining columns.
 
 **Plan,** starting with [strings](#strings). With several predicates, first run the ones that drop the most rows per unit of cost. Estimates for raw files are often poor, so workers measure this and reorder between morsels. With a kernel per column, that mostly means calling them in a different order. Only predicates that can't raise errors are safe to reorder: swapping `x <> 0 AND 10 / x > 2` could make a working query fail.
 

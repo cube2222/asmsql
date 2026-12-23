@@ -84,7 +84,7 @@ At first, `GROUP BY` with many groups took twice as long as on the M4, and led b
 
 **So the engine's programs now change two settings of Linux's allocator when they start:** take memory in regions of at least 64 MB, and never treat a large buffer separately. As a side effect, the process keeps nearly all memory that's freed. On Ubuntu 26.04 (glibc 2.43), it then also uses pages of 2 MB without being asked, so there are 1,500 pages to set up instead of 91,000. macOS doesn't need any of this.
 
-Source: `crates/runtime/src/allocator.rs`
+Source: `crates/runtime/src/process.rs`
 
 ### Compared with other ways
 

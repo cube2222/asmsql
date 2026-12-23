@@ -74,13 +74,15 @@ fn filter_bench() {
 fn decompress_bench() {
     println!("\nDecompression only, {THREADS} threads. Best (median) ms.");
     header(&["file", "columns", "compressed MB", "uncompressed MB", "Rust snap", "C++ snappy", "ours, 3 pages"]);
-    let cases: [(&str, Vec<ParquetFile>, &[&str]); 6] = [
+    let cases: [(&str, Vec<ParquetFile>, &[&str]); 8] = [
         ("ints plain", vec![ints("plain")], &["a", "v"]),
         ("ints plain", vec![ints("plain")], &["k", "v"]),
         ("ints delta", vec![ints("delta")], &["a", "v"]),
         ("ints delta", vec![ints("delta")], &["k", "v"]),
         ("hits", hits(), &["URL"]),
         ("hits", hits(), &["SearchPhrase"]),
+        ("lineitem", vec![tpch("lineitem_duckdb")], &["l_orderkey", "l_partkey", "l_extendedprice"]),
+        ("lineitem", vec![tpch("lineitem_duckdb")], &["l_comment"]),
     ];
     for (name, files, columns) in &cases {
         // Column by column, so that pages that are decompressed together are alike.
@@ -134,12 +136,20 @@ fn snappy_bench() {
     names.extend(variants.iter().map(|v| v.0));
     header(&names);
     let hits = |i| ParquetFile::open(format!("{DATA}/hits/hits_{i}.parquet"));
-    let cases = [("v", ints("plain")), ("a", ints("plain")), ("URL", hits(0)), ("URL", hits(50)), ("Title", hits(0)), ("SearchPhrase", hits(50)), ("UserID", hits(0)), ("ClientIP", hits(50))];
+    let mut cases = vec![("v", ints("plain")), ("a", ints("plain")), ("URL", hits(0)), ("URL", hits(50)), ("Title", hits(0)), ("SearchPhrase", hits(50)), ("UserID", hits(0)), ("ClientIP", hits(50))];
+    for (lineitem, orders) in [("lineitem_duckdb", "orders_duckdb"), ("lineitem_pyarrow", "orders_pyarrow")] {
+        for column in ["l_orderkey", "l_partkey", "l_extendedprice", "l_shipdate", "l_comment"] {
+            cases.push((column, tpch(lineitem)));
+        }
+        cases.extend(["o_custkey", "o_clerk", "o_comment"].map(|column| (column, tpch(orders))));
+    }
     for (column, file) in &cases {
         // Up to about 32 MB of pages.
         let mut left = 32 << 20;
         let pages: Vec<&[u8]> = (0..file.row_groups.len())
             .flat_map(|rg| file.pages(rg, file.column(column)))
+            // PyArrow leaves pages uncompressed if that's smaller.
+            .filter(|p| p.is_snappy())
             .take_while(|p| { let take = left > 0; left -= p.uncompressed_len as i64; take })
             .map(|p| p.snappy_body())
             .collect();
@@ -257,6 +267,10 @@ fn probe_bench() {
         }));
         row(&cells);
     }
+}
+
+fn tpch(name: &str) -> ParquetFile {
+    ParquetFile::open(format!("{DATA}/tpch/{name}.parquet"))
 }
 
 fn hits() -> Vec<ParquetFile> {

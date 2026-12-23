@@ -111,31 +111,39 @@ We compared the Rust `snap` crate 1.1.2, Google's C++ library 1.3.1 from Homebre
 
 | Column | Output per element | Rust | C++ | Ours, 1 page | Ours, 3 pages at once |
 |---|---|---|---|---|---|
-| `v`, random 8-byte integers | 4 bytes | 1.8 | 1.9 | 1.4 | 3.5 |
-| `URL`, `hits_0` | 21 bytes | 3.8 | 8.2 | 7.0 | 15.0 |
-| `URL`, `hits_50` | 14 bytes | 2.7 | 6.0 | 4.7 | 10.4 |
-| `Title`, `hits_0` | 15 bytes | 3.9 | 6.8 | 5.1 | 12.1 |
-| `SearchPhrase`, `hits_50` | 6 bytes | 1.7 | 2.8 | 2.0 | 4.1 |
-| `UserID`, `hits_0` | 23 bytes | 7.7 | 9.7 | 5.0 | 5.3 |
+| `v`, random 8-byte integers | 4 bytes | 1.9 | 2.0 | 1.5 | 3.6 |
+| `URL`, ClickBench `hits_0` | 21 bytes | 3.8 | 8.4 | 7.3 | 15.9 |
+| `URL`, ClickBench `hits_50` | 14 bytes | 2.7 | 6.0 | 4.8 | 11.0 |
+| `Title`, ClickBench `hits_0` | 15 bytes | 3.8 | 6.8 | 5.3 | 12.5 |
+| `SearchPhrase`, ClickBench `hits_50` | 6 bytes | 1.7 | 2.8 | 2.1 | 4.7 |
+| `UserID`, ClickBench `hits_0` | 23 bytes | 7.5 | 9.7 | 7.4 | 8.5 |
+| `l_orderkey`, TPC-H from DuckDB | 12 bytes | 3.1 | 4.5 | 3.8 | 7.8 |
+| `l_extendedprice`, TPC-H from DuckDB | 4 bytes | 1.8 | 2.0 | 1.5 | 3.6 |
+| `l_comment`, TPC-H from DuckDB | 6 bytes | 2.0 | 2.9 | 2.1 | 5.3 |
+| `l_orderkey`, TPC-H from PyArrow | 8 bytes | 2.7 | 3.5 | 2.7 | 5.6 |
+| `l_comment`, TPC-H from PyArrow | 6 bytes | 2.0 | 2.9 | 2.1 | 5.2 |
 
 With 10 threads, in ms:
 
 | Columns | Rust | C++ | Ours, 3 pages at once |
 |---|---|---|---|
-| `a` and `v`, plain | 13.7 | 12.5 | 9.3 |
+| `a` and `v`, plain | 14.0 | 12.5 | 9.6 |
 | `URL`, 10 partitions | 37 | 19 | 15 |
-| `SearchPhrase`, 10 partitions | 6.1 | 4.0 | 4.1 |
+| `SearchPhrase`, 10 partitions | 6.5 | 3.9 | 3.7 |
+| `l_orderkey`, `l_partkey`, `l_extendedprice` | 10.0 | 8.4 | 6.4 |
+| `l_comment` | 15.2 | 11.4 | 7.9 |
 
+- **It holds up beyond ClickBench, but only after a fix.** Kuba asked whether we were tuning for one dataset. TPC-H showed that we partly were: the first version ran `l_orderkey` at 2.5 GB/s, slower than both libraries. Sorted columns with repeated values become copies that overlap their own output, which are rare in ClickBench and used to take the slow path. Handling them directly also made `UserID` and `SearchPhrase` faster.
 - **Working on several pages at once is what makes it fast.** An element's position depends on the one before, which costs C++ about 9-11 cycles per element on `v` and `URL`, whatever its length. Pages are independent, so one core can interleave their steps. Three pages were best. For a single page, C++ is faster than ours.
 - **Avoiding unpredictable branches matters.** Always copying 64 bytes was much faster on strings than copying 16 or 32 and branching for more.
 - **What the compiler does matters.** In our first version, it kept the positions in memory instead of registers, and turned a conditional select into a branch. Restructuring the code around both made a single page about 1.5x faster on `v`.
 - **Pages decompressed together should be from the same column.** Mixing `a`, which finishes almost at once, with `v` left single pages running alone, and was slower than the Rust crate (16.8 against 13.1 ms).
-- **The gain shrinks with 10 threads:** over C++, from about 1.8x to 1.25x on `URL`. We haven't looked into why.
-- **Long literals are a weak spot.** They're about 5% of the elements in `UserID` and take a slow path.
+- **The gain shrinks with 10 threads:** over C++, from about 1.9x to 1.25x on `URL`, and to 1.3-1.45x on the TPC-H columns. We haven't looked into why.
+- **Long literals are still a weak spot.** They're about 5% of the elements in `UserID`, where we remain slightly behind C++.
 
-In whole queries, `URL LIKE` went from 47 to 27 ms. The filters on plain data gained 7-13%. Those on delta-packed data got slightly slower, possibly because each thread now works on three row groups at once and so needs bigger buffers.
+In whole queries, measured before that fix, `URL LIKE` went from 47 to 27 ms. The filters on plain data gained 7-13%. Those on delta-packed data got slightly slower, possibly because each thread now works on three row groups at once and so needs bigger buffers.
 
-Not tried: decompressing in cache-sized pieces, writing the loop directly in assembly, and zstd.
+Not tried: files from Spark, decompressing in cache-sized pieces, writing the loop directly in assembly, and zstd.
 
 Source: `snappy` and `decompress` benchmarks, `src/snappy.rs`
 

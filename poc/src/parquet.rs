@@ -258,6 +258,10 @@ impl<'a> Page<'a> {
         self.data.len()
     }
 
+    pub fn is_snappy(&self) -> bool {
+        self.snappy
+    }
+
     /// The page's Snappy stream.
     pub fn snappy_body(&self) -> &'a [u8] {
         assert!(self.snappy);

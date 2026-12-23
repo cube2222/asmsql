@@ -1,5 +1,7 @@
 //! Snappy decompressors to compare: the Rust `snap` crate, Google's C++ library, and our own.
 
+use std::arch::aarch64::*;
+
 /// Bytes past the end of the output that our decompressors may overwrite.
 pub const SLACK: usize = 64;
 
@@ -84,6 +86,21 @@ static TAGS: [u64; 256] = {
     table
 };
 
+/// For each offset below 16, the positions that repeat that many bytes 64 bytes long.
+static REPEAT: [[u8; 64]; 16] = {
+    let mut table = [[0; 64]; 16];
+    let mut offset = 1;
+    while offset < 16 {
+        let mut i = 0;
+        while i < 64 {
+            table[offset][i] = (i % offset) as u8;
+            i += 1;
+        }
+        offset += 1;
+    }
+    table
+};
+
 /// The most a fast step consumes and produces.
 const MAX_IN: usize = 61;
 const MAX_OUT: usize = 64;
@@ -103,8 +120,7 @@ impl Stream {
     }
 
     /// Decodes one element without unpredictable branches. Returns false, and does nothing, if
-    /// it needs the slow path: long literals, 4-byte offsets, copies that overlap themselves,
-    /// and invalid offsets.
+    /// it needs the slow path: long literals, 4-byte offsets and invalid offsets.
     #[inline(always)]
     unsafe fn step(&mut self, tags: *const u64) -> bool {
         unsafe {
@@ -114,11 +130,22 @@ impl Stream {
             let len = (entry & 0xff) as usize;
             let offset = ((next & entry >> 32) + (entry >> 16 & 0xffff)) as usize;
             let done = self.op as usize - self.start as usize;
-            if (offset < len) | (offset > done) {
+            if offset.wrapping_sub(1) >= done {
                 return false;
             }
             let from = std::hint::select_unpredictable(tag & 3 == 0, self.ip.add(1), self.op.sub(offset) as *const u8);
-            copy::<64>(from, self.op);
+            if offset < 16 {
+                // Repeats a short pattern, as in columns with the same value many times in a row.
+                let pattern = vld1q_u8(from);
+                for i in 0..4 {
+                    vst1q_u8(self.op.add(16 * i), vqtbl1q_u8(pattern, vld1q_u8(REPEAT[offset].as_ptr().add(16 * i))));
+                }
+            } else {
+                // One vector after the other, so that a copy can continue into its own output.
+                for i in 0..4 {
+                    copy::<16>(from.add(16 * i), self.op.add(16 * i));
+                }
+            }
             self.ip = self.ip.add((entry >> 8 & 0xff) as usize);
             self.op = self.op.add(len);
             true

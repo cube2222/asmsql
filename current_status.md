@@ -38,6 +38,12 @@ The notes mark everything as either a **plan** (agreed, we intend to build it) o
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
 
+## How general are the results?
+
+- **Snappy** was tested on ClickBench, synthetic integers, and TPC-H files from DuckDB and PyArrow.
+- **Everything else has seen less variety.** The filter and `GROUP BY` ran on random integers, and the string queries only on ClickBench. The prototype has no null support, and expects DuckDB's file layout for the integer queries.
+- **Test new kernels on data they weren't tuned on,** before trusting a speedup. TPC-H exposed a case where our Snappy was slower than both libraries, which ClickBench had hidden.
+
 ## Plan: the next step
 
 Build the first real slice of the compiler. Kuba agreed with the overall structure of code emission and async orchestration. The idea of turning pipelines into lists of loops was tested with an interpreter (`poc/src/loops.rs`), and held up. **The slice itself hasn't been started, so check with Kuba before you begin.**
@@ -89,7 +95,7 @@ Beyond what's in `clarifications.md`:
 
 **Local setup.** `local/` isn't checked in. If it's missing, the steps to recreate the data and tools are in the [poc README](poc/README.md).
 
-- `local/data`: integer data (20M rows) as a DuckDB database and Parquet, plus 10 ClickBench partitions (`hits_0`, `hits_10`, ... `hits_90`), about 3 GB in total
+- `local/data`: integer data (20M rows) as a DuckDB database and Parquet, plus 10 ClickBench partitions (`hits_0`, `hits_10`, ... `hits_90`), about 3 GB in total, and TPC-H at scale factor 1 as Parquet (about 0.5 GB)
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
 - DuckDB 2.0.1 comes from Homebrew
 

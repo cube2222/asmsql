@@ -25,6 +25,16 @@ done
 duckdb local/data/hits.db -c "CREATE TABLE hits AS SELECT URL, SearchPhrase FROM read_parquet('local/data/hits/*.parquet', binary_as_string = true)"
 ```
 
+The Snappy benchmarks also use TPC-H data, written by DuckDB and by PyArrow:
+
+```sh
+mkdir -p local/data/tpch
+duckdb -c "INSTALL tpch; LOAD tpch; CALL dbgen(sf = 1);
+  COPY lineitem TO 'local/data/tpch/lineitem_duckdb.parquet' (FORMAT parquet, COMPRESSION snappy);
+  COPY orders TO 'local/data/tpch/orders_duckdb.parquet' (FORMAT parquet, COMPRESSION snappy)"
+uv run --no-project --with pyarrow python poc/pyarrow_tpch.py local/data/tpch
+```
+
 The benchmarks also compare with DataFusion. This builds its CLI for the local CPU, which takes a few minutes:
 
 ```sh

@@ -177,10 +177,9 @@ impl ParquetTable {
         for (morsel, fetch) in &mut *morsels {
             let in_file = &column.files[morsel.file];
             let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
-            let values = group.values(in_file.leaf, column.ty.stored()).map(|(min, max)| [Some(min), Some(max)]);
-            let null = (in_file.optional && group.can_have_nulls(in_file.leaf)).then_some(None);
-            let words = values.into_iter().flatten().chain(null).map(|value| key.first_words(value));
-            let (least, most) = words.fold((u64::MAX, 0), |(least, most), (a, b)| (least.min(a), most.max(b)));
+            let nullable = in_file.optional && group.can_have_nulls(in_file.leaf);
+            let words = key.first_words(group.values(in_file.leaf, column.ty.stored()), nullable);
+            let (least, most) = words.unwrap_or((u64::MAX, u64::MAX));
             (morsel.least, fetch.least) = (least, least);
             largest.push((most, group.rows));
         }

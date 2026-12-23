@@ -131,13 +131,23 @@ pub struct Order {
 pub struct FirstKey {
     /// Its number in the input of the sort.
     pub column: usize,
+    /// Of the rows that pass the filter. Others can have values that don't fit into the bits.
+    pub bounds: Bounds,
     /// The bits that it has in a row, from the first one on.
     pub pieces: Vec<Packed>,
 }
 
 impl FirstKey {
-    /// The smallest and the largest first word that a row with this value can have.
-    pub fn first_words(&self, value: Option<i64>) -> (u64, u64) {
+    /// The smallest and the largest first word of rows that pass the filter, given the smallest and largest value
+    /// of some rows, and whether they can be null. `None` if no row can pass.
+    pub fn first_words(&self, values: Option<(i64, i64)>, nullable: bool) -> Option<(u64, u64)> {
+        let values = values.map(|(min, max)| (min.max(self.bounds.min), max.min(self.bounds.max))).filter(|(min, max)| min <= max);
+        let ends = values.into_iter().flat_map(|(min, max)| [Some(min), Some(max)]).chain((nullable && self.bounds.nullable).then_some(None));
+        ends.map(|value| self.words_of(value)).reduce(|(least, most), (a, b)| (least.min(a), most.max(b)))
+    }
+
+    /// The same for rows with this value.
+    fn words_of(&self, value: Option<i64>) -> (u64, u64) {
         let (mut word, mut others) = (0, u64::MAX);
         for piece in &self.pieces {
             let code = piece.code.encode(value);

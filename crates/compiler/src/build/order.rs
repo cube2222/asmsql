@@ -56,10 +56,10 @@ impl Packing {
     }
 
     /// See [`Order::first`](crate::Order::first).
-    pub fn first_key(&self) -> Option<FirstKey> {
+    pub fn first_key(&self, bounds: &dyn Fn(usize) -> Bounds) -> Option<FirstKey> {
         let (key, pieces) = self.keys.iter().find(|(_, pieces)| pieces.iter().any(|piece| piece.bits > 0))?;
         match key.expr.kind {
-            ExprKind::Column(column) if key.expr.ty != Type::Float => Some(FirstKey { column, pieces: pieces.clone() }),
+            ExprKind::Column(column) => Some(FirstKey { column, bounds: bounds(column), pieces: pieces.clone() }),
             _ => None,
         }
     }

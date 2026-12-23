@@ -252,6 +252,13 @@ fn only_the_best_row_groups_are_read() {
         // With a filter, it depends on the rows, and it starts with a row group for each of the 3 threads. Others can
         // be on their way already once there are enough.
         ("SELECT s, a FROM t WHERE a < 500 ORDER BY s DESC LIMIT 10", 9),
+        // The filter also says something about the key, so a row group can have values that aren't possible in the result.
+        ("SELECT s, a FROM t WHERE s > 3000 ORDER BY s LIMIT 10", 6),
+        ("SELECT s, a FROM t WHERE s < 100000 ORDER BY s DESC LIMIT 10", 6),
+        ("SELECT s, a FROM t WHERE s BETWEEN 5000 AND 9000 ORDER BY s DESC LIMIT 4000", 6),
+        ("SELECT a, s FROM t WHERE a BETWEEN 10 AND 20 ORDER BY a DESC, s LIMIT 100", all),
+        ("SELECT w, s FROM t WHERE w IS NOT NULL ORDER BY w NULLS FIRST, s LIMIT 10", all),
+        ("SELECT n, a FROM t WHERE n >= 17500000 ORDER BY n NULLS FIRST, a LIMIT 10", 6),
         // About 10 rows of each row group pass, so the first one isn't enough.
         ("SELECT s, a FROM t WHERE a < 5 ORDER BY s LIMIT 100", 40),
         // Only about 2 rows of each row group pass, 200 in total, and in any order.
@@ -276,6 +283,10 @@ fn only_the_best_row_groups_are_read() {
         let is_known = !sql.contains("WHERE") && most < 11;
         assert!(if is_known { read == most } else { read <= most }, "{sql}: {read} instead of {most} row groups");
     }
+    // Only fails for the largest number, which is in the middle of the file. It has to, although the first row group has
+    // enough rows.
+    let error = engine.query("SELECT s FROM t WHERE w + s <> 5 ORDER BY s LIMIT 10").unwrap_err().to_string();
+    assert!(error.contains("out of range"), "{error}");
 }
 
 #[test]

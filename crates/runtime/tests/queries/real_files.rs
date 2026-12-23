@@ -11,10 +11,10 @@ fn compare(files: &[&str], per_column: usize) {
     let mut engine = engine();
     let table = engine.open(&paths).unwrap();
     let schema = table.schema();
-    // The numbers that we store for values.
 
     let list: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
     let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}]);\n", list.join(", "));
+    // The numbers that we store for values.
     let number = |c: &Column| match c.ty {
         Type::Date => format!("{} - DATE '1970-01-01'", c.name),
         Type::Decimal { scale, .. } => format!("({} * 1{:0<2$})::BIGINT", c.name, "", scale as usize),

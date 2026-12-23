@@ -265,6 +265,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 ### Known limits
 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it.
+- **At most 94 sums without `GROUP BY`.** With more, the compiler panics, because their registers don't fit into the stack frame. One ClickBench query has 90.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
 

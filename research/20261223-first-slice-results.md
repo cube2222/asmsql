@@ -85,6 +85,7 @@ What happens once per query, on the delta-packed file: 0.04 ms for parsing the S
 - **A kernel takes about 15-75 µs,** from building the IR to executable memory, and up to about 300 µs if it's the first one in a new process. The filter kernel takes 15 µs once the process is warm: about 2 for the IR, 9 for register allocation, and the rest for encoding and memory.
 - **A query needs 1-15 kernels:** one for the pipeline (a second one if there are nulls), and one for each new combination of type, encoding and bit width. Decode kernels are kept for later queries.
 - **In a new process, that adds up to 0.05-0.5 ms,** spread over several threads.
+- **It grows evenly with the size of a query.** A pipeline with a filter took 21 µs with one sum, 143 with 20, and 418 with 60 (best of 300, after the second slice).
 
 ## What we learned
 

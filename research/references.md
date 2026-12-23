@@ -10,6 +10,8 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Tidy Tuples and Flying Start](https://doi.org/10.1007/s00778-020-00643-4) (Kersten et al., 2021, parts, [local copy](papers/tidy-tuples-and-flying-start.pdf)). Umbra's direct x86 backend. Its main gain is compile time, and register allocation matters most. A simple allocator is nearly as good as linear scan, so we built a simple one.
 - [How to Architect a Query Compiler, Revisited](https://doi.org/10.1145/3183713.3196893) (Tahboub et al., 2018, parts, [local copy](papers/how-to-architect-a-query-compiler-revisited.pdf)). LB2, a query compiler written like an interpreter. We kept its symbolic values, but describe pipelines as lists of loops instead of using callbacks.
 
+- [TPDE: A Fast Adaptable Compiler Back-End Framework](https://arxiv.org/abs/2505.22610) (Schwarz et al., 2025). A framework for fast single-pass back-ends, also used for Umbra. Like our allocator, it keeps values that live throughout a loop in fixed registers, and decides the rest locally. It confirms our approach, but has no support for vectors so far. It derives most instruction sequences from C code, which made porting to ARM64 much cheaper for them. Kuba suggested it.
+
 ### Executing queries
 
 - [Morsel-Driven Parallelism](https://db.in.tum.de/~leis/papers/morsels.pdf) (Leis et al., 2014, parts). Threads take small pieces of work from a queue. We use this for scheduling and cancelling. Its two-phase `GROUP BY` is one of the strategies in the prototype. Kuba suggested reading HyPer's papers on merging aggregates.

@@ -141,8 +141,9 @@ fn large_sorts() {
         ("clusters", values(|_, random| (random.below(50) as i64) << 56 | random.below(1 << 12) as i64)),
     ];
     let numbers = values(|i, _| i as i64);
-    // With many small parts, there are some where all rows have the same first two words.
-    let engines = [SortOptions::default(), SortOptions { part_size: 4096, ..Default::default() }].map(|sort| {
+    // With tiny parts, there are some where all rows have the same first two words. There are also more than it makes
+    // at once, so they are split again.
+    let engines = [SortOptions::default(), SortOptions { part_size: 64, ..Default::default() }].map(|sort| {
         let mut columns: Vec<(String, MemoryColumn)> = kinds.iter().map(|(name, values)| (name.to_string(), MemoryColumn::int64(values))).collect();
         columns.push(("n".into(), MemoryColumn::int64(&numbers)));
         let mut engine = Engine::new(Options { sort, ..Default::default() });

@@ -35,6 +35,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Scans only read the fields that a query uses. The eventual optimizer has to make sure of that for all queries, not only simple ones.
 - Anything that has to wait mid-query, such as a lookup in an external database, splits the pipeline.
 - `GROUP BY` first groups in a small table per thread, then merges partitions, and switches to partitioning rows directly if few of them share a group. Groups have to fit in memory for now, or the query fails. By default, they may take half of the machine's memory.
+- On Linux, our programs tell the system's memory allocator to keep freed memory and to take it in large regions. That's up to the program, not the engine as a library, and we use neither another allocator nor a pool of our own.
 
 ## Parquet
 

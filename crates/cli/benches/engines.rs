@@ -15,7 +15,7 @@
 //! needs a while to reach its full speed after a pause, so all engines first run a query a few times
 //! without measuring it, and more often if it's short.
 
-use runtime::{Engine, MemoryColumn, MemoryTable, Options};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, keep_freed_memory};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -298,6 +298,7 @@ fn memory_tables() -> [(&'static str, MemoryTable); 2] {
 }
 
 fn main() {
+    keep_freed_memory();
     let filter = std::env::args().skip(1).find(|a| !a.starts_with("--")).unwrap_or_default();
     let wanted = |name: &str| match &filter[..] {
         "" => QUICK.contains(&name),

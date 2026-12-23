@@ -122,6 +122,7 @@ The scripts for these comparisons weren't kept.
 
 ## Limits
 
+- **On Linux, it needs an allocator that keeps memory.** Otherwise it takes [twice as long](20261223-graviton-results.md#getting-memory-took-half-of-the-time-for-grouping).
 - **All groups have to fit in memory.** By default they may take half of the machine's memory, and a query that needs more fails. The limit doesn't include files and buffers for decompressing.
 - **More than 4 billion rows** can only be grouped if the statistics prove that all sums fit in 64 bits.
 - **At most 31 key columns that can be null.**
@@ -131,4 +132,3 @@ The scripts for these comparisons weren't kept.
 - How much would it help to store rows that go straight to the partitions without counts and with narrower values? The prototype did that, with 12 bytes per row instead of 16.
 - Would it pay off to group by dictionary codes or, for small ranges of keys, without hashing? Both are [loose ideas](20261223-operators-architecture.md#aggregation).
 - How well does this work with keys that are much larger, such as strings?
-- How should memory for groups be kept between queries? On Linux, getting it anew takes [half of the time](20261223-graviton-results.md#half-of-the-time-for-grouping-goes-to-getting-memory).

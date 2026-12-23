@@ -10,12 +10,12 @@ Last updated: 2026-12-23. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT k, sum(v), count(*) FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20"
 ```
 
-It runs on macOS, and on Linux on ARM64. It's faster than both DuckDB 2.0.1 and DataFusion 56 on all 59 benchmark queries, compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It's faster than both DuckDB 2.0.1 and DataFusion 56 on all 59 benchmark queries, except for one on Graviton5 that takes equally long. Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
-| Without groups, 38 queries | 1.2 to 3.3x | 1.1 to 3.8x |
-| With `GROUP BY`, 21 queries | 2.1 to 5.6x | 1.3 to 2.9x |
+| Without groups, 38 queries | 1.2 to 3.3x | 1.0 to 3.8x |
+| With `GROUP BY`, 21 queries | 2.1 to 5.6x | 2.0 to 5.0x |
 
 More in the results of the [first slice](research/20261223-first-slice-results.md), the [faster Snappy](research/20261223-snappy-experiments.md), [grouping](research/20261223-grouping-results.md), and [Graviton5](research/20261223-graviton-results.md).
 
@@ -88,6 +88,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/totals.rs               queries without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
   src/result.rs               the rows of a result
+  src/allocator.rs            settings for Linux's memory allocator, for programs to call when they start
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
 
 crates/cli/                 the `sqlasm` tool
@@ -106,8 +107,8 @@ local/                      data and tools, not checked in
 - **Emitting assembly isn't a runtime win by itself.** Umbra's direct backends mainly gained compile time, and in the FNV project, better instructions alone gained nothing. Its 7.4x came from removing dependencies and interleaving work, with exotic instructions on top.
 - **That works where code waits on its own results, not on memory.** It worked for Snappy, but our simple filter can't gain this way.
 - **Data that Snappy couldn't compress doesn't have to be copied.** Kernels read it right where it is in the file. Decompressing in cache-sized pieces, on the other hand, gained nothing. ([Details](research/20261223-snappy-experiments.md#2-using-uncompressed-stretches-in-place))
-- **On Linux, getting memory from the system is slow.** It takes half of the time of a `GROUP BY` with many groups. ([Details](research/20261223-graviton-results.md#half-of-the-time-for-grouping-goes-to-getting-memory))
-- **`GROUP BY` with many groups is our biggest lead,** at 5-6x over both engines on the M4. No strategy wins everywhere, but choosing at runtime works. ([Details](research/20261223-grouping-results.md#what-made-it-faster))
+- **On Linux, getting memory from the system is slow.** It took half of the time of a `GROUP BY` with many groups, until we changed three settings of its allocator. ([Details](research/20261223-graviton-results.md#getting-memory-took-half-of-the-time-for-grouping))
+- **`GROUP BY` with many groups is our biggest lead,** at about 5x over both engines, and up to 5.6x on the M4. No strategy wins everywhere, but choosing at runtime works. ([Details](research/20261223-grouping-results.md#what-made-it-faster))
 - **Branches that the CPU can't predict cost more than extra instructions,** also in the Rust code around kernels, and memory that doesn't fit in the cache costs more than extra copies.
 - **Step size, batch size and early prefetching mattered much less than expected** on the M4.
 - **ClickBench's biggest columns are plain strings,** so dictionary tricks alone aren't enough.
@@ -189,7 +190,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
-- **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column.
+- **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
 
 ### Not in the slice
 

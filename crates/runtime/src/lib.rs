@@ -1,5 +1,6 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
+mod allocator;
 mod groups;
 mod kernels;
 mod memory;
@@ -11,6 +12,7 @@ mod snappy;
 mod storage;
 mod totals;
 
+pub use allocator::keep_freed_memory;
 pub use compiler::{Column, ColumnType, Schema};
 pub use groups::{GroupOptions, Strategy};
 pub use kernels::Compiled;

@@ -559,6 +559,7 @@ While several agents work at once (Kuba, 2026-12-23):
 **Things that cost time before:**
 
 - Short queries need a warm-up of about 0.1 s before measuring, and the same one for all engines. Without it, the CPU isn't at full speed yet, and a query of 1.4 ms looked like 2.7 ms.
+- On Linux, how a file got into the page cache matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory. Dropping the file from the cache (`posix_fadvise` with `DONTNEED`) and reading it again from start to end fixed it. Do this for all files before a full benchmark, and compare versions in turns, not with older numbers.
 - The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that the query that's repeated at the end takes about as long as at the start.
 - DuckDB 2.0 changes its CLI output when it detects an AI agent. Pass `-no-agent`.
 - No PDF tools are installed, and the Read tool can't open PDFs without them. Text can be extracted with a few lines of Swift using PDFKit (`PDFDocument(url:)`, then `page(at:)?.string`).

@@ -12,8 +12,11 @@ use std::mem::offset_of;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sorter {
     /// Finds the part that each row belongs to, and counts the rows of each. There are `1 << levels` parts,
-    /// and `compared` words in each splitter, one or two.
+    /// and `compared` words in each splitter, one or two. This searches the splitters step by step.
     Assign { words: usize, compared: usize, levels: usize },
+    /// The same if splitters have one word and are spread rather evenly. This looks at the first bits of a row,
+    /// which leave at most `splitters` of them to compare with.
+    AssignDirectly { words: usize, splitters: usize },
     /// Moves rows to the parts that were found.
     Distribute { words: usize },
     /// Finds the smallest and largest first word, and whether the rows are in order already.
@@ -33,9 +36,14 @@ pub enum Sorter {
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct SortState {
-    /// A tree with one splitter less than there are parts, level by level, starting at position 1. A row is
-    /// in the part whose number is how many splitters aren't larger.
+    /// A row is in the part whose number is how many splitters aren't larger.
+    ///
+    /// For `Assign`, they are a tree with one splitter less than there are parts, level by level, starting at
+    /// position 1. For `AssignDirectly`, this has the largest row before each splitter, in order. They start after
+    /// as many unused numbers as there are parts, and the largest possible number comes last.
     pub splitters: *const u64,
+    /// For each range of rows, the number of its first part, plus how many parts there are.
+    pub ranges: *const u16,
     /// The part of each row, plus how many parts there are.
     pub parts: *mut u16,
     /// The number of rows of each part, or for each value of the first and then of the second digit. Those of
@@ -57,10 +65,10 @@ pub struct SortState {
     pub larger: u64,
     /// Which word has the digit, from 0.
     pub digit_word: u64,
-    /// Subtracted from a word before looking at its digits.
+    /// Subtracted from a word before looking at its digits, or at its first bits.
     pub base: u64,
     pub shifts: [u64; 2],
-    /// The value of the largest digit.
+    /// The value of the largest digit, or the number of the last range.
     pub mask: u64,
     /// How far rows can be moved in total.
     pub moves: u64,
@@ -122,6 +130,7 @@ impl Sorter {
     pub fn generate(self) -> Function {
         match self {
             Sorter::Assign { words, compared, levels } => assign(words, compared, levels),
+            Sorter::AssignDirectly { words, splitters } => assign_directly(words, splitters),
             Sorter::Distribute { words } => distribute(words),
             Sorter::Inspect { words } => inspect(words),
             Sorter::Refer { words } => refer(words),
@@ -152,6 +161,36 @@ fn assign(words: usize, compared: usize, levels: usize) -> Function {
             let (splitter_high, splitter_low) = f.ldp_x(splitter, 0);
             part = f.descend_xx(part, high, low, splitter_high, splitter_low);
         }
+    }
+    f.strh(part, parts, 0);
+    let next = f.add_p_imm(parts, 2);
+    f.set(parts, next);
+    add_one(f, counts, part);
+    l.next(words);
+    l.finish()
+}
+
+fn assign_directly(words: usize, splitters: usize) -> Function {
+    let (mut l, (all, parts, counts, ranges, base, shift, last)) = Loop::new(|f, state| {
+        (
+            pointer(f, state, offset_of!(SortState, splitters)),
+            pointer(f, state, offset_of!(SortState, parts)),
+            pointer(f, state, offset_of!(SortState, counts)),
+            pointer(f, state, offset_of!(SortState, ranges)),
+            number(f, state, offset_of!(SortState, base)),
+            number(f, state, offset_of!(SortState, shifts)),
+            number(f, state, offset_of!(SortState, mask)),
+        )
+    });
+    let f = &mut l.f;
+    let word = f.ldr_x(l.row, 0);
+    let distance = f.sub_or_zero_x(word, base);
+    let range = f.lsr_x_by(distance, shift);
+    let range = f.select_x(range, Cond::Below, last, range, last);
+    let mut part = f.ldrh_at(ranges, range);
+    for _ in 0..splitters {
+        let before = f.ldr_x_at(all, part);
+        part = f.add_if_above_x(part, word, before);
     }
     f.strh(part, parts, 0);
     let next = f.add_p_imm(parts, 2);

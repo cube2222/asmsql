@@ -41,6 +41,7 @@ impl Random {
 
 const STATE: SortState = SortState {
     splitters: null_mut(),
+    ranges: null_mut(),
     parts: null_mut(),
     counts: null_mut(),
     ends: null_mut(),
@@ -114,6 +115,23 @@ fn parts() {
         let expected: Vec<usize> = rows.chunks_exact(words).map(part_of).collect();
         assert!(found.iter().map(|part| *part as usize - parts).eq(expected.iter().copied()), "seed {seed}");
         assert!((0..parts).all(|part| counts[parts + part] as usize == expected.iter().filter(|p| **p == part).count()));
+
+        if compared == 1 && splitters[0][0] > 0 {
+            // The same with ranges of rows, which take as many steps as they have splitters.
+            let (base, last) = (splitters[0][0] - 1, splitters[parts - 2][0] - 1);
+            let shift = random.below(6) + (64 - (last - base).leading_zeros() as usize).saturating_sub(6);
+            let range_of = |word: u64| (word.saturating_sub(base) >> shift).min((last - base) >> shift) as usize;
+            let mut in_ranges = vec![0; range_of(last) + 1];
+            splitters.iter().for_each(|splitter| in_ranges[range_of(splitter[0] - 1)] += 1);
+            let ranges: Vec<u16> = (0..in_ranges.len()).map(|i| (parts + in_ranges[..i].iter().sum::<usize>()) as u16).collect();
+            let before: Vec<u64> = std::iter::repeat_n(0, parts).chain(splitters.iter().map(|s| s[0] - 1)).chain([u64::MAX]).collect();
+            let (mut found, mut same) = (vec![0u16; count], vec![0u32; 2 * parts]);
+            let mut state = SortState { splitters: before.as_ptr(), ranges: ranges.as_ptr(), parts: found.as_mut_ptr(), counts: same.as_mut_ptr(), base, shifts: [shift as u64, 0], mask: range_of(last) as u64, ..STATE };
+            let memory = [range(&before), range(&ranges), range(&found), range(&same)];
+            run(Sorter::AssignDirectly { words, splitters: *in_ranges.iter().max().unwrap() }, &rows, words, &mut state, &memory, random);
+            assert!(found.iter().map(|part| *part as usize - parts).eq(expected.iter().copied()), "seed {seed}");
+            assert_eq!(same, counts);
+        }
 
         // With some space between the parts.
         let mut output: Vec<Vec<u64>> = (0..parts).map(|part| vec![7; counts[parts + part] as usize * words]).collect();

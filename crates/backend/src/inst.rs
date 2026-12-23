@@ -257,6 +257,16 @@ instructions! { cpu;
         "cmp x{b}, x{d}\nsbcs xzr, x{a}, x{c}\ncset x{e}, lo"
         [0xeb00001f | d << 16 | b << 5, 0xfa00001f | c << 16 | a << 5, 0x9a9f27e0 | e]
         { ((a, b) < (c, d)) as u64 }
+    /// `n - m`, or 0 if that's negative.
+    sub_or_zero_x(n: X, m: X) -> (d: X)
+        "subs x{d}, x{n}, x{m}\ncsel x{d}, x{d}, xzr, hs"
+        [0xeb000000 | m << 16 | n << 5 | d, 0x9a9f2000 | d << 5 | d]
+        { n.saturating_sub(m) }
+    /// `n`, and 1 more if `a > b`.
+    add_if_above_x(n: X, a: X, b: X) -> (d: X)
+        "cmp x{a}, x{b}\ncinc x{d}, x{n}, hi"
+        [0xeb00001f | b << 16 | a << 5, 0x9a809400 | n << 16 | n << 5 | d]
+        { n.wrapping_add((a > b) as u64) }
     /// One step down a binary tree that's stored level by level: `2 * i`, and 1 more if `a >= b`.
     descend_x(i: X, a: X, b: X) -> (d: X)
         "cmp x{a}, x{b}\nadc x{d}, x{i}, x{i}"
@@ -321,6 +331,9 @@ instructions! { cpu;
     /// Loads 16 bits from any offset below 256.
     ldurh(p: P, off: AnyOffset) -> (t: X)
         "ldurh w{t}, [x{p}, #{off}]" [0x78400000 | off << 12 | p << 5 | t] { cpu.load::<u16>(p + off) as u64 }
+    /// Loads 16 bits without extending the sign.
+    ldrh_at(p: P, i: Index) -> (t: X)
+        "ldrh w{t}, [x{p}, x{i}, lsl #1]" [0x78607800 | i << 16 | p << 5 | t] { cpu.load::<u16>(p + i * 2) as u64 }
     ldrb(p: P, off: Offset1) -> (t: X)
         "ldrb w{t}, [x{p}, #{off}]" [0x39400000 | off << 10 | p << 5 | t] { cpu.load::<u8>(p + off) as u64 }
     ldrb_at(p: P, i: Index) -> (t: X)

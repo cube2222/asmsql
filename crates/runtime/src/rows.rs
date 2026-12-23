@@ -78,14 +78,19 @@ impl<'a> Chunk<'a> {
 
     /// Splits the rows into pieces of at most this many numbers, which has to be a multiple of their size. All rows
     /// of a piece are from the same part of the table.
-    pub fn pieces(&self, most: usize) -> impl Iterator<Item = &[i64]> {
+    pub fn pieces(&mut self, most: usize) -> impl Iterator<Item = &mut [i64]> {
         let ends = self.starts[1..].iter().copied().chain([self.numbers.len()]);
-        self.starts.iter().zip(ends).flat_map(move |(start, end)| self.numbers[*start..end].chunks(most))
+        let mut rest = &mut self.numbers[..];
+        self.starts.iter().zip(ends).flat_map(move |(start, end)| {
+            let (piece, after) = std::mem::take(&mut rest).split_at_mut(end - start);
+            rest = after;
+            piece.chunks_mut(most)
+        })
     }
 }
 
-/// How many numbers there have to be before the next ones start a new piece.
-const SMALLEST_PIECE: usize = 1 << 12;
+/// How many numbers a morsel or several of them need to have, so that they become a piece.
+const SMALL_PIECE: usize = 1 << 12;
 
 /// The largest size of a new chunk, in numbers, unless a single batch needs more.
 const LARGEST_CHUNK: usize = 1 << 17;
@@ -97,6 +102,8 @@ pub struct Writer<'a> {
     width: usize,
     /// Only one if just the best rows are needed.
     chunks: Vec<Chunk<'a>>,
+    /// How many numbers were added since the last piece started.
+    in_piece: usize,
     /// The largest row that's still good enough.
     bound: Vec<u64>,
 }
@@ -108,6 +115,7 @@ impl<'a> Writer<'a> {
             shared,
             width: order.map_or(shared.query.width, |order| order.words),
             chunks: vec![],
+            in_piece: 0,
             bound: vec![u64::MAX; order.map_or(0, |order| order.key_bits.div_ceil(64))],
         }
     }
@@ -129,6 +137,7 @@ impl<'a> Writer<'a> {
         let numbers = &mut self.chunks.last_mut().unwrap().numbers;
         let new = unsafe { state.output.offset_from(numbers.as_ptr()) as usize } - numbers.len();
         unsafe { numbers.set_len(numbers.len() + new) };
+        self.in_piece += new;
         if self.shared.takes_any() {
             let Results { needed, made, .. } = self.shared;
             let new = new / self.width;
@@ -149,9 +158,10 @@ impl<'a> Writer<'a> {
     fn end_morsel(&mut self) {
         if let Some(chunk) = self.chunks.last_mut()
             && self.shared.best().is_none()
-            && chunk.numbers.len() >= chunk.starts.last().unwrap() + SMALLEST_PIECE
+            && self.in_piece >= SMALL_PIECE
         {
             chunk.starts.push(chunk.numbers.len());
+            self.in_piece = 0;
         }
     }
 

@@ -215,6 +215,20 @@ fn groups_need_memory() {
     assert_eq!(run(30, "SELECT count(*) FROM t WHERE k < 1000 GROUP BY k").unwrap().rows.len(), 1000);
 }
 
+/// Rows count towards the same limit as groups, while they are sorted and as a result. With a limit, there are
+/// never many of them.
+#[test]
+fn rows_need_memory() {
+    let columns = || vec![("k", MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))];
+    let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, ..Default::default() }, sql);
+    for sql in ["SELECT k FROM t", "SELECT k FROM t ORDER BY k"] {
+        assert_eq!(run(1000, sql).unwrap().rows.len(), 1_000_000);
+        assert_eq!(run(5, sql).unwrap_err().to_string(), "the query needs more than the limit of 5 MB of memory");
+    }
+    assert_eq!(run(5, "SELECT k FROM t ORDER BY k DESC LIMIT 1000").unwrap().rows.len(), 1000);
+    assert_eq!(run(5, "SELECT k FROM t WHERE k > 5 LIMIT 1000").unwrap().rows.len(), 1000);
+}
+
 #[test]
 fn only_the_final_sum_can_overflow() {
     let sum = |values: &[i64]| {
@@ -281,6 +295,10 @@ fn types_and_outputs() {
         "SELECT sum(i) FROM t WHERE i > 5 HAVING count(*) = 0",
         "SELECT count(*) > 3, sum(i) < 3, 7, -5000000000 FROM t",
         "SELECT sum(i) = 0 FROM t WHERE i > 5",
+        "SELECT sum(i), count(*) FROM t ORDER BY sum(i) DESC, 2 LIMIT 5",
+        "SELECT sum(i) FROM t OFFSET 1",
+        "SELECT sum(i) FROM t LIMIT 0",
+        "SELECT i, i, * FROM t",
         "SELECT i, count(*) > 1, sum(i) = 2, 7 FROM t GROUP BY i",
         "SELECT d, small, large, i, count(*) FROM t GROUP BY i, d, small, large",
     ];

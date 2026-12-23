@@ -49,6 +49,32 @@ DuckDB 2.0.1 and DataFusion 56.0.0, both with default settings. DataFusion and o
 
 Source: `cargo bench -p cli -- all`, on both machines
 
+### With 25 times as many rows
+
+Most of our benchmark queries take a few milliseconds, so Kuba asked whether that extrapolates, or whether we mostly measure setup. We ran some queries over the same 20M rows, and over 5 and 25 copies of the file. Best of 5 runs in ms, or of 3 with several copies:
+
+| Query | Rows | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|---|
+| Filter and sum, plain | 20M | 22 | 25 | 9.3 | 2.4x |
+| | 100M | 100 | 169 | 42.9 | 2.3x |
+| | 500M | 495 | 634 | 208.5 | 2.4x |
+| The same, delta-packed | 20M | 14 | 11 | 4.6 | 2.4x |
+| | 100M | 62 | 69 | 18.0 | 3.4x |
+| | 500M | 297 | 274 | 85.0 | 3.2x |
+| `GROUP BY`, 2M groups | 20M | 146 | 133 | 34.4 | 3.9x |
+| | 100M | 732 | 689 | 128.6 | 5.4x |
+| | 500M | 3,456 | 3,269 | 598.0 | 5.5x |
+| `ORDER BY` with `LIMIT 10 OFFSET 10000` | 20M | 30 | 172 | 5.7 | 5.3x |
+| | 100M | 92 | 1,235 | 19.6 | 4.7x |
+| | 500M | 372 | 3,999 | 87.6 | 4.2x |
+
+- **The lead holds with more rows,** and grows for two of the four queries. Only for the best rows, it shrinks a bit.
+- **25 times the rows took us 15 to 22 times as long,** so short queries make us look slightly slower than we are, not faster.
+- **Ours ran in a new process each time,** and the other two repeated the query in the same one. That's why grouping 20M rows takes longer here than in the table above.
+- **This doesn't cover everything about large data.** All copies are the same file, so it's always in memory, and the number of groups stays the same.
+
+The script for this wasn't kept.
+
 ## Getting memory took half of the time for grouping
 
 At first, `GROUP BY` with many groups took twice as long as on the M4, and led by only 1.3 to 2.9x. Half of the time went to getting memory from the system:

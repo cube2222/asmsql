@@ -1,0 +1,26 @@
+@idea.md
+@clarifications.md
+
+- Use subagents for development when it makes sense.
+- Don't worry about backwards compatibility at any stage of development for now. This is all greenfield with no prod. No defensive programming either. When refactoring stuff, feel empowered to remove what's worth removing.
+- Please commit after cohesive changes you make (features, fixes, etc.).
+- Version control is jj (colocated with git). Use `jj` commands, not `git`.
+
+Whenever I ask you to write down research notes, make sure to make them human-readable, sound natural, and put them into the ./research/ dir. They will be useful for future reference. They should be comprehensive but also kept to a reasonable size. You can find existing notes there. Feel free to adjust pages there as we change approach or find out new things. Make sure to provide links to sources and references in the docs, reasonably close to the claims (e.g. section end, not document end).
+
+Research notes in @./research/ record what we've learned: facts, each with a source, plus open questions. Don't put recommendations, plans, designs, spike or PoC proposals, or your own inferences in them unless I explicitly ask. If an inference is needed to connect facts, label it as such and keep it short. Share suggestions and designs in chat instead; I'll decide whether they get written down. When you record something I told you, or something from a meeting, say where it came from, and keep it apart from what you verified yourself. When providing me as the source, attribute it to Kuba (my name).
+
+Be very proactive about correcting misconceptions or mistakes you discover in our research notes. Make sure every file you put into ./research/ is prefixed with the creation date, like ./research/20261223-file-name.md
+
+There's also some relevant papers in ./research/papers, though don't overfocus on them. They're more as "relevant stuff" but my goal is that with our agent-first approach we can improve on their results a lot.
+
+Also, note the current state of our project as well as additional learnings I bring you in @current_status.md
+
+As part of the project, make sure to write idiomatic and reasonably well-structured code. Use tests, esp. end-to-end or integration tests (they give me the most trust).
+
+## Agent-Written Notes
+
+### Placeholder Section
+
+- Placeholder Note
+- Other Placeholder Note

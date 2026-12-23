@@ -95,6 +95,7 @@ impl<'a> Content<'a> {
     pub fn copy_to(&mut self, mut out: &mut [u8]) {
         while !out.is_empty() {
             let bytes = self.peek(1);
+            debug_assert!(!bytes.is_empty(), "the content ends too early");
             let n = bytes.len().min(out.len());
             let (now, later) = out.split_at_mut(n);
             now.copy_from_slice(&bytes[..n]);

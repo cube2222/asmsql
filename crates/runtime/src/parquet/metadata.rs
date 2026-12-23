@@ -516,6 +516,17 @@ mod tests {
         assert_eq!(ty(INT32, Some(13), none, None), Err("whose type can't be read yet"));
     }
 
+    #[test]
+    fn unsigned_integers() {
+        // The bits, and whether it's signed, in the field for integers.
+        let meaning = |bits, signed: bool| Meaning::logical(&mut Reader::new(&[0xac, 0x13, bits, if signed { 0x11 } else { 0x12 }, 0, 0]));
+        for (bits, signed) in [(8, true), (32, true), (64, true), (8, false), (16, false)] {
+            assert!(meaning(bits, signed) == Meaning::Integer, "{bits} bits");
+        }
+        // The larger half of these would become negative.
+        assert!(meaning(32, false) == Meaning::Other && meaning(64, false) == Meaning::Other);
+    }
+
     /// A v1 page of parquet-java with the number 7. Its levels have the old encoding, if there are any.
     #[test]
     fn required_columns_have_no_levels() {

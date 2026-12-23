@@ -19,7 +19,8 @@ pub struct RandomFile {
 
 /// Writes some rows of a table. `exotic` also uses what DuckDB can't read.
 pub fn write(columns: &[TestColumn], rows: Range<usize>, exotic: bool, random: &mut Random) -> RandomFile {
-    let mut writer = Writer { random, exotic, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
+    let old_statistics = random.below(4) == 0;
+    let mut writer = Writer { random, exotic, old_statistics, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
     writer.file(columns, rows);
     RandomFile { bytes: writer.bytes, layout: writer.layout }
 }
@@ -27,6 +28,8 @@ pub fn write(columns: &[TestColumn], rows: Range<usize>, exotic: bool, random: &
 struct Writer<'a> {
     random: &'a mut Random,
     exotic: bool,
+    /// Whether the bounds in statistics are only in the fields that older writers used.
+    old_statistics: bool,
     bytes: Vec<u8>,
     layout: String,
 }
@@ -257,7 +260,7 @@ impl Writer<'_> {
             let path = [&[name], rest].concat().into_iter().map(String::from).collect();
             Leaf { ty, path, definition, repetition }
         };
-        let (schema, leaves) = match self.random.below(7) {
+        let (schema, leaves) = match self.random.below(8) {
             0 => (vec![value(DOUBLE, OPTIONAL, name)], vec![leaf(DOUBLE, &[], 1, 0)]),
             // Text, and a large unsigned integer.
             1 => (vec![value(BYTE_ARRAY, OPTIONAL, name).i32(6, 0)], vec![leaf(BYTE_ARRAY, &[], 1, 0)]),
@@ -272,6 +275,13 @@ impl Writer<'_> {
             4 => {
                 let schema = vec![group(OPTIONAL, name, 1).i32(6, 3), group(REPEATED, "list", 1), value(INT64, OPTIONAL, "element")];
                 (schema, vec![leaf(INT64, &["list", "element"], 3, 1)])
+            }
+            // A variant, which is the only type with a single byte in its annotation.
+            5 => {
+                let annotation = Struct::new().structure(16, Struct::new().byte(1, 1));
+                let parts = [value(BYTE_ARRAY, REQUIRED, "metadata"), value(BYTE_ARRAY, REQUIRED, "value")];
+                let schema = [group(OPTIONAL, name, 2).structure(10, annotation)].into_iter().chain(parts).collect();
+                (schema, vec![leaf(BYTE_ARRAY, &["metadata"], 1, 0), leaf(BYTE_ARRAY, &["value"], 1, 0)])
             }
             _ => {
                 let schema = vec![
@@ -409,18 +419,20 @@ impl Writer<'_> {
         if self.chance(4) {
             return None;
         }
-        let all = self.chance(2);
-        let [old, has_nulls, has_max, has_min] = [false, all, all, all].map(|always| always || self.chance(2));
+        let (all, old) = (self.chance(2), self.old_statistics);
+        let [has_nulls, has_max, has_min] = [(); 3].map(|()| all || self.chance(2));
+        let [has_old, has_max, has_min] = [old || self.chance(2), has_max && !old, has_min && !old];
         let nulls = values.iter().filter(|v| v.is_none()).count();
         let bounds = values.iter().flatten().min().zip(values.iter().flatten().max());
         let encode = |value: i64| physical.encode(value);
 
         let mut statistics = Struct::new();
         let mut noted = String::new();
-        if let Some((min, max)) = bounds.filter(|_| old) {
+        if let Some((min, max)) = bounds.filter(|_| has_old) {
             // It was never clear how to compare bytes for these, so they can be the wrong way around. DuckDB and
             // DataFusion trust them anyway.
             let (min, max) = if physical.is_integer() || !self.exotic { (min, max) } else { (max, min) };
+            write!(noted, " old max {max}, old min {min},").unwrap();
             statistics = statistics.binary(1, &encode(*max)).binary(2, &encode(*min));
         }
         if has_nulls {

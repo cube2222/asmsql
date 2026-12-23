@@ -26,4 +26,7 @@ Some extra notes / ideas, which are very loose and may not actually be the way t
   - we can do stuff like raw asm emission everywhere quite easily, even though there's a lot of it to write out
 - We can also have an optimization pass on the emitted asm itself
 - Morsel driven parallelism
-- Re architecture of the compiler, I do think that the "
+- Re architecture of the compiler, I do think that the how-to-architect-a-query-compiler-revisited.pdf paper is a decent approach, but again, you may be able to come up with something much better.
+- With something like OctoSQL which doesn't do subquery decorellation (fwiw sometimes nested / lateral joins are valuable, esp. if joining with an external database that's too large and slow to scan and better handled using point queries), so a subplan may have to be run repeatedly. A subquery can also be in expression position (though ideally this we should be able to translate into something lateral join shaped I believe).
+  - Nested scopes need to work well.
+- My hope is that with direct query => assembly compilation (possibly without an IR even), while it's more work, we can take advantage of higher level structures and shapes to do stronger optimization of the asm code generated.

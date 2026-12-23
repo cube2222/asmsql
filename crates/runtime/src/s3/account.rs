@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::{Request, Response, request::Parts};
 use reqsign_aws_v4::{Credential, DefaultCredentialProvider, IMDSv2RegionProvider, ProcessCredentialProvider, RequestSigner, SharedConfig};
 use reqsign_core::{
-    CommandExecute, CommandOutput, Context, Error, FileRead, HttpSend, OsEnv, ProvideCredential, Result, SignRequest,
+    CommandExecute, CommandOutput, Context, Env, Error, FileRead, HttpSend, OsEnv, ProvideCredential, Result, SignRequest,
     SigningCredential, crypto::CryptoProvider,
 };
 use std::{io, time::Duration};
@@ -29,7 +29,11 @@ pub struct Account {
 
 impl Account {
     pub fn new(options: S3Options) -> Self {
-        let context = Context::new().with_env(OsEnv).with_file_read(System).with_command_execute(System).with_http_send(System);
+        Self::with_env(options, OsEnv)
+    }
+
+    fn with_env(options: S3Options, env: impl Env) -> Self {
+        let context = Context::new().with_env(env).with_file_read(System).with_command_execute(System).with_http_send(System);
         Account { options, context: context.with_crypto(System), current: Default::default() }
     }
 
@@ -68,19 +72,19 @@ impl Account {
         {
             return Ok(found.clone());
         }
-        Ok(current.insert(self.provider().await?.provide_credential(&self.context).await?).clone())
+        Ok(current.insert(self.find_credential().await?).clone())
     }
 
-    async fn provider(&self) -> Result<DefaultCredentialProvider> {
-        let mut provider = DefaultCredentialProvider::builder();
-        if !is_ec2() {
-            provider = provider.no_imds();
+    async fn find_credential(&self) -> Result<Option<Credential>> {
+        let in_variables = self.context.env_var("AWS_ACCESS_KEY_ID").is_some();
+        if !in_variables && SharedConfig::new().load(&self.context).await?.get("login_session").is_some() {
+            // `reqsign` doesn't know credentials from `aws login`, but whoever has them also has the tool.
+            let tool = ProcessCredentialProvider::new().with_command("aws configure export-credentials --format process");
+            return tool.provide_credential(&self.context).await;
         }
-        // `reqsign` doesn't know credentials from `aws login`, but whoever has them also has the tool.
-        if SharedConfig::new().load(&self.context).await?.get("login_session").is_some() {
-            provider = provider.process(ProcessCredentialProvider::new().with_command("aws configure export-credentials --format process"));
-        }
-        Ok(provider.build())
+        let provider = DefaultCredentialProvider::builder();
+        let provider = if is_ec2() { provider } else { provider.no_imds() };
+        provider.build().provide_credential(&self.context).await
     }
 }
 
@@ -147,4 +151,95 @@ fn hash<const N: usize>(algorithm: &'static digest::Algorithm, input: &[u8]) -> 
 
 fn keyed_hash<const N: usize>(algorithm: hmac::Algorithm, key: &[u8], input: &[u8]) -> [u8; N] {
     hmac::sign(&hmac::Key::new(algorithm, key), input).as_ref().try_into().expect("the algorithm has this length")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqsign_core::StaticEnv;
+
+    const CONFIG: &str = "
+[default]
+region = somewhere
+endpoint_url = http://default
+[profile keys]
+region = there
+[profile process]
+credential_process = cat DIRECTORY/process
+";
+
+    const PROCESS: &str = r#"{"Version": 1, "AccessKeyId": "from-process", "SecretAccessKey": "secret"}"#;
+
+    const CREDENTIALS: &str = "
+[keys]
+aws_access_key_id = from-file
+aws_secret_access_key = secret
+";
+
+    /// An account in an environment that has these files and variables.
+    fn account(variables: &[(&str, &str)], options: S3Options) -> Account {
+        let directory = std::env::temp_dir().join(format!("account-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = directory.join(name);
+            std::fs::write(&path, text.replace("DIRECTORY", &directory.display().to_string())).unwrap();
+            path.display().to_string()
+        };
+        file("process", PROCESS);
+        let files = [("AWS_CONFIG_FILE", file("config", CONFIG)), ("AWS_SHARED_CREDENTIALS_FILE", file("credentials", CREDENTIALS))];
+        let variables = variables.iter().map(|(name, value)| (*name, value.to_string())).chain(files);
+        let envs = variables.map(|(name, value)| (name.to_string(), value)).collect();
+        Account::with_env(options, StaticEnv { home_dir: None, envs })
+    }
+
+    /// Whose credentials are used, the region and the endpoint.
+    fn settings(variables: &[(&str, &str)], options: S3Options) -> (Option<String>, String, Option<String>) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let account = account(variables, options);
+            let mut request = Request::get("https://bucket.s3.amazonaws.com/key?a=b").body(()).unwrap().into_parts().0;
+            let region = account.region().await.unwrap();
+            let signed = account.sign(&mut request, &region).await.unwrap();
+            let header = request.headers.get("authorization").map(|header| header.to_str().unwrap());
+            assert_eq!(signed, header.is_some());
+            let id = header.map(|header| {
+                let scope = header.split_once("Credential=").unwrap().1.split(',').next().unwrap();
+                let [id, _, signed_region, "s3", "aws4_request"] = scope.split('/').collect::<Vec<_>>()[..] else { panic!("{header}") };
+                assert_eq!(signed_region, region);
+                id.to_string()
+            });
+            (id, region, account.endpoint().await.unwrap())
+        })
+    }
+
+    #[test]
+    fn settings_from_the_environment() {
+        let expected = |id: Option<&str>, region: &str, endpoint: Option<&str>| (id.map(String::from), region.to_string(), endpoint.map(String::from));
+        let find = |variables: &[(&str, &str)]| settings(variables, S3Options::default());
+        assert_eq!(find(&[]), expected(None, "somewhere", Some("http://default")));
+        assert_eq!(find(&[("AWS_PROFILE", "keys")]), expected(Some("from-file"), "there", None));
+        assert_eq!(find(&[("AWS_PROFILE", "process")]), expected(Some("from-process"), "us-east-1", None));
+        let keys = [("AWS_ACCESS_KEY_ID", "from-env"), ("AWS_SECRET_ACCESS_KEY", "secret"), ("AWS_REGION", "here")];
+        assert_eq!(find(&keys), expected(Some("from-env"), "here", Some("http://default")));
+        assert_eq!(find(&[("AWS_ENDPOINT_URL_S3", "http://s3")]).2.unwrap(), "http://s3");
+        // Options win.
+        let options = S3Options { endpoint: Some("http://mine".into()), region: Some("mine".into()), sign: false, ..Default::default() };
+        assert_eq!(settings(&keys, options), expected(None, "mine", Some("http://mine")));
+    }
+
+    /// It would take much longer than the requests themselves.
+    #[test]
+    fn credentials_are_only_searched_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            for profile in ["default", "keys"] {
+                let account = account(&[("AWS_PROFILE", profile)], S3Options::default());
+                assert!(account.current.lock().await.is_none());
+                let first = account.credential().await.unwrap();
+                let found = account.current.lock().await.clone().expect("it remembers what it found, or that there's nothing");
+                assert_eq!(found.is_some(), profile == "keys");
+                assert_eq!(first.is_some(), found.is_some());
+            }
+        });
+    }
 }

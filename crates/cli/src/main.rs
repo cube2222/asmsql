@@ -49,7 +49,8 @@ fn main() -> ExitCode {
         let compiled = &result.compiled;
         eprintln!("{total:.1?} in total. Generated {} kernels in {:.1?}, added up over all threads.", compiled.kernels, compiled.time);
     }
-    ExitCode::SUCCESS
+    // Nobody has to wait for closing connections and files, or for freeing memory.
+    std::process::exit(0)
 }
 
 fn print(result: &QueryResult) -> io::Result<()> {

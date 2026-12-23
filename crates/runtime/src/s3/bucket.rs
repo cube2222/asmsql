@@ -221,7 +221,7 @@ impl Bucket {
             let status = answer.response.status();
             let mut message = message(status, &String::from_utf8_lossy(&answer.body().await?));
             if status == StatusCode::FORBIDDEN && !signed {
-                message += " (the request wasn't signed, because there are no credentials)";
+                message += " (the request wasn't signed, because no credentials were found)";
             }
             let temporary = status.is_server_error() || [StatusCode::TOO_MANY_REQUESTS, StatusCode::REQUEST_TIMEOUT].contains(&status);
             return Err(Failure { error: io::Error::other(message), temporary, overloaded: true });

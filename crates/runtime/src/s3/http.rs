@@ -109,6 +109,8 @@ impl Connection {
         let mut body = vec![];
         match length {
             Length::Known(len) => {
+                // With room for some padding, so that adding it doesn't need another copy.
+                body.reserve_exact(len + 64);
                 body.resize(len, 0);
                 self.read_exact(&mut body).await?;
             }

@@ -14,33 +14,43 @@ use std::{
 const FILES: usize = 120;
 /// Rows in each of the small files, which are larger than a usual footer this way.
 const ROWS: usize = 10_000;
+/// Row groups of about 150 KB in one of the files.
+const GROUPS: usize = 100;
 
-/// Many small files, and a large one. Its two columns `a` and `v` are far apart, and too large for a
-/// single request.
+/// Many small files, a large one, and one with many row groups. In the large one, the columns `a` and `v`
+/// are far apart, and too large for a single request.
 static DATA: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
     let directory = Directory::new("s3-test");
     let path = |name: &str| directory.0.join(name.replace('/', "_"));
-    let copy = |rows: String, name: &str| format!("COPY ({rows}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 1000000);\n", path(name).display());
+    let copy_with = |rows: String, name: &str, group: usize| {
+        format!("COPY ({rows}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE {group});\n", path(name).display())
+    };
+    let copy = |rows: String, name: &str| copy_with(rows, name, 1_000_000);
     let mut names: Vec<String> = (0..FILES).map(|i| format!("small/part-{i:03}.parquet")).collect();
     let small = |i| format!("SELECT (hash(range) % 1000)::INTEGER a, (hash(range, 1) % 1000003)::BIGINT v FROM range({}, {})", i * ROWS, (i + 1) * ROWS);
     let mut script: String = names.iter().enumerate().map(|(i, name)| copy(small(i), name)).collect();
     let column = |i| format!("(hash(range, {i}) >> 24)::BIGINT");
     let large = format!("SELECT {} a, {} x, {} y, {} v FROM range(600000)", column(1), column(2), column(3), column(4));
     script += &copy(large, "large.parquet");
+    script += &copy_with(format!("SELECT {} a, {} v FROM range({})", column(1), column(2), GROUPS * 10240), "groups.parquet", 10240);
     duckdb(&script);
-    names.push("large.parquet".into());
+    names.extend(["large.parquet".into(), "groups.parquet".into()]);
     names.into_iter().map(|name| (name.clone(), std::fs::read(path(&name)).unwrap())).collect()
 });
 
-fn setup_with(memory: usize) -> (Engine, Server) {
+fn setup_with(memory: usize, patience: Duration) -> (Engine, Server) {
     let server = Server::start(DATA.clone(), 10);
-    let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: Duration::from_millis(100) };
+    let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience };
     (Engine::new(Options { threads: 3, memory, s3, ..Default::default() }), server)
 }
 
 fn setup() -> (Engine, Server) {
-    setup_with(1 << 30)
+    setup_with(1 << 30, PATIENT)
 }
+
+/// For tests where every request is answered at some point, even if the machine is busy.
+const PATIENT: Duration = Duration::from_secs(5);
+const IMPATIENT: Duration = Duration::from_millis(200);
 
 const SMALL: &str = "SELECT a, sum(v), count(*) FROM 's3://bucket/small/*.parquet' GROUP BY a";
 const LARGE: &str = "SELECT count(*), sum(v) FROM 's3://bucket/large.parquet' WHERE a > 500000000000";
@@ -106,7 +116,7 @@ fn only_what_is_needed_is_read() {
 
 #[test]
 fn failures_are_tried_again() {
-    let (engine, server) = setup();
+    let (engine, server) = setup_with(1 << 30, IMPATIENT);
     server.answer(|i| match i % 18 {
         0 => Answer::Status(503),
         1 => Answer::Close,
@@ -122,7 +132,7 @@ fn failures_are_tried_again() {
 
 #[test]
 fn hanging_requests_are_repeated() {
-    let (engine, server) = setup();
+    let (engine, server) = setup_with(1 << 30, IMPATIENT);
     assert_correct(&engine, SMALL);
     // Now it knows how long it usually takes, and doesn't wait for a timeout.
     server.answer(|i| if i == 20 { Answer::After(Duration::from_secs(5)) } else { NOW });
@@ -201,18 +211,46 @@ fn names_and_patterns() {
 fn stays_within_the_memory_budget() {
     // Enough for one of the two columns.
     let memory = 6_000_000;
-    let (engine, server) = setup_with(memory);
+    let (engine, server) = setup_with(memory, PATIENT);
     server.answer(|_| Answer::After(Duration::from_millis(5)));
     assert_correct(&engine, "SELECT sum(a) FROM 's3://bucket/large.parquet'");
     let most = server.most.load(SeqCst);
     assert!(most <= memory, "requested {most} bytes at once");
 
     // Not all small files can stay in memory, so some have to be read twice.
-    let (engine, server) = setup_with(8 << 20);
+    let (engine, server) = setup_with(8 << 20, PATIENT);
     server.answer(|_| Answer::After(Duration::from_millis(1)));
     assert_correct(&engine, SMALL);
     let reads = server.reads.lock().unwrap().len();
     assert!((FILES + 10..2 * FILES).contains(&reads), "{reads} requests");
+}
+
+#[test]
+fn a_limit_stops_reading() {
+    let (engine, server) = setup();
+    // Every row group takes about 20 ms, so reading ahead would take many requests until the first is done.
+    let read = |sql: &str, rows: usize| {
+        server.answer(|_| Answer::After(Duration::from_millis(20)));
+        assert_eq!(engine.query(sql).unwrap().rows.len(), rows, "{sql}");
+        wait_until("closing connections", || server.in_progress.lock().unwrap().is_empty());
+        // The first request is for the footer.
+        let footer = server.files.lock().unwrap()["groups.parquet"].len() - (512 << 10);
+        let ranges = server.ranges().into_iter().map(|(_, range)| range).filter(|range| range.start < footer);
+        let ranges: Vec<Range<usize>> = ranges.collect();
+        (ranges.len(), ranges.iter().map(|range| range.len()).sum::<usize>())
+    };
+    let file = "FROM 's3://bucket/groups.parquet'";
+    // The footer says how many row groups are enough, and both columns are read at once.
+    let (requests, bytes) = read(&format!("SELECT a, v {file} LIMIT 10"), 10);
+    assert!(requests == 1 && bytes < 200_000, "{requests} requests for {bytes} bytes");
+    let (requests, _) = read(&format!("SELECT a, v {file} LIMIT 20000"), 20_000);
+    assert_eq!(requests, 2);
+    // Here, it can't know. It starts with a row group for each of the three threads.
+    let (requests, bytes) = read(&format!("SELECT a, v {file} WHERE a > 500000000000 LIMIT 10"), 10);
+    assert!(requests <= 10 && bytes < 2_000_000, "{requests} requests for {bytes} bytes");
+    // Without a limit, or if all rows have to be sorted, everything is read.
+    let (requests, _) = read(&format!("SELECT a, v {file} WHERE a > 500000000000 ORDER BY a LIMIT 10"), 10);
+    assert!(requests > GROUPS / 2, "{requests} requests");
 }
 
 #[test]

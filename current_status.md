@@ -117,6 +117,13 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 - **Some planned parts of the backend are missing,** because nothing needs them: calls, parallel moves, consecutive registers and a peephole pass.
 - **Generated code always returns success,** as nothing in it can fail so far.
 
+### Known limits
+
+- **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it.
+- **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
+- **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column.
+- **Statistics aren't used,** so a filter never skips row groups.
+
 ### Not in the slice
 
 `GROUP BY`, joins, sorting, `LIMIT`, strings, floats, expressions, JSON, CSV, zstd, S3, and all loose ideas. Two things only leave room for later: decompression may hand over pieces of a page, and a pipeline's code can be swapped between morsels.
@@ -175,6 +182,10 @@ cargo bench -p cli -- tpch       # only queries with "tpch" in their name
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
+
+**Checking the tests.** Break the code in a scratch copy of the repository, one place at a time, and see whether a test fails. Copy files without their old timestamps, or cargo keeps using code from the previous change.
+
+**Test data.** Evenly spaced numbers, such as `i * 7919 % 1000`, have only two distinct differences, so delta packing and Snappy shrink them to almost nothing. DuckDB's `hash(i)` gives numbers that don't compress.
 
 **Things that cost time before:**
 

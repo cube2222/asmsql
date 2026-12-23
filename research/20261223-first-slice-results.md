@@ -58,13 +58,27 @@ DuckDB 2.0.1 and DataFusion 56.0.0 with default settings. Best (median) of 9 run
 | ints, memory, 2 aggregates, again | 7.0 (7.0) | 4.0 (4.0) | 2.6 (3.8) | 1.6x | - |
 
 - **1.5 to 2.7x faster on 30 of 33 queries,** across all kinds of data, encodings and both writers.
-- **ClickBench is the exception.** These queries only take a few milliseconds, so what happens once per query counts for more.
-- **We're slower on `CounterID = 62`,** because we read everything. According to its min/max statistics, only 1 of the 28 row groups can contain that value.
+- **ClickBench is the exception,** for two reasons. A query that reads no columns at all, `SELECT count(*)`, already takes 1.3 ms on these 10 files with 105 columns each. That's three quarters of the time for counting ads, but only a third for the other two.
+- **We're slower on `CounterID = 62`,** and it takes as long as the query without a filter, because we read everything. According to the min/max statistics, only 1 of the 28 row groups can contain that value.
 - The first query was 13% slower when repeated at the end (median: 65%), so the machine had probably warmed up.
 
 The synthetic columns are described in the benchmark's source: `random` to `mostly_nulls`, each with 20M rows, summed after a filter that half of the rows pass.
 
 Source: `cargo bench -p cli`
+
+## Where the time goes
+
+CPU time added up over all threads, for the filter query with two aggregates. We measured this while files were still copied into buffers, so reading is left out:
+
+| | Plain | Delta-packed |
+|---|---|---|
+| Decompression | 93 ms | 13 ms |
+| Decoding | 2.5 ms | 16 ms |
+| Filter and sums | 12 ms | 4 ms |
+
+So for plain files, Snappy still matters far more than the code we generate. The script wasn't kept.
+
+What happens once per query, on the delta-packed file: 0.04 ms for parsing the SQL, 0.2 ms for finding, opening and mapping the file, 0.06 ms for compiling, and 0.1 ms until all threads have started. Parsing the 53 KB footer took 0.4 ms, before we made that faster.
 
 ## Compile time
 
@@ -78,4 +92,10 @@ Source: `cargo bench -p cli`
 - **Mapping cached files beats copying them,** but only inside a real query. See [execution and IO](20261223-execution-and-io.md#mapping-files-or-reading-them).
 - **Small things around the query add up.** Reading the footer through a generic tree took 0.4 ms, and unmapping the file 0.6 ms, out of 7 ms in total. The footer is now read in one pass, and files are unmapped in the background.
 - **Make the last morsels small.** Threads used to finish up to 0.6 ms apart, because a morsel is a lot of work for an efficiency core.
-- **Testing found what reading the code didn't.** Real files had 32-bit columns with differences wider than 32 bits, and empty row groups with meaningless offsets. A panic in an IO task silently dropped rows until we noticed it by accident.
+- **Testing found what reading the code didn't.** Real files had 32-bit columns with differences wider than 32 bits, and empty row groups with meaningless offsets.
+- **Two bugs gave wrong results without an error, and no test had caught them.** A panic in an IO task dropped rows, which we noticed by accident. And a table of several files took its columns from the first file, so it went wrong if another one had a different column order or type, or was the only one with nulls. Both have tests now. All earlier tests with several files used files that looked the same.
+
+## Open questions
+
+- How much does it cost that Rust reads the headers of runs, in columns with many short ones?
+- Why are we further behind the prototype by the median than by the best run?

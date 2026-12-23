@@ -80,7 +80,7 @@ fn resolve(select: &ast::Select, schema: Schema) -> Result<Query> {
 
 fn column<'a>(name: &Ident, schema: &'a Schema) -> Result<(usize, &'a Column)> {
     if schema.unsupported.iter().any(|c| c.eq_ignore_ascii_case(&name.value)) {
-        return unsupported(format!("the type of column `{name}`"));
+        return unsupported(format!("column `{name}`, whose type is unknown or differs between files"));
     }
     let found = schema.columns.iter().enumerate().find(|(_, c)| c.name.eq_ignore_ascii_case(&name.value));
     found.ok_or_else(|| Error::UnknownColumn(name.value.clone()))

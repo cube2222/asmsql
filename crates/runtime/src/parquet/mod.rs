@@ -6,21 +6,38 @@ mod runs;
 pub mod thrift;
 
 use crate::{
-    Column, Error, Result, Schema,
+    Column, ColumnType, Error, Result, Schema,
     program::{BATCH, Program, Worker},
     schedule::{Cancel, Fetch, Fetched},
     snappy,
     storage::{LocalFile, Storage},
 };
 use column::{ColumnReader, PADDING};
-use metadata::{FileColumn, Metadata, Page, TAIL, footer_len};
+use metadata::{Metadata, Page, TAIL, footer_len};
 use std::{io, ops::Range, path::Path, sync::Arc};
 
 pub use column::Buffers;
 
-/// One or more files with the same columns.
+/// One or more files. They can have their columns in a different order.
 pub struct ParquetTable {
     files: Vec<ParquetFile>,
+    columns: Vec<TableColumn>,
+    /// Columns whose type we can't read, or that aren't the same in all files.
+    unsupported: Vec<String>,
+}
+
+struct TableColumn {
+    name: String,
+    ty: ColumnType,
+    /// What's different in each file.
+    files: Vec<InFile>,
+}
+
+struct InFile {
+    /// Its number among all columns of the file with values.
+    leaf: usize,
+    /// Writers may declare a column as required in just those files where it has no nulls.
+    optional: bool,
 }
 
 struct ParquetFile {
@@ -47,12 +64,6 @@ impl ParquetFile {
         let footer = last(footer_len + TAIL).await?;
         Ok(ParquetFile { metadata: Metadata::parse(&footer[..footer_len]), storage })
     }
-
-    /// The columns that a program reads.
-    fn columns(&self, program: &Program) -> impl Iterator<Item = &FileColumn> {
-        let supported: Vec<&FileColumn> = self.metadata.columns.iter().filter(|c| c.ty.is_some()).collect();
-        program.pipeline.columns.iter().map(move |c| supported[c.number])
-    }
 }
 
 impl ParquetTable {
@@ -63,18 +74,28 @@ impl ParquetTable {
         for file in opening {
             files.push(file.await.expect("opening doesn't panic")?);
         }
-        Ok(ParquetTable { files })
+        let (mut columns, mut unsupported) = (vec![], vec![]);
+        for column in &files[0].metadata.columns {
+            let in_file = |file: &ParquetFile| {
+                let same = file.metadata.columns.iter().find(|c| c.name == column.name && c.ty == column.ty)?;
+                Some(InFile { leaf: same.leaf, optional: same.optional })
+            };
+            match (column.ty, files.iter().map(in_file).collect()) {
+                (Some(ty), Some(files)) => columns.push(TableColumn { name: column.name.clone(), ty, files }),
+                _ => unsupported.push(column.name.clone()),
+            }
+        }
+        Ok(ParquetTable { files, columns, unsupported })
+    }
+
+    /// The columns that a program reads.
+    fn columns(&self, program: &Program) -> Vec<&TableColumn> {
+        program.pipeline.columns.iter().map(|c| &self.columns[c.number]).collect()
     }
 
     pub fn schema(&self) -> Schema {
-        let mut schema = Schema { columns: vec![], unsupported: vec![] };
-        for column in &self.files[0].metadata.columns {
-            match column.ty {
-                Some(ty) => schema.columns.push(Column { name: column.name.clone(), ty, nullable: column.optional }),
-                None => schema.unsupported.push(column.name.clone()),
-            }
-        }
-        schema
+        let column = |c: &TableColumn| Column { name: c.name.clone(), ty: c.ty, nullable: c.files.iter().any(|f| f.optional) };
+        Schema { columns: self.columns.iter().map(column).collect(), unsupported: self.unsupported.clone() }
     }
 
     /// Splits the table into morsels, with the data that each one needs. For every column, that's
@@ -83,16 +104,16 @@ impl ParquetTable {
     /// The last ones are small, so that all threads finish at about the same time.
     pub(crate) fn morsels(&self, program: &Program, threads: usize) -> Vec<(Morsel, Fetch)> {
         let mut left: usize = self.files.iter().map(|f| f.metadata.row_groups.len()).sum();
+        let columns = self.columns(program);
         let mut morsels = vec![];
         for (i, file) in self.files.iter().enumerate() {
-            let columns: Vec<&FileColumn> = file.columns(program).collect();
             let all = &file.metadata.row_groups;
             let mut start = 0;
             while start < all.len() {
                 let count = if left > 2 * threads { snappy::TOGETHER } else { 1 };
                 let row_groups = start..all.len().min(start + count);
                 (start, left) = (row_groups.end, left - row_groups.len());
-                let ranges = columns.iter().flat_map(|c| all[row_groups.clone()].iter().map(|g| g.range(c.leaf)));
+                let ranges = columns.iter().flat_map(|c| all[row_groups.clone()].iter().map(|g| g.range(c.files[i].leaf)));
                 let fetch = Fetch { file: file.storage.clone(), ranges: ranges.collect(), padding: PADDING };
                 morsels.push((Morsel { file: i, row_groups }, fetch));
             }
@@ -103,13 +124,14 @@ impl ParquetTable {
     pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, worker: &mut Worker, buffers: &mut Vec<Buffers>, cancel: &Cancel) -> Result<()> {
         let file = &self.files[morsel.file];
         let row_groups = &file.metadata.row_groups[morsel.row_groups];
-        let columns: Vec<&FileColumn> = file.columns(worker.program).collect();
+        let columns = self.columns(worker.program);
         buffers.resize_with(columns.len(), Buffers::default);
         let mut readers = vec![];
         for ((column, bytes), buffers) in columns.iter().zip(data.ranges.chunks(row_groups.len())).zip(buffers) {
-            let pages = row_groups.iter().zip(bytes).map(|(g, bytes)| g.pages(column.leaf, bytes));
+            let in_file = &column.files[morsel.file];
+            let pages = row_groups.iter().zip(bytes).map(|(g, bytes)| g.pages(in_file.leaf, bytes));
             let pages: Vec<Vec<Page>> = pages.collect::<Result<_>>()?;
-            readers.push(ColumnReader::new(column.ty.unwrap(), column.optional, pages, buffers));
+            readers.push(ColumnReader::new(column.ty, in_file.optional, pages, buffers));
         }
         let rows: usize = row_groups.iter().map(|g| g.rows).sum();
         let mut batch = Vec::with_capacity(readers.len());

@@ -62,3 +62,40 @@ fn few_rows() {
 fn many_rows() {
     compare(40_000, 3);
 }
+
+/// The files of a table don't have to look the same.
+#[test]
+fn files_that_differ() {
+    let directory = Directory::new("parquet-test-differ");
+    let files = |selects: &[&str]| -> Vec<PathBuf> {
+        let mut script = String::new();
+        let files: Vec<PathBuf> = (0..selects.len()).map(|i| directory.0.join(format!("{i}.parquet"))).collect();
+        for (select, file) in selects.iter().zip(&files) {
+            script += &format!("COPY (SELECT {select} FROM range(5000)) TO '{}' (FORMAT parquet);\n", file.display());
+        }
+        duckdb(&script);
+        files
+    };
+    let query = "SELECT count(*), sum(a), sum(b) FROM t WHERE a < 3000".to_string();
+    let run = |files: &[PathBuf]| {
+        let mut engine = engine();
+        let table = engine.open(files).unwrap();
+        engine.add("t", table);
+        engine.query(&query)
+    };
+
+    let same = "range::INTEGER a, (range * 3)::BIGINT b";
+    let nulls = "range::INTEGER a, CASE WHEN range % 3 = 0 THEN range END::BIGINT b";
+    let other_order = "'x' AS c, (range * 7)::BIGINT b, range::INTEGER a";
+    for selects in [[same, nulls], [nulls, same], [same, other_order], [other_order, nulls]] {
+        let files = files(&selects);
+        let list: Vec<String> = files.iter().map(|f| format!("'{}'", f.display())).collect();
+        let view = format!("CREATE VIEW t AS SELECT a, b FROM read_parquet([{}]);\n", list.join(", "));
+        check(&format!("{query} -- {selects:?}"), run(&files), &expected(&view, std::slice::from_ref(&query))[0]);
+    }
+    // DuckDB converts these to the type in the first file, which we don't support.
+    for other in ["range::INTEGER a, range::INTEGER b", "range::INTEGER a"] {
+        let error = run(&files(&[same, other])).unwrap_err();
+        assert!(error.to_string().contains("column `b`"), "{error}");
+    }
+}

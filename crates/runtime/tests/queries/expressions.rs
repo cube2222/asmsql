@@ -570,12 +570,13 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     }
     let aggregates = (0..1 + table.random.below(4)).map(|_| table.aggregate());
     let mut outputs: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();
-    if outputs.iter().all(|output| output.ty == Type::Float) {
-        outputs.push(Sql::new("count(*)", Type::Int64));
-    }
     // DuckDB doesn't recognize a key with `AND` or `OR` if it's part of a larger one.
     let is_merged = |sql: &Sql| sql.ty == Type::Boolean && (sql.duckdb.contains(" AND ") || sql.duckdb.contains(" OR "));
-    let numbers = outputs.iter().filter(|output| output.ty != Type::Float && !is_merged(output));
+    let is_usable = |sql: &&Sql| sql.ty != Type::Float && !is_merged(sql);
+    if !outputs.iter().any(|output| is_usable(&output)) {
+        outputs.push(Sql::new("count(*)", Type::Int64));
+    }
+    let numbers = outputs.iter().filter(is_usable);
     let numbers = numbers.map(|output| Sql { columns: Some(vec![output.duckdb.clone()]), exact: None, is_constant: false, guarded: None, both: None, ..output.clone() }).collect();
     let mut groups = Expressions { random, columns: numbers, earlier: vec![] };
     // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.

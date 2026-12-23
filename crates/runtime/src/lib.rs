@@ -13,11 +13,11 @@ pub use kernels::Compiled;
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use schedule::Cancel;
-pub use storage::{BoxFuture, LocalFile, Storage};
+pub use storage::{BoxFuture, LocalFile, MappedBytes, Storage};
 
 use program::{Program, Worker};
 use schedule::{Budget, BufferPool, Fetched};
-use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::Arc};
+use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -99,7 +99,9 @@ pub struct Engine {
     options: Options,
     io: tokio::runtime::Runtime,
     tables: HashMap<String, Arc<Table>>,
-    buffers: Arc<BufferPool>,
+    /// Buffers that no query is using, for reading files, and for the columns that a worker reads.
+    read_buffers: Arc<BufferPool>,
+    column_buffers: Mutex<Vec<Vec<parquet::Buffers>>>,
 }
 
 impl Engine {
@@ -108,7 +110,7 @@ impl Engine {
         // Reading local files that are cached mostly copies memory, so more threads don't help.
         io.enable_all().worker_threads(2).max_blocking_threads(options.threads);
         let io = io.build().expect("the operating system can start threads");
-        Engine { options, io, tables: HashMap::new(), buffers: Default::default() }
+        Engine { options, io, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default() }
     }
 
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
@@ -139,6 +141,8 @@ impl Engine {
         let table = table.expect("the query has a table");
         let program = Program::new(&query.plan);
         let totals = self.run(&program, &table, cancel)?;
+        // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
+        self.io.spawn_blocking(move || drop(table));
         let rows = vec![program.finish(&totals)?];
         Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before) })
     }
@@ -162,6 +166,7 @@ impl Engine {
     /// Runs a program over a whole table, and returns the added up states of all workers.
     fn run(&self, program: &Program, table: &Table, cancel: &Cancel) -> Result<Vec<i128>> {
         let (sender, ready) = crossbeam_channel::unbounded();
+        let mut fetching = None;
         match table {
             Table::Memory(table) => {
                 table.morsels().for_each(|m| sender.send(Ok(Morsel::Memory(m))).expect("the queue is open"));
@@ -169,11 +174,12 @@ impl Engine {
             }
             Table::Parquet(table) => {
                 let budget = Budget::new(START_MEMORY, self.options.memory);
-                let make = |morsel, fetched| Morsel::Parquet(morsel, fetched);
-                self.io.spawn(schedule::fetch_all(table.morsels(program), make, sender, budget, self.buffers.clone(), cancel.clone()));
+                let (morsels, pool) = (table.morsels(program, self.options.threads), self.read_buffers.clone());
+                let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, cancel.clone());
+                fetching = Some(self.io.spawn(fetch));
             }
         }
-        let start = || (Worker::new(program), vec![]);
+        let start = || (Worker::new(program), self.column_buffers.lock().unwrap().pop().unwrap_or_default());
         let workers = schedule::run_workers(self.options.threads, ready, cancel, start, |(worker, buffers), morsel| {
             match (table, morsel) {
                 (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, worker),
@@ -181,10 +187,15 @@ impl Engine {
                 _ => unreachable!("morsels belong to their table"),
             }
             Ok(())
-        })?;
+        });
+        if let Some(fetching) = fetching {
+            // If it panicked, the queue ended early, and the result would be missing rows.
+            self.io.block_on(fetching).unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        }
         let mut totals = vec![0; program.pipeline.slots];
-        for (worker, _) in workers {
+        for (worker, buffers) in workers? {
             totals.iter_mut().zip(worker.totals()).for_each(|(total, part)| *total += part);
+            self.column_buffers.lock().unwrap().push(buffers);
         }
         Ok(totals)
     }

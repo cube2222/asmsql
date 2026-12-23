@@ -1,54 +1,36 @@
 //! The Thrift compact protocol, which Parquet's metadata is written in.
+//!
+//! Structs are read in a single pass, field by field:
+//!
+//! ```text
+//! let mut field = Field::default();
+//! while reader.next(&mut field) {
+//!     match field.id {
+//!         1 => rows = reader.zigzag(),
+//!         _ => reader.skip(field.kind),
+//!     }
+//! }
+//! ```
 
 pub struct Reader<'a> {
     pub data: &'a [u8],
     pub pos: usize,
 }
 
-pub enum Value<'a> {
-    Bool(bool),
-    Int(i64),
-    Bytes(&'a [u8]),
-    List(Vec<Value<'a>>),
-    Struct(Struct<'a>),
+#[derive(Clone, Copy, Default)]
+pub struct Field {
+    pub id: i64,
+    pub kind: Kind,
 }
 
-/// Fields by their number. The accessors panic if a required field is missing.
-pub struct Struct<'a>(Vec<(i64, Value<'a>)>);
+/// The type of a value, as a number in the protocol.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Kind(u8);
 
-impl<'a> Struct<'a> {
-    pub fn get(&self, field: i64) -> Option<&Value<'a>> {
-        self.0.iter().find(|(f, _)| *f == field).map(|(_, v)| v)
-    }
-
-    pub fn optional_int(&self, field: i64) -> Option<i64> {
-        match self.get(field)? {
-            Value::Int(v) => Some(*v),
-            _ => panic!("field {field} is not an integer"),
-        }
-    }
-
-    pub fn int(&self, field: i64) -> i64 {
-        self.optional_int(field).unwrap_or_else(|| panic!("no field {field}"))
-    }
-
-    pub fn string(&self, field: i64) -> String {
-        match self.get(field) {
-            Some(Value::Bytes(v)) => String::from_utf8_lossy(v).into_owned(),
-            _ => panic!("no string in field {field}"),
-        }
-    }
-
-    pub fn structure(&self, field: i64) -> &Struct<'a> {
-        match self.get(field) {
-            Some(Value::Struct(v)) => v,
-            _ => panic!("no struct in field {field}"),
-        }
-    }
-
-    pub fn structures(&self, field: i64) -> impl Iterator<Item = &Struct<'a>> {
-        let Some(Value::List(list)) = self.get(field) else { panic!("no list in field {field}") };
-        list.iter().map(move |v| if let Value::Struct(v) = v { v } else { panic!("field {field} has no structs") })
+impl Kind {
+    /// The value of a boolean field, which is part of its type.
+    pub fn is_true(self) -> bool {
+        self.0 == 1
     }
 }
 
@@ -88,41 +70,64 @@ impl<'a> Reader<'a> {
         (v >> 1) as i64 ^ -((v & 1) as i64)
     }
 
-    pub fn structure(&mut self) -> Struct<'a> {
-        let (mut fields, mut id) = (Vec::new(), 0);
-        loop {
-            let header = self.byte();
-            if header == 0 {
-                return Struct(fields);
-            }
-            id = if header >> 4 == 0 { self.zigzag() } else { id + (header >> 4) as i64 };
-            let value = match header & 15 {
-                1 => Value::Bool(true),
-                2 => Value::Bool(false),
-                kind => self.value(kind),
-            };
-            fields.push((id, value));
+    pub fn string(&mut self) -> String {
+        let len = self.varint() as usize;
+        String::from_utf8_lossy(self.bytes(len)).into_owned()
+    }
+
+    /// Moves on to the next field of a struct. Returns false at its end. The value has to be read
+    /// or skipped before the next call.
+    pub fn next(&mut self, field: &mut Field) -> bool {
+        let header = self.byte();
+        if header == 0 {
+            return false;
+        }
+        field.kind = Kind(header & 15);
+        field.id = if header >> 4 == 0 { self.zigzag() } else { field.id + (header >> 4) as i64 };
+        true
+    }
+
+    /// Reads the items of a list, one per call.
+    pub fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        let (len, _) = self.list_header();
+        (0..len).map(|_| item(self)).collect()
+    }
+
+    fn list_header(&mut self) -> (usize, Kind) {
+        let header = self.byte();
+        let len = if header >> 4 == 15 { self.varint() as usize } else { (header >> 4) as usize };
+        (len, Kind(header & 15))
+    }
+
+    /// Skips the value of a field.
+    pub fn skip(&mut self, kind: Kind) {
+        match kind.0 {
+            // Booleans are part of the type.
+            1 | 2 => {}
+            _ => self.skip_item(kind),
         }
     }
 
-    fn value(&mut self, kind: u8) -> Value<'a> {
-        match kind {
-            1 | 2 => Value::Bool(self.byte() == 1),
-            3 => Value::Int(self.byte() as i8 as i64),
-            4..=6 => Value::Int(self.zigzag()),
-            // Doubles, which nothing here needs.
-            7 => Value::Bytes(self.bytes(8)),
+    fn skip_item(&mut self, kind: Kind) {
+        match kind.0 {
+            1..=3 => self.pos += 1,
+            4..=6 => _ = self.varint(),
+            7 => self.pos += 8,
             8 => {
                 let len = self.varint() as usize;
-                Value::Bytes(self.bytes(len))
+                self.pos += len;
             }
             9 | 10 => {
-                let header = self.byte();
-                let len = if header >> 4 == 15 { self.varint() as usize } else { (header >> 4) as usize };
-                Value::List((0..len).map(|_| self.value(header & 15)).collect())
+                let (len, kind) = self.list_header();
+                (0..len).for_each(|_| self.skip_item(kind));
             }
-            12 => Value::Struct(self.structure()),
-            _ => panic!("unknown Thrift type {kind}"),
+            12 => {
+                let mut field = Field::default();
+                while self.next(&mut field) {
+                    self.skip(field.kind);
+                }
+            }
+            kind => panic!("unknown Thrift type {kind}"),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Footers and page headers.
 
-use super::thrift::{Reader, Struct, Value};
+use super::thrift::{Field, Reader};
 use crate::{ColumnType, Error, Result};
 use std::ops::Range;
 
@@ -42,64 +42,137 @@ pub fn footer_len(tail: &[u8]) -> Result<usize> {
 
 impl Metadata {
     pub fn parse(footer: &[u8]) -> Self {
-        let footer = Reader::new(footer).structure();
-        let elements: Vec<&Struct> = footer.structures(2).collect();
-        let mut columns = vec![];
-        let (mut at, mut leaf) = (1, 0);
-        for _ in 0..elements[0].int(5) {
-            let element = elements[at];
-            let leaves = skip_element(&elements, &mut at);
-            columns.push(FileColumn {
-                name: element.string(4),
-                ty: column_type(element),
-                optional: element.optional_int(3) == Some(1),
-                leaf,
-            });
-            leaf += leaves;
+        let mut r = Reader::new(footer);
+        let (mut elements, mut row_groups) = (vec![], vec![]);
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                2 => elements = r.list(SchemaElement::parse),
+                4 => row_groups = r.list(RowGroup::parse),
+                _ => r.skip(field.kind),
+            }
         }
         // Some writers write row groups without rows, whose offsets don't mean anything.
-        let row_groups = footer.structures(4).filter(|group| group.int(3) > 0).map(|group| RowGroup {
-            rows: group.int(3) as usize,
-            chunks: group.structures(1).map(|c| Chunk::parse(c.structure(3))).collect(),
-        });
-        Metadata { columns, row_groups: row_groups.collect() }
+        row_groups.retain(|group| group.rows > 0);
+
+        let mut columns = vec![];
+        let (mut at, mut leaf) = (1, 0);
+        for _ in 0..elements[0].children {
+            let element = &elements[at];
+            columns.push(FileColumn {
+                name: element.name.clone(),
+                ty: element.column_type(),
+                optional: element.repetition == Some(1),
+                leaf,
+            });
+            leaf += skip_element(&elements, &mut at);
+        }
+        Metadata { columns, row_groups }
+    }
+}
+
+#[derive(Default)]
+struct SchemaElement {
+    name: String,
+    /// The type of what's stored, and what it stands for. The newer way to say the latter is a
+    /// logical type.
+    physical: Option<i64>,
+    converted: Option<i64>,
+    has_logical: bool,
+    repetition: Option<i64>,
+    children: i64,
+}
+
+impl SchemaElement {
+    fn parse(r: &mut Reader) -> Self {
+        let mut element = SchemaElement::default();
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                1 => element.physical = Some(r.zigzag()),
+                3 => element.repetition = Some(r.zigzag()),
+                4 => element.name = r.string(),
+                5 => element.children = r.zigzag(),
+                6 => element.converted = Some(r.zigzag()),
+                id => {
+                    element.has_logical |= id == 10;
+                    r.skip(field.kind);
+                }
+            }
+        }
+        element
+    }
+
+    fn column_type(&self) -> Option<ColumnType> {
+        let repeated = self.repetition == Some(2);
+        if self.children > 0 || repeated {
+            return None;
+        }
+        let ty = match self.physical? {
+            1 => ColumnType::Int32,
+            2 => ColumnType::Int64,
+            _ => return None,
+        };
+        match self.converted {
+            // Signed integers, and unsigned ones that are small enough to fit.
+            Some(11 | 12 | 15..=18) => Some(ty),
+            Some(_) => None,
+            // Some newer types, such as timestamps in nanoseconds, only have a logical type.
+            None => (!self.has_logical).then_some(ty),
+        }
     }
 }
 
 /// Moves past an element with everything nested in it, and returns how many columns that was.
-fn skip_element(elements: &[&Struct], at: &mut usize) -> usize {
-    let children = elements[*at].optional_int(5).unwrap_or(0);
+fn skip_element(elements: &[SchemaElement], at: &mut usize) -> usize {
+    let children = elements[*at].children;
     *at += 1;
     if children == 0 { 1 } else { (0..children).map(|_| skip_element(elements, at)).sum() }
 }
 
-fn column_type(element: &Struct) -> Option<ColumnType> {
-    let nested = element.optional_int(5).unwrap_or(0) > 0;
-    let repeated = element.optional_int(3) == Some(2);
-    if nested || repeated {
-        return None;
+impl Chunk {
+    fn parse(r: &mut Reader) -> Self {
+        let mut chunk = Chunk { codec: 0, range: 0..0 };
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                3 => chunk = Chunk::parse_metadata(r),
+                _ => r.skip(field.kind),
+            }
+        }
+        chunk
     }
-    let ty = match element.optional_int(1)? {
-        1 => ColumnType::Int32,
-        2 => ColumnType::Int64,
-        _ => return None,
-    };
-    match element.optional_int(6) {
-        // Signed integers, and unsigned ones that are small enough to fit.
-        Some(11 | 12 | 15..=18) => Some(ty),
-        Some(_) => None,
-        // Some newer types, such as timestamps in nanoseconds, only have a logical type.
-        None => element.get(10).is_none().then_some(ty),
+
+    fn parse_metadata(r: &mut Reader) -> Self {
+        let (mut codec, mut len, mut data, mut dictionary) = (0, 0, 0, 0);
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                4 => codec = r.zigzag(),
+                7 => len = r.zigzag() as u64,
+                9 => data = r.zigzag() as u64,
+                11 => dictionary = r.zigzag() as u64,
+                _ => r.skip(field.kind),
+            }
+        }
+        // Some writers set the dictionary's offset to 0 if there is none.
+        let start = if dictionary > 0 { dictionary.min(data) } else { data };
+        Chunk { codec, range: start..start + len }
     }
 }
 
-impl Chunk {
-    fn parse(meta: &Struct) -> Self {
-        let data = meta.int(9);
-        // Some writers set the dictionary's offset to 0 if there is none.
-        let dictionary = meta.optional_int(11).filter(|offset| *offset > 0);
-        let start = dictionary.map_or(data, |d| d.min(data)) as u64;
-        Chunk { codec: meta.int(4), range: start..start + meta.int(7) as u64 }
+impl RowGroup {
+    fn parse(r: &mut Reader) -> Self {
+        let mut group = RowGroup { rows: 0, chunks: vec![] };
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match field.id {
+                1 => group.chunks = r.list(Chunk::parse),
+                3 => group.rows = r.zigzag() as usize,
+                _ => r.skip(field.kind),
+            }
+        }
+        group
     }
 }
 
@@ -151,28 +224,69 @@ pub enum PageKind<'a> {
     V2(Encoding, &'a [u8]),
 }
 
+/// The part of a page header that depends on the kind of page.
+#[derive(Default)]
+struct PageBody {
+    values: i64,
+    encoding: i64,
+    level_encoding: i64,
+    levels_len: i64,
+    is_compressed: bool,
+}
+
+impl PageBody {
+    /// `kind` is the field of the page header that it's in, as each kind has its own.
+    fn parse(r: &mut Reader, kind: i64) -> Self {
+        const V1: i64 = 5;
+        const V2: i64 = 8;
+        let mut body = PageBody { is_compressed: true, level_encoding: 3, ..Default::default() };
+        let mut field = Field::default();
+        while r.next(&mut field) {
+            match (kind, field.id) {
+                (_, 1) => body.values = r.zigzag(),
+                (V1, 2) | (V2, 4) => body.encoding = r.zigzag(),
+                (V1, 3) => body.level_encoding = r.zigzag(),
+                (V2, 5) => body.levels_len = r.zigzag(),
+                (V2, 7) => body.is_compressed = field.kind.is_true(),
+                _ => r.skip(field.kind),
+            }
+        }
+        body
+    }
+}
+
 impl<'a> Page<'a> {
     /// Reads the next page. Returns `None` for kinds that readers may ignore.
     fn parse(reader: &mut Reader<'a>, snappy: bool) -> Result<Option<Self>> {
-        let header = reader.structure();
-        let data = reader.bytes(header.int(3) as usize);
-        let uncompressed_len = header.int(2) as usize;
-        let page = |kind, body: &Struct| Page { kind, values: body.int(1) as usize, data, snappy, uncompressed_len };
-        Ok(Some(match header.int(1) {
-            0 => {
-                let body = header.structure(5);
-                if body.int(3) != 3 {
-                    return Err(Error::File("the old encoding of definition levels is not supported".into()));
-                }
-                page(PageKind::V1(encoding(body.int(2))?), body)
+        let (mut kind, mut uncompressed_len, mut len) = (0, 0, 0);
+        let mut body = PageBody::default();
+        let mut field = Field::default();
+        while reader.next(&mut field) {
+            match field.id {
+                1 => kind = reader.zigzag(),
+                2 => uncompressed_len = reader.zigzag() as usize,
+                3 => len = reader.zigzag() as usize,
+                5 | 7 | 8 => body = PageBody::parse(reader, field.id),
+                _ => reader.skip(field.kind),
             }
-            2 => page(PageKind::Dictionary, header.structure(7)),
+        }
+        let data = reader.bytes(len);
+        let values = body.values as usize;
+        Ok(Some(match kind {
+            0 if body.level_encoding != 3 => {
+                return Err(Error::File("the old encoding of definition levels is not supported".into()));
+            }
+            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, snappy, uncompressed_len },
+            2 => Page { kind: PageKind::Dictionary, values, data, snappy, uncompressed_len },
             3 => {
-                let body = header.structure(8);
-                let (levels, data) = data.split_at(body.int(5) as usize);
-                let snappy = snappy && !matches!(body.get(7), Some(Value::Bool(false)));
-                let kind = PageKind::V2(encoding(body.int(4))?, levels);
-                Page { data, snappy, uncompressed_len: uncompressed_len - levels.len(), ..page(kind, body) }
+                let (levels, data) = data.split_at(body.levels_len as usize);
+                Page {
+                    kind: PageKind::V2(encoding(body.encoding)?, levels),
+                    values,
+                    data,
+                    snappy: snappy && body.is_compressed,
+                    uncompressed_len: uncompressed_len - levels.len(),
+                }
             }
             _ => return Ok(None),
         }))

@@ -7,10 +7,10 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, storage::Storage};
+use crate::{Error, Result, storage::{MappedBytes, Storage}};
 use crossbeam_channel::{Receiver, Sender};
 use std::{
-    ops::Range,
+    ops::{Deref, Range},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -124,17 +124,35 @@ pub struct Fetch {
     pub padding: usize,
 }
 
+/// The bytes of one range.
+pub enum Bytes {
+    /// A buffer that also has the padding, and the length without it.
+    Read(Vec<u8>, usize),
+    Mapped(MappedBytes),
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Read(buffer, len) => &buffer[..*len],
+            Bytes::Mapped(bytes) => bytes,
+        }
+    }
+}
+
 /// The bytes of a morsel. When it's dropped, its memory goes back to the budget.
 pub struct Fetched {
-    /// One for each range, followed by the padding.
-    pub buffers: Vec<Vec<u8>>,
+    /// One for each range. The padding after them is readable, but not included.
+    pub ranges: Vec<Bytes>,
     pool: Arc<BufferPool>,
     _reservation: Reservation,
 }
 
 impl Drop for Fetched {
     fn drop(&mut self) {
-        self.pool.0.lock().unwrap().append(&mut self.buffers);
+        let buffers = self.ranges.drain(..).filter_map(|r| if let Bytes::Read(buffer, _) = r { Some(buffer) } else { None });
+        self.pool.0.lock().unwrap().extend(buffers);
     }
 }
 
@@ -161,9 +179,13 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
                 // Nobody is left to receive it if the query was cancelled.
                 let _ = ready.send(fetched);
             });
-            while reads.try_join_next().is_some() {}
+            while let Some(read) = reads.try_join_next() {
+                read.expect("reading doesn't panic");
+            }
         }
-        while reads.join_next().await.is_some() {}
+        while let Some(read) = reads.join_next().await {
+            read.expect("reading doesn't panic");
+        }
     };
     tokio::select! {
         () = all => {}
@@ -173,17 +195,23 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
 
 impl Fetch {
     async fn run(self, pool: Arc<BufferPool>, reservation: Reservation) -> Result<Fetched> {
+        let mut ranges: Vec<Option<Bytes>> = vec![];
         let mut reads = JoinSet::new();
-        for (i, range) in self.ranges.iter().cloned().enumerate() {
-            let read = self.file.read(range.clone(), pool.take((range.end - range.start) as usize + self.padding));
-            reads.spawn(async move { (i, read.await) });
+        for (i, range) in self.ranges.into_iter().enumerate() {
+            let cached = self.file.cached(range.clone(), self.padding).map(Bytes::Mapped);
+            if cached.is_none() {
+                let len = (range.end - range.start) as usize;
+                let read = self.file.read(range, pool.take(len + self.padding));
+                reads.spawn(async move { (i, read.await.map(|buffer| Bytes::Read(buffer, len))) });
+            }
+            ranges.push(cached);
         }
-        let mut buffers = vec![vec![]; self.ranges.len()];
         while let Some(read) = reads.join_next().await {
-            let (i, buffer) = read.expect("reading doesn't panic");
-            buffers[i] = buffer.map_err(|source| Error::Io { name: self.file.name(), source })?;
+            let (i, bytes) = read.expect("reading doesn't panic");
+            ranges[i] = Some(bytes.map_err(|source| Error::Io { name: self.file.name(), source })?);
         }
-        Ok(Fetched { buffers, pool, _reservation: reservation })
+        let ranges = ranges.into_iter().map(|r| r.expect("all ranges were read")).collect();
+        Ok(Fetched { ranges, pool, _reservation: reservation })
     }
 }
 

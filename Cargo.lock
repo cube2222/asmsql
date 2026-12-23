@@ -166,6 +166,7 @@ dependencies = [
  "compiler",
  "crossbeam-channel",
  "glob",
+ "libc",
  "thiserror",
  "tokio",
 ]

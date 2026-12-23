@@ -18,12 +18,19 @@ const READS: usize = 2 + 2 * ROWS.div_ceil(2048);
 /// Enough for a few morsels at once, out of about 1 MB.
 const LITTLE_MEMORY: usize = 200_000;
 
+/// Which read goes wrong.
+#[derive(Clone, Copy)]
+enum Fails {
+    Never,
+    Read(usize),
+    Panics(usize),
+}
+
 struct SlowFile {
     bytes: Vec<u8>,
     /// The longest a read may take.
     delay: Duration,
-    /// The read that fails, if any.
-    fails: Option<usize>,
+    fails: Fails,
     started: AtomicUsize,
     finished: AtomicUsize,
     /// Reads and bytes in progress, and the most bytes there were at once.
@@ -66,8 +73,10 @@ impl Storage for Shared {
         Box::pin(async move {
             let _in_progress = in_progress;
             tokio::time::sleep(file.delay.mul_f64((Random(number as u64).below(1000) + 1) as f64 / 1000.0)).await;
-            if file.fails == Some(number) {
-                return Err(io::Error::other("connection lost"));
+            match file.fails {
+                Fails::Read(n) if n == number => return Err(io::Error::other("connection lost")),
+                Fails::Panics(n) if n == number => panic!("bug in the storage"),
+                _ => {}
             }
             buffer[..len].copy_from_slice(&file.bytes[range.start as usize..range.end as usize]);
             file.finished.fetch_add(1, SeqCst);
@@ -90,7 +99,7 @@ fn file() -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-fn setup(delay: Duration, fails: Option<usize>, memory: usize) -> (Engine, Shared) {
+fn setup(delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
     let slow = Shared(Arc::new(SlowFile {
         bytes: file(),
         delay,
@@ -124,7 +133,7 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
 
 #[test]
 fn delayed_and_reordered() {
-    let (engine, slow) = setup(Duration::from_millis(100), None, 1 << 30);
+    let (engine, slow) = setup(Duration::from_millis(100), Fails::Never, 1 << 30);
     let start = Instant::now();
     let result = engine.query(QUERY).unwrap();
     // One after the other would take about 10 seconds.
@@ -135,20 +144,20 @@ fn delayed_and_reordered() {
 
 #[test]
 fn stays_within_the_memory_budget() {
-    let (engine, slow) = setup(Duration::from_millis(5), None, LITTLE_MEMORY);
+    let (engine, slow) = setup(Duration::from_millis(5), Fails::Never, LITTLE_MEMORY);
     slow.0.most.store(0, SeqCst);
     assert_correct(engine.query(QUERY).unwrap());
     let most = slow.0.most.load(SeqCst);
     assert!((LITTLE_MEMORY / 2..=LITTLE_MEMORY).contains(&most), "read {most} bytes at once");
 
     // Even a morsel that doesn't fit is processed.
-    let (engine, _) = setup(Duration::from_millis(1), None, 10);
+    let (engine, _) = setup(Duration::from_millis(1), Fails::Never, 10);
     assert_correct(engine.query(QUERY).unwrap());
 }
 
 #[test]
 fn cancelling_stops_reading() {
-    let (engine, slow) = setup(Duration::from_millis(50), None, LITTLE_MEMORY);
+    let (engine, slow) = setup(Duration::from_millis(50), Fails::Never, LITTLE_MEMORY);
     let cancel = Cancel::new();
     let result = std::thread::scope(|scope| {
         let query = scope.spawn(|| engine.query_with(QUERY, &cancel));
@@ -171,7 +180,7 @@ fn cancelling_stops_reading() {
 
 #[test]
 fn cancelled_before_it_starts() {
-    let (engine, slow) = setup(Duration::from_millis(1), None, 1 << 30);
+    let (engine, slow) = setup(Duration::from_millis(1), Fails::Never, 1 << 30);
     let cancel = Cancel::new();
     cancel.cancel();
     assert!(matches!(engine.query_with(QUERY, &cancel), Err(Error::Cancelled)));
@@ -180,9 +189,17 @@ fn cancelled_before_it_starts() {
 
 #[test]
 fn a_failed_read_fails_the_query() {
-    let (engine, slow) = setup(Duration::from_millis(50), Some(30), LITTLE_MEMORY);
+    let (engine, slow) = setup(Duration::from_millis(50), Fails::Read(30), LITTLE_MEMORY);
     let error = engine.query(QUERY).unwrap_err();
     assert_eq!(error.to_string(), "slow: connection lost");
     wait_until("dropping the reads", || slow.0.reads.load(SeqCst) == 0);
     assert!(slow.0.started.load(SeqCst) < READS / 2, "it kept reading");
+}
+
+/// Without its rows, the result would be wrong.
+#[test]
+#[should_panic(expected = "reading doesn't panic")]
+fn a_panic_while_reading_is_not_ignored() {
+    let (engine, _) = setup(Duration::from_millis(1), Fails::Panics(30), 1 << 30);
+    let _ = engine.query(QUERY);
 }

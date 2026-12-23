@@ -79,13 +79,19 @@ impl ParquetTable {
 
     /// Splits the table into morsels, with the data that each one needs. For every column, that's
     /// one range per row group.
-    pub(crate) fn morsels(&self, program: &Program) -> Vec<(Morsel, Fetch)> {
+    ///
+    /// The last ones are small, so that all threads finish at about the same time.
+    pub(crate) fn morsels(&self, program: &Program, threads: usize) -> Vec<(Morsel, Fetch)> {
+        let mut left: usize = self.files.iter().map(|f| f.metadata.row_groups.len()).sum();
         let mut morsels = vec![];
         for (i, file) in self.files.iter().enumerate() {
             let columns: Vec<&FileColumn> = file.columns(program).collect();
             let all = &file.metadata.row_groups;
-            for start in (0..all.len()).step_by(snappy::TOGETHER) {
-                let row_groups = start..all.len().min(start + snappy::TOGETHER);
+            let mut start = 0;
+            while start < all.len() {
+                let count = if left > 2 * threads { snappy::TOGETHER } else { 1 };
+                let row_groups = start..all.len().min(start + count);
+                (start, left) = (row_groups.end, left - row_groups.len());
                 let ranges = columns.iter().flat_map(|c| all[row_groups.clone()].iter().map(|g| g.range(c.leaf)));
                 let fetch = Fetch { file: file.storage.clone(), ranges: ranges.collect(), padding: PADDING };
                 morsels.push((Morsel { file: i, row_groups }, fetch));
@@ -100,8 +106,8 @@ impl ParquetTable {
         let columns: Vec<&FileColumn> = file.columns(worker.program).collect();
         buffers.resize_with(columns.len(), Buffers::default);
         let mut readers = vec![];
-        for ((column, bytes), buffers) in columns.iter().zip(data.buffers.chunks(row_groups.len())).zip(buffers) {
-            let pages = row_groups.iter().zip(bytes).map(|(g, bytes)| g.pages(column.leaf, &bytes[..bytes.len() - PADDING]));
+        for ((column, bytes), buffers) in columns.iter().zip(data.ranges.chunks(row_groups.len())).zip(buffers) {
+            let pages = row_groups.iter().zip(bytes).map(|(g, bytes)| g.pages(column.leaf, bytes));
             let pages: Vec<Vec<Page>> = pages.collect::<Result<_>>()?;
             readers.push(ColumnReader::new(column.ty.unwrap(), column.optional, pages, buffers));
         }

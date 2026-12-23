@@ -337,7 +337,8 @@ impl<'a> Page<'a> {
                     kind: PageKind::V2(encoding(body.encoding)?, levels),
                     values,
                     data,
-                    snappy: snappy && body.is_compressed,
+                    // parquet-java doesn't compress pages without values, but doesn't say so.
+                    snappy: snappy && body.is_compressed && !data.is_empty(),
                     uncompressed_len: uncompressed_len - levels.len(),
                 }
             }
@@ -368,5 +369,17 @@ mod tests {
         let read = |optional| Page::parse(&mut Reader::new(&page), optional, false);
         assert_eq!(read(false).unwrap().unwrap().data, [7, 0, 0, 0]);
         assert!(read(true).is_err());
+    }
+
+    /// A v2 page of parquet-java with 5 nulls. It claims to be compressed, but there's nothing after the
+    /// levels.
+    #[test]
+    fn pages_with_only_nulls() {
+        // The type of page, its length twice, and then the rows, the nulls, the rows again, the encoding, the
+        // length of both kinds of levels, and that it's compressed.
+        let page = [0x15, 6, 0x15, 4, 0x15, 4, 0x5c, 0x15, 10, 0x15, 10, 0x15, 10, 0x15, 0, 0x15, 4, 0x15, 0, 0x11, 0, 0, 10, 0];
+        let page = Page::parse(&mut Reader::new(&page), true, true).unwrap().unwrap();
+        assert!(matches!(page.kind, PageKind::V2(Encoding::Plain, [10, 0])));
+        assert!(page.data.is_empty() && !page.snappy);
     }
 }

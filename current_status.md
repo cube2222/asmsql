@@ -62,8 +62,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Sorting by strings works,** also for groups, and in rows that are sorted by something else. So all five tracks are merged since 2026-12-24.
 - **Still open:** careful measurements of all tracks, also on the M4, and whether older queries got slower. They need a machine where nothing else is running.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
-- **Running now,** with an agent on the [remote machine](#practical-notes): a type for [nanoseconds](research/20261223-sql-semantics.md#nanoseconds), [Unicode in regular expressions](research/20261223-sql-semantics.md#letters-in-regular-expressions), and a bitmap for these that isn't slow for long strings.
-- **After that's merged, we measure first,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
+- **Next, we measure everything,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
 
 #### Strings
 

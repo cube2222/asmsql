@@ -117,13 +117,13 @@ The scripts for this weren't kept.
 |---|---|---|---|
 | Type of `extract` | 64 bits | 32 bits | 64 bits |
 | A date plus an interval of hours | Timestamp | Date, without the time | Timestamp |
-| Timestamps with nanoseconds in Parquet | Kept | Kept | Kept, once they have a [type of their own](#nanoseconds) |
+| Timestamps with nanoseconds in Parquet | Kept | Kept | Kept, in a [type of their own](#nanoseconds) |
 | Constants for timestamps with a time zone, or `24:00` | Works | Not tested | Error |
 | `substring` with a negative length | What's before the start | Error | Error |
 | `substring` with positions that aren't constant | Works | Works | Not supported |
 | `CASE` with text and numbers | Converts the numbers | Not tested | Error |
 | Type of `CASE` with `1` and `1.5` | Decimal | 64-bit float | Decimal |
-| `\w` in regular expressions | Only ASCII | Unicode | [Unicode](#letters-in-regular-expressions), planned |
+| `\w` in regular expressions | Only ASCII | Unicode | [Unicode](#letters-in-regular-expressions) |
 | `regexp_extract` for a group that the pattern doesn't have | `''` | Not tested | Error |
 | `regexp_extract` for a group that matched nothing | `''` | Not tested | `''` |
 
@@ -134,7 +134,7 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0, partly by the agent that built it
 
 ### Nanoseconds
 
-**Plan.** A type `TIMESTAMP_NS`, as in DuckDB. (Kuba, 2026-12-24) At first, we cut nanoseconds to microseconds, but that changes results. In a file with `…12.123456789` and `…12.123456001`:
+**Built** on 2026-12-24: a type `TIMESTAMP_NS`, as in DuckDB. (Kuba) At first, we cut nanoseconds to microseconds, but that changes results. In a file with `…12.123456789` and `…12.123456001`:
 
 | | DuckDB and DataFusion | With microseconds |
 |---|---|---|
@@ -144,10 +144,15 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0, partly by the agent that built it
 
 - **PyArrow 27 writes such files by default,** if its data has nanoseconds.
 - **DuckDB's date functions round to microseconds first.** So `date_trunc('second', …)` for the last nanosecond of 1969 returns 1970. DataFusion returns 1969, which is right, and we do the same.
+- **`t < TIMESTAMP '3000-01-01'`** is an error in both, because nanoseconds only reach the year 2262. Ours is right for any constant and column.
+- **Casting to `TIMESTAMP` or `DATE`** rounds down, because the last moment of a day still belongs to that day. DuckDB rounds to the closest, and DataFusion towards zero. (Claude, Kuba hasn't commented on it yet)
+- **Constants with nine digits** keep all of them, as in DataFusion. DuckDB cuts them to microseconds. (The same)
+- **The old format with 96 bits** stays in microseconds, as in DuckDB. DataFusion reads it as nanoseconds.
+- **All files of a table need the same unit,** if one of them has nanoseconds.
 
 ### Letters in regular expressions
 
-**Plan.** `\w`, `\d`, `\s` and `\b` are about Unicode, and `\p` classes such as `\pL` get supported. (Kuba, 2026-12-24)
+**Built** on 2026-12-24: `\w`, `\d`, `\s` and `\b` are about Unicode, and `\p` classes such as `\pL` are supported. (Kuba)
 
 | Only ASCII | Unicode |
 |---|---|

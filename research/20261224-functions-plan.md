@@ -4,7 +4,7 @@ For a part of [step 4](../current_status.md#4-distinct-counts-functions-and-subq
 
 **Status:** Kuba agreed to it on 2026-12-24, and all of it was built on the same day. The [results](#results) are only measured roughly so far.
 
-An agent is adding three things: a bitmap that isn't slow for long strings, a type for [nanoseconds](20261223-sql-semantics.md#nanoseconds), and [Unicode in regular expressions](20261223-sql-semantics.md#letters-in-regular-expressions).
+A type for [nanoseconds](20261223-sql-semantics.md#nanoseconds) and [Unicode in regular expressions](20261223-sql-semantics.md#letters-in-regular-expressions) were added after that.
 
 ## What the benchmarks need
 
@@ -63,7 +63,7 @@ Source: `cargo bench -p cli -- functions,`
 
 - **A pattern becomes blocks of code** with a stack for what else could be tried. If the next byte already decides, nothing goes on the stack. SIMD finds the places where a match could start.
 - **The bitmap** is there for patterns like `(a+)+$`, `a.*b` or `(.*) (\w+)$`. ClickBench's pattern doesn't need one, and a test checks that.
-- **Not supported:** references to groups within the pattern (`\1`), looking ahead or behind, classes such as `\p{L}` ([planned](20261223-sql-semantics.md#letters-in-regular-expressions)), names for groups with `(?<name>`, more than 1,000 repeats, very large patterns, and patterns over the keys or aggregates of groups.
+- **Not supported:** references to groups within the pattern (`\1`), looking ahead or behind, names for groups with `(?<name>`, more than 1,000 repeats, very large patterns, and patterns over the keys or aggregates of groups.
 
 **Compared with RE2 itself,** on one core, in ns per string:
 
@@ -75,7 +75,7 @@ Source: `cargo bench -p cli -- functions,`
 | | `zebra[0-9]+`, which is rare | 42 | 5.0 |
 | Lines of a log, 50 bytes | `[0-9]{4}-[0-9]{2}` | 49 | 3.6 |
 | | `(\w+)@\w+\.com`, extract | 167 | 42 |
-| Book reviews, 2 KB | `\s+`, replace all | 37,512 | 6,576 |
+| Book reviews, 2 KB | `\s+`, replace all | 37,512 | 4,965 |
 | | `character.*plot.*ending` | 1,919 | 1,356 |
 | **Where RE2 is faster** | | | |
 | Book reviews, 2 KB | `^(\w+\W+)+zebra` | 3,654 | 7,893 |
@@ -89,7 +89,34 @@ Source: `cargo bench -p cli -- functions,`
 
 Source: `scripts/regex/build_re2.sh`, and then `scripts/regex/compare.py`
 
-**A known limit, which is being fixed:** with the option `g`, a pattern with a bitmap takes quadratic time in the length of a string, because the whole bitmap is cleared after every match. For `(a+b)+` and a single string with 100,000 matches in 300 KB, a query takes 1.0 s, and DuckDB 0.1 s. With 9 KB, both take less than 0.1 s.
+**Long strings** take as long per byte as short ones, also with a bitmap and the option `g`. At first, the whole bitmap was cleared after every match, so replacing all matches of `(a+b)+` took quadratic time, and 1.0 s for 300 KB. Now only one bit has to be cleared for each part of the pattern, because whatever has failed after the end of a match would fail again. In ns per byte, for `ab ab …`:
+
+| | At first, 300 KB | Now, 3 MB | RE2 |
+|---|---|---|---|
+| `(a+b)+` | 1,621 | 5.8 | 30 |
+| `(a\|b)+c?` | 457 | 4.0 | 31 |
+| `a.*x\|b` | over 10,000 | 5.2 | 27,545 for 90 KB, and more for longer ones |
+
+#### Unicode
+
+- **There are two versions of the code** for a pattern with `\w`, `\p` and the like. The first one only knows ASCII. If another character could make a difference, it stops, and the second one does that string. It looks characters up in a table with a bit for each.
+- **All scripts take the same way.** The first idea was faster for Cyrillic, Chinese and Korean, but not for `é`, Greek, Arabic or Hindi. Kuba asked whether it was made for ClickBench, whose titles are mostly Russian, and it was dropped.
+- **The lists of characters** are from Unicode 16, through the `regex-syntax` crate, which only has data and no dependencies.
+- **ASCII text got 4% slower on average** in patterns with such classes, mostly by less than 0.5 ns per string.
+
+Strings of about 65 characters in different languages, in ns per string. For RE2, `\w` is written with `\p` classes:
+
+| | `\w+`, all of them, RE2 | Ours | `\d{4}`, RE2 | Ours |
+|---|---|---|---|---|
+| English | 1,074 | 163 | 157 | 4.8 |
+| French | 1,263 | 346 | 168 | 5.1 |
+| Greek | 1,374 | 451 | 249 | 6.3 |
+| Russian | 1,442 | 473 | 245 | 6.0 |
+| Arabic | 1,484 | 492 | 242 | 83 |
+| Hindi | 1,682 | 656 | 329 | 162 |
+| Chinese | 1,966 | 757 | 303 | 6.8 |
+
+Source: `scripts/regex/compare.py`, with `--growth` for long strings and `--languages` for these
 
 ## Testing
 

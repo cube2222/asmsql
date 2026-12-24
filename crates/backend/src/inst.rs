@@ -319,6 +319,8 @@ instructions! { cpu;
     /// `n ^ (m >> by)`, on the low 32 bits.
     eor_w_lsr(n: X, m: X, by: Left32) -> (d: X)
         "eor w{d}, w{n}, w{m}, lsr #{by}" [0x4a400000 | m << 16 | by << 10 | n << 5 | d] { (n as u32 ^ m as u32 >> by) as u64 }
+    /// `n & !m`
+    bic_x(n: X, m: X) -> (d: X) "bic x{d}, x{n}, x{m}" [0x8a200000 | m << 16 | n << 5 | d] { n & !m }
     orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
     eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
     lsl_x(n: X, by: Shift64) -> (d: X)
@@ -468,6 +470,8 @@ instructions! { cpu;
         "str x{t}, [x{p}, x{i}, lsl #3]" [0xf8207800 | i << 16 | p << 5 | t] { cpu.store(p + i * 8, t) }
     ldr_x_at(p: P, i: Index) -> (t: X)
         "ldr x{t}, [x{p}, x{i}, lsl #3]" [0xf8607800 | i << 16 | p << 5 | t] { cpu.load(p + i * 8) }
+    str_x_at(t: X, p: P, i: Index) -> ()
+        "str x{t}, [x{p}, x{i}, lsl #3]" [0xf8207800 | i << 16 | p << 5 | t] { cpu.store(p + i * 8, t) }
     /// Loads 64 bits from any offset below 256.
     ldur_x(p: P, off: AnyOffset) -> (t: X) "ldur x{t}, [x{p}, #{off}]" [0xf8400000 | off << 12 | p << 5 | t] { cpu.load(p + off) }
     /// Loads 32 bits without extending the sign, from any offset below 256.
@@ -582,11 +586,14 @@ instructions! { cpu;
     shrn_8b(n: H8, by: Right8) -> (d: D)
         "shrn v{d}.8b, v{n}.8h, #{by}" [0x0f008400 | (16 - by) << 16 | n << 5 | d]
         { u64::from_le_bytes(n.map(|n| (n >> by) as u8)) }
-    /// The sums of neighboring lanes of `n`, then those of `m`.
     /// The four bits in the middle of each pair of bytes. If all bits of each byte are the same, these are four bits for each
     /// byte.
     nibbles_16b(n: B16) -> (d: D) "shrn v{d}.8b, v{n}.8h, #4" [0x0f0c8400 | n << 5 | d]
         { (0..8).fold(0, |all, i| all | (((n[2 * i] as u64 | (n[2 * i + 1] as u64) << 8) >> 4 & 0xff) << (8 * i))) }
+    /// How many bits are set in each byte.
+    cnt_8b(n: D) -> (d: D) "cnt v{d}.8b, v{n}.8b" [0x0e205800 | n << 5 | d]
+        { u64::from_le_bytes(n.to_le_bytes().map(|byte| byte.count_ones() as u8)) }
+    /// The sums of neighboring lanes of `n`, then those of `m`.
     addp_16b(n: B16, m: B16) -> (d: B16)
         "addp v{d}.16b, v{n}.16b, v{m}.16b" [0x4e20bc00 | m << 16 | n << 5 | d]
         { from_fn(|i| { let from = if i < 8 { n } else { m }; from[i % 8 * 2].wrapping_add(from[i % 8 * 2 + 1]) }) }
@@ -841,6 +848,13 @@ instructions! { cpu;
     /// The same, but overwrites `no`.
     bit_q(no: Q, yes: Q, mask: Q) -> (d: Q = no)
         "bit v{d}.16b, v{yes}.16b, v{mask}.16b" [0x6ea01c00 | mask << 16 | yes << 5 | d] { mask & yes | !mask & no }
+
+    // ---- Polynomials ----
+
+    /// A product without carries. If all bits of `m` are set, each of the low 64 bits is the sum, without carries, of all bits of
+    /// `n` up to that one.
+    pmull_1q(n: D, m: D) -> (d: Q) "pmull v{d}.1q, v{n}.1d, v{m}.1d" [0x0ee0e000 | m << 16 | n << 5 | d]
+        { (0..64).filter(|i| m >> i & 1 == 1).fold(0, |all, i| all ^ (n as u128) << i) }
 
     // ---- Hashing ----
 

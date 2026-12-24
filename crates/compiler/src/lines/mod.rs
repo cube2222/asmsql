@@ -7,7 +7,7 @@
 //!
 //! `json.rs` and `csv.rs` have what only one of the two formats needs.
 
-mod csv;
+pub mod csv;
 mod dates;
 mod json;
 mod numbers;

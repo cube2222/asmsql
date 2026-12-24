@@ -1,5 +1,11 @@
 //! Kernels that only CSV needs.
 
+mod columns;
+mod marks;
+
+pub use columns::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, LinesFn, MOST_COLUMNS, lines, numbers_after_end};
+pub use marks::{Before, MARKED_AT_ONCE, MarkFn, Marked, Marker, UnquoteFn, Unquoted, unquote};
+
 use super::{Rows, Search};
 use backend::{B16, Cond, Function};
 

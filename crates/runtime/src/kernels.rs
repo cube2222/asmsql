@@ -1,7 +1,7 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{ConvertFn, Converter, DecodeFn, Decoder, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder};
+use compiler::{ConvertFn, Converter, DecodeFn, Decoder, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, csv};
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -59,6 +59,24 @@ pub fn decode_text(decoder: TextDecoder) -> TextDecodeFn {
 pub fn converter(converter: Converter) -> ConvertFn {
     static KERNELS: Shared<Converter> = LazyLock::new(Default::default);
     unsafe { shared(&KERNELS, converter, Converter::generate) }
+}
+
+/// The kernel that marks values, lines and quotes in CSV files. The first caller generates it, as for the next two.
+pub fn marker(marker: csv::Marker) -> csv::MarkFn {
+    static KERNELS: Shared<csv::Marker> = LazyLock::new(Default::default);
+    unsafe { shared(&KERNELS, marker, csv::Marker::generate) }
+}
+
+/// The kernel that removes the marks of what's in quotes.
+pub fn unquote() -> csv::UnquoteFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(csv::unquote)).function() }
+}
+
+/// The kernel that finds lines by their marks, either all of them, or only those that have something in them.
+pub fn lines(with_empty: bool) -> csv::LinesFn {
+    static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
+    unsafe { KERNELS[with_empty as usize].get_or_init(|| compile(|| csv::lines(with_empty))).function() }
 }
 
 /// The kernel for a Snappy decompressor. The first caller generates it.

@@ -316,28 +316,36 @@ fn gather(parts: &[&Values], rows: usize, places: Option<&[u32]>) -> StoredColum
         }
         valid
     });
-    let is_present = |row: usize| valid.as_ref().is_none_or(|valid| valid[row / 8] >> (row % 8) & 1 == 1);
-    let bounds = match kept {
+    let bounds = bounds(kept, &values, valid.as_deref());
+    values.resize(size_of_values(rows, ty), 0);
+    StoredColumn { values, valid, bounds }
+}
+
+/// The smallest and largest value, and whether some are null.
+fn bounds(kept: Kept, values: &[u8], valid: Option<&[u8]>) -> Bounds {
+    let nullable = valid.is_some();
+    let ty = match kept {
+        Kept::Match(_) => return Bounds::ANY,
         Kept::Column(_, Type::Text) => {
             let (min, max) = Column::widest(Type::Text);
-            Bounds::new(min, max)
+            return Bounds { min, max, nullable };
         }
-        Kept::Column(_, of) => {
-            let number = |bytes: &[u8]| match ty {
-                ColumnType::Int32 => i32::from_le_bytes(bytes.try_into().unwrap()) as i64,
-                _ => i64::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            let numbers = values.chunks_exact(ty.width()).enumerate().filter(|(row, _)| is_present(*row)).map(|(_, bytes)| number(bytes));
-            let numbers = numbers.map(|number| if of.is_float() { float_order(number, ty) } else { number });
-            let range = numbers.fold(None, |range: Option<(i64, i64)>, number| Some(range.map_or((number, number), |(min, max)| (min.min(number), max.max(number)))));
-            // Without any values, all bounds are right.
-            let (min, max) = range.unwrap_or((0, 0));
-            Bounds::new(min, max)
-        }
-        Kept::Match(_) => Bounds::ANY,
+        Kept::Column(_, ty) => ty,
     };
-    values.resize(size_of_values(rows, ty), 0);
-    StoredColumn { values, valid, bounds: Bounds { nullable: has_nulls, ..bounds } }
+    let number = |bytes: &[u8]| match ty.stored() {
+        ColumnType::Int32 => i32::from_le_bytes(bytes.try_into().unwrap()) as i64,
+        _ => i64::from_le_bytes(bytes.try_into().unwrap()),
+    };
+    let is_present = |row: usize| valid.is_none_or(|valid| valid[row / 8] >> (row % 8) & 1 == 1);
+    let present = values.chunks_exact(ty.stored().width()).enumerate().filter(|(row, _)| is_present(*row)).map(|(_, bytes)| number(bytes));
+    let numbers = present.map(|number| if ty.is_float() { float_order(number, ty.stored()) } else { number });
+    let range = numbers.fold(None, |range: Option<(i64, i64)>, number| {
+        let (min, max) = range.unwrap_or((number, number));
+        Some((min.min(number), max.max(number)))
+    });
+    // Without any values, all bounds are right.
+    let (min, max) = range.unwrap_or((0, 0));
+    Bounds { min, max, nullable }
 }
 
 fn scatter<'a, const WIDTH: usize>(from: impl Iterator<Item = &'a [u8]>, places: &[u32], to: &mut [u8]) {

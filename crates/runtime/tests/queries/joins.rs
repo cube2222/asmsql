@@ -144,9 +144,10 @@ fn random_table(Size { rows, different, is_skewed }: Size, random: &mut Random) 
 struct JoinQuery {
     /// `FROM` and `WHERE`.
     from: String,
-    /// Columns that rows can be compared by, and those with integers.
+    /// Columns whose values are always printed in the same way, those with integers, and all of them.
     columns: Vec<String>,
     numbers: Vec<String>,
+    all: Vec<String>,
 }
 
 fn join_query(sizes: &[Size], random: &mut Random) -> JoinQuery {
@@ -236,7 +237,7 @@ fn join_query(sizes: &[Size], random: &mut Random) -> JoinQuery {
         from += &format!(" WHERE {}", filters.join(" AND "));
     }
     let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect();
-    JoinQuery { from, columns: of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), numbers: of(&["i", "l", "m", "n", "v"]) }
+    JoinQuery { from, columns: of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) }
 }
 
 /// What to check: all rows in any order, rows in order, or that some rows are among all of them.
@@ -246,13 +247,13 @@ enum Asked {
     Some { sql: String, all: String, limit: usize, offset: usize },
 }
 
-fn ask(JoinQuery { from, columns, numbers }: &JoinQuery, random: &mut Random) -> Asked {
+fn ask(JoinQuery { from, columns, numbers, all }: &JoinQuery, random: &mut Random) -> Asked {
     let some = |from: &[String], random: &mut Random| (0..1 + random.below(4)).map(|_| random.pick(from).clone()).collect::<Vec<_>>();
     let mut aggregates = vec!["count(*)".to_string()];
     for _ in 0..random.below(4) {
         aggregates.push(match random.below(4) {
-            0 => format!("{}({})", random.pick(&["min", "max"]), random.pick(columns)),
-            1 => format!("count({})", random.pick(columns)),
+            0 => format!("{}({})", random.pick(&["min", "max"]), random.pick(all)),
+            1 => format!("count({})", random.pick(all)),
             2 => format!("avg({})", random.pick(numbers)),
             _ => format!("sum({})", random.pick(numbers)),
         });
@@ -261,11 +262,11 @@ fn ask(JoinQuery { from, columns, numbers }: &JoinQuery, random: &mut Random) ->
     match random.below(6) {
         0 => Asked::AnyOrder(format!("SELECT {aggregates} FROM {from}")),
         1 | 2 => {
-            let keys = some(columns, random).join(", ");
+            let keys = some(all, random).join(", ");
             let having = random.pick(&["", "", " HAVING count(*) > 1"]);
             Asked::AnyOrder(format!("SELECT {keys}, {aggregates} FROM {from} GROUP BY {keys}{having}"))
         }
-        3 => Asked::AnyOrder(format!("SELECT {} FROM {from}", some(columns, random).join(", "))),
+        3 => Asked::AnyOrder(format!("SELECT {} FROM {from}", some(all, random).join(", "))),
         4 => {
             let outputs = some(columns, random);
             let list = outputs.join(", ");

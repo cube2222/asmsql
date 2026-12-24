@@ -164,6 +164,7 @@ const ENOUGH: usize = 32;
 /// one in 10 rows passes, it's slower.
 const FEW_PASS: usize = 64;
 
+/// Something that rows have to pass.
 enum Filter<'a> {
     Condition(BatchKernel<'a>),
     /// With its number among all lookups.
@@ -255,10 +256,10 @@ impl<'a> Filters<'a> {
     }
 }
 
-/// The same for looking up a key.
+/// Roughly how many nanoseconds it takes to look up a key, only for the first few batches.
 const LOOKUP: f64 = 10.0;
 
-/// Roughly how many nanoseconds a value takes, only for the first few batches.
+/// The same for reading a value.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
         (Some(TextFunction::Like(_)), _) => 10.0,

@@ -126,7 +126,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **The functions are [done](research/20261224-functions-plan.md)** on 2026-12-24. Kuba agreed to build them before joins.
 
-- **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it.
+- **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. There's a [proposed plan](research/20261224-distinct-plan.md), which Kuba hasn't agreed to yet.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
 - **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle the last kind is [still open](research/20261223-operators-architecture.md#subqueries-and-lateral-joins), and the paper on it needs to be read properly first.
 
@@ -208,7 +208,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
 | How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
-| Detailed plan for joins | [joins](research/20261224-joins-plan.md) |
+| Detailed plan for joins, and a proposed one for distinct counts | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |

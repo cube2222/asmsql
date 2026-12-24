@@ -164,7 +164,17 @@ Best times in ms, measured by the agent that built it, on a busy Graviton5 with 
 
 ### What behaves differently since then
 
-- **Fewer broken lines are noticed.** A missing comma between two fields can go unnoticed, also before the last needed field. This goes a bit beyond the [first choice](#choices) below. A line that's cut off is still an error if a needed field is missing.
+- **Broken lines aren't noticed anymore,** also before the last needed field, unless a needed one is missing. That goes far beyond the [first choice](#choices) below, and Kuba doesn't like it. We tried 11 kinds of broken lines on 2026-12-24:
+
+  | Before or at the last needed field | DuckDB | DataFusion | Ours |
+  |---|---|---|---|
+  | A comma is missing, or there are two | Fails | Reads it | Reads it |
+  | A value or a colon is missing, or a string isn't closed | Fails | Fails | Reads it |
+  | Anything else between two fields | Fails | Fails | Reads it |
+
+  - **Checking could be cheap.** A test by hand checks the structure 64 bytes at a time: that a value comes after each comma and colon, and a comma or bracket after each value. Within long strings, there's nothing to check. It gets through 5 GB/s on one core of a Graviton5 for logs and nested values, and 9 for the book reviews. Only searching for quotes takes 21 and 18.
+  - **It finds** missing and double commas, missing values and colons, strings that aren't closed, and lines that were cut off, so that the next one starts in the middle. **It misses** wrong words, such as `tru`, and brackets of the wrong kind or number.
+  - The code is in `local/experiments/json/check.rs`, which isn't checked in.
 - **The same key twice, in two spellings,** such as `"a"` and `"\u0061"`: the usual one counts, unless the sample had both.
 
 ### What didn't help

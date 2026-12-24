@@ -59,78 +59,81 @@ fn find<'s, 'a>(stored: &'s Stored<'a>, table: usize) -> &'s StoredTable<'a> {
 impl Engine {
     /// `tables` are in the order of the query.
     pub(crate) fn run_joins(&self, tables: &[Arc<Table>], joins: &Joins, cancel: &Cancel) -> Result<Rows> {
-        let memory = QueryMemory::new(self.options.query_memory);
-        let nothing = || self.run(&NoRows, &joins.without_rows, self.options.filtering, &memory, cancel);
+        let memory = &QueryMemory::new(self.options.query_memory);
+        let mut run = Run { engine: self, tables, joins, memory, cancel, finished: vec![], stored: vec![] };
+        let nothing = || self.run(&NoRows, &joins.without_rows, self.options.filtering, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
         }
-        let (mut finished, mut stored): (Vec<Finished>, Stored) = (vec![], vec![]);
         loop {
-            let stages = (self.options.joins.rule)(joins, &finished);
-            debug_assert!(joins.is_valid(&finished, &stages), "{stages:?} after {finished:?}");
+            let stages = (self.options.joins.rule)(joins, &run.finished);
+            debug_assert!(joins.is_valid(&run.finished, &stages), "{stages:?} after {:?}", run.finished);
             let stage = &stages[0];
             if stages.len() == 1 {
-                let last = joins.last_stage(stage, &finished, self.options.groups.hash_mask)?;
-                let input = JoinedTables { engine: self, table: &tables[stage.table], stage, last: &last, stored: &stored, memory: &memory };
-                return self.run(&input, &last.pipelines, self.options.filtering, &memory, cancel);
+                let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask)?;
+                return self.run(&LastTable { run: &run, stage, last: &last }, &last.pipelines, self.options.filtering, memory, cancel);
             }
-            let (table, known) = self.store(&tables[stage.table], joins, stage, &finished, &stored, &memory, cancel)?;
-            if table.rows == 0 {
+            if run.store(stage)? == 0 {
                 // Then nothing has a match everywhere, whatever the other tables have.
                 return nothing();
             }
-            stored.push((stage.table, table));
-            finished.push(known);
         }
-    }
-
-    /// Reads a table, and stores the rows that are left.
-    #[allow(clippy::too_many_arguments)]
-    fn store<'m>(
-        &self, table: &Table, joins: &Joins, stage: &Stage, finished: &[Finished], stored: &Stored<'m>, memory: &'m QueryMemory, cancel: &Cancel,
-    ) -> Result<(StoredTable<'m>, Finished)> {
-        let plan = joins.stored_stage(stage, finished);
-        let rows = {
-            let shared = store::Shared::new(&plan, &joins.tables[stage.table], stage, stored);
-            let filters = Filters::with_lookups(&plan.scan, lookups(&plan.scan, stored), shared.reads(), self.filtering_for_lookups());
-            let stop = Stop::new(cancel);
-            let workers = self.scan(table, &plan.scan, &stop, || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory)))?;
-            workers.into_iter().map(|worker| worker.rows).collect()
-        };
-        let table = StoredTable::new(rows, &plan.key, self.options.joins.hash_mask, memory, cancel)?;
-        let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
-        let known = Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, columns };
-        Ok((table, known))
-    }
-
-    /// Lookups always run on their own, before anything else needs the rows.
-    fn filtering_for_lookups(&self) -> Filtering {
-        if self.options.filtering == Filtering::AnyOrder { Filtering::AnyOrder } else { Filtering::First }
     }
 }
 
-fn lookups<'a>(scan: &'a Scan, stored: &'a Stored) -> Vec<Lookup<'a>> {
-    scan.lookups.iter().map(|lookup| Lookup::new(&lookup.key, find(stored, lookup.table))).collect()
+/// A query with joins while it runs.
+struct Run<'a> {
+    engine: &'a Engine,
+    tables: &'a [Arc<Table>],
+    joins: &'a Joins,
+    memory: &'a QueryMemory,
+    cancel: &'a Cancel,
+    /// What's known about the tables that are stored, and the tables themselves.
+    finished: Vec<Finished>,
+    stored: Stored<'a>,
+}
+
+impl Run<'_> {
+    /// Reads a table, and stores the rows that are left. Returns how many there are.
+    fn store(&mut self, stage: &Stage) -> Result<usize> {
+        let Run { engine, joins, memory, cancel, .. } = *self;
+        let plan = joins.stored_stage(stage, &self.finished);
+        let shared = store::Shared::new(&plan, &joins.tables[stage.table], stage, &self.stored);
+        let filters = self.filters(&plan.scan, shared.reads());
+        let start = || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory));
+        let workers = engine.scan(&self.tables[stage.table], &plan.scan, &Stop::new(cancel), start)?;
+        let rows = workers.into_iter().map(|worker| worker.rows).collect();
+
+        let table = StoredTable::new(rows, &plan.key, engine.options.joins.hash_mask, memory, cancel)?;
+        let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
+        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, columns });
+        self.stored.push((stage.table, table));
+        Ok(self.finished.last().expect("it was just added").rows)
+    }
+
+    /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.
+    fn filters<'s>(&'s self, scan: &'s Scan, needed_after: Vec<usize>) -> Filters<'s> {
+        let lookups = scan.lookups.iter().map(|lookup| Lookup::new(&lookup.key, find(&self.stored, lookup.table))).collect();
+        let filtering = if self.engine.options.filtering == Filtering::AnyOrder { Filtering::AnyOrder } else { Filtering::First };
+        Filters::with_lookups(scan, lookups, needed_after, filtering)
+    }
 }
 
 /// The rows of the last table with all of their matches.
-struct JoinedTables<'a, 'm> {
-    engine: &'a Engine,
-    table: &'a Table,
+struct LastTable<'a> {
+    run: &'a Run<'a>,
     stage: &'a Stage,
     last: &'a LastStage,
-    stored: &'a Stored<'m>,
-    memory: &'m QueryMemory,
 }
 
-impl Input for JoinedTables<'_, '_> {
+impl Input for LastTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        let LastStage { scan, pipelines, .. } = self.last;
+        let (run, LastStage { scan, pipelines, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns);
-        let copies = Copies::new(self.last, self.stage, &functions, self.stored, self.memory)?;
-        let filters = Filters::with_lookups(scan, lookups(scan, self.stored), copies.reads(), self.engine.filtering_for_lookups());
+        let copies = Copies::new(self.last, self.stage, &functions, &run.stored, run.memory)?;
+        let filters = run.filters(scan, copies.reads());
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));
-        Ok(self.engine.scan(self.table, scan, stop, start)?.into_iter().map(|worker| worker.inner).collect())
+        Ok(run.engine.scan(&run.tables[self.stage.table], scan, stop, start)?.into_iter().map(|worker| worker.inner).collect())
     }
 }
 

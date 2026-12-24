@@ -35,6 +35,8 @@ pub enum Converter {
     Date,
     /// In microseconds.
     Timestamp,
+    /// In nanoseconds. What's too far away for that is unusual.
+    TimestampNs,
     /// A string in JSON, without its quotes. Anything that isn't a string is unusual, and so are escaped characters.
     JsonText,
     /// The same if [`Fields::string_ends`] is known.
@@ -104,6 +106,7 @@ impl Converter {
             Type::Boolean => Some(Converter::Boolean),
             Type::Date => Some(Converter::Date),
             Type::Timestamp => Some(Converter::Timestamp),
+            Type::TimestampNs => Some(Converter::TimestampNs),
             _ => None,
         }
     }
@@ -115,6 +118,7 @@ impl Converter {
             Converter::Boolean => Type::Boolean,
             Converter::Date => Type::Date,
             Converter::Timestamp => Type::Timestamp,
+            Converter::TimestampNs => Type::TimestampNs,
             Converter::JsonText | Converter::JsonLongText | Converter::JsonRaw | Converter::CsvText => Type::Text,
         }
     }
@@ -125,7 +129,8 @@ impl Converter {
             Converter::Float => numbers::floats(),
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),
-            Converter::Timestamp => dates::timestamps(),
+            Converter::Timestamp => dates::timestamps(false),
+            Converter::TimestampNs => dates::timestamps(true),
             Converter::JsonText => json::texts(false),
             Converter::JsonLongText => json::texts(true),
             Converter::JsonRaw => json::raw_values(),

@@ -110,6 +110,8 @@ fn some_columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     let (first, last) = limits(Type::Timestamp);
     columns.push(column("times", Type::Timestamp, &mut || first + random.below((last - first) as usize) as i64));
     columns.push(column("whole_seconds", Type::Timestamp, &mut || 1_700_000_000_000_000 + random.below(100) as i64 * 1_000_000));
+    let (first, last) = limits(Type::TimestampNs);
+    columns.push(column("nanoseconds", Type::TimestampNs, &mut || (first as i128 + (random.next() as i128 % (last as i128 - first as i128))) as i64));
     // As many digits as it takes, so usually 16 or 17.
     columns.push(column("long_floats", Type::Float64, &mut || ((random.next() >> 11) as f64 / (1u64 << 53) as f64 * 1000.0).to_bits() as i64));
     columns.push(column("prices", Type::Float64, &mut || (random.below(1_000_000) as f64 / 100.0).to_bits() as i64));

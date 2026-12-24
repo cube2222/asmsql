@@ -75,7 +75,7 @@ impl Kind {
                 let mut memory = Unescaped::default();
                 memory.start(string_end(bytes, place + 1)?.0 - place);
                 match Guess::new(string(bytes, place, &mut memory)?) {
-                    Guess::Is(ty @ (Type::Date | Type::Timestamp)) => Kind::Strings(ty),
+                    Guess::Is(ty @ (Type::Date | Type::Timestamp | Type::TimestampNs)) => Kind::Strings(ty),
                     _ => Kind::Strings(Type::Text),
                 }
             }

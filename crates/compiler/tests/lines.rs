@@ -217,7 +217,7 @@ fn timestamps() {
         let mut fields = vec![];
         for _ in 0..100 {
             let (hours, others) = if random.below(10) == 0 { (30, 70) } else { (24, 60) };
-            let date = format!("{:04}-{:02}-{:02}", random.pick(&[1, 4, 1900, 1969, 1970, 2000, 2024, 9999]), 1 + random.below(12), 1 + random.below(31));
+            let date = format!("{:04}-{:02}-{:02}", random.pick(&[1, 4, 1677, 1678, 1900, 1969, 1970, 2000, 2024, 2261, 2262, 9999]), 1 + random.below(12), 1 + random.below(31));
             let time = format!("{:02}:{:02}:{:02}", random.below(hours), random.below(others), random.below(others));
             let digits = random.pick(&[0, 0, 1, 3, 6, 9, 9, 10, 14]);
             let fraction: String = (0..digits).map(|_| char::from(b'0' + random.below(10) as u8)).collect();
@@ -232,6 +232,9 @@ fn timestamps() {
         let fields: Vec<_> = fields.into_iter().map(|field| quoted(field, random)).map(|(field, after)| (field, if after == b" " { &b","[..] } else { after })).collect();
         let unusual = check(Converter::Timestamp, &fields, random, round < 40);
         assert!(!unusual.iter().any(|text| is_usual_timestamp(text)), "{unusual:?}");
+        let unusual = check(Converter::TimestampNs, &fields, random, round < 40);
+        let is_near = |text: &str| (1678..2262).contains(&text.trim_matches('"')[..4].parse::<i32>().unwrap());
+        assert!(!unusual.iter().any(|text| is_usual_timestamp(text) && is_near(text)), "{unusual:?}");
     }
 }
 
@@ -252,7 +255,7 @@ fn anything_else() {
     let random = &mut Random(5);
     for round in 0..400 {
         let fields: Vec<_> = (0..100).map(|_| quoted(garbage(random), random)).collect();
-        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Timestamp] {
+        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Timestamp, Converter::TimestampNs] {
             // Fields end at the first comma or space here.
             let ends = |byte: &u8| ENDS[*byte as usize] & 1 == 1;
             let fields: Vec<_> = fields.iter().map(|(field, after)| (field[..field.iter().position(ends).unwrap_or(field.len())].to_vec(), *after)).collect();

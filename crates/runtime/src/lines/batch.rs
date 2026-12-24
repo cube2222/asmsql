@@ -369,6 +369,7 @@ impl Origin<'_> {
             Type::Boolean => "true or false",
             Type::Date => "dates",
             Type::Timestamp => "timestamps",
+            Type::TimestampNs => "timestamps with nanoseconds, which reach from 1677 to 2262,",
             _ => "strings",
         };
         let value: String = String::from_utf8_lossy(value).chars().take(50).collect();

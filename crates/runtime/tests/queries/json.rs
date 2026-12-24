@@ -24,7 +24,7 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<St
                 None => "null".into(),
                 Some(Value::Text(text)) => string(str::from_utf8(text).unwrap(), random),
                 Some(date) if columns[column].ty == Type::Date => string(&date.to_string(), random),
-                Some(time) if columns[column].ty == Type::Timestamp => {
+                Some(time) if matches!(columns[column].ty, Type::Timestamp | Type::TimestampNs) => {
                     let time = time.to_string().replace(' ', random.pick(&[" ", "T"])) + random.pick(&["", "", "Z"]);
                     string(&time, random)
                 }
@@ -146,6 +146,7 @@ fn types() {
         (&["\"2020-01-31\"", "\"x\\n\""], Type::Text, &["2020-01-31", "x\n"]),
         (&["\"2020-01-31T10:20:30.5Z\"", "null", "\"2020-01-31 10:20\""], Type::Timestamp, &["2020-01-31 10:20:30.5", "NULL", "2020-01-31 10:20:00"]),
         (&["\"2020-01-31\"", "\"2020\\u002d01-31 01:20:30+02:00\""], Type::Timestamp, &["2020-01-31 00:00:00", "2020-01-30 23:20:30"]),
+        (&["\"2020-01-31 10:20:30\"", "\"2020-01-31T10:20:30.123456789\""], Type::TimestampNs, &["2020-01-31 10:20:30", "2020-01-31 10:20:30.123456789"]),
         (&["\"2020-01-31 10:20:30\"", "\"10:20:30\""], Type::Text, &["2020-01-31 10:20:30", "10:20:30"]),
         (&["\"2020-01-31 10:20:30\"", "5"], Type::Text, &["\"2020-01-31 10:20:30\"", "5"]),
         (&["\"1\"", "\"2\""], Type::Text, &["1", "2"]),

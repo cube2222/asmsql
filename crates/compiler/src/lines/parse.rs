@@ -16,18 +16,20 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         Type::Boolean if text.eq_ignore_ascii_case(b"true") => Some(1),
         Type::Boolean if text.eq_ignore_ascii_case(b"false") => Some(0),
         Type::Date => dates::date(str::from_utf8(text).ok()?),
-        Type::Timestamp => timestamp(str::from_utf8(text).ok()?),
+        Type::Timestamp => timestamp(str::from_utf8(text).ok()?, dates::timestamp, 1),
+        Type::TimestampNs => timestamp(str::from_utf8(text).ok()?, dates::timestamp_ns, 1000),
         _ => None,
     }
 }
 
-/// A timestamp in UTC, or in the time zone that comes after it, such as `Z`, `+02`, `+0200` or `+02:00`.
-fn timestamp(text: &str) -> Option<i64> {
+/// A timestamp in UTC, or in the time zone that comes after it, such as `Z`, `+02`, `+0200` or `+02:00`. `read` is for one without
+/// a time zone, and returns this many units for each microsecond.
+fn timestamp(text: &str, read: fn(&str) -> Option<i64>, units: i64) -> Option<i64> {
     if let Some(utc) = text.strip_suffix('Z') {
-        return dates::timestamp(utc);
+        return read(utc);
     }
     let after_date = text.find([' ', 'T']).unwrap_or(text.len());
-    let Some(at) = text.rfind(['+', '-']).filter(|at| *at > after_date) else { return dates::timestamp(text) };
+    let Some(at) = text.rfind(['+', '-']).filter(|at| *at > after_date) else { return read(text) };
     let (hours, minutes) = match text.as_bytes()[at + 1..] {
         [a, b] => ([a, b], [b'0'; 2]),
         [a, b, c, d] | [a, b, b':', c, d] => ([a, b], [c, d]),
@@ -36,8 +38,9 @@ fn timestamp(text: &str) -> Option<i64> {
     let number = |digits: [u8; 2]| digits.iter().all(|digit| digit.is_ascii_digit()).then(|| ((digits[0] - b'0') * 10 + digits[1] - b'0') as i64);
     let ahead = number(hours).filter(|hours| *hours < 24)? * HOUR + number(minutes).filter(|minutes| *minutes < 60)? * MINUTE;
     // There has to be a time.
-    let local = dates::timestamp(text[..at].contains(':').then_some(&text[..at])?)?;
-    Some(if text.as_bytes()[at] == b'+' { local - ahead } else { local + ahead })
+    let local = read(text[..at].contains(':').then_some(&text[..at])?)?;
+    let ahead = ahead * units;
+    if text.as_bytes()[at] == b'+' { local.checked_sub(ahead) } else { local.checked_add(ahead) }
 }
 
 /// The closest integer to a number that can have a point and an exponent. If two are equally close, the even one.
@@ -84,6 +87,12 @@ fn integer(text: &[u8]) -> Option<i64> {
     i64::try_from(if negative { -number } else { number }).ok()
 }
 
+/// Whether a timestamp has more than 6 digits after the point.
+fn has_nanos(text: &[u8]) -> bool {
+    let after_point = text.iter().skip_while(|byte| **byte != b'.').skip(1);
+    after_point.take_while(|byte| byte.is_ascii_digit()).count() > 6
+}
+
 /// What the values of a column in a sample could be.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Guess {
@@ -103,7 +112,8 @@ impl Guess {
             b't' | b'T' | b'f' | b'F' if is(Type::Boolean) => Type::Boolean,
             b'0'..=b'9' if text.len() >= 10 && text[4] == b'-' && text[7] == b'-' => match text.get(10) {
                 None if is(Type::Date) => Type::Date,
-                Some(b' ' | b'T') if text.last() != Some(&b' ') && is(Type::Timestamp) => Type::Timestamp,
+                // Even if it's too far away for nanoseconds. Then it can't be read, instead of losing some digits.
+                Some(b' ' | b'T') if text.last() != Some(&b' ') && is(Type::Timestamp) => if has_nanos(text) { Type::TimestampNs } else { Type::Timestamp },
                 _ => Type::Text,
             },
             b'-' | b'.' | b'0'..=b'9' => Guess::number(text),
@@ -143,6 +153,7 @@ impl Guess {
             (Guess::Is(a), Guess::Is(b)) if a == b => self,
             (Guess::Is(Type::Int64 | Type::Float64), Guess::Is(Type::Int64 | Type::Float64)) => Guess::Is(Type::Float64),
             (Guess::Is(Type::Date | Type::Timestamp), Guess::Is(Type::Date | Type::Timestamp)) => Guess::Is(Type::Timestamp),
+            (Guess::Is(Type::Date | Type::Timestamp | Type::TimestampNs), Guess::Is(Type::Date | Type::Timestamp | Type::TimestampNs)) => Guess::Is(Type::TimestampNs),
             _ => Guess::Is(Type::Text),
         }
     }
@@ -180,7 +191,8 @@ mod tests {
             ("2020-02-29", Type::Date), ("2021-02-29", Type::Text), ("2020-2-9", Type::Text), ("007", Type::Text), ("+5", Type::Text), ("5 ", Type::Text), ("t", Type::Text),
             ("-", Type::Text), ("", Type::Text), ("x", Type::Text), ("-007.5", Type::Text), ("infinite", Type::Text), ("1.2.3", Type::Text), ("0.5", Type::Float64),
             ("2020-01-31 10:20:30", Type::Timestamp), ("2020-01-31T10:20:30.5Z", Type::Timestamp), ("2020-01-31 10:20", Type::Timestamp),
-            ("2020-01-31 10:20:30.123456789", Type::Timestamp), ("2020-01-31 10:20:30-05:30", Type::Timestamp), ("2020-01-31 10", Type::Text), ("2020-01-31 25:00:00", Type::Text),
+            ("2020-01-31 10:20:30.123456789", Type::TimestampNs), ("2020-01-31 10:20:30.1234567Z", Type::TimestampNs), ("2020-01-31 10:20:30.123456+02", Type::Timestamp),
+            ("3020-01-31 10:20:30.123456789", Type::TimestampNs), ("2020-01-31 10:20:30-05:30", Type::Timestamp), ("2020-01-31 10", Type::Text), ("2020-01-31 25:00:00", Type::Text),
             ("2020-02-30 10:20:30", Type::Text), ("2020-01-31 10:20:30 ", Type::Text), ("2020-01-31x", Type::Text), ("2020-01-31 ", Type::Text), ("2020-1-31 10:20:30", Type::Text),
         ] {
             assert_eq!(Guess::new(text.as_bytes()), Guess::Is(ty), "{text}");
@@ -189,6 +201,8 @@ mod tests {
         assert_eq!((int.or(float), Guess::Nothing.or(int), int.or(date).ty(), Guess::Nothing.ty()), (float, int, Type::Text, Type::Text));
         let timestamp = Guess::Is(Type::Timestamp);
         assert_eq!((date.or(timestamp), timestamp.or(date), timestamp.or(int).ty()), (timestamp, timestamp, Type::Text));
+        let nanos = Guess::Is(Type::TimestampNs);
+        assert_eq!((date.or(nanos), nanos.or(timestamp), nanos.or(nanos), nanos.or(int).ty()), (nanos, nanos, nanos, Type::Text));
     }
 
     #[test]
@@ -204,6 +218,18 @@ mod tests {
         }
         for text in ["", "Z", "10:20:30", "2020-01-31 10:20:30+", "2020-01-31 10:20:30+2", "2020-01-31 10:20:30+02:60", "2020-01-31 10:20:30-24:00", "2020-01-31 10:20:30+x1", "2020-01-31 10:20:30 CET", "2020-01-31+02", "2020-01-31 +02:00"] {
             assert_eq!(parse(text.as_bytes(), Type::Timestamp), None, "{text}");
+            assert_eq!(parse(text.as_bytes(), Type::TimestampNs), None, "{text}");
+        }
+        let nanos = |text: &str| dates::timestamp_ns(text);
+        for (text, expected) in [
+            ("2020-01-31 10:20:30.123456789+02:00", nanos("2020-01-31 08:20:30.123456789")), ("2020-01-31T10:20:30.5Z", nanos("2020-01-31 10:20:30.5")), ("2020-01-31", nanos("2020-01-31 00:00:00")),
+        ] {
+            assert!(expected.is_some());
+            assert_eq!(parse(text.as_bytes(), Type::TimestampNs), expected, "{text}");
+        }
+        // Only without the time zone, there would be room for these.
+        for text in ["3020-01-31 10:20:30", "2262-04-11 23:47:16.854775807-00:01", "1677-09-21 00:12:43.145224192+00:01"] {
+            assert_eq!(parse(text.as_bytes(), Type::TimestampNs), None, "{text}");
         }
     }
 }

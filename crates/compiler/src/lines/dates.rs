@@ -1,4 +1,4 @@
-//! Dates such as `1994-01-31`, and timestamps such as `1994-01-31 10:20:30.5`.
+//! Dates such as `1994-01-31`, and timestamps such as `1994-01-31 10:20:30.5`, in microseconds or nanoseconds.
 
 use super::{Rows, nibbles, skip_quote};
 use crate::{
@@ -53,9 +53,9 @@ pub fn dates() -> Function {
     rows.finish(days, is_usual, Type::Date).finish()
 }
 
-/// There's a space or a `T` before the time. After the seconds, there can be a point with up to 9 digits, of which only the first 6
-/// count, and then a `Z`.
-pub fn timestamps() -> Function {
+/// There's a space or a `T` before the time. After the seconds, there can be a point with up to 9 digits, and then a `Z`. Without
+/// nanoseconds, only the first 6 digits count.
+pub fn timestamps(with_nanos: bool) -> Function {
     let (mut rows, at) = Rows::new();
     let f = &mut rows.f;
     let (at, quoted) = skip_quote(f, at);
@@ -89,22 +89,27 @@ pub fn timestamps() -> Function {
     let has_digits = f.compare_x_imm(size, Cond::Ne, 1);
     let is_short = f.compare_x_imm(size, Cond::BelowEq, 10);
 
-    // The seconds and 6 digits after them are a single number. Digits that aren't there are zeros.
-    let places = f.constant::<B16>(places([1, 2, 4, 5, 6, 7, 8, 9]));
+    // The seconds and 6 digits after them are a single number, and the last 3 digits are another one. Digits that aren't there are
+    // zeros.
+    let places = f.constant::<B16>(places([1, 2, 4, 5, 6, 7, 8, 9, 0xff, 10, 11, 12]));
     let digits = f.tbl_16b(rest, places);
     let first_missing = f.add_x_imm(size, 1);
     let first_missing = f.dup_16b(first_missing);
-    let numbers = f.constant::<B16>(from_fn(|i| if i < 2 { 0 } else { i as u8 }));
+    let numbers = f.constant::<B16>(from_fn(|i| match i {
+        0..2 => 0,
+        2..8 => i as u8,
+        _ => i as u8 - 1,
+    }));
     let is_there = f.cmhi_16b(first_missing, numbers);
     let digits = f.and::<B16>(digits, is_there);
     let pairs = neighbors(f, digits);
     let hundreds = f.constant::<H8>(from_fn(|i| if i % 2 == 0 { 100 } else { 1 }));
     let scaled = f.mul_8h(pairs, hundreds);
     let fours = f.uaddlp_4s(scaled);
-    let ten_thousands = f.constant::<S4>([10_000, 1, 10_000, 1]);
+    let ten_thousands = f.constant::<S4>([10_000, 1, 1, 0]);
     let scaled = f.mul_4s(fours, ten_thousands);
-    let micros: Val<D2> = f.uaddlp_2d(scaled);
-    let micros = f.fmov_x_d(micros.cast());
+    let both: Val<D2> = f.uaddlp_2d(scaled);
+    let micros = f.fmov_x_d(both.cast());
     let one_minute = f.constant::<X>(MINUTE as u64);
     let is_second = f.compare_x(micros, Cond::Below, one_minute);
 
@@ -112,10 +117,22 @@ pub fn timestamps() -> Function {
     let minutes = f.madd_x(hour, sixty, minute);
     let time = f.madd_x(minutes, one_minute, micros);
     let one_day = f.constant::<X>(DAY as u64);
-    let timestamp = f.madd_x(days, one_day, time);
+    let mut timestamp = f.madd_x(days, one_day, time);
 
     let checks = [has_start, has_seconds, is_between, is_date, is_hour, is_minute, is_second, has_digits, is_short];
-    let exists = checks.into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
+    let mut exists = checks.into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
+    if with_nanos {
+        // Those at the very end of what's possible are left to others as well.
+        const FURTHEST: i64 = i64::MAX / 1000 - 1;
+        let furthest = f.constant::<X>(FURTHEST as u64);
+        let distance = f.add_x(timestamp, furthest);
+        let all = f.constant::<X>(2 * FURTHEST as u64);
+        let is_near = f.compare_x(distance, Cond::BelowEq, all);
+        exists = f.and_x(exists, is_near);
+        let nanos = f.umov_x_high(both);
+        let thousand = f.constant::<X>(1000);
+        timestamp = f.madd_x(timestamp, thousand, nanos);
+    }
     let end = f.add_p(at, size);
     let zone = f.ldrb(end, 19);
     let is_utc = f.compare_x_imm(zone, Cond::Eq, b'Z' as usize);
@@ -123,7 +140,7 @@ pub fn timestamps() -> Function {
     let end = f.add_p_imm(end, 19);
     let ends = rows.ends_at(end, quoted);
     let is_usual = rows.f.and_x(ends, exists);
-    rows.finish(timestamp, is_usual, Type::Timestamp).finish()
+    rows.finish(timestamp, is_usual, if with_nanos { Type::TimestampNs } else { Type::Timestamp }).finish()
 }
 
 /// Subtracts what a character has to be at least, and says whether all of them are right. In the form, `0` stands for any digit, and

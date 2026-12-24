@@ -17,6 +17,7 @@ I, D = f"'{data}ints_plain.parquet'", f"'{data}ints_delta.parquet'"
 K1, K2, KP = (f"'{data}bench/kinds_{w}.parquet'" for w in ["duckdb_v1", "duckdb_v2", "pyarrow"])
 H, L, LP = f"'{data}hits/*.parquet'", f"'{data}tpch/lineitem_duckdb.parquet'", f"'{data}tpch/lineitem_pyarrow.parquet'"
 KEYS = f"'{data}keys.parquet'"
+J, C = f"'{data}reviews/books.json'", f"'{data}csv/lineitem.csv'"
 Q = {
  "plain 50%": f"SELECT sum(v), count(*) FROM {I} WHERE a < 500000",
  "delta 50%": f"SELECT sum(v), count(*) FROM {D} WHERE a < 500000",
@@ -59,6 +60,12 @@ Q = {
  "q6 pyarrow": f"SELECT sum(l_extendedprice * l_discount) FROM {LP} WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01' AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24",
  "4 cond 1%": f"SELECT count(*), sum(v) FROM {D} WHERE a < 100000 AND b BETWEEN 200000 AND 400000 AND k > 1000000 AND v <> 7",
  "4 cond 95%": f"SELECT count(*), sum(v) FROM {D} WHERE a < 980000 AND b BETWEEN 10000 AND 990000 AND k > 10000 AND v <> 7",
+ "json count": f"SELECT count(*) FROM {J}",
+ "json 6th": f"SELECT avg(overall) FROM {J}",
+ "json 8 of 9": f'SELECT max(asin), max(length("reviewText")), avg(overall), max("reviewTime"), max("reviewerID"), max("reviewerName"), max(length(summary)), sum("unixReviewTime") FROM {J}',
+ "csv count": f"SELECT count(*) FROM {C}",
+ "csv last": f"SELECT max(length(l_comment)) FROM {C}",
+ "csv group": f"SELECT l_returnflag, l_linestatus, sum(l_quantity), count(*) FROM {C} GROUP BY l_returnflag, l_linestatus",
 }
 
 

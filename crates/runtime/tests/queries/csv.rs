@@ -254,6 +254,15 @@ fn timestamps() {
         assert!(message.ends_with(&format!("column `x` only has timestamps in the first rows, but this is `{wrong}`")), "{message}");
     }
 
+    // With more than 6 digits in the sample, all of them count.
+    let (ty, rows) = read(&["2024-01-05 10:11:12", "2024-01-05 10:11:12.123456789", "2024-01-05", "2024-01-05T10:11:12.0000001Z", "1677-09-21 00:12:43.145224193", "2024-01-05 10:11:12.1234567899+02"]);
+    let times = ["2024-01-05 10:11:12", "2024-01-05 10:11:12.123456789", "2024-01-05 00:00:00", "2024-01-05 10:11:12.0000001", "1677-09-21 00:12:43.145224193", "2024-01-05 08:11:12.123456789"];
+    assert_eq!((ty, rows.unwrap()), (Type::TimestampNs, times.map(String::from).to_vec()));
+    for values in [["2024-01-05 10:11:12.123456789", "", "3024-01-05 10:11:12"], ["3024-01-05 10:11:12", "2024-01-05 10:11:12.123456789", ""]] {
+        let message = error_of(read(&values).1);
+        assert!(message.contains("nanoseconds, which reach from 1677 to 2262, in the first rows, but this is `3024-01-05 10:11:12`"), "{message}");
+    }
+
     // The same queries in DuckDB.
     let random = &mut Random(1);
     let rows = 3000;

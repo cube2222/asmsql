@@ -513,8 +513,8 @@ impl Search {
         let pieces = pieces(part);
         let is_exact = matches!(pieces[..], [Piece::Bytes { .. }]) && least(&pieces) == probes.len();
         let mut wanted = vec![probes];
-        for symbol in origin..=second.0 {
-            wanted.extend(unusual(&part[symbol]).map(|case| [0, 1].map(|i| Probe { offset: offset(symbol) + i, byte: case[i], fold: 0 }).to_vec()));
+        for (number, symbol) in part.iter().enumerate().take(second.0 + 1).skip(origin) {
+            wanted.extend(unusual(symbol).map(|case| [0, 1].map(|i| Probe { offset: offset(number) + i, byte: case[i], fold: 0 }).to_vec()));
         }
         Search { origin, wanted, is_exact }
     }

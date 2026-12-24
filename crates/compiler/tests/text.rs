@@ -177,7 +177,7 @@ fn ranges_and_lists() {
             };
             check(&TextFunction::Within(range.clone()), &strings, &views, i < 8, |_| true);
 
-            let other = TextRange { from: Some(pick(most)).filter(|_| i % 5 > 0), to: Some(pick(most)).filter(|_| i % 7 > 0) };
+            let other = TextRange { from: (i % 5 > 0).then(|| pick(most)), to: (i % 7 > 0).then(|| pick(most)) };
             let [and, or] = [range.clone().and(other.clone()), range.clone().or(other.clone())];
             let mut ends = [pick(1000).text, pick(1000).text];
             ends.sort();

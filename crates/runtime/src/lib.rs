@@ -6,6 +6,7 @@ mod first;
 mod groups;
 mod kernels;
 mod limit;
+mod lines;
 mod memory;
 mod order;
 mod parquet;
@@ -25,6 +26,7 @@ pub use batch::Filtering;
 pub use compiler::{Column, ColumnType, Schema, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use kernels::Compiled;
+pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use process::{allow_many_files, use_large_regions};
@@ -41,7 +43,7 @@ use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
 use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -53,7 +55,7 @@ pub enum Error {
     NoFiles,
     #[error("{name}: {source}")]
     Io { name: String, source: io::Error },
-    /// Something about a Parquet file that we can't read.
+    /// Something in a file that we can't read.
     #[error("{0}")]
     File(String),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
@@ -67,6 +69,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Table {
     Memory(MemoryTable),
     Parquet(ParquetTable),
+    Lines(LineTable),
 }
 
 impl From<MemoryTable> for Table {
@@ -81,11 +84,18 @@ impl From<ParquetTable> for Table {
     }
 }
 
+impl From<LineTable> for Table {
+    fn from(table: LineTable) -> Self {
+        Table::Lines(table)
+    }
+}
+
 impl Table {
     pub fn schema(&self) -> Schema {
         match self {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
+            Table::Lines(table) => table.schema(),
         }
     }
 }
@@ -94,6 +104,27 @@ impl Table {
 enum Morsel {
     Memory(Range<usize>),
     Parquet(parquet::Morsel, Fetched),
+    Lines(lines::Morsel, Fetched),
+}
+
+/// How the rows of a table are stored in its files.
+#[derive(Clone, Copy)]
+enum FileFormat {
+    Parquet,
+    Lines(LineFormat),
+}
+
+impl FileFormat {
+    /// Goes by the end of the name.
+    fn of(name: &str) -> Option<Self> {
+        match name.rsplit_once('.')?.1 {
+            "parquet" => Some(FileFormat::Parquet),
+            "json" | "jsonl" | "ndjson" => Some(FileFormat::Lines(LineFormat::Json)),
+            "csv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: b',' })),
+            "tsv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: b'\t' })),
+            _ => None,
+        }
+    }
 }
 
 pub struct Options {
@@ -108,6 +139,7 @@ pub struct Options {
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub s3: S3Options,
+    pub lines: LineOptions,
 }
 
 impl Default for Options {
@@ -122,6 +154,7 @@ impl Default for Options {
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             s3: S3Options::default(),
+            lines: LineOptions::default(),
         }
     }
 }
@@ -138,7 +171,14 @@ pub struct Engine {
     tables: HashMap<String, Arc<Table>>,
     /// Buffers that no query is using, for reading files, and for the columns that a worker reads.
     read_buffers: Arc<BufferPool>,
-    column_buffers: Mutex<Vec<Vec<parquet::Buffers>>>,
+    column_buffers: Mutex<Vec<ColumnBuffers>>,
+}
+
+/// What a thread keeps for the columns of a table.
+#[derive(Default)]
+struct ColumnBuffers {
+    parquet: Vec<parquet::Buffers>,
+    lines: lines::Buffers,
 }
 
 impl Engine {
@@ -158,20 +198,29 @@ impl Engine {
 
     /// Opens local Parquet files as a single table, with their rows in this order.
     pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<ParquetTable> {
-        self.open_storage(parquet::local_files(paths)?)
+        self.open_storage(storage::local_files(paths)?)
     }
 
     pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
-        let (sender, found) = unbounded_channel();
-        files.into_iter().for_each(|file| sender.send(file).expect("the channel is open"));
-        drop(sender);
-        self.io.block_on(ParquetTable::open(found, false, self.memory_for_files()))
+        self.io.block_on(ParquetTable::open(found(files), false, self.memory_for_files()))
     }
 
-    /// Opens all Parquet files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
-    pub fn open_s3(&self, url: &str, cancel: &Cancel) -> Result<ParquetTable> {
+    /// Opens files with JSON or CSV as a single table.
+    pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<LineTable> {
+        self.io.block_on(LineTable::open(found(files), false, format, &self.options.lines))
+    }
+
+    /// Opens all files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
+    pub fn open_s3(&self, url: &str, cancel: &Cancel) -> Result<Table> {
+        let format = FileFormat::of(url).ok_or_else(|| Error::UnknownTable(url.into()))?;
         let (sender, found) = unbounded_channel();
-        let open = async { tokio::try_join!(self.s3.find(url, sender), ParquetTable::open(found, true, self.memory_for_files())) };
+        let table = async {
+            match format {
+                FileFormat::Parquet => ParquetTable::open(found, true, self.memory_for_files()).await.map(Table::from),
+                FileFormat::Lines(format) => LineTable::open(found, true, format, &self.options.lines).await.map(Table::from),
+            }
+        };
+        let open = async { tokio::try_join!(self.s3.find(url, sender), table) };
         self.io.block_on(async {
             tokio::select! {
                 opened = open => opened.map(|((), table)| table),
@@ -211,7 +260,9 @@ impl Engine {
         }
         let memory = QueryMemory::new(self.options.query_memory);
         let stop = Stop::new(cancel);
-        let filtering = self.options.filtering;
+        // Finding and converting fields is so expensive that everything else hardly matters.
+        let is_expensive = matches!(table, Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
+        let filtering = if is_expensive { Filtering::First } else { self.options.filtering };
         match &pipelines.kind {
             Kind::Rows(select) => {
                 let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(pipelines, [&select.rows], filtering));
@@ -234,24 +285,26 @@ impl Engine {
         }
     }
 
-    /// A table that was added, or the Parquet files that a pattern such as `hits_*.parquet` matches.
+    /// A table that was added, or the files that a pattern such as `hits_*.parquet` matches.
     fn table(&self, name: &str, cancel: &Cancel) -> Result<Arc<Table>> {
         if let Some(table) = self.tables.get(name) {
             return Ok(table.clone());
         }
         let unknown = || Error::UnknownTable(name.into());
-        if !name.ends_with(".parquet") {
-            return Err(unknown());
-        }
         if name.starts_with("s3://") {
             let table = self.open_s3(name, cancel).map_err(|error| if matches!(error, Error::NoFiles) { unknown() } else { error });
-            return Ok(Arc::new(table?.into()));
+            return Ok(Arc::new(table?));
         }
+        let format = FileFormat::of(name).ok_or_else(unknown)?;
         let paths: Vec<PathBuf> = glob::glob(name).map_err(|_| unknown())?.flatten().collect();
         if paths.is_empty() {
             return Err(unknown());
         }
-        Ok(Arc::new(self.open(&paths)?.into()))
+        let files = storage::local_files(&paths)?;
+        Ok(Arc::new(match format {
+            FileFormat::Parquet => self.open_storage(files)?.into(),
+            FileFormat::Lines(format) => self.open_lines(format, files)?.into(),
+        }))
     }
 
     /// Reads a whole table with several threads, and returns the sinks that they filled.
@@ -265,6 +318,8 @@ impl Engine {
         let Pipelines { columns, enough, .. } = pipelines;
         let (sender, ready) = crossbeam_channel::unbounded();
         let mut fetching = None;
+        let kernels = &TextKernels::new(columns);
+        let (mut lines, mut threads) = (None, self.options.threads);
         match table {
             Table::Memory(table) => {
                 table.morsels(*enough).for_each(|m| sender.send(Ok(Morsel::Memory(m))).expect("the queue is open"));
@@ -290,12 +345,34 @@ impl Engine {
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
+            Table::Lines(table) => {
+                let (piece, in_order) = table.piece_size(*enough);
+                lines = Some(lines::Scan::new(table, piece, pipelines, kernels));
+                let morsels = table.morsels(piece);
+                let first = |count: usize| table.morsels(piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
+                let most = self.options.memory - table.in_memory().min(self.options.memory / 2);
+                let budget = match () {
+                    // There's only room for one at a time.
+                    () if in_order => {
+                        threads = 1;
+                        Budget::new(first(1), first(1))
+                    }
+                    () if pipelines.can_end_early() => Budget::new(first(threads), most),
+                    () if table.is_remote() => Budget::new(most, most),
+                    () => Budget::new(START_MEMORY.max(first(2 * threads)), most),
+                };
+                let fetch = schedule::fetch_all(morsels, Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
+                fetching = Some(self.io.spawn(fetch));
+            }
         }
-        let columns = &TextKernels::new(columns);
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default()));
-        let workers = schedule::run_workers(self.options.threads, ready, stop, start, |(sink, buffers), morsel| match (table, morsel) {
-            (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, columns, sink, stop),
-            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, columns, buffers, sink, stop),
+        let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers), morsel| match (table, morsel) {
+            (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, kernels, sink, stop),
+            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, kernels, &mut buffers.parquet, sink, stop),
+            (Table::Lines(_), Morsel::Lines(morsel, data)) => {
+                let lines = lines.as_ref().expect("the scan has started");
+                lines.run(morsel, data, &mut buffers.lines, sink, stop)
+            }
             _ => unreachable!("morsels belong to their table"),
         });
         if let Some(fetching) = fetching {
@@ -306,4 +383,11 @@ impl Engine {
         self.column_buffers.lock().unwrap().append(&mut buffers);
         Ok(sinks)
     }
+}
+
+/// Files that don't have to be searched for.
+fn found(files: Vec<Arc<dyn Storage>>) -> UnboundedReceiver<Arc<dyn Storage>> {
+    let (sender, found) = unbounded_channel();
+    files.into_iter().for_each(|file| sender.send(file).expect("the channel is open"));
+    found
 }

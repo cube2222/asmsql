@@ -26,12 +26,25 @@ use std::{
 /// Where a batch comes from. Columns are numbered as in [`Pipelines::columns`], and nothing is read twice.
 pub trait Columns {
     /// A column in all rows of the batch.
-    fn all(&mut self, column: usize) -> ColumnBatch;
+    fn all(&mut self, column: usize) -> Result<ColumnBatch>;
 
     /// Only in some of its rows, which are next to each other in the result. `None` if it isn't faster than reading all of
     /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
-    /// needed in more rows.
-    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Option<ColumnBatch>;
+    /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
+    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
+}
+
+/// The columns of the table that a query reads, by number, with the columns of the query that need each of them. There can
+/// be several if it's text.
+pub fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
+    let mut stored: Vec<(usize, Vec<usize>)> = vec![];
+    for (i, column) in columns.iter().enumerate() {
+        match stored.iter_mut().find(|(number, _)| *number == column.number) {
+            Some((_, outputs)) => outputs.push(i),
+            None => stored.push((column.number, vec![i])),
+        }
+    }
+    stored
 }
 
 /// The functions of text that a query needs. Each one is only generated once.
@@ -216,14 +229,14 @@ fn guess(column: &PipelineColumn) -> f64 {
 
 /// Values that were picked from others.
 #[derive(Default)]
-struct Picked {
+pub struct Picked {
     values: Vec<u8>,
     valid: Vec<u8>,
 }
 
 impl Picked {
     /// Picks the values at some positions. After these come 7 more that are 0.
-    fn pick(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
+    pub fn pick(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
         let groups = positions.len().div_ceil(ROWS_PER_STEP);
         self.values.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
         unsafe { decode(Decoder::Gather { ty })(from.values, groups, positions.as_ptr().cast_mut().cast(), self.values.as_mut_ptr()) };
@@ -416,7 +429,7 @@ impl<'a> Batch<'a> {
     unsafe fn filter(&mut self, source: &mut dyn Columns, position: usize, state: &GroupState) -> Result<()> {
         let number = self.order[position];
         let kernel = &self.filters.kernels[number];
-        self.load(source, &kernel.reads, position);
+        self.load(source, &kernel.reads, position)?;
         let numbers = self.numbers.as_mut_ptr();
         let (before, state) = unsafe { self.run_kernel(kernel, self.few_pass[number], |_| GroupState { rows: numbers, ..*state })? };
         let (passed, kept) = (state.passed as usize, state.buffered as usize);
@@ -440,35 +453,39 @@ impl<'a> Batch<'a> {
 
     /// Makes sure that these columns are there for the rows that are left. `position` is the one of the filter that reads
     /// them, or how many there are.
-    fn load(&mut self, source: &mut dyn Columns, columns: &[usize], position: usize) {
+    fn load(&mut self, source: &mut dyn Columns, columns: &[usize], position: usize) -> Result<()> {
         for &column in columns {
             if self.is_loaded[column] {
                 continue;
             }
             self.is_loaded[column] = true;
             if let Some(comparison) = &self.filters.comparisons[column] {
-                self.load(source, &comparison.columns, position);
+                self.load(source, &comparison.columns, position)?;
                 let (sides, rows) = (comparison.columns.map(|side| self.columns[side]), self.count());
                 self.columns[column] = self.picked[column].compare(comparison, sides, rows);
                 continue;
             }
             debug_assert!(!self.is_partial[column], "nothing is read twice");
             self.columns[column] = match &self.left {
-                None => *self.whole[column].get_or_insert_with(|| source.all(column)),
+                None => whole(&mut self.whole[column], source, column)?,
                 Some(rows) => {
                     // If a later filter leaves even fewer, these are picked from all values again.
                     let is_last = self.last[column] <= position;
                     let are_last = position == self.order.len();
-                    let some = if is_last && self.whole[column].is_none() { source.some(column, rows, are_last) } else { None };
+                    let some = if is_last && self.whole[column].is_none() { source.some(column, rows, are_last)? } else { None };
                     self.is_partial[column] = some.is_some();
                     self.has_read_some |= some.is_some();
-                    some.unwrap_or_else(|| {
-                        let whole = *self.whole[column].get_or_insert_with(|| source.all(column));
-                        self.picked[column].pick(whole, self.types[column], rows)
-                    })
+                    match some {
+                        Some(some) => some,
+                        None => {
+                            let whole = whole(&mut self.whole[column], source, column)?;
+                            self.picked[column].pick(whole, self.types[column], rows)
+                        }
+                    }
                 }
             };
         }
+        Ok(())
     }
 
     /// Runs a pipeline over the rows that are left.
@@ -478,7 +495,7 @@ impl<'a> Batch<'a> {
     pub unsafe fn run<S>(&mut self, source: &mut dyn Columns, kernel: &TableKernel, state: *mut S) -> Result<()> {
         let (all, rows) = (self.filters.kernels.len(), self.count());
         let (kernel, few_pass) = if self.is_filtered { (&kernel.left, false) } else { (&kernel.all, self.few_pass[all]) };
-        self.load(source, &kernel.reads, all);
+        self.load(source, &kernel.reads, all)?;
         unsafe { kernel.run(&mut self.columns, rows, few_pass, state) }
     }
 
@@ -489,7 +506,7 @@ impl<'a> Batch<'a> {
     pub unsafe fn run_rows(&mut self, source: &mut dyn Columns, kernel: &TableKernel, state: impl Fn(usize) -> GroupState) -> Result<GroupState> {
         let all = self.filters.kernels.len();
         let (kernel, few_pass) = if self.is_filtered { (&kernel.left, false) } else { (&kernel.all, self.few_pass[all]) };
-        self.load(source, &kernel.reads, all);
+        self.load(source, &kernel.reads, all)?;
         Ok(unsafe { self.run_kernel(kernel, few_pass, state)? }.1)
     }
 
@@ -524,6 +541,14 @@ fn run_until_error<T>(rows: usize, failed: &mut Option<Error>, mut run: impl FnM
         }
     }
     Ok((works, run(works)?))
+}
+
+/// A column in all rows, which is only read once.
+fn whole(known: &mut Option<ColumnBatch>, source: &mut dyn Columns, column: usize) -> Result<ColumnBatch> {
+    if known.is_none() {
+        *known = Some(source.all(column)?);
+    }
+    Ok(known.unwrap())
 }
 
 /// The code of a pipeline over a table.

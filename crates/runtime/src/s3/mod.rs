@@ -125,6 +125,15 @@ impl Storage for S3File {
         }
     }
 
+    fn size(&self) -> BoxFuture<io::Result<u64>> {
+        if let Some(size) = self.0.size {
+            return Box::pin(async move { Ok(size) });
+        }
+        // This also finds out the version of the file. It's not possible to ask for no bytes.
+        let end = self.read_end(1);
+        Box::pin(async { Ok(end.await?.size) })
+    }
+
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let object = self.0.clone();
         Box::pin(async move {

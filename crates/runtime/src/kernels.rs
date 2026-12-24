@@ -1,9 +1,10 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{DecodeFn, Decoder, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder};
+use compiler::{ConvertFn, Converter, DecodeFn, Decoder, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder};
 use std::{
     collections::HashMap,
+    hash::Hash,
     sync::{
         LazyLock, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -54,6 +55,12 @@ pub fn decode_text(decoder: TextDecoder) -> TextDecodeFn {
     unsafe { KERNELS[decoder as usize].get_or_init(|| compile(|| decoder.generate())).function() }
 }
 
+/// The kernel that converts fields of text files. The first caller generates it.
+pub fn converter(converter: Converter) -> ConvertFn {
+    static KERNELS: Shared<Converter> = LazyLock::new(Default::default);
+    unsafe { shared(&KERNELS, converter, Converter::generate) }
+}
+
 /// The kernel for a Snappy decompressor. The first caller generates it.
 pub fn snappy(variant: Snappy) -> SnappyFn {
     static KERNELS: [OnceLock<Kernel>; Snappy::ALL.len()] = [const { OnceLock::new() }; Snappy::ALL.len()];
@@ -62,10 +69,20 @@ pub fn snappy(variant: Snappy) -> SnappyFn {
 
 /// The kernel for a step of sorting. The first caller generates it.
 pub fn sorter(sorter: Sorter) -> SortFn {
-    static KERNELS: LazyLock<RwLock<HashMap<Sorter, Kernel>>> = LazyLock::new(Default::default);
-    if let Some(kernel) = KERNELS.read().unwrap().get(&sorter) {
+    static KERNELS: Shared<Sorter> = LazyLock::new(Default::default);
+    unsafe { shared(&KERNELS, sorter, Sorter::generate) }
+}
+
+type Shared<K> = LazyLock<RwLock<HashMap<K, Kernel>>>;
+
+/// The kernel for something that there can be many of. They are never dropped.
+///
+/// # Safety
+/// See [`Kernel::function`].
+unsafe fn shared<K: Copy + Eq + Hash, F: Copy>(kernels: &Shared<K>, key: K, generate: fn(K) -> Function) -> F {
+    if let Some(kernel) = kernels.read().unwrap().get(&key) {
         return unsafe { kernel.function() };
     }
-    let mut kernels = KERNELS.write().unwrap();
-    unsafe { kernels.entry(sorter).or_insert_with(|| compile(|| sorter.generate())).function() }
+    let mut kernels = kernels.write().unwrap();
+    unsafe { kernels.entry(key).or_insert_with(|| compile(|| generate(key))).function() }
 }

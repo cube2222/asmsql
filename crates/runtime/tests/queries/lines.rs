@@ -1,0 +1,280 @@
+//! What JSON and CSV files have in common: the same tables in both formats, compared with DuckDB, and split into pieces of
+//! any size. `json.rs` and `csv.rs` write the files, and have the tests that are only about one of the two.
+
+use crate::{common::*, csv, json};
+use runtime::{BoxFuture, End, Engine, Error, Filtering, LineFormat, LineOptions, LineTable, Options, Storage, Type};
+use std::{io, ops::Range, sync::Arc, time::Duration};
+
+/// A file in memory. What comes after a range is whatever was in the buffer before.
+struct File {
+    name: String,
+    bytes: Vec<u8>,
+    /// Whether reads take a while, and finish out of order.
+    is_slow: bool,
+}
+
+impl Storage for File {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn is_remote(&self) -> bool {
+        self.is_slow
+    }
+
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        let size = self.bytes.len();
+        let end = End { size: size as u64, bytes: self.bytes[size.saturating_sub(len)..].to_vec() };
+        Box::pin(async { Ok(end) })
+    }
+
+    fn read(&self, mut ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        let delay = ranges.first().filter(|_| self.is_slow).map_or(0, |(range, _)| Random(range.start).below(3000));
+        for (range, buffer) in &mut ranges {
+            let bytes = &self.bytes[range.start as usize..range.end as usize];
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            // A closing quote or bracket for a value that doesn't have one, or more digits.
+            let after = buffer[bytes.len()..].iter_mut().enumerate();
+            after.for_each(|(i, byte)| *byte = b"\"0,}1\n"[(i / 3 + range.end as usize) % 6]);
+        }
+        Box::pin(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_micros(delay as u64)).await;
+            }
+            Ok(ranges.into_iter().map(|(_, buffer)| buffer).collect())
+        })
+    }
+}
+
+/// An engine that uses pieces of this size.
+pub fn engine_with(piece: usize, filtering: Filtering) -> Engine {
+    Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: usize::MAX, piece, remote_piece: piece }, ..Default::default() })
+}
+
+pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<LineTable> {
+    let file = |(i, bytes): (usize, _)| -> Arc<dyn Storage> { Arc::new(File { name: format!("file {i:03}"), bytes: AsRef::<[u8]>::as_ref(bytes).to_vec(), is_slow }) };
+    engine.open_lines(format, files.iter().enumerate().map(file).collect())
+}
+
+/// Runs a query over a table `t` with a single file.
+pub fn query(piece: usize, format: LineFormat, file: impl AsRef<[u8]>, sql: &str) -> runtime::Result<Vec<Row>> {
+    let mut engine = engine_with(piece, Filtering::Adaptive);
+    let table = open(&engine, format, &[file], false)?;
+    engine.add("t", table);
+    engine.query(sql).map(|result| cells(&result))
+}
+
+/// The values as text, or `None` for null.
+pub fn texts(rows: Vec<Row>) -> Vec<Vec<Option<String>>> {
+    let text = |cell: Cell| if let Cell::Number(number) = cell { number.to_string() } else { let Cell::Text(text) = cell else { unreachable!() }; text };
+    rows.into_iter().map(|row| row.into_iter().map(|cell| cell.map(text)).collect()).collect()
+}
+
+/// The message of the error that a query has to fail with, because of what's in the file.
+pub fn error_of<T: std::fmt::Debug>(result: runtime::Result<T>) -> String {
+    match result {
+        Err(Error::File(message)) => message,
+        other => panic!("this should be an error about the file: {other:?}"),
+    }
+}
+
+/// Columns of all types that these files can have. Their types have to be clear, so each one has at least one value.
+fn some_columns(rows: usize, seed: u64) -> Vec<TestColumn> {
+    let mut columns = columns(rows, seed);
+    let mut random = Random(seed + 1);
+    columns.retain(|column| column.ty != Type::Float32);
+    let column = |name: &str, ty: Type, value: &mut dyn FnMut() -> i64| {
+        let values = (0..rows).map(|row| (row % 7 != 3).then(&mut *value)).collect();
+        TestColumn::new(name, ty, values, true)
+    };
+    let (first, last) = limits(Type::Date);
+    columns.push(column("dates", Type::Date, &mut || first + random.below((last - first) as usize) as i64));
+    columns.push(column("recent_dates", Type::Date, &mut || random.below(20_000) as i64));
+    // As many digits as it takes, so usually 16 or 17.
+    columns.push(column("long_floats", Type::Float64, &mut || ((random.next() >> 11) as f64 / (1u64 << 53) as f64 * 1000.0).to_bits() as i64));
+    columns.push(column("prices", Type::Float64, &mut || (random.below(1_000_000) as f64 / 100.0).to_bits() as i64));
+    // Empty strings are null in CSV.
+    for column in columns.iter_mut().filter(|column| column.ty == Type::Text) {
+        for value in &mut column.values {
+            *value = value.filter(|number| !column.texts[*number as usize].is_empty());
+        }
+        column.nullable = true;
+    }
+    columns.retain(|column| column.values.iter().any(|value| value.is_some()));
+    columns
+}
+
+fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
+    let random = &mut Random(rows as u64);
+    let mut columns = some_columns(rows, rows as u64);
+    let mut queries = [queries(&columns, "t", per_column, 1), grouping_queries(&columns, "t", 1, 2)].concat();
+    columns.push(TestColumn::new("booleans", Type::Boolean, (0..rows).map(|row| (row % 7 != 3).then(|| random.below(2) as i64)).collect(), true));
+    queries.push("SELECT booleans, count(*) FROM t GROUP BY booleans".into());
+    queries.push("SELECT count(*), max(dates) FROM t WHERE NOT booleans".into());
+    let directory = Directory::new(&format!("lines-test-{rows}"));
+    let expected = expected(&create_table(&columns, &directory.0), &queries);
+    let filtering = [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder];
+    let mut tables = vec![];
+    for (i, piece) in pieces.iter().enumerate() {
+        let (json, csv) = (json::write(&columns, rows, random), csv::write(&columns, rows, random));
+        for (format, files) in [(LineFormat::Json, json), csv] {
+            let mut engine = engine_with(*piece, filtering[(i + tables.len()) % 4]);
+            let table = open(&engine, format, &files, i % 2 == 0).unwrap();
+            let found: Vec<_> = table.schema().columns.into_iter().map(|column| (column.name, column.ty)).collect();
+            for column in &columns {
+                let ty = if column.ty == Type::Int32 { Type::Int64 } else { column.ty };
+                assert!(found.contains(&(column.name.clone(), ty)), "{} should be {ty} in {format:?}: {found:?}", column.name);
+            }
+            assert!(table.schema().rows >= rows);
+            engine.add("t", table);
+            tables.push((format!("{format:?} in pieces of {piece} bytes, {} files", files.len()), engine));
+        }
+    }
+    // Several at once, as each table gets all of them.
+    std::thread::scope(|scope| {
+        for (name, engine) in &tables {
+            let (queries, expected) = (&queries, &expected);
+            scope.spawn(move || {
+                for (query, expected) in queries.iter().zip(expected) {
+                    check(&format!("{query} -- {name}"), engine.query(query), expected);
+                }
+            });
+        }
+    });
+    println!("{} queries over {} tables with {rows} rows", queries.len(), tables.len());
+}
+
+#[test]
+fn few_rows() {
+    compare(1, 2, &[1, 10, 1 << 20]);
+    compare(9, 2, &[1, 3, 100, 1 << 20]);
+}
+
+#[test]
+fn small_pieces() {
+    compare(200, 2, &[13, 64, 1000, 5000]);
+}
+
+#[test]
+fn many_rows() {
+    compare(6000, 2, &[30_000, 1 << 20]);
+}
+
+/// Whatever is in a file, all sizes of pieces give the same result, or fail.
+#[test]
+fn any_bytes_in_any_pieces() {
+    const JSON: [&str; 26] = [
+        "{", "}", "\"a\"", "\"b\"", ":", ",", "\n", "{\"a\":1}\n", "{\"a\":", "\"b\": \"x\\\"", "\\", "\"", "[", "]", " ", "1", "-2.5", "null", "true", "\"\\u00e9\"", "\\ud83d", "\r\n",
+        "{\"b\": \"y\", \"a\": 2}\n", "{\"b\": {\"a\": [1, \"}\"]}, \"a\": 3}\n", "\u{feff}", "é",
+    ];
+    const CSV: [&str; 18] = ["a", "b", ",", ",", "\n", "\n", "\"", "\"\"", "\"x\"", "\"x\ny\"", "\r\n", "1", "2.5", "a,b\n", "1,\"q \"\"r\"\"\"\n", ",\n", "\u{feff}", "2020-01-01"];
+    let csv = LineFormat::Csv { delimiter: b',' };
+    let random = &mut Random(3);
+    let mut engines = [1 << 20, 1, 2, 3, 7, 10, 25].map(|piece| (piece, engine_with(piece, [Filtering::First, Filtering::Together][piece % 2])));
+    let mut valid = [0; 2];
+    for round in 0..300 {
+        let (format, words) = if round % 2 == 0 { (LineFormat::Json, &JSON[..]) } else { (csv, &CSV[..]) };
+        // Mostly whole lines, so that not all files are invalid.
+        let mut file = if round % 2 == 0 { "{\"a\":1}\n" } else { "a,b\n" }.repeat(random.below(3));
+        for _ in 0..random.below(12) {
+            let is_line = random.below(4) > 0;
+            let lines: Vec<&&str> = words.iter().filter(|word| !is_line || word.ends_with('\n')).collect();
+            file += random.pick(&lines);
+        }
+        let run = |piece: usize, engine: &mut Engine, sql: &str| {
+            engine.add("t", open(engine, format, &[&file], piece.is_multiple_of(5))?);
+            engine.query(sql).map(|result| {
+                let mut rows = cells(&result);
+                rows.sort();
+                rows
+            })
+        };
+        for sql in ["SELECT * FROM t", "SELECT count(*) FROM t", "SELECT b FROM t WHERE a IS NOT NULL"] {
+            let [(piece, engine), others @ ..] = &mut engines;
+            let whole = run(*piece, engine, sql);
+            valid[round % 2] += whole.is_ok() as usize;
+            for (piece, engine) in others {
+                match (&whole, run(*piece, engine, sql)) {
+                    (Ok(whole), Ok(rows)) => assert_eq!(*whole, rows, "{sql} in pieces of {piece} bytes: {file:?}"),
+                    (Err(Error::File(_)), Err(Error::File(_))) | (Err(Error::Compiler(_)), Err(Error::Compiler(_))) => {}
+                    (whole, rows) => panic!("{sql} is {rows:?} in pieces of {piece} bytes, instead of {whole:?}: {file:?}"),
+                }
+            }
+        }
+    }
+    println!("{valid:?} results");
+    assert!(valid.iter().all(|valid| *valid > 60));
+}
+
+/// Without a filter, a small limit returns the first rows in their order, and doesn't read much more.
+#[test]
+fn first_rows() {
+    let numbers = |from: usize, line: &dyn Fn(usize) -> String| (from..from + 5000).map(line).collect::<String>();
+    let json = |from| numbers(from, &|i| format!("{{\"x\": \"{}\", \"i\": {i}}}\n", "x".repeat(i % 50)));
+    let csv = |from| format!("x,i\n{}", numbers(from, &|i| format!("\"{}\n\",{i}\n", "x".repeat(i % 50))));
+    for (format, files) in [(LineFormat::Json, [json(0), json(5000)]), (LineFormat::Csv { delimiter: b',' }, [csv(0), csv(5000)])] {
+        for is_slow in [false, true] {
+            let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 100, ..Default::default() }, ..Default::default() });
+            engine.add("t", open(&engine, format, &files, is_slow).unwrap());
+            for limit in [1, 10, 1000, 5001, 7000] {
+                let rows = rows(&engine.query(&format!("SELECT i FROM t LIMIT {limit}")).unwrap());
+                assert_eq!(rows, (0..limit).map(|i| vec![Some(i)]).collect::<Vec<_>>(), "{format:?}");
+            }
+            assert_eq!(engine.query("SELECT i FROM t WHERE i > 100 LIMIT 10").unwrap().rows.len(), 10);
+        }
+    }
+}
+
+/// In the first rows, a column has one type. After that, everything else is an error, or null.
+#[test]
+fn values_that_come_later() {
+    let small = LineOptions { sample: 5, ..Default::default() };
+    let run = |format, first: &str, later: &str| {
+        let line = |value: &str| if format == LineFormat::Json { format!("{{\"i\": 1, \"x\": {value}}}\n") } else { format!("1,{value}\n") };
+        let start = if format == LineFormat::Json { "" } else { "i,x\n" };
+        let file = [start, &line(first).repeat(10), &line(later), &line(first)].concat();
+        let mut engine = Engine::new(Options { threads: 2, lines: small.clone(), ..Default::default() });
+        engine.add("t", open(&engine, format, &[file], false).unwrap());
+        // Fields that aren't needed don't matter.
+        assert_eq!(rows(&engine.query("SELECT count(*), sum(i) FROM t").unwrap()), [[Some(12), Some(12)]]);
+        engine.query("SELECT x FROM t").map(|result| texts(cells(&result)).swap_remove(10).swap_remove(0))
+    };
+    let (json, csv) = (LineFormat::Json, LineFormat::Csv { delimiter: b',' });
+    for (format, first, later, expected) in [
+        // Rounded to the closest one, and to the even one in the middle.
+        (json, "5", "1.7", Some("2")), (json, "5", "2.5", Some("2")), (json, "5", "-3.5", Some("-4")), (json, "5", "1e3", Some("1000")), (json, "5", "null", None),
+        (csv, "5", "1.7", Some("2")), (csv, "5", "2.5", Some("2")), (csv, "5", "\"7\"", Some("7")), (csv, "5", " 7", Some("7")), (csv, "5", "", None), (csv, "5", "\"\"", None),
+        (json, "1.5", "12", Some("12.0")), (csv, "1.5", "nan", Some("nan")), (json, "1.5", "1.5E2", Some("150.0")), (csv, "1.5", "\"-2.25\"", Some("-2.25")),
+        (json, "\"2020-01-31\"", "\"2020-2-1\"", Some("2020-02-01")), (csv, "2020-01-31", "\"2020-02-01\"", Some("2020-02-01")), (csv, "true", "FALSE", Some("false")),
+        // Text that looks like something else.
+        (csv, "x", "5", Some("5")), (json, "\"x\"", "\"5\"", Some("5")),
+        // A mix keeps the values as they are, and so do objects and lists. Everything fits there.
+        (json, "[1]", "\"a\\\"b\"", Some("\"a\\\"b\"")), (json, "{\"a\": [ 1 ]}", "true", Some("true")), (json, "null", "\"x\"", Some("\"x\"")), (json, "null", "1.50", Some("1.50")),
+    ] {
+        assert_eq!(run(format, first, later).unwrap(), expected.map(String::from), "{later} after {first} in {format:?}");
+    }
+    for (format, first, later) in [
+        (json, "5", "\"7\""), (json, "5", "true"), (json, "5", "[1]"), (json, "5", "99999999999999999999"), (json, "1.5", "\"1.5\""), (json, "true", "1"), (json, "true", "\"true\""),
+        (json, "\"x\"", "5"), (json, "\"x\"", "{}"), (json, "\"2020-01-31\"", "\"2020-02-30\""), (json, "\"2020-01-31\"", "20200131"), (json, "\"2020-01-31\"", "\"\""),
+        (csv, "5", "x"), (csv, "5", "99999999999999999999"), (csv, "1.5", "1.5.5"), (csv, "true", "1"), (csv, "2020-01-31", "2020-02-30"), (csv, "2020-01-31", "1"),
+    ] {
+        let message = error_of(run(format, first, later));
+        // Only what isn't a string at all is shown as it is in the file.
+        let shown = if format == json && first.starts_with('"') { later.trim_matches('"') } else { later };
+        assert!(message.contains("column `x` only has") && message.contains(&format!("`{shown}`")) && message.contains("file 000"), "{later} after {first}: {message}");
+    }
+}
+
+/// Files that aren't there, are empty, or have no rows.
+#[test]
+fn empty_files() {
+    for format in [LineFormat::Json, LineFormat::Csv { delimiter: b',' }] {
+        // An empty line can be a row in CSV.
+        let files = ["", "\n", "\n\n", "\r\n", "\u{feff}"];
+        for file in &files[..if format == LineFormat::Json { 5 } else { 1 }] {
+            assert_eq!(texts(query(10, format, file, "SELECT count(*) FROM t").unwrap()), [[Some("0".to_string())]], "{file:?} as {format:?}");
+        }
+        let engine = engine_with(10, Filtering::Adaptive);
+        assert!(matches!(open(&engine, format, &[""; 0], false), Err(Error::NoFiles)));
+    }
+}

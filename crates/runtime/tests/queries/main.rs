@@ -1,7 +1,10 @@
 //! Runs whole queries, and compares the results with DuckDB's.
 
 mod common;
+mod csv;
 mod expressions;
+mod json;
+mod lines;
 mod memory;
 mod parquet;
 mod parquet_writer;

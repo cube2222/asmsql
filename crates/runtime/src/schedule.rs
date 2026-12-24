@@ -203,7 +203,7 @@ impl Drop for Fetched {
 /// Reads one range after the other into the ready queue, several at once, as far as the budget
 /// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed.
 pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
-    morsels: Vec<(M, Fetch)>,
+    morsels: impl IntoIterator<Item = (M, Fetch), IntoIter: Send> + Send + 'static,
     make: fn(M, Fetched) -> R,
     ready: Sender<Result<R>>,
     budget: Arc<Budget>,

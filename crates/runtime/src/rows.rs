@@ -457,12 +457,12 @@ mod tests {
     struct Repeated([i64; 8]);
 
     impl Columns for Repeated {
-        fn all(&mut self, _: usize) -> ColumnBatch {
-            ColumnBatch { values: self.0.as_ptr().cast(), valid: std::ptr::null() }
+        fn all(&mut self, _: usize) -> Result<ColumnBatch> {
+            Ok(ColumnBatch { values: self.0.as_ptr().cast(), valid: std::ptr::null() })
         }
 
-        fn some(&mut self, _: usize, _: &[u32], _: bool) -> Option<ColumnBatch> {
-            None
+        fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
+            Ok(None)
         }
     }
 

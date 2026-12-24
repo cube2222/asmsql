@@ -10,20 +10,18 @@ pub mod thrift;
 
 use crate::{
     Column, Error, Result, Schema, Type,
-    batch::{Columns, TextKernels},
+    batch::{Columns, TextKernels, stored_columns},
     bound::{Bound, Start, TextBound},
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
-    storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER},
+    storage::{End, InMemory, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, FirstKey, PipelineColumn, Pipelines, TimeUnit, UnsupportedColumn};
+use compiler::{ColumnBatch, FirstKey, Pipelines, TimeUnit, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{
     cmp::Reverse,
-    io,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -274,19 +272,6 @@ impl ParquetTable {
     }
 }
 
-/// The columns of the table that a query reads, by number, with the columns of the query that need each of them. There can
-/// be several if it's text.
-fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
-    let mut stored: Vec<(usize, Vec<usize>)> = vec![];
-    for (i, column) in columns.iter().enumerate() {
-        match stored.iter_mut().find(|(number, _)| *number == column.number) {
-            Some((_, outputs)) => outputs.push(i),
-            None => stored.push((column.number, vec![i])),
-        }
-    }
-    stored
-}
-
 struct Reader<'a> {
     kind: ReaderKind<'a>,
     /// How many rows before the current batch it hasn't looked at. More than all rows of the batch if it has read that.
@@ -347,18 +332,11 @@ impl RowGroupBatch<'_> {
 }
 
 impl Columns for RowGroupBatch<'_> {
-    fn all(&mut self, column: usize) -> ColumnBatch {
-        self.read(column, None, false).expect("all rows can always be read")
+    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
+        Ok(self.read(column, None, false).expect("all rows can always be read"))
     }
 
-    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Option<ColumnBatch> {
-        self.read(column, Some(rows), are_last)
+    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
+        Ok(self.read(column, Some(rows), are_last))
     }
-}
-
-/// Local files as storage.
-pub(crate) fn local_files(paths: &[impl AsRef<Path>]) -> Result<Vec<Arc<dyn Storage>>> {
-    let open = |path: &Path| -> io::Result<Arc<dyn Storage>> { Ok(Arc::new(LocalFile::open(path)?)) };
-    let error = |path: &Path, source| Error::Io { name: path.display().to_string(), source };
-    paths.iter().map(|path| open(path.as_ref()).map_err(|source| error(path.as_ref(), source))).collect()
 }

@@ -1,0 +1,155 @@
+//! JSON files with an object in each line.
+
+use crate::{common::*, lines::*};
+use runtime::{LineFormat, Type, Value};
+
+/// Writes a table in one or more files, with everything that the format allows.
+pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<String> {
+    let mut order: Vec<usize> = (0..columns.len()).collect();
+    let mut files = vec![String::new()];
+    for row in 0..rows {
+        if random.below(rows) < 2 {
+            files.push(String::new());
+        }
+        // Most lines have the same order as the one before.
+        if random.below(10) == 0 {
+            order.swap(random.below(columns.len()), random.below(columns.len()));
+        }
+        let mut fields = vec![];
+        for &column in &order {
+            let value = match columns[column].value(row) {
+                None if random.below(2) == 0 => continue,
+                None => "null".into(),
+                Some(Value::Text(text)) => string(str::from_utf8(text).unwrap(), random),
+                Some(date) if columns[column].ty == Type::Date => format!("\"{date}\""),
+                Some(Value::Float64(float)) if float.is_nan() => "NaN".into(),
+                Some(value) => value.to_string(),
+            };
+            fields.push(format!("{}{}:{}{value}", string(&columns[column].name, random), space(random), space(random)));
+            if random.below(20) == 0 {
+                let others = [r#""other": {"a": [1, "}]", {"b": "\"{"}], "c": null}"#, r#""o\"ther": "x\\""#, r#""more": [[], {}, [{}]]"#, r#""": ",\"x\": 1""#];
+                fields.push(random.pick(&others).to_string());
+            }
+        }
+        // A key that comes twice.
+        if random.below(20) == 0 && !fields.is_empty() {
+            fields.push(format!("{}: 123", string(fields[0].split('"').nth(1).unwrap(), &mut Random(1))));
+        }
+        let line = fields.join(&format!("{},{}", space(random), space(random)));
+        let end = random.pick(&["\n", "\n", "\n", "\r\n", " \n", "\n\n", "\n \t\r\n"]);
+        *files.last_mut().unwrap() += &format!("{}{{{}{line}{}}}{end}", space(random), space(random), space(random));
+    }
+    if random.below(2) == 0 {
+        let last = files.last_mut().unwrap();
+        last.truncate(last.trim_end().len());
+    }
+    if random.below(2) == 0 {
+        files[0].insert(0, '\u{feff}');
+    }
+    files
+}
+
+fn space(random: &mut Random) -> &'static str {
+    random.pick(&["", "", "", " ", " ", "  ", "\t"])
+}
+
+fn string(text: &str, random: &mut Random) -> String {
+    let escapes_all = random.below(10) == 0;
+    let mut result = String::from("\"");
+    for char in text.chars() {
+        match char {
+            '"' | '\\' => result.extend(['\\', char]),
+            '\n' => result += "\\n",
+            '\t' => result += "\\t",
+            '/' if escapes_all => result += "\\/",
+            char if (char as u32) < 32 || escapes_all => char.encode_utf16(&mut [0; 2]).iter().for_each(|unit| result += &format!("\\u{unit:04x}")),
+            char => result.push(char),
+        }
+    }
+    result + "\""
+}
+
+fn select(file: &str, sql: &str) -> runtime::Result<Vec<Vec<Option<String>>>> {
+    let run = |piece: usize| query(piece, LineFormat::Json, file, sql).map(texts);
+    let whole = run(1 << 20);
+    for piece in [1, 9] {
+        match (run(piece), &whole) {
+            (Ok(mut rows), Ok(whole)) => {
+                let mut whole = whole.clone();
+                rows.sort();
+                whole.sort();
+                assert_eq!(rows, whole, "{sql} in pieces of {piece} bytes");
+            }
+            (rows, whole) => assert!(rows.is_err() && whole.is_err(), "{sql} is {rows:?} in pieces of {piece} bytes"),
+        }
+    }
+    whole
+}
+
+/// What a value is in a table with only that.
+fn value(value: &str) -> Option<String> {
+    select(&format!("{{\"x\": {value}}}\n"), "SELECT x FROM t").unwrap().swap_remove(0).swap_remove(0)
+}
+
+#[test]
+fn strings() {
+    for (text, expected) in [
+        (r#""""#, ""), (r#""a\"b\\c\/d""#, "a\"b\\c/d"), (r#""\b\f\n\r\t""#, "\u{8}\u{c}\n\r\t"), (r#""\u00e9\u20AC\ud83d\ude00""#, "é€😀"), (r#""\u0000z""#, "\0z"),
+        // Half of a character.
+        (r#""\ud800x\udc00""#, "\u{fffd}x\u{fffd}"), (r#""\ud83d\u0041""#, "\u{fffd}A"), (r#""}, {[""#, "}, {["), ("\"12\"", "12"), ("\"true\"", "true"),
+    ] {
+        assert_eq!(value(text).as_deref(), Some(expected), "{text}");
+    }
+    for text in [r#""\x""#, r#""\u12""#, r#""\u+123""#, r#""\""#, "\"", "\"\n\""] {
+        error_of(select(&format!("{{\"x\": {text}}}\n"), "SELECT x FROM t"));
+    }
+}
+
+#[test]
+fn types() {
+    let of = |values: &[&str]| {
+        let file: String = values.iter().map(|value| format!("{{\"x\": {value}}}\n")).collect();
+        let engine = engine_with(100, runtime::Filtering::Adaptive);
+        let ty = open(&engine, LineFormat::Json, &[&file], false).unwrap().schema().columns[0].ty;
+        (ty, select(&file, "SELECT x FROM t").unwrap().into_iter().map(|mut row| row.swap_remove(0).unwrap_or("NULL".into())).collect::<Vec<_>>())
+    };
+    for (values, ty, expected) in [
+        (&["1", "null", "-5"][..], Type::Int64, &["1", "NULL", "-5"][..]),
+        (&["1", "2.5"], Type::Float64, &["1.0", "2.5"]),
+        (&["1", "123456789012345678901234567890"], Type::Float64, &["1.0", "1.2345678901234568e+29"]),
+        (&["true", "false"], Type::Boolean, &["true", "false"]),
+        (&["\"2020-01-31\"", "null"], Type::Date, &["2020-01-31", "NULL"]),
+        (&["\"2020-01-31\"", "\"x\\n\""], Type::Text, &["2020-01-31", "x\n"]),
+        (&["\"1\"", "\"2\""], Type::Text, &["1", "2"]),
+        // Values of several kinds stay as they are in the file.
+        (&["1", "\"x \\\"y\\\"\"", "2.50", "null"], Type::Text, &["1", "\"x \\\"y\\\"\"", "2.50", "NULL"]),
+        (&["true", "1"], Type::Text, &["true", "1"]),
+        (&["\"2020-01-31\"", "5"], Type::Text, &["\"2020-01-31\"", "5"]),
+        (&["{\"b\" :1}", "[1, \"a\\\"]\"]", "\"s\""], Type::Text, &["{\"b\" :1}", "[1, \"a\\\"]\"]", "\"s\""]),
+        (&["null", "null"], Type::Text, &["NULL", "NULL"]),
+    ] {
+        assert_eq!(of(values), (ty, expected.iter().map(|text| text.to_string()).collect()), "{values:?}");
+    }
+}
+
+#[test]
+fn unusual_lines() {
+    let rows = |file: &str, sql: &str| select(file, sql).unwrap().into_iter().map(|row| row.into_iter().map(|cell| cell.unwrap_or("NULL".into())).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+    // The first one of two with the same key counts, and keys can be escaped.
+    assert_eq!(rows("{\"a\": 1, \"a\": 2}\n{\"\\u0061\": 3}\n", "SELECT a FROM t"), ["1", "3"]);
+    assert_eq!(rows("{}\n{\"a\": 1}\n{}", "SELECT a FROM t"), ["NULL", "1", "NULL"]);
+    assert_eq!(rows("{}\n{}", "SELECT count(*) FROM t"), ["2"]);
+    // What comes after the last field that's needed isn't looked at.
+    let broken = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"b\": }\n{\"a\": 3, oops\n";
+    let mut engine = runtime::Engine::new(runtime::Options { threads: 1, lines: runtime::LineOptions { sample: 1, ..Default::default() }, ..Default::default() });
+    engine.add("t", open(&engine, LineFormat::Json, &[&broken], false).unwrap());
+    assert_eq!(crate::common::rows(&engine.query("SELECT sum(a), count(*) FROM t").unwrap()), [[Some(8), Some(5)]]);
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 76: there should be a key in quotes");
+    engine.add("t", open(&engine, LineFormat::Json, &[&broken[..68]], false).unwrap());
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 65: there should be a value");
+
+    for (file, at) in [("[{\"a\": 1}]", 0), ("{\"a\":\n1}\n", 5), ("{\"a\": 1}\n5\n", 9), ("{\"a\": 1 \"b\": 2}", 8), ("{\"a\" 1}", 5), ("{a: 1}", 1), ("{\"a\": [1}\n", 9), ("{\"a\": 1,}", 8), ("{\"a\": yes}", 6)] {
+        let message = error_of(select(file, "SELECT * FROM t"));
+        assert!(message.starts_with(&format!("file 000, at byte {at}: ")), "{file:?}: {message}");
+    }
+}

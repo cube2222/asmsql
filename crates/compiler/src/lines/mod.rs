@@ -67,15 +67,18 @@ const _: () = assert!(TEXT_SLACK <= LINES_SLACK);
 const ENDS_PLAIN: u8 = 1;
 const ENDS_QUOTED: u8 = 2;
 
-/// Says for each byte what it ends, given those that end a value without quotes.
-pub const fn ends(plain: &[u8]) -> [u8; 256] {
+/// Says for each byte what it ends, given those that end a value without quotes, and whether values can be in quotes. If
+/// something else comes after a value, it's unusual.
+pub const fn ends(plain: &[u8], quoted: bool) -> [u8; 256] {
     let mut ends = [0; 256];
     let mut i = 0;
     while i < plain.len() {
         ends[plain[i] as usize] = ENDS_PLAIN;
         i += 1;
     }
-    ends[b'"' as usize] |= ENDS_QUOTED;
+    if quoted {
+        ends[b'"' as usize] |= ENDS_QUOTED;
+    }
     ends
 }
 

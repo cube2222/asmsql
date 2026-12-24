@@ -1,5 +1,6 @@
 //! Where the bytes of files come from.
 
+use crate::{Error, Result};
 use futures_util::future::try_join_all;
 use std::{
     ffi::c_void,
@@ -33,11 +34,17 @@ pub trait Storage: Send + Sync {
         0
     }
 
+    /// How long the file is.
+    fn size(&self) -> BoxFuture<io::Result<u64>> {
+        let end = self.read_end(0);
+        Box::pin(async { Ok(end.await?.size) })
+    }
+
     /// Reads the last `len` bytes, or the whole file if it's shorter.
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>>;
 
     /// Fills the start of each buffer with the bytes in its range, and returns the buffers in the same
-    /// order.
+    /// order. This is only possible after asking for the size or for the end of the file.
     fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>>;
 
     /// The bytes in the range, if they are in memory already, so that they don't have to be copied.
@@ -227,6 +234,13 @@ impl Storage for LocalFile {
         let fits = range.end + padding <= map.len.next_multiple_of(page_size());
         (fits && map.is_resident(&range)).then(|| Bytes::Mapped(MappedBytes { map: map.clone(), range }))
     }
+}
+
+/// Local files as storage.
+pub fn local_files(paths: &[impl AsRef<Path>]) -> Result<Vec<Arc<dyn Storage>>> {
+    let open = |path: &Path| -> io::Result<Arc<dyn Storage>> { Ok(Arc::new(LocalFile::open(path)?)) };
+    let error = |path: &Path, source| Error::Io { name: path.display().to_string(), source };
+    paths.iter().map(|path| open(path.as_ref()).map_err(|source| error(path.as_ref(), source))).collect()
 }
 
 /// Runs a function that may have to wait for the disk.

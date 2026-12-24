@@ -175,21 +175,20 @@ impl MemoryBatch<'_> {
 }
 
 impl Columns for MemoryBatch<'_> {
-    fn all(&mut self, column: usize) -> ColumnBatch {
+    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
         let stored = self.stored(column);
-        ColumnBatch { values: self.calculate(column, stored.values.cast(), self.rows), ..stored }
+        Ok(ColumnBatch { values: self.calculate(column, stored.values.cast(), self.rows), ..stored })
     }
 
-    fn some(&mut self, column: usize, rows: &[u32], _: bool) -> Option<ColumnBatch> {
+    fn some(&mut self, column: usize, rows: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
         let stored = self.stored(column);
-        self.functions.columns[column].function.as_ref()?;
-        if !stored.valid.is_null() {
-            return None;
+        if self.functions.columns[column].function.is_none() || !stored.valid.is_null() {
+            return Ok(None);
         }
         let texts = unsafe { from_raw_parts(stored.values.cast::<Text>(), self.rows) };
         let mut texts: Vec<Text> = rows.iter().map(|row| texts[*row as usize]).collect();
         // Functions can read some more.
         texts.reserve(TEXT_SLACK / size_of::<Text>());
-        Some(ColumnBatch { values: self.calculate(column, texts.as_ptr(), rows.len()), valid: null() })
+        Ok(Some(ColumnBatch { values: self.calculate(column, texts.as_ptr(), rows.len()), valid: null() }))
     }
 }

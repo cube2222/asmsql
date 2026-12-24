@@ -1,0 +1,322 @@
+//! Batches of lines. Their fields are only converted to values once something needs them.
+
+use super::{Broken, Finder, Found, LineTable, Lines, Scan, Unescaped, Value};
+use crate::{
+    Error, Result,
+    batch::{Columns, Picked, Results, TextKernels, stored_columns},
+    kernels::converter,
+    sink::BATCH,
+};
+use compiler::{ColumnBatch, ColumnType, Fields, PipelineColumn, Pipelines, ROWS_PER_STEP, Text, Type, parse_value};
+use std::ptr::null;
+
+/// Kernels can work on a few more rows than there are.
+const ROOM: usize = BATCH + ROWS_PER_STEP;
+
+/// What a query needs of each line.
+pub struct ScanPlan<'a> {
+    kernels: &'a TextKernels<'a>,
+    fields: Vec<Field>,
+    /// Where each column of the query is: its field, and which of the outputs it is.
+    outputs: Vec<(usize, usize)>,
+    /// Finds all of the fields.
+    all: Box<dyn Finder>,
+    /// Finds only those that filters need, and only the others. If few rows are left after filtering, that's faster. `None`
+    /// if one of the two has no fields.
+    separate: Option<[Box<dyn Finder>; 2]>,
+}
+
+struct Field {
+    /// Its number in the table.
+    column: usize,
+    ty: Type,
+    /// The columns of the query that need it, by number. There can only be several if it's text.
+    outputs: Vec<usize>,
+    /// Whether a filter needs it.
+    is_first: bool,
+}
+
+impl<'a> ScanPlan<'a> {
+    pub fn new(table: &LineTable, pipelines: &Pipelines, kernels: &'a TextKernels<'a>) -> Self {
+        let sides = |column: usize| pipelines.columns[column].comparison.map_or(vec![column], |(_, sides)| sides.to_vec());
+        let filtered: Vec<usize> = pipelines.filters.iter().flat_map(|filter| filter.reads()).flat_map(sides).collect();
+        let field = |(column, outputs): (usize, Vec<usize>)| {
+            let ty = table.columns[column].ty;
+            Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), outputs }
+        };
+        let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().map(field).collect();
+        let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
+        let outputs = (0..kernels.columns.len()).map(|column| place(column).expect("all columns are read")).collect();
+        let finder = |is_wanted: &dyn Fn(&Field) -> bool| {
+            let wanted: Vec<(usize, usize)> = fields.iter().enumerate().filter(|(_, field)| is_wanted(field)).map(|(i, field)| (i, field.column)).collect();
+            table.format.finder(&wanted)
+        };
+        let is_mixed = fields.iter().any(|field| field.is_first) && !fields.iter().all(|field| field.is_first);
+        let separate = is_mixed.then(|| [finder(&|field| field.is_first), finder(&|field| !field.is_first)]);
+        ScanPlan { kernels, all: finder(&|_| true), separate, fields, outputs }
+    }
+}
+
+/// What a thread keeps between batches, and between queries.
+#[derive(Default)]
+pub struct Buffers {
+    found: Found,
+    fields: Vec<FieldBuffers>,
+    /// Whether to find all fields at once in the next batch.
+    together: bool,
+}
+
+#[derive(Default)]
+struct FieldBuffers {
+    /// Where the field is in the rows that are needed, if that's not all of them.
+    places: Vec<u32>,
+    values: Vec<u8>,
+    valid: Vec<u8>,
+    unusual: Vec<u32>,
+    unescaped: Unescaped,
+    converted: Option<Converted>,
+    outputs: Vec<OutputBuffers>,
+}
+
+/// What's in the buffers of a field.
+#[derive(Clone, Copy)]
+struct Converted {
+    rows: usize,
+    /// Whether these are all rows of the batch.
+    has_all: bool,
+    has_nulls: bool,
+}
+
+#[derive(Default)]
+struct OutputBuffers {
+    picked: Picked,
+    results: Results,
+}
+
+/// In which rows the fields that no filter needs were found.
+#[derive(Clone, Copy, PartialEq)]
+enum Others {
+    Nowhere,
+    /// In those that something asked for. Others can only be asked for if that's all of them, because filters don't bring back
+    /// rows.
+    Some,
+    Everywhere,
+}
+
+/// If at least one in this many rows is left after filtering, finding all fields at once is faster.
+const MANY_LEFT: usize = 4;
+
+/// Batches with fewer rows than this don't say much about the next ones.
+const SMALL: usize = 64;
+
+/// Calculates an output of a field: a function of its strings, or of what another function makes of them. `columns` has the
+/// column of the query for each output.
+fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuffers], number: usize, texts: *const Text, count: usize) -> *const u8 {
+    let Some(function) = kernels.get(columns[number]) else { return texts.cast() };
+    // Several functions can need the same one first.
+    if let Some(results) = outputs[number].results.get(count) {
+        return results;
+    }
+    let PipelineColumn { of, ty, .. } = kernels.columns[columns[number]];
+    let of = of.map(|of| columns.iter().position(|column| *column == of).expect("it's about the same field"));
+    let texts = of.map_or(texts, |of| calculate(kernels, columns, outputs, of, texts, count).cast());
+    let (results, work) = outputs[number].results.add(count, ty);
+    unsafe { function.run(texts, count, results, work) };
+    results
+}
+
+/// Where some lines come from.
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    scan: &'a Scan<'a>,
+    file: usize,
+    /// Where they are in the file.
+    start: u64,
+}
+
+pub struct Batch<'a, 'b> {
+    scan: &'a Scan<'a>,
+    origin: Origin<'a>,
+    lines: Lines<'a>,
+    /// The next line.
+    at: usize,
+    rows: usize,
+    others: Others,
+    /// How many rows were left when something needed the other fields.
+    left: usize,
+    buffers: &'b mut Buffers,
+}
+
+impl<'a, 'b> Batch<'a, 'b> {
+    pub fn new(scan: &'a Scan<'a>, file: usize, lines: Lines<'a>, start: u64, buffers: &'b mut Buffers) -> Self {
+        let fields = scan.plan.fields.len();
+        buffers.fields.resize_with(fields, Default::default);
+        buffers.found.places.resize_with(fields, Default::default);
+        buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
+        Batch { scan, origin: Origin { scan, file, start }, lines, at: 0, rows: 0, others: Others::Nowhere, left: 0, buffers }
+    }
+
+    /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines.
+    pub fn next(&mut self) -> Result<Option<usize>> {
+        if self.rows >= SMALL {
+            self.buffers.together = self.left * MANY_LEFT >= self.rows;
+        }
+        if self.at == self.lines.bytes.len() {
+            return Ok(None);
+        }
+        for field in &mut self.buffers.fields {
+            field.converted = None;
+            field.outputs.iter_mut().for_each(|output| output.results.start_batch());
+        }
+        self.left = 0;
+        let plan = &self.scan.plan;
+        let (finder, others) = match &plan.separate {
+            Some([first, _]) if !self.buffers.together => (first, Others::Nowhere),
+            _ => (&plan.all, Others::Everywhere),
+        };
+        self.buffers.found.starts.clear();
+        self.at = finder.next(self.lines, self.at, BATCH, &mut self.buffers.found).map_err(|broken| self.origin.broken(broken))?;
+        self.others = others;
+        self.rows = self.buffers.found.starts.len();
+        Ok(Some(self.rows))
+    }
+
+    fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
+        let (number, output) = self.scan.plan.outputs[column];
+        let field = &self.scan.plan.fields[number];
+        if self.buffers.fields[number].converted.is_none() {
+            let only = rows.filter(|_| are_last || field.outputs.len() == 1);
+            if !field.is_first {
+                self.find_others(only)?;
+            }
+            self.convert(number, only)?;
+        }
+
+        let FieldBuffers { values, valid, outputs, converted, .. } = &mut self.buffers.fields[number];
+        let Converted { has_all, has_nulls, rows: count } = converted.expect("it was converted before");
+        let values = ColumnBatch { values: values.as_ptr(), valid: if has_nulls { valid.as_ptr() } else { null() } };
+        if field.ty != Type::Text {
+            return Ok(values);
+        }
+        outputs.resize_with(field.outputs.len(), Default::default);
+        let (texts, count) = match rows {
+            Some(rows) if has_all => (outputs[output].picked.pick(values, ColumnType::Text, rows), rows.len()),
+            _ => (values, count),
+        };
+        let results = calculate(self.scan.plan.kernels, &field.outputs, outputs, output, texts.values.cast(), count);
+        Ok(ColumnBatch { values: results, ..texts })
+    }
+
+    /// Finds the fields that no filter needs, if they weren't found in these rows yet.
+    fn find_others(&mut self, rows: Option<&[u32]>) -> Result<()> {
+        self.left = self.left.max(rows.map_or(self.rows, |rows| rows.len()));
+        let Some([_, others]) = &self.scan.plan.separate else { return Ok(()) };
+        let every: Vec<u32>;
+        let rows = match (self.others, rows) {
+            (Others::Everywhere, _) | (Others::Some, Some(_)) => return Ok(()),
+            (Others::Nowhere, Some(rows)) => {
+                self.others = Others::Some;
+                rows
+            }
+            (_, None) => {
+                self.others = Others::Everywhere;
+                every = (0..self.rows as u32).collect();
+                &every
+            }
+        };
+        others.find(self.lines, rows, &mut self.buffers.found).map_err(|broken| self.origin.broken(broken))
+    }
+
+    /// Converts a field in all rows of the batch, or only in some of them.
+    fn convert(&mut self, number: usize, rows: Option<&[u32]>) -> Result<()> {
+        let Field { ty, column, .. } = self.scan.plan.fields[number];
+        let (format, origin) = (&*self.scan.table.format, self.origin);
+        let FieldBuffers { places: some_places, values, valid, unusual, unescaped, .. } = &mut self.buffers.fields[number];
+        let all_places = &self.buffers.found.places[number];
+        let (places, count) = match rows {
+            None => (all_places, self.rows),
+            Some(rows) => {
+                some_places.clear();
+                some_places.extend(rows.iter().map(|row| all_places[*row as usize]));
+                (&*some_places, rows.len())
+            }
+        };
+        let width = ty.stored().width();
+        values.resize(ROOM * width, 0);
+        unusual.resize(ROOM, 0);
+        let bytes = self.lines.bytes.as_ptr_range();
+        let (kind, ends) = format.converter(column);
+        let fields = Fields { start: bytes.start, end: bytes.end, places: places.as_ptr(), ends, unusual: unusual.as_mut_ptr() };
+        let left = match kind {
+            Some(kind) if count > 0 => unsafe { converter(kind)(&fields, count, values.as_mut_ptr()) as usize },
+            _ => {
+                unusual.iter_mut().zip(0..count as u32).for_each(|(unusual, row)| *unusual = row);
+                count
+            }
+        };
+
+        let mut has_nulls = false;
+        unescaped.start(self.lines.bytes.len());
+        for &row in &unusual[..left] {
+            let (row, place) = (row as usize, places[row as usize] as usize);
+            let to = &mut values[row * width..][..width];
+            let value = match format.value(column, self.lines, place, unescaped) {
+                Ok(Value::Text(value)) => value,
+                Ok(Value::Misfit(value)) => return Err(origin.misfit(column, place, value)),
+                Ok(Value::Null) => {
+                    if !std::mem::replace(&mut has_nulls, true) {
+                        valid.clear();
+                        valid.resize(count.div_ceil(64) * 8, 0xff);
+                    }
+                    valid[row / 8] &= !(1 << (row % 8));
+                    // Others may look at it, so it must not have an address that nothing is at.
+                    to.fill(0);
+                    continue;
+                }
+                Err(broken) => return Err(origin.broken(broken)),
+            };
+            if ty == Type::Text {
+                let text = Text::new(value);
+                to[..8].copy_from_slice(&text.first.to_le_bytes());
+                to[8..].copy_from_slice(&text.rest.to_le_bytes());
+            } else if let Some(number) = parse_value(value, ty) {
+                to.copy_from_slice(&number.to_le_bytes()[..width]);
+            } else {
+                return Err(origin.misfit(column, place, value));
+            }
+        }
+        self.buffers.fields[number].converted = Some(Converted { rows: count, has_all: rows.is_none(), has_nulls });
+        Ok(())
+    }
+}
+
+impl Origin<'_> {
+    /// The error for a value that's different from those in the sample.
+    fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
+        let column = &self.scan.table.columns[column];
+        let kind = match column.ty {
+            Type::Int64 => "whole numbers",
+            Type::Float64 => "numbers",
+            Type::Boolean => "true or false",
+            Type::Date => "dates",
+            _ => "strings",
+        };
+        let value: String = String::from_utf8_lossy(value).chars().take(50).collect();
+        let what = format!("column `{}` only has {kind} in the first rows, but this is `{value}`", column.name);
+        self.scan.error(self.file, self.start + place as u64, what)
+    }
+
+    fn broken(&self, Broken { at, what }: Broken) -> Error {
+        self.scan.error(self.file, self.start + at as u64, what)
+    }
+}
+
+impl Columns for Batch<'_, '_> {
+    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
+        self.read(column, None, false)
+    }
+
+    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
+        self.read(column, Some(rows), are_last).map(Some)
+    }
+}

@@ -30,7 +30,7 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**[Strings and floats](#2-strings-and-floats) are built,** and what's left are careful measurements. The [functions](research/20261224-functions-plan.md) that ClickBench and TPC-H use are built as well, and JSON and CSV are in progress. The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
+**[Strings and floats](#2-strings-and-floats) are built,** and what's left are careful measurements. The [functions](research/20261224-functions-plan.md) that ClickBench and TPC-H use are built as well, and so is the base for [JSON and CSV](#5-json-and-csv). The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
@@ -61,8 +61,9 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
 - **Sorting by strings works,** also for groups, and in rows that are sorted by something else. So all five tracks are merged since 2026-12-24.
 - **Still open:** careful measurements of all tracks, also on the M4, and whether older queries got slower. They need a machine where nothing else is running.
-- **Running now,** with an agent on the [remote machine](#practical-notes): the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start it before joins, like the [functions](research/20261224-functions-plan.md), which are merged since 2026-12-24.
-- **After it's merged, we measure first,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
+- **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
+- **Running now,** with an agent on the [remote machine](#practical-notes): a type for [nanoseconds](research/20261223-sql-semantics.md#nanoseconds), [Unicode in regular expressions](research/20261223-sql-semantics.md#letters-in-regular-expressions), and a bitmap for these that isn't slow for long strings.
+- **After that's merged, we measure first,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
 
 #### Strings
 
@@ -130,6 +131,8 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 5. JSON and CSV
 
+**The [base](research/20261224-json-and-csv-plan.md#the-base) is done** on 2026-12-24. Both formats work, but finding the fields is still simple Rust code. One agent each for JSON and for CSV comes next.
+
 - **Generated code does the parsing,** as [idea.md](idea.md) asks for, and only converts fields that a query uses.
 - **One large file is split between all threads.** In OctoSQL, splitting lines ran on a single core.
 - **Column names and types come from a sample,** such as the first 1,000 rows, and the number can be changed. This happens while planning, because generated code depends on them. (Kuba, 2026-12-24) The parser is generated for these types, so for later values that don't fit, [a good error message or any safe result is fine](research/20261223-file-formats.md#column-types).
@@ -150,7 +153,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **Goals:** never slower than downloading all files first and then querying them locally. The network is always busy while there's something to fetch, workers don't wait if there's work, memory stays within its budget, and `LIMIT` stops fetching. So far, all benchmarks used local files in memory, so this is the first real test of our [async IO](research/20261223-execution-and-io.md#plan).
 
-**Done for Parquet files,** on 2026-12-23. CSV files on S3 follow after step 5. How it works, and all measurements, are in the [results](research/20261223-files-on-s3.md).
+**Done for Parquet files,** on 2026-12-23. JSON and CSV files on S3 work since 2026-12-24, but were only tested with our own small server. How it works, and all measurements, are in the [results](research/20261223-files-on-s3.md).
 
 - **`'s3://bucket/path/*.parquet'` works like a local pattern,** with the same settings and credentials as AWS's own tools.
 - **It's faster than DuckDB, DataFusion and downloading first** on all 11 queries of its benchmark, by 1.1 to 4.1x compared with the best of them. That's from an AWS machine in the same region as the bucket. From elsewhere, we only checked that it works.
@@ -258,6 +261,7 @@ crates/compiler/            SQL → functions for the backend
   src/generate/texts.rs         strings in groups: comparing keys, the largest and smallest ones, and copying them
   src/hash.rs                 the hash function that both of these have to match
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
+  src/lines/                  generates the kernels that turn fields of JSON and CSV files into values
   src/sort.rs                 generates the kernels for sorting
   src/sort/                     the ones for strings: `texts.rs` for comparing and copying them, `tree.rs` for finding the part of a row
   tests/                      random pipelines, encoded data, Snappy pages, rows to sort and strings, compared with simple versions
@@ -265,6 +269,7 @@ crates/compiler/            SQL → functions for the backend
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
+  src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them
   src/memory.rs               tables in memory
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
@@ -287,6 +292,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
   tests/queries/text.rs       random conditions on strings, and filters in any order
   tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
+  tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool
@@ -609,7 +615,7 @@ Beyond what's in `clarifications.md`:
 cargo test                       # run it after every change. `scripts/test.sh` is a bit faster, and only prints what failed
 scripts/compare/compare.py main  # some queries against an earlier version of the engine, taking turns
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
-cargo bench -p cli -- tpch       # only queries with "tpch" in their name
+cargo bench -p cli -- tpch       # only queries with "tpch" in their name. `json,` and `csv,` also run OctoSQL
 cargo bench -p cli -- all        # everything, about 11 minutes
 
 # Files on S3, from a machine in the same region as the bucket. Takes several minutes.

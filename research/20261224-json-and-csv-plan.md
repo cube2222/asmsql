@@ -2,7 +2,7 @@
 
 For [step 5](../current_status.md#5-json-and-csv). Kuba asked for this plan on 2026-12-24.
 
-**Status:** Kuba agreed to it on 2026-12-24. The base is being built. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
+**Status:** Kuba agreed to it on 2026-12-24, and [the base](#the-base) was built on the same day. The agents for JSON and for CSV come next, after [measuring](../current_status.md#2-strings-and-floats). The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
 
 ## What matters most
 
@@ -46,9 +46,9 @@ So a field that's only needed in the result is only converted for the rows that 
 ## Splitting files
 
 - **No thread splits lines for others,** as in [OctoSQL](20261223-file-formats.md#octosqls-json-reader). Pieces are cut by their position, and each thread finds the lines in its own.
-- **A morsel is a piece of about 1 MB,** of any file. Its size has to be measured. Pieces of remote files are fetched like row groups are.
-- **Lines belong to the piece in which they start.** So a thread skips to the first line start, and reads a bit beyond the end.
-- **In JSON, that's all,** because a line break within a string has to be escaped.
+- **A morsel is a piece of 1 MB,** or 2 MB if the file is remote. Pieces of 1 to 4 MB were equally fast, and with 128 KB, a query needed up to 20% more CPU time.
+- **Lines that cross pieces are put together** by the thread that has their last part. So nothing is read twice, and a line can be longer than a piece. (The plan was to read a bit beyond the end instead.)
+- **In JSON, that's all it takes,** because a line break within a string has to be escaped.
 - **In CSV, a piece could start within quotes.** Whether it does depends on the number of quotes before it. So each piece is first searched for quotes, which is fast, and can be processed once those before it are done. If there are no quotes at all, nothing has to wait.
 
 ## Types
@@ -58,6 +58,37 @@ So a field that's only needed in the result is only converted for the rows that 
 - **Without statistics,** sums need 128 bits, and calculations need checks. The number of rows isn't known either, so there are two numbers for it:
   - **The most that there can be,** from the size of the file and the shortest possible line. Everything that would give wrong results if there were more rows goes by this, such as whether 32 bits are enough for a count.
   - **An estimate,** from the size of the file and the average length of the lines in the sample. (Kuba's idea, 2026-12-24) It's for choices that only affect speed: how many pieces a `LIMIT` reads first, and whether `ORDER BY` with `LIMIT` keeps only the best rows or sorts all of them. Later also for the order of joins.
+
+## The base
+
+**Built** on 2026-12-24. Both formats work with everything that the engine can do, locally and on S3. Measured by the agent that built it, on a Graviton5 with 4 cores, while others were working. Best times in ms, for the same two files as above:
+
+| | Ours | DuckDB | DataFusion | OctoSQL |
+|---|---|---|---|---|
+| **JSON,** `count(*)` | 28 | 183 | 138 | 373 |
+| The 1st field | 32 | 198 | 145 | 383 |
+| The 6th, after the long text | 66 | 203 | 143 | 375 |
+| The long text | 90 | 243 | 168 | 527 |
+| 8 of 9 fields | 154 | 274 | 203 | - |
+| **CSV,** `count(*)` | 65 | 369 | 210 | 2,380 |
+| The 1st column | 70 | 366 | 234 | 2,677 |
+| The 6th | 122 | 371 | 234 | 2,744 |
+| The 16th, which is the last | 243 | 411 | 226 | 4,092 |
+| Similar to TPC-H's Q6 | 196 | 425 | 306 | 5,263 |
+| All 16 columns | 378 | 645 | 525 | - |
+
+- **The goal for unused fields is met:** the first field takes 21% of the time of 8 of 9 fields in JSON, and in CSV 19% of all columns.
+- **One query is slower than DataFusion,** which only needs the last column of a CSV file.
+- **`LIMIT 10` takes about 2 ms,** and reads little more than the sample.
+- **Fields that no filter needs** are only looked for in the rows that are left, unless that's more than 80% of them.
+
+Source: `cargo bench -p cli -- json,` and the same with `csv,`
+
+**What's missing** is what the next two agents build:
+
+- **JSON:** a generated kernel that finds the fields and guesses the next key, and kernels for strings with escaped characters and for nested values. Today, that's Rust code, which looks at one key after the other.
+- **CSV:** marking delimiters, quotes and line ends with SIMD, which should fix the last column. Other delimiters are only known for `.tsv` files. Files with their columns in another order are an error, and so is an empty line before the header. The first line should also count as names if its values don't fit the types of the others, as in DuckDB and DataFusion.
+- **Both:** timestamps are read as text, errors don't say in which line they are, and invalid UTF-8 isn't noticed. Nothing was measured on S3 or on the M4.
 
 ## Who builds what
 
@@ -89,3 +120,16 @@ Kuba agreed to these on 2026-12-24:
    - **So does a JSON field with several types** in the sample, such as numbers and strings. Strings keep their quotes there, so `"5"` and `5` stay different. A field with only strings doesn't have them. Once we have a [`JSON` type](../current_status.md#10-json-type), all of these columns get it, as in DuckDB. (Kuba)
    - Whole numbers together with other numbers are `DOUBLE`.
 4. **Empty fields in CSV are null,** also `""`, because both others do that.
+
+Claude chose these while building the base:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| `007` in CSV | Text | 7 | Text |
+| A CSV column with only `t` and `f` | True or false | Text | Text |
+| `2.5` in CSV, after the sample only had whole numbers | 3 | Error | 2 |
+| The same in JSON | 2 | 2 | 2 |
+| An empty line in a CSV file with one column | Null | Left out | Null |
+| Whole numbers in JSON that need more than 64 bits | 128 bits | Fails | `DOUBLE` |
+| CSV lines with fewer values than others | Unclear | Fails | Null |
+| CSV lines with more values than others | Unclear | Fails | The others are ignored |

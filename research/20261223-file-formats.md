@@ -156,7 +156,7 @@ A first baseline, from before the prototype. One filter plus a 6-group aggregati
 | Parquet, zstd (315 MB) | 20M | 87 ms | 41 ms |
 | Parquet, Snappy (490 MB) | 20M | 78 ms | 41 ms |
 
-So for JSON and CSV, about 95% of the time is reading the file. DuckDB gets through JSON at about 3.4 GB/s here. The scripts for this weren't kept.
+So for JSON and CSV, about 95% of the time was reading the file. DuckDB gets through JSON at about 3.4 GB/s here. The scripts for this weren't kept.
 
 ### What skipping fields is worth
 
@@ -177,6 +177,8 @@ The JSON file is the first 1.05 GB of [book reviews from Amazon](https://snap.st
 | CSV, a line break in quotes | Works | Works |
 | CSV with `;` between columns | Finds out | Reads a single column |
 | CSV, 1st line has only text | Names of the columns | Names of the columns |
+| CSV, 1st line doesn't fit the types of the others, such as `x,2.5` before text | Names of the columns | Names of the columns |
+| CSV, 1st line `country,2019,2020`, and then text and numbers | A row | Names of the columns |
 
 Source: small files on 2026-12-24, which weren't kept
 

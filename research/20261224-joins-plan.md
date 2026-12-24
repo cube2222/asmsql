@@ -2,7 +2,7 @@
 
 For [step 3](../current_status.md#3-joins). Kuba asked for this plan on 2026-12-24, and pointed out that the order of joins and the strategy can change performance a lot. So these two get most of the space.
 
-**Status: a proposal from Claude.** Kuba decided three of the four [choices](#choices) on the same day. The first one, the approach itself, is still open. After Kuba's questions about it, there's now a part on [why others don't do this](#why-others-dont-do-this), and a [test on real data](#tried-on-real-data).
+**Status:** Kuba agreed to it on the same day, including all of the [choices](#choices). His questions led to the parts on [why others don't do this](#why-others-dont-do-this), [what papers support](#what-papers-support-and-whats-our-own), the [order of lookups](#the-order-of-lookups), and a [test on real data](#tried-on-real-data). Nothing is built yet.
 
 **All measurements here are rough.** They're from a Graviton5 with 4 cores, while two agents were working on it. The code is in `local/experiments/joins`, which isn't checked in.
 
@@ -158,6 +158,22 @@ We tested the rule before building anything, on 2026-12-24, with the 113 queries
 
 Source: `local/experiments/joins/job.py`, which isn't checked in
 
+### The order of lookups
+
+A row usually has to be looked up in several tables, and one without a match is gone. So the order matters here as well, and it adapts while the query runs. (Kuba asked for that)
+
+- **It's the [order of filters](20261223-operators-architecture.md#strings) that we have already.** Threads measure how long each lookup takes and how many rows it removes. The one that removes the most rows for its time comes first, together with the other filters on the table. That also accounts for lookups in large tables being slower, because they miss the cache.
+- **It goes for every table that's read,** and not only for the last one.
+- **It starts with a guess from the sample,** where the share of matches in each finished table is known already.
+
+Three things are different from normal filters:
+
+- **Some lookups have to wait for others,** if their key comes from another table. So they only move among those that are possible.
+- **A lookup that removes nothing still has to be done,** if the query needs columns from there, or if a row can match several times. It comes last, when the fewest rows are left. Only the Bloom filter in front of it can be left out.
+- **Lookups are more often related.** Two of them can remove the same rows, and then the second one is less useful than what was measured when it came first. We only measure the first one today, so this has to be tried.
+
+**Copies have an order as well,** which is the opposite: the table with the fewest matches per row comes first.
+
 ### Many matches, and cycles
 
 - **All lookups come first, and then the copies.** If a row has several matches in several tables, those with the fewest matches are copied first.
@@ -265,7 +281,7 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 1. **The base, first:** several tables in the front end and in plans, one simple hash table, lookups as filters, and inner joins from SQL to result. The last table is simply the largest one.
 2. **Then three agents:**
    - **Tables and lookups:** bitmaps, generated kernels, filters in front, building in parallel, and keys of all types.
-   - **The order:** samples, the rule from above, cycles, conditions from `OR`, and skipping row groups.
+   - **The order:** samples, the rule from above, the order of lookups, cycles, conditions from `OR`, and skipping row groups.
    - **Kinds of joins:** outer, semi and anti joins, several matches, and conditions next to the keys.
 
 ## Testing
@@ -282,7 +298,7 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 
 ## Choices
 
-1. **Open: the approach itself,** which means choosing the last table with samples and real numbers, instead of a classical optimizer that searches through all orders with estimates. The [optimizer note](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) had planned "a proper way to choose the join order", and this would be it.
+1. **Agreed: the approach itself,** which means choosing the last table with samples and real numbers, instead of a classical optimizer that searches through all orders with estimates. The [optimizer note](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) had planned "a proper way to choose the join order", and this would be it.
 2. **Agreed: no promised order of rows for joins** without `ORDER BY`. Otherwise, we couldn't choose the last table freely. DuckDB returned a different order in each of three runs.
 3. **Agreed: simple subqueries in `FROM`,** without groups or limits, are merged into the query around them. It's a small addition, and Q7, Q8 and Q9 will then run as well.
 4. **Agreed: the Join Order Benchmark** as another indicator besides TPC-H. It has 113 queries over real movie data with 21 tables, up to 17 joins, and columns that depend on each other. TPC-H's data is too even to show bad estimates. The data is 3.6 GB as CSV, and [CWI](https://event.cwi.nl/da/job/imdb.tgz) still offers it. The queries are on [GitHub](https://github.com/gregrahn/join-order-benchmark).

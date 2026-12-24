@@ -114,7 +114,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** which Claude proposed on 2026-12-24. Kuba agreed to most of its choices, but not yet to the approach itself.
+**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. The base comes next.
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.
@@ -208,7 +208,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
 | How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
-| Proposed plan for joins, not agreed yet | [joins](research/20261224-joins-plan.md) |
+| Detailed plan for joins | [joins](research/20261224-joins-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |

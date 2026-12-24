@@ -35,7 +35,7 @@ Source: `optimizer/optimize.go` and `remove_unused_*.go` in [OctoSQL](https://gi
 
 ## Rules first, e-graphs maybe later
 
-**Plan.** The optimizer starts out with rules, plus a proper way to choose the join order. [idea.md](../idea.md) had left open whether to use rules, e-graphs, or both. Claude suggested deferring e-graphs in the first conversation, because raw files often lack good statistics, so adapting while a query runs may matter more than a better search. Kuba also sees e-graphs as mostly off the table for now.
+**Plan.** The optimizer starts out with rules, plus a proper way to choose the join order. For the latter, we have a [plan](20261224-joins-plan.md#which-table-comes-last) since 2026-12-24, which doesn't search through orders. [idea.md](../idea.md) had left open whether to use rules, e-graphs, or both. Claude suggested deferring e-graphs in the first conversation, because raw files often lack good statistics, so adapting while a query runs may matter more than a better search. Kuba also sees e-graphs as mostly off the table for now.
 
 **Loose idea.** Come back to e-graphs, with [egg](https://github.com/egraphs-good/egg) or [egglog](https://github.com/egraphs-good/egglog), if rules turn out to be too limiting.
 

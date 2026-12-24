@@ -6,6 +6,8 @@ use runtime::{LineFormat, Type, Value};
 /// Writes a table in one or more files, with everything that the format allows.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<String> {
     let mut order: Vec<usize> = (0..columns.len()).collect();
+    // Usually, a key is always written in the same way.
+    let escapes = *random.pick(&[Escapes::Never, Escapes::Always, Escapes::Sometimes]);
     let mut files = vec![String::new()];
     for row in 0..rows {
         if random.below(rows) < 2 {
@@ -25,7 +27,7 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<St
                 Some(Value::Float64(float)) if float.is_nan() => "NaN".into(),
                 Some(value) => value.to_string(),
             };
-            fields.push(format!("{}{}:{}{value}", string(&columns[column].name, random), space(random), space(random)));
+            fields.push(format!("{}{}:{}{value}", key(&columns[column].name, escapes, random), space(random), space(random)));
             if random.below(20) == 0 {
                 let others = [r#""other": {"a": [1, "}]", {"b": "\"{"}], "c": null}"#, r#""o\"ther": "x\\""#, r#""more": [[], {}, [{}]]"#, r#""": ",\"x\": 1""#];
                 fields.push(random.pick(&others).to_string());
@@ -53,8 +55,26 @@ fn space(random: &mut Random) -> &'static str {
     random.pick(&["", "", "", " ", " ", "  ", "\t"])
 }
 
+#[derive(Clone, Copy)]
+enum Escapes {
+    Never,
+    Sometimes,
+    Always,
+}
+
+fn key(name: &str, escapes: Escapes, random: &mut Random) -> String {
+    match escapes {
+        Escapes::Never => format!("\"{name}\""),
+        Escapes::Sometimes => string(name, random),
+        Escapes::Always => write_string(name, true),
+    }
+}
+
 fn string(text: &str, random: &mut Random) -> String {
-    let escapes_all = random.below(10) == 0;
+    write_string(text, random.below(10) == 0)
+}
+
+fn write_string(text: &str, escapes_all: bool) -> String {
     let mut result = String::from("\"");
     for char in text.chars() {
         match char {
@@ -149,8 +169,64 @@ fn unusual_lines() {
     engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
     assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 77: there should be a key in quotes");
 
+    // A line that was cut off, if one of the fields can't be found.
+    let lines = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"te";
+    engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
+    assert_eq!(crate::common::rows(&engine.query("SELECT sum(a) FROM t").unwrap()), [[Some(5)]]);
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 60: this string has no end in the same line");
+
     for (file, at) in [("[{\"a\": 1}]", 0), ("{\"a\":\n1}\n", 5), ("{\"a\": 1}\n5\n", 9), ("{\"a\": 1 \"b\": 2}", 8), ("{\"a\" 1}", 5), ("{a: 1}", 1), ("{\"a\": [1}\n", 9), ("{\"a\": 1,}", 8), ("{\"a\": yes}", 6)] {
         let message = error_of(select(file, "SELECT * FROM t"));
         assert!(message.starts_with(&format!("file 000, at byte {at}: ")), "{file:?}: {message}");
+    }
+}
+
+/// The kernel searches for keys as they are written in the sample. If a line has one in another way, it's still found.
+#[test]
+fn keys_that_are_written_differently_later() {
+    for (first, later) in [("a", "\\u0061"), ("a/b", "a\\/b"), ("a\\/b", "a/b"), ("é", "\\u00e9"), ("\\u00e9", "é"), ("\\u00e9", "\\u00E9"), ("a\\nb", "a\\u000ab"), ("\\\"", "\\u0022")] {
+        let line = |key: &str, value: usize| format!("{{\"x\": \"\\n\", \"{key}\": {value}, \"y\": [{value}]}}\n");
+        let file = line(first, 1).repeat(5) + &line(later, 10) + "{\"x\": \"\", \"y\": 0}\n" + &line(first, 100);
+        let mut engine = runtime::Engine::new(runtime::Options { lines: runtime::LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
+        let table = open(&engine, LineFormat::Json, &[&file], false).unwrap();
+        let name = table.schema().columns[1].name.replace('"', "\"\"");
+        engine.add("t", table);
+        for (filter, sum) in [("", 115), ("WHERE y <> '[1]'", 110)] {
+            let sql = format!("SELECT sum(\"{name}\"), count(*) - count(\"{name}\") FROM t {filter}");
+            assert_eq!(crate::common::rows(&engine.query(&sql).unwrap()), [[Some(sum), Some(1)]], "{first} and then {later}");
+        }
+    }
+}
+
+/// The ends of long strings are found together with their start, unless they have escaped characters, or nothing is needed after
+/// them. Few rows are left after some of the filters.
+#[test]
+fn long_strings() {
+    let random = &mut Random(8);
+    let words = ["some text", " ", "\"", "\\", "\n", "é", "{\"id\": [1]}", "\"id\":", "😀", "/", "\u{1}"];
+    let mut texts = |rows: usize| -> Vec<Option<String>> {
+        let mut text = || {
+            let (words, most) = if random.below(2) == 0 { (&words[..2], 60) } else { (&words[..], 200) };
+            (0..random.below(most)).map(|_| *random.pick(words)).collect::<String>()
+        };
+        (0..rows).map(|row| (row % 9 != 5).then(&mut text)).collect()
+    };
+    let (a, b) = (texts(5000), texts(5000));
+    let string = |text: &Option<String>| text.as_ref().map_or("null".into(), |text| write_string(text, false));
+    let file: String = (0..5000).map(|id| format!("{{\"a\":{},\"id\":{id},\"b\":{}}}\n", string(&a[id]), string(&b[id]))).collect();
+    for (piece, filtering) in [(5000, runtime::Filtering::First), (1 << 20, runtime::Filtering::Together), (1 << 20, runtime::Filtering::First)] {
+        let mut engine = engine_with(piece, filtering);
+        engine.add("t", open(&engine, LineFormat::Json, &[&file], false).unwrap());
+        for (filter, passes) in [("", &(|_| true) as &dyn Fn(usize) -> bool), ("WHERE id % 50 = 7", &|id| id % 50 == 7), ("WHERE id % 50 <> 7", &|id| id % 50 != 7), ("WHERE length(a) > 200", &|id| a[id].as_ref().is_some_and(|text| text.chars().count() > 200))] {
+            for (columns, all) in [("a, b, id", &[&a, &b][..]), ("b, id", &[&b]), ("a, id", &[&a]), ("id, a", &[&a])] {
+                let expected: Vec<Vec<Option<String>>> = (0..5000).filter(|id| passes(*id)).map(|id| {
+                    let mut row: Vec<Option<String>> = all.iter().map(|texts| texts[id].clone()).collect();
+                    row.insert(if columns.starts_with("id") { 0 } else { row.len() }, Some(id.to_string()));
+                    row
+                }).collect();
+                let rows = super::lines::texts(cells(&engine.query(&format!("SELECT {columns} FROM t {filter}")).unwrap()));
+                assert!(rows == expected, "SELECT {columns} FROM t {filter} in pieces of {piece} bytes");
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 For [step 3](../current_status.md#3-joins). Kuba asked for this plan on 2026-12-24, and pointed out that the order of joins and the strategy can change performance a lot. So these two get most of the space.
 
-**Status:** Kuba agreed to it on the same day, including all of the [choices](#choices). His questions led to the parts on [why others don't do this](#why-others-dont-do-this), [what papers support](#what-papers-support-and-whats-our-own), the [order of lookups](#the-order-of-lookups), and a [test on real data](#tried-on-real-data). One agent builds the [base](#who-builds-what) since the same evening.
+**Status:** Kuba agreed to it on the same day, including all of the [choices](#choices). His questions led to the parts on [why others don't do this](#why-others-dont-do-this), [what papers support](#what-papers-support-and-whats-our-own), the [order of lookups](#the-order-of-lookups), and a [test on real data](#tried-on-real-data). The [base](#the-base) was built on the same evening, and the rest comes next.
 
 **All measurements here are rough.** They're from a Graviton5 with 4 cores, while two agents were working on it. The code is in `local/experiments/joins`, which isn't checked in.
 
@@ -275,6 +275,49 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 **Where both engines agree, we do the same:** null never matches, `NaN` matches `NaN`, and 0 matches -0. `SELECT *` has the columns of all tables, but those in `USING` only once. A name that exists in two tables is an error. (Tried on 2026-12-24 with DuckDB 2.0.1 and DataFusion 56.0.0)
 
 **11 of TPC-H's 22 queries will run:** 1, 3, 5 to 10, 12, 14 and 19. Three of them need simple [subqueries in `FROM`](#choices).
+
+## The base
+
+**Built** on 2026-12-24. Inner joins work from SQL to result, over tables in memory, Parquet, JSON and CSV files, also mixed. All 113 queries of the Join Order Benchmark and 9 of TPC-H's give the same results as in DuckDB. The other two that should run, Q1 and Q6, have no joins.
+
+```
+SQL → conditions are split → the rule makes stages → pipelines for the next stage → run it
+                                   ↑ asked again after every finished table
+```
+
+- **The rule is a plain function.** It gets what the query needs of its tables, and what's known about those that are finished, and returns a list of stages. A stage says which table is read, which stored ones it looks up, and by which keys it will be found later. The engine runs any valid list, and the tests pass in random ones.
+- **The rule for now** goes by the sizes of whole tables, without samples or filters.
+- **A lookup is one of the filters of a batch,** so it's a part of the adaptive order already.
+- **A match is only the number of a row,** and stored tables keep such numbers for the tables below them. So nothing is copied before the last table, and then only the columns that something asks for.
+- **The code for the last table** is generated once all others are finished, with the exact smallest and largest values of the stored columns, and the most matches per key.
+- **What all sides of an `OR` have in common** is taken out of it, which Q19 needs.
+
+**It isn't fast yet,** which wasn't the goal. Best of 9 runs in ms on a busy Graviton5 with 4 cores, so these are rough:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Q3 | 60 | 61 | 54 |
+| Q5 | 66 | 107 | 142 |
+| Q7 | 51 | 127 | 101 |
+| Q8 | 66 | 86 | 75 |
+| Q9 | 128 | 149 | 90 |
+| Q10 | 116 | 121 | 101 |
+| Q12 | 47 | 66 | 72 |
+| Q14 | 49 | 57 | 34 |
+| Q19 | 50 | 85 | 32 |
+| 10M rows, all match one of 1M | 75 | 92 | 167 |
+| The same, 1% match | 47 | 55 | 116 |
+
+Source: `cargo bench -p cli -- "joins,"`
+
+**What's missing,** apart from the parts for the next three agents:
+
+- **Keys whose calculation or conversion can fail,** such as `a.x + 1 = b.y`, or a `BIGINT` with a `DECIMAL(18, 3)`. DuckDB and DataFusion can do these.
+- **`NATURAL JOIN`,** and joins in brackets.
+- **Conditions on one table that can fail** are only checked at the end, so they don't make a stored table smaller.
+- **Stages run one after the other,** and one thread builds each hash table.
+
+**Where a query could have more than 2^32 rows after joining,** and has groups, it's built for that many, and fails if there really are more. Multiplying the most matches of all tables often gives a far too high number, so it doesn't fail right away.
 
 ## Who builds what
 

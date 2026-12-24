@@ -168,6 +168,20 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0, partly by the agent that built it
 
 We tried DuckDB, DataFusion, Python, and Go through OctoSQL. The others are from their documentation: [RE2](https://github.com/google/re2/blob/main/doc/syntax.txt), [ClickHouse](https://clickhouse.com/docs/sql-reference/functions/string-search-functions), [Go](https://github.com/golang/go/blob/master/src/regexp/syntax/doc.go), [Rust](https://docs.rs/regex/latest/regex/), and [PostgreSQL](https://www.postgresql.org/docs/current/functions-matching.html).
 
+### Joins
+
+Tried on 2026-12-24, while building the base for [joins](20261224-joins-plan.md#the-base). Claude chose what we do:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Name of a table that is just `'dir/a.parquet'` | `a` | `"dir/a.parquet"` | Both |
+| `FROM a, b JOIN c ON a.k = c.k` | Works | Error | Works |
+| `JOIN b` without `ON` | Error | Works | Works, if `WHERE` has the equality |
+| The same table twice without names of their own | Error once its name is used | Always an error | Error once its name is used |
+| A row without a match, whose calculation fails | Error | Not tested | Never an error |
+
+They agree that a name in two tables is an error, also in `ORDER BY x` after `SELECT a.x, b.x`, and that columns in `USING` come once in `*`. In a join, null never matches, `NaN` matches `NaN`, and 0 matches -0.
+
 ## They agree
 
 So we do the same:

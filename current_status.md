@@ -10,7 +10,7 @@ Last updated: 2026-12-24. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT k, sum(v * a), count(*) AS n FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20 ORDER BY n DESC LIMIT 10"
 ```
 
-It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, timestamps, and true or false. Strings and floats [work as well](#2-strings-and-floats), and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, timestamps, and true or false. Strings and floats [work as well](#2-strings-and-floats), and so do inner [joins](#3-joins). Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
@@ -114,7 +114,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **Running now,** on the [remote machine](#practical-notes): one agent for [the base](research/20261224-joins-plan.md#who-builds-what). After that, three agents continue in parallel.
+**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB, but they aren't fast yet. Three agents [continue from there](research/20261224-joins-plan.md#who-builds-what).
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.
@@ -243,7 +243,9 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/mod.rs        SQL → plan. Rejects everything that isn't supported
   src/front_end/expression.rs   expressions: names, constants, aggregates
   src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
+  src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, and finding columns by their names
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
+  src/joins/                  queries over several tables: splitting their conditions, and the rule that decides which table is read when
   src/build/mod.rs            plan → pipelines
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
   src/build/steps.rs            the steps of a loop, from expressions
@@ -251,6 +253,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
+  src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
   src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, and `regex/` for regular expressions, from the pattern to the code
@@ -287,6 +290,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
+  src/joins/                  runs joins: storing rows (`store.rs`), the hash table (`table.rs`), looking up (`lookup.rs`), and copying matches (`copies.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
@@ -299,6 +303,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/text.rs       random conditions on strings, and filters in any order
   tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
+  tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool
@@ -557,7 +562,7 @@ How it works, and all measurements, are in the [sorting results](research/202612
 
 ### Random Parquet files
 
-`cargo test -p runtime random_files` writes 200 random tables, reads them with the engine and with DuckDB, and compares both with the values that were written. If it fails, it prints how the file is built and how to repeat it. For a longer hunt, set `PARQUET_SEED` and `PARQUET_TABLES`. For random queries, `EXPRESSION_SEED` does the same.
+`cargo test -p runtime random_files` writes 200 random tables, reads them with the engine and with DuckDB, and compares both with the values that were written. If it fails, it prints how the file is built and how to repeat it. For a longer hunt, set `PARQUET_SEED` and `PARQUET_TABLES`. For random queries, `EXPRESSION_SEED` does the same, and for joins, `JOIN_SEED` and `JOIN_SETS`.
 
 - **It found three bugs,** all fixed. The engine rejected files that Java's Parquet library can write, crashed on some of its pages with only nulls, and rejected dictionary codes that are wider than necessary. None of them gave wrong results.
 - **About 27,000 tables** were checked after that, without a failure.

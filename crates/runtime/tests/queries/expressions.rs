@@ -3,7 +3,10 @@
 //! Where we don't do the same as DuckDB, its version of the query says so explicitly.
 
 use crate::{common::*, memory::table};
-use compiler::Error::{DivisionByZero, OutOfRange, SumOverflow};
+use compiler::{
+    DAY,
+    Error::{DivisionByZero, OutOfRange, SumOverflow},
+};
 use runtime::{Engine, Error::Compiler, Filtering, MemoryColumn, MemoryTable, Options, Type, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -40,6 +43,8 @@ fn columns(rows: usize, random: &mut Random) -> Vec<TestColumn> {
         ("dec9", DECIMAL(9, 3), (-999_999_999, 999_999_999)),
         ("dec18", DECIMAL(18, 4), (-999_999_999_999_999_999, 999_999_999_999_999_999)),
         ("day", Type::Date, (8000, 11_000)),
+        ("time", Type::Timestamp, (8000 * DAY, 11_000 * DAY)),
+        ("time_any", Type::Timestamp, (-700_000 * DAY, 2_900_000 * DAY)),
         ("flag", Type::Boolean, (0, 1)),
         // Numbers with few digits, whose sums are the same in any order.
         ("d_few", Type::Float64, (-4_000_000, 4_000_000)),
@@ -270,7 +275,8 @@ impl Expressions<'_> {
             let column = if self.chance(80) { self.column(is_number) } else { None };
             return column.unwrap_or_else(|| self.number_constant());
         }
-        match self.random.below(14) {
+        match self.random.below(16) {
+            14 | 15 => self.part_of_day(depth - 1),
             0 => {
                 let value = self.number(depth - 1);
                 let (ty, scale) = (value.ty, value.scale());
@@ -495,6 +501,44 @@ impl Expressions<'_> {
         Sql { can_fail: true, huge: false, exact, ..Sql::of(&pattern, &[&value], ty) }
     }
 
+    /// Something about a date or a timestamp that is a number.
+    fn part_of_day(&mut self, depth: usize) -> Sql {
+        let value = if self.chance(50) { self.day(depth) } else { self.moment(depth) };
+        let parts = ["year", "quarter", "month", "week", "day", "dow", "isodow", "doy", "hour", "minute", "second"];
+        let part = *self.random.pick(&parts);
+        let pattern = if self.chance(50) { format!("extract({part} FROM {{}})") } else { format!("date_part('{part}', {{}})") };
+        Sql::of(&pattern, &[&value], Type::Int64)
+    }
+
+    /// A timestamp.
+    fn moment(&mut self, depth: usize) -> Sql {
+        let column = self.column(|ty| ty == Type::Timestamp).unwrap_or(Sql::constant("TIMESTAMP '1996-02-29 10:20:30.5'", Type::Timestamp));
+        match self.random.below(if depth == 0 { 3 } else { 10 }) {
+            0 => Sql::constant(*self.random.pick(&["TIMESTAMP '1996-02-29 23:59:59.999999'", "TIMESTAMP '1969-12-31T01:02'", "'1994-01-01'::TIMESTAMP"]), Type::Timestamp),
+            1 | 2 => column,
+            3 => Sql::of("CAST({} AS TIMESTAMP)", &[&self.day(depth - 1)], Type::Timestamp),
+            4 | 5 => {
+                let intervals = [
+                    "INTERVAL '1' MONTH", "INTERVAL '13' MONTH", "INTERVAL '1' DAY", "INTERVAL 90 MINUTE", "INTERVAL '1 year -40 days 5 hours'", "INTERVAL '2 weeks 7 seconds'",
+                ];
+                let (interval, op) = (*self.random.pick(&intervals), *self.random.pick(&["+", "-"]));
+                let value = if self.chance(70) { column } else { self.moment(depth - 1) };
+                Sql::of(&format!("({{}} {op} {interval})"), &[&value], Type::Timestamp)
+            }
+            6 => {
+                let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.starts_with("b_any")) else { return column };
+                let sql = Sql::of(self.pattern(&["epoch_ms({})", "make_timestamp({})"]), &[&number], Type::Timestamp);
+                // Sums have 128 bits.
+                Sql { duckdb: sql.duckdb.replacen('(', "(CAST(", 1).replace(&format!("{})", number.duckdb), &format!("{} AS BIGINT))", number.duckdb)), ..sql }
+            }
+            _ => {
+                let unit = *self.random.pick(&["year", "quarter", "month", "week", "day", "hour", "minute", "second", "milliseconds"]);
+                let value = if self.chance(50) { self.day(depth - 1) } else { self.moment(depth - 1) };
+                Sql::of(&format!("date_trunc('{unit}', {{}})"), &[&value], Type::Timestamp)
+            }
+        }
+    }
+
     fn day(&mut self, depth: usize) -> Sql {
         let is_day = |ty| ty == Type::Date;
         let column = self.column(is_day).unwrap_or(Sql::constant("DATE '1996-02-29'", Type::Date));
@@ -503,7 +547,8 @@ impl Expressions<'_> {
             let sql = Sql::of(pattern, &[day], Type::Date);
             Sql { duckdb: format!("({}::DATE)", sql.duckdb), can_fail: true, ..sql }
         };
-        match self.random.below(if depth == 0 { 3 } else { 6 }) {
+        match self.random.below(if depth == 0 { 3 } else { 7 }) {
+            6 => Sql::of("CAST({} AS DATE)", &[&self.moment(depth - 1)], Type::Date),
             0 => Sql::constant(*self.random.pick(&["DATE '1996-02-29'", "DATE '1994-01-01'", "CAST('1998-12-31' AS DATE)"]), Type::Date),
             1 | 2 => column,
             3 => {
@@ -517,7 +562,10 @@ impl Expressions<'_> {
                 let op = *self.random.pick(&["+", "-"]);
                 moved(&format!("({{}} {op} {})", self.random.pick(&intervals)), &constant)
             }
-            _ if self.chance(50) => moved(self.pattern(&["({} + INTERVAL '10' DAY)", "({} - INTERVAL '2 weeks')"]), &column),
+            _ if self.chance(70) => {
+                let intervals = ["({} + INTERVAL '10' DAY)", "({} - INTERVAL '2 weeks')", "({} + INTERVAL '1' MONTH)", "({} - INTERVAL '14' MONTH)", "({} + INTERVAL '1 year -3 days')"];
+                moved(self.pattern(&intervals), &column)
+            }
             _ => {
                 let Some(days) = self.column(|ty| ty == Type::Int32).filter(|c| c.ours.starts_with("i_s")) else { return column };
                 // DuckDB doesn't have this cast either.
@@ -602,11 +650,11 @@ impl Expressions<'_> {
                 }
             }
             0 => {
-                let [left, right] = [self.day(1), self.day(1)];
+                let [left, right] = [(); 2].map(|()| if self.chance(50) { self.day(1) } else { self.moment(1) });
                 boolean(&format!("({{}} {op} {{}})"), &[&left, &right])
             }
             1 => {
-                let day = self.day(1);
+                let day = if self.chance(50) { self.day(1) } else { self.moment(1) };
                 boolean(self.pattern(&["({} >= '1995-06-01')", "('1996-01-01' > {})", "({} BETWEEN '1993-01-01' AND DATE '1997-01-01')", "({} IN ('1994-02-28', '1994-03-01'))"]), &[&day])
             }
             2 => self.column(|ty| ty == Type::Boolean).unwrap_or(Sql::constant("true", Type::Boolean)),
@@ -670,7 +718,8 @@ impl Expressions<'_> {
     fn any(&mut self, depth: usize) -> Sql {
         match self.random.below(10) {
             0 => self.condition_as_value(depth),
-            1 | 2 => self.day(depth),
+            1 => self.day(depth),
+            2 => self.moment(depth),
             3..6 => self.float(depth),
             _ => self.number(depth),
         }

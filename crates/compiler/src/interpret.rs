@@ -112,6 +112,7 @@ impl Row<'_> {
                     };
                     (out, get(value).map(convert).transpose()?)
                 }
+                Step::OfDate { out, function, value } => (out, get(value).map(|value| function.apply(value))),
                 Step::CompareFloats { out, op, left, right, ty, .. } => {
                     let order = |value| get(value).map(|value| float_order(value, *ty));
                     (out, order(left).zip(order(right)).map(|(left, right)| op.holds(left, right) as i64))

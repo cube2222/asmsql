@@ -1,6 +1,7 @@
 //! Whole queries over tables in memory, compared with DuckDB.
 
 use crate::common::*;
+use compiler::DAY;
 use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, SortOptions, Type};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -419,6 +420,7 @@ fn types_and_orders() {
         column(Type::Int32, &[i32::MIN as i64, -1, 0, 50, i32::MAX as i64]),
         column(Type::Boolean, &[0, 1]),
         column(Type::Date, &[-700_000, -1, 0, 1, 20_000]),
+        column(Type::Timestamp, &[-700_000 * DAY, -1, 0, 1_000_000, 1_600_000_000_123_456]),
         column(Type::Decimal { digits: 9, scale: 3 }, &[-999_999_999, -1, 0, 5000, 999_999_999]),
         column(Type::Decimal { digits: 18, scale: 0 }, &[-999_999_999_999_999_999, 7, 999_999_999_999_999_999]),
         column(Type::Float64, &floats.map(|float: f64| float.to_bits() as i64)),
@@ -444,6 +446,7 @@ fn types_and_outputs() {
     let columns = [
         column("i", Type::Int32, &[Some(1), Some(2), None, Some(1)]),
         column("d", Type::Date, &[Some(15_887), Some(-1), None, Some(15_887)]),
+        column("ts", Type::Timestamp, &[Some(1_373_885_254_000_120), Some(-1), None, Some(0)]),
         column("small", Type::Decimal { digits: 9, scale: 2 }, &[Some(-5), None, Some(999_999_999), Some(-5)]),
         column("large", Type::Decimal { digits: 18, scale: 4 }, &[Some(1_234_567), Some(-10_000), None, Some(1_234_567)]),
         column("b", Type::Boolean, &[Some(1), Some(0), None, Some(0)]),
@@ -459,7 +462,9 @@ fn types_and_outputs() {
         "SELECT sum(i) FROM t LIMIT 0",
         "SELECT i, i, * FROM t",
         "SELECT i, count(*) > 1, sum(i) = 2, 7 FROM t GROUP BY i",
-        "SELECT d, small, large, i, count(*) FROM t GROUP BY i, d, small, large",
+        "SELECT d, small, large, i, count(*) FROM t GROUP BY i, d, small, large, ts",
+        "SELECT ts, min(ts), max(ts), count(ts) FROM t GROUP BY ts",
+        "SELECT min(ts), max(ts) FROM t WHERE ts < '2013-07-15 10:47:34.00012'",
     ];
     let queries = queries.map(String::from);
     let directory = Directory::new("types-test");

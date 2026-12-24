@@ -100,8 +100,8 @@ fn with_found(mut group: Vec<i64>, layout: &Layout) -> Vec<i64> {
 const OPS: [Comparison; 6] =
     [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];
 
-const TYPES: [Type; 6] =
-    [Type::Int32, Type::Int32, Type::Int64, Type::Int64, Type::Date, Type::Decimal { digits: 18, scale: 4 }];
+const TYPES: [Type; 7] =
+    [Type::Int32, Type::Int32, Type::Int64, Type::Int64, Type::Date, Type::Timestamp, Type::Decimal { digits: 18, scale: 4 }];
 
 /// The name of columns with floats that have few digits, so that their sum is the same in any order.
 const EXACT: &str = "exact";
@@ -201,12 +201,36 @@ impl Expressions<'_> {
         if self.random.chance(15) {
             return self.number(depth - 1).cast(ty);
         }
-        if !self.floats.is_empty() && self.random.chance(15) {
+        // Floats don't become timestamps.
+        if !self.floats.is_empty() && ty != Type::Timestamp && self.random.chance(15) {
             return self.float(depth - 1).convert(ty);
+        }
+        if self.random.chance(15) {
+            // These need a divisor that is larger than 0.
+            let other = 1 + (self.random.next() >> (1 + self.random.below(63))) as i64;
+            let divisor = self.random.pick(&[1, 7, 60, 64, 1000, DAY / 24, DAY, other]);
+            let op = self.random.pick(&[Arithmetic::Floor, Arithmetic::Modulo]);
+            return Expr::arithmetic(op, self.number(depth - 1), Expr::constant(divisor, Type::Int64), ty);
+        }
+        if self.random.chance(15) {
+            return self.of_date(depth - 1);
         }
         let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder]);
         let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
         Expr::arithmetic(op, left, right, ty)
+    }
+
+    fn of_date(&mut self, depth: usize) -> Expr {
+        use DateFunction::*;
+        let mut value = self.number(depth).cast(Type::Date);
+        if self.random.chance(20) {
+            // Just beyond all dates, as when looking for the closest Thursday.
+            value = Expr::arithmetic(Arithmetic::Add, value, Expr::constant(self.random.below(7) as i64 - 3, Type::Int64), Type::Int64);
+            return Expr::of_date(DayOfYear, value);
+        }
+        let any = self.random.next() as i32 >> self.random.below(32);
+        let months = AddMonths(self.random.pick(&[0, 1, -1, 12, -13, 4799, 4800, any]));
+        Expr::of_date(self.random.pick(&[Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, months, months]), value)
     }
 
     fn float(&mut self, depth: usize) -> Expr {

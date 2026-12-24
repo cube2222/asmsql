@@ -246,14 +246,17 @@ fn filtered(input: Plan, predicate: Option<Expr>) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, ExprKind, Type, UnsupportedColumn, float_order};
+    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Type, UnsupportedColumn, float_order};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
     }
 
     fn plan_with(sql: &str, unsupported: Vec<UnsupportedColumn>) -> Result<Query> {
-        let columns = [("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4)), ("small", Type::Float32), ("large", Type::Float64)];
+        let columns = [
+            ("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4)), ("small", Type::Float32),
+            ("large", Type::Float64), ("t", Type::Timestamp),
+        ];
         let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
         parse(sql, |table| {
             assert_eq!(table, "ints");
@@ -382,11 +385,11 @@ mod tests {
         assert_eq!(query("select a as x, count(*) as n from ints group by 1 having n > 5").1, compare(Comparison::Gt, long(1), 5));
         assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(0), 5)));
         let all = |sql| plan_with(sql, vec![]).map(|query| query.plan);
-        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price, small, large") else { panic!() };
-        assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64)]);
+        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price, small, large, t") else { panic!() };
+        assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp)]);
         assert!(matches!(all("select * from ints group by v"), Err(Error::NotGrouped(name)) if name == "a"));
         let Ok(Plan::Project { columns, .. }) = all("select *, a from ints") else { panic!() };
-        assert_eq!(columns, [int(0), long(1), Expr::column(2, Type::Date), Expr::column(3, decimal(9, 2)), Expr::column(4, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), int(0)]);
+        assert_eq!(columns, [int(0), long(1), Expr::column(2, Type::Date), Expr::column(3, decimal(9, 2)), Expr::column(4, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp), int(0)]);
         assert!(matches!(plan("select a, count(*) as v from ints group by a having v > 5"), Err(Error::NotGrouped(_))));
 
         let sum = Expr::arithmetic(Arithmetic::Add, int(0), Expr::constant(1, Type::Int32), Type::Int32);
@@ -485,6 +488,18 @@ mod tests {
             ("cast(a > 1 as double)", Type::Float64),
             ("cast('nan' as float)", Type::Float32),
             ("price::int", Type::Int32),
+            ("t + interval '1' day", Type::Timestamp),
+            ("d - interval '1' month", Type::Date),
+            // In DuckDB, both of these are timestamps.
+            ("d + interval '1' hour", Type::Timestamp),
+            ("t::date", Type::Date),
+            ("d::timestamp", Type::Timestamp),
+            ("epoch_ms(a)", Type::Timestamp),
+            ("make_timestamp(v)", Type::Timestamp),
+            ("extract(minute from t)", Type::Int64),
+            ("date_part('week', d)", Type::Int64),
+            ("date_trunc('month', d)", Type::Timestamp),
+            ("date_trunc('hour', t)", Type::Timestamp),
         ] {
             assert_eq!(type_of(sql), ty, "{sql}");
         }
@@ -502,6 +517,18 @@ mod tests {
         assert_eq!(constant("(0.06 - 0.01)"), Expr::constant(5, decimal(4, 2)));
         assert_eq!(constant("(date '1994-01-01' + interval '1' year)"), Expr::constant(9131, Type::Date));
         assert_eq!(constant("(interval '1 month' + (date '2020-01-31' - 0))"), Expr::constant(18_321, Type::Date));
+        let timestamp = |number| Expr::constant(number, Type::Timestamp);
+        assert_eq!(constant("(timestamp '1970-02-28 10:00' + interval '1 month -2 days 90 minutes')"), timestamp(84 * DAY + DAY / 48 * 23));
+        assert_eq!(constant("('1970-01-02T00:00:01.5'::timestamp - interval 1 second)"), timestamp(DAY + 500_000));
+        assert_eq!(constant("(date '1970-01-02' + interval '1' hour)"), timestamp(DAY + DAY / 24));
+        assert_eq!(constant("make_timestamp(-1)::date"), Expr::constant(-1, Type::Date));
+        assert_eq!(constant("epoch_ms(-1)"), timestamp(-1000));
+        assert_eq!(constant("date_trunc('week', timestamp '1970-01-01 10:00')"), timestamp(-3 * DAY));
+        for (sql, expected) in [
+            ("year", 1969), ("QUARTER", 4), ("months", 12), ("week", 1), ("day", 31), ("dow", 3), ("isodow", 3), ("doy", 365), ("hour", 23), ("minutes", 58), ("second", 57),
+        ] {
+            assert_eq!(constant(&format!("date_part('{sql}', timestamp '1969-12-31 23:58:57.9')")), Expr::constant(expected, Type::Int64), "{sql}");
+        }
         assert_eq!(constant("(-(2) * 3 + 1)"), Expr::constant(-5, Type::Int32));
         assert_eq!(constant("1::decimal(5, 2)"), Expr::constant(100, decimal(5, 2)));
         assert_eq!(constant("0::decimal(38, 20)"), Expr::constant(0, decimal(38, 20)));
@@ -560,6 +587,18 @@ mod tests {
             ("d >= '1994-01-01'", (Ge, 8766)),
             ("'1994-01-01' < d", (Gt, 8766)),
             ("d < date '1994-01-01' + interval '1' year", (Lt, 9131)),
+            ("t >= '1970-01-02'", (Ge, DAY)),
+            ("date '1970-01-02' > t", (Lt, DAY)),
+            // Neither the units nor what's cut off makes a difference.
+            ("d < timestamp '1970-01-03 10:00'", (Lt, 3)),
+            ("d > timestamp '1970-01-03 10:00'", (Ge, 3)),
+            ("d <= timestamp '1970-01-03'", (Lt, 3)),
+            ("d = timestamp '1970-01-03'", (Eq, 2)),
+            ("t::date <= '1970-01-03'", (Lt, 3 * DAY)),
+            ("epoch_ms(v * 1000) >= '1970-01-03'", (Ge, 2 * 86_400)),
+            ("date_trunc('hour', t) > '1970-01-01 02:30'", (Ge, 3 * DAY / 24)),
+            ("extract(year from d) >= 1971", (Ge, 365)),
+            ("date_trunc('month', d) < '1970-02-02'", (Lt, 59)),
             // The same goes for floats, so that statistics can be used.
             ("a < 1e3", (Lt, 1000)),
             ("a <= 1.5e0", (Lt, 2)),
@@ -575,6 +614,7 @@ mod tests {
         ] {
             assert_eq!(comparison(sql), expected, "{sql}");
         }
+        assert_eq!(parts("SELECT count(*) FROM ints WHERE year(d) = 1970").filter, parts("SELECT count(*) FROM ints WHERE d >= '1970-01-01' AND d < '1971-01-01'").filter);
         // Several numbers become the same float.
         let filter = |sql: &str| parts(&format!("SELECT count(*) FROM ints WHERE {sql}")).filter.unwrap();
         assert_eq!(filter("v = 9007199254740992e0"), filter("v >= 9007199254740992 AND v < 9007199254740994"));
@@ -604,6 +644,7 @@ mod tests {
         assert_eq!(list("a IN (6, -1, 6, 1.5, 2.0, 99999999999999999999999)"), [-1, 2, 6]);
         assert_eq!(list("price IN (1, 0.5, 0.005)"), [50, 100]);
         assert_eq!(list("d IN ('1970-01-02', date '1970-01-01')"), [0, 1]);
+        assert_eq!(list("t IN ('1970-01-02', date '1970-01-01')"), [0, DAY]);
     }
 
     #[test]
@@ -689,8 +730,23 @@ mod tests {
             "select sum(a) from ints where d < 5",
             "select sum(a) from ints where d < 'yesterday'",
             "select sum(a) from ints where d < '1994-02-30'",
-            "select sum(a) from ints where d + interval '1' month > d",
-            "select sum(a) from ints where d < date '1994-01-01' + interval '1' hour",
+            "select sum(a) from ints where d < date '1994-01-01' + interval '1' decade",
+            "select sum(a) from ints where a + interval '1' month > 5",
+            "select max(d + interval '99999999999' month) from ints",
+            "select max(t - t) from ints",
+            "select max(t + 1) from ints",
+            "select sum(t) from ints",
+            "select max(cast(a as timestamp)) from ints",
+            "select max(cast(t as bigint)) from ints",
+            "select max(cast(t as timestamp with time zone)) from ints",
+            "select sum(a) from ints where t < '1994-01-01 10'",
+            "select sum(a) from ints where t < 5",
+            "select max(extract(century from d)) from ints",
+            "select max(extract(year from a)) from ints",
+            "select max(date_part(a, d)) from ints",
+            "select max(date_trunc('decade', d)) from ints",
+            "select max(epoch_ms(price)) from ints",
+            "select max(epoch_ms(t)) from ints",
             "select sum(a) from ints where (a > 1) = 1",
             "select sum(a) from ints where a in (1, null)",
             "select sum(a) from ints where a in (1, v)",

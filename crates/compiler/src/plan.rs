@@ -1,6 +1,6 @@
 //! What a query computes, with resolved columns and known types.
 
-use crate::{TextFunction, TextRange};
+use crate::{TextFunction, TextRange, calendar::{self, DateFunction}};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::{collections::BTreeSet, fmt};
 
@@ -57,6 +57,8 @@ pub enum Type {
     Int64,
     /// The number of days since 1970-01-01.
     Date,
+    /// The number of microseconds since then, without a time zone.
+    Timestamp,
     /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
     /// in total. Results can have up to 38, but we only support those that fit in 64 bits.
     Decimal { digits: u8, scale: u8 },
@@ -71,7 +73,7 @@ impl Type {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Int64 | Type::Timestamp | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Text => ColumnType::Text,
         }
     }
@@ -97,6 +99,8 @@ impl Type {
             Type::Boolean => Bounds::new(0, 1),
             // The two around it stand for infinity in DuckDB.
             Type::Date => symmetric(i32::MAX as i64 - 1),
+            // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.
+            Type::Timestamp => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
             Type::Decimal { digits: digits @ ..=18, .. } => symmetric(10i64.pow(digits as u32) - 1),
             _ => Bounds::new(self.stored().min(), self.stored().max()),
         }
@@ -129,8 +133,8 @@ impl Column {
     /// Also about the order of floats, unlike the bounds of an expression.
     pub fn bounds(&self) -> Bounds {
         let known = Exact::from(Bounds::new(self.min, self.max));
-        // Dates can also be infinite.
-        let range = if self.ty == Type::Date { known.within(Bounds::ANY) } else { known.within(self.ty.limits()) };
+        // Dates and timestamps can also be infinite.
+        let range = if matches!(self.ty, Type::Date | Type::Timestamp) { known.within(Bounds::ANY) } else { known.within(self.ty.limits()) };
         Bounds { nullable: self.nullable, ..range }
     }
 }
@@ -195,6 +199,8 @@ pub enum ExprKind {
     Arithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
     /// The same number as a value of another type. Fails if that type can't have it.
     Cast(Box<Expr>),
+    /// Of a date. Fails if the result is one that doesn't exist.
+    OfDate { function: DateFunction, value: Box<Expr> },
     /// Of two floats that have its type.
     FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
     /// The closest value of another type, where at least one of the two is a float. See [`converted`].
@@ -269,6 +275,11 @@ impl Expr {
         Expr { ty, kind: ExprKind::Cast(Box::new(self)) }
     }
 
+    pub fn of_date(function: DateFunction, value: Expr) -> Expr {
+        let ty = if function.is_date() { Type::Date } else { Type::Int64 };
+        Expr { ty, kind: ExprKind::OfDate { function, value: Box::new(value) } }
+    }
+
     pub fn float_arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Expr {
         Expr { ty: left.ty, kind: ExprKind::FloatArithmetic { op, left: Box::new(left), right: Box::new(right) } }
     }
@@ -300,7 +311,7 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
-            ExprKind::Convert(value) => vec![value],
+            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
         }
@@ -318,6 +329,7 @@ impl Expr {
             ExprKind::Cast(value) => ExprKind::Cast(change(value)),
             ExprKind::FloatArithmetic { op, left, right } => ExprKind::FloatArithmetic { op: *op, left: change(left), right: change(right) },
             ExprKind::Convert(value) => ExprKind::Convert(change(value)),
+            ExprKind::OfDate { function, value } => ExprKind::OfDate { function: *function, value: change(value) },
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
@@ -343,6 +355,7 @@ impl Expr {
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.results(bounds[0], bounds[1]).within(self.ty.limits()) },
             ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
+            ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
             ExprKind::FloatOrder(value) => {
                 let (min, max) = Column::widest(value.ty);
                 let known = if let ExprKind::Column(number) = value.kind { input(number) } else { Bounds::ANY };
@@ -370,6 +383,7 @@ impl Expr {
             ExprKind::Arithmetic { op, left, right } => !op.range(left.bounds(input), right.bounds(input)).fits(self.ty.limits()),
             ExprKind::Cast(value) => !Exact::from(value.bounds(input)).fits(self.ty.limits()),
             ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty),
+            ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
             // This can be said without calculating the value. See `simplified`.
             ExprKind::IsNull(value) if value.is_strict() => return false,
             _ => false,
@@ -379,16 +393,24 @@ impl Expr {
 
     /// Whether calculating it could fail if all columns could have any value. Unlike `can_fail`, this doesn't
     /// depend on statistics.
+    ///
+    /// This decides what runs first, and then rules out rows for everything else. Functions of dates should be among that, so
+    /// it doesn't count that they can fail for dates that are hundreds of thousands of years away.
     pub fn is_fallible(&self) -> bool {
+        const DAYS: i64 = 200_000 * 365;
         let columns = self.columns();
-        let any = |number: usize| columns.iter().find(|column| column.kind == ExprKind::Column(number)).map_or(Bounds::ANY, |column| column.ty.limits());
+        let any = |number: usize| columns.iter().find(|column| column.kind == ExprKind::Column(number)).map_or(Bounds::ANY, |column| match column.ty {
+            Type::Date => Bounds::new(-DAYS, DAYS),
+            Type::Timestamp => Bounds::new(-DAYS * calendar::DAY, DAYS * calendar::DAY),
+            ty => ty.limits(),
+        });
         self.can_fail(&any)
     }
 
     /// Replaces whatever is certain, given the columns of its input. Whether a query fails must not depend on
     /// statistics, so anything that can fail stays.
     pub fn simplified(&self, input: &dyn Fn(usize) -> Bounds) -> Expr {
-        let expr = self.map_parts(|part| part.simplified(input));
+        let expr = self.map_parts(|part| part.simplified(input)).with_smaller_divisor(input);
         let is = |expr: &Expr, value: i64| expr.kind == ExprKind::Constant(value);
         let constant = |value: i64| Expr::constant(value, self.ty);
         match &expr.kind {
@@ -407,6 +429,20 @@ impl Expr {
         }
         let Bounds { min, max, nullable } = expr.bounds(input);
         if min == max && !nullable && !expr.can_fail(input) { constant(min) } else { expr }
+    }
+
+    /// `x * 6 // 60` is `x // 10`, rounded down, unless the product doesn't fit. Numbers of seconds often become timestamps like
+    /// this.
+    fn with_smaller_divisor(self, input: &dyn Fn(usize) -> Bounds) -> Expr {
+        let ExprKind::Arithmetic { op: Arithmetic::Floor, left, right } = &self.kind else { return self };
+        let ExprKind::Arithmetic { op: Arithmetic::Multiply, left: value, right: factor } = &left.kind else { return self };
+        match (&factor.kind, &right.kind) {
+            (&ExprKind::Constant(factor @ 1..), &ExprKind::Constant(divisor)) if divisor % factor == 0 && !left.can_fail(input) => {
+                let smaller = Expr::arithmetic(Arithmetic::Floor, (**value).clone(), Expr::constant(divisor / factor, right.ty), self.ty);
+                smaller.with_smaller_divisor(input)
+            }
+            _ => self,
+        }
     }
 
     /// The columns in it, each of them once.
@@ -531,6 +567,10 @@ pub enum Arithmetic {
     Divide,
     /// What's left if the result is a whole number, with the sign of the left side.
     Remainder,
+    /// The same two, but the result is rounded down instead, so that nothing negative is left. Only for whole numbers, and only
+    /// if the right side is a constant that's larger than 0.
+    Floor,
+    Modulo,
 }
 
 /// In place of the result of dividing by 0. It doesn't fit in any type, so that fails.
@@ -546,6 +586,8 @@ impl Arithmetic {
             Arithmetic::Multiply => left * right,
             Arithmetic::Divide => left.checked_div(right).unwrap_or(NO_RESULT),
             Arithmetic::Remainder => left.checked_rem(right).unwrap_or(NO_RESULT),
+            Arithmetic::Floor => left.div_euclid(right),
+            Arithmetic::Modulo => left.rem_euclid(right),
         }
     }
 
@@ -564,12 +606,13 @@ impl Arithmetic {
                 let rest = remainder(bits[0], bits[1]);
                 return if is_narrow { narrowed(rest) as i32 as i64 } else { rest as i64 };
             }
+            Arithmetic::Floor | Arithmetic::Modulo => unreachable!("these are for whole numbers"),
         };
         if is_narrow { or_nan32(result as f32, &[left as u32, right as u32]) as i32 as i64 } else { or_nan64(result, &bits) as i64 }
     }
 
     pub fn divides(self) -> bool {
-        matches!(self, Arithmetic::Divide | Arithmetic::Remainder)
+        !matches!(self, Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply)
     }
 
     /// All results, including [`NO_RESULT`] if the right side can be 0.
@@ -583,6 +626,9 @@ impl Arithmetic {
         if self == Arithmetic::Remainder {
             let largest = right.min.unsigned_abs().max(right.max.unsigned_abs()).saturating_sub(1) as i128;
             return Exact { min: (left.min as i128).clamp(-largest, 0), max: (left.max as i128).clamp(0, largest) };
+        }
+        if self == Arithmetic::Modulo && Arithmetic::Floor.apply(left.min, right.min) != Arithmetic::Floor.apply(left.max, right.min) {
+            return Exact { min: 0, max: right.min as i128 - 1 };
         }
         // The largest results of a division come from the divisors that are the closest to 0.
         let smallest = [-1, 1].into_iter().filter(|_| self == Arithmetic::Divide);
@@ -787,6 +833,7 @@ impl fmt::Display for Type {
             Type::Int32 => write!(f, "INTEGER"),
             Type::Int64 => write!(f, "BIGINT"),
             Type::Date => write!(f, "DATE"),
+            Type::Timestamp => write!(f, "TIMESTAMP"),
             Type::Decimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
             Type::Float32 => write!(f, "FLOAT"),
             Type::Float64 => write!(f, "DOUBLE"),

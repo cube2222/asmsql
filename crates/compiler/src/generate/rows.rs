@@ -2,7 +2,12 @@
 //!
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
-use super::{Failures, GroupState, NewText, Parameters, address, advance, column_pointers, division, floats, pack, texts::{self, NewTexts}};
+use super::{
+    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, division, floats,
+    lanes::{Calculator, Known, Lanes},
+    pack,
+    texts::{self, NewTexts},
+};
 use crate::{
     Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextVars, Type, Value, compare_texts,
     compare_with, conversion_can_fail, hash,
@@ -313,6 +318,13 @@ impl Generator<'_> {
                 let present = get(value).present;
                 (out, Scalar { number: self.convert(*out, *value, *from, *to, *when, present), present })
             }
+            Step::OfDate { out, function, value } => {
+                let (Scalar { number, present }, bounds) = (get(value), self.bounds[value.0]);
+                let number = f.fmov_d_x(number);
+                let dates = if bounds.is_narrow() { Lanes::Narrow(number.cast()) } else { Lanes::Wide([number.cast(); 2]) };
+                let result = calendar::of_dates(&mut Calculator { f: &mut *f, known: &mut Known::default(), zeros: None }, *function, dates, bounds);
+                (out, Scalar { number: f.smov_x_s(result), present })
+            }
             Step::CompareFloats { out, op, left, right, ty, right_can_be_nan } => {
                 let present = both(f, get(left).present, get(right).present);
                 let [left, right] = [left, right].map(|side| self.vector(*side).cast());
@@ -616,7 +628,7 @@ impl Generator<'_> {
                     Arithmetic::Add => self.f.add_x(left, right),
                     Arithmetic::Subtract => self.f.sub_x(left, right),
                     Arithmetic::Multiply => self.f.mul_x(left, right),
-                    Arithmetic::Divide | Arithmetic::Remainder => unreachable!("they have their own function"),
+                    _ => unreachable!("divisions have their own function"),
                 };
                 if let Some(check) = check {
                     self.limit(result, exact, check, present);
@@ -635,14 +647,17 @@ impl Generator<'_> {
                 f.branch_product_overflow(high, low, fail);
                 low
             }
-            Arithmetic::Divide | Arithmetic::Remainder => unreachable!("they have their own function"),
+            _ => unreachable!("divisions have their own function"),
         };
         self.limit(result, exact, check, present);
         result
     }
 
     fn division(&mut self, op: Arithmetic, [left, right]: [Val<X>; 2], bounds: [Bounds; 2], check: Option<Check>, present: Option<Val<X>>) -> Val<X> {
-        let result = division::divided(self.f, op, left, right, bounds[1]);
+        let result = match op {
+            Arithmetic::Floor | Arithmetic::Modulo => division::rounded_down(self.f, op, left, bounds[1].min),
+            _ => division::divided(self.f, op, left, right, bounds[1]),
+        };
         let Some(check) = check else { return result };
         let when = check.when.map(|when| self.values[&when].number);
         let matters = both(self.f, present, when);
@@ -670,7 +685,12 @@ impl Generator<'_> {
     /// Fails if the number isn't within the limits. `exact` is what it could be.
     fn limit(&mut self, number: Val<X>, exact: Exact, check: Check, present: Option<Val<X>>) {
         let possible = exact.within(Bounds::ANY);
-        let number = self.if_matters(number, check, present);
+        let when = check.when.map(|when| self.values[&when].number);
+        let mut number = number;
+        if let Some(matters) = both(self.f, present, when) {
+            let (zero, fine) = (self.f.constant::<X>(0), self.f.constant::<X>(0.clamp(check.min, check.max) as u64));
+            number = self.f.select_x(matters, Cond::Ne, zero, number, fine);
+        }
         for (is_possible, outside, limit) in [(possible.min < check.min, Cond::Lt, check.min), (possible.max > check.max, Cond::Gt, check.max)] {
             if is_possible {
                 let limit = self.f.constant::<X>(limit as u64);

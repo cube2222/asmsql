@@ -70,12 +70,14 @@ impl RandomTable {
 fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
     let digits = 1 + random.below(18) as u8;
     let decimal = Type::Decimal { digits, scale: random.below(digits as usize + 1) as u8 };
-    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date, decimal, decimal, Type::Text, Type::Text]);
+    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, decimal, decimal, Type::Text, Type::Text]);
     let texts = if ty == Type::Text { random_texts(rows, random) } else { vec![] };
     let (min, max) = if ty == Type::Text { (0, texts.len() as i64 - 1) } else { limits(ty) };
     let most_bits = 1 + random.below(ty.stored().width().min(8) * 8);
     let limits = [min, min + 1, -1, 0, 1, max - 1, max];
     let has_limits = random.below(4) == 0;
+    // So that timestamps can also be stored in milliseconds.
+    let step_size = if ty == Type::Timestamp && random.below(2) == 0 { 1000 } else { 1 };
     let mut values = vec![];
     while values.len() < rows {
         let bits = 1 + random.below(most_bits);
@@ -109,7 +111,7 @@ fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn 
                 3 | 4 => random.below(500) > 0,
                 _ => false,
             };
-            values.push((!is_null).then_some(value));
+            values.push((!is_null).then_some(value / step_size * step_size));
         }
     }
     values.truncate(rows);

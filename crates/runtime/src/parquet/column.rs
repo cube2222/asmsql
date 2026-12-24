@@ -8,7 +8,7 @@ use super::{
     thrift::Reader,
 };
 use crate::{ColumnType, kernels::decode, sink::BATCH};
-use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text};
+use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit};
 use std::{array::from_fn, iter::Peekable, ptr::null_mut, slice::from_raw_parts, vec::IntoIter};
 
 const _: () = {
@@ -42,6 +42,7 @@ pub struct Buffers {
 pub struct ColumnReader<'a> {
     ty: ColumnType,
     physical: Physical,
+    unit: Option<TimeUnit>,
     optional: bool,
     /// The pages after `open`.
     pages: Peekable<IntoIter<Page<'a>>>,
@@ -81,7 +82,7 @@ struct OpenPage<'a> {
 }
 
 impl<'a> ColumnReader<'a> {
-    pub fn new(ty: ColumnType, physical: Physical, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
+    pub fn new(ty: ColumnType, physical: Physical, unit: Option<TimeUnit>, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
         let Buffers { dictionary_page, dictionary, levels, page, split, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
         let values = aligned(values, (BATCH + 8) * 8 + PADDING);
         let expanded = aligned(expanded, BATCH * 8 + PADDING);
@@ -94,6 +95,8 @@ impl<'a> ColumnReader<'a> {
         ColumnReader {
             ty,
             physical,
+            // The other one is always converted right away.
+            unit: unit.filter(|unit| *unit != TimeUnit::Julian),
             optional,
             pages,
             open: None,
@@ -222,6 +225,12 @@ impl<'a> ColumnReader<'a> {
             done += n;
             present += count;
         }
+        if let Some(unit) = self.unit
+            && present > 0
+        {
+            unsafe { decode(Decoder::Timestamps(unit))(start, present.div_ceil(8), null_mut(), self.values.as_mut_ptr()) };
+            start = self.values.as_ptr();
+        }
         if present == rows {
             return ColumnBatch { values: start, valid: std::ptr::null() };
         }
@@ -293,6 +302,12 @@ impl<'a> ColumnReader<'a> {
             done += n;
             present += positions.len();
         }
+        if let Some(unit) = self.unit
+            && present > 0
+        {
+            let picked = self.picked.as_mut_ptr();
+            unsafe { decode(Decoder::Timestamps(unit))(picked, present.div_ceil(8), null_mut(), picked) };
+        }
         if present == wanted.len() {
             return Some(ColumnBatch { values: self.picked.as_ptr(), valid: std::ptr::null() });
         }
@@ -320,7 +335,7 @@ fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Vec<u8>) -> Content<'
     let width = match physical {
         Physical::Int64 => 8,
         Physical::FixedBytes(size) => size,
-        Physical::Int32 | Physical::Bytes => unreachable!("these are never split and converted"),
+        Physical::Int32 | Physical::Int96 | Physical::Bytes => unreachable!("these are never split and converted"),
     };
     let count = bytes.len() / width;
     let mut joined: Vec<u8> = (0..count).flat_map(|i| (0..width).map(move |byte| bytes[byte * count + i])).collect();
@@ -656,6 +671,7 @@ impl<'a> Values<'a> {
             Encoded::Split { ref mut at, .. } => return *at += count,
             Encoded::Plain => width,
             Encoded::Converted(Physical::Int64) => 8,
+            Encoded::Converted(Physical::Int96) => 12,
             Encoded::Converted(Physical::FixedBytes(size)) => size,
             Encoded::Dictionary(_) => return self.pick_codes(count, &[], &mut [], values, stored),
             _ => return self.read(count, values, stored),
@@ -714,6 +730,7 @@ fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usi
     let (kernel, size) = match physical {
         Physical::Int32 => unreachable!("there's no type that needs more"),
         Physical::Int64 => (Decoder::Narrow, 8),
+        Physical::Int96 => (Decoder::Timestamps(TimeUnit::Julian), 12),
         Physical::FixedBytes(size) => (Decoder::BigEndian { ty, bytes: size.min(MAX_DECIMAL_BYTES) }, size),
         Physical::Bytes => {
             for value in out.chunks_exact_mut(ty.width()).take(count) {
@@ -733,7 +750,7 @@ fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usi
     } else {
         stored.resize(len + PADDING, 0);
         content.copy_to(&mut stored[..len]);
-        if size > MAX_DECIMAL_BYTES {
+        if size > MAX_DECIMAL_BYTES && physical != Physical::Int96 {
             // The first bytes are only copies of the sign.
             for i in 0..count {
                 stored.copy_within((i + 1) * size - MAX_DECIMAL_BYTES..(i + 1) * size, i * MAX_DECIMAL_BYTES);
@@ -863,7 +880,7 @@ mod tests {
                 Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), snappy: false }
             });
             let mut buffers = Buffers::default();
-            let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, true, pages.collect(), &mut buffers);
+            let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, None, true, pages.collect(), &mut buffers);
             let mut read = vec![];
             while read.len() < expected.len() {
                 let rows = batch.min(expected.len() - read.len());

@@ -4,7 +4,7 @@
 //! rows are active. What a value looks like in registers is only decided here, while generating.
 
 use super::{
-    Failures, GroupState, Parameters, ROWS_PER_STEP, address, column_pointers,
+    Failures, GroupState, Parameters, ROWS_PER_STEP, address, calendar, column_pointers,
     lanes::{Active, Calculator, Known, Lanes},
     pack,
 };
@@ -368,6 +368,14 @@ impl Generator<'_> {
                         let when = when.map(|when| calculator.mask(values[&when][g].lanes));
                         let matters = calculator.both(matters, when);
                         Group { lanes: calculator.convert(lanes, is_narrow, *from, *to, matters), valid }
+                    });
+                    (out, groups)
+                }
+                Step::OfDate { out, function, value } => {
+                    let bounds = self.bounds(*value);
+                    let groups = values[value].map(|group| {
+                        let lanes = calendar::of_dates(&mut self.calculator(), *function, group.lanes, bounds);
+                        Group { lanes: Lanes::Narrow(lanes), ..group }
                     });
                     (out, groups)
                 }

@@ -5,6 +5,7 @@
 //! ```
 
 mod build;
+mod calendar;
 mod decode;
 mod decode_text;
 mod front_end;
@@ -18,7 +19,8 @@ mod sort;
 mod text;
 
 pub use build::MOST_WORDS_TO_MOVE;
-pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
+pub use calendar::{DAY, DateFunction, civil, days};
+pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use front_end::parse;
 pub use generate::{

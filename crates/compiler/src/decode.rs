@@ -3,7 +3,7 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use crate::ColumnType;
+use crate::{Arithmetic, ColumnType, calendar::DAY, generate::division::rounded_down};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use std::array::from_fn;
 
@@ -22,6 +22,8 @@ pub enum Decoder {
     BigEndian { ty: ColumnType, bytes: usize },
     /// The low halves of 64-bit integers. `extra` isn't used.
     Narrow,
+    /// Turns timestamps with other units into microseconds since 1970. `extra` isn't used.
+    Timestamps(TimeUnit),
     /// Moves values to the rows that aren't null, and writes 0 for the others. `extra` is a bitmap
     /// of the rows that aren't null.
     Expand { ty: ColumnType },
@@ -31,6 +33,20 @@ pub enum Decoder {
     /// so on. `extra` has the distance between these, as 64 bits.
     Split { ty: ColumnType },
 }
+
+/// How timestamps are stored, if it's not as a number of microseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeUnit {
+    Milliseconds,
+    /// Whatever doesn't fit into microseconds is cut off.
+    Nanoseconds,
+    /// In 96 bits: first the nanoseconds since midnight, and then the number of the day in the Julian calendar. Only old
+    /// files have this.
+    Julian,
+}
+
+/// The number that 1970-01-01 has there.
+const JULIAN_START: i64 = 2_440_588;
 
 /// Takes the input, how many groups of 8 values to write (at least one), `extra`, and the output.
 /// May read up to [`DECODE_SLACK`] bytes after the input. Always returns 0.
@@ -48,7 +64,7 @@ pub struct DeltaState {
 }
 
 impl Decoder {
-    pub const COUNT: usize = 3 * (Self::OTHERS + 4);
+    pub const COUNT: usize = 3 * (Self::OTHERS + 5);
     /// The first number after those that depend on a size.
     const OTHERS: usize = (MAX_CODE_WIDTH + 1) + 65 + (MAX_DECIMAL_BYTES + 1);
 
@@ -64,6 +80,7 @@ impl Decoder {
             Decoder::Expand { ty } => (ty, Self::OTHERS + 1),
             Decoder::Gather { ty } => (ty, Self::OTHERS + 2),
             Decoder::Split { ty } => (ty, Self::OTHERS + 3),
+            Decoder::Timestamps(unit) => return (Self::OTHERS + 4) * 3 + unit as usize,
         };
         kind * 3 + ty as usize
     }
@@ -126,6 +143,13 @@ impl Decoder {
                     f.stp_q(values[0], values[1], out, 0);
                     advance(f, input, 64);
                     advance(f, out, 32);
+                });
+            }
+            Decoder::Timestamps(unit) => {
+                repeat(&mut f, groups, |f| {
+                    timestamps(f, unit, input, out);
+                    advance(f, input, 8 * if unit == TimeUnit::Julian { 12 } else { 8 });
+                    advance(f, out, 64);
                 });
             }
             Decoder::Expand { ty } => {
@@ -359,6 +383,39 @@ fn delta64(f: &mut Builder, width: usize, input: Var<P>, min: Var<D2>, next: Var
     });
     f.stp_q(values[0], values[1], out, 0);
     f.stp_q(values[2], values[3], out, 32);
+}
+
+fn timestamps(f: &mut Builder, unit: TimeUnit, input: Var<P>, out: Var<P>) {
+    if unit == TimeUnit::Milliseconds {
+        for offset in [0, 32] {
+            let (a, b) = f.ldp_q(input, offset);
+            // 1000 is 1024 - 16 - 8.
+            let [a, b] = [a, b].map(|values| {
+                let values = values.cast();
+                let [large, small, smaller] = [10, 4, 3].map(|by| {
+                    let by = f.constant::<D2>([by; 2]);
+                    f.ushl_2d(values, by)
+                });
+                let result = f.sub_2d(large, small);
+                f.sub_2d(result, smaller)
+            });
+            f.stp_q(a, b, out, offset);
+        }
+        return;
+    }
+    for i in 0..8 {
+        let result = if unit == TimeUnit::Nanoseconds {
+            let value = f.ldr_x(input, i * 8);
+            rounded_down(f, Arithmetic::Floor, value, 1000)
+        } else {
+            let (time, day) = (f.ldur_x(input, i * 12), f.ldur_w(input, i * 12 + 8));
+            let time = rounded_down(f, Arithmetic::Floor, time, 1000);
+            let (start, size) = (f.constant::<X>(JULIAN_START as u64), f.constant::<X>(DAY as u64));
+            let day = f.sub_x(day, start);
+            f.madd_x(day, size, time)
+        };
+        f.str_x(result, out, i * 8);
+    }
 }
 
 fn big_endian(f: &mut Builder, ty: ColumnType, bytes: usize, input: Var<P>, out: Var<P>) {

@@ -31,7 +31,7 @@
 //!
 //! This is better if few rows are needed, because the other columns only have to be read for these.
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, TextCondition, TextFunction, Type, conversion_can_fail};
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, DateFunction, TextCondition, TextFunction, Type, conversion_can_fail};
 use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
@@ -453,6 +453,8 @@ pub enum Step {
     FloatArithmetic { out: Value, op: Arithmetic, left: Value, right: Value, ty: ColumnType },
     /// See [`converted`](crate::converted). Fails if there's no such value, but only where `when` is true, if it's set.
     Convert { out: Value, value: Value, from: Type, to: Type, when: Option<Value> },
+    /// Of a date. The result certainly fits.
+    OfDate { out: Value, function: DateFunction, value: Value },
     /// Null if either side is. Like all conditions, the result is 1 for true, and 0 for false.
     Compare { out: Value, op: Comparison, left: Value, right: Value },
     /// The same as comparing the [order](Step::FloatOrder) of two floats that are stored like this. If the right one is
@@ -587,7 +589,7 @@ impl Step {
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
-            Step::Assume { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
+            Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
             Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
@@ -611,6 +613,7 @@ impl Step {
             | Step::Limit { out, .. }
             | Step::FloatArithmetic { out, .. }
             | Step::Convert { out, .. }
+            | Step::OfDate { out, .. }
             | Step::CompareFloats { out, .. }
             | Step::Compare { out, .. }
             | Step::And { out, .. }
@@ -653,7 +656,7 @@ impl Step {
             Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
             Step::Extreme { value, .. } => vec![*value],
-            Step::Assume { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
+            Step::Assume { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } => vec![*value],
@@ -756,6 +759,7 @@ impl fmt::Display for Step {
                 write!(f, "{out} = {value} from {from} to {to}")?;
                 when.map_or(Ok(()), |when| write!(f, ", can only fail if {when}"))
             }
+            Step::OfDate { out, function, value } => write!(f, "{out} = {function:?} of {value}"),
             Step::CompareFloats { out, op, left, right, ty, .. } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),
             Step::Compare { out, op, left, right } => write!(f, "{out} = {left} {op:?} {right}"),
             Step::And { out, left, right } => write!(f, "{out} = {left} and {right}"),

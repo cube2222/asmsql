@@ -1,77 +1,80 @@
-//! Dates and intervals in constants. A date is the number of days since 1970-01-01.
+//! Dates, timestamps and intervals in constants.
 
+use crate::calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND, days, days_in};
 use sqlparser::ast::DateTimeField;
 
 /// Reads `1994-01-31`.
-pub fn parse(text: &str) -> Option<i64> {
+pub fn date(text: &str) -> Option<i64> {
     let mut parts = text.trim().split('-').map(|part| part.parse::<u32>().ok().map(i64::from));
     let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
     let exists = parts.next().is_none() && year <= 9999 && (1..=12).contains(&month) && (1..=days_in(year, month)).contains(&day);
     exists.then(|| days(year, month, day))
 }
 
-/// Adds months, and then days. If the month is too short for the day, it becomes the last one.
-pub fn add(date: i64, months: i64, more_days: i64) -> i64 {
-    let (year, month, day) = civil(date);
-    let month = year * 12 + month - 1 + months;
-    let (year, month) = (month.div_euclid(12), month.rem_euclid(12) + 1);
-    days(year, month, day.min(days_in(year, month))) + more_days
+/// Reads `1994-01-31 10:20:30.5`, also with a `T` in between. The seconds, and all of the time, can be left out. More than
+/// 6 digits after the point are cut off.
+pub fn timestamp(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let Some((date, time)) = text.split_once([' ', 'T']) else { return Some(self::date(text)? * DAY) };
+    let (time, fraction) = time.split_once('.').map_or((time, None), |(time, fraction)| (time, Some(fraction)));
+    let mut parts = time.split(':').map(|part| part.parse::<u8>().ok().map(i64::from));
+    let (hour, minute, second) = (parts.next()??, parts.next()??, parts.next());
+    let exists = parts.next().is_none() && hour < 24 && minute < 60 && (second.is_some() || fraction.is_none());
+    let second = second.unwrap_or(Some(0))?;
+    let fraction = fraction.unwrap_or("0");
+    let is_number = !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit());
+    let micros = fraction.bytes().chain([b'0'; 6]).take(6).fold(0, |number, digit| number * 10 + digit as i64 - b'0' as i64);
+    (exists && second < 60 && is_number).then_some(self::date(date)? * DAY + hour * HOUR + minute * MINUTE + second * SECOND + micros)
 }
 
-/// The months and days of an interval such as `3` and `MONTH`, or `1 year 2 days` without a unit.
-pub fn interval(text: &str, unit: Option<&DateTimeField>) -> Option<(i64, i64)> {
-    if let Some(unit) = unit {
-        return times(text.trim().parse().ok()?, &unit.to_string());
-    }
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let mut sum = (!words.is_empty() && words.len().is_multiple_of(2)).then_some((0, 0))?;
-    for pair in words.chunks(2) {
-        let (months, days) = times(pair[0].parse().ok()?, pair[1])?;
-        sum = (sum.0 + months, sum.1 + days);
-    }
-    Some(sum)
+/// The parts of an interval. They are added in this order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Interval {
+    pub months: i64,
+    pub days: i64,
+    pub micros: i64,
 }
 
-fn times(count: i32, unit: &str) -> Option<(i64, i64)> {
-    let count = count as i64;
-    match unit.to_lowercase().trim_end_matches('s') {
-        "year" => Some((count * 12, 0)),
-        "month" => Some((count, 0)),
-        "week" => Some((0, count * 7)),
-        "day" => Some((0, count)),
-        _ => None,
+impl Interval {
+    /// Such as `3` and `MONTH`, or `1 year 2 days` without a unit.
+    pub fn new(text: &str, unit: Option<&DateTimeField>) -> Option<Interval> {
+        if let Some(unit) = unit {
+            return Interval::times(text.trim().parse().ok()?, &unit.to_string());
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let mut sum = (!words.is_empty() && words.len().is_multiple_of(2)).then_some(Interval::default())?;
+        for pair in words.chunks(2) {
+            let Interval { months, days, micros } = Interval::times(pair[0].parse().ok()?, pair[1])?;
+            sum = Interval { months: sum.months + months, days: sum.days + days, micros: sum.micros + micros };
+        }
+        Some(sum)
     }
-}
 
-fn days_in(year: i64, month: i64) -> i64 {
-    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-    days(next_year, next_month, 1) - days(year, month, 1)
-}
-
-/// All blocks of 400 years have this many days.
-const BLOCK: i64 = 146_097;
-/// From the start of March of year 0 to 1970-01-01.
-const START: i64 = 719_468;
-
-fn days(year: i64, month: i64, day: i64) -> i64 {
-    // Years start in March here, so that the day that only some years have is the last one.
-    let (year, month) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
-    let (block, year) = (year.div_euclid(400), year.rem_euclid(400));
-    block * BLOCK + year * 365 + year / 4 - year / 100 + (153 * month + 2) / 5 + day - 1 - START
-}
-
-/// Year, month and day.
-fn civil(date: i64) -> (i64, i64, i64) {
-    // Years have 365 or 366 days, so this is at most a few of them too late.
-    let mut year = 1970 + date / if date > 0 { 365 } else { 366 };
-    while days(year, 1, 1) > date {
-        year -= 1;
+    fn times(count: i32, unit: &str) -> Option<Interval> {
+        let count = count as i64;
+        let (months, days, micros) = match unit.to_lowercase().trim_end_matches('s') {
+            "year" => (12, 0, 0),
+            "month" => (1, 0, 0),
+            "week" => (0, 7, 0),
+            "day" => (0, 1, 0),
+            "hour" => (0, 0, HOUR),
+            "minute" => (0, 0, MINUTE),
+            "second" => (0, 0, SECOND),
+            "millisecond" => (0, 0, SECOND / 1000),
+            "microsecond" => (0, 0, 1),
+            _ => return None,
+        };
+        Some(Interval { months: count * months, days: count * days, micros: count * micros })
     }
-    let mut month = 12;
-    while days(year, month, 1) > date {
-        month -= 1;
+
+    pub fn negated(self) -> Interval {
+        Interval { months: -self.months, days: -self.days, micros: -self.micros }
     }
-    (year, month, date - days(year, month, 1) + 1)
+
+    /// The function that adds the months. `None` if there are too many.
+    pub fn add_months(self) -> Option<DateFunction> {
+        self.months.try_into().ok().map(DateFunction::AddMonths)
+    }
 }
 
 #[cfg(test)]
@@ -80,31 +83,45 @@ mod tests {
 
     #[test]
     fn dates() {
-        for (text, date) in [("1970-01-01", 0), ("1969-12-31", -1), ("2000-02-29", 11_016), ("2013-07-15", 15_901), ("0001-01-01", -719_162)] {
-            assert_eq!(parse(text), Some(date), "{text}");
+        for (text, expected) in [("1970-01-01", 0), ("1969-12-31", -1), ("2000-02-29", 11_016), ("2013-07-15", 15_901), ("0001-01-01", -719_162)] {
+            assert_eq!(date(text), Some(expected), "{text}");
         }
         for text in ["", "1994", "1994-01", "1994-13-01", "1994-00-01", "1994-02-29", "1994-01-32", "1994-01-01-01", "1994-01-01 10:00", "x-01-01"] {
-            assert_eq!(parse(text), None, "{text}");
+            assert_eq!(date(text), None, "{text}");
         }
-        for date in (-800_000..1_000_000).step_by(17) {
-            let (year, month, day) = civil(date);
-            assert_eq!(days(year, month, day), date);
-            assert!((1..=12).contains(&month) && (1..=days_in(year, month)).contains(&day));
+    }
+
+    #[test]
+    fn timestamps() {
+        for (text, expected) in [
+            ("1970-01-01", 0),
+            ("1970-01-01 00:01", MINUTE),
+            ("1970-01-02T01:02:03", DAY + HOUR + 2 * MINUTE + 3 * SECOND),
+            ("1969-12-31 23:59:59.999999", -1),
+            (" 1970-01-01 00:00:00.5 ", SECOND / 2),
+            ("1970-01-01 00:00:00.0000019", 1),
+        ] {
+            assert_eq!(timestamp(text), Some(expected), "{text}");
+        }
+        for text in ["", "10:00", "1970-01-01 10", "1970-01-01 24:00", "1970-01-01 10:60", "1970-01-01 10:00:60", "1970-01-01 10:00.5", "1970-01-01 10:00:00.", "1970-01-01 10:00:00Z", "1970-01-32 10:00", "1970-01-01 10:00:00.x"] {
+            assert_eq!(timestamp(text), None, "{text}");
         }
     }
 
     #[test]
     fn intervals() {
-        let date = |text| parse(text).unwrap();
-        assert_eq!(add(date("1994-01-01"), 12, 0), date("1995-01-01"));
-        assert_eq!(add(date("1994-01-31"), 1, 0), date("1994-02-28"));
-        assert_eq!(add(date("1994-03-31"), -1, -1), date("1994-02-27"));
-        assert_eq!(add(date("1996-02-29"), -12, 0), date("1995-02-28"));
-        assert_eq!(interval("90", Some(&DateTimeField::Day)), Some((0, 90)));
-        assert_eq!(interval("-2", Some(&DateTimeField::Years)), Some((-24, 0)));
-        assert_eq!(interval("1 year 2 weeks", None), Some((12, 14)));
-        for (text, unit) in [("1", Some(DateTimeField::Hour)), ("1 hour", None), ("day", None), ("", None), ("1.5", Some(DateTimeField::Day))] {
-            assert_eq!(interval(text, unit.as_ref()), None, "{text}");
+        let add = |start: &str, months: i64| Interval { months, ..Default::default() }.add_months().unwrap().apply(date(start).unwrap());
+        assert_eq!(add("1994-01-01", 12), date("1995-01-01").unwrap());
+        assert_eq!(add("1994-01-31", 1), date("1994-02-28").unwrap());
+        assert_eq!(add("1994-03-31", -1), date("1994-02-28").unwrap());
+        assert_eq!(add("1996-02-29", -12), date("1995-02-28").unwrap());
+        let interval = |months, days, micros| Some(Interval { months, days, micros });
+        assert_eq!(Interval::new("90", Some(&DateTimeField::Day)), interval(0, 90, 0));
+        assert_eq!(Interval::new("-2", Some(&DateTimeField::Years)), interval(-24, 0, 0));
+        assert_eq!(Interval::new("1 year 2 weeks -3 hours", None), interval(12, 14, -3 * HOUR));
+        assert_eq!(Interval::new("5", Some(&DateTimeField::Milliseconds)), interval(0, 0, 5000));
+        for (text, unit) in [("1", Some(DateTimeField::Century)), ("1 decade", None), ("day", None), ("", None), ("1.5", Some(DateTimeField::Day))] {
+            assert_eq!(Interval::new(text, unit.as_ref()), None, "{text}");
         }
     }
 }

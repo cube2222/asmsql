@@ -8,6 +8,7 @@ use crate::{
     common::{Random, TestColumn, limits},
     random_snappy::compress,
 };
+use compiler::DAY;
 use runtime::Type;
 use std::{collections::HashMap, fmt, fmt::Write, ops::Range};
 
@@ -73,6 +74,11 @@ struct Metadata<'a> {
 enum Physical<'a> {
     Int32,
     Int64,
+    /// Timestamps in units other than microseconds.
+    Milliseconds,
+    Nanoseconds,
+    /// Timestamps in an old format, see [`TimeUnit`](compiler::TimeUnit).
+    Int96,
     FixedBytes(usize),
     /// As many bytes as each number needs, and some more.
     Bytes { more: usize },
@@ -83,6 +89,7 @@ enum Physical<'a> {
 // Numbers in `parquet.thrift`.
 const INT32: i64 = 1;
 const INT64: i64 = 2;
+const INT96: i64 = 3;
 const DOUBLE: i64 = 5;
 const BYTE_ARRAY: i64 = 6;
 const FIXED_LEN_BYTE_ARRAY: i64 = 7;
@@ -111,6 +118,9 @@ impl fmt::Debug for Physical<'_> {
         match self {
             Physical::Int32 => write!(f, "Int32"),
             Physical::Int64 => write!(f, "Int64"),
+            Physical::Milliseconds => write!(f, "Milliseconds"),
+            Physical::Nanoseconds => write!(f, "Nanoseconds"),
+            Physical::Int96 => write!(f, "Int96"),
             Physical::FixedBytes(len) => write!(f, "FixedBytes({len})"),
             Physical::Bytes { more } => write!(f, "Bytes with {more} more"),
             Physical::Text(texts) => write!(f, "{} different strings", texts.len()),
@@ -122,20 +132,35 @@ impl Physical<'_> {
     fn number(self) -> i64 {
         match self {
             Physical::Int32 => INT32,
-            Physical::Int64 => INT64,
+            Physical::Int64 | Physical::Milliseconds | Physical::Nanoseconds => INT64,
+            Physical::Int96 => INT96,
             Physical::FixedBytes(_) => FIXED_LEN_BYTE_ARRAY,
             Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
         }
     }
 
     fn is_integer(self) -> bool {
-        matches!(self, Physical::Int32 | Physical::Int64)
+        matches!(self.number(), INT32 | INT64)
+    }
+
+    /// The number that is stored for a value, if it's stored as one.
+    fn stored(self, value: i64) -> i64 {
+        match self {
+            Physical::Milliseconds => value.div_euclid(1000),
+            // Not all values have to be stored like this. Whatever comes after the microseconds is cut off.
+            Physical::Nanoseconds => value.wrapping_mul(1000).wrapping_add(value.rem_euclid(1000)),
+            _ => value,
+        }
     }
 
     fn encode(self, value: i64) -> Vec<u8> {
         let len = match self {
             Physical::Int32 => return (value as i32).to_le_bytes().to_vec(),
-            Physical::Int64 => return value.to_le_bytes().to_vec(),
+            Physical::Int64 | Physical::Milliseconds | Physical::Nanoseconds => return self.stored(value).to_le_bytes().to_vec(),
+            Physical::Int96 => {
+                let (day, time) = (value.div_euclid(DAY) + 2_440_588, value.rem_euclid(DAY) * 1000);
+                return [&time.to_le_bytes()[..], &(day as i32).to_le_bytes()].concat();
+            }
             Physical::FixedBytes(len) => len,
             Physical::Bytes { more } => needed_bytes(value) + more,
             Physical::Text(texts) => return texts[value as usize].as_bytes().to_vec(),
@@ -153,11 +178,12 @@ impl Physical<'_> {
     /// What pages can have apart from codes.
     fn encodings(self, exotic: bool) -> &'static [i64] {
         match self {
-            Physical::Int32 | Physical::Int64 => &[PLAIN, DELTA_BINARY_PACKED],
+            _ if self.is_integer() => &[PLAIN, DELTA_BINARY_PACKED],
+            Physical::Int96 => &[PLAIN],
             Physical::FixedBytes(_) => &[PLAIN, DELTA_BYTE_ARRAY],
             // DuckDB only reads the lengths of text.
             Physical::Bytes { .. } if !exotic => &[PLAIN, DELTA_BYTE_ARRAY],
-            Physical::Bytes { .. } | Physical::Text(_) => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
+            _ => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
         }
     }
 
@@ -226,12 +252,20 @@ impl Writer<'_> {
         fields
     }
 
-    /// Only decimals have a choice.
+    /// Only decimals and timestamps have a choice.
     fn physical<'a>(&mut self, column: &'a TestColumn) -> Physical<'a> {
         let digits = match column.ty {
             Type::Decimal { digits, .. } => digits,
             Type::Int64 => return Physical::Int64,
             Type::Text => return Physical::Text(&column.texts),
+            Type::Timestamp => {
+                let all = |is_possible: fn(i64) -> bool| column.values.iter().flatten().all(|value| is_possible(*value));
+                let mut possible = vec![Physical::Int64, Physical::Int96];
+                possible.extend(all(|value| value % 1000 == 0).then_some(Physical::Milliseconds));
+                // For DuckDB, that's another type. With some room for bounds.
+                possible.extend((self.exotic && all(|value| value.unsigned_abs() < 9 << 49)).then_some(Physical::Nanoseconds));
+                return *self.random.pick(&possible);
+            }
             _ => return Physical::Int32,
         };
         let needed = needed_bytes(limits(column.ty).1);
@@ -255,6 +289,22 @@ impl Writer<'_> {
         // The older number for what the values mean, and the newer struct, which is a field of another one.
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
+            Type::Timestamp if physical == Physical::Int96 => None,
+            Type::Timestamp => {
+                let (converted, unit) = match physical {
+                    Physical::Milliseconds => (Some(9), 1),
+                    Physical::Nanoseconds => (None, 3),
+                    _ => (Some(10), 2),
+                };
+                // DuckDB prints those in UTC in another time zone.
+                let is_utc = self.exotic && self.chance(2);
+                let detail = Struct::new().bool(1, is_utc).structure(2, Struct::new().structure(unit, Struct::new()));
+                if converted.is_none() {
+                    element = element.structure(10, Struct::new().structure(8, detail));
+                    return self.extended(element);
+                }
+                converted.map(|converted| (converted, 8, detail))
+            }
             Type::Decimal { digits, scale } => Some((5, 5, Struct::new().i32(1, scale as i64).i32(2, digits as i64))),
             // It can also be an enumeration, or JSON, which DuckDB doesn't treat like text. Some files don't say anything.
             Type::Text => {
@@ -461,7 +511,8 @@ impl Writer<'_> {
 
     /// Any part of the statistics can be missing, and bounds don't have to be exact.
     fn statistics(&mut self, values: &[Option<i64>], ty: Type, physical: Physical) -> Option<Struct> {
-        if self.chance(4) {
+        // Nobody knows how to compare these. We ignore their bounds, but DuckDB doesn't.
+        if self.chance(4) || physical == Physical::Int96 && !self.exotic {
             return None;
         }
         let (all, old) = (self.chance(2), self.old_statistics);
@@ -578,7 +629,7 @@ impl Writer<'_> {
             encoding = *self.random.pick(chunk.physical.encodings(self.exotic));
         }
         // All values need the same size. DuckDB can only read this for floats.
-        if encoding == PLAIN && self.exotic && chunk.physical.number() != BYTE_ARRAY && self.chance(2) {
+        if encoding == PLAIN && self.exotic && ![BYTE_ARRAY, INT96].contains(&chunk.physical.number()) && self.chance(2) {
             encoding = BYTE_STREAM_SPLIT;
         }
         let mut detail = String::new();
@@ -592,7 +643,10 @@ impl Writer<'_> {
                 (0..size).flat_map(|byte| plain.iter().skip(byte).step_by(size)).copied().collect()
             }
             (RLE_DICTIONARY, Some(codes)) => self.codes(&codes, chunk.dictionary.as_ref().unwrap().entries.len(), &mut detail),
-            (DELTA_BINARY_PACKED, _) => self.delta(&present, chunk.physical == Physical::Int32, &mut detail),
+            (DELTA_BINARY_PACKED, _) => {
+                let stored: Vec<i64> = present.iter().map(|value| chunk.physical.stored(*value)).collect();
+                self.delta(&stored, chunk.physical == Physical::Int32, &mut detail)
+            }
             _ => {
                 let values: Vec<Vec<u8>> = present.iter().map(|value| chunk.physical.encode(*value)).collect();
                 let values: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();

@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{OutputColumn, Text};
+use compiler::{DAY, OutputColumn, Text, civil};
 use std::{fmt, ops::Range};
 
 #[derive(Debug)]
@@ -107,6 +107,8 @@ pub enum Value<'a> {
     Integer(i64),
     /// Days since 1970-01-01.
     Date(i64),
+    /// Microseconds since then.
+    Timestamp(i64),
     /// The number without its point, and how many digits come after it.
     Decimal(i64, u8),
     Float32(f32),
@@ -122,6 +124,7 @@ impl Value<'_> {
             Type::Boolean => Value::Boolean(number == 1),
             Type::Int32 | Type::Int64 => Value::Integer(number),
             Type::Date => Value::Date(number),
+            Type::Timestamp => Value::Timestamp(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
@@ -135,9 +138,13 @@ impl fmt::Display for Value<'_> {
         match *self {
             Value::Boolean(value) => value.fmt(f),
             Value::Integer(value) => value.fmt(f),
-            Value::Date(days) => {
-                let (year, month, day) = date(days);
-                write!(f, "{year:04}-{month:02}-{day:02}")
+            Value::Date(days) => write_date(f, days),
+            Value::Timestamp(micros) => {
+                write_date(f, micros.div_euclid(DAY))?;
+                let time = micros.rem_euclid(DAY);
+                let (seconds, rest) = (time / 1_000_000, time % 1_000_000);
+                write!(f, " {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
+                if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
             }
             Value::Decimal(value, 0) => value.fmt(f),
             Value::Decimal(value, scale) => {
@@ -163,19 +170,11 @@ fn write_float(f: &mut fmt::Formatter, text: &str) -> fmt::Result {
     write!(f, "{number}e{:+03}", exponent.parse::<i32>().expect("it's a number"))
 }
 
-/// Year, month and day of a number of days since 1970-01-01.
-fn date(days: i64) -> (i64, i64, i64) {
-    // Years start in March here, so that the day that only some years have is the last one. All blocks
-    // of 400 years have the same number of days.
-    const BLOCK: i64 = 146_097;
-    let days = days + 719_468;
-    let (block, day) = (days.div_euclid(BLOCK), days.rem_euclid(BLOCK));
-    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
-    let day = day - (365 * year + year / 4 - year / 100);
-    let month = (5 * day + 2) / 153;
-    let day = day - (153 * month + 2) / 5 + 1;
-    let month = if month < 10 { month + 3 } else { month - 9 };
-    (block * 400 + year + (month <= 2) as i64, month, day)
+fn write_date(f: &mut fmt::Formatter, days: i64) -> fmt::Result {
+    let (year, month, day) = civil(days);
+    // The year before 1 is 1 BC.
+    let (year, era) = if year > 0 { (year, "") } else { (1 - year, " (BC)") };
+    write!(f, "{year:04}-{month:02}-{day:02}{era}")
 }
 
 #[cfg(test)]
@@ -187,6 +186,16 @@ mod tests {
         let dates = [(0, "1970-01-01"), (-1, "1969-12-31"), (11_016, "2000-02-29"), (15_901, "2013-07-15"), (-719_162, "0001-01-01"), (2_932_896, "9999-12-31")];
         for (days, text) in dates {
             assert_eq!(Value::Date(days).to_string(), text);
+        }
+        assert_eq!(Value::Date(-719_163).to_string(), "0001-12-31 (BC)");
+        for (micros, text) in [
+            (0, "1970-01-01 00:00:00"),
+            (-1, "1969-12-31 23:59:59.999999"),
+            (1_500_000, "1970-01-01 00:00:01.5"),
+            (1_373_885_254_000_120, "2013-07-15 10:47:34.00012"),
+            (-9_223_372_036_854_775_806, "290309-12-21 (BC) 19:59:05.224194"),
+        ] {
+            assert_eq!(Value::Timestamp(micros).to_string(), text);
         }
         for (value, scale, text) in [(1234, 2, "12.34"), (-5, 2, "-0.05"), (0, 3, "0.000"), (i64::MIN, 18, "-9.223372036854775808"), (7, 0, "7")] {
             assert_eq!(Value::Decimal(value, scale).to_string(), text);

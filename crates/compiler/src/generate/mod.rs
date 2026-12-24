@@ -1,9 +1,10 @@
 //! Generates the code of pipelines: `batch.rs` for loops that use SIMD, and `rows.rs` for those that
 //! go row by row. `pack.rs` has the steps of both that are for sorting, `floats.rs` those for floats, `texts.rs` those for
-//! texts in groups, and `division.rs` divides whole numbers.
+//! texts in groups, `division.rs` divides whole numbers, and `calendar.rs` has functions of dates.
 
 mod batch;
-mod division;
+mod calendar;
+pub mod division;
 mod floats;
 mod lanes;
 mod pack;

@@ -2,7 +2,7 @@
 
 use super::thrift::{Field, Reader};
 use crate::{ColumnType, Error, Result, Type};
-use compiler::{Column, Condition, TextCondition, float_order};
+use compiler::{Column, Condition, TextCondition, TimeUnit, float_order};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -18,6 +18,8 @@ pub struct FileColumn {
     /// Or why we can't read it, as in [`UnsupportedColumn`](compiler::UnsupportedColumn).
     pub ty: std::result::Result<Type, &'static str>,
     pub physical: Physical,
+    /// If it has timestamps that aren't microseconds.
+    pub unit: Option<TimeUnit>,
     pub optional: bool,
     /// Its number among all columns with values, which includes nested ones.
     pub leaf: usize,
@@ -30,6 +32,8 @@ pub enum Physical {
     /// Or a float of the same size, like the next one.
     Int32,
     Int64,
+    /// Only for old timestamps, see [`TimeUnit::Julian`].
+    Int96,
     /// The same number of bytes for all values.
     FixedBytes(usize),
     /// Each value comes after its length, which has 4 bytes.
@@ -98,6 +102,8 @@ impl Statistics {
             INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
             FLOAT => bytes.try_into().ok().and_then(|b| order(i32::from_le_bytes(b) as i64, ColumnType::Int32)),
             DOUBLE => bytes.try_into().ok().and_then(|b| order(i64::from_le_bytes(b), ColumnType::Int64)),
+            // Writers don't agree on their order.
+            INT96 => None,
             _ => Some(big_endian(bytes)),
         };
         // Older writers only have the older fields. For bytes, they didn't agree on the order.
@@ -105,6 +111,17 @@ impl Statistics {
         let [max, min] = [0, 1].map(|i| newer[i].or(older[i]).and_then(number));
         let [max_text, min_text] = places;
         Statistics { min, max, nulls, min_text, max_text }
+    }
+
+    /// Changes the unit in the same way as for the values.
+    fn in_microseconds(&mut self, unit: TimeUnit) {
+        for bound in [&mut self.min, &mut self.max] {
+            *bound = bound.and_then(|value| match unit {
+                TimeUnit::Milliseconds => value.checked_mul(1000),
+                TimeUnit::Nanoseconds => Some(value.div_euclid(1000)),
+                TimeUnit::Julian => None,
+            });
+        }
     }
 }
 
@@ -142,9 +159,13 @@ impl Metadata {
                 name: element.name.clone(),
                 ty: element.column_type(),
                 physical: element.physical_type(),
+                unit: element.unit(),
                 optional: element.repetition == Some(1),
                 leaf,
             });
+            if let Some(unit) = element.unit() {
+                row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunks[leaf].statistics.in_microseconds(unit));
+            }
             leaf += skip_element(&elements, &mut at);
         }
         Metadata { columns, row_groups, footer: footer.to_vec() }
@@ -186,6 +207,8 @@ enum Meaning {
     Itself,
     Text,
     Date,
+    /// Microseconds, unless there's another unit.
+    Timestamp(Option<TimeUnit>),
     Decimal(Decimal),
     Other,
 }
@@ -203,6 +226,8 @@ impl Meaning {
             0 | 4 | 19 => Meaning::Text,
             5 => Meaning::Decimal(decimal),
             6 => Meaning::Date,
+            9 => Meaning::Timestamp(Some(TimeUnit::Milliseconds)),
+            10 => Meaning::Timestamp(None),
             11 | 12 | 15..=18 => Meaning::Itself,
             _ => Meaning::Other,
         }
@@ -223,6 +248,7 @@ impl Meaning {
                     meaning = Meaning::Date;
                     r.skip(field.kind);
                 }
+                8 => meaning = Meaning::timestamp(r),
                 10 => meaning = Meaning::integer(r),
                 _ => r.skip(field.kind),
             }
@@ -241,6 +267,29 @@ impl Meaning {
             }
         }
         Meaning::Decimal(decimal)
+    }
+
+    /// It can also say that the timestamps are in UTC. We have no time zones, so they are the same.
+    fn timestamp(r: &mut Reader) -> Self {
+        let (mut meaning, mut field) = (Meaning::Other, Field::default());
+        while r.next(&mut field) {
+            if field.id != 2 {
+                r.skip(field.kind);
+                continue;
+            }
+            // Each unit is a different field without any content.
+            let mut unit = Field::default();
+            while r.next(&mut unit) {
+                meaning = match unit.id {
+                    1 => Meaning::Timestamp(Some(TimeUnit::Milliseconds)),
+                    2 => Meaning::Timestamp(None),
+                    3 => Meaning::Timestamp(Some(TimeUnit::Nanoseconds)),
+                    _ => Meaning::Other,
+                };
+                r.skip(unit.kind);
+            }
+        }
+        meaning
     }
 
     fn integer(r: &mut Reader) -> Self {
@@ -278,17 +327,30 @@ impl SchemaElement {
         element
     }
 
+    fn meaning(&self) -> std::result::Result<Meaning, &'static str> {
+        let converted = self.converted.map(|number| Meaning::converted(number, self.decimal));
+        match (converted, self.logical) {
+            (Some(older), Some(newer)) if older != newer => Err("whose type is declared in two ways that contradict each other"),
+            (older, newer) => Ok(newer.or(older).unwrap_or(Meaning::Itself)),
+        }
+    }
+
+    /// See [`FileColumn::unit`].
+    fn unit(&self) -> Option<TimeUnit> {
+        match (self.physical, self.meaning()) {
+            (Some(INT96), _) => Some(TimeUnit::Julian),
+            (_, Ok(Meaning::Timestamp(unit))) => unit,
+            _ => None,
+        }
+    }
+
     fn column_type(&self) -> std::result::Result<Type, &'static str> {
         const UNKNOWN: &str = "whose type can't be read yet";
         let is_repeated = self.repetition == Some(2);
         if self.children > 0 || is_repeated {
             return Err("which is nested");
         }
-        let converted = self.converted.map(|number| Meaning::converted(number, self.decimal));
-        let meaning = match (converted, self.logical) {
-            (Some(older), Some(newer)) if older != newer => return Err("whose type is declared in two ways that contradict each other"),
-            (older, newer) => newer.or(older).unwrap_or(Meaning::Itself),
-        };
+        let meaning = self.meaning()?;
         match (self.physical.ok_or(UNKNOWN)?, meaning) {
             (INT32, Meaning::Itself) => Ok(Type::Int32),
             (INT64, Meaning::Itself) => Ok(Type::Int64),
@@ -297,6 +359,8 @@ impl SchemaElement {
             // Many files don't say that it's text.
             (BYTE_ARRAY, Meaning::Text | Meaning::Itself) => Ok(Type::Text),
             (INT32, Meaning::Date) => Ok(Type::Date),
+            // Nothing else was ever stored like the latter.
+            (INT64, Meaning::Timestamp(_)) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
             (_, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more than 18 digits"),
             // The specification rules this out.
             (INT32, Meaning::Decimal(Decimal { digits: 10.., .. })) => Err("a decimal with more digits than 32 bits can have"),
@@ -311,6 +375,7 @@ impl SchemaElement {
         match self.physical {
             Some(INT32 | FLOAT) => Physical::Int32,
             Some(FIXED_LEN_BYTE_ARRAY) => Physical::FixedBytes(self.len as usize),
+            Some(INT96) => Physical::Int96,
             Some(BYTE_ARRAY) => Physical::Bytes,
             // The others are only for types that we can't read.
             _ => Physical::Int64,
@@ -321,6 +386,7 @@ impl SchemaElement {
 // The numbers of physical types.
 const INT32: i64 = 1;
 const INT64: i64 = 2;
+const INT96: i64 = 3;
 const FLOAT: i64 = 4;
 const DOUBLE: i64 = 5;
 const BYTE_ARRAY: i64 = 6;
@@ -566,8 +632,14 @@ mod tests {
         // Without a scale, it's 0. Both others insist on one.
         assert_eq!(ty(INT32, Some(5), decimal(9, 0), None), Ok(Type::Decimal { digits: 9, scale: 0 }));
 
+        let timestamp = |unit| Some(Meaning::Timestamp(unit));
+        assert_eq!(ty(INT64, Some(9), none, timestamp(Some(TimeUnit::Milliseconds))), Ok(Type::Timestamp));
+        assert_eq!(ty(INT64, None, none, timestamp(Some(TimeUnit::Nanoseconds))), Ok(Type::Timestamp));
+        assert_eq!(ty(INT96, None, none, None), Ok(Type::Timestamp));
+
         let contradiction = Err("whose type is declared in two ways that contradict each other");
         assert_eq!(ty(INT32, Some(17), none, Some(Meaning::Date)), contradiction);
+        assert_eq!(ty(INT64, Some(9), none, timestamp(None)), contradiction);
         assert_eq!(ty(INT32, Some(5), decimal(9, 2), Some(Meaning::Decimal(decimal(9, 3)))), contradiction);
         // An unsigned integer, and a signed one.
         assert_eq!(ty(INT32, Some(13), none, Some(Meaning::Itself)), contradiction);

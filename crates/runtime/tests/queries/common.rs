@@ -1,5 +1,6 @@
 //! Test data, and DuckDB to compare with.
 
+use compiler::DAY;
 use runtime::{ColumnType, Engine, Filtering, GroupOptions, Options, SortOptions, Strategy, Type, Value};
 use std::{
     io::Write,
@@ -83,6 +84,7 @@ pub fn limits(ty: Type) -> (i64, i64) {
     match ty {
         // DuckDB can't read its own output for years before 1 or after 9999.
         Type::Date => (-719_162, 2_932_896),
+        Type::Timestamp => (-719_162 * DAY, 2_932_897 * DAY - 1),
         Type::Decimal { digits, .. } => (1 - 10i64.pow(digits as u32), 10i64.pow(digits as u32) - 1),
         _ => (ty.stored().min(), ty.stored().max()),
     }
@@ -171,7 +173,11 @@ fn random_float(kind: &str, row: usize, ty: Type, random: &mut Random) -> i64 {
 /// A constant in SQL, from the number that is stored for it. Not for text.
 fn constant(number: i64, ty: Type) -> String {
     let value = Value::new(number, ty);
-    if ty == Type::Date { format!("DATE '{value}'") } else { value.to_string() }
+    match ty {
+        Type::Date => format!("DATE '{value}'"),
+        Type::Timestamp => format!("TIMESTAMP '{value}'"),
+        _ => value.to_string(),
+    }
 }
 
 impl TestColumn {
@@ -219,7 +225,7 @@ impl TestColumn {
             2..6 if self.ty.is_float() && !name.starts_with("extreme") => (format!("{}({name})", random.pick(&["sum", "avg"])), Type::Float64),
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
             2 => (format!("count({name})"), Type::Int64),
-            _ if self.ty == Type::Date => (format!("max({name})"), self.ty),
+            _ if matches!(self.ty, Type::Date | Type::Timestamp) => (format!("max({name})"), self.ty),
             3 => (format!("avg({name})"), Type::Float64),
             _ => (format!("sum({name})"), if let Type::Decimal { .. } = self.ty { self.ty } else { Type::Int64 }),
         }
@@ -539,6 +545,7 @@ fn sql_type(ty: Type) -> String {
         Type::Int32 => "INTEGER".into(),
         Type::Int64 => "BIGINT".into(),
         Type::Date => "DATE".into(),
+        Type::Timestamp => "TIMESTAMP".into(),
         Type::Decimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
         Type::Float32 => "FLOAT".into(),
         Type::Float64 => "DOUBLE".into(),

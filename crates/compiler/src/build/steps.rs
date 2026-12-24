@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, Exact, Expr, ExprKind, Input, Loop, Step, Type, Value, conversion_can_fail, from_float_order};
+use crate::{Arithmetic, Bounds, Check, Comparison, DateFunction, Exact, Expr, ExprKind, Input, Loop, Step, Type, Value, conversion_can_fail, from_float_order};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -108,6 +108,17 @@ impl Steps {
                 let Some(check) = self.check(exact, expr.ty) else { return value };
                 let bounds = Bounds { nullable: bounds.nullable, ..exact.within(expr.ty.limits()) };
                 self.add_bounded(bounds, |out| Step::Limit { out, value, check })
+            }
+            ExprKind::OfDate { function, value } => {
+                let mut value = self.expression(value, column);
+                let bounds = self.bounds(value);
+                if !Exact::from(function.bounds(bounds)).fits(expr.ty.limits()) {
+                    let possible = dates_with_result(*function, bounds, expr.ty.limits());
+                    let (before, check) = (value, Check { min: possible.min, max: possible.max, when: self.when() });
+                    value = self.add_bounded(Bounds { nullable: bounds.nullable, ..possible }, |out| Step::Limit { out, value: before, check });
+                }
+                let bounds = Bounds { nullable: bounds.nullable, ..function.bounds(self.bounds(value)) };
+                self.add_bounded(bounds, |out| Step::OfDate { out, function: *function, value })
             }
             ExprKind::FloatArithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
@@ -280,6 +291,21 @@ impl Steps {
     pub fn build(self, input: Input) -> Loop {
         Loop { input, steps: self.steps, bounds: self.bounds }
     }
+}
+
+/// The dates within some bounds for which the function has a result that exists. If there are none, it's the last one before
+/// or the first one after them. A later date never has an earlier result.
+fn dates_with_result(function: DateFunction, Bounds { min, max, .. }: Bounds, limits: Bounds) -> Bounds {
+    let first = |is_after: &dyn Fn(i64) -> bool| {
+        let (mut low, mut high) = (min, max + 1);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if is_after(function.apply(middle)) { high = middle } else { low = middle + 1 }
+        }
+        low
+    };
+    let (start, end) = (first(&|result| result >= limits.min), first(&|result| result > limits.max));
+    Bounds::new(start, (end - 1).max(start))
 }
 
 /// The two floats whose order is compared, and whether the second one can be NaN. Comparing them directly is faster than

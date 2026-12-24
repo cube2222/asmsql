@@ -17,7 +17,7 @@ use crate::{
     storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, FirstKey, PipelineColumn, Pipelines, UnsupportedColumn};
+use compiler::{ColumnBatch, FirstKey, PipelineColumn, Pipelines, TimeUnit, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{
@@ -59,6 +59,7 @@ struct InFile {
     /// Its number among all columns of the file with values.
     leaf: usize,
     physical: Physical,
+    unit: Option<TimeUnit>,
     /// Writers may declare a column as required in just those files where it has no nulls.
     optional: bool,
 }
@@ -134,7 +135,7 @@ impl ParquetTable {
         for column in &files[0].metadata.columns {
             let in_file = |file: &ParquetFile| {
                 let same = file.metadata.columns.iter().find(|c| c.name == column.name && c.ty == column.ty)?;
-                Some(InFile { leaf: same.leaf, physical: same.physical, optional: same.optional })
+                Some(InFile { leaf: same.leaf, physical: same.physical, unit: same.unit, optional: same.optional })
             };
             let name = column.name.clone();
             match (column.ty, files.iter().map(in_file).collect()) {
@@ -252,7 +253,8 @@ impl ParquetTable {
             let kind = if column.ty == Type::Text {
                 ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, &mut buffers.text, columns, outputs)))
             } else {
-                ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), in_file.physical, in_file.optional, pages, &mut buffers.numbers)))
+                let InFile { physical, unit, optional, .. } = *in_file;
+                ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, unit, optional, pages, &mut buffers.numbers)))
             };
             readers.push(Reader { kind, behind: 0 });
         }

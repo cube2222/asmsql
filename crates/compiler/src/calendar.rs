@@ -1,0 +1,133 @@
+//! Calculating with dates, which are numbers of days since 1970-01-01, and with timestamps, which are numbers of
+//! microseconds since then. Generated code does the same with SIMD, in `generate/calendar.rs`.
+
+use crate::Bounds;
+
+pub const SECOND: i64 = 1_000_000;
+pub const MINUTE: i64 = 60 * SECOND;
+pub const HOUR: i64 = 60 * MINUTE;
+pub const DAY: i64 = 24 * HOUR;
+
+/// All blocks of 400 years have this many days.
+pub const BLOCK: i64 = 146_097;
+/// From the start of March of year 0 to 1970-01-01.
+pub const START: i64 = 719_468;
+
+/// Something about a date that depends on its month or year. Everything else about dates and timestamps is only division.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DateFunction {
+    Year,
+    /// From 1 to 12.
+    Month,
+    /// Of the month, from 1 on.
+    Day,
+    /// From 1 to 366.
+    DayOfYear,
+    /// The first day of the same year, quarter or month.
+    StartOfYear,
+    StartOfQuarter,
+    StartOfMonth,
+    /// The date this many months later. If the month is too short for the day, it becomes the last one.
+    AddMonths(i32),
+}
+
+impl DateFunction {
+    pub fn apply(self, date: i64) -> i64 {
+        let (year, month, day) = civil(date);
+        match self {
+            DateFunction::Year => year,
+            DateFunction::Month => month,
+            DateFunction::Day => day,
+            DateFunction::DayOfYear => date - days(year, 1, 1) + 1,
+            DateFunction::StartOfYear => days(year, 1, 1),
+            DateFunction::StartOfQuarter => days(year, (month - 1) / 3 * 3 + 1, 1),
+            DateFunction::StartOfMonth => days(year, month, 1),
+            DateFunction::AddMonths(months) => {
+                let month = year * 12 + month - 1 + months as i64;
+                let (year, month) = (month.div_euclid(12), month.rem_euclid(12) + 1);
+                days(year, month, day.min(days_in(year, month)))
+            }
+        }
+    }
+
+    pub fn is_date(self) -> bool {
+        !matches!(self, DateFunction::Year | DateFunction::Month | DateFunction::Day | DateFunction::DayOfYear)
+    }
+
+    /// The results for dates within these bounds.
+    pub fn bounds(self, dates: Bounds) -> Bounds {
+        let is_same = |function: DateFunction| function.apply(dates.min) == function.apply(dates.max);
+        match self {
+            DateFunction::Month if !is_same(DateFunction::Year) => Bounds::new(1, 12),
+            DateFunction::Day if !is_same(DateFunction::StartOfMonth) => Bounds::new(1, 31),
+            DateFunction::DayOfYear if !is_same(DateFunction::Year) => Bounds::new(1, 366),
+            // A later date never has an earlier result.
+            _ => Bounds::new(self.apply(dates.min), self.apply(dates.max)),
+        }
+    }
+}
+
+pub fn days_in(year: i64, month: i64) -> i64 {
+    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    days(next_year, next_month, 1) - days(year, month, 1)
+}
+
+pub fn days(year: i64, month: i64, day: i64) -> i64 {
+    // Years start in March here, so that the day that only some years have is the last one.
+    let (year, month) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let (block, year) = (year.div_euclid(400), year.rem_euclid(400));
+    block * BLOCK + year * 365 + year / 4 - year / 100 + (153 * month + 2) / 5 + day - 1 - START
+}
+
+/// Year, month and day.
+pub fn civil(date: i64) -> (i64, i64, i64) {
+    let days = date + START;
+    let (block, day) = (days.div_euclid(BLOCK), days.rem_euclid(BLOCK));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    (block * 400 + year + (month <= 2) as i64, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        // One day after the other, with the usual rules.
+        let (mut year, mut month, mut day) = (-1200, 1, 1);
+        for date in days(year, month, day)..days(2800, 1, 1) {
+            assert_eq!((civil(date), days(year, month, day)), ((year, month, day), date));
+            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let len = [31, 28 + is_leap as i64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month as usize - 1];
+            assert_eq!(days_in(year, month), len);
+            (year, month, day) = match (month, day) {
+                (12, 31) => (year + 1, 1, 1),
+                _ if day == len => (year, month + 1, 1),
+                _ => (year, month, day + 1),
+            };
+        }
+        assert_eq!(civil(0), (1970, 1, 1));
+        for date in [i32::MIN as i64, i32::MAX as i64] {
+            let (year, month, day) = civil(date);
+            assert_eq!(days(year, month, day), date);
+        }
+    }
+
+    #[test]
+    fn bounds_have_all_results() {
+        use DateFunction::*;
+        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(1), AddMonths(-13)] {
+            for min in (10_000..11_000).step_by(7) {
+                for len in [0, 1, 27, 31, 400] {
+                    let all = (min..=min + len).map(|date| function.apply(date));
+                    let Bounds { min, max, .. } = function.bounds(Bounds::new(min, min + len));
+                    assert!(all.into_iter().all(|result| (min..=max).contains(&result)), "{function:?}");
+                }
+            }
+        }
+    }
+}

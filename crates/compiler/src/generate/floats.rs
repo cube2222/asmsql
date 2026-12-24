@@ -45,6 +45,7 @@ pub fn arithmetic(f: &mut Builder, op: Arithmetic, ty: ColumnType, left: Val<Q>,
             let rest = multiples.into_iter().fold(left, |rest, multiple| f.remainder_2d(rest, multiple));
             f.remainder_2d(rest, right).cast()
         }
+        (Arithmetic::Floor | Arithmetic::Modulo, _) => unreachable!("these are for whole numbers"),
     }
 }
 

@@ -4,7 +4,7 @@
 //! the CPU, which only has to be read once, after the loop. In rows that must not fail, one of the operands
 //! is replaced by 0 before that.
 
-use super::{division, floats};
+use super::{calendar::Civil, division, floats};
 use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Type, conversion_can_fail};
 use backend::{Builder, D2, Q, S4, Val, Var, X};
 use std::collections::HashMap;
@@ -28,6 +28,7 @@ pub struct Known {
     ands: HashMap<(Val<S4>, Val<S4>), Val<S4>>,
     narrow: HashMap<Val<D2>, Val<S4>>,
     wide: HashMap<Val<S4>, [Val<D2>; 2]>,
+    pub civil: HashMap<Val<S4>, Civil>,
 }
 
 /// Emits calculations into a block.
@@ -129,6 +130,7 @@ impl Calculator<'_> {
             Arithmetic::Add | Arithmetic::Subtract => (self.sum(op, lanes, bounds, check, active), active),
             Arithmetic::Multiply => (self.product(lanes, bounds, check, active), None),
             Arithmetic::Divide | Arithmetic::Remainder => return self.division(op, lanes, bounds, check, active),
+            Arithmetic::Floor | Arithmetic::Modulo => (self.rounded_down(op, lanes[0], bounds[0], bounds[1].min), active),
         };
         check.map_or(result, |check| self.limit(result, exact, check, active))
     }
@@ -178,6 +180,15 @@ impl Calculator<'_> {
                 } else {
                     Lanes::Wide([self.f.smull_2d(l, r), self.f.smull2_2d(l, r)])
                 }
+            }
+            // Units of time are like this.
+            [true, false] if let Lanes::Constant(factor) = right && !saturate && NARROW.contains((factor >> factor.trailing_zeros()) as i128) => {
+                let shift = factor.trailing_zeros();
+                let (l, r) = (self.narrow(left), self.f.constant([(factor >> shift) as u32; 4]));
+                let l = self.or_zero(l, active);
+                let by = self.f.constant([shift as u64; 2]);
+                let products = [self.f.smull_2d(l, r), self.f.smull2_2d(l, r)];
+                Lanes::Wide(products.map(|product| self.f.ushl_2d(product, by)))
             }
             [false, true] => self.wide_by_narrow(left, right, bounds[1], saturate, active),
             [true, false] => self.wide_by_narrow(right, left, bounds[0], saturate, active),
@@ -274,6 +285,62 @@ impl Calculator<'_> {
         }
     }
 
+    /// [`Arithmetic::Floor`] or [`Arithmetic::Modulo`]. As for single numbers, flipping the bits of negative ones is what
+    /// rounds them down.
+    fn rounded_down(&mut self, op: Arithmetic, lanes: Lanes, bounds: Bounds, divisor: i64) -> Lanes {
+        let has_sign = bounds.min < 0;
+        if bounds.is_narrow() && NARROW.contains(divisor as i128) {
+            let numbers = self.narrow(lanes);
+            let f = &mut *self.f;
+            let sign = has_sign.then(|| f.sshr_4s(numbers, 31));
+            let size = sign.map_or(numbers, |sign| f.eor(numbers, sign));
+            let size = division::by_constant_lanes(f, size, divisor as u32);
+            let quotient = sign.map_or(size, |sign| f.eor(size, sign));
+            if op == Arithmetic::Floor {
+                return Lanes::Narrow(quotient);
+            }
+            let divisor = f.constant([divisor as u32; 4]);
+            let before = f.mul_4s(quotient, divisor);
+            return Lanes::Narrow(f.sub_4s(numbers, before));
+        }
+        let lanes = self.wide(lanes);
+        let f = &mut *self.f;
+        // Shifting also rounds down, and leaves smaller numbers.
+        let shift = divisor.trailing_zeros() as usize;
+        let odd = divisor >> shift;
+        let is_exact = Exact { min: bounds.min as i128 >> shift, max: bounds.max as i128 >> shift }.fits(division::EXACT);
+        Lanes::Wide(lanes.map(|numbers| {
+            if !is_exact {
+                let numbers = [f.fmov_x_d(numbers.cast()), f.umov_x_high(numbers)];
+                let results = numbers.map(|number| division::rounded_down(f, op, number, divisor));
+                return vector(f, results);
+            }
+            let shifted = if shift == 0 { numbers } else { f.sshr_2d(numbers, shift) };
+            let sign = has_sign.then(|| f.sshr_2d(shifted, 63));
+            let size = sign.map_or(shifted, |sign| f.eor(shifted, sign));
+            let of_size = if op == Arithmetic::Floor { Arithmetic::Divide } else { Arithmetic::Remainder };
+            let divisors = f.constant::<D2>([odd as u64; 2]);
+            let mut result = division::divided_lanes(f, of_size, size, divisors, Bounds::constant(odd));
+            if let Some(sign) = sign {
+                result = f.eor(result, sign);
+            }
+            if op == Arithmetic::Floor {
+                return result;
+            }
+            if let Some(sign) = sign {
+                // What was left counts from the other end.
+                let more: Val<D2> = f.and(sign, divisors);
+                result = f.add_2d(result, more);
+            }
+            if shift == 0 {
+                return result;
+            }
+            let (by, bits) = (f.constant::<D2>([shift as u64; 2]), f.constant::<D2>([(1 << shift) - 1; 2]));
+            let (high, low) = (f.ushl_2d(result, by), f.and::<D2>(numbers, bits));
+            f.orr(high, low)
+        }))
+    }
+
     /// Fails if a lane of the mask is set in a row that is active.
     fn fail(&mut self, wrong: Val<S4>, active: Active) {
         let wrong = self.both(Some(wrong), active).unwrap();
@@ -339,6 +406,15 @@ impl Calculator<'_> {
     /// result could be, if nothing was cut off.
     pub fn limit(&mut self, lanes: Lanes, exact: Exact, check: Check, active: Active) -> Lanes {
         let limits = Bounds::new(check.min, check.max);
+        if !limits.contains(0) {
+            // Everything below relies on 0 being fine.
+            let is_narrow = exact.fits(NARROW);
+            for (op, limit) in [(Comparison::Lt, limits.min), (Comparison::Gt, limits.max)] {
+                let wrong = self.compare(op, [lanes, Lanes::Constant(limit)], is_narrow);
+                self.fail(wrong, active);
+            }
+            return lanes;
+        }
         match lanes {
             Lanes::Constant(value) if !NARROW.contains(value as i128) => {
                 let lanes = Lanes::Wide(self.wide(lanes));

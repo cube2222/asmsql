@@ -1,7 +1,7 @@
 //! Compares every decode kernel with a simple implementation.
 
 use backend::{Kernel, Pool};
-use compiler::{ColumnType, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
+use compiler::{ColumnType, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 use std::ops::Range;
 
 const TYPES: [ColumnType; 2] = [ColumnType::Int32, ColumnType::Int64];
@@ -52,6 +52,7 @@ fn range(bytes: &[u8]) -> Range<usize> {
 /// Runs a kernel as machine code, and in the interpreter to check what memory it accesses.
 fn run(decoder: Decoder, input: &[u8], extra: &mut [u8], tables: Option<Range<usize>>) -> Vec<u8> {
     let ty = match decoder {
+        Decoder::Timestamps(_) => ColumnType::Int64,
         Decoder::Dictionary { ty, .. } | Decoder::Delta { ty, .. } | Decoder::BigEndian { ty, .. } => ty,
         Decoder::Expand { ty } | Decoder::Gather { ty } | Decoder::Split { ty } => ty,
         Decoder::Narrow | Decoder::Codes { .. } => ColumnType::Int32,
@@ -171,6 +172,24 @@ fn narrow() {
 }
 
 #[test]
+fn timestamps() {
+    let mut random = Random(9);
+    let any = |random: &mut Random, most: i64| random.next() as i64 % most;
+    let millis: Vec<i64> = (0..VALUES).map(|_| any(&mut random, i64::MAX / 1000)).collect();
+    let decoded = run(Decoder::Timestamps(TimeUnit::Milliseconds), &to_bytes(&millis, ColumnType::Int64), &mut [], None);
+    assert_eq!(decoded, to_bytes(&millis.iter().map(|value| value * 1000).collect::<Vec<_>>(), ColumnType::Int64));
+    let nanos: Vec<i64> = [i64::MIN, i64::MAX, -1000, -1001, -1, 0, 999, 1000].into_iter().chain((8..VALUES).map(|_| random.next() as i64)).collect();
+    let decoded = run(Decoder::Timestamps(TimeUnit::Nanoseconds), &to_bytes(&nanos, ColumnType::Int64), &mut [], None);
+    assert_eq!(decoded, to_bytes(&nanos.iter().map(|value| value.div_euclid(1000)).collect::<Vec<_>>(), ColumnType::Int64));
+
+    // Noon on the first day of the year 2000 was the Julian day 2451545.
+    let (days, times): (Vec<i64>, Vec<i64>) = (0..VALUES).map(|i| (i as i64 * 1000 - 20_000, random.next() as i64 & (1 << 46) - 1)).unzip();
+    let bytes: Vec<u8> = days.iter().zip(&times).flat_map(|(day, time)| [&time.to_le_bytes()[..], &(2_451_545 + *day as i32).to_le_bytes()].concat()).collect();
+    let expected: Vec<i64> = days.iter().zip(&times).map(|(day, time)| (10_957 + day) * DAY + time / 1000).collect();
+    assert_eq!(run(Decoder::Timestamps(TimeUnit::Julian), &bytes, &mut [], None), to_bytes(&expected, ColumnType::Int64));
+}
+
+#[test]
 fn expand() {
     let mut random = Random(3);
     for ty in ALL_TYPES {
@@ -218,6 +237,7 @@ fn numbers_are_unique() {
     }
     all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Codes { width }.number()));
     all.push(Decoder::Narrow.number());
+    all.extend([TimeUnit::Milliseconds, TimeUnit::Nanoseconds, TimeUnit::Julian].map(|unit| Decoder::Timestamps(unit).number()));
     all.sort();
     assert!(all.windows(2).all(|w| w[0] < w[1]) && *all.last().unwrap() < Decoder::COUNT);
 }

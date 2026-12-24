@@ -3,7 +3,8 @@
 use super::{Output, dates, types, unsupported};
 use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Result, Schema, TextFunction, Type};
 use sqlparser::ast::{
-    self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, UnaryOperator,
+    self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
+    UnaryOperator,
 };
 
 /// What expressions in some part of a query are made of.
@@ -132,7 +133,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     match expr {
         ast::Expr::Nested(inner) => expression(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
-        ast::Expr::TypedString(string) if string.data_type == DataType::Date => date(expr, &string.value.value),
+        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type) => day(expr, &string.value.value, ty),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
             UnaryOperator::Minus => types::negative(expression(inner, scope)?),
@@ -156,12 +157,13 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let matches = like(expr, value, pattern, escape_char.as_deref(), true, scope)?;
             Ok(if *negated { not(matches) } else { matches })
         }
-        ast::Expr::Function(function) => text_function(expr, function, scope),
+        ast::Expr::Extract { field, expr: value, .. } => types::part(&field.to_string(), expression(value, scope)?),
+        ast::Expr::Function(function) => self::function(expr, function, scope),
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
-            if let (Some(value), DataType::Date) = (string(value), data_type) {
-                return date(expr, value);
+            if let (Some(value), Some(ty)) = (string(value), day_type(data_type)) {
+                return day(expr, value, ty);
             }
             let ty = sql_type(data_type)?;
             match string(value) {
@@ -223,22 +225,41 @@ fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option
     Ok(types::like(value, Pattern::new(pattern, escape, ignores_case)))
 }
 
-/// The number of characters in a text, or of bytes.
-fn text_function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Expr> {
+fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Expr> {
     let name = function.name.to_string();
-    let result = match &name.to_lowercase()[..] {
-        "length" | "len" | "char_length" | "character_length" => TextFunction::Characters,
-        "strlen" => TextFunction::Length,
-        _ => return unsupported(expr),
-    };
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
-    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = &list.args[..] else { return unsupported(expr) };
-    let value = expression(argument, scope)?;
+    let argument = |argument: &'_ FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument { Some(argument.clone()) } else { None };
+    let Some(arguments) = list.args.iter().map(argument).collect::<Option<Vec<ast::Expr>>>() else { return unsupported(expr) };
     // Nothing else may be in there, as for aggregates.
-    if value.ty != Type::Text || expr.to_string() != format!("{name}({argument})") {
+    let list: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
+    if expr.to_string() != format!("{name}({})", list.join(", ")) {
         return unsupported(expr);
     }
-    Ok(Expr::of_text(result, value))
+    let name = name.to_lowercase();
+    match (&name[..], &arguments[..]) {
+        // In characters, or in bytes.
+        ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
+        ("strlen", [text]) => of_text(expr, TextFunction::Length, text, scope),
+        ("date_part" | "datepart", [part, value]) if let Some(ast::Value::SingleQuotedString(part)) = string(part) => types::part(part, expression(value, scope)?),
+        ("date_trunc" | "datetrunc", [part, value]) if let Some(ast::Value::SingleQuotedString(part)) = string(part) => {
+            types::start_of(part, expression(value, scope)?)
+        }
+        (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
+        ("epoch_ms", [count]) => from_units(expr, count, 1000, scope),
+        ("make_timestamp", [count]) => from_units(expr, count, 1, scope),
+        _ => unsupported(expr),
+    }
+}
+
+fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = expression(text, scope)?;
+    if value.ty == Type::Text { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
+}
+
+/// A timestamp from a whole number of units with this many microseconds.
+fn from_units(expr: &ast::Expr, count: &ast::Expr, unit: i64, scope: &mut dyn Scope) -> Result<Expr> {
+    let count = expression(count, scope)?;
+    if matches!(count.ty, Type::Int32 | Type::Int64) { Ok(types::from_units(count, unit)) } else { unsupported(expr) }
 }
 
 /// An expression that is true or false.
@@ -260,7 +281,7 @@ enum Side<'a> {
     Value(Expr),
     /// An integer with more than 64 bits.
     Huge(i128),
-    /// A string, which becomes a date if it's compared with one.
+    /// A string, which becomes a date or a timestamp if it's compared with one.
     String(&'a ast::Expr, &'a ast::Value),
 }
 
@@ -279,12 +300,12 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
         (Side::Value(left), Side::Value(right)) => types::compare(op, left, right),
         (Side::Value(value), Side::Huge(number)) => types::against(op, value, number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), value, number, 0),
-        (Side::Value(value), Side::String(expr, text)) if value.ty == Type::Date => types::compare(op, value, date(expr, text)?),
+        (Side::Value(value), Side::String(expr, text)) if is_day(value.ty) => types::compare(op, value.clone(), day(expr, text, value.ty)?),
         (Side::Value(value), Side::String(_, ast::Value::SingleQuotedString(text))) if value.ty == Type::Text => types::against_text(op, value, text),
         (Side::String(_, ast::Value::SingleQuotedString(text)), Side::Value(value)) if value.ty == Type::Text => {
             types::against_text(op.swapped(), value, text)
         }
-        (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Date => types::compare(op, date(expr, text)?, value),
+        (Side::String(expr, text), Side::Value(value)) if is_day(value.ty) => types::compare(op, day(expr, text, value.ty)?, value),
         (Side::Value(value), Side::String(expr, text)) if value.ty.is_float() => types::compare(op, value.clone(), float(expr, text, value.ty)?),
         (Side::String(expr, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, float(expr, text, value.ty)?, value),
         _ => unsupported(format!("comparing `{left}` with `{right}`")),
@@ -308,7 +329,8 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
         let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
         let constant = match side(expr, scope)? {
             Side::Huge(number) if types::is_number(value.ty) => return Ok((number, 0)),
-            Side::String(expr, text) if value.ty == Type::Date => date(expr, text)?,
+            Side::String(expr, text) if is_day(value.ty) => day(expr, text, value.ty)?,
+            Side::Value(constant) if value.ty == Type::Timestamp => types::timestamp(constant),
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
@@ -384,29 +406,40 @@ fn float(expr: &ast::Expr, text: &ast::Value, ty: Type) -> Result<Expr> {
     number.map_or_else(|| unsupported(format!("`{expr}` as a number")), |number| Ok(types::float(number, ty)))
 }
 
-fn date(expr: &ast::Expr, text: &ast::Value) -> Result<Expr> {
-    let days = if let ast::Value::SingleQuotedString(text) = text { dates::parse(text) } else { None };
-    days.map_or_else(|| unsupported(format!("`{expr}` as a date")), |days| Ok(Expr::constant(days, Type::Date)))
+fn is_day(ty: Type) -> bool {
+    matches!(ty, Type::Date | Type::Timestamp)
 }
 
-/// A date plus or minus an interval of whole days, which is a date again.
-fn moved(expr: &ast::Expr, date: Expr, interval: &ast::Interval, op: Arithmetic) -> Result<Expr> {
+/// If the type is about days.
+fn day_type(ty: &DataType) -> Option<Type> {
+    match ty {
+        DataType::Date => Some(Type::Date),
+        DataType::Timestamp(None, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) | DataType::Datetime(None) => Some(Type::Timestamp),
+        _ => None,
+    }
+}
+
+/// A date or a timestamp.
+fn day(expr: &ast::Expr, text: &ast::Value, ty: Type) -> Result<Expr> {
+    let ast::Value::SingleQuotedString(text) = text else { return unsupported(expr) };
+    let number = if ty == Type::Date { dates::date(text) } else { dates::timestamp(text) };
+    number.map_or_else(|| unsupported(format!("`{expr}` as a {}", ty.to_string().to_lowercase())), |number| Ok(Expr::constant(number, ty)))
+}
+
+/// A date or a timestamp plus or minus an interval.
+fn moved(expr: &ast::Expr, value: Expr, interval: &ast::Interval, op: Arithmetic) -> Result<Expr> {
     let text = match &*interval.value {
         ast::Expr::Nested(inner) => inner.to_string(),
         ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }) => text.clone(),
         other => other.to_string(),
     };
     let is_plain = interval.leading_precision.is_none() && interval.last_field.is_none() && interval.fractional_seconds_precision.is_none();
-    let Some((months, days)) = dates::interval(&text, interval.leading_field.as_ref()).filter(|_| is_plain) else {
+    let Some(interval) = dates::Interval::new(&text, interval.leading_field.as_ref()).filter(|_| is_plain) else {
         return unsupported(format!("`{interval}`"));
     };
-    let sign = if op == Arithmetic::Subtract { -1 } else { 1 };
-    match (date.ty, types::constant(&date)) {
-        (Type::Date, Some(start)) => Ok(Expr::constant(dates::add(start, sign * months, sign * days), Type::Date)),
-        (Type::Date, None) if months == 0 => types::arithmetic(op, date, Expr::constant(days, Type::Int32)),
-        (Type::Date, None) => unsupported(format!("`{expr}`, because it adds months to dates that aren't constant")),
-        _ => unsupported(expr),
-    }
+    let interval = if op == Arithmetic::Subtract { interval.negated() } else { interval };
+    let moved = if is_day(value.ty) { types::moved(value, interval) } else { None };
+    moved.map_or_else(|| unsupported(expr), Ok)
 }
 
 fn sql_type(ty: &DataType) -> Result<Type> {
@@ -417,7 +450,7 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         DataType::Boolean | DataType::Bool => Ok(Type::Boolean),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
-        DataType::Date => Ok(Type::Date),
+        _ if let Some(day) = day_type(ty) => Ok(day),
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),
             ExactNumberInfo::Precision(digits @ 1..=38) => Ok(decimal(digits as u8, 0)),

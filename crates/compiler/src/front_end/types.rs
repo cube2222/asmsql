@@ -1,9 +1,10 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::unsupported;
+use super::{dates::Interval, unsupported};
 use crate::{
-    Arithmetic, Column, Comparison, End, Expr, ExprKind, Pattern, Result, TextFunction, TextList, TextRange, Type, converted as closest, float_order,
+    Arithmetic, Bounds, Column, Comparison, End, Expr, ExprKind, Pattern, Result, TextFunction, TextList, TextRange, Type,
+    calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order,
     from_float_order, plan::power_of_ten,
 };
 use std::sync::Arc;
@@ -16,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Float32 | Type::Float64 | Type::Text => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::Float32 | Type::Float64 | Type::Text => None,
     }
 }
 
@@ -184,8 +185,141 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (from @ (Boolean | Int32 | Int64 | Decimal { .. }), Int32 | Int64 | Decimal { .. }) if scale(from) == scale(ty) => Ok(converted(value, ty)),
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
+        (Date, Timestamp) => Ok(timestamp(value)),
+        (Timestamp, Date) => Ok(date(value)),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
+}
+
+// ---- Dates and timestamps ----
+
+/// A whole number of units of time, which is the number for a timestamp if they are microseconds.
+fn with_constant(op: Arithmetic, value: Expr, constant: i64, ty: Type) -> Expr {
+    calculation(op, value, Expr::constant(constant, Type::Int64), ty)
+}
+
+/// A timestamp from a number of units with this many microseconds.
+pub fn from_units(count: Expr, unit: i64) -> Expr {
+    with_constant(Arithmetic::Multiply, count, unit, Type::Timestamp)
+}
+
+/// Midnight at the start of a date. Timestamps stay as they are.
+pub fn timestamp(value: Expr) -> Expr {
+    if value.ty == Type::Date { from_units(value, DAY) } else { value }
+}
+
+/// Without the time of day.
+fn date(value: Expr) -> Expr {
+    if value.ty == Type::Timestamp { with_constant(Arithmetic::Floor, value, DAY, Type::Date) } else { value }
+}
+
+fn of_date(function: DateFunction, date: Expr) -> Expr {
+    match constant(&date).map(|date| function.apply(date)) {
+        Some(result) if Type::Date.limits().contains(result as i128) => Expr::constant(result, Expr::of_date(function, date).ty),
+        _ => Expr::of_date(function, date),
+    }
+}
+
+/// How many days it is after the last Monday.
+fn days_after_monday(date: Expr) -> Expr {
+    // 1970 began on a Thursday.
+    with_constant(Arithmetic::Modulo, with_constant(Arithmetic::Add, date, 3, Type::Int64), 7, Type::Int64)
+}
+
+/// The names of the same thing in SQL. Many have a second one for several of them.
+fn part_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    let short = match &name[..] {
+        "y" | "yr" | "yrs" => "year",
+        "mon" | "mons" => "month",
+        "w" => "week",
+        "d" | "dayofmonth" => "day",
+        "h" | "hr" | "hrs" => "hour",
+        "m" | "min" | "mins" => "minute",
+        "s" | "sec" | "secs" => "second",
+        "weekofyear" => "week",
+        "dayofweek" | "weekday" => "dow",
+        "dayofyear" => "doy",
+        other => other.strip_suffix('s').unwrap_or(other),
+    };
+    short.into()
+}
+
+/// Whether `date_part` has a function of its own with this name.
+pub fn is_part(name: &str) -> bool {
+    ["year", "quarter", "month", "week", "weekofyear", "day", "dayofmonth", "dayofweek", "weekday", "isodow", "dayofyear", "hour", "minute", "second"].contains(&name)
+}
+
+/// `extract`, or `date_part`. The result is a whole number.
+pub fn part(name: &str, value: Expr) -> Result<Expr> {
+    if !matches!(value.ty, Type::Date | Type::Timestamp) {
+        return unsupported(format!("the {name} of {}", value.ty));
+    }
+    let calculate = |op, value: Expr, constant: i64| with_constant(op, value, constant, Type::Int64);
+    let of_day = |unit: i64, count: i64, value: Expr| calculate(Arithmetic::Modulo, calculate(Arithmetic::Floor, timestamp(value), unit), count);
+    Ok(match &part_name(name)[..] {
+        "year" => of_date(DateFunction::Year, date(value)),
+        "quarter" => calculate(Arithmetic::Floor, calculate(Arithmetic::Add, of_date(DateFunction::Month, date(value)), 2), 3),
+        "month" => of_date(DateFunction::Month, date(value)),
+        "day" => of_date(DateFunction::Day, date(value)),
+        "doy" => of_date(DateFunction::DayOfYear, date(value)),
+        // Sunday is 0, or 7.
+        "dow" => calculate(Arithmetic::Modulo, calculate(Arithmetic::Add, date(value), 4), 7),
+        "isodow" => calculate(Arithmetic::Add, days_after_monday(date(value)), 1),
+        // The number of its Thursday in the year, because a week belongs to the year that has most of its days.
+        "week" => {
+            let date = date(value);
+            let monday = calculation(Arithmetic::Subtract, date.clone(), days_after_monday(date), Type::Int64);
+            let days_before = calculate(Arithmetic::Subtract, of_date(DateFunction::DayOfYear, calculate(Arithmetic::Add, monday, 3)), 1);
+            calculate(Arithmetic::Add, calculate(Arithmetic::Floor, days_before, 7), 1)
+        }
+        "hour" => of_day(HOUR, 24, value),
+        "minute" => of_day(MINUTE, 60, value),
+        "second" => of_day(SECOND, 60, value),
+        _ => return unsupported(format!("the `{name}` of a date")),
+    })
+}
+
+/// `date_trunc`: the start of the year, hour and so on. The result is always a timestamp, as in both other engines.
+pub fn start_of(name: &str, value: Expr) -> Result<Expr> {
+    if !matches!(value.ty, Type::Date | Type::Timestamp) {
+        return unsupported(format!("the start of the {name} of {}", value.ty));
+    }
+    let of_day = |unit: i64, value: Expr| from_units(with_constant(Arithmetic::Floor, timestamp(value), unit, Type::Int64), unit);
+    Ok(match &part_name(name)[..] {
+        "year" => timestamp(of_date(DateFunction::StartOfYear, date(value))),
+        "quarter" => timestamp(of_date(DateFunction::StartOfQuarter, date(value))),
+        "month" => timestamp(of_date(DateFunction::StartOfMonth, date(value))),
+        "week" => {
+            let date = date(value);
+            timestamp(calculation(Arithmetic::Subtract, date.clone(), days_after_monday(date), Type::Date))
+        }
+        "day" => timestamp(date(value)),
+        "hour" => of_day(HOUR, value),
+        "minute" => of_day(MINUTE, value),
+        "second" => of_day(SECOND, value),
+        "millisecond" => of_day(SECOND / 1000, value),
+        "microsecond" => timestamp(value),
+        _ => return unsupported(format!("`date_trunc` with `{name}`")),
+    })
+}
+
+/// A date or timestamp plus an interval. A date stays one, unless the interval has a time.
+pub fn moved(value: Expr, interval: Interval) -> Option<Expr> {
+    let value = if interval.micros == 0 { value } else { timestamp(value) };
+    let with_months = match interval.months {
+        0 => value,
+        _ => {
+            let moved = of_date(interval.add_months()?, date(value.clone()));
+            if value.ty == Type::Date { moved } else {
+                let time = with_constant(Arithmetic::Modulo, value, DAY, Type::Int64);
+                calculation(Arithmetic::Add, timestamp(moved), time, Type::Timestamp)
+            }
+        }
+    };
+    let ty = with_months.ty;
+    let more = if ty == Type::Date { interval.days } else { interval.days.checked_mul(DAY)?.checked_add(interval.micros)? };
+    Some(if more == 0 { with_months } else { with_constant(Arithmetic::Add, with_months, more, ty) })
 }
 
 /// The number divided by a power of 10. Rounds to the closest number, or to the one further away from 0 in the middle.
@@ -218,6 +352,8 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             }
         });
     }
+    let has_timestamp = [left.ty, right.ty].contains(&Type::Timestamp);
+    let [left, right] = [left, right].map(|side| if has_timestamp { timestamp(side) } else { side });
     match (constant(&left), constant(&right)) {
         (_, Some(number)) if is_number(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
         (Some(number), _) if is_number(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
@@ -226,7 +362,8 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(|side| rescaled(side, MAX_DIGITS, to));
             Ok(Expr::compare(op, left, right))
         }
-        (Some(_), None) if left.ty == right.ty => Ok(Expr::compare(op.swapped(), right, left)),
+        (None, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Date | Type::Timestamp) => Ok(compared(op, left, number as i128)),
+        (Some(_), None) if left.ty == right.ty => compare(op.swapped(), right, left),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
     }
@@ -243,37 +380,57 @@ pub fn against(op: Comparison, value: Expr, number: i128, digits_after: u8) -> R
         return unsupported(format!("comparing {} with a number", value.ty));
     }
     let (op, number) = to_scale(op, number, digits_after, scale(value.ty));
-    let (op, value, number) = without_constants(op, value, number);
-    let (op, number) = fit(op, number, value.ty);
-    let ty = value.ty;
-    Ok(Expr::compare(op, value, Expr::constant(number, ty)))
+    Ok(compared(op, value, number))
 }
 
-/// Compares a value of another type with a constant float, by finding out which of its numbers become a smaller float, and
-/// which ones the same. This way, only whole numbers are compared, which can also be done with statistics.
-fn against_float(op: Comparison, value: Expr, constant: i64, float: Type) -> Expr {
-    let (from, number) = (value.ty, value.ordered());
-    let order = |number: i64| {
-        let value = if from.is_float() { from_float_order(number, from.stored()) } else { number };
-        float_order(closest(value, from, float).expect("every number has a closest float"), float.stored())
-    };
-    let constant = float_order(constant, float.stored());
-    let (min, max) = Column::widest(from);
-    // The first number that's at least the constant, and the first larger one. They can be one more than the largest.
-    let first = |is_before: &dyn Fn(i64) -> bool| {
-        let (mut low, mut high) = (min as i128, max as i128 + 1);
-        while low < high {
-            let middle = (low + high).div_euclid(2);
-            if is_before(middle as i64) { low = middle + 1 } else { high = middle }
+/// Compares a value with the number that stands for a constant. As far as possible, whatever is calculated moves to the
+/// other side. Then the comparison is about a column, whose statistics can tell that no row passes.
+fn compared(op: Comparison, value: Expr, number: i128) -> Expr {
+    let (op, value, number) = without_constants(op, value, number);
+    if let Some((value, start, end)) = without_rounding(&value, number) {
+        return within(op, value, start, end);
+    }
+    let ((op, number), ty) = (fit(op, number, value.ty), value.ty);
+    Expr::compare(op, value, Expr::constant(number, ty))
+}
+
+/// If larger numbers of something else never make the value smaller: that, its first number for which the value is at least
+/// the constant, and the first one for which it's larger. For example, a year is 1995 from one day to another.
+///
+/// This also means that a comparison can't fail because a date is too large for a timestamp.
+fn without_rounding(value: &Expr, number: i128) -> Option<(Expr, i128, i128)> {
+    let limited = |number: i128| number.clamp(-HUGE, HUGE);
+    match &value.kind {
+        ExprKind::Arithmetic { op: Arithmetic::Floor, left, right } => {
+            let unit = constant(right)? as i128;
+            Some(((**left).clone(), limited(number.saturating_mul(unit)), limited((number + 1).saturating_mul(unit))))
         }
-        low
-    };
-    let (start, end) = (first(&|number| order(number) < constant), first(&|number| order(number) <= constant));
-    let against = |op, limit: i128| {
-        let (op, number, limit) = without_constants(op, number.clone(), limit);
-        let ((op, limit), ty) = (fit(op, limit, number.ty), number.ty);
-        Expr::compare(op, number, Expr::constant(limit, ty))
-    };
+        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if value.ty == Type::Timestamp => {
+            let unit = constant(right)? as i128;
+            Some(((**left).clone(), -(-number).div_euclid(unit), number.div_euclid(unit) + 1))
+        }
+        ExprKind::OfDate { function: function @ (DateFunction::Year | DateFunction::StartOfYear | DateFunction::StartOfQuarter | DateFunction::StartOfMonth), value } => {
+            let Bounds { min, max, .. } = Type::Date.limits();
+            let first = |is_before: &dyn Fn(i128) -> bool| first((min, max), &|date| is_before(function.apply(date) as i128));
+            Some(((**value).clone(), first(&|result| result < number), first(&|result| result <= number)))
+        }
+        _ => None,
+    }
+}
+
+/// The first number for which this isn't true. It's one more than the largest if there's none.
+fn first((min, max): (i64, i64), is_before: &dyn Fn(i64) -> bool) -> i128 {
+    let (mut low, mut high) = (min as i128, max as i128 + 1);
+    while low < high {
+        let middle = (low + high).div_euclid(2);
+        if is_before(middle as i64) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// A comparison with something that is the same for all numbers from `start` to just before `end`.
+fn within(op: Comparison, value: Expr, start: i128, end: i128) -> Expr {
+    let against = |op, limit: i128| compared(op, value.clone(), limit);
     match op {
         Comparison::Lt => against(Comparison::Lt, start),
         Comparison::Ge => against(Comparison::Ge, start),
@@ -285,6 +442,21 @@ fn against_float(op: Comparison, value: Expr, constant: i64, float: Type) -> Exp
         Comparison::Eq => against(Comparison::Ge, start).and(against(Comparison::Lt, end)),
         Comparison::Ne => against(Comparison::Lt, start).or(against(Comparison::Ge, end)),
     }
+}
+
+/// Compares a value of another type with a constant float, by finding out which of its numbers become a smaller float, and
+/// which ones the same. This way, only whole numbers are compared, which can also be done with statistics.
+fn against_float(op: Comparison, value: Expr, constant: i64, float: Type) -> Expr {
+    let (from, number) = (value.ty, value.ordered());
+    let order = |number: i64| {
+        let value = if from.is_float() { from_float_order(number, from.stored()) } else { number };
+        float_order(closest(value, from, float).expect("every number has a closest float"), float.stored())
+    };
+    let constant = float_order(constant, float.stored());
+    let all = Column::widest(from);
+    // The first number that's at least the constant, and the first larger one.
+    let (start, end) = (first(all, &|number| order(number) < constant), first(all, &|number| order(number) <= constant));
+    within(op, number, start, end)
 }
 
 /// A constant. Infinity if it's too large.

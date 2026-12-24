@@ -93,11 +93,6 @@ impl<'a> Texts<'a> {
         Ok(())
     }
 
-    /// The memory, and the room that it takes in the limit of the query.
-    pub fn into_parts(mut self) -> (Vec<Vec<u8>>, Vec<Reservation<'a>>) {
-        (std::mem::take(&mut self.chunks), std::mem::take(&mut self.reservations))
-    }
-
     /// The memory, for as long as someone uses the strings.
     pub fn into_chunks(mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.chunks)

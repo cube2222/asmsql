@@ -11,7 +11,8 @@ use crate::{
     schedule::Stop,
     sink::{BATCH, NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, ColumnSource, ColumnType, ROWS_PER_STEP, Scan, Stage};
+use compiler::{ColumnBatch, ColumnSource, ColumnType, LastStage, ROWS_PER_STEP, Stage};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// What all threads share.
 pub struct Copies<'a> {
@@ -20,6 +21,9 @@ pub struct Copies<'a> {
     /// Where each column of the query comes from.
     sources: Vec<Source>,
     types: Vec<ColumnType>,
+    /// How many rows there were so far, if there mustn't be more than some number.
+    most_rows: Option<usize>,
+    count: AtomicUsize,
     /// Results of functions of text, for all rows of a table.
     _results: Vec<(Vec<u8>, WorkBuffers)>,
     _reservations: Vec<Reservation<'a>>,
@@ -52,8 +56,9 @@ enum Source {
 }
 
 impl<'a> Copies<'a> {
-    /// `functions` are those of the query after the joins, and `sources` say where its columns come from.
-    pub fn new(scan: &Scan, last: &Stage, sources: &[ColumnSource], functions: &TextKernels, stored: &'a Stored, memory: &'a QueryMemory) -> Result<Self> {
+    /// `functions` are those of the query after the joins.
+    pub fn new(plan: &LastStage, last: &Stage, functions: &TextKernels, stored: &'a Stored, memory: &'a QueryMemory) -> Result<Self> {
+        let LastStage { scan, sources, most_rows, .. } = plan;
         // The tables that are looked up by those that have a branch.
         let mut next: Vec<(usize, First)> = last.lookups.iter().enumerate().map(|(i, table)| (*table, First::Scan(scan.columns.len() + i))).collect();
         next.retain(|(table, _)| find(stored, *table).is_needed());
@@ -99,7 +104,7 @@ impl<'a> Copies<'a> {
             });
         }
         let types = functions.columns.iter().map(|column| column.ty).collect();
-        Ok(Copies { branches, sources: all, types, _results: results, _reservations: reservations })
+        Ok(Copies { branches, sources: all, types, most_rows: *most_rows, count: AtomicUsize::new(0), _results: results, _reservations: reservations })
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -220,6 +225,11 @@ impl<'a, S: Sink> Worker<'a, S> {
     fn pass_on(&mut self, source: &mut dyn Columns) -> Result<()> {
         let Worker { shared, batch, steps, picked, positions, inner, .. } = self;
         let rows = steps.last().expect("there's always one");
+        if let Some(most) = shared.most_rows
+            && shared.count.fetch_add(rows.count, Relaxed) + rows.count > most
+        {
+            return Err(compiler::Error::Unsupported(format!("this query if there are more than {most} rows after joining")).into());
+        }
         let mut joined = JoinedBatch { shared, batch, source, rows, picked, positions };
         unsafe { inner.batch(&mut joined, rows.count) }
     }

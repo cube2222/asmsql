@@ -444,17 +444,33 @@ fn copies_count_for_sums() {
     }
 }
 
+/// If one key has many matches, there could be more rows than what sums in groups can have. That only matters if there are.
+#[test]
+fn far_fewer_rows_than_possible() {
+    const ROWS: i64 = 100_000;
+    let column = |value: fn(i64) -> i64| MemoryColumn::int64(&(0..ROWS).map(value).collect::<Vec<_>>());
+    let tables = [("a", vec![("k", column(|i| i)), ("v", column(|i| i << 28))]), ("b", vec![("k", column(|i| i.max(ROWS / 2)))])];
+    let rows = run(&tables, "SELECT k, sum(v), count(*) FROM a JOIN b USING (k) GROUP BY k HAVING count(*) > 1").unwrap();
+    let count = (ROWS / 2 + 1) as i128;
+    assert_eq!(rows, [[Some(ROWS as i128 / 2), Some(count * (ROWS as i128 / 2 << 28)), Some(count)]]);
+}
+
 /// More rows than 32 bits can count, all of them from one morsel.
 #[test]
 fn billions_of_rows() {
     const ROWS: usize = 66_000;
     let column = |value| MemoryColumn::int32(&[value; ROWS]);
     let mut engine = Engine::new(Options { threads: 4, ..Default::default() });
-    engine.add("a", MemoryTable::new(vec![("k".into(), column(1)), ("v".into(), column(2_000_000_000))]));
+    // The sum of the last one, or already of its low halves, doesn't fit in 64 bits.
+    let large = (1i64 << 40) - 1;
+    let columns = vec![("k".into(), column(1)), ("v".into(), column(2_000_000_000)), ("w".into(), MemoryColumn::int64(&vec![large; ROWS]))];
+    engine.add("a", MemoryTable::new(columns));
     engine.add("b", MemoryTable::new(vec![("k".into(), column(1))]));
     let count = (ROWS * ROWS) as i128;
     let result = engine.query("SELECT count(*), sum(v) FROM a JOIN b USING (k)").unwrap();
     assert_eq!(rows(&result), [[Some(count), Some(count * 2_000_000_000)]]);
+    let average = engine.query("SELECT avg(w) FROM a JOIN b USING (k)").unwrap();
+    assert_eq!(average.rows.iter().next().unwrap().next().unwrap(), Some(runtime::Value::Float64(large as f64)));
 }
 
 /// Whatever can fail is only calculated for rows that have a match everywhere.
@@ -545,11 +561,12 @@ fn data() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap()
 }
 
-/// Runs queries with every table as the last one and in some random orders, or only in the usual one.
+/// Runs queries with every table as the last one, or only in the usual order. A random one can leave out keys, and then have billions of
+/// rows.
 fn compare_real(queries: &[(String, String)], in_all_orders: bool) {
     let sql: Vec<String> = queries.iter().map(|(_, sql)| sql.clone()).collect();
     let expected = expected("", &sql);
-    let engines: Vec<(String, Engine)> = joining_engines(1).into_iter().filter(|(name, _)| if in_all_orders { !name.starts_with("bad") } else { name == "default" }).collect();
+    let engines: Vec<(String, Engine)> = joining_engines(1).into_iter().filter(|(name, _)| name == "default" || in_all_orders && name.starts_with("table")).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..2 {

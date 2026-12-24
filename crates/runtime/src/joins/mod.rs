@@ -125,9 +125,9 @@ struct JoinedTables<'a, 'm> {
 
 impl Input for JoinedTables<'_, '_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        let LastStage { scan, pipelines, sources } = self.last;
+        let LastStage { scan, pipelines, .. } = self.last;
         let functions = TextKernels::new(&pipelines.scan.columns);
-        let copies = Copies::new(scan, self.stage, sources, &functions, self.stored, self.memory)?;
+        let copies = Copies::new(self.last, self.stage, &functions, self.stored, self.memory)?;
         let filters = Filters::with_lookups(scan, lookups(scan, self.stored), copies.reads(), self.engine.filtering_for_lookups());
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));
         Ok(self.engine.scan(self.table, scan, stop, start)?.into_iter().map(|worker| worker.inner).collect())

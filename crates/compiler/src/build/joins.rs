@@ -2,7 +2,7 @@
 
 use super::{Table, filter::narrow, numbers, steps::Steps};
 use crate::{
-    Bounds, Column, Comparison, Expr, Finished, Input, Joins, KeyRows, Lookup, Pipeline, PipelineColumn, Pipelines, Result, Scan, Schema, Stage, Step, Type,
+    Bounds, Column, Comparison, Error, Expr, Finished, Input, Joins, KeyRows, Lookup, Pipeline, PipelineColumn, Pipelines, Result, Scan, Schema, Stage, Step, Type,
 };
 use std::collections::BTreeSet;
 
@@ -24,6 +24,8 @@ pub struct LastStage {
     pub pipelines: Pipelines,
     /// Where each column of that scan comes from.
     pub sources: Vec<ColumnSource>,
+    /// If set, the pipelines are only right for this many rows. With more, the query has to fail.
+    pub most_rows: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +41,9 @@ pub enum ColumnSource {
 /// The largest number of rows that can matter. With more, the bounds of sums would need more than 128 bits, and nobody could wait
 /// for the result anyway.
 const MOST_ROWS: usize = 1 << 60;
+
+/// Some queries only work with up to this many rows, see `Stored::grouped`.
+const FEW_ROWS: usize = u32::MAX as usize;
 
 impl Joins {
     /// The pipelines for a stage that isn't the last one.
@@ -59,8 +64,16 @@ impl Joins {
     pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32) -> Result<LastStage> {
         let first = self.tables[stage.table].first;
         let mut table = self.scan_with_lookups(stage, finished, vec![]);
-        let schema = self.joined_schema(stage, finished, &table);
-        let pipelines = Pipelines::new(&self.plan_over(schema, self.left_out(stage, finished)), hash_mask)?;
+        let build = |most_rows: usize| {
+            let schema = self.joined_schema(stage, finished, &table, most_rows);
+            Pipelines::new(&self.plan_over(schema, self.left_out(stage, finished)), hash_mask)
+        };
+        let possible = self.most_rows(stage, finished);
+        let (pipelines, most_rows) = match build(possible) {
+            // If a single key has many matches, there are usually far fewer rows than what's possible.
+            Err(Error::Unsupported(_)) if possible > FEW_ROWS => (build(FEW_ROWS)?, Some(FEW_ROWS)),
+            pipelines => (pipelines?, None),
+        };
         let columns = &pipelines.scan.columns;
         let source = |position: usize| {
             let PipelineColumn { number, comparison, .. } = columns[position];
@@ -76,7 +89,7 @@ impl Joins {
         let best_first = pipelines.scan.best_first.clone().filter(|(key, _)| self.owner(key.column) == stage.table);
         let best_first = best_first.map(|(key, needed)| (crate::FirstKey { column: key.column - first, ..key }, needed));
         let scan = Scan { can_end_early: pipelines.scan.can_end_early, best_first, ..table.scan() };
-        Ok(LastStage { scan, pipelines, sources })
+        Ok(LastStage { scan, pipelines, sources, most_rows })
     }
 
     /// Starts with the filters of a stage. Its rows also have to pass some more conditions, which can't fail.
@@ -144,7 +157,7 @@ impl Joins {
     }
 
     /// The columns of all tables, with what's known about them in rows that have a match everywhere.
-    fn joined_schema(&self, last: &Stage, finished: &[Finished], table: &Table) -> Schema {
+    fn joined_schema(&self, last: &Stage, finished: &[Finished], table: &Table, most_rows: usize) -> Schema {
         let mut schema = self.schema();
         let mut set = |table: usize, number: usize, Bounds { min, max, nullable }: Bounds| {
             let column = &mut schema.columns[self.tables[table].first + number];
@@ -154,7 +167,6 @@ impl Joins {
         for other in finished {
             other.columns.iter().for_each(|(number, bounds)| set(other.stage.table, *number, *bounds));
         }
-        let most_rows = self.most_rows(last, finished);
         Schema { most_rows, estimated_rows: self.tables[last.table].schema.estimated_rows.min(most_rows), ..schema }
     }
 }

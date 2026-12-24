@@ -32,7 +32,7 @@ const RUNS: usize = 9;
 const WARMUP: f64 = 0.1;
 
 /// The queries that run by default.
-const QUICK: [&str; 18] = [
+const QUICK: [&str; 20] = [
     "ints, plain, 2 aggregates",
     "ints, delta, 5 aggregates",
     "skewed, duckdb_v1",
@@ -51,11 +51,13 @@ const QUICK: [&str; 18] = [
     "expressions, tpch q6, duckdb",
     "json, a field after a long text",
     "csv, 6th of 16 columns",
+    "joins, tpch q9",
+    "joins, large table",
 ];
 
 struct Query {
     name: String,
-    /// With `{}` in place of the table.
+    /// With `{}` in place of the table, or `{name}` if there are several.
     sql: String,
     source: Source,
 }
@@ -66,6 +68,26 @@ enum Source {
     /// from TPC-H.
     Memory(&'static str),
     Files(PathBuf),
+    /// Several Parquet files in the same folder.
+    Folder(PathBuf),
+}
+
+impl Query {
+    /// The query over files, which is the same for all engines.
+    fn over_files(&self) -> String {
+        match &self.source {
+            Source::Memory(table) => self.sql.replace("{}", table),
+            Source::Files(path) => self.sql.replace("{}", &format!("'{}'", path.display())),
+            Source::Folder(folder) => {
+                let mut parts = self.sql.split('{');
+                let start = parts.next().expect("there's always one").to_string();
+                parts.fold(start, |sql, part| {
+                    let (table, rest) = part.split_once('}').expect("every name ends");
+                    format!("{sql}'{}'{rest}", folder.join(format!("{table}.parquet")).display())
+                })
+            }
+        }
+    }
 }
 
 fn data() -> PathBuf {
@@ -198,6 +220,70 @@ fn events() -> PathBuf {
     output
 }
 
+/// Tables to join, by their name and number of rows. The rows of `large` have random keys, of which `rare` hardly ever has a match, and
+/// those of `wide` keys are far apart. In `medium`, `few` has 16 rows for each number.
+const JOINED: [(&str, usize, &str); 3] = [
+    (
+        "large",
+        10_000_000,
+        "(hash(i) % 1000)::INTEGER AS small_id, (hash(i, 1) % 1000000)::INTEGER AS medium_id, (hash(i, 2) % 100000000)::BIGINT AS rare, \
+         (hash(hash(i, 1) % 1000000) >> 1)::BIGINT AS wide, (hash(i, 3) % 62500)::INTEGER AS few, 'customer number ' || hash(i, 1) % 1000000 AS name, \
+         (hash(i, 4) % 1000)::INTEGER AS v, (hash(i, 5) % 1000000)::INTEGER AS a",
+    ),
+    (
+        "medium",
+        1_000_000,
+        "(i * 7919 % 1000000)::INTEGER AS id, (hash(i * 7919 % 1000000) >> 1)::BIGINT AS wide, (i // 16)::INTEGER AS few, \
+         'customer number ' || i * 7919 % 1000000 AS name, (hash(i, 6) % 1000)::INTEGER AS w",
+    ),
+    ("small", 1000, "i::INTEGER AS id, 'group ' || i % 20 AS name, (i % 100)::INTEGER AS w"),
+];
+
+/// Writes these tables to files, unless they exist.
+fn joined() -> PathBuf {
+    let folder = data().join("bench/joins");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, rows, columns) in JOINED {
+        let output = folder.join(format!("{name}.parquet"));
+        if !output.exists() {
+            duckdb(None, &format!("COPY (SELECT {columns} FROM range({rows}) t(i)) TO '{}' (FORMAT parquet, PARQUET_VERSION v2);\n", output.display()));
+        }
+    }
+    folder
+}
+
+/// Some of TPC-H's joins, and synthetic ones: small and large tables, and few or many matches.
+fn join_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, folder: PathBuf| queries.push(Query { name: format!("joins, {name}"), sql: sql.into(), source: Source::Folder(folder) });
+    for (name, sql) in [
+        ("tpch q3", include_str!("tpch/q03.sql")),
+        ("tpch q5", include_str!("tpch/q05.sql")),
+        ("tpch q7", include_str!("tpch/q07.sql")),
+        ("tpch q8", include_str!("tpch/q08.sql")),
+        ("tpch q9", include_str!("tpch/q09.sql")),
+        ("tpch q10", include_str!("tpch/q10.sql")),
+        ("tpch q12", include_str!("tpch/q12.sql")),
+        ("tpch q14", include_str!("tpch/q14.sql")),
+        ("tpch q19", include_str!("tpch/q19.sql")),
+    ] {
+        // Everything has to be on a single line, because all engines get many of them at once.
+        add(name, &sql.split_whitespace().collect::<Vec<_>>().join(" "), data().join("tpch/tables"));
+    }
+    for (name, sql) in [
+        ("small table", "SELECT sum(v * w), count(*) FROM {large} l JOIN {small} s ON l.small_id = s.id"),
+        ("small table, 5% match", "SELECT sum(v), count(*) FROM {large} l JOIN {small} s ON l.small_id = s.id WHERE s.name = 'group 7'"),
+        ("large table", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON l.medium_id = m.id"),
+        ("large table, 1% match", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON l.rare = m.id"),
+        ("large table, wide keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON l.wide = m.wide"),
+        ("large table, text keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON l.name = m.name"),
+        ("16 matches", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON l.few = m.few WHERE l.a < 100000"),
+        ("three tables, group", "SELECT s.name, sum(v), max(m.w) FROM {large} l JOIN {medium} m ON l.medium_id = m.id JOIN {small} s ON l.small_id = s.id GROUP BY s.name"),
+        ("rows", "SELECT m.name, l.v FROM {large} l JOIN {medium} m ON l.medium_id = m.id WHERE l.a < 10000"),
+    ] {
+        add(name, sql, joined());
+    }
+}
+
 fn queries() -> Vec<Query> {
     let query = |name: String, sql: &str, source| Query { name, sql: sql.into(), source };
     let filter = "SELECT sum(v), count(*) FROM {} WHERE a < 500000";
@@ -249,6 +335,7 @@ fn queries() -> Vec<Query> {
     function_queries(&mut queries);
     clickbench_queries(&mut queries);
     line_queries(&mut queries);
+    join_queries(&mut queries);
     queries
 }
 
@@ -647,34 +734,34 @@ fn create_lineitem() -> String {
 }
 
 fn time_duckdb(query: &Query, warmups: usize) -> Times {
-    let (database, table, setup) = match &query.source {
-        Source::Memory("lineitem") => (None, "lineitem".to_string(), create_lineitem()),
-        Source::Memory("floats") => (None, "floats".to_string(), format!("CREATE TABLE floats AS SELECT * FROM '{}';\n", floats("duckdb_v1").display())),
-        Source::Memory(table) => (Some(data().join("ints.db")), table.to_string(), String::new()),
-        Source::Files(path) => (None, format!("'{}'", path.display()), String::new()),
+    let (database, setup) = match &query.source {
+        Source::Memory("lineitem") => (None, create_lineitem()),
+        Source::Memory("floats") => (None, format!("CREATE TABLE floats AS SELECT * FROM '{}';\n", floats("duckdb_v1").display())),
+        Source::Memory(_) => (Some(data().join("ints.db")), String::new()),
+        Source::Files(_) | Source::Folder(_) => (None, String::new()),
     };
-    let sql = query.sql.replace("{}", &table);
+    let sql = query.over_files();
     let mut script = format!("SET enable_progress_bar = false;\nSET binary_as_string = true;\n.mode trash\n{setup}.timer on\n");
     script += &format!("{sql};\n").repeat(warmups + RUNS);
     Times::new(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
 }
 
 fn time_datafusion(query: &Query, warmups: usize) -> Times {
-    let (setup, table) = match &query.source {
-        Source::Memory("lineitem") => (create_lineitem(), "lineitem".to_string()),
+    let setup = match &query.source {
+        Source::Memory("lineitem") => create_lineitem(),
         Source::Memory(table) => {
             let file = match *table {
                 "ints" => "ints_plain",
                 "floats" => "bench/floats_duckdb_v1",
                 _ => "keys",
             };
-            (format!("CREATE TABLE {table} AS SELECT * FROM '{}/{file}.parquet';\n", data().display()), table.to_string())
+            format!("CREATE TABLE {table} AS SELECT * FROM '{}/{file}.parquet';\n", data().display())
         }
-        Source::Files(path) => (String::new(), format!("'{}'", path.display())),
+        Source::Files(_) | Source::Folder(_) => String::new(),
     };
     // It has no `//`, but its `/` does the same for whole numbers. Some functions have other names.
-    let sql = query.sql.replace(" // ", " / ").replace("regexp_matches(", "regexp_like(").replace("make_timestamp(", "to_timestamp_micros(");
-    let queries = format!("{};\n", sql.replace("{}", &table)).repeat(warmups + RUNS);
+    let sql = query.over_files().replace(" // ", " / ").replace("regexp_matches(", "regexp_like(").replace("make_timestamp(", "to_timestamp_micros(");
+    let queries = format!("{sql};\n").repeat(warmups + RUNS);
     let setup = format!("SET datafusion.execution.parquet.binary_as_string = true;\n{setup}");
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
     // It leaves its history in the current directory. This format only prints how many rows there are.
@@ -706,11 +793,7 @@ fn time_octosql(query: &Query) -> Option<f64> {
 
 /// Also returns how many runs were for warming up.
 fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
-    let table = match &query.source {
-        Source::Memory(table) => table.to_string(),
-        Source::Files(path) => format!("'{}'", path.display()),
-    };
-    let sql = query.sql.replace("{}", &table);
+    let sql = query.over_files();
     let run = || {
         let start = Instant::now();
         std::hint::black_box(engine.query(&sql).unwrap());
@@ -724,8 +807,10 @@ fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
 
 /// How many kernels a query needs in a new process, and how long it takes to generate them.
 fn compiling(query: &Query) -> String {
-    let Source::Files(path) = &query.source else { return "-".into() };
-    let sql = query.sql.replace("{}", &format!("'{}'", path.display()));
+    if let Source::Memory(_) = &query.source {
+        return "-".into();
+    }
+    let sql = query.over_files();
     let output = Command::new(env!("CARGO_BIN_EXE_sqlasm")).args(["--timing", &sql]).output().unwrap();
     let text = String::from_utf8(output.stderr).unwrap();
     // "Generated 3 kernels in 120.5µs, added up over all threads."
@@ -829,8 +914,14 @@ fn main() {
     println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
     let mut last = None;
     for query in &queries {
-        if let Source::Files(path) = &query.source && last.replace(path) != Some(path) && cfg!(target_os = "linux") {
-            read_again(path);
+        let files = match &query.source {
+            Source::Memory(_) => None,
+            Source::Files(path) => Some(path.clone()),
+            Source::Folder(folder) => Some(folder.join("*.parquet")),
+        };
+        if let Some(files) = files && last.as_ref() != Some(&files) && cfg!(target_os = "linux") {
+            read_again(&files);
+            last = Some(files);
         }
         let pause = || std::thread::sleep(Duration::from_millis(300));
         pause();

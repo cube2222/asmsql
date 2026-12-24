@@ -8,6 +8,7 @@ use crate::{
     Error, Result, Type,
     limit::{QueryMemory, Reservation},
     schedule::Cancel,
+    text::Texts,
 };
 use compiler::{Bounds, Column, ColumnBatch, ColumnType, KeyRows, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
 use std::{arch::asm, ptr::null};
@@ -30,9 +31,13 @@ pub struct StoredTable<'a> {
     texts: Vec<usize>,
     /// Where the rows with the same key end, by the first one of them. Empty if all keys are different.
     ends: Vec<u32>,
-    _strings: Vec<Vec<u8>>,
+    /// What keys and columns have the addresses of.
+    _texts: Vec<Texts<'a>>,
     _reservations: Vec<Reservation<'a>>,
 }
+
+// Nothing adds texts anymore, and only that uses pointers.
+unsafe impl Sync for StoredTable<'_> {}
 
 /// The values of a column in all rows.
 pub struct StoredColumn {
@@ -65,6 +70,9 @@ fn mix(hash: u64, number: u64) -> u64 {
 /// # Safety
 /// The strings of the key have to be there.
 unsafe fn hash(key: &[i64], texts: &[usize]) -> u64 {
+    if texts.is_empty() {
+        return mix(key.iter().fold(SEED, |hash, number| mix(hash, *number as u64)), SEED);
+    }
     let mut hash = key.iter().enumerate().fold(SEED, |hash, (at, number)| {
         // The second number of a long string is an address.
         let is_address = at > 0 && texts.contains(&(at - 1)) && text_at(key, at - 1).has_address();
@@ -135,7 +143,7 @@ impl<'a> StoredTable<'a> {
             width: key.width,
             texts: key.texts.clone(),
             ends: vec![],
-            _strings: vec![],
+            _texts: vec![],
             _reservations: vec![],
         };
         let places = table.add_keys(memory, &mut reservations, cancel)?;
@@ -151,11 +159,7 @@ impl<'a> StoredTable<'a> {
                 Kept::Match(other) => table.matches.push((other, values)),
             }
         }
-        table._strings = parts.into_iter().flat_map(|part| {
-            let (chunks, more) = part.texts.into_parts();
-            reservations.extend(more);
-            chunks
-        }).collect();
+        table._texts = parts.into_iter().map(|part| part.texts).collect();
         table._reservations = reservations;
         Ok(table)
     }
@@ -191,7 +195,7 @@ impl<'a> StoredTable<'a> {
                 if slot >> 32 == tag(*hash) >> 32 && unsafe { is_same(self.key(row), self.key(firsts[number] as usize), &self.texts) } {
                     break number;
                 }
-                at = (at + 1) % self.slots.len();
+                at = (at + 1) & (self.slots.len() - 1);
             };
             counts[number] += 1;
             of.push(number as u32);
@@ -253,7 +257,7 @@ impl<'a> StoredTable<'a> {
                     found(number, slot as u32);
                     break;
                 }
-                at = (at + 1) % self.slots.len();
+                at = (at + 1) & (self.slots.len() - 1);
             }
         }
     }

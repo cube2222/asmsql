@@ -1,0 +1,211 @@
+# Joins: detailed plan
+
+For [step 3](../current_status.md#3-joins). Kuba asked for this plan on 2026-12-24, and pointed out that the order of joins and the strategy can change performance a lot. So these two get most of the space.
+
+**Status: a proposal from Claude.** Kuba hasn't agreed to it yet, and there are [choices](#choices-for-kuba) to make at the end.
+
+**All measurements here are rough.** They're from a Graviton5 with 4 cores, while two agents were working on it. The code is in `local/experiments/joins`, which isn't checked in.
+
+## In short
+
+- **One table comes last, and is never stored.** All others become tables to look up keys in. The last one should be the largest that's left *after* filtering. In this design, choosing it is most of what's otherwise called the join order.
+- **All lookups come before any row is copied.** So rows that have no match somewhere are gone before they cause work.
+- **Decisions wait for real numbers.** Our code is generated while a query runs, so we can first read the small tables, and then decide with what we know about them.
+- **Whole numbers that are close together don't need hashing,** only a bitmap that can count. Everything else gets a hash table, with a filter in front of it that switches itself off if it doesn't help.
+
+## What matters most
+
+### The order
+
+Five TPC-H queries in DuckDB 2.0.1 over Parquet files, in ms. Each random order is a chain that reads one table and looks up the others one after the other. The best, median and worst of up to 6 orders, stopped after 1,500 ms:
+
+| | DuckDB's own order | Random orders | Random, but `lineitem` comes last |
+|---|---|---|---|
+| Q3 | 39 | 50 / 60 / 68 | 49 |
+| Q5 | 39 | 425 / over 1,500 / over 1,500 | 50 / 51 / over 1,500 |
+| Q8 | 127 | 194 / 392 / 703 | 80 / 97 / 121 |
+| Q9 | 175 | 218 / 365 / 848 | 144 / 163 / 173 |
+| Q10 | 72 | 77 / 90 / 102 | 71 |
+
+- **A bad order can take at least 38 times as long.**
+- **Not storing the largest table avoids nearly all bad orders.** After that, the rest of the order matters much less.
+- **The exception in Q5 is a trap.** If customers are joined with suppliers from the same country, that makes about 60M rows, which later joins remove again.
+- **DuckDB passes filters from finished tables to the scan,** and these orders had them. They don't help against that trap.
+
+**The largest table before filtering is often the wrong one.** Rows in TPC-H at scale factor 1:
+
+| | `lineitem` | Left | The other large table | Left |
+|---|---|---|---|---|
+| Q8 | 6.0M | 44,000 | `orders`, 1.5M | 91,000 |
+| Q9 | 6.0M | 319,000 | `orders`, 1.5M | 1.5M |
+| Q12 | 6.0M | 31,000 | `orders`, 1.5M | 1.5M |
+| Q14 | 6.0M | 76,000 | `part`, 200,000 | 200,000 |
+
+In Q8 and Q9, `lineitem` only gets this small by looking up `part` first. So its size depends on the other tables, and not only on its own filter.
+
+### The strategy
+
+Looking up random keys in a hash table, with 64-bit keys and values. In ns per row and thread, with 4 threads:
+
+| | Umbra's hash table | Ours | Ours, with a filter in front |
+|---|---|---|---|
+| 1M rows, 1% of the keys match | 5.2 | 8.2 | 2.1 |
+| 1M rows, 50% match | 8.8 | 8.3 | 7.2 |
+| 1M rows, 100% match | 12.4 | 8.1 | 11.0 |
+| 8M rows, 1% match | 10.3 | 16.1 | 5.2 |
+| 8M rows, 50% match | 16.3 | 16.5 | 12.8 |
+| 8M rows, 100% match | 22.3 | 16.5 | 20.8 |
+
+- **The filter pays off if at most about half of the keys match,** and is extra work if nearly all do.
+- **[Umbra's table](https://db.in.tum.de/~birler/papers/hashtable.pdf) has a small filter in each slot.** It loses when most keys match, probably because the number of rows to compare varies, which the CPU can't predict. With several rows per key, it was up to 30% faster than ours.
+- **Splitting both sides into partitions first** was never the fastest, with 7.8 to 27.5 ns. (That includes building the tables.)
+- **Storing a row takes 10 to 50 ns** on one thread. So it's several times as expensive as looking one up.
+
+**Keys are often whole numbers that are close together.** In TPC-H, a table's key spans at most 4 times as many numbers as it has rows. After a filter, there are larger gaps: Q3 keeps 147,000 orders, whose keys are about 40 apart. The same measurement for 1M rows, if all keys match:
+
+| Numbers per row | Bitmap that counts | Array with a place for each number | Hash table |
+|---|---|---|---|
+| 2 | 4.8 ns, 0.5 MB | 7.4 ns, 8 MB | 8.0 ns, 16 MB |
+| 8 | 6.5 ns, 2 MB | 8.6 ns, 33 MB | 8.1 ns, 16 MB |
+| 40 | 7.5 ns, 10 MB | 11.4 ns, 165 MB | 8.0 ns, 16 MB |
+| 200 | 11.2 ns, 50 MB | 14.2 ns, 825 MB | 8.5 ns, 16 MB |
+
+- **The bitmap has a bit for each number that exists,** and next to every 64 of them, how many came before. If the rows are in the order of their keys, that's all it takes to find one.
+- **It's the best choice up to about 40 numbers per row,** and it's its own filter for keys without a match. If only a few percent match, a filter in front of the hash table is already faster at 40, with 2.6 instead of 4.3 ns.
+
+Two mistakes on the way are worth remembering. Two CRCs of the same kind with different seeds only differ by a constant, so they don't make a better hash together. And prefetching addresses that don't exist made keys without a match 8 times slower.
+
+### What others found
+
+- **Join orders matter much less if every table is filtered by the others first.** With Bloom filters passed back and forth between all tables, the worst random order took at most 1.6 times as long as the best, for joins without cycles. ([Zhao et al. 2025](https://arxiv.org/abs/2502.15181))
+- **But these filters cost something as well.** With that approach, at least 28% of the queries in a large benchmark got more than 10% slower. Giving up on filters that don't help brought that down to 2%. ([Qiao et al. 2026](https://www.vldb.org/pvldb/vol19/p1278-qiao.pdf)) DuckDB 2.0 has the same problem: a filter that removes nothing made a join [40% slower](https://github.com/duckdb/duckdb/issues/30013).
+- **A join is two steps: looking up the first match, and copying the others.** If all lookups come first, joins without cycles never make rows that are thrown away later. ([Birler et al. 2024](https://db.in.tum.de/~birler/papers/diamond.pdf))
+- **Estimates are usually far off,** and matter more than how exactly costs are calculated. A formula that only counts rows was nearly as good as a tuned one. ([Leis et al. 2015](https://www.vldb.org/pvldb/vol9/p204-leis.pdf))
+- **Partitioned joins aren't worth it.** In Umbra, they were clearly faster for only one of TPC-H's 59 joins. ([Bandle et al. 2021](https://db.in.tum.de/~bandle/papers/bandle-partitionVsNonPartition.pdf))
+- **DuckDB and DataFusion use arrays for keys that are close together.** DuckDB does if the keys span at most 1M numbers ([source](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/operator/join/perfect_hash_join_executor.cpp)), and DataFusion if at least 15% of the numbers in between exist, or if they span fewer than 1,024 (its settings).
+
+## How a query with joins runs
+
+Joins connect tables. Once we choose the last one, all others hang below it. For Q8, with `lineitem` as the last one:
+
+```
+region → nation → customer → orders → lineitem ← part
+                                          ↑
+                              nation → supplier
+```
+
+Every arrow is a table to look up keys in. They are built from the outside in:
+
+1. **Read a table, and keep the rows that pass its own filter** and have a match in every table that points to it. `orders` has 457,000 rows from the right two years, and 91,000 of them are from American customers.
+2. **Store these rows,** with only the columns that are needed later.
+3. **Do the same for the next table,** until only the last one is left. Tables that don't depend on each other are read at the same time.
+4. **Read the last table in the same way,** but instead of storing its rows, pass them on to the rest of the query.
+
+**So a row of the last table that has a match in each table next to it is certainly part of the result.** Everything further out was already checked while building. That's the same guarantee as in the first paper above, but without passing filters back and forth, because the last table is only read once. It holds for inner joins without cycles.
+
+If a table turns out to be empty, the query can stop right there.
+
+### Which table comes last
+
+**With 8 tables, there are only 8 candidates,** and not thousands of orders. For each one, we estimate how many rows are stored and looked up in total. Storing a row counts several times as much. The cheapest one wins.
+
+**The numbers come from three places,** from cheap to exact:
+
+1. **Footers:** how many rows there are, after skipping row groups.
+2. **A sample of each large table:** a few thousand rows from several places. The filters really run on it, so conditions that depend on each other aren't a problem. The sample is only taken if it could change the choice, because it means decompressing a page of each column.
+3. **Tables that are finished.** Their size is known exactly. And the keys in the sample can be looked up in them, which says how many rows will match. Papers do the [same with indexes](https://www.cidrdb.org/cidr2017/papers/p9-leis-cidr17.pdf).
+
+**The choice is made again whenever a table is finished,** until the first large one has to be read. Small tables come first, so by then we know most of what matters. In Q9, for example, we'd know that `part` leaves about 5% of `lineitem`, and that `orders` should come last.
+
+**Why a rough estimate is enough** (our reasoning, not measured): if two tables are about equally large, both choices are fine. A mistake is only expensive if one is much larger, and that's easy to see in a sample.
+
+### Many matches, and cycles
+
+- **All lookups come first, and then the copies.** If a row has several matches in several tables, those with the fewest matches are copied first.
+- **Tables should hang on keys that are unique, or nearly.** That avoids the trap in Q5, where customers and suppliers only share a country. Whether a key is unique is often visible in the footer, if there are about as many numbers as rows. Otherwise, the sample shows how often keys repeat.
+- **Outer joins limit the choice,** because rows without a match have to stay. A table whose rows are all kept can't be filtered by the other one.
+- **If joins form a cycle,** one condition doesn't fit into this picture. It becomes a filter as soon as both of its columns are there. In Q5, that's the condition that customer and supplier are from the same country.
+
+### What can still go wrong
+
+- **Two large tables that hardly filter each other.** One of them has to be stored. That's the same for every engine.
+- **A large table is stored although the last one only needs a few of its rows.** The example is `orders` in Q9, if `lineitem` came last. Choosing by what's left avoids that in TPC-H, but not always. A filter in the other direction would help, and is a [loose idea](#loose-ideas).
+- **Cycles where every key repeats often,** such as finding triangles in a graph. That needs other algorithms.
+
+## The tables
+
+**Building** works like [`GROUP BY`](20261223-grouping-results.md): each thread sends its rows to partitions, by the first bits of their hash or of the number itself, and each partition is then finished by one thread, without locks. Rows are stored like groups, so much of the code that moves them exists already.
+
+**Which kind it becomes is decided once all rows are there.** By then, we know their number, the smallest and largest key, and whether keys repeat:
+
+| | When | What it is |
+|---|---|---|
+| **Bitmap** | One whole number or date as the key, with at most about 40 numbers per row | A bit for each number, and counts. Rows are in the order of their keys. If keys repeat, another list says where the rows of each key start |
+| **Hash table** | Everything else | 8 bytes for each different key: a part of its hash, and where its rows are. Rows with the same key are next to each other |
+
+**Looking up** goes in rounds over a batch, without branches that the CPU can't predict: hash all keys and prefetch, compare, and only those that landed on another key go on to the next round. So it takes about the same time for any share of matches.
+
+**The filter in front** of a hash table is a Bloom filter. It's one more filter in the [order that adapts](20261223-operators-architecture.md#strings) while a query runs. The one difference to other filters is that it can be left out completely, because the lookup finds the same rows. DuckDB decides that with the first 20 batches, according to [the change that added it](https://github.com/duckdb/duckdb/pull/19502). Ours could change its mind later.
+
+**Our hash has only 32 bits,** which is too few to both choose a slot and tell keys apart in large tables. So joins need one with 64.
+
+## How it fits into the engine
+
+- **A lookup is a filter that brings new columns.** Batches already [read their columns only when asked](20261224-strings-and-floats-plan.md#how-it-works), and only for the rows that are left. Columns from other tables can work in the same way. So aggregates, groups and sorting don't have to know about joins.
+- **The code for the last table is generated when all others are finished.** Then the largest possible number of rows is known, which sums and counts need to stay narrow. Before that, a join could have as many rows as both tables multiplied.
+- **Row groups are skipped** by the smallest and largest key of finished tables, like for a condition in the query.
+- **IO:** the first row groups of the next tables are already fetched while the others are built, with a small part of the memory budget. This was [planned](20261223-execution-and-io.md#plan) from the start.
+- **Memory:** stored tables count towards the limit of the query, which fails if it's reached.
+- **A row without a match never causes an error,** as with other conditions. So whatever can fail is calculated after the lookups. DuckDB fails there.
+
+## SQL
+
+**What comes with it:**
+
+- **`JOIN ... ON`, `USING`, and tables separated by commas,** with conditions in `WHERE`. Names for tables, and columns such as `o.o_orderkey`.
+- **Inner, `LEFT`, `RIGHT` and `FULL` joins,** and `SEMI` and `ANTI` joins, which subqueries need later.
+- **Several keys, and keys of all types.** Text, decimals and dates, and whole numbers of different sizes.
+- **Other conditions next to the keys,** such as `a.x = b.x AND a.y < b.y`.
+- **Conditions in an `OR`** that imply something for a single table are used there as well. Q7 and Q19 need that.
+
+**What stays an error for now:** joins without any equality, and joining a number with text, which the other two convert.
+
+**Where both engines agree, we do the same:** null never matches, `NaN` matches `NaN`, and 0 matches -0. `SELECT *` has the columns of all tables, but those in `USING` only once. A name that exists in two tables is an error. (Tried on 2026-12-24 with DuckDB 2.0.1 and DataFusion 56.0.0)
+
+**8 of TPC-H's 22 queries will run:** 1, 3, 5, 6, 10, 12, 14 and 19. With one of the [choices](#choices-for-kuba), it's 11.
+
+## Who builds what
+
+1. **The base, first:** several tables in the front end and in plans, one simple hash table, lookups as filters, and inner joins from SQL to result. The last table is simply the largest one.
+2. **Then three agents:**
+   - **Tables and lookups:** bitmaps, generated kernels, filters in front, building in parallel, and keys of all types.
+   - **The order:** samples, costs, choosing again, cycles, conditions from `OR`, and skipping row groups.
+   - **Kinds of joins:** outer, semi and anti joins, several matches, and conditions next to the keys.
+
+## Testing
+
+- **Random joins against DuckDB:** 2 to 6 tables, connected in all ways, with nulls, keys that repeat a lot or never match, empty tables, and all types.
+- **Every table is forced to be the last one.** The result has to be the same each time. The same goes for both kinds of tables, and for filters that are on or off.
+- **The order is tested on its own:** for each query, all choices are run, and the one that was picked mustn't be much slower than the best.
+
+## Goals
+
+- **Faster than DuckDB and DataFusion** on TPC-H's joins, and on synthetic ones: small and large tables, few and many matches, skewed keys, and text.
+- **The chosen order takes at most 1.5 times as long as the best one,** for every query in the benchmark. That's what makes it reliable, and not only fast on average.
+- **Queries without joins don't get slower.**
+
+## Choices for Kuba
+
+1. **The approach itself:** choosing the last table with samples and real numbers, instead of a classical optimizer that searches through all orders with estimates. The [optimizer note](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) had planned "a proper way to choose the join order", and this would be it.
+2. **No promised order of rows for joins** without `ORDER BY`. Otherwise, we couldn't choose the last table freely. DuckDB returned a different order in each of three runs.
+3. **Simple subqueries in `FROM`,** without groups or limits, could be merged into the query around them. It's a small addition, and Q7, Q8 and Q9 would then run as well. I'd include it.
+4. **The Join Order Benchmark** as another indicator besides TPC-H. It has 113 queries over real movie data with 21 tables, up to 17 joins, and columns that depend on each other. TPC-H's data is too even to show bad estimates. We'd have to find out where to get the data, which is 3.6 GB as CSV. I'd include it, because it's the best protection against overfitting here.
+
+## Loose ideas
+
+From Claude, without any commitment:
+
+- **Filters in the other direction:** if the last table only needs a few rows of a large one, collect its keys first, and only store those.
+- **Turning around:** if a table is much larger than expected while it's being stored, make it the last one instead.
+- **Grouping while joining:** if the group is the join key, as in Q3, sums could be kept right in the table. Papers call this a group join.
+- **Values inside the hash table:** with a single small value per key, that saves a cache miss. It took 6.9 instead of 8.1 ns with 1M rows, if all of them match.

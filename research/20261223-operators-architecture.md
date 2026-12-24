@@ -220,6 +220,8 @@ Within a loop, a step whose rows all fail skips straight to the next step.
 
 ## Hash join
 
+There's a [detailed plan](20261224-joins-plan.md) since 2026-12-24, which Kuba hasn't agreed to yet. It would replace some of what's here.
+
 **Plan.** Build and probe are separate pipelines. For tables too large for the L2 cache, the probe runs in stages over a batch: hash, prefetch, compare keys, then fetch the payload. Otherwise it stays fused with the rest of its pipeline.
 
 If a row can have several matches, the probe goes in rounds. Each round follows every chain by one entry, so it never produces more than a batch. The steps after the join run in the same round. This worked in the [loop experiment](20261223-compiling-queries.md#lists-of-loops), which only checked correctness, not speed.
@@ -228,7 +230,7 @@ If a row can have several matches, the probe goes in rounds. Each round follows 
 
 A finished build could also publish a runtime predicate to the probe-side scan.
 
-**Facts.** When updating a hash table for grouping, prefetching only paid off from about 16 MB, the size of the L2 cache. In the engine, where all cores are busy, it hardly helped with tables of 4 MB per thread, and keeping them small [worked much better](20261223-grouping-results.md#what-didnt-help). Join probes weren't tested. ([Numbers](20261223-prototype-results.md#prefetching-in-hash-tables))
+**Facts.** When updating a hash table for grouping, prefetching only paid off from about 16 MB, the size of the L2 cache. In the engine, where all cores are busy, it hardly helped with tables of 4 MB per thread, and keeping them small [worked much better](20261223-grouping-results.md#what-didnt-help). Join probes weren't tested there, but in a later [experiment](20261224-joins-plan.md#the-strategy), which compares different tables. ([Numbers](20261223-prototype-results.md#prefetching-in-hash-tables))
 
 ## Sort and top-N
 

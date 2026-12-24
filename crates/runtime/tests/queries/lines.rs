@@ -129,6 +129,13 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
             format!("SELECT {x}, length({x}), small32_never FROM t WHERE {x} LIKE '%{start}%' AND length({x}) > 2 AND small32_never < 50"),
             format!("SELECT max({x}), min(length({x})), count(small32_never), sum(prices) FROM t WHERE {x} <> '{text}' AND ({x} LIKE '%a%' OR small32_never > 0)"),
             format!("SELECT length({x}) AS n, {x} < '{text}' AS b, count(*), max({x}) FROM t WHERE small32_never > -50 AND {x} IS NOT NULL GROUP BY n, b"),
+            // New strings, functions of these, and few rows that are left.
+            format!("SELECT regexp_replace({x}, '[abc]+', '<\\0>', 'g') AS r, count(*) FROM t WHERE length({x}) > 20 GROUP BY r"),
+            format!("SELECT substring({x}, 2, 15), length(regexp_replace({x}, '(a|b)', '\\1\\1', 'g')), {x} FROM t WHERE {x} LIKE '%{start}%' AND substring({x}, 1, 1) <> 'a'"),
+            format!("SELECT CASE WHEN small32_never > 0 THEN {x} ELSE substring({x}, 3, 40) END AS c, regexp_matches({x}, 'x.*b') FROM t WHERE length(regexp_replace({x}, 'b', 'ccc', 'g')) > 30"),
+            format!("SELECT max(regexp_replace({x}, '[^a-c]', '', 'g')), min(substring({x}, 4)), count(*) FROM t WHERE small32_never = 7 OR {x} = '{text}'"),
+        ]);
+        queries.extend([
         ]);
     }
     queries.push("SELECT booleans, count(*) FROM t GROUP BY booleans".into());

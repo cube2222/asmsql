@@ -96,7 +96,7 @@ Source: `cargo bench -p cli -- json,` and the same with `csv,`
 2. **An agent for JSON:** order of keys, escaped characters, nested values, missing fields.
 3. **An agent for CSV:** SIMD for commas, quotes, line breaks in quotes, delimiters and headers.
 
-Not included: compressed files, reading into nested values, and options such as another delimiter from SQL.
+Not included: JSON files that don't have one object in each line (Kuba, 2026-12-24), compressed files, reading into nested values, and options such as another delimiter from SQL.
 
 ## Testing
 

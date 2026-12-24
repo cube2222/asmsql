@@ -63,6 +63,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 ## JSON and CSV
 
+- JSON files have one object in each line. Files with one large array, or with objects over several lines, are an error for now.
 - Column names and types come from a sample of the first rows while planning, 1,000 by default.
 - The parser is generated for these types, and may rely on them. If a later value doesn't fit, the query may fail or even crash with a good error message, or return anything for that value. It must never access memory that isn't ours. Fields that aren't in the sample don't exist.
 - Fields that a query doesn't use shouldn't cost anything. After the last one that's needed in a line, the reader goes straight to the next line. So it doesn't notice if the rest of a line is broken.

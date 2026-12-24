@@ -62,7 +62,8 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Sorting by strings works,** also for groups, and in rows that are sorted by something else. So all five tracks are merged since 2026-12-24.
 - **Still open:** the same on the M4 and on the Graviton5 with 8 cores, which only a session on the laptop can start.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
-- **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. Next, the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
+- **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. (2026-12-24)
+- **Running now,** on the [remote machine](#practical-notes): one agent for [JSON and one for CSV](research/20261224-json-and-csv-plan.md#the-base), and the main session adds [columns with true or false](#small-columns-with-true-or-false).
 
 #### Strings
 

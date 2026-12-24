@@ -93,14 +93,20 @@ impl Level {
             let keys = [&query.keys[..], &[value.clone()]].concat();
             // Everything else only has to be calculated once.
             let states = if number == 0 { plain.clone() } else { vec![] };
-            let stored = Stored::grouped(&keys, states, &facts, true)?;
+            let stored = Stored::grouped(&keys, states, &facts, &[State::Rows])?;
             let parts_of = Some([&query.keys[..], &[column(value)]].concat());
             Ok(Level { query: Query { keys, aggregates: vec![], having: None }, facts: facts.clone(), stored, parts_of })
         };
         let parts = values.iter().enumerate().map(part).collect::<Result<_>>()?;
-        // If there are several values, some groups start with one of those that rows aren't counted with.
-        let has_rows = values.len() < 2 && !query.keys.is_empty();
-        let stored = Stored::grouped(&query.keys, states, &all, has_rows)?;
+        let never_zero = match &values[..] {
+            // It exists even without any rows.
+            _ if query.keys.is_empty() => vec![],
+            [value] if !facts.bounds(value).nullable => vec![State::Rows, State::Values(vec![column(value)])],
+            [] | [_] => vec![State::Rows],
+            // Some groups may start with a value that nothing else is counted with.
+            _ => vec![],
+        };
+        let stored = Stored::grouped(&query.keys, states, &all, &never_zero)?;
         Ok((parts, Level { query, facts: all, stored, parts_of: None }))
     }
 

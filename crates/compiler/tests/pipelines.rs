@@ -1410,7 +1410,7 @@ fn groups() {
         let Ok(pipelines) = Pipelines::new(&plan(random, &schema, true), mask) else { continue };
         tested += 1;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
-        let Grouped { scan, stages, rows: to_rows, output } = &**grouped;
+        let Grouped { scan, stages, rows: to_rows, output, .. } = &**grouped;
         with_stages += (stages.len() > 1) as usize;
         with_texts += stages.iter().flatten().any(|grouping| !grouping.merge.layout.texts.is_empty()) as usize;
         by_text += output.order.as_ref().is_some_and(|order| !order.texts.is_empty()) as usize;
@@ -1506,7 +1506,7 @@ fn layouts() {
         let query = parse(sql, |_| Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns, unsupported: vec![] })).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
-        let layout = &grouped.stages[0][0].merge.layout;
+        let layout = &grouped.stages.last().unwrap()[0].merge.layout;
         Ok::<_, Error>((layout.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), layout.size))
     };
     use FieldType::{Int32, Int64, Unsigned32};
@@ -1535,4 +1535,10 @@ fn layouts() {
     assert_eq!(types(few, 9, "SELECT s, count(*) FROM t GROUP BY s").unwrap(), (vec![Unsigned32, Int64, Int64, Unsigned32], 24));
     assert_eq!(types(few, 9, "SELECT t, v FROM t GROUP BY t, v").unwrap(), (vec![Unsigned32, Unsigned32, Int64, Int64, Int32], 32));
     assert_eq!(types(few, 9, "SELECT v, max(t), count(*) FROM t GROUP BY v").unwrap(), (vec![Int32, Int64, Int64, Int64, Unsigned32], 32));
+    // The number of different values is never 0 either, unless some of them are null, or there are several counts.
+    assert_eq!(types(few, 9, "SELECT v, count(DISTINCT k) FROM t GROUP BY v").unwrap(), (vec![Int32, Unsigned32], 8));
+    assert_eq!(types(few, 9, "SELECT v, count(DISTINCT n) FROM t GROUP BY v").unwrap(), (vec![Unsigned32, Int32, Unsigned32], 12));
+    assert_eq!(types(few, 9, "SELECT v, count(DISTINCT n), count(*) FROM t GROUP BY v").unwrap(), (vec![Int32, Unsigned32, Unsigned32], 12));
+    assert_eq!(types(few, 9, "SELECT v, count(DISTINCT k), count(DISTINCT s), count(*) FROM t GROUP BY v").unwrap(), (vec![Unsigned32, Int32, Unsigned32, Unsigned32, Unsigned32], 20));
+    assert_eq!(types(few, 9, "SELECT count(DISTINCT k) FROM t").unwrap(), (vec![Unsigned32, Unsigned32], 8));
 }

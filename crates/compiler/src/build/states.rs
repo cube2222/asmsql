@@ -93,9 +93,9 @@ impl Stored {
         Stored { layout: Layout { fields, keys: 1, texts, marker: 0, size }, hash: None, tag: Some(0), keys: vec![], derived: vec![], states }
     }
 
-    /// For groups in hash tables. Uses as little memory as the statistics allow. `has_rows` says whether every group has rows
-    /// from the start, if these are counted, so that the count is never 0.
-    pub fn grouped(keys: &[Expr], states: Vec<State>, facts: &Facts, has_rows: bool) -> Result<Stored> {
+    /// For groups in hash tables. Uses as little memory as the statistics allow. `never_zero` has counts that are at least 1 in
+    /// every group, if they are among the states.
+    pub fn grouped(keys: &[Expr], states: Vec<State>, facts: &Facts, never_zero: &[State]) -> Result<Stored> {
         if !has_few_rows(facts) && states.iter().any(|state| matches!(state, State::Halves(_))) {
             return Err(Error::Unsupported("grouping more than 2^32 rows, if a sum might not fit in 64 bits".into()));
         }
@@ -112,7 +112,8 @@ impl Stored {
             types.len() - 1
         });
         let hash = add(stored.iter().any(|key| key.ty == Type::Text));
-        let tag = add(nullable > 0 || !has_rows || !states.contains(&State::Rows));
+        let count = states.iter().find(|state| never_zero.contains(state)).cloned();
+        let tag = add(nullable > 0 || count.is_none());
         let mut add = |expr: Expr| {
             let field = types.len();
             let ty = if expr.ty == Type::Text { &[FieldType::Int64; 2][..] } else { &[FieldType::from(facts.stored(&expr))] };
@@ -122,7 +123,7 @@ impl Stored {
         let keys: Vec<Key> = stored.into_iter().map(&mut add).collect();
         let first = types.len();
         let states = keep(states, facts, &mut types);
-        let marker = tag.unwrap_or_else(|| states.iter().find(|kept| kept.state == State::Rows).unwrap().fields.start);
+        let marker = tag.or_else(|| Some(states.iter().find(|kept| Some(&kept.state) == count.as_ref())?.fields.start)).expect("there's a tag or a count");
         if types.len() > MAX_FIELDS {
             return Err(Error::Unsupported(format!("groups with more than {MAX_FIELDS} numbers")));
         }

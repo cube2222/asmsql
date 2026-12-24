@@ -471,7 +471,7 @@ impl<'a> Collector<'a> {
             self.direct = self.direct.saturating_sub(rows);
             self.window.rows += rows;
             let partitions = self.partitions.as_mut().expect("rows were just added to them");
-            partitions.added(most, shared.layout().size);
+            partitions.added(rows, shared.layout().size);
             if self.window.rows >= WINDOW && shared.options.groups.strategy == Strategy::Adaptive {
                 if self.window.is_uneven(partitions, shared.layout().size) {
                     (self.direct, self.patience) = (0, PATIENCE);
@@ -658,13 +658,13 @@ impl<'a> Merger<'a> {
 
 impl Groups<'_> {
     /// Turns complete groups into rows of the result.
-    fn output(&self, table: &Table, writer: &mut Writer, start: usize, slots: usize) -> Result<()> {
-        let mut state = writer.state(slots)?;
+    fn output(&self, table: &Table, writer: &mut Writer, offsets: &mut [u32], start: usize, slots: usize) -> Result<()> {
+        let mut state = GroupState { rows: offsets.as_mut_ptr(), ..writer.state(slots)? };
         match unsafe { self.rows.run(table.pointer(start), slots, &mut state) } {
             Ok(()) => writer.add(&state)?,
             // Which groups are next to each other is up to chance, so each one has to fail on its own.
             Err(Error::Compiler(compiler::Error::OutOfRange | compiler::Error::DivisionByZero)) if slots > 1 => {
-                (start..start + slots).try_for_each(|slot| self.output(table, writer, slot, 1))?;
+                (start..start + slots).try_for_each(|slot| self.output(table, writer, offsets, slot, 1))?;
             }
             Err(error @ Error::Compiler(compiler::Error::OutOfRange | compiler::Error::DivisionByZero)) => writer.leave_out(error)?,
             // A sum that doesn't fit is an error for every group.
@@ -757,8 +757,8 @@ fn merge_all<'a, T: Send>(
 /// Merges what all threads have, and returns the result.
 pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<Rows> {
     let mut threads: Vec<Vec<Collector>> = workers.into_iter().map(|worker| worker.collectors).collect();
-    // They have to stay until the end, because later groups still have their addresses.
-    let mut texts = vec![];
+    // They have to stay until the end, because later groups still have their addresses. Also how many groups they are from.
+    let (mut texts, mut all) = (vec![], 0);
     let mut stages = shared.stages.iter().peekable();
     loop {
         let stage = stages.next().expect("the last one returns");
@@ -767,17 +767,19 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
         }
         let stop = Stop::new(cancel);
         if let Some(next) = stages.peek() {
-            let (results, _) = merge_all(stage, threads, &stop, || NextStage::new(next), |next, number, table| next.add(&stage[number], table))?;
+            let (results, count) = merge_all(stage, threads, &stop, || NextStage::new(next), |next, number, table| next.add(&stage[number], table))?;
+            all += count;
             threads = results.into_iter().map(|next| next.collectors).collect();
             continue;
         }
         let results = Results::of_groups(shared.output, shared.memory, &stop);
-        let take = |writer: &mut Writer, _, table: &Table| {
-            (0..table.slots).step_by(BATCH).try_for_each(|start| shared.output(table, writer, start, BATCH.min(table.slots - start)))
+        let start = || Ok((Writer::new(&results), vec![0; BATCH]));
+        let take = |(writer, offsets): &mut (Writer, Vec<u32>), _, table: &Table| {
+            (0..table.slots).step_by(BATCH).try_for_each(|start| shared.output(table, writer, offsets, start, BATCH.min(table.slots - start)))
         };
-        let (writers, all) = merge_all(stage, threads, &stop, || Ok(Writer::new(&results)), take)?;
-        let rows = collect(&results, writers, shared.options, cancel)?;
-        return rows.keep_texts(all, texts.into_iter().flat_map(GroupTexts::into_chunks).collect(), shared.memory);
+        let (writers, count) = merge_all(stage, threads, &stop, start, take)?;
+        let rows = collect(&results, writers.into_iter().map(|(writer, _)| writer).collect(), shared.options, cancel)?;
+        return rows.keep_texts(all + count, texts.into_iter().flat_map(GroupTexts::into_chunks).collect(), shared.memory);
     }
 }
 

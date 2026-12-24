@@ -64,7 +64,9 @@ pub fn of_groups(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored)
     }
     groups.filter(&mut steps);
     let output = finish(&mut steps, ending, packing.as_ref(), false, &mut |steps, input| groups.input(steps, input), &bounds);
-    let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
+    // The only group isn't in a hash table.
+    let input = if query.keys.is_empty() { Input::Groups } else { Input::Slots };
+    let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
     let output = Output { can_fail: rows.can_fail(), ..output };
     (rows, output)
 }

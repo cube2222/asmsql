@@ -236,8 +236,20 @@ fn join_query(sizes: &[Size], random: &mut Random) -> JoinQuery {
     if !filters.is_empty() {
         from += &format!(" WHERE {}", filters.join(" AND "));
     }
-    let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect();
-    JoinQuery { from, columns: of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) }
+    // Functions of strings, also of what other functions return, and with columns of two tables.
+    let functions = names.iter().enumerate().flat_map(|(i, name)| {
+        let other = &names[(i + 1) % names.len()];
+        [
+            format!("substring({name}.s, 2, 20)"),
+            format!("length(substring({name}.t, 3, 9))"),
+            format!("regexp_replace(substring({name}.s, 2), '[0-9]+', 'some number')"),
+            format!("CASE WHEN {name}.s < {other}.t THEN {name}.s ELSE {other}.s END"),
+        ]
+    });
+    let functions: Vec<String> = functions.collect();
+    let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect::<Vec<String>>();
+    let columns = [of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), functions].concat();
+    JoinQuery { from, columns, numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) }
 }
 
 /// What to check: all rows in any order, rows in order, or that some rows are among all of them.
@@ -252,7 +264,7 @@ fn ask(JoinQuery { from, columns, numbers, all }: &JoinQuery, random: &mut Rando
     let mut aggregates = vec!["count(*)".to_string()];
     for _ in 0..random.below(4) {
         aggregates.push(match random.below(4) {
-            0 => format!("{}({})", random.pick(&["min", "max"]), random.pick(all)),
+            0 => format!("{}({})", random.pick(&["min", "max"]), if random.below(2) == 0 { random.pick(all) } else { random.pick(columns) }),
             1 => format!("count({})", random.pick(all)),
             2 => format!("avg({})", random.pick(numbers)),
             _ => format!("sum({})", random.pick(numbers)),
@@ -262,7 +274,7 @@ fn ask(JoinQuery { from, columns, numbers, all }: &JoinQuery, random: &mut Rando
     match random.below(6) {
         0 => Asked::AnyOrder(format!("SELECT {aggregates} FROM {from}")),
         1 | 2 => {
-            let keys = some(all, random).join(", ");
+            let keys = some(if random.below(2) == 0 { all } else { columns }, random).join(", ");
             let having = random.pick(&["", "", " HAVING count(*) > 1"]);
             Asked::AnyOrder(format!("SELECT {keys}, {aggregates} FROM {from} GROUP BY {keys}{having}"))
         }

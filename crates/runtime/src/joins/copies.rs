@@ -77,31 +77,33 @@ impl<'a> Copies<'a> {
 
         let (mut all, mut results, mut reservations): (Vec<Source>, Vec<(Vec<u8>, WorkBuffers)>, _) = (vec![], vec![], vec![]);
         for (position, source) in sources.iter().enumerate() {
-            all.push(match *source {
+            let source = match *source {
                 ColumnSource::Scan(position) => Source::Scan(position),
                 ColumnSource::Comparison => Source::None,
                 ColumnSource::Stored { table, column } => {
                     let branch = tables.iter().position(|other| *other == table).expect("a table with columns is needed");
                     let StoredTable { rows, .. } = *branches[branch].table;
                     let stored = branches[branch].table.column(column).all();
-                    let Some(function) = functions.get(position) else {
-                        all.push(Source::Branch(branch, stored));
-                        continue;
+                    let values = match functions.get(position) {
+                        None => stored,
+                        // This way, it's only calculated once for each row, however often that matches.
+                        Some(function) => {
+                            let texts = functions.columns[position].of.map_or(&stored, |of| match &all[of] {
+                                Source::Branch(_, texts) => texts,
+                                _ => unreachable!("it's about the same column"),
+                            });
+                            let size = size_of_values(rows, functions.columns[position].ty);
+                            reservations.push(memory.reserve(size)?);
+                            let (mut values, mut work) = (vec![0; size], WorkBuffers::default());
+                            unsafe { function.run(texts.values.cast(), rows, values.as_mut_ptr(), &mut work) };
+                            results.push((values, work));
+                            ColumnBatch { values: results.last().expect("it was just added").0.as_ptr(), ..stored }
+                        }
                     };
-                    // This way, it's only calculated once for each row, however often that matches.
-                    let texts = match functions.columns[position].of {
-                        Some(of) => if let Source::Branch(_, texts) = &all[of] { texts.values } else { unreachable!("it's about the same column") },
-                        None => stored.values,
-                    };
-                    let size = size_of_values(rows, functions.columns[position].ty);
-                    reservations.push(memory.reserve(size)?);
-                    let (mut values, mut work) = (vec![0; size], WorkBuffers::default());
-                    unsafe { function.run(texts.cast(), rows, values.as_mut_ptr(), &mut work) };
-                    let result = ColumnBatch { values: values.as_ptr(), ..stored };
-                    results.push((values, work));
-                    Source::Branch(branch, result)
+                    Source::Branch(branch, values)
                 }
-            });
+            };
+            all.push(source);
         }
         let types = functions.columns.iter().map(|column| column.ty).collect();
         Ok(Copies { branches, sources: all, types, most_rows: *most_rows, count: AtomicUsize::new(0), _results: results, _reservations: reservations })

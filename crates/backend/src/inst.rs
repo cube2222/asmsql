@@ -221,6 +221,54 @@ fn float(bits: u64) -> f64 {
     f64::from_bits(bits)
 }
 
+/// What a round of AES replaces each byte with.
+static AES_BYTES: [u8; 256] = {
+    let (mut table, mut byte) = ([0; 256], 0);
+    while byte < 256 {
+        // The 254th power is the inverse.
+        let (mut inverse, mut i) = (1, 0);
+        while i < 254 {
+            inverse = aes_product(inverse, byte as u8);
+            i += 1;
+        }
+        let (mut result, mut by) = (0x63, 0);
+        while by < 5 {
+            result ^= inverse.rotate_left(by);
+            by += 1;
+        }
+        table[byte] = result;
+        byte += 1;
+    }
+    table
+};
+
+/// In the field that AES uses.
+const fn aes_product(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0;
+    while b > 0 {
+        if b & 1 == 1 {
+            product ^= a;
+        }
+        a = a << 1 ^ if a >> 7 == 1 { 0x1b } else { 0 };
+        b >>= 1;
+    }
+    product
+}
+
+/// What [`Builder::aes_16b`] does.
+pub fn aes_round(a: [u8; 16], m: [u8; 16]) -> [u8; 16] {
+    // Four columns with four bytes each. The rows are rotated by different distances.
+    let bytes: [u8; 16] = from_fn(|i| {
+        let from = (i + 4 * (i % 4)) % 16;
+        AES_BYTES[(a[from] ^ m[from]) as usize]
+    });
+    let double = |byte: u8| byte << 1 ^ (byte >> 7) * 0x1b;
+    from_fn(|i| {
+        let column = |row: usize| bytes[i / 4 * 4 + (i + row) % 4];
+        double(column(0) ^ column(1)) ^ column(1) ^ column(2) ^ column(3)
+    })
+}
+
 instructions! { cpu;
     // ---- General purpose registers ----
 
@@ -638,6 +686,12 @@ instructions! { cpu;
     /// The same, but overwrites `no`.
     bit_q(no: Q, yes: Q, mask: Q) -> (d: Q = no)
         "bit v{d}.16b, v{yes}.16b, v{mask}.16b" [0x6ea01c00 | mask << 16 | yes << 5 | d] { mask & yes | !mask & no }
+
+    // ---- Hashing ----
+
+    /// A round of AES on `a ^ m`. Each bit of the input can change 32 bits of the result, and after two of them all 128.
+    aes_16b(a: B16, m: B16) -> (d: B16 = a)
+        "aese v{d}.16b, v{m}.16b\naesmc v{d}.16b, v{d}.16b" [0x4e284800 | m << 5 | d, 0x4e286800 | d << 5 | d] { aes_round(a, m) }
 
     // ---- Rearranging lanes ----
 

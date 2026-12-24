@@ -52,7 +52,7 @@ pub fn branch_if_different(f: &mut Builder, first: Var<X>, rests: [Var<X>; 2], t
 
     f.place(last);
     let bits = differences(f);
-    let inside = first_bytes(f, left);
+    let inside: [_; 2] = first_bytes(f, left);
     let [a, b] = from_fn(|i| f.and::<Q>(bits[i], inside[i]));
     let both: Val<Q> = f.orr(a, b);
     let any: Val<Q> = f.orr(all, both);
@@ -62,11 +62,11 @@ pub fn branch_if_different(f: &mut Builder, first: Var<X>, rests: [Var<X>; 2], t
     f.place(same);
 }
 
-/// A mask for the first bytes of two registers in a row, at most 32.
-fn first_bytes(f: &mut Builder, count: Var<X>) -> [Val<Q>; 2] {
+/// Masks for the first bytes of several registers in a row. There can't be more than 255.
+pub fn first_bytes<const N: usize>(f: &mut Builder, count: Var<X>) -> [Val<Q>; N] {
     let count = f.dup_16b(count);
-    from_fn(|half| {
-        let numbers = f.constant::<B16>(from_fn(|i| (half * 16 + i) as u8));
+    from_fn(|register| {
+        let numbers = f.constant::<B16>(from_fn(|i| (register * 16 + i) as u8));
         f.cmhi_16b(count, numbers).cast()
     })
 }

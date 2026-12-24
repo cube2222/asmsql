@@ -19,6 +19,6 @@ mod tests;
 
 pub use allocate::{Allocated, Pool};
 pub use func::{Argument, Block, Builder, Code, Function, Val, Var};
-pub use inst::{Inst, Output};
+pub use inst::{Inst, Output, aes_round};
 pub use jit::Kernel;
 pub use operand::*;

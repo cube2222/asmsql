@@ -4,7 +4,7 @@ mod like;
 mod order;
 mod search;
 
-use crate::{Bounds, ColumnType, Type};
+use crate::{Bounds, ColumnType, Type, hash};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
@@ -85,8 +85,6 @@ pub enum TextFunction {
 /// [`TEXT_SLACK`] bytes after the last [`Text`].
 pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8) -> u64;
 
-const HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
-
 /// Without the sign, the order of numbers is the one of their bits.
 const SIGN: u64 = 1 << 63;
 
@@ -125,27 +123,16 @@ impl TextFunction {
             TextFunction::Like(pattern) => pattern.matches(text) as i64,
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
-            TextFunction::Hash => {
-                let Text { first, rest } = Text::new(text);
-                let mut words = vec![first];
-                if text.len() <= SHORT_TEXT {
-                    words.push(rest);
-                } else {
-                    let starts = (0..text.len() - 8).step_by(8).chain([text.len() - 8]);
-                    words.extend(starts.map(|from| u64::from_le_bytes(word(from))));
-                }
-                let mixed = words.into_iter().fold(0, |hash: u64, word| {
-                    let hash = (hash ^ word).wrapping_mul(HASH_MULTIPLIER);
-                    hash ^ hash >> 32
-                });
-                mixed.wrapping_mul(HASH_MULTIPLIER) as i64 >> 32
-            }
+            TextFunction::Hash => hash::of_text(text) as i64,
             TextFunction::Prefix => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
         }
     }
 
     /// The kernel that calculates it for many strings.
     pub fn generate(&self) -> Function {
+        if let TextFunction::Hash = self {
+            return hash::of_texts();
+        }
         let mut f = Builder::new();
         let (input, left, out) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
         let done = f.label();
@@ -172,7 +159,7 @@ impl TextFunction {
         f.finish()
     }
 
-    /// Emits the calculation for a single string. This can start new blocks. The constants in the function have to
+    /// Emits the calculation for a single string, unless it's the hash. This can start new blocks. The constants in the function have to
     /// exist for as long as the code does.
     pub fn emit(&self, f: &mut Builder, text: TextVars) -> Val<X> {
         let TextVars { first, rest, .. } = text;
@@ -183,7 +170,7 @@ impl TextFunction {
             TextFunction::Like(pattern) => search::matches(f, text, pattern),
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
-            TextFunction::Hash => hash(f, first, rest),
+            TextFunction::Hash => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix => prefix(f, first, rest),
         }
     }
@@ -415,47 +402,6 @@ fn characters(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
     f.set(all, more);
     f.place(done);
     f.get(all)
-}
-
-fn hash(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
-    let multiplier = f.constant::<X>(HASH_MULTIPLIER);
-    let done = f.label();
-    let mix = |f: &mut Builder, hash: Option<Var<X>>, word: Val<X>| {
-        let input = hash.map_or(word, |hash| f.eor_x(hash, word));
-        let product = f.mul_x(input, multiplier);
-        let high = f.lsr_x(product, 32);
-        f.eor_x(product, high)
-    };
-    let mixed = mix(f, None, first.fixed());
-    let mixed = f.variable(mixed);
-    let len = length(f, first);
-    let len = f.variable(len);
-    let last = f.variable(rest.fixed());
-    f.branch_x_imm(len, Cond::BelowEq, SHORT_TEXT, done);
-
-    // All words before the last 8 bytes, and then these.
-    let start = address(f, rest);
-    let at = f.variable(start);
-    let left = f.sub_x_imm(len, 8);
-    let end = f.add_p(start, left);
-    let end = f.variable(end);
-    let left = f.variable(left);
-    let next = f.place_here();
-    let word = f.ldr_x(at, 0);
-    let more = mix(f, Some(mixed), word);
-    f.set(mixed, more);
-    let after = f.add_p_imm(at, 8);
-    f.set(at, after);
-    let fewer = f.sub_x_imm(left, 8);
-    f.set(left, fewer);
-    f.branch_x_imm(left, Cond::Gt, 0, next);
-    let word = f.ldr_x(end, 0);
-    f.set(last, word);
-
-    f.place(done);
-    let mixed = mix(f, Some(mixed), last.fixed());
-    let hash = f.mul_x(mixed, multiplier);
-    f.asr_x(hash, 32)
 }
 
 fn prefix(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {

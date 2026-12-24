@@ -1,6 +1,6 @@
 //! Comparing strings with constants: whether they are within a range, or in a list.
 
-use super::{HASH_MULTIPLIER, SHORT_TEXT, Text, TextVars, compare_texts, equals, length};
+use super::{SHORT_TEXT, Text, TextVars, compare_texts, equals, length};
 use crate::Comparison;
 use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{
@@ -9,6 +9,9 @@ use std::{
     hash::{Hash, Hasher},
     sync::Arc,
 };
+
+/// Any odd number with evenly mixed bits, for finding a string in a list.
+const HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Strings from one to another, in the order of their bytes.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]

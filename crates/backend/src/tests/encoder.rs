@@ -57,7 +57,8 @@ fn matches_clang() {
     let code = Code { blocks, parameters: vec![], literals, positions: (0..BLOCKS).collect() };
 
     // It rejects instructions that one of these doesn't have.
-    let [clang, graviton] = ["apple-m4", "neoverse-v3"].map(|cpu| assemble(&code.to_string(), cpu));
+    // AES is optional for this core, but Graviton5 has it.
+    let [clang, graviton] = ["apple-m4", "neoverse-v3+aes"].map(|cpu| assemble(&code.to_string(), cpu));
     assert_eq!(clang, graviton);
     let ours = code.encode();
     let mut at = 0;

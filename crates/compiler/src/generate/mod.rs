@@ -8,6 +8,7 @@ mod rows;
 mod texts;
 
 pub use batch::constants;
+pub use texts::first_bytes;
 
 use crate::{Input, Pipeline, PipelineColumn, TEXT_SLACK, Text};
 use backend::{Builder, Function, Label, P, Val, Var, X};

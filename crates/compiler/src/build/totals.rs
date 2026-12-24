@@ -1,6 +1,6 @@
 //! Pipelines for queries without groups.
 
-use super::{Ending, Query, Table, output, states::{Extreme, State, Stored}, steps::Steps};
+use super::{Ending, Query, Table, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
 use crate::{Input, Layout, Step, Totals};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
@@ -10,27 +10,29 @@ const PER_LOOP: usize = 16;
 
 pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let stored = Stored::total(query, table);
-    let slots: Vec<(usize, &State)> = stored.states.iter().enumerate().map(|(i, state)| (stored.layout.keys + i, state)).collect();
-    let aggregates = slots.chunks(PER_LOOP).map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
-    let passed = stored.field(&State::Rows).filter(|_| !table.filter.is_empty());
-    let is_low = |(_, state): &&(usize, &State)| matches!(state, State::Low(_));
-    let halves = slots.iter().filter(is_low).map(|(slot, _)| [*slot, slot + 1]).collect();
+    let (mut loops, mut room): (Vec<Vec<&Kept>>, usize) = (vec![], 0);
+    for kept in &stored.states {
+        if room < kept.fields.len() {
+            loops.push(vec![]);
+            room = PER_LOOP;
+        }
+        room -= kept.fields.len();
+        loops.last_mut().unwrap().push(kept);
+    }
+    let aggregates = loops.iter().map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
+    let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);
+    let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
     let (rows, output) = output::of_groups(query, ending, table, &stored);
     Totals { aggregates, passed, halves, rows, output }
 }
 
 /// The loop that calculates some of the states.
-fn aggregate(table: &mut Table, states: &[(usize, &State)]) -> crate::Loop {
+fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
     let mut steps = Steps::default();
     table.filter(&mut steps);
-    for &(slot, state) in states {
+    for Kept { state, fields } in states {
+        let slot = fields.start;
         match state {
-            // Even the sum of 2^31 of them fits, and larger ones are only put together at the end.
-            State::Low(expr) if table.bounds(expr).is_narrow() => {
-                let value = table.expression(&mut steps, expr);
-                steps.push(Step::Sum { value, slot });
-            }
-            State::High(expr) if table.bounds(expr).is_narrow() => {}
             State::Rows => steps.push(Step::CountRows { slot }),
             State::Values(exprs) => {
                 let values = exprs.iter().map(|expr| table.expression(&mut steps, expr)).collect();
@@ -40,13 +42,15 @@ fn aggregate(table: &mut Table, states: &[(usize, &State)]) -> crate::Loop {
                 let value = table.expression(&mut steps, expr);
                 steps.push(Step::Sum { value, slot });
             }
-            State::Low(expr) => {
+            State::Halves(expr) => {
                 let value = table.expression(&mut steps, expr);
-                steps.push(Step::SumLow { value, slot });
-            }
-            State::High(expr) => {
-                let value = table.expression(&mut steps, expr);
-                steps.push(Step::SumHigh { value, slot });
+                if table.bounds(expr).is_narrow() {
+                    // Even the sum of 2^31 of them fits, and larger ones are only put together at the end.
+                    steps.push(Step::Sum { value, slot });
+                } else {
+                    steps.push(Step::SumLow { value, slot });
+                    steps.push(Step::SumHigh { value, slot: slot + 1 });
+                }
             }
             State::Extreme { value: expr, largest } => {
                 let value = table.expression(&mut steps, expr);

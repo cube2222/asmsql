@@ -226,13 +226,13 @@ fn aggregated(steps: &mut Steps, query: &Query, table: &Table, stored: &Stored, 
 fn sum(steps: &mut Steps, table: &Table, stored: &Stored, expr: &Expr) -> (Value, Option<Value>) {
     let sum = Sum::of(expr, table);
     let Sum { factor, offset, .. } = sum;
-    let state = |steps: &mut Steps, state: &State, bounds| stored.read(steps, state, bounds);
-    let sum_bounds = table.sum_bounds(&sum.value).within(Bounds::ANY);
-    let (low, high) = match &sum.states(table)[..] {
-        [] => (steps.constant(0, Type::Int64), None),
-        [whole] => (state(steps, whole, sum_bounds), None),
-        [low, high] => (state(steps, low, Bounds::ANY), Some(state(steps, high, Bounds::ANY))),
-        _ => unreachable!("a sum has one or two parts"),
+    let (low, high) = match sum.state(table) {
+        None => (steps.constant(0, Type::Int64), None),
+        Some(state @ State::Halves(_)) => {
+            let halves = stored.read_all(steps, &state, Bounds::ANY);
+            (halves[0], Some(halves[1]))
+        }
+        Some(state) => (stored.read(steps, &state, table.sum_bounds(&sum.value).within(Bounds::ANY)), None),
     };
     if offset == 0 {
         return (if factor == 1 { low } else { calculate(steps, Arithmetic::Multiply, low, factor) }, high);
@@ -270,9 +270,16 @@ fn unchecked(steps: &mut Steps, op: Arithmetic, left: Value, right: Value) -> Va
 }
 
 impl Stored {
-    /// Adds the step that reads a number, which must be kept.
+    /// Adds the steps that read the numbers of a state, which must be kept.
+    fn read_all(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Vec<Value> {
+        let fields = self.fields(state).unwrap_or_else(|| unreachable!("{state:?} is kept"));
+        fields.map(|field| steps.add_bounded(bounds, |out| Step::Field { out, field })).collect()
+    }
+
+    /// The same for a state with a single number.
     fn read(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Value {
-        let field = self.field(state).unwrap_or_else(|| unreachable!("{state:?} is kept"));
-        steps.add_bounded(bounds, |out| Step::Field { out, field })
+        let numbers = self.read_all(steps, state, bounds);
+        assert_eq!(numbers.len(), 1, "{state:?}");
+        numbers[0]
     }
 }

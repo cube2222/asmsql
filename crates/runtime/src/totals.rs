@@ -45,9 +45,24 @@ impl Sink for Worker<'_> {
     fn end_morsel(&mut self) {
         let fields = &self.query.rows.layout.fields;
         for ((total, slot), field) in self.totals.iter_mut().zip(&mut self.state).zip(fields) {
-            let part = std::mem::take(slot);
-            merge(total, if field.merge == Merge::Max { part as u64 as i128 } else { part as i128 }, field.merge);
+            merge(total, widen(std::mem::take(slot), field.merge), field.merge);
         }
+    }
+}
+
+/// What a number in a thread's state stands for.
+fn widen(part: i64, how: Merge) -> i128 {
+    match how {
+        Merge::Same | Merge::Add => part as i128,
+        Merge::Max => part as u64 as i128,
+    }
+}
+
+/// The opposite.
+fn narrow(total: i128, how: Merge) -> i64 {
+    match how {
+        Merge::Same | Merge::Add => total.try_into().expect("even the largest sum has a small high half"),
+        Merge::Max => total as u64 as i64,
     }
 }
 
@@ -74,11 +89,7 @@ pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
     }
     // Something that says that the group exists.
     totals[layout.marker] = 1;
-    let group = totals.into_iter().zip(&layout.fields).map(|(total, field)| match field.merge {
-        Merge::Max => total as u64 as i64,
-        _ => total.try_into().expect("even the largest sum has a small high half"),
-    });
-    let group: Vec<i64> = group.collect();
+    let group: Vec<i64> = totals.into_iter().zip(&layout.fields).map(|(total, field)| narrow(total, field.merge)).collect();
     let Output { columns, width, offset, .. } = &query.output;
     let mut row = Vec::with_capacity(*width);
     let mut state = GroupState { output: row.as_mut_ptr(), ..NO_STATE };

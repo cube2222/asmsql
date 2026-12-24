@@ -2,20 +2,27 @@
 
 use super::{Query, Table};
 use crate::{Aggregate, Arithmetic, Bounds, Error, Exact, Expr, ExprKind, Field, FieldType, Layout, Merge, Result};
+use std::ops::Range;
 
-/// A number that is kept for each group.
+/// Something that is kept for each group. Most of these are a single number.
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Rows,
     /// How many rows there are where none of these is null.
     Values(Vec<Expr>),
     Sum(Expr),
-    /// The sum of the low and the high halves of the values, for a sum that might not fit in 64 bits.
-    /// They are always next to each other.
-    Low(Expr),
-    High(Expr),
+    /// The sum of the low halves of the values and the one of the high halves, for a sum that might not fit in 64 bits.
+    Halves(Expr),
     /// The largest or smallest value, as its distance from [`Extreme::start`]. For floats, that's about their order.
     Extreme { value: Expr, largest: bool },
+}
+
+/// A state, and where it is.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub state: State,
+    /// The fields with its numbers.
+    pub fields: Range<usize>,
 }
 
 /// How to get the sum of an expression from another one: `sum(value) * factor + count * offset`. This way,
@@ -54,8 +61,8 @@ pub struct Stored {
     pub keys: Vec<Expr>,
     /// How to calculate each key of the query from the stored ones, which are the columns here.
     pub derived: Vec<Expr>,
-    /// The fields after the keys.
-    pub states: Vec<State>,
+    /// What's in the fields after the keys.
+    pub states: Vec<Kept>,
 }
 
 impl Stored {
@@ -67,9 +74,9 @@ impl Stored {
         if !table.filter.is_empty() && !states.contains(&State::Rows) {
             states.push(State::Rows);
         }
-        let field = |i: usize, merge| Field { offset: i * 8, ty: FieldType::Int64, merge };
-        let mut fields = vec![field(0, Merge::Same)];
-        fields.extend(states.iter().enumerate().map(|(i, state)| field(1 + i, state.merge())));
+        let mut types = vec![(FieldType::Int64, Merge::Same)];
+        let states = keep(states, table, &mut types);
+        let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
         let size = fields.len() * 8;
         Stored { layout: Layout { fields, keys: 1, marker: 0, size }, tagged: true, keys: vec![], derived: vec![], states }
     }
@@ -77,8 +84,7 @@ impl Stored {
     /// For queries with keys. Uses as little memory as the table's statistics allow.
     pub fn grouped(query: &Query, table: &Table) -> Result<Stored> {
         let states = states(query, table);
-        let small = table.schema.rows <= u32::MAX as usize;
-        if !small && states.iter().any(|state| matches!(state, State::Low(_))) {
+        if !has_few_rows(table) && states.iter().any(|state| matches!(state, State::Halves(_))) {
             return Err(Error::Unsupported("grouping more than 2^32 rows, if a sum might not fit in 64 bits".into()));
         }
         let ordered: Vec<Expr> = query.keys.iter().map(|key| key.clone().ordered()).collect();
@@ -88,21 +94,13 @@ impl Stored {
         if nullable > 31 {
             return Err(Error::Unsupported("grouping by more than 31 columns that can be null".into()));
         }
-        let rows_at = states.iter().position(|s| *s == State::Rows);
-        let tagged = nullable > 0 || rows_at.is_none();
+        let tagged = nullable > 0 || !states.contains(&State::Rows);
         let mut types = vec![];
         types.extend(tagged.then_some((FieldType::Unsigned32, Merge::Same)));
         types.extend(keys.iter().map(|key| (FieldType::from(table.stored(key)), Merge::Same)));
         let first = types.len();
-        types.extend(states.iter().map(|state| {
-            let is_small = match state {
-                State::Rows | State::Values(_) => small,
-                State::Extreme { value, largest } => Extreme::new(table.bounds(value), *largest).distance <= u32::MAX as u64,
-                _ => false,
-            };
-            (if is_small { FieldType::Unsigned32 } else { FieldType::Int64 }, state.merge())
-        }));
-        let marker = if tagged { 0 } else { first + rows_at.unwrap() };
+        let states = keep(states, table, &mut types);
+        let marker = if tagged { 0 } else { states.iter().find(|kept| kept.state == State::Rows).unwrap().fields.start };
         if types.len() > MAX_FIELDS {
             return Err(Error::Unsupported(format!("groups with more than {MAX_FIELDS} numbers")));
         }
@@ -110,10 +108,25 @@ impl Stored {
         Ok(Stored { layout: Layout { fields, keys: first, marker, size }, tagged, keys, derived, states })
     }
 
-    /// The field with a number, if it's kept.
-    pub fn field(&self, state: &State) -> Option<usize> {
-        self.states.iter().position(|s| s == state).map(|at| self.layout.keys + at)
+    /// The fields with a state, if it's kept.
+    pub fn fields(&self, state: &State) -> Option<Range<usize>> {
+        self.states.iter().find(|kept| kept.state == *state).map(|kept| kept.fields.clone())
     }
+}
+
+/// Adds the fields of all states after the ones that are there already.
+fn keep(states: Vec<State>, table: &Table, types: &mut Vec<(FieldType, Merge)>) -> Vec<Kept> {
+    let add = |state: State| {
+        let start = types.len();
+        types.extend(state.fields(table));
+        Kept { state, fields: start..types.len() }
+    };
+    states.into_iter().map(add).collect()
+}
+
+/// Whether 32 bits are enough to count them.
+fn has_few_rows(table: &Table) -> bool {
+    table.schema.rows <= u32::MAX as usize
 }
 
 /// All numbers of a group have to fit into a stack frame, and loads and stores have to reach them.
@@ -161,8 +174,18 @@ fn from(expr: &Expr, others: &[Expr]) -> Option<Expr> {
 }
 
 impl State {
-    fn merge(&self) -> Merge {
-        if let State::Extreme { .. } = self { Merge::Max } else { Merge::Add }
+    /// How its numbers are stored, and what happens to them when two parts of a group are merged.
+    fn fields(&self, table: &Table) -> Vec<(FieldType, Merge)> {
+        let unsigned = |is_small| if is_small { FieldType::Unsigned32 } else { FieldType::Int64 };
+        match self {
+            State::Rows | State::Values(_) => vec![(unsigned(has_few_rows(table)), Merge::Add)],
+            State::Sum(_) => vec![(FieldType::Int64, Merge::Add)],
+            State::Halves(_) => vec![(FieldType::Int64, Merge::Add); 2],
+            State::Extreme { value, largest } => {
+                let is_small = Extreme::new(table.bounds(value), *largest).distance <= u32::MAX as u64;
+                vec![(unsigned(is_small), Merge::Max)]
+            }
+        }
     }
 
     /// The number of rows where the expression isn't null.
@@ -203,7 +226,7 @@ fn aggregate_states(query: &Query, table: &Table, aggregate: &Aggregate) -> Vec<
             let needs_count = is_average || sum.offset != 0 || query.can_be_empty(expr, table);
             let mut states = vec![];
             states.extend(needs_count.then(|| State::count(expr, table)));
-            states.extend(sum.states(table));
+            states.extend(sum.state(table));
             states
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {
@@ -271,15 +294,10 @@ impl Sum {
         sum.zip(offsets).is_some_and(|(sum, offsets)| Arithmetic::Add.range(sum, offsets).fits(Bounds::ANY))
     }
 
-    /// The states with the sum of `value`.
-    pub fn states(&self, table: &Table) -> Vec<State> {
-        if self.factor == 0 {
-            vec![]
-        } else if table.sum_bounds(&self.value).fits(Bounds::ANY) {
-            vec![State::Sum(self.value.clone())]
-        } else {
-            vec![State::Low(self.value.clone()), State::High(self.value.clone())]
-        }
+    /// The state with the sum of `value`, if it's needed.
+    pub fn state(&self, table: &Table) -> Option<State> {
+        let fits = table.sum_bounds(&self.value).fits(Bounds::ANY);
+        (self.factor != 0).then(|| if fits { State::Sum(self.value.clone()) } else { State::Halves(self.value.clone()) })
     }
 }
 

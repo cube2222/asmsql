@@ -1,6 +1,6 @@
 //! Pipelines for queries with groups.
 
-use super::{Ending, Query, Table, output, states::{Extreme, State, Stored}, steps::Steps};
+use super::{Ending, Query, Table, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
 use crate::{Arithmetic, Bounds, Expr, Grouping, Input, Loop, Merge, Pipeline, Result, Step, Type, Value};
 
 pub fn build(query: &Query, ending: &Ending, table: &mut Table, hash_mask: u32) -> Result<Grouping> {
@@ -52,28 +52,30 @@ impl Builder<'_, '_> {
         let hash = steps.add(Step::BufferedHash);
         let keys = self.key_of_row(&mut steps);
         steps.push(Step::FindGroup { hash, keys, often_new });
-        for (i, state) in self.stored.states.clone().iter().enumerate() {
-            let value = self.state_of_row(&mut steps, state);
-            self.merge_field(&mut steps, self.stored.layout.keys + i, value);
+        for kept in &self.stored.states {
+            let values = self.state_of_row(&mut steps, &kept.state);
+            self.merge_state(&mut steps, kept, values);
         }
         steps
     }
 
-    /// Merges a number into a field of the group that was found.
-    fn merge_field(&self, steps: &mut Steps, field: usize, value: Value) {
-        steps.push(match self.stored.layout.fields[field].merge {
-            Merge::Same => unreachable!("keys aren't merged"),
-            Merge::Add => Step::Add { field, value },
-            Merge::Max => Step::Raise { field, value },
-        });
+    /// Merges the numbers of a state into those of the group that was found.
+    fn merge_state(&self, steps: &mut Steps, kept: &Kept, values: Vec<Value>) {
+        for (field, value) in kept.fields.clone().zip(values) {
+            steps.push(match self.stored.layout.fields[field].merge {
+                Merge::Same => unreachable!("keys aren't merged"),
+                Merge::Add => Step::Add { field, value },
+                Merge::Max => Step::Raise { field, value },
+            });
+        }
     }
 
     fn partition_rows(&mut self) -> Steps {
         let mut steps = Steps::default();
         let hash = steps.add(Step::BufferedHash);
         let mut fields = self.key_of_row(&mut steps);
-        for state in &self.stored.states.clone() {
-            fields.push(self.state_of_row(&mut steps, state));
+        for kept in &self.stored.states {
+            fields.extend(self.state_of_row(&mut steps, &kept.state));
         }
         steps.push(Step::Push { hash, fields });
         steps
@@ -88,15 +90,14 @@ impl Builder<'_, '_> {
     }
 
     fn merge(&self) -> Steps {
-        let (keys, all) = (self.stored.layout.keys, self.stored.layout.fields.len());
         let mut steps = Steps::default();
-        let key = fields(&mut steps, 0..keys);
+        let key = fields(&mut steps, 0..self.stored.layout.keys);
         let hash = self.hash(&mut steps, &key[self.stored.tagged as usize..]);
         steps.push(Step::KeepPartition { hash });
         steps.push(Step::FindGroup { hash, keys: key, often_new: false });
-        for field in keys..all {
-            let value = steps.add(|out| Step::Field { out, field });
-            self.merge_field(&mut steps, field, value);
+        for kept in &self.stored.states {
+            let values = fields(&mut steps, kept.fields.clone());
+            self.merge_state(&mut steps, kept, values);
         }
         steps
     }
@@ -115,8 +116,8 @@ impl Builder<'_, '_> {
     }
 
     /// The state of a group that only has the current row of the table.
-    fn state_of_row(&mut self, steps: &mut Steps, state: &State) -> Value {
-        match state {
+    fn state_of_row(&mut self, steps: &mut Steps, state: &State) -> Vec<Value> {
+        let value = match state {
             State::Rows => steps.constant(1, Type::Int64),
             State::Values(exprs) => {
                 let mut present = vec![];
@@ -128,13 +129,9 @@ impl Builder<'_, '_> {
                 all.expect("something can be null")
             }
             State::Sum(expr) => self.value_or_zero(steps, expr),
-            State::Low(expr) => {
+            State::Halves(expr) => {
                 let value = self.value_or_zero(steps, expr);
-                steps.add(|out| Step::Low { out, value })
-            }
-            State::High(expr) => {
-                let value = self.value_or_zero(steps, expr);
-                steps.add(|out| Step::High { out, value })
+                return vec![steps.add(|out| Step::Low { out, value }), steps.add(|out| Step::High { out, value })];
             }
             State::Extreme { value: expr, largest } => {
                 let bounds = self.table.bounds(expr);
@@ -150,7 +147,8 @@ impl Builder<'_, '_> {
                 });
                 or_zero(steps, distance, bounds.nullable)
             }
-        }
+        };
+        vec![value]
     }
 
     fn value_or_zero(&mut self, steps: &mut Steps, expr: &Expr) -> Value {

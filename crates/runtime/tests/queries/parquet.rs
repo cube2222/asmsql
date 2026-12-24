@@ -235,7 +235,8 @@ fn split_bytes_of_other_types() {
         assert!(command.status().unwrap().success());
         for mut engine in filtering_engines() {
             engine.add("t", engine.open(&[&file]).unwrap());
-            for (from, to) in [(-5000, 5000), (-17, 3000), (4999, 5000)] {
+            // The second one starts early in the third batch, and in the middle of a page that also has rows of the second one.
+            for (from, to) in [(-5000, 5000), (-900, 3000), (4999, 5000)] {
                 let sql = format!("SELECT i, b, small, large FROM t WHERE i >= {from} AND i < {to} ORDER BY i");
                 let decimal = |i: i64| (i % 7 != 0).then(|| Cell::new(runtime::Value::Decimal(i, 2)));
                 let expected: Vec<Row> = (from..to).map(|i| vec![Some(Cell::Number(i as i128)), Some(Cell::Number((i as i128) << 40)), decimal(i), decimal(i)]).collect();

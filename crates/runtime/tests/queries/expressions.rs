@@ -1119,6 +1119,8 @@ fn failures_with_limits() {
         ("SELECT k FROM t WHERE i + i > 0 LIMIT 5000", None),
         ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 4999", Some(4999)),
         ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 1 OFFSET 4999", None),
+        ("SELECT k, 5 // (max(k) - 4999) FROM t GROUP BY k LIMIT 4999", Some(4999)),
+        ("SELECT k, 5 // (max(k) - 4999) FROM t GROUP BY k LIMIT 5000", None),
         ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 5000", None),
         ("SELECT k, max(i) + 1 FROM t GROUP BY k ORDER BY k LIMIT 4999", Some(4999)),
         ("SELECT k, max(i) + 1 FROM t GROUP BY k ORDER BY k DESC LIMIT 1", None),
@@ -1136,7 +1138,7 @@ fn failures_with_limits() {
         for (name, engine) in &engines {
             match (engine.query(sql), expected) {
                 (Ok(result), Some(rows)) => assert_eq!(result.rows.len(), rows, "{sql} -- {name}"),
-                (Err(Compiler(OutOfRange | SumOverflow)), None) => {}
+                (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero)), None) => {}
                 (result, _) => panic!("{sql} -- {name}: {:?}", result.map(|result| result.rows.len())),
             }
         }
@@ -1318,8 +1320,11 @@ fn division_by_zero() {
         let error = run(sql).unwrap_err();
         assert!(matches!(error, Compiler(DivisionByZero)), "{sql}: {error}");
     }
-    let error = run("SELECT max(wide // minus) FROM t").unwrap_err();
-    assert!(matches!(error, Compiler(OutOfRange)), "{error}");
+    // In loops over batches, rows and groups.
+    for sql in ["SELECT max(wide // minus) FROM t", "SELECT wide // minus FROM t", "SELECT max(wide) // min(minus) FROM t WHERE k = 1"] {
+        let error = run(sql).unwrap_err();
+        assert!(matches!(error, Compiler(OutOfRange)), "{sql}: {error}");
+    }
     for (sql, expected) in [
         ("SELECT max(k // zero) FROM t WHERE k > 1", "0"),
         ("SELECT count(*) FROM t WHERE k // zero < 9 AND zero <> 0", "2"),
@@ -1344,7 +1349,8 @@ fn division_by_zero() {
 /// DuckDB fails in the same cases, apart from rows that a condition rules out.
 #[test]
 fn casting_floats() {
-    let floats = [2.5, 3.5, -2.5, 1e300, f64::NAN, 3.4028235677973366e38, 9223372036854774784.0, 9223372036854775808.0, 2147483647.4999998, 2147483647.5];
+    let floats = [2.5, 3.5, -2.5, 1e300, f64::NAN, 3.4028235677973366e38, 9223372036854774784.0, 9223372036854775808.0, 2147483647.4999998, 2147483647.5,
+        -2147483648.5, -2147483649.0, -9223372036854775808.0, -9223372036854777856.0];
     let numbers: Vec<i64> = (0..floats.len() as i64).collect();
     let columns = [("k", MemoryColumn::typed(Type::Int32, &numbers)), ("x", MemoryColumn::typed(Type::Float64, &floats.map(|float| float.to_bits() as i64)))];
     for (k, ty, expected) in [
@@ -1367,6 +1373,10 @@ fn casting_floats() {
         (7, "BIGINT", None),
         (8, "INTEGER", Some("2147483647")),
         (9, "INTEGER", None),
+        (10, "INTEGER", Some("-2147483648")),
+        (11, "INTEGER", None),
+        (12, "BIGINT", Some("-9223372036854775808")),
+        (13, "BIGINT", None),
     ] {
         // In loops over batches, and over groups.
         for value in [format!("max(CAST(x AS {ty}))"), format!("CAST(max(x) AS {ty})")] {
@@ -1377,5 +1387,89 @@ fn casting_floats() {
                 (result, _) => panic!("{sql} of {}: {result:?}", floats[k]),
             }
         }
+    }
+    // Only the third one doesn't rule out the number that's too large for a FLOAT.
+    for (condition, expected) in [
+        ("x BETWEEN -9 AND 9 AND CAST(x AS INTEGER) = 2", Some("1")),
+        ("NOT (x BETWEEN -9 AND 9) OR CAST(x AS INTEGER) = 2", Some("12")),
+        ("x > 1e39 OR CAST(x AS FLOAT) < 0", None),
+        ("x > 3e38 OR CAST(x AS FLOAT) < 0", Some("8")),
+    ] {
+        match (row(&columns, &format!("SELECT count(*) FROM t WHERE {condition}")), expected) {
+            (Ok(row), Some(expected)) => assert_eq!(row, [expected], "{condition}"),
+            (Err(Compiler(OutOfRange)), None) => {}
+            (result, _) => panic!("{condition}: {result:?}"),
+        }
+    }
+}
+
+/// Runs a query that says for each row whether something is right, and one that counts these rows, because loops over
+/// batches have code of their own.
+fn check_rows_and_batches(columns: &[(&str, MemoryColumn)], condition: &str) {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
+    let values = |sql: &str| -> Vec<String> { engine.query(sql).unwrap().rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect() };
+    let each = values(&format!("SELECT {condition} FROM t"));
+    let wrong: Vec<usize> = (0..each.len()).filter(|row| each[*row] != "true").collect();
+    assert!(wrong.is_empty(), "{condition}: wrong in rows {wrong:?}");
+    assert_eq!(values(&format!("SELECT count(*) FROM t WHERE {condition}")), [each.len().to_string()], "{condition}");
+}
+
+/// Numbers around multiples of the divisor, where rounding matters the most. How large they can be decides how they are
+/// divided.
+#[test]
+fn dividing_whole_numbers() {
+    let mut random = Random(8);
+    for bits in [20, 31, 49, 50, 51, 53, 60, 63] {
+        let largest = i64::MAX >> (63 - bits);
+        for divisor in [1, 2, 3, 7, 10, 60, 1000, 1024, 86_400, 1_000_003, 1 << 40, 999_999_999_999, i64::MAX] {
+            for divisor in [divisor, -divisor] {
+                let numbers: Vec<i64> = (0..400)
+                    .map(|i| {
+                        let any = (random.next() as i64 >> (63 - bits)).clamp(-largest, largest);
+                        let multiple = any / divisor * divisor;
+                        [any, multiple, multiple.saturating_add(1), multiple.saturating_sub(1), largest, -largest][i % 6].clamp(-largest, largest)
+                    })
+                    .collect();
+                let column = |calculate: &dyn Fn(i64) -> i64| MemoryColumn::int64(&numbers.iter().map(|n| calculate(*n)).collect::<Vec<_>>());
+                // The last ones make sure that the divisor isn't known while compiling.
+                let columns = [
+                    ("n", column(&|n| n)),
+                    ("quotient", column(&|n| n / divisor)),
+                    ("rest", column(&|n| n % divisor)),
+                    ("divisor", MemoryColumn::int64(&[vec![divisor; 399], vec![if divisor == 1 { 2 } else { 1 }]].concat())),
+                    ("row", MemoryColumn::int64(&(0..400).collect::<Vec<_>>())),
+                ];
+                check_rows_and_batches(&columns, &format!("n // ({divisor}) = quotient AND n % ({divisor}) = rest"));
+                check_rows_and_batches(&columns, "row = 399 OR (n // divisor = quotient AND n % divisor = rest)");
+            }
+        }
+    }
+}
+
+/// Also where the quotient is too large for a float.
+#[test]
+fn remainders_of_floats() {
+    let mut random = Random(9);
+    let mut unusual = vec![0.0, -0.0, 1.0, 0.1, f64::MAX, f64::MIN, f64::MIN_POSITIVE, 5e-324, 1e-150, 1e300, -1e-300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+    unusual.extend((0..30).map(|i| f64::from_bits(random.next() & !(0x7ff << 52) | (i * 70) << 52)));
+    let pairs: Vec<(f64, f64)> = unusual.iter().flat_map(|x| unusual.iter().map(move |y| (*x, *y))).collect();
+    let bits = |float: f64| float.to_bits() as i64;
+    let narrow = |float: f32| float.to_bits() as i32 as i64;
+    let wide_column = |values: &dyn Fn((f64, f64)) -> f64| MemoryColumn::typed(Type::Float64, &pairs.iter().map(|pair| bits(values(*pair))).collect::<Vec<_>>());
+    let narrow_column = |values: &dyn Fn((f64, f64)) -> f32| MemoryColumn::typed(Type::Float32, &pairs.iter().map(|pair| narrow(values(*pair))).collect::<Vec<_>>());
+    let columns = [
+        ("x", wide_column(&|(x, _)| x)),
+        ("y", wide_column(&|(_, y)| y)),
+        ("rest", wide_column(&|(x, y)| x % y)),
+        ("f", narrow_column(&|(x, _)| x as f32)),
+        ("g", narrow_column(&|(_, y)| y as f32)),
+        ("small_rest", narrow_column(&|(x, y)| x as f32 % y as f32)),
+    ];
+    check_rows_and_batches(&columns, "x % y = rest");
+    check_rows_and_batches(&columns, "f % g = small_rest");
+    for divisor in unusual.iter().filter(|divisor| divisor.is_finite()) {
+        let columns = [("x", wide_column(&|(x, _)| x)), ("rest", wide_column(&|(x, _)| x % divisor))];
+        check_rows_and_batches(&columns, &format!("x % ({divisor:e}) = rest"));
     }
 }

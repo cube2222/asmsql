@@ -69,6 +69,14 @@ fn values() {
     // With a single column, an empty line is a row.
     assert_eq!(read("a\n1\n\n3\n").1, [["NULL"], ["1"], ["3"]]);
     assert_eq!(read("a,b\n\n1,2\n\n\n3,4").1, [["1", "2"], ["3", "4"]]);
+    // The same after the last value that's needed.
+    let file = "a,b,c\n1,\"x\ny\",\"\nz\n\"\n2,q,\"\"\"\n\"\n\"3\",\"\n\",r\n";
+    for piece in [1, 10, 1 << 20] {
+        for (sql, expected) in [("SELECT count(*), 0 FROM t", vec![["3", "0"]]), ("SELECT a, 0 FROM t", vec![["1", "0"], ["2", "0"], ["3", "0"]])] {
+            let rows = texts(query(piece, COMMAS, file, sql).unwrap());
+            assert_eq!(rows, expected.iter().map(|row| row.map(|text| Some(text.to_string())).to_vec()).collect::<Vec<_>>(), "{sql}");
+        }
+    }
     let message = error_of(query(10, COMMAS, "a,b\n1,x\n2,\"y\n3,z\n", "SELECT b FROM t"));
     assert_eq!(message, "file 000, at byte 10: this value starts with a quote, but there's no other one that ends it");
 }

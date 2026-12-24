@@ -93,8 +93,9 @@ fn some_columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     // As many digits as it takes, so usually 16 or 17.
     columns.push(column("long_floats", Type::Float64, &mut || ((random.next() >> 11) as f64 / (1u64 << 53) as f64 * 1000.0).to_bits() as i64));
     columns.push(column("prices", Type::Float64, &mut || (random.below(1_000_000) as f64 / 100.0).to_bits() as i64));
-    // Empty strings are null in CSV.
+    // Empty strings are null in CSV. Some of the others have several lines.
     for column in columns.iter_mut().filter(|column| column.ty == Type::Text) {
+        column.texts.iter_mut().filter(|text| text.len() % 3 == 1).for_each(|text| *text = text.replace([' ', 'x'], "\n"));
         for value in &mut column.values {
             *value = value.filter(|number| !column.texts[*number as usize].is_empty());
         }

@@ -385,8 +385,10 @@ mod tests {
         Page { kind, values, data, uncompressed_len: data.len(), snappy: false }
     }
 
-    /// Reads batches, either all of their rows or only some, and compares what's there. Nulls are `None`.
-    fn check(pages: Vec<Page>, batches: &[(usize, Option<&[u32]>, &[Option<&str>])]) {
+    /// How many rows it has, which of them to read if it isn't all, and what's there. Nulls are `None`.
+    type Batch<'a> = (usize, Option<&'a [u32]>, &'a [Option<&'a str>]);
+
+    fn check(pages: Vec<Page>, batches: &[Batch]) {
         let schema = Schema { rows: 6, columns: vec![Column::new("x", Type::Text, true)], unsupported: vec![] };
         let query = compiler::parse("SELECT x FROM t", |_| Ok::<_, Error>(schema)).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();

@@ -228,12 +228,18 @@ impl<'a> ColumnReader<'a> {
     }
 
     /// Moves on by `rows` rows like `read`, but the result only has some of them, by number and in order. Doesn't do
-    /// anything if all values have to be decoded anyway.
+    /// anything if that isn't faster.
     pub fn read_some(&mut self, rows: usize, wanted: &[u32]) -> Option<ColumnBatch> {
         if self.open.as_ref().is_none_or(|page| page.rows == 0) {
             self.open = Some(self.next_page());
         }
-        if self.open.as_ref().is_some_and(|page| matches!(page.values.encoded, Encoded::Delta(_))) {
+        let is_faster = match self.open.as_ref().unwrap().values.encoded {
+            Encoded::Dictionary(_) => true,
+            Encoded::Plain => wanted.len() * FEW_PLAIN <= rows,
+            // All of them have to be decoded anyway.
+            Encoded::Converted(_) | Encoded::Delta(_) => false,
+        };
+        if !is_faster {
             return None;
         }
         let width = self.ty.width();
@@ -369,6 +375,9 @@ pub struct Codes<'a> {
 
 /// If at most one in this many values is needed, the others aren't decoded.
 const FEW: usize = 4;
+
+/// The same for plain values, which don't have to be decoded. It only helps if most cache lines aren't needed.
+const FEW_PLAIN: usize = 32;
 
 /// The rest of a run.
 #[derive(Clone, Copy)]

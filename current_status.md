@@ -169,6 +169,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
+| Proposed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |
@@ -556,6 +557,8 @@ Beyond what's in `clarifications.md`:
 **Local setup.** `local/` isn't checked in. If it's missing, the steps to recreate the data and tools are in the [poc README](poc/README.md).
 
 - `local/data`: integer data (20M rows) as a DuckDB database and Parquet, plus 10 ClickBench partitions (`hits_0`, `hits_10`, ... `hits_90`), about 3 GB in total, and TPC-H at scale factor 1 as Parquet (about 0.5 GB)
+- `local/data/reviews/books.json`: the first 1.05 GB of [book reviews from Amazon](research/20261223-file-formats.md#what-skipping-fields-is-worth), and `local/data/csv/lineitem.csv`, for reading JSON and CSV
+- `local/data/strings`: strings of different lengths and encodings, with the scripts that measured them
 - `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.5 GB)
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
 - DuckDB 2.0.1 comes from Homebrew

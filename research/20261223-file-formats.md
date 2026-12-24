@@ -158,6 +158,28 @@ A first baseline, from before the prototype. One filter plus a 6-group aggregati
 
 So for JSON and CSV, about 95% of the time is reading the file. DuckDB gets through JSON at about 3.4 GB/s here. The scripts for this weren't kept.
 
+### What skipping fields is worth
+
+Hand-written NEON code on one core of a Graviton5 (`m9g.xlarge`), on 2026-12-24. Times in ms are in the [plan for JSON and CSV](20261224-json-and-csv-plan.md#what-matters-most). For a query over a single field:
+
+- **JSON with long texts:** converting only that field instead of all is 2.5x faster, and going to the next line right after it makes that 3.3 to 9x.
+- **CSV with 16 short columns:** converting only that column gains 5%, and going to the next line right after it makes that 2.2 to 5.3x.
+
+The JSON file is the first 1.05 GB of [book reviews from Amazon](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Books_5.json.gz) from 2014. Kuba used this dataset with OctoSQL. The code is in `local/experiments/skipping-fields`, which isn't checked in.
+
+### Unusual files
+
+| | DuckDB 2.0.1 | DataFusion 56.0.0 |
+|---|---|---|
+| JSON with the same key twice in a line | Fails | Not tested on its own |
+| JSON line that's broken after the fields that a query needs | Fails | Fails |
+| CSV, an empty field, and `""` | Both are null | Both are null |
+| CSV, a line break in quotes | Works | Works |
+| CSV with `;` between columns | Finds out | Reads a single column |
+| CSV, 1st line has only text | Names of the columns | Names of the columns |
+
+Source: small files on 2026-12-24, which weren't kept
+
 ### Column types
 
 Both DuckDB and DataFusion find out the columns and their types from the first rows. OctoSQL uses the first 100, and combines all types that it sees for a field. DataFusion's sample ends somewhere between 500 and 1,500 rows, and DuckDB's between 1,500 and 30,000. DuckDB has the option `sample_size` for this.

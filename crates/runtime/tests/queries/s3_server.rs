@@ -163,9 +163,10 @@ fn error(status: u16, code: &str) -> (u16, String, Vec<u8>, Range<usize>) {
     (status, String::new(), xml.into_bytes(), 0..0)
 }
 
-fn etag(bytes: &[u8]) -> String {
-    let sum = bytes.iter().fold(0u64, |sum, b| sum.wrapping_mul(31).wrapping_add(*b as u64));
-    format!("\"{sum:x}\"")
+/// Every version of a file has its own address. A checksum of a large file for every request would take so long that
+/// they time out on a busy machine.
+fn etag(file: &Arc<Vec<u8>>) -> String {
+    format!("\"{:p}\"", Arc::as_ptr(file))
 }
 
 fn unescape(text: &str) -> String {

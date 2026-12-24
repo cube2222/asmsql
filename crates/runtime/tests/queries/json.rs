@@ -157,6 +157,7 @@ fn unusual_lines() {
     let rows = |file: &str, sql: &str| select(file, sql).unwrap().into_iter().map(|row| row.into_iter().map(|cell| cell.unwrap_or("NULL".into())).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
     // The first one of two with the same key counts, and keys can be escaped.
     assert_eq!(rows("{\"a\": 1, \"a\": 2}\n{\"\\u0061\": 3}\n", "SELECT a FROM t"), ["1", "3"]);
+    assert_eq!(rows("{\"a\": 5}\n{\"\\u0061\": 1, \"a\": 2}\n", "SELECT a FROM t"), ["5", "1"]);
     assert_eq!(rows("{}\n{\"a\": 1}\n{}", "SELECT a FROM t"), ["NULL", "1", "NULL"]);
     assert_eq!(rows("{}\n{}", "SELECT count(*) FROM t"), ["2"]);
     // The kernel can't search for these keys.
@@ -174,6 +175,13 @@ fn unusual_lines() {
     engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
     assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 77: there should be a key in quotes");
 
+    engine.add("t", open(&engine, LineFormat::Json, &[&"{\"a\": 1}\n{\"a\": null}\n{\"a\": nullx}\n"], false).unwrap());
+    assert!(error_of(engine.query("SELECT sum(a) FROM t")).contains("`nullx`"));
+
+    // The same if the kernel leaves the line to the simple version, because of what's in `s`.
+    let lines = "{\"a\": 1, \"s\": \"\", \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"s\": \": {\", \"b\": 2, oops\n";
+    engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
+    assert_eq!(crate::common::rows(&engine.query("SELECT sum(a), sum(b) FROM t").unwrap()), [[Some(5), Some(5)]]);
     // A line that was cut off, if one of the fields can't be found.
     let lines = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"te";
     engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());

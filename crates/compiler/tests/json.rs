@@ -271,6 +271,24 @@ fn any_lines() {
     assert!(found_some > 500);
 }
 
+/// The search for the end of a long string stops at the end of its line.
+#[test]
+fn long_strings_without_an_end() {
+    let random = &mut Random(7);
+    let keys = [JsonKey { name: b"text", number: 0, is_long: true }, JsonKey { name: b"id", number: 1, is_long: false }];
+    let search = JsonSearch::new(&keys, b"").unwrap();
+    for len in 0..200 {
+        for start in ["", "\\n"] {
+            let first = format!("{{\"text\": \"{start}{}\n", "x".repeat(len));
+            let file = with_slack((first.clone() + "{\"id\": 7, \"text\": \"\"}\n").as_bytes(), random);
+            let found = find(&search, 2, &file, None, 1000, true);
+            let next = first.len() as u32;
+            assert_eq!((found.starts, found.unusual), (vec![0, next], vec![0]));
+            assert_eq!(found.places, [[NOWHERE, next + 18], [NOWHERE, next + 7]]);
+        }
+    }
+}
+
 #[test]
 fn keys_that_are_not_clear() {
     fn new(name: &str) -> JsonKey<'_> {

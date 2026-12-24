@@ -468,7 +468,6 @@ pub fn unescape(has_many: bool) -> Function {
     f.ret(result);
 
     f.place(unusual);
-    f.set(to, text.fixed());
     f.str_w_at(row, rows, left);
     let more = f.add_x_imm(left, 1);
     f.set(left, more);

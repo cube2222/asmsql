@@ -2,6 +2,7 @@
 
 mod like;
 mod order;
+mod regex;
 mod search;
 mod substring;
 
@@ -9,6 +10,7 @@ use crate::{Bounds, ColumnType, Type, hash};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
+pub use regex::{Regex, WorkSize};
 pub use substring::Substring;
 use like::is_continuation;
 use std::{array::from_fn, fmt, ops::Range, sync::Arc};
@@ -118,11 +120,27 @@ pub enum TextFunction {
     Prefix(u32),
     /// A part of it, which is a string again.
     Substring(Substring),
+    /// Whether it matches a regular expression, or a string that's made from the matches.
+    Regex(Arc<Regex>),
 }
 
 /// Takes strings, how many there are, and where to write the results. Always returns 0. It must be possible to read
 /// [`TEXT_SLACK`] bytes after the last [`Text`].
-pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8) -> u64;
+///
+/// The last one is only for functions that [need it](TextFunction::needs_work). The memory has to be as large as
+/// [`TextFunction::work_size`] says. New strings are somewhere in it.
+pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8, *const TextWork) -> u64;
+
+/// Memory that some functions of text work with.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TextWork {
+    /// Where new strings go.
+    pub strings: *mut u8,
+    /// For regular expressions: what else can be tried, and what has failed before.
+    pub stack: *mut u8,
+    pub bitmap: *mut u8,
+}
 
 /// Without the sign, the order of numbers is the one of their bits.
 const SIGN: u64 = 1 << 63;
@@ -134,6 +152,7 @@ impl TextFunction {
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) => Type::Int64,
             TextFunction::Substring(_) => Type::Text,
+            TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
         }
     }
 
@@ -153,6 +172,7 @@ impl TextFunction {
             TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
             TextFunction::Prefix(64) | TextFunction::Substring(_) => Bounds::ANY,
+            TextFunction::Regex(_) => self.ty().limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
         }
     }
@@ -171,6 +191,7 @@ impl TextFunction {
             TextFunction::Hash => hash::of_text(text) as i64,
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
+            TextFunction::Regex(regex) => regex.apply(text),
             TextFunction::Substring(_) => unreachable!("the result is a string"),
         }
     }
@@ -179,14 +200,17 @@ impl TextFunction {
     pub fn apply_text(&self, text: &[u8]) -> Vec<u8> {
         match self {
             TextFunction::Substring(substring) => substring.apply(text).to_vec(),
+            TextFunction::Regex(regex) => regex.apply_text(text),
             _ => unreachable!("the result is a number"),
         }
     }
 
     /// The kernel that calculates it for many strings.
     pub fn generate(&self) -> Function {
-        if let TextFunction::Hash = self {
-            return hash::of_texts();
+        match self {
+            TextFunction::Hash => return hash::of_texts(),
+            TextFunction::Regex(regex) => return regex.generate(),
+            _ => {}
         }
         let mut f = Builder::new();
         let (input, left, out) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
@@ -216,7 +240,17 @@ impl TextFunction {
         f.finish()
     }
 
-    /// Emits the calculation for a single string, unless it's the hash. This can start new blocks. The constants in the function have to
+    /// Whether its kernel gets a [`TextWork`].
+    pub fn needs_work(&self) -> bool {
+        matches!(self, TextFunction::Regex(_))
+    }
+
+    /// How much memory that needs for strings with these lengths.
+    pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
+        if let TextFunction::Regex(regex) = self { regex.work_size(lens) } else { WorkSize::default() }
+    }
+
+    /// Emits the calculation for a single string, unless it's one that has a kernel of its own. This can start new blocks. The constants in the function have to
     /// exist for as long as the code does.
     pub fn emit(&self, f: &mut Builder, text: TextVars) -> Val<X> {
         let TextVars { first, rest, .. } = text;
@@ -227,7 +261,7 @@ impl TextFunction {
             TextFunction::Like(pattern) => search::matches(f, text, pattern),
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
-            TextFunction::Hash => unreachable!("it has a kernel of its own"),
+            TextFunction::Hash | TextFunction::Regex(_) => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Substring(_) => unreachable!("the result is a string"),
         }
@@ -252,6 +286,7 @@ impl TextFunction {
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
             TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) | TextFunction::Substring(_) => None,
+            TextFunction::Regex(_) => None,
         }
     }
 
@@ -265,7 +300,8 @@ impl TextFunction {
         };
         let table = BITS.as_ptr_range();
         let table = table.start as usize..table.end as usize;
-        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain([table]).collect()
+        let of_regex = if let TextFunction::Regex(regex) = self { regex.memory() } else { vec![] };
+        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_regex).chain([table]).collect()
     }
 }
 
@@ -535,6 +571,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
+            TextFunction::Regex(regex) => write!(f, "{regex:?}"),
         }
     }
 }

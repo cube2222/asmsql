@@ -255,7 +255,7 @@ mod tests {
     fn plan_with(sql: &str, unsupported: Vec<UnsupportedColumn>) -> Result<Query> {
         let columns = [
             ("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4)), ("small", Type::Float32),
-            ("large", Type::Float64), ("t", Type::Timestamp),
+            ("large", Type::Float64), ("t", Type::Timestamp), ("name", Type::Text),
         ];
         let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
         parse(sql, |table| {
@@ -385,11 +385,11 @@ mod tests {
         assert_eq!(query("select a as x, count(*) as n from ints group by 1 having n > 5").1, compare(Comparison::Gt, long(1), 5));
         assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(0), 5)));
         let all = |sql| plan_with(sql, vec![]).map(|query| query.plan);
-        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price, small, large, t") else { panic!() };
-        assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp)]);
+        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price, small, large, t, name") else { panic!() };
+        assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp), Expr::column(8, Type::Text)]);
         assert!(matches!(all("select * from ints group by v"), Err(Error::NotGrouped(name)) if name == "a"));
         let Ok(Plan::Project { columns, .. }) = all("select *, a from ints") else { panic!() };
-        assert_eq!(columns, [int(0), long(1), Expr::column(2, Type::Date), Expr::column(3, decimal(9, 2)), Expr::column(4, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp), int(0)]);
+        assert_eq!(columns, [int(0), long(1), Expr::column(2, Type::Date), Expr::column(3, decimal(9, 2)), Expr::column(4, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp), Expr::column(8, Type::Text), int(0)]);
         assert!(matches!(plan("select a, count(*) as v from ints group by a having v > 5"), Err(Error::NotGrouped(_))));
 
         let sum = Expr::arithmetic(Arithmetic::Add, int(0), Expr::constant(1, Type::Int32), Type::Int32);
@@ -697,6 +697,14 @@ mod tests {
 
     /// Nothing may be ignored silently, because that would give wrong results.
     #[test]
+    fn regular_expressions_of_a_word_are_patterns() {
+        let filter = |sql: &str| format!("{:?}", plan(sql).unwrap());
+        for (regex, like) in [("'google'", "'%google%'"), ("'a_b'", "'%a\\_b%' escape '\\'")] {
+            assert_eq!(filter(&format!("select count(*) from ints where regexp_matches(name, {regex})")), filter(&format!("select count(*) from ints where name like {like}")));
+        }
+    }
+
+    #[test]
     fn unsupported_queries_fail() {
         for sql in [
             "select 1",
@@ -812,6 +820,21 @@ mod tests {
             "select max(substring(a, 1, 2)) from ints",
             "select max(substring('text', a)) from ints",
             "select max(substring('text', 2, -1)) from ints",
+            "select count(regexp_extract(name, name)) from ints",
+            "select count(regexp_extract(name, 'a', 1)) from ints",
+            "select count(regexp_extract(name, 'a', a)) from ints",
+            "select count(regexp_extract(name, 'a', 0, 'g')) from ints",
+            "select count(regexp_extract(a, 'a')) from ints",
+            "select count(regexp_replace(name, 'a')) from ints",
+            "select count(regexp_replace(name, 'a', '\\1')) from ints",
+            "select count(regexp_replace(name, '(a)\\1', '')) from ints",
+            "select count(*) from ints where regexp_matches(name, '(a')",
+            "select count(*) from ints where regexp_matches(name, '(?=a)')",
+            "select count(*) from ints where regexp_matches(name, 'a{1001}')",
+            "select count(*) from ints where regexp_matches(name, '(((a{100}){100}){100})')",
+            "select count(*) from ints where regexp_matches(name, 'a', 'x')",
+            "select count(*) from ints where regexp_matches(name)",
+            "select count(*) from ints where regexp_matches(name, name)",
             "select sum(a) from ints; select sum(a) from ints",
             "select sum(url) from ints",
         ] {

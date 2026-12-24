@@ -329,6 +329,8 @@ instructions! { cpu;
         "rbit x{d}, x{n}\nclz x{d}, x{d}" [0xdac00000 | n << 5 | d, 0xdac01000 | d << 5 | d] { n.trailing_zeros() as u64 }
     /// Only looks at the low 6 bits of `by`.
     lsr_x_by(n: X, by: X) -> (d: X) "lsr x{d}, x{n}, x{by}" [0x9ac02400 | by << 16 | n << 5 | d] { n >> (by & 63) }
+    /// The same in the other direction.
+    lsl_x_by(n: X, by: X) -> (d: X) "lsl x{d}, x{n}, x{by}" [0x9ac02000 | by << 16 | n << 5 | d] { n << (by & 63) }
     /// Keeps the sign.
     asr_x(n: X, by: Shift64) -> (d: X)
         "asr x{d}, x{n}, #{by}" [0x9340fc00 | by << 16 | n << 5 | d] { (n as i64 >> by) as u64 }
@@ -550,6 +552,10 @@ instructions! { cpu;
     ushr_16b(n: B16, by: Right8) -> (d: B16)
         "ushr v{d}.16b, v{n}.16b, #{by}" [0x6f000400 | (16 - by) << 16 | n << 5 | d] { n.map(|n| (n as u32 >> by) as u8) }
     /// The sums of neighboring lanes of `n`, then those of `m`.
+    /// The four bits in the middle of each pair of bytes. If all bits of each byte are the same, these are four bits for each
+    /// byte.
+    nibbles_16b(n: B16) -> (d: D) "shrn v{d}.8b, v{n}.8h, #4" [0x0f0c8400 | n << 5 | d]
+        { (0..8).fold(0, |all, i| all | (((n[2 * i] as u64 | (n[2 * i + 1] as u64) << 8) >> 4 & 0xff) << (8 * i))) }
     addp_16b(n: B16, m: B16) -> (d: B16)
         "addp v{d}.16b, v{n}.16b, v{m}.16b" [0x4e20bc00 | m << 16 | n << 5 | d]
         { from_fn(|i| { let from = if i < 8 { n } else { m }; from[i % 8 * 2].wrapping_add(from[i % 8 * 2 + 1]) }) }

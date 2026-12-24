@@ -180,6 +180,19 @@ fn floats(writer: &str) -> PathBuf {
     output
 }
 
+/// Writes a file with lines of a log and when they happened, unless it exists.
+fn events() -> PathBuf {
+    let output = data().join("bench/events.parquet");
+    if !output.exists() {
+        let word = |n| format!("(['error', 'user', 'login', 'timeout', 'at', 'from', 'request', 'done', 'retry', 'GET', 'POST', '/index.html', 'cache'])[1 + (hash(i, {n}) % 13)::INTEGER]");
+        let address = "CASE WHEN hash(i, 4) % 3 = 0 THEN ' user' || hash(i, 5) % 977 || '@example' || hash(i, 6) % 7 || '.com ' ELSE ' ' END";
+        let message = format!("{} || ' ' || {} || {address} || {} || ' ' || hash(i, 7) % 100000", word(1), word(2), word(3));
+        let time = "TIMESTAMP '2024-01-01' + INTERVAL (hash(i) % 31536000000) MILLISECOND";
+        duckdb(None, &format!("COPY (SELECT {time} AS time, {message} AS message FROM range(5000000) t(i)) TO '{}' (FORMAT parquet);\n", output.display()));
+    }
+    output
+}
+
 fn queries() -> Vec<Query> {
     let query = |name: String, sql: &str, source| Query { name, sql: sql.into(), source };
     let filter = "SELECT sum(v), count(*) FROM {} WHERE a < 500000";
@@ -228,7 +241,59 @@ fn queries() -> Vec<Query> {
     sorting_queries(&mut queries);
     expression_queries(&mut queries);
     float_queries(&mut queries);
+    function_queries(&mut queries);
     queries
+}
+
+/// Dates and times, `CASE`, parts of strings, and regular expressions.
+fn function_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source: &Source| queries.push(Query { name: format!("functions, {name}"), sql: sql.into(), source: source.clone() });
+    let tpch = |table: &str| Source::Files(data().join(format!("tpch/{table}_duckdb.parquet")));
+    let revenue = "sum(l_extendedprice * (1 - l_discount))";
+    let year = "extract(year FROM l_shipdate)";
+    let month = "date_trunc('month', l_shipdate)";
+    for (name, sql) in [
+        ("year of a date", format!("SELECT {year}, {revenue} FROM {{}} GROUP BY {year}")),
+        ("month of a date", format!("SELECT {month}, {revenue} FROM {{}} GROUP BY {month}")),
+        ("case, numbers", "SELECT sum(CASE WHEN l_discount > 0.05 THEN l_extendedprice ELSE 0 END), sum(CASE l_linenumber WHEN 1 THEN l_quantity WHEN 2 THEN l_tax END) FROM {}".into()),
+        ("case, strings", "SELECT l_linenumber, sum(CASE WHEN l_shipmode IN ('MAIL', 'SHIP') THEN 1 ELSE 0 END), sum(CASE WHEN l_shipinstruct LIKE 'DELIVER%' THEN l_extendedprice ELSE 0 END) FROM {} GROUP BY l_linenumber".into()),
+        ("regex, rare", "SELECT count(*) FROM {} WHERE regexp_matches(l_comment, 'fox(es)? (sleep|nag)')".into()),
+        ("regex, common", "SELECT count(*) FROM {} WHERE regexp_matches(l_comment, '[a-z]+ [a-z]+')".into()),
+    ] {
+        add(name, &sql, &tpch("lineitem"));
+    }
+    for (name, sql) in [
+        ("substring", "SELECT substring(o_comment, 1, 2), count(*) FROM {} GROUP BY substring(o_comment, 1, 2)"),
+        ("substring, dictionary", "SELECT count(*) FROM {} WHERE substring(o_clerk, 13, 3) < '100'"),
+        ("substring, filter", "SELECT count(*) FROM {} WHERE substring(o_comment, 3, 5) < 'c'"),
+        ("regex, bitmap", "SELECT count(*) FROM {} WHERE regexp_matches(o_comment, 'special.*requests')"),
+    ] {
+        add(name, sql, &tpch("orders"));
+    }
+    for (name, sql) in [
+        ("hour of a time", "SELECT extract(hour FROM time), count(*) FROM {} GROUP BY extract(hour FROM time)"),
+        ("truncated times", "SELECT date_trunc('hour', time), count(*) FROM {} GROUP BY date_trunc('hour', time)"),
+        ("range of times", "SELECT count(*), min(time), max(time) FROM {} WHERE time >= TIMESTAMP '2024-03-01 12:00:00' AND time < TIMESTAMP '2024-03-01 12:00:00' + INTERVAL '45' DAY"),
+        ("regex, words", "SELECT count(*) FROM {} WHERE regexp_matches(message, 'error|timeout|retry')"),
+        ("regex, group", "SELECT regexp_replace(message, '^.* user([0-9]+)@.*$', '\\1'), count(*) FROM {} WHERE message LIKE '%@%' GROUP BY regexp_replace(message, '^.* user([0-9]+)@.*$', '\\1')"),
+        ("regex, all numbers", "SELECT regexp_replace(message, '[0-9]+', 'N', 'g'), count(*) FROM {} GROUP BY regexp_replace(message, '[0-9]+', 'N', 'g')"),
+    ] {
+        add(name, sql, &Source::Files(events()));
+    }
+    let hits = Source::Files(data().join("hits/*.parquet"));
+    let minute = "extract(minute FROM make_timestamp(\"EventTime\" * 1000000))";
+    let start = "date_trunc('minute', make_timestamp(\"EventTime\" * 1000000))";
+    let host = "regexp_replace(\"Referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')";
+    let source = "CASE WHEN \"SearchEngineID\" = 0 AND \"AdvEngineID\" = 0 THEN \"Referer\" ELSE '' END";
+    let one = |first: u32, last: u32| format!("WHERE \"CounterID\" = 62 AND \"EventDate\" >= {first} AND \"EventDate\" <= {last}");
+    for (name, sql) in [
+        ("q19", format!("SELECT \"UserID\", {minute}, \"SearchPhrase\", count(*) FROM {{}} GROUP BY \"UserID\", {minute}, \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10")),
+        ("q29", format!("SELECT {host}, avg(length(\"Referer\")), count(*), min(\"Referer\") FROM {{}} WHERE \"Referer\" <> '' GROUP BY {host} HAVING count(*) > 10000 ORDER BY avg(length(\"Referer\")) DESC LIMIT 25")),
+        ("q40", format!("SELECT \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", {source}, \"URL\", count(*) FROM {{}} {} AND \"IsRefresh\" = 0 GROUP BY \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", {source}, \"URL\" ORDER BY count(*) DESC LIMIT 10 OFFSET 1000", one(15887, 15917))),
+        ("q43", format!("SELECT {start}, count(*) FROM {{}} {} AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 GROUP BY {start} ORDER BY {start} LIMIT 10 OFFSET 1000", one(15900, 15901))),
+    ] {
+        add(&format!("clickbench {name}"), &sql, &hits);
+    }
 }
 
 /// Calculations with floats, and dividing whole numbers.
@@ -510,7 +575,7 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
         Source::Files(path) => (None, format!("'{}'", path.display()), String::new()),
     };
     let sql = query.sql.replace("{}", &table);
-    let mut script = format!("SET enable_progress_bar = false;\n.mode trash\n{setup}.timer on\n");
+    let mut script = format!("SET enable_progress_bar = false;\nSET binary_as_string = true;\n.mode trash\n{setup}.timer on\n");
     script += &format!("{sql};\n").repeat(warmups + RUNS);
     Times::new(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
 }
@@ -528,8 +593,10 @@ fn time_datafusion(query: &Query, warmups: usize) -> Times {
         }
         Source::Files(path) => (String::new(), format!("'{}'", path.display())),
     };
-    // It has no `//`, but its `/` does the same for whole numbers.
-    let queries = format!("{};\n", query.sql.replace("//", "/").replace("{}", &table)).repeat(warmups + RUNS);
+    // It has no `//`, but its `/` does the same for whole numbers. Some functions have other names.
+    let sql = query.sql.replace(" // ", " / ").replace("regexp_matches(", "regexp_like(").replace("make_timestamp(", "to_timestamp_micros(");
+    let queries = format!("{};\n", sql.replace("{}", &table)).repeat(warmups + RUNS);
+    let setup = format!("SET datafusion.execution.parquet.binary_as_string = true;\n{setup}");
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
     // It leaves its history in the current directory. This format only prints how many rows there are.
     command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());

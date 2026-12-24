@@ -8,8 +8,12 @@ use super::{
     runs::{Levels, find_present},
     strings::{StringBuffers, Strings},
 };
-use crate::{batch::TextKernels, kernels::decode, sink::BATCH};
-use compiler::{ColumnBatch, ColumnType, DECODE_SLACK, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextFn};
+use crate::{
+    batch::{Results, TextKernel, TextKernels, WorkBuffers},
+    kernels::decode,
+    sink::BATCH,
+};
+use compiler::{ColumnBatch, ColumnType, DECODE_SLACK, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text};
 use std::{iter::Peekable, ptr::null, vec::IntoIter};
 
 const _: () = assert!(TEXT_SLACK <= PADDING && DECODE_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
@@ -43,28 +47,27 @@ pub struct TextBuffers {
 /// For something that a query needs of the column: the strings themselves, or a function of them.
 #[derive(Default)]
 struct OutputBuffers {
-    /// The results for all entries of the dictionary.
+    /// The results for all entries of the dictionary, and memory for new strings that are part of them.
     entries: Vec<u8>,
+    entry_work: WorkBuffers,
     /// Which of the batch's values are needed, and what they are.
     positions: Vec<u32>,
     codes: Vec<u32>,
     texts: Vec<Text>,
-    values: Vec<u8>,
+    values: Results,
     /// The same at their rows.
     expanded: Vec<u8>,
     valid: Vec<u8>,
 }
 
 struct Output<'a> {
-    function: Option<TextFn>,
+    function: Option<TextKernel<'a>>,
     /// If it's a function of another output, which one.
     of: Option<usize>,
     ty: ColumnType,
     /// Whether the results for the dictionary are there, and how many values were calculated without them.
     has_entries: bool,
     calculated: usize,
-    /// The results for the values of the batch that were needed last, and how many these are.
-    done: Option<(*const u8, usize)>,
     buffers: &'a mut OutputBuffers,
 }
 
@@ -108,7 +111,7 @@ enum PageValues<'a> {
 
 impl<'a> TextReader<'a> {
     /// The outputs are columns of the query, by number.
-    pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, kernels: &TextKernels, outputs: &[usize]) -> Self {
+    pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, kernels: &TextKernels<'a>, outputs: &[usize]) -> Self {
         let TextBuffers { dictionary_page, dictionary, page, strings, levels, codes, texts, valid, positions, some_valid, all_codes, outputs: output_buffers } = buffers;
         codes.resize(ROOM, 0);
         texts.resize(ROOM, Text::default());
@@ -118,7 +121,7 @@ impl<'a> TextReader<'a> {
         let mut pages = pages.into_iter().peekable();
         let output = |(&column, buffers): (&usize, &'a mut OutputBuffers)| {
             let of = kernels.columns[column].of.map(|of| outputs.iter().position(|column| *column == of).expect("it's about the same column"));
-            Output { function: kernels.get(column), of, ty: kernels.columns[column].ty, has_entries: false, calculated: 0, done: None, buffers }
+            Output { function: kernels.get(column), of, ty: kernels.columns[column].ty, has_entries: false, calculated: 0, buffers }
         };
         TextReader {
             optional,
@@ -212,7 +215,7 @@ impl<'a> TextReader<'a> {
     fn start_batch(&mut self) {
         self.strings.start_batch();
         (self.present, self.has_codes) = (0, true);
-        self.outputs.iter_mut().for_each(|output| output.done = None);
+        self.outputs.iter_mut().for_each(|output| output.buffers.values.start_batch());
     }
 
     /// Reads the next rows, or just some of them, if the query won't need others later (`are_last`). The strings are valid
@@ -327,13 +330,10 @@ struct Source<'a> {
 impl Source<'_> {
     /// The values of an output, without gaps for nulls.
     fn calculate(&self, outputs: &mut [Output], number: usize) -> *const u8 {
-        if let Some((done, count)) = outputs[number].done
-            && count == self.count
-        {
-            // These are the same ones, because values are only ruled out.
-            return done;
-        }
         let (count, of) = (self.count, outputs[number].of);
+        if let Some(values) = outputs[number].buffers.values.get(count) {
+            return values;
+        }
         // If the dictionary is large and few values are needed, it's not worth calculating all of it.
         let is_entry = self.codes.is_some() && {
             let Output { function, has_entries, calculated, .. } = &mut outputs[number];
@@ -344,11 +344,8 @@ impl Source<'_> {
         };
         let entries = is_entry.then(|| self.entries(outputs, number));
         let texts = of.filter(|_| !is_entry).map(|of| self.calculate(outputs, of).cast::<Text>());
-        let Output { function, ty, done, buffers, .. } = &mut outputs[number];
+        let Output { function, ty, buffers, .. } = &mut outputs[number];
         let OutputBuffers { codes: some_codes, texts: some_texts, values, .. } = &mut **buffers;
-        values.resize(ROOM * ty.width(), 0);
-        let to = values.as_mut_ptr();
-        let mut out = to.cast_const();
         let codes = self.codes.filter(|_| texts.is_none()).map(|codes| {
             self.needed.map_or(&codes[..count], |needed| {
                 pick(ColumnType::Int32, codes, needed, some_codes);
@@ -356,7 +353,9 @@ impl Source<'_> {
             })
         });
         if let (Some(entries), Some(codes)) = (entries, codes) {
+            let (to, _) = values.add(count, *ty);
             unsafe { gather(*ty, entries, codes.as_ptr(), count, to) };
+            to
         } else {
             let texts = texts.unwrap_or_else(|| match (codes, self.needed) {
                 (Some(codes), _) => {
@@ -369,13 +368,11 @@ impl Source<'_> {
                 }
                 (None, None) => self.texts.as_ptr(),
             });
-            match function {
-                Some(function) => _ = unsafe { function(texts, count, to) },
-                None => out = texts.cast(),
-            }
+            let Some(function) = function else { return texts.cast() };
+            let (to, work) = values.add(count, *ty);
+            unsafe { function.run(texts, count, to, work) };
+            to
         }
-        *done = Some((out, count));
-        out
     }
 
     /// The results for all entries of the dictionary, which are only calculated once.
@@ -383,10 +380,11 @@ impl Source<'_> {
         let texts = outputs[number].of.map_or(self.dictionary.as_ptr(), |of| self.entries(outputs, of).cast());
         let Output { function, ty, has_entries, buffers, .. } = &mut outputs[number];
         let Some(function) = function else { return texts.cast() };
+        let buffers = &mut **buffers;
         let entries = &mut buffers.entries;
         if !std::mem::replace(has_entries, true) {
             entries.resize(self.dictionary.len() * ty.width() + TEXT_SLACK, 0);
-            unsafe { function(texts, self.dictionary.len(), entries.as_mut_ptr()) };
+            unsafe { function.run(texts, self.dictionary.len(), entries.as_mut_ptr(), &mut buffers.entry_work) };
         }
         entries.as_ptr()
     }

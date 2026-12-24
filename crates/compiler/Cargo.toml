@@ -7,3 +7,7 @@ edition.workspace = true
 backend = { path = "../backend" }
 sqlparser = "0.64.0"
 thiserror = "2.0.21"
+
+[[bench]]
+name = "regex"
+harness = false

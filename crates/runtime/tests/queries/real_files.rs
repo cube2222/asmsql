@@ -152,6 +152,7 @@ fn clickbench_queries() {
         "SELECT UserID FROM hits WHERE UserID = 435090932899640449".into(),
         format!("SELECT {} FROM hits", widths.join(", ")),
     ];
+    let host = "regexp_replace(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')";
     let source = "CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END";
     let minute = "date_trunc('minute', epoch_ms(EventTime * 1000))";
     let sorted_by = |outputs: usize, columns: &str, rest: String, key: &str, limit: Option<usize>, offset: usize| {
@@ -188,6 +189,7 @@ fn clickbench_queries() {
         sorted(4, "UserID, extract(minute FROM epoch_ms(EventTime * 1000)) AS m, SearchPhrase, COUNT(*)", "GROUP BY UserID, extract(minute FROM epoch_ms(EventTime * 1000)), SearchPhrase".into(), Some(10), 0),
         sorted(6, &format!("TraficSourceID, SearchEngineID, AdvEngineID, {source} AS Src, URL AS Dst, COUNT(*) AS PageViews"), format!("WHERE CounterID = 62 AND {days} GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, {source}, URL"), Some(10), 1000),
         sorted_by(2, &format!("{minute} AS M, COUNT(*) AS PageViews"), format!("WHERE CounterID = 62 AND {} AND DontCountHits = 0 GROUP BY {minute}", days.replace("07-01", "07-14").replace("07-31", "07-15")), minute, Some(10), 1000),
+        sorted_by(4, &format!("{host} AS k, AVG(strlen(Referer)) AS l, COUNT(*) AS c, MIN(Referer)"), format!("WHERE Referer <> '' GROUP BY {host} HAVING COUNT(*) > 1000"), "AVG(strlen(Referer)) DESC", Some(25), 0),
         // Not from there, but all of the strings have to be sorted.
         sorted_by(2, "URL, UserID", "WHERE RegionID = 229".into(), "URL", None, 0),
         sorted_by(2, "Title, COUNT(*)", "GROUP BY Title".into(), "Title DESC", Some(5000), 100),

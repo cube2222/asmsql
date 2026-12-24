@@ -176,7 +176,7 @@ fn word(bytes: &[u8]) -> u64 {
 
 /// Compares the bytes at a pointer, and returns 0 if they are the right ones. If there are fewer than 8, it still reads
 /// that many.
-fn differs(f: &mut Builder, at: Val<P>, bytes: &[u8], fold: &[u8]) -> Val<X> {
+pub(super) fn differs(f: &mut Builder, at: Val<P>, bytes: &[u8], fold: &[u8]) -> Val<X> {
     let n = bytes.len();
     if n <= 16 {
         let ends = if n <= 8 { vec![0] } else { vec![0, n - 8] };
@@ -560,7 +560,13 @@ fn runs(part: &[Symbol]) -> Vec<Range<usize>> {
 /// Roughly which share of the bytes in a text this one finds. An estimate for a mix of prose, names, URLs and code, which
 /// only has to tell common bytes from rare ones.
 fn share(probe: &Probe) -> f64 {
-    let of_byte = |byte: u8| match byte {
+    let matching = (0..=255).filter(|byte| byte | probe.fold == probe.byte);
+    matching.map(share_of_byte).sum::<u32>() as f64 / 1000.0
+}
+
+/// The same for a byte, times 1000.
+pub(super) fn share_of_byte(byte: u8) -> u32 {
+    match byte {
         b' ' => 80,
         b'e' => 80,
         b'a' | b't' | b'o' | b'i' => 60,
@@ -575,7 +581,5 @@ fn share(probe: &Probe) -> f64 {
         0x80..=0xbf => 20,
         0xc0.. => 10,
         _ => 1,
-    };
-    let matching = (0..=255).filter(|byte| byte | probe.fold == probe.byte);
-    matching.map(of_byte).sum::<u32>() as f64 / 1000.0
+    }
 }

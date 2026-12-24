@@ -2,11 +2,11 @@
 
 use crate::{
     Column, Result, Schema, Type,
-    batch::{Columns, TextKernels},
+    batch::{Columns, Results, TextKernels},
     schedule::Stop,
     sink::{BATCH, Sink},
 };
-use compiler::{ColumnBatch, ColumnType, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
+use compiler::{ColumnBatch, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
 use std::{ops::Range, ptr::null, slice::from_raw_parts, sync::Arc};
 
 const MORSEL: usize = 128 * 1024;
@@ -128,7 +128,7 @@ impl MemoryTable {
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let mut batch = MemoryBatch { table: self, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| vec![]).collect(), done: vec![None; columns.columns.len()] };
+        let mut batch = MemoryBatch { table: self, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| Results::default()).collect() };
         let number = morsel.start / MORSEL;
         sink.start_morsel(number);
         for start in morsel.clone().step_by(BATCH) {
@@ -137,6 +137,7 @@ impl MemoryTable {
             }
             let rows = BATCH.min(morsel.end - start);
             (batch.start, batch.rows) = (start, rows);
+            batch.results.iter_mut().for_each(Results::start_batch);
             unsafe { sink.batch(&mut batch, rows)? };
         }
         sink.end_morsel();
@@ -149,10 +150,8 @@ struct MemoryBatch<'a> {
     start: usize,
     rows: usize,
     functions: &'a TextKernels<'a>,
-    /// Results of functions, by column, and what they are about: a batch, and how many of its rows. Later calls are only for
-    /// fewer of them, so if there are as many, they are the same.
-    results: Vec<Vec<u8>>,
-    done: Vec<Option<(usize, usize)>>,
+    /// Of functions, by column.
+    results: Vec<Results>,
 }
 
 impl MemoryBatch<'_> {
@@ -164,14 +163,14 @@ impl MemoryBatch<'_> {
     fn calculate(&mut self, column: usize, texts: *const Text, count: usize) -> *const u8 {
         let Some(function) = self.functions.get(column) else { return texts.cast() };
         // Several functions can need the same one first.
-        if self.done[column] != Some((self.start, count)) {
-            let texts = self.functions.columns[column].of.map_or(texts, |of| self.calculate(of, texts, count).cast());
-            let results = &mut self.results[column];
-            results.resize((BATCH + ROWS_PER_STEP) * ColumnType::Text.width(), 0);
-            unsafe { function(texts, count, results.as_mut_ptr()) };
-            self.done[column] = Some((self.start, count));
+        if let Some(results) = self.results[column].get(count) {
+            return results;
         }
-        self.results[column].as_ptr()
+        let of = &self.functions.columns[column];
+        let texts = of.of.map_or(texts, |of| self.calculate(of, texts, count).cast());
+        let (results, work) = self.results[column].add(count, of.ty);
+        unsafe { function.run(texts, count, results, work) };
+        results
     }
 }
 

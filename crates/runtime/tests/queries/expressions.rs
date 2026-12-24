@@ -1264,20 +1264,34 @@ fn failures_after_the_first_rows() {
             ("s LIKE '%5' AND k % 100 < 50 AND s <> 'x'", |k| k % 7 == 5 && k % 100 < 50),
         ] {
             let needed: Vec<i64> = (0..ROWS).filter(|k| passes(*k)).collect();
-            let before = needed.iter().position(|k| bad.contains(k)).unwrap_or(usize::MAX);
-            for needed_rows in [1, before.saturating_sub(1), before, before.saturating_add(1), needed.len()] {
-                let end = needed_rows.min(needed.len());
-                let offset = random.below(end + 1);
-                let limits = format!("LIMIT {} OFFSET {offset}", end - offset);
-                // The error is in the filter, or in the result.
-                for sql in [format!("SELECT k FROM t WHERE {filter} AND 5 // (1 - bad) = 5 {limits}"), format!("SELECT k * (5 // (1 - bad)) FROM t WHERE {filter} {limits}")] {
+            // The error is in the filter, or in the result, or in a branch that only some of the rows take. Those have to give the
+            // same strings as well, although the kernel runs more than once.
+            let branch = "CASE WHEN k % 2 = 0 THEN 5 // (1 - bad) ELSE 5 END";
+            let text = "regexp_replace(s, '([a-z]+) ([0-9])', '\\2 of the \\1s')";
+            for (list, condition, is_taken) in [
+                ("k", "5 // (1 - bad) = 5", (|_| true) as fn(i64) -> bool),
+                ("k * (5 // (1 - bad))", "TRUE", |_| true),
+                ("k", &format!("{branch} = 5"), |k| k % 2 == 0),
+                (&format!("k * ({branch}), {text}"), "TRUE", |k| k % 2 == 0),
+                ("k", "CASE WHEN k % 2 = 0 THEN 5 ELSE 5 // (1 - bad) END = 5", |k| k % 2 == 1),
+                // The condition is null for odd numbers.
+                ("k * CASE WHEN nullif(k % 2, 1) = 0 THEN 5 ELSE 5 // (1 - bad) END", "TRUE", |k| k % 2 == 1),
+                (&format!("k, CASE WHEN {branch} = 5 THEN {text} END"), &format!("{text} <> 'x'"), |k| k % 2 == 0),
+            ] {
+                let before = needed.iter().position(|k| bad.contains(k) && is_taken(*k)).unwrap_or(usize::MAX);
+                for needed_rows in [1, before.saturating_sub(1), before, before.saturating_add(1), needed.len()] {
+                    let end = needed_rows.min(needed.len());
+                    let offset = random.below(end + 1);
+                    let sql = format!("SELECT {list} FROM t WHERE {filter} AND {condition} LIMIT {} OFFSET {offset}", end - offset);
                     for (name, engine) in &engines {
                         let context = format!("{sql} -- {name}, {bad:?} are bad");
                         match engine.query(&sql) {
                             Ok(result) => {
                                 assert!(end <= before || end == offset, "{context}: it should fail");
-                                let factor = if sql.starts_with("SELECT k *") { 5 } else { 1 };
-                                let expected: Vec<_> = needed[offset..end].iter().map(|k| [Some(Cell::Number((k * factor) as i128))]).collect();
+                                let factor = if list.starts_with("k *") { 5 } else { 1 };
+                                let number = |k: &i64| Some(Cell::Number((k * factor) as i128));
+                                let text = |k: &i64| list.contains("regexp").then(|| Some(Cell::Text(format!("row {} of the numbers", k % 7))));
+                                let expected: Vec<Vec<_>> = needed[offset..end].iter().map(|k| [number(k)].into_iter().chain(text(k)).collect()).collect();
                                 assert_eq!(cells(&result), expected, "{context}");
                             }
                             Err(Compiler(DivisionByZero)) => assert!(end > before, "{context}: it should not fail"),

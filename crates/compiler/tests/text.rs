@@ -2,7 +2,7 @@
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    Substring,
+    Regex, Substring, TextWork, WorkSize,
     ColumnType, CompareFn, Comparison, End, Pattern, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
     TextRange, Type, compare_columns, compare_texts,
 };
@@ -117,6 +117,56 @@ impl Views {
     }
 }
 
+fn text(numbers: &[u8]) -> Text {
+    let number = |at: usize| u64::from_le_bytes(numbers[at..][..8].try_into().unwrap());
+    Text { first: number(0), rest: number(8) }
+}
+
+/// Parts of patterns that often match the words in `texts`.
+fn regex(random: &mut Random, depth: usize) -> String {
+    const PARTS: [&str; 34] = [
+        "a", "b", "k", "K", "é", "рост", "€", "😀", " ", "%", ".", "[ab]", "[^a]", "[a-z]", "[A-Za-z]", "\\w", "\\W", "\\d", "\\s", "[é-ю]", "[^é😀]", "[aé]", "kiosk", "osk", "longer one", "32 characters", "^", "$", "\\b",
+        "\\B", "", "(?i:k)", "(?i:É)", "[a-k%]",
+    ];
+    const REPEATED: [&str; 14] = ["*", "+", "?", "*?", "+?", "??", "{2}", "{2,}", "{1,3}", "{0,2}?", "{3,5}", "{2,3}?", "{0}", "{4}"];
+    match random.below(if depth == 0 { 3 } else { 9 }) {
+        0..3 => PARTS[random.below(PARTS.len())].into(),
+        3 | 4 => (0..2 + random.below(3)).map(|_| regex(random, depth - 1)).collect(),
+        5 => (0..2 + random.below(2)).map(|_| regex(random, depth - 1)).collect::<Vec<_>>().join("|"),
+        6 => format!("({})", regex(random, depth - 1)),
+        _ => {
+            let (part, repeated) = (regex(random, depth - 1), REPEATED[random.below(REPEATED.len())]);
+            format!("{}{part}){repeated}", ["(", "(?:"][random.below(2)])
+        }
+    }
+}
+
+#[test]
+fn regular_expressions() {
+    let (mut with_bitmap, mut tested) = (0, 0);
+    let rounds = std::env::var("REGEX_ROUNDS").map_or(3000, |rounds| rounds.parse().unwrap());
+    for seed in 0..rounds {
+        let mut random = Random(seed);
+        let strings = texts(&mut random);
+        let views = Views::new(&strings, &mut random);
+        let mut pattern = regex(&mut random, 1 + seed as usize % 4);
+        if random.below(4) == 0 {
+            pattern = format!("(?:{pattern})$");
+        }
+        let group = random.below(3);
+        let with = ["", "<\\0>", "\\1", "x", "\\1-\\2", "a longer replacement for it, \\0\\0"][random.below(6)];
+        let options = ["", "g", "i", "gs", "g"][random.below(5)];
+        let all = [Regex::matches(&pattern, &options.replace('g', "")), Regex::extract(&pattern, group, &options.replace('g', "")), Regex::replace(&pattern, with, options)];
+        for regex in all.into_iter().flatten() {
+            tested += 1;
+            with_bitmap += regex.has_bitmap() as usize;
+            check(&TextFunction::Regex(regex.into()), &strings, &views, seed % 5 == 0, |_| true);
+        }
+    }
+    println!("{tested} regular expressions, {with_bitmap} with a bitmap");
+    assert!(with_bitmap * 10 > tested && with_bitmap * 10 < 9 * tested);
+}
+
 #[test]
 fn substrings() {
     let mut random = Random(11);
@@ -146,25 +196,46 @@ fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interprete
     let code = function.generate();
     let mut all = vec![];
     let mut results = vec![0x55; strings.len() * width];
-    let arguments = [views.views.as_ptr() as u64, strings.len() as u64, results.as_mut_ptr() as u64];
+    // Exactly as much as it says, with something in there from before.
+    let WorkSize { strings: new, stack, bitmap } = function.work_size(strings.iter().map(Vec::len));
+    let mut memory = [new, stack, bitmap].map(|size| vec![0xa5u8; size]);
+    let [new, stack, bitmap] = memory.each_mut().map(|memory| memory.as_mut_ptr());
+    let work = [TextWork { strings: new, stack, bitmap }];
+    let mut arguments = vec![views.views.as_ptr() as u64, strings.len() as u64, results.as_mut_ptr() as u64];
+    arguments.extend(function.needs_work().then_some(work.as_ptr() as u64));
+    let mut copies = vec![];
     if interpreted {
-        let ranges = [views.ranges(), function.memory(), vec![range(&results)]].concat();
+        let work = work.as_ptr_range();
+        let of_work = [work.start as usize..work.end as usize].into_iter().chain(memory.iter().map(|memory| range(memory)));
+        let ranges = [views.ranges(), function.memory(), vec![range(&results)], of_work.collect()].concat();
         unsafe { code.interpret(&arguments, &ranges) };
+        if function.ty() == Type::Text {
+            // The next one writes to the same place.
+            copies = results.chunks(width).map(|result| unsafe { text(result).bytes().to_vec() }).collect();
+        }
         all.push(("interpreted", results.clone()));
         results.fill(0x55);
     }
     let kernel = Kernel::new(&code.allocate(Pool::ALL));
-    unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), strings.len(), results.as_mut_ptr()) };
+    unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), strings.len(), results.as_mut_ptr(), work.as_ptr()) };
+    for (i, (string, copy)) in strings.iter().zip(&copies).enumerate() {
+        let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
+        let result = text(&results[i * width..][..width]);
+        let same = unsafe { result.bytes() } == copy;
+        assert!(same, "{function:?} of {:?} is {:?} if interpreted", show(string), show(copy));
+    }
     all.push(("compiled", results));
+    // What's interpreted was compared with that already.
+    all.drain(..if function.ty() == Type::Text { all.len() - 1 } else { 0 });
     for (how, results) in all {
         for (text, result) in strings.iter().zip(results.chunks(width)).filter(|(text, _)| matters(text)) {
             if function.ty() == Type::Text {
                 let expected = function.apply_text(text);
-                let number = |at: usize| u64::from_le_bytes(result[at..][..8].try_into().unwrap());
-                let result = Text { first: number(0), rest: number(8) };
+                let result = self::text(result);
                 let is_same = result.len() == expected.len() && unsafe { result.bytes() } == expected;
                 let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
-                assert!(is_same, "{function:?} of {:?} should be {:?}, {how}", show(text), show(&expected));
+                let actual = || format!("{} bytes with {:?}", result.len(), result);
+                assert!(is_same, "{function:?} of {:?} should be {:?}, but it's {}, {how}", show(text), show(&expected), actual());
                 // Short ones have zeros after them.
                 assert!(result.has_address() || result == Text::new(&expected));
                 continue;

@@ -10,6 +10,7 @@ use crate::{
 use backend::Kernel;
 use compiler::{
     ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, OverTable, PipelineColumn, Pipelines, ROWS_PER_STEP, Text, TextFn, TextFunction,
+    TextWork,
     compare_columns,
 };
 use std::{
@@ -45,9 +46,77 @@ impl<'a> TextKernels<'a> {
     }
 
     /// The function that takes the place of a column, if there is one.
-    pub fn get(&self, column: usize) -> Option<TextFn> {
+    pub fn get(&self, column: usize) -> Option<TextKernel<'a>> {
         let function = self.columns[column].function.as_ref()?;
-        Some(unsafe { self.kernels[column].get_or_init(|| compile(|| function.generate())).function() })
+        let kernel = unsafe { self.kernels[column].get_or_init(|| compile(|| function.generate())).function() };
+        Some(TextKernel { function, kernel })
+    }
+}
+
+/// A function of text, and the code for it.
+#[derive(Clone, Copy)]
+pub struct TextKernel<'a> {
+    function: &'a TextFunction,
+    kernel: TextFn,
+}
+
+/// Memory for functions that need some, see [`TextWork`]. New strings stay there until it's used again.
+#[derive(Default)]
+pub struct WorkBuffers {
+    strings: Vec<u8>,
+    stack: Vec<u8>,
+    bitmap: Vec<u8>,
+}
+
+/// The results of a function of text for a batch. When it's needed again for fewer rows, the earlier ones stay as they are,
+/// because the batch or the results of other functions can still have their addresses.
+#[derive(Default)]
+pub struct Results {
+    /// For how many rows they are, the results, and their strings. Memory is used again for the next batch.
+    runs: Vec<(usize, Vec<u8>, WorkBuffers)>,
+    used: usize,
+}
+
+impl Results {
+    pub fn start_batch(&mut self) {
+        self.used = 0;
+    }
+
+    /// Those for this many rows. They are always the same ones, because rows are only ruled out.
+    pub fn get(&self, count: usize) -> Option<*const u8> {
+        self.runs[..self.used].iter().find(|run| run.0 == count).map(|run| run.1.as_ptr())
+    }
+
+    /// Memory for more of them.
+    pub fn add(&mut self, count: usize, ty: ColumnType) -> (*mut u8, &mut WorkBuffers) {
+        if self.used == self.runs.len() {
+            self.runs.push(Default::default());
+        }
+        let (rows, results, work) = &mut self.runs[self.used];
+        self.used += 1;
+        *rows = count;
+        results.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
+        (results.as_mut_ptr(), work)
+    }
+}
+
+impl TextKernel<'_> {
+    /// Calculates the function for some strings, one after the other.
+    ///
+    /// # Safety
+    /// The strings have to be there, with some room after the last one, see [`TextFn`]. The same goes for the results.
+    pub unsafe fn run(self, texts: *const Text, count: usize, results: *mut u8, buffers: &mut WorkBuffers) {
+        let WorkBuffers { strings, stack, bitmap } = buffers;
+        if self.function.needs_work() {
+            let texts = unsafe { from_raw_parts(texts, count) };
+            let size = self.function.work_size(texts.iter().map(Text::len));
+            // Nothing is ever in there, so this doesn't copy or write anything.
+            for (buffer, size) in [(&mut *strings, size.strings), (stack, size.stack), (bitmap, size.bitmap)] {
+                buffer.reserve(size);
+            }
+        }
+        let work = TextWork { strings: strings.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: bitmap.as_mut_ptr() };
+        unsafe { (self.kernel)(texts, count, results, &work) };
     }
 }
 
@@ -139,6 +208,7 @@ impl<'a> Filters<'a> {
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
         (Some(TextFunction::Like(_)), _) => 10.0,
+        (Some(TextFunction::Regex(_)), _) => 30.0,
         (Some(_), _) | (_, Some(_)) => 4.0,
         _ => 1.0,
     }

@@ -144,7 +144,7 @@ fn load_next(f: &mut Builder, lengths: Var<P>) -> Val<X> {
 }
 
 /// Copies whole vectors. This starts new blocks.
-fn copy(f: &mut Builder, from: Val<P>, to: Val<P>, len: Val<X>) {
+pub fn copy(f: &mut Builder, from: Val<P>, to: Val<P>, len: Val<X>) {
     let (from, to, left) = (f.variable(from), f.variable(to), f.variable(len));
     let end = f.label();
     f.branch_zero(left, end);

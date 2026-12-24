@@ -535,6 +535,12 @@ pub fn like(value: Expr, pattern: Pattern) -> Expr {
     Expr::of_text(function, value)
 }
 
+/// Whether a text has this somewhere.
+pub fn containing(text: &str) -> TextFunction {
+    let escaped = text.chars().flat_map(|char| ['%', '_', '\\'].contains(&char).then_some('\\').into_iter().chain([char]));
+    TextFunction::Like(Arc::new(Pattern::new(&format!("%{}%", escaped.collect::<String>()), Some('\\'), false)))
+}
+
 /// Whether the value is one of several texts.
 pub fn one_of_texts(value: Expr, texts: Vec<Arc<[u8]>>) -> Expr {
     let function = match &texts[..] {

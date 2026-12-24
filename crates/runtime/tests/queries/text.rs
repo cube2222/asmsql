@@ -83,9 +83,12 @@ fn derived(columns: &[TestColumn], depth: usize, random: &mut Random) -> String 
     let texts: Vec<&TestColumn> = columns.iter().filter(|column| column.ty == Type::Text).collect();
     let column = *random.pick(&texts);
     let constant = |random: &mut Random| quoted(random.pick(&column.texts));
-    let mut value = |random: &mut Random| if random.below(4) == 0 { constant(random) } else { derived(columns, depth.saturating_sub(1), random) };
-    match random.below(if depth == 0 { 1 } else { 9 }) {
+    let value = |random: &mut Random| if random.below(4) == 0 { constant(random) } else { derived(columns, depth.saturating_sub(1), random) };
+    let simple = ["[a-z]+", "(\\w+) ?(\\w*)", "^(.*?)[ /]", "[^a-f]", ".$", "(a|b)*", "([^ ]+) (.*)"];
+    match random.below(if depth == 0 { 1 } else { 11 }) {
         0 | 1 => column.name.clone(),
+        9 => format!("regexp_replace({}, '{}', '{}', '{}')", derived(columns, depth - 1, random), random.pick(&simple), random.pick(&["", "<\\0>", "a longer replacement"]), random.pick(&["", "g"])),
+        10 => format!("regexp_extract({}, '{}')", derived(columns, depth - 1, random), random.pick(&simple)),
         2 | 3 => {
             let (start, len) = (random.below(40) as i64 - 20, random.below(30));
             let text = derived(columns, depth - 1, random);
@@ -111,8 +114,9 @@ fn condition(columns: &[TestColumn], random: &mut Random) -> String {
     };
     let op = *random.pick(&["=", "<>", "<", "<=", ">", ">="]);
     let not = *random.pick(&["", "", "NOT "]);
-    match random.below(12) {
+    match random.below(13) {
         0 | 1 => format!("{name} {op} {}", quoted(&sample(random))),
+        11 => format!("{not}regexp_matches({name}, '{}')", random.pick(&["[0-9]{2}", "^[^a]", "a.*b.*c", "foo|bar|the", "[a-z]$"])),
         2 => format!("{name} {not}BETWEEN {} AND {}", quoted(&sample(random)), quoted(&sample(random))),
         3 | 4 => {
             let size = *random.pick(&[1, 3, 8, 60]);
@@ -277,6 +281,146 @@ fn few_sorted_rows() {
 fn many_sorted_rows() {
     compare_rows(2049, 200);
     compare_rows(20_003, 120);
+}
+
+/// A regular expression that often matches some of the texts below.
+fn regex(depth: usize, random: &mut Random) -> String {
+    const PARTS: [&str; 38] = [
+        "a", "b", "aa", "ab", "k", "é", "€", " ", ".", "[ab]", "[^a]", "[a-z]", "[A-Z_]", "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "[é-€]", "[^é]", "[[:alpha:]]", "www\\.", "https?", "://", "/", "[^/]", "com", "^", "$", "\\b",
+        "\\B", "(?i:K)", "(?i)é", "(?s:.)", "(?m:^)", "(?m:$)", "\\x61",
+    ];
+    const REPEATED: [&str; 16] = ["*", "+", "?", "*", "+", "*?", "+?", "??", "{2}", "{2,}", "{1,3}", "{0,2}?", "{0,}?", "{2,3}?", "{0}", "{3}"];
+    match random.below(if depth == 0 { 3 } else { 10 }) {
+        0..3 => random.pick(&PARTS).to_string(),
+        3..5 => (0..2 + random.below(3)).map(|_| regex(depth - 1, random)).collect(),
+        5 => (0..2 + random.below(2)).map(|_| regex(depth - 1, random)).collect::<Vec<_>>().join("|"),
+        6 => format!("({})", regex(depth - 1, random)),
+        _ => format!("{}{}){}", random.pick(&["(", "(?:"]), regex(depth - 1, random), random.pick(&REPEATED)),
+    }
+}
+
+/// All three functions with random patterns. They have to match the same part of a string as in DuckDB, which uses RE2, with
+/// the same groups.
+///
+/// The exception is `\\B`, which RE2 also finds between the bytes of a character, and we don't. Then `regexp_replace` tears the
+/// character apart, and DuckDB stops working altogether. So it's only tested with ASCII.
+#[test]
+fn regular_expressions() {
+    let setting = |name: &str, default: usize| std::env::var(name).map_or(default, |value| value.parse().unwrap());
+    let random = &mut Random(setting("REGEX_SEED", 1) as u64);
+    let words = ["a", "b", "aab", "k", "K", "é", "É", "€", " ", "\n", "_", "7", "42", "www.", "https://", "http://", "/", "example.com", "ab", "aaaaaaaaaaaaaaaaaaaa", "\u{212a}"];
+    let mut texts: Vec<String> = (0..60).map(|i| (0..random.below([3, 8, 25][i % 3])).map(|_| *random.pick(&words)).collect()).collect();
+    texts.push(String::new());
+    let rows = 300;
+    let values = |random: &mut Random| (0..rows).map(|_| (random.below(20) > 0).then(|| random.below(61) as i64)).collect();
+    let column = |name: &str, random: &mut Random| TestColumn { texts: texts.clone(), ..TestColumn::new(name, Type::Text, values(random), true) };
+    let ascii = texts.iter().map(|text| text.chars().filter(char::is_ascii).collect()).collect();
+    let ascii = TestColumn { texts: ascii, ..column("u", random) };
+    let columns = [column("s", random), column("t", random), ascii, TestColumn::new("n", Type::Int32, (0..rows as i64).map(Some).collect(), false)];
+    let mut patterns: Vec<String> = [
+        "^https?://(?:www\\.)?([^/]+)/.*$", "(a+)+$", "(a*)*", "(a*)+", "(a|b|ab)*k", "(|a)*", "(|a)+", "(a|)*b", "((a*)*)*", "(a?){20}a{20}", "(?:(a)|b)*", "(a)|b", "(a*?)*?b", "(\\b|a)*", "(^)*a", "(a{2}|b){2,}", "x*", "",
+        "(a+?)(a*)", "(?:a|(k))+", "[^/]+/", "(.*)a(.*)", "(.*?)a(.*?)", "\\w+$", "((a)|(b)|)+",
+    ].map(String::from).to_vec();
+    patterns.extend((0..setting("REGEX_ROUNDS", 300)).map(|i| regex(1 + i % 4, random) + ["", "", "", "$"][random.below(4)]));
+    let queries: Vec<String> = patterns.iter().map(|pattern| {
+        let [s, t] = if pattern.contains("\\B") { ["u"; 2] } else { ["s", "t"] };
+        // Now and then, there are fewer than needed.
+        let groups = pattern.matches('(').count() - pattern.matches("(?").count() + (random.below(20) == 0) as usize;
+        let (group, pattern) = (random.below(3).min(groups), quoted(pattern));
+        let with = ["", "<\\0>", "x", "a longer replacement for it, \\0\\0", "\\1", "[\\1]", "\\1-\\2", "[\\2]"];
+        let with = quoted(random.pick(&with[..[4, 6, 8][groups.min(2)]]));
+        let [a, b, c, d] = [(); 4].map(|()| *random.pick(&["", ", 'i'", ", 's'"]));
+        let functions = [
+            format!("regexp_matches({s}, {pattern}{a})"),
+            format!("regexp_extract({t}, {pattern}, {group}{b})"),
+            format!("regexp_replace({s}, {pattern}, {with}{c})"),
+            format!("regexp_replace({t}, {pattern}, {with}, '{}g')", d.trim_matches([',', ' ', '\''])),
+        ];
+        match random.below(4) {
+            0 => format!("SELECT n, {} FROM t WHERE {}", functions[1..].join(", "), functions[0]),
+            1 => format!("SELECT {} AS x, count(*), min({}), max(n) FROM t GROUP BY x", functions[1 + random.below(3)], functions[1 + random.below(3)]),
+            2 => format!("SELECT n, length({}), {} LIKE '%a%' FROM t WHERE n % 3 = 0", functions[2], functions[3]),
+            _ => format!("SELECT n, {} FROM t", functions.join(", ")),
+        }
+    }).collect();
+    let directory = Directory::new("regex-test");
+    let file = directory.0.join("t.parquet");
+    let setup = format!("{}COPY t TO '{}' (FORMAT parquet);\n", create_table(&columns, &directory.0), file.display());
+    let expected = results(&setup, &queries);
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    let mut from_file = crate::common::engine();
+    from_file.add("t", from_file.open(&[&file]).unwrap());
+    let mut rejected = 0;
+    for (query, expected) in queries.iter().zip(&expected) {
+        for engine in [&engine, &from_file] {
+            match (engine.query(query), expected) {
+                (Err(_), Err(_)) => rejected += 1,
+                // For DuckDB, a group that doesn't exist is an empty string, or an error if there's a row that needs it.
+                (Err(error), Ok(_)) if ["doesn't have", "the replacement needs"].iter().any(|reason| error.to_string().contains(reason)) => rejected += 1,
+                (ours, Ok(expected)) => check(query, ours, expected),
+                (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),
+            }
+        }
+    }
+    println!("{} queries, of which {} are rejected", queries.len(), rejected / 2);
+    assert!(rejected / 2 < queries.len() / 2);
+}
+
+/// A query can need new strings and also something that's made from them, and each of the two for other rows, because filters
+/// leave fewer and fewer of them.
+#[test]
+fn new_strings_that_are_needed_more_than_once() {
+    let mut random = Random(5);
+    let rows = 20_000;
+    // Some of them are in dictionaries, and the others are too many for that.
+    let texts: Vec<String> = (0..rows).map(|i| format!("{} item {}, of {i} pieces", random.pick(&["one", "another", "no"]), random.below(100))).collect();
+    let all = |values: Vec<i64>| values.into_iter().map(Some).collect::<Vec<_>>();
+    let nulls = (0..rows as i64).map(|i| (random.below(4) > 0).then_some(i)).collect();
+    let columns = [
+        TestColumn { texts: texts.clone(), ..TestColumn::new("many", Type::Text, all((0..rows as i64).collect()), false) },
+        TestColumn { texts: texts.clone(), ..TestColumn::new("few", Type::Text, all((0..rows).map(|_| random.below(500) as i64).collect()), false) },
+        TestColumn { texts, ..TestColumn::new("nulls", Type::Text, nulls, true) },
+        TestColumn { texts: vec!["one".into(), "no item".into(), "a".into()], ..TestColumn::new("other", Type::Text, all((0..rows).map(|_| random.below(3) as i64).collect()), false) },
+        TestColumn::new("n", Type::Int32, all((0..rows as i64).collect()), false),
+        TestColumn::new("m", Type::Int32, all((0..rows).map(|_| random.below(1000) as i64).collect()), false),
+    ];
+    let mut queries = vec![];
+    for column in ["many", "few", "nulls"] {
+        let new = format!("regexp_replace({column}, '[0-9]+', '<the number \\0>', 'g')");
+        let again = format!("regexp_replace({new}, '[a-z]+', '\\0 and \\0', 'g')");
+        let parts = [format!("length({new})"), format!("substring({new}, 3, 20)"), again.clone(), format!("regexp_extract({new}, '<[^>]*>')"), format!("length({again})")];
+        for filter in ["m < 300", "m < 30", "m < 30 AND n % 3 > 0", "TRUE"] {
+            for condition in [
+                format!("{new} LIKE '%number 1%'"),
+                format!("length({new}) > 45"),
+                format!("{} LIKE '%1%'", parts[1]),
+                format!("{} <> 'x' AND {new} NOT LIKE '%7%'", parts[3]),
+                // These need the strings and not only something about them.
+                format!("{new} > other"),
+                format!("{} > other", parts[1]),
+                format!("{} <> other AND {new} > other", parts[3]),
+            ] {
+                let (one, other) = (random.pick(&parts).clone(), random.pick(&parts).clone());
+                let lists = [format!("n, {new}, {one}, {other}"), format!("n, {one}, {new}, {other}"), format!("n, {one}, {other}, {new}")];
+                queries.push(format!("SELECT {} FROM t WHERE {filter} AND {condition}", random.pick(&lists)));
+                queries.push(format!("SELECT {} FROM t WHERE {condition} AND {filter}", random.pick(&lists)));
+            }
+        }
+    }
+    let directory = Directory::new("new-strings-test");
+    let file = directory.0.join("t.parquet");
+    let setup = format!("{}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 10000);\n", create_table(&columns, &directory.0), file.display());
+    let expected = expected(&setup, &queries);
+    for (name, mut engine) in ["first", "together", "adaptive", "any order"].iter().zip(filtering_engines()) {
+        engine.add("t", table(&columns));
+        engine.add("file", engine.open(&[&file]).unwrap());
+        for (query, expected) in queries.iter().zip(&expected) {
+            for sql in [query.clone(), query.replace("FROM t ", "FROM file ")] {
+                check(&format!("{sql} -- {name}"), engine.query(&sql), expected);
+            }
+        }
+    }
 }
 
 /// `LIKE` where DuckDB is different, or where both others were a reason to choose something.

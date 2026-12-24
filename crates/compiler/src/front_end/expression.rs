@@ -1,7 +1,7 @@
 //! Turns expressions in SQL into typed ones.
 
 use super::{Output, dates, types, unsupported};
-use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Result, Schema, Substring, TextFunction, Type};
+use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Schema, Substring, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
     UnaryOperator,
@@ -276,11 +276,43 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
             Ok(Expr::case(condition, Expr::null(value.ty), value))
         }
+        ("regexp_matches" | "regexp_like", [text, others @ ..]) if let Some([pattern, options]) = strings(others) => {
+            let is_plain = |char: char| !r"\.+*?()|[]{}^$".contains(char);
+            if options.is_empty() && pattern.chars().all(is_plain) {
+                return of_text(expr, types::containing(pattern), text, scope);
+            }
+            let regex = Regex::matches(pattern, options).or_else(|reason| invalid(pattern, reason))?;
+            of_text(expr, TextFunction::Regex(regex.into()), text, scope)
+        }
+        ("regexp_replace", [text, others @ ..]) if let Some([pattern, with, options]) = strings(others) => {
+            let regex = Regex::replace(pattern, with, options).or_else(|reason| invalid(pattern, reason))?;
+            of_text(expr, TextFunction::Regex(regex.into()), text, scope)
+        }
+        ("regexp_extract", [text, pattern, others @ ..]) => {
+            // The group comes before the options.
+            let (group, options) = others.split_first().map_or((Some(0), others), |(group, options)| (integer(group), options));
+            let group = group.and_then(|group| usize::try_from(group).ok());
+            let (Some(group), Some([pattern]), Some([options])) = (group, strings(std::slice::from_ref(pattern)), strings(options)) else { return unsupported(expr) };
+            let regex = Regex::extract(pattern, group, options).or_else(|reason| invalid(pattern, reason))?;
+            of_text(expr, TextFunction::Regex(regex.into()), text, scope)
+        }
         (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
         ("epoch_ms", [count]) => from_units(expr, count, 1000, scope),
         ("make_timestamp", [count]) => from_units(expr, count, 1, scope),
         _ => unsupported(expr),
     }
+}
+
+/// These arguments, if they are strings. The last one can be left out, and is empty then.
+fn strings<const N: usize>(arguments: &[ast::Expr]) -> Option<[&str; N]> {
+    let texts = arguments.iter().map(|argument| if let ast::Value::SingleQuotedString(text) = string(argument)? { Some(&text[..]) } else { None });
+    let mut texts = texts.collect::<Option<Vec<&str>>>()?;
+    texts.extend((texts.len() + 1 == N).then_some(""));
+    texts.try_into().ok()
+}
+
+fn invalid<T>(pattern: &str, reason: String) -> Result<T> {
+    unsupported(format!("the regular expression `{pattern}`: {reason}"))
 }
 
 /// Values of which one is picked. Strings between dates or timestamps are such as well.

@@ -52,6 +52,16 @@ impl Pipelines {
             Some(query) if query.keys.is_empty() => Kind::Totals(Box::new(totals::build(&query, &ending, &mut table))),
             Some(query) => Kind::Groups(Box::new(groups::build(&query, &ending, &mut table, hash_mask)?)),
         };
+        // Their kernels need memory whose size depends on the strings, and that's only there while reading a column.
+        let over_groups = match &kind {
+            Kind::Rows(_) => None,
+            Kind::Totals(totals) => Some(&totals.rows),
+            Kind::Groups(grouping) => Some(&grouping.rows),
+        };
+        let has_kernel = |step: &Step| matches!(step, Step::OfText { function, .. } if function.needs_work());
+        if over_groups.is_some_and(|rows| rows.loops.iter().flat_map(|l| &l.steps).any(has_kernel)) {
+            return Err(Error::Unsupported("regular expressions that are calculated from the keys or aggregates of a group".into()));
+        }
         let output = kind.output();
         if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {
             return Err(Error::Unsupported(format!("results with rows of more than {LARGEST_ROW} numbers")));

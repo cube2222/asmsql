@@ -542,6 +542,14 @@ fn null_nan_and_zero_as_keys() {
         ("b", vec![("k", floats(&[Some(-f64::NAN), None, Some(-0.0), Some(2.5)])), ("n", numbers(4))]),
         ("c", vec![("k", small(&[f32::NAN, 0.0, 2.5])), ("n", numbers(3))]),
     ];
+    // What's known about the values of a stored table also has to be right if all of them are negative.
+    let negative = [-2.5, -8.0, -1.0, -3e300, -1e-300, -7.0].map(Some);
+    let tables = tables.into_iter().chain([("d", vec![("k", floats(&negative)), ("n", numbers(6))]), ("e", vec![("n", numbers(6))])]);
+    let tables: Vec<_> = tables.collect();
+    for (limit, expected) in [(1, vec![3]), (2, vec![1, 3]), (4, vec![0, 1, 3, 5])] {
+        let expected: Vec<Vec<Option<i128>>> = expected.into_iter().map(|n| vec![Some(n)]).collect();
+        assert_eq!(run(&tables, &format!("SELECT n FROM d JOIN e USING (n) ORDER BY k LIMIT {limit}")).unwrap(), expected);
+    }
     let pairs = |pairs: &[[i128; 2]]| pairs.iter().map(|pair| pair.map(Some).to_vec()).collect::<Vec<_>>();
     assert_eq!(run(&tables, "SELECT a.n, b.n FROM a JOIN b USING (k)").unwrap(), pairs(&[[1, 0], [2, 2], [3, 2]]));
     assert_eq!(run(&tables, "SELECT b.n, c.n FROM b JOIN c ON b.k = c.k").unwrap(), pairs(&[[0, 0], [2, 1], [3, 2]]));
@@ -599,7 +607,8 @@ fn stored_tables_need_memory() {
         }
         engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string())
     };
-    for (sql, too_little) in [("SELECT count(*) FROM a JOIN b USING (k)", 5), ("SELECT count(*) FROM a JOIN b USING (s)", 20), ("SELECT count(*) FROM a JOIN b USING (k) WHERE a.s = b.s", 20)] {
+    // The finished table would fit into 12 MB, but not together with the rows that it's made of.
+    for (sql, too_little) in [("SELECT count(*) FROM a JOIN b USING (k)", 12), ("SELECT count(*) FROM a JOIN b USING (s)", 20), ("SELECT count(*) FROM a JOIN b USING (k) WHERE a.s = b.s", 20)] {
         assert_eq!(run(200, sql).unwrap(), [[Some(ROWS as i128)]], "{sql}");
         assert_eq!(run(too_little, sql).unwrap_err(), format!("the query needs more than the limit of {too_little} MB of memory"), "{sql}");
     }

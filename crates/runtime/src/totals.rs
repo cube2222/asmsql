@@ -59,7 +59,7 @@ impl Sink for Worker<'_> {
             }
             if let Some(kernel) = &self.kernels.texts {
                 let mut state = GroupState { slots: self.state.as_mut_ptr().cast(), rows: self.numbers.as_mut_ptr(), ..NO_STATE };
-                self.texts.start(&mut state);
+                self.texts.start(&mut state, None);
                 unsafe {
                     self.batch.run(columns, kernel, &raw mut state)?;
                     self.texts.finish(&state)?;

@@ -419,6 +419,10 @@ instructions! { cpu;
         "madd x{d}, x{i}, x{size}, x{p}" [0x9b000000 | size << 16 | p << 10 | i << 5 | d] { p.wrapping_add(i.wrapping_mul(size)) }
     ldr_p(p: P, off: Offset8) -> (d: P) "ldr x{d}, [x{p}, #{off}]" [0xf9400000 | off << 10 | p << 5 | d] { cpu.load(p + off) }
 
+    ldp_p(p: P, off: PairOffset8) -> (t: P, u: P)
+        "ldp x{t}, x{u}, [x{p}, #{off}]" [0xa9400000 | off << 15 | u << 10 | p << 5 | t] { cpu.load::<[u64; 2]>(p + off).into() }
+    stp_p(t: P, u: P, p: P, off: PairOffset8) -> ()
+        "stp x{t}, x{u}, [x{p}, #{off}]" [0xa9000000 | off << 15 | u << 10 | p << 5 | t] { cpu.store(p + off, [t, u]) }
     ldr_p_at(p: P, i: Index) -> (d: P)
         "ldr x{d}, [x{p}, x{i}, lsl #3]" [0xf8607800 | i << 16 | p << 5 | d] { cpu.load(p + i * 8) }
 

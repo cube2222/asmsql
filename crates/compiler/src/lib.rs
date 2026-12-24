@@ -21,7 +21,7 @@ pub use build::MOST_WORDS_TO_MOVE;
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use front_end::parse;
-pub use generate::{ColumnBatch, DONE, GroupState, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
+pub use generate::{ColumnBatch, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants};
 pub use interpret::{Results, Rows};
 pub use pipeline::{
     Check, Code, Field, FieldType, FirstKey, Grouping, Input, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,

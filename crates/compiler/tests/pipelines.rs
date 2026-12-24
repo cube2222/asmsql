@@ -3,7 +3,7 @@
 
 use backend::{Kernel, Pool};
 use compiler::*;
-use std::{collections::BTreeMap, ops::Range, sync::LazyLock};
+use std::{collections::BTreeMap, ops::Range, ptr::null_mut, sync::LazyLock};
 
 /// SplitMix64.
 struct Random(u64);
@@ -846,9 +846,11 @@ struct Memory {
     rows: Vec<u32>,
     output: Vec<i64>,
     bound: Vec<u64>,
-    new_texts: Vec<*mut Text>,
+    new_texts: Vec<NewText>,
     better_texts: Vec<*mut Text>,
-    copies: Vec<u8>,
+    text_rooms: Vec<TextRoom>,
+    /// What the rooms point to.
+    copies: Vec<Vec<u8>>,
     /// Those for which there was no room in the ones above.
     more_copies: Vec<Vec<u8>>,
     state: Vec<GroupState>,
@@ -870,13 +872,16 @@ impl Memory {
             bound: vec![u64::MAX; cells],
             new_texts: vec![],
             better_texts: vec![],
-            copies: vec![0; random.pick(&[0, 100, 20_000]) + TEXT_SLACK],
+            text_rooms: vec![],
+            copies: (0..4).map(|_| vec![0; random.pick(&[0, 100, 20_000]) + TEXT_SLACK]).collect(),
             more_copies: vec![],
             state: vec![],
         };
-        for list in [&mut memory.new_texts, &mut memory.better_texts] {
-            *list = vec![std::ptr::null_mut(); 40 * layout.texts.len() + 1];
-        }
+        let list = 40 * layout.texts.len() + 1;
+        memory.new_texts = vec![NewText { text: null_mut(), room: null_mut() }; list];
+        memory.better_texts = vec![null_mut(); list];
+        let room = |bytes: &mut Vec<u8>| TextRoom { next: bytes.as_mut_ptr(), end: unsafe { bytes.as_mut_ptr_range().end.sub(TEXT_SLACK) } };
+        memory.text_rooms = memory.copies.iter_mut().map(room).collect();
         memory.ends = memory.partitions.iter_mut().map(|p| p.as_mut_ptr()).collect();
         memory.state.push(GroupState {
             slots: memory.table.as_mut_ptr(),
@@ -899,8 +904,8 @@ impl Memory {
             new_text_count: 0,
             better_texts: memory.better_texts.as_mut_ptr(),
             better_text_count: 0,
-            copies: memory.copies.as_mut_ptr(),
-            copies_end: unsafe { memory.copies.as_mut_ptr_range().end.sub(TEXT_SLACK) },
+            text_rooms: memory.text_rooms.as_mut_ptr(),
+            text_shift: random.pick(&[30, 32]),
         });
         memory
     }
@@ -908,13 +913,11 @@ impl Memory {
     /// Copies what generated code has left, as the runtime does.
     fn keep_texts(&mut self) {
         let GroupState { new_text_count, better_text_count, .. } = &mut self.state[0];
-        let lists = [(&self.new_texts, std::mem::take(new_text_count)), (&self.better_texts, std::mem::take(better_text_count))];
-        for (list, count) in lists {
-            for &at in &list[..count as usize] {
-                let text = unsafe { &mut *at };
-                self.more_copies.push([unsafe { text.bytes() }, &[0xef; TEXT_SLACK]].concat());
-                *text = Text::new(&self.more_copies.last().unwrap()[..text.len()]);
-            }
+        let (new, better) = (std::mem::take(new_text_count) as usize, std::mem::take(better_text_count) as usize);
+        for text in self.new_texts[..new].iter().map(|new| new.text).chain(self.better_texts[..better].iter().copied()) {
+            let text = unsafe { &mut *text };
+            self.more_copies.push([unsafe { text.bytes() }, &[0xef; TEXT_SLACK]].concat());
+            *text = Text::new(&self.more_copies.last().unwrap()[..text.len()]);
         }
     }
 
@@ -943,9 +946,10 @@ impl Memory {
     fn ranges(&self) -> Vec<Range<usize>> {
         let all = [
             range(&self.table), range(&self.ends), range(&self.hashes), range(&self.rows), range(&self.output), range(&self.bound),
-            range(&self.new_texts), range(&self.better_texts), range(&self.copies),
+            range(&self.new_texts), range(&self.better_texts), range(&self.text_rooms),
         ];
-        all.into_iter().chain(self.partitions.iter().map(|p| range(p))).chain(self.more_copies.iter().map(|copy| range(copy))).collect()
+        let others = self.partitions.iter().chain(&self.copies).chain(&self.more_copies);
+        all.into_iter().chain(others.map(|memory| range(memory))).collect()
     }
 
     fn slots(&self) -> usize {

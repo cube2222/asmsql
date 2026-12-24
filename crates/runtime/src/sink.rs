@@ -91,8 +91,8 @@ pub const NO_STATE: GroupState = GroupState {
     new_text_count: 0,
     better_texts: null_mut(),
     better_text_count: 0,
-    copies: null_mut(),
-    copies_end: null_mut(),
+    text_rooms: null_mut(),
+    text_shift: 0,
 };
 
 impl<'a> GroupKernel<'a> {

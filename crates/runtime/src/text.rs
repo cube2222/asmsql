@@ -5,23 +5,34 @@ use crate::{
     limit::{QueryMemory, Reservation},
     sink::BATCH,
 };
-use compiler::{GroupState, Layout, TEXT_SLACK, Text};
+use compiler::{GroupState, Layout, NewText, TEXT_SLACK, Text, TextRoom};
 use std::{cmp::Ordering, ptr::null_mut};
 
 /// Copies of strings. They never move.
 pub struct Texts<'a> {
     memory: &'a QueryMemory,
-    /// Each one is used up to its length, and has more room than that.
+    /// Where copies go. Strings that are used together can share a room of their own.
+    rooms: Vec<TextRoom>,
+    /// The size of the last chunk of each room.
+    sizes: Vec<usize>,
     chunks: Vec<Vec<u8>>,
     reservations: Vec<Reservation<'a>>,
 }
+
+// The pointers are to memory that it owns.
+unsafe impl Send for Texts<'_> {}
 
 const FIRST_CHUNK: usize = 4 << 10;
 const LARGEST_CHUNK: usize = 1 << 20;
 
 impl<'a> Texts<'a> {
     pub fn new(memory: &'a QueryMemory) -> Self {
-        Texts { memory, chunks: vec![], reservations: vec![] }
+        Texts::with_rooms(1, memory)
+    }
+
+    fn with_rooms(rooms: usize, memory: &'a QueryMemory) -> Self {
+        let none = TextRoom { next: null_mut(), end: null_mut() };
+        Texts { memory, rooms: vec![none; rooms], sizes: vec![0; rooms], chunks: vec![], reservations: vec![] }
     }
 
     /// The same string, with bytes that stay. Short ones don't need any.
@@ -29,25 +40,31 @@ impl<'a> Texts<'a> {
     /// # Safety
     /// There has to be a string at its address.
     pub unsafe fn keep(&mut self, text: Text) -> Result<Text> {
+        unsafe { self.keep_in(0, text) }
+    }
+
+    unsafe fn keep_in(&mut self, room: usize, text: Text) -> Result<Text> {
         if !text.has_address() {
             return Ok(text);
         }
-        let to = self.allocate(text.len())?;
+        let to = self.allocate(room, text.len())?;
         unsafe { to.copy_from_nonoverlapping(text.rest as *const u8, text.len()) };
         Ok(Text { rest: to as u64, ..text })
     }
 
     /// Memory for this many bytes. What comes after them can be read as well.
-    fn allocate(&mut self, bytes: usize) -> Result<*mut u8> {
-        let needed = bytes + TEXT_SLACK;
-        if self.chunks.last().is_none_or(|chunk| chunk.capacity() - chunk.len() < needed) {
-            let next = self.chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.capacity()).min(LARGEST_CHUNK)).max(needed);
-            self.reservations.push(self.memory.reserve(next)?);
-            self.chunks.push(Vec::with_capacity(next));
+    fn allocate(&mut self, room: usize, bytes: usize) -> Result<*mut u8> {
+        let TextRoom { next, end } = &mut self.rooms[room];
+        if (*end as usize - *next as usize) < bytes {
+            let size = (2 * self.sizes[room]).clamp(FIRST_CHUNK, LARGEST_CHUNK).max(bytes + TEXT_SLACK);
+            self.reservations.push(self.memory.reserve(size)?);
+            let mut chunk: Vec<u8> = Vec::with_capacity(size);
+            (*next, *end) = (chunk.as_mut_ptr(), unsafe { chunk.as_mut_ptr().add(size - TEXT_SLACK) });
+            self.sizes[room] = size;
+            self.chunks.push(chunk);
         }
-        let chunk = self.chunks.last_mut().unwrap();
-        let start = chunk.spare_capacity_mut().as_mut_ptr().cast();
-        unsafe { chunk.set_len(chunk.len() + bytes) };
+        let start = *next;
+        *next = unsafe { start.add(bytes) };
         Ok(start)
     }
 
@@ -59,9 +76,12 @@ impl<'a> Texts<'a> {
 
 /// The strings of a thread's groups. While generated code goes through a batch, some of them still point into it.
 pub struct GroupTexts<'a> {
+    /// In one room, for as long as all groups fit in a table.
     texts: Texts<'a>,
+    /// With a room for each partition. When a thread merges one, it needs all of its strings.
+    by_partition: Option<Texts<'a>>,
     /// See [`GroupState::new_texts`] and [`GroupState::better_texts`].
-    new: Vec<*mut Text>,
+    new: Vec<NewText>,
     better: Vec<*mut Text>,
 }
 
@@ -71,18 +91,22 @@ unsafe impl Send for GroupTexts<'_> {}
 impl<'a> GroupTexts<'a> {
     pub fn new(layout: &Layout, memory: &'a QueryMemory) -> Self {
         // Generated code always writes to the next place, and only sometimes moves on.
-        let list = || vec![null_mut(); if layout.texts.is_empty() { 0 } else { layout.texts.len() * BATCH + 1 }];
-        GroupTexts { texts: Texts::new(memory), new: list(), better: list() }
+        let len = if layout.texts.is_empty() { 0 } else { layout.texts.len() * BATCH + 1 };
+        let new = vec![NewText { text: null_mut(), room: null_mut() }; len];
+        GroupTexts { texts: Texts::new(memory), by_partition: None, new, better: vec![null_mut(); len] }
     }
 
-    /// Lets generated code add strings.
-    pub fn start(&mut self, state: &mut GroupState) {
-        (state.new_texts, state.better_texts) = (self.new.as_mut_ptr(), self.better.as_mut_ptr());
-        if let Some(chunk) = self.texts.chunks.last_mut() {
-            let room = chunk.spare_capacity_mut();
-            state.copies = room.as_mut_ptr().cast();
-            state.copies_end = unsafe { state.copies.add(room.len() - TEXT_SLACK) };
+    /// Lets generated code add strings. `bits` says how many of the hash choose a partition, if there are any.
+    pub fn start(&mut self, state: &mut GroupState, bits: Option<usize>) {
+        if self.new.is_empty() {
+            return;
         }
+        let texts = match bits {
+            None => &mut self.texts,
+            Some(bits) => self.by_partition.get_or_insert_with(|| Texts::with_rooms(1 << bits, self.texts.memory)),
+        };
+        (state.text_rooms, state.text_shift) = (texts.rooms.as_mut_ptr(), 32 - bits.unwrap_or(0) as u64);
+        (state.new_texts, state.better_texts) = (self.new.as_mut_ptr(), self.better.as_mut_ptr());
     }
 
     /// Copies the strings that generated code has left, so that none of them needs the batch anymore.
@@ -90,11 +114,12 @@ impl<'a> GroupTexts<'a> {
     /// # Safety
     /// Generated code must have run with the state from `start`, and the batch and all groups must still be there.
     pub unsafe fn finish(&mut self, state: &GroupState) -> Result<()> {
-        if let Some(chunk) = self.texts.chunks.last_mut() {
-            unsafe { chunk.set_len(state.copies.offset_from(chunk.as_ptr()) as usize) };
-        }
-        for &text in &self.new[..state.new_text_count as usize] {
-            unsafe { *text = self.texts.keep(*text)? };
+        for &NewText { text, room } in &self.new[..state.new_text_count as usize] {
+            let texts = if state.text_shift == 32 { &mut self.texts } else { self.by_partition.as_mut().expect("it was needed for the batch") };
+            unsafe {
+                let room = room.offset_from(texts.rooms.as_ptr()) as usize;
+                *text = texts.keep_in(room, *text)?;
+            }
         }
         for i in 0..state.better_text_count as usize {
             unsafe { self.keep_better(self.better[i].cast())? };
@@ -116,7 +141,7 @@ impl<'a> GroupTexts<'a> {
         let size = if room == 1 { 0 } else { unsafe { (room as *const u64).sub(1).read_unaligned() as usize } };
         if text.len() > size {
             let size = text.len().max(2 * size);
-            let start = self.texts.allocate(size + 8)?.cast::<u64>();
+            let start = self.texts.allocate(0, size + 8)?.cast::<u64>();
             unsafe { start.write_unaligned(size as u64) };
             room = start.wrapping_add(1) as u64;
         }
@@ -127,6 +152,7 @@ impl<'a> GroupTexts<'a> {
         Ok(())
     }
 
+    /// The memory of a query without partitions.
     pub fn into_chunks(self) -> Vec<Vec<u8>> {
         self.texts.into_chunks()
     }

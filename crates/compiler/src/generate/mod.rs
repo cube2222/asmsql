@@ -65,15 +65,32 @@ pub struct GroupState {
     pub text: [u64; 2 + TEXT_SLACK / 8],
     /// Texts in groups that have an address, but aren't copied yet. There must be room for all texts that the input
     /// could add. In the end, these are the ones for which there was no room.
-    pub new_texts: *mut *mut Text,
+    pub new_texts: *mut NewText,
     pub new_text_count: u64,
     /// The same for the first two of the fields of a [`Merge::Text`](crate::Merge::Text) that have changed. Nothing copies
     /// these, and some can be there several times.
     pub better_texts: *mut *mut Text,
     pub better_text_count: u64,
-    /// Where the next copy goes, and where the last one has to end. After that, there must be room for 32 more bytes.
-    pub copies: *mut u8,
-    pub copies_end: *mut u8,
+    /// Where copies go. The texts of a group use number `hash >> text_shift`.
+    pub text_rooms: *mut TextRoom,
+    pub text_shift: u64,
+}
+
+/// A text that has to be copied.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NewText {
+    pub text: *mut Text,
+    pub room: *mut TextRoom,
+}
+
+/// Memory for copies of texts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TextRoom {
+    /// Where the next one goes, and where the last one has to end. After that, there must be room for 64 more bytes.
+    pub next: *mut u8,
+    pub end: *mut u8,
 }
 
 /// Generated code for a pipeline. Takes its input, the number of rows or slots in there, and what it

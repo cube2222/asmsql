@@ -438,7 +438,7 @@ impl Sink for Worker<'_> {
             (kernel, table.state(Part::ALL))
         };
         (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
-        self.texts.start(&mut state);
+        self.texts.start(&mut state, self.partitions.is_some().then_some(PARTITION_BITS));
         unsafe {
             self.batch.run(columns, kernel, &raw mut state)?;
             self.texts.finish(&state)?;

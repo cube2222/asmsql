@@ -9,7 +9,7 @@ use super::{
     pack,
 };
 use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash};
-use backend::{BitRange, Builder, Cond, D2, Label, P, S4, Val, Var, X};
+use backend::{BitRange, Builder, Cond, D2, Label, P, Q, S4, Val, Var, X};
 use std::{
     array::from_fn,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -153,6 +153,19 @@ static MOVE_TO_FRONT: [[u8; 16]; 16] = {
     }
     table
 };
+
+/// The bytes that move the active lanes to the front, for [`Builder::tbl_16b`], and how many of these lanes there are.
+pub fn active_lanes(f: &mut Builder, active: Val<S4>) -> (Val<Q>, Val<X>) {
+    // Adds up which ones are active in the low 4 bits, and how many above.
+    let numbers = f.constant::<S4>([16 + 1, 16 + 2, 16 + 4, 16 + 8]);
+    let numbers = f.and(active, numbers);
+    let sum = f.uaddlv_4s(numbers);
+    let sum = f.fmov_x_d(sum);
+    let lanes = f.and_x_imm(sum, backend::Mask(BitRange { start: 0, len: 4 }));
+    let count = f.lsr_x(sum, 4);
+    let table = f.constant::<P>(MOVE_TO_FRONT.as_ptr() as u64);
+    (f.ldr_q_at(table, lanes), count)
+}
 
 fn is_filter(step: &Step) -> bool {
     matches!(step, Step::Keep(_) | Step::KeepBest { .. })
@@ -643,15 +656,7 @@ impl Generator<'_> {
             return f.set(to, next);
         };
         for (g, active) in active.into_iter().enumerate() {
-            // Adds up which lanes are active in the low 4 bits, and how many above.
-            let numbers = f.constant::<S4>([16 + 1, 16 + 2, 16 + 4, 16 + 8]);
-            let numbers = f.and(active.expect("there is a filter"), numbers);
-            let sum = f.uaddlv_4s(numbers);
-            let sum = f.fmov_x_d(sum);
-            let lanes = f.and_x_imm(sum, backend::Mask(BitRange { start: 0, len: 4 }));
-            let count = f.lsr_x(sum, 4);
-            let table = f.constant::<P>(MOVE_TO_FRONT.as_ptr() as u64);
-            let order = f.ldr_q_at(table, lanes);
+            let (order, count) = active_lanes(f, active.expect("there is a filter"));
             if let Some((hashes, to)) = hashes {
                 let hashes = f.tbl_16b(hashes[g].cast(), order.cast());
                 f.str_q_byte(hashes, to, rows.end);

@@ -47,67 +47,70 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// Memory that grows, and counts towards the limit of the query.
-pub struct Buffer<'a> {
-    pub bytes: Vec<u8>,
-    memory: &'a QueryMemory,
-    reservation: Option<Reservation<'a>>,
-}
+/// A thread puts its rows into chunks, which never move. The first one has room for a few batches, and each one is twice as large as
+/// the one before, up to this many rows. They are also what threads share the work by when all rows are there.
+const LARGEST_CHUNK: usize = 1 << 16;
+const FIRST_CHUNK: usize = 2 * BATCH;
 
-impl<'a> Buffer<'a> {
-    fn new(memory: &'a QueryMemory) -> Self {
-        Buffer { bytes: vec![], memory, reservation: None }
-    }
-
-    fn add(&mut self, bytes: &[u8]) -> Result<()> {
-        let len = self.bytes.len() + bytes.len();
-        if len > self.bytes.capacity() {
-            let size = len.max(2 * self.bytes.capacity()).max(1 << 12);
-            let reservation = self.memory.reserve(size)?;
-            let mut larger = Vec::with_capacity(size);
-            larger.extend_from_slice(&self.bytes);
-            (self.bytes, self.reservation) = (larger, Some(reservation));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
-    }
+/// Some rows of a thread.
+pub struct Chunk<'a> {
+    pub rows: usize,
+    room: usize,
+    /// The numbers of each key, one row after the other.
+    pub keys: Vec<i64>,
+    /// The smallest and largest key, if they only have a single number.
+    pub range: (i64, i64),
+    pub columns: Vec<Values>,
+    _reservation: Reservation<'a>,
 }
 
 /// The values of something that is stored.
-pub struct Values<'a> {
+pub struct Values {
     pub kept: Kept,
-    pub values: Buffer<'a>,
-    /// A byte for each row, which is 0 if it's null. Empty if there's no null so far.
-    pub present: Buffer<'a>,
+    pub values: Vec<u8>,
+    /// A byte for each row, which is 0 if it's null. Empty if there's no null in the chunk.
+    pub present: Vec<u8>,
 }
 
 /// The rows of a thread.
 pub struct Rows<'a> {
-    pub count: usize,
-    pub keys: Buffer<'a>,
-    pub columns: Vec<Values<'a>>,
+    pub chunks: Vec<Chunk<'a>>,
     /// All strings of the keys and the values that don't fit into 16 bytes.
     pub texts: Texts<'a>,
 }
 
-impl<'a> Values<'a> {
-    fn add(&mut self, column: ColumnBatch, count: usize, before: usize, texts: &mut Texts<'a>) -> Result<()> {
+impl<'a> Chunk<'a> {
+    fn new(room: usize, shared: &Shared, memory: &'a QueryMemory) -> Result<Self> {
+        let width = shared.key.rows.width;
+        let size = |kept: &Kept| kept.stored().width() + 1;
+        let reservation = memory.reserve(room * (width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
+        let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
+        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), range: (i64::MAX, i64::MIN), columns: columns.collect(), _reservation: reservation })
+    }
+}
+
+impl Values {
+    /// Adds the values of some rows. There are already `before` in the chunk, which has room for `room`.
+    fn add(&mut self, column: ColumnBatch, count: usize, before: usize, room: usize, texts: &mut Texts) -> Result<()> {
         let is_present = |row: usize| column.valid.is_null() || unsafe { *column.valid.add(row / 8) } >> (row % 8) & 1 == 1;
-        if !column.valid.is_null() || !self.present.bytes.is_empty() {
-            if self.present.bytes.is_empty() {
-                self.present.add(&vec![1; before])?;
+        if !column.valid.is_null() || !self.present.is_empty() {
+            if self.present.is_empty() {
+                self.present.reserve_exact(room);
+                self.present.resize(before, 1);
             }
-            self.present.add(&(0..count).map(|row| is_present(row) as u8).collect::<Vec<u8>>())?;
+            self.present.extend((0..count).map(|row| is_present(row) as u8));
         }
         let ty = self.kept.stored();
         if ty != ColumnType::Text {
-            return self.values.add(unsafe { from_raw_parts(column.values, count * ty.width()) });
+            self.values.extend_from_slice(unsafe { from_raw_parts(column.values, count * ty.width()) });
+            return Ok(());
         }
         // What's in place of a null can have an address without a string.
         let text = |row: usize| if is_present(row) { unsafe { column.values.cast::<[i64; 2]>().add(row).read_unaligned() } } else { [0; 2] };
         let mut numbers: Vec<i64> = (0..count).flat_map(text).collect();
         unsafe { texts.keep_all(&mut numbers, 2, 0)? };
-        self.values.add(bytes_of(&numbers))
+        self.values.extend_from_slice(bytes_of(&numbers));
+        Ok(())
     }
 }
 
@@ -119,6 +122,7 @@ fn bytes_of(numbers: &[i64]) -> &[u8] {
 pub struct Worker<'a, 'm> {
     shared: &'a Shared<'a>,
     batch: Batch<'a>,
+    memory: &'m QueryMemory,
     pub rows: Rows<'m>,
     keys: Vec<i64>,
     numbers: Vec<u32>,
@@ -126,22 +130,29 @@ pub struct Worker<'a, 'm> {
 
 impl<'a, 'm> Worker<'a, 'm> {
     pub fn new(shared: &'a Shared<'a>, batch: Batch<'a>, memory: &'m QueryMemory) -> Self {
-        let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Buffer::new(memory), present: Buffer::new(memory) }).collect();
-        let rows = Rows { count: 0, keys: Buffer::new(memory), columns, texts: Texts::new(memory) };
-        Worker { shared, batch, rows, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP] }
+        let rows = Rows { chunks: vec![], texts: Texts::new(memory) };
+        Worker { shared, batch, memory, rows, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP] }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
-        let Worker { shared, batch, rows, keys, numbers } = self;
-        for ((position, _), values) in shared.columns.iter().zip(&mut rows.columns) {
-            values.add(batch.column(source, *position)?, count, rows.count, &mut rows.texts)?;
+        let Worker { shared, batch, memory, rows: Rows { chunks, texts }, keys, numbers } = self;
+        if chunks.last().is_none_or(|chunk| chunk.room - chunk.rows < count) {
+            let room = chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
+            chunks.push(Chunk::new(room, shared, memory)?);
+        }
+        let Chunk { rows, room, keys: stored, range: (min, max), columns, .. } = chunks.last_mut().expect("it was just added");
+        for ((position, _), values) in shared.columns.iter().zip(columns) {
+            values.add(batch.column(source, *position)?, count, *rows, *room, texts)?;
         }
         batch.with_columns(source, shared.key.reads(), |columns| unsafe { shared.key.run(columns, count, numbers, keys) })?;
         let width = shared.key.rows.width;
         debug_assert_eq!(keys.len(), count * width, "a filter has removed all rows without a key");
-        shared.key.rows.texts.iter().try_for_each(|at| unsafe { rows.texts.keep_all(keys, width, *at) })?;
-        rows.keys.add(bytes_of(keys))?;
-        rows.count += count;
+        shared.key.rows.texts.iter().try_for_each(|at| unsafe { texts.keep_all(keys, width, *at) })?;
+        if width == 1 {
+            (*min, *max) = keys.iter().fold((*min, *max), |(min, max), key| (min.min(*key), max.max(*key)));
+        }
+        stored.extend_from_slice(keys);
+        *rows += count;
         Ok(())
     }
 }

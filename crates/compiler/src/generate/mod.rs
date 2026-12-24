@@ -11,8 +11,8 @@ mod pack;
 mod rows;
 mod texts;
 
-pub use batch::constants;
-pub use texts::first_bytes;
+pub use batch::{active_lanes, constants};
+pub use texts::{branch_if_different, first_bytes};
 
 use crate::{Input, Pipeline, PipelineColumn, TEXT_SLACK, Text};
 use backend::{Builder, Function, Label, P, Val, Var, X};

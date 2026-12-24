@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table};
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, Filtering, Finished, JoinOptions, JoinRule, Joins, MemoryColumn, MemoryTable, Options, Stage, Type};
+use runtime::{Cancel, Engine, Error, Filtering, Finished, JoinOptions, JoinRule, Joins, MemoryColumn, MemoryTable, Options, Stage, Tables, Type};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -70,8 +70,11 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     let filtering = [Filtering::AnyOrder, Filtering::First, Filtering::Together];
     options.extend((0..5).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), ..default.clone() }, filtering[last % 3])));
     options.extend((0..3).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), ..default.clone() }, filtering[i as usize])));
-    // Few different slots, and hardly anything to tell keys apart by.
-    options.push(("bad hashes".into(), JoinOptions { hash_mask: 0xc000_0000_0000_0003, ..default }, Filtering::AnyOrder));
+    for (i, tables) in [Tables::Bitmaps, Tables::Hashes].into_iter().enumerate() {
+        options.push((format!("{tables:?}"), JoinOptions { rule: random_rule(seed + 3 + i as u64), tables, ..default.clone() }, Filtering::AnyOrder));
+    }
+    // Few different buckets, and hardly anything to tell keys apart by.
+    options.push(("bad hashes".into(), JoinOptions { hash_mask: 0xc000_0000_0000_0007, tables: Tables::Hashes, ..default }, Filtering::AnyOrder));
     let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
     options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect()
 }
@@ -657,16 +660,24 @@ fn unsupported_joins() {
 fn stored_tables_need_memory() {
     const ROWS: usize = 300_000;
     let numbers: Vec<i64> = (0..ROWS as i64).collect();
+    let far: Vec<i64> = numbers.iter().map(|i| i << 30).collect();
     let texts: Vec<Option<String>> = numbers.iter().map(|i| Some(format!("{i:050}"))).collect();
     let run = |megabytes: usize, sql: &str| {
         let mut engine = Engine::new(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
         for name in ["a", "b"] {
-            engine.add(name, MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&numbers)), ("s".into(), MemoryColumn::text(&texts))]));
+            let columns = [("k", MemoryColumn::int64(&numbers)), ("far", MemoryColumn::int64(&far)), ("s", MemoryColumn::text(&texts))];
+            engine.add(name, MemoryTable::new(columns.map(|(name, column)| (name.to_string(), column)).into()));
         }
         engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string())
     };
-    // The finished table would fit into 12 MB, but not together with the rows that it's made of.
-    for (sql, too_little) in [("SELECT count(*) FROM a JOIN b USING (k)", 12), ("SELECT count(*) FROM a JOIN b USING (s)", 20), ("SELECT count(*) FROM a JOIN b USING (k) WHERE a.s = b.s", 20)] {
+    // If all numbers from the first to the last one exist, the finished table takes nearly nothing, but the rows that it's made of do.
+    // The hash table for numbers that are far apart needs 8 MB on its own.
+    for (sql, too_little) in [
+        ("SELECT count(*) FROM a JOIN b USING (k)", 2),
+        ("SELECT count(*) FROM a JOIN b USING (far)", 7),
+        ("SELECT count(*) FROM a JOIN b USING (s)", 20),
+        ("SELECT count(*) FROM a JOIN b USING (k) WHERE a.s = b.s", 20),
+    ] {
         assert_eq!(run(200, sql).unwrap(), [[Some(ROWS as i128)]], "{sql}");
         assert_eq!(run(too_little, sql).unwrap_err(), format!("the query needs more than the limit of {too_little} MB of memory"), "{sql}");
     }

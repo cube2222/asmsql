@@ -294,6 +294,20 @@ pub fn run_workers<M: Send, S: Send>(
     if stop.cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(states) }
 }
 
+/// Runs a function for each task on several threads, and returns what each thread has at the end.
+pub fn in_parallel<T: Send, S: Send>(
+    threads: usize,
+    tasks: impl Iterator<Item = T>,
+    cancel: &Cancel,
+    start: impl Fn() -> Result<S> + Sync,
+    run: impl Fn(&mut S, T) -> Result<()> + Sync,
+) -> Result<Vec<S>> {
+    let (sender, ready) = crossbeam_channel::unbounded();
+    tasks.for_each(|task| sender.send(Ok(task)).expect("the queue is open"));
+    drop(sender);
+    run_workers(threads, ready, &Stop::new(cancel), start, run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

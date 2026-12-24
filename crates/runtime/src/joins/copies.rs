@@ -37,7 +37,7 @@ struct Branch<'a> {
     first: First<'a>,
 }
 
-/// Where the first match in a table is.
+/// Where the number of the key is that matches in a table.
 #[derive(Clone, Copy)]
 enum First<'a> {
     /// The scan has it at this position.
@@ -154,7 +154,7 @@ pub struct Worker<'a, S> {
     morsel: usize,
     /// The combinations before the matches of each branch are copied, and after all of them.
     steps: Vec<Combinations>,
-    /// For each branch, the first match of these.
+    /// For each branch, the numbers of the keys that these match.
     firsts: Vec<Vec<u32>>,
     picked: Vec<Picked>,
     positions: Vec<u32>,
@@ -181,21 +181,22 @@ impl<'a, S: Sink> Worker<'a, S> {
             return self.copy(source, number + 1);
         }
         let mut numbers: Vec<u32> = Vec::with_capacity(BATCH);
-        let (mut at, mut row) = (0, self.firsts[number][0]);
+        // The current key, and its next row.
+        let (mut at, mut row) = (0, table.rows_of(self.firsts[number][0]).0);
         while at < self.steps[number].count && !self.is_done() {
             let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
             numbers.clear();
             let rows = &mut after.rows[number];
             rows.clear();
             while numbers.len() < BATCH && at < before.count {
-                let end = table.end(self.firsts[number][at]);
+                let (_, end) = table.rows_of(self.firsts[number][at]);
                 let now = (BATCH - numbers.len()).min((end - row) as usize);
                 numbers.extend(std::iter::repeat_n(at as u32, now));
                 rows.extend(row..row + now as u32);
                 row += now as u32;
                 if row == end {
                     at += 1;
-                    row = self.firsts[number].get(at).copied().unwrap_or(0);
+                    row = self.firsts[number].get(at).map_or(0, |key| table.rows_of(*key).0);
                 }
             }
             rows.extend([0; ROWS_PER_STEP]);

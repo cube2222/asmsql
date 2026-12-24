@@ -21,7 +21,7 @@ use crate::{
     Result,
     kernels::sorter,
     rows::{Chunk, Results},
-    schedule::{Cancel, Stop, run_workers},
+    schedule::{Cancel, in_parallel},
     sink::{BATCH, GroupKernel, NO_STATE},
 };
 use compiler::{GroupState, Order, Place, SortState, Sorter};
@@ -193,20 +193,6 @@ fn output<'a>(shared: &Results<'a>, kernel: &GroupKernel, sorted: Sorted, words:
         unsafe { chunk.numbers.set_len(chunk.numbers.len() + rows.len() / size * width) };
     }
     Ok(chunk)
-}
-
-/// Runs a function for each task on several threads, and returns what each thread has at the end.
-fn in_parallel<T: Send, S: Send>(
-    threads: usize,
-    tasks: impl Iterator<Item = T>,
-    cancel: &Cancel,
-    start: impl Fn() -> Result<S> + Sync,
-    run: impl Fn(&mut S, T) -> Result<()> + Sync,
-) -> Result<Vec<S>> {
-    let (sender, ready) = crossbeam_channel::unbounded();
-    tasks.for_each(|task| sender.send(Ok(task)).expect("the queue is open"));
-    drop(sender);
-    run_workers(threads, ready, &Stop::new(cancel), start, run)
 }
 
 pub const NO_SORT_STATE: SortState = SortState {

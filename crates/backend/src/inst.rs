@@ -642,6 +642,8 @@ instructions! { cpu;
     addp_d(n: D2) -> (d: D) "addp d{d}, v{n}.2d" [0x5ef1b800 | n << 5 | d] { n[0].wrapping_add(n[1]) }
     /// The sum of all lanes, which are unsigned.
     uaddlv_4s(n: S4) -> (d: D) "uaddlv d{d}, v{n}.4s" [0x6eb03800 | n << 5 | d] { n.iter().map(|&n| n as u64).sum() }
+    /// The largest lane.
+    umaxv_4s(n: S4) -> (d: D) "umaxv s{d}, v{n}.4s" [0x6eb0a800 | n << 5 | d] { n.into_iter().max().unwrap() as u64 }
     ushl_4s(n: S4, by: S4) -> (d: S4)
         "ushl v{d}.4s, v{n}.4s, v{by}.4s" [0x6ea04400 | by << 16 | n << 5 | d] { from_fn(|i| shift32(n[i], by[i])) }
     ushl_2d(n: D2, by: D2) -> (d: D2)

@@ -15,11 +15,14 @@
 //!    Every row that arrives there has a match everywhere, so none of this work is thrown away. Unless there's a condition that no
 //!    lookup can check.
 
+mod building;
 mod copies;
+mod index;
 mod lookup;
 mod store;
 mod table;
 
+pub use index::Tables;
 pub use lookup::{Lookup, LookupBuffers};
 
 use crate::{
@@ -39,13 +42,14 @@ use table::StoredTable;
 pub struct JoinOptions {
     /// Decides in which order the tables are read.
     pub rule: JoinRule,
+    pub tables: Tables,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
 
 impl Default for JoinOptions {
     fn default() -> Self {
-        JoinOptions { rule: Arc::new(|joins, finished| joins.smallest_first(finished, None)), hash_mask: u64::MAX }
+        JoinOptions { rule: Arc::new(|joins, finished| joins.smallest_first(finished, None)), tables: Tables::Adaptive, hash_mask: u64::MAX }
     }
 }
 
@@ -104,7 +108,7 @@ impl Run<'_> {
         let workers = engine.scan(&self.tables[stage.table], &plan.scan, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
 
-        let table = StoredTable::new(rows, &plan.key, engine.options.joins.hash_mask, memory, cancel)?;
+        let table = StoredTable::new(rows, &plan.key, &engine.options, memory, cancel)?;
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
         self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, columns });
         self.stored.push((stage.table, table));

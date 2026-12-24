@@ -164,7 +164,7 @@ Best times in ms, measured by the agent that built it, on a busy Graviton5 with 
 
 ### What behaves differently since then
 
-- **Broken lines aren't noticed anymore,** also before the last needed field, unless a needed one is missing. That goes far beyond the [first choice](#choices) below, and Kuba doesn't like it. We tried 11 kinds of broken lines on 2026-12-24:
+- **Broken lines aren't noticed anymore,** also before the last needed field, unless a needed one is missing. That goes far beyond the [first choice](#choices) below, so Kuba agreed to add the check from below, although it costs some speed. It's being built. We tried 11 kinds of broken lines on 2026-12-24:
 
   | Before or at the last needed field | DuckDB | DataFusion | Ours |
   |---|---|---|---|

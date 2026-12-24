@@ -2,7 +2,7 @@
 
 For a part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries). Kuba asked for this plan on 2026-12-24.
 
-**Status: a proposal from Claude.** Kuba hasn't agreed to it yet, and there are [choices](#choices-for-kuba) at the end.
+**Status:** Kuba agreed to it on the same day, including the [choices](#choices) at the end. One agent builds it since then.
 
 **What it's for:** 8 of ClickBench's 43 queries need `COUNT(DISTINCT x)`, and they are the last ones that don't run. TPC-H's Q16 needs it as well, next to other things.
 
@@ -77,7 +77,9 @@ One agent. It mostly changes grouping (`build/groups.rs`, `build/states.rs`, `ru
 - **It's also faster on synthetic data,** with few and many keys, few and many values per key, and skew.
 - **Queries without `DISTINCT` don't get slower.**
 
-## Choices for Kuba
+## Choices
+
+Kuba agreed to all of these:
 
 1. **Two groupings,** instead of a set for each group.
 2. **`SELECT DISTINCT` and the other aggregates with `DISTINCT` are included,** as they're nearly free.

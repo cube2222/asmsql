@@ -63,7 +63,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Still open:** the same on the M4 and on the Graviton5 with 8 cores, which only a session on the laptop can start.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
 - **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. (2026-12-24)
-- **Fast [CSV](research/20261224-json-and-csv-plan.md#fast-csv) and [JSON](research/20261224-json-and-csv-plan.md#fast-json) are merged** since 2026-12-24. We're 2.0 to 9.0x faster than the best of DuckDB, DataFusion and OctoSQL on [all 15 queries](research/20261224-strings-to-csv-results.md#json-and-csv).
+- **Fast [CSV](research/20261224-json-and-csv-plan.md#fast-csv) and [JSON](research/20261224-json-and-csv-plan.md#fast-json) are merged** since 2026-12-24. We're 2.0 to 9.0x faster than the best of DuckDB, DataFusion and OctoSQL on [all 15 queries](research/20261224-strings-to-csv-results.md#json-and-csv). **Running now:** an agent adds a [check for broken lines](research/20261224-json-and-csv-plan.md#what-behaves-differently-since-then) to JSON, as we notice hardly any of them.
 
 #### Strings
 
@@ -126,7 +126,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **The functions are [done](research/20261224-functions-plan.md)** on 2026-12-24. Kuba agreed to build them before joins.
 
-- **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. There's a [proposed plan](research/20261224-distinct-plan.md), which Kuba hasn't agreed to yet.
+- **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. There's a [detailed plan](research/20261224-distinct-plan.md), and Kuba agreed to it on 2026-12-24. **Running now:** one agent.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
 - **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle the last kind is [still open](research/20261223-operators-architecture.md#subqueries-and-lateral-joins), and the paper on it needs to be read properly first.
 
@@ -208,7 +208,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
 | How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
-| Detailed plan for joins, and a proposed one for distinct counts | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
+| Detailed plans for joins and for distinct counts | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |

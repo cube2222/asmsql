@@ -9,7 +9,7 @@ use crate::{
     random_snappy::compress,
 };
 use runtime::Type;
-use std::{collections::HashMap, fmt::Write, ops::Range};
+use std::{collections::HashMap, fmt, fmt::Write, ops::Range};
 
 pub struct RandomFile {
     pub bytes: Vec<u8>,
@@ -42,7 +42,7 @@ macro_rules! note {
 
 /// A field of the schema.
 enum Field<'a> {
-    Column { column: &'a TestColumn, optional: bool, physical: Physical },
+    Column { column: &'a TestColumn, optional: bool, physical: Physical<'a> },
     /// Something that isn't part of the table, and that's missing in every row.
     Other { schema: Vec<Struct>, leaves: Vec<Leaf> },
 }
@@ -68,14 +68,16 @@ struct Metadata<'a> {
     statistics: Option<Struct>,
 }
 
-/// How numbers are stored. Bytes are only for decimals, and start with the most significant one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Physical {
+/// How numbers are stored. Bytes start with the most significant one if they are for decimals.
+#[derive(Clone, Copy, PartialEq)]
+enum Physical<'a> {
     Int32,
     Int64,
     FixedBytes(usize),
     /// As many bytes as each number needs, and some more.
     Bytes { more: usize },
+    /// The numbers are positions of these strings.
+    Text(&'a [String]),
 }
 
 // Numbers in `parquet.thrift`.
@@ -94,6 +96,8 @@ const PLAIN_DICTIONARY: i64 = 2;
 const RLE: i64 = 3;
 const BIT_PACKED: i64 = 4;
 const DELTA_BINARY_PACKED: i64 = 5;
+const DELTA_LENGTH_BYTE_ARRAY: i64 = 6;
+const DELTA_BYTE_ARRAY: i64 = 7;
 const RLE_DICTIONARY: i64 = 8;
 
 const DATA_PAGE: i64 = 0;
@@ -101,13 +105,25 @@ const INDEX_PAGE: i64 = 1;
 const DICTIONARY_PAGE: i64 = 2;
 const DATA_PAGE_V2: i64 = 3;
 
-impl Physical {
+impl fmt::Debug for Physical<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Physical::Int32 => write!(f, "Int32"),
+            Physical::Int64 => write!(f, "Int64"),
+            Physical::FixedBytes(len) => write!(f, "FixedBytes({len})"),
+            Physical::Bytes { more } => write!(f, "Bytes with {more} more"),
+            Physical::Text(texts) => write!(f, "{} different strings", texts.len()),
+        }
+    }
+}
+
+impl Physical<'_> {
     fn number(self) -> i64 {
         match self {
             Physical::Int32 => INT32,
             Physical::Int64 => INT64,
             Physical::FixedBytes(_) => FIXED_LEN_BYTE_ARRAY,
-            Physical::Bytes { .. } => BYTE_ARRAY,
+            Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
         }
     }
 
@@ -121,6 +137,7 @@ impl Physical {
             Physical::Int64 => return value.to_le_bytes().to_vec(),
             Physical::FixedBytes(len) => len,
             Physical::Bytes { more } => needed_bytes(value) + more,
+            Physical::Text(texts) => return texts[value as usize].as_bytes().to_vec(),
         };
         let sign = if value < 0 { 0xff } else { 0 };
         [vec![sign; len.saturating_sub(8)], value.to_be_bytes()[8 - len.min(8)..].to_vec()].concat()
@@ -128,8 +145,26 @@ impl Physical {
 
     fn plain(self, values: &[i64]) -> Vec<u8> {
         let with_len = |bytes: Vec<u8>| [(bytes.len() as u32).to_le_bytes().to_vec(), bytes].concat();
-        let encode = |value: &i64| if let Physical::Bytes { .. } = self { with_len(self.encode(*value)) } else { self.encode(*value) };
+        let encode = |value: &i64| if self.number() == BYTE_ARRAY { with_len(self.encode(*value)) } else { self.encode(*value) };
         values.iter().flat_map(encode).collect()
+    }
+
+    /// What pages can have apart from codes. DuckDB can't read the last two for decimals.
+    fn encodings(self, exotic: bool) -> &'static [i64] {
+        match self {
+            Physical::Int32 | Physical::Int64 => &[PLAIN, DELTA_BINARY_PACKED],
+            Physical::FixedBytes(_) if exotic => &[PLAIN, DELTA_BYTE_ARRAY],
+            Physical::Bytes { .. } if exotic => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
+            Physical::Text(_) => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
+            _ => &[PLAIN],
+        }
+    }
+
+    /// The smallest and largest value. Strings are compared by their bytes.
+    fn bounds(self, values: &[Option<i64>]) -> Option<(i64, i64)> {
+        let order = |value: &i64| if let Physical::Text(texts) = self { (texts[*value as usize].as_bytes(), 0) } else { (&[][..], *value) };
+        let values = || values.iter().flatten().copied();
+        values().min_by_key(order).zip(values().max_by_key(order))
     }
 }
 
@@ -180,7 +215,7 @@ impl Writer<'_> {
         for column in columns {
             // Whether a column is required can differ between files.
             let has_nulls = column.values[rows.clone()].contains(&None);
-            let field = Field::Column { column, optional: has_nulls || self.chance(2), physical: self.physical(column.ty) };
+            let field = Field::Column { column, optional: has_nulls || self.chance(2), physical: self.physical(column) };
             fields.insert(self.random.below(fields.len() + 1), field);
         }
         for i in 0..self.random.below(3) {
@@ -191,13 +226,14 @@ impl Writer<'_> {
     }
 
     /// Only decimals have a choice.
-    fn physical(&mut self, ty: Type) -> Physical {
-        let digits = match ty {
+    fn physical<'a>(&mut self, column: &'a TestColumn) -> Physical<'a> {
+        let digits = match column.ty {
             Type::Decimal { digits, .. } => digits,
             Type::Int64 => return Physical::Int64,
+            Type::Text => return Physical::Text(&column.texts),
             _ => return Physical::Int32,
         };
-        let needed = needed_bytes(limits(ty).1);
+        let needed = needed_bytes(limits(column.ty).1);
         match self.random.below(8) {
             0 | 1 if digits <= 9 => Physical::Int32,
             0..3 => Physical::Int64,
@@ -219,6 +255,11 @@ impl Writer<'_> {
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
             Type::Decimal { digits, scale } => Some((5, 5, Struct::new().i32(1, scale as i64).i32(2, digits as i64))),
+            // It can also be an enumeration, or JSON, which DuckDB doesn't treat like text. Some files don't say anything.
+            Type::Text => {
+                let kinds = [None, Some((0, 1)), Some((4, 4)), Some((19, 12))];
+                self.random.pick(&kinds[..if self.exotic { 4 } else { 3 }]).map(|(older, newer)| (older, newer, Struct::new()))
+            }
             _ => self.integer(column),
         };
         if let Some((converted, logical, detail)) = meaning {
@@ -320,13 +361,13 @@ impl Writer<'_> {
 
 // ---- Column chunks ----
 
-struct Chunk {
-    physical: Physical,
+struct Chunk<'a> {
+    physical: Physical<'a>,
     optional: bool,
     snappy: bool,
     dictionary: Option<Dictionary>,
     /// What each page is chosen from.
-    encodings: &'static [i64],
+    encodings: Vec<i64>,
     versions: &'static [i64],
 }
 
@@ -337,18 +378,21 @@ struct Dictionary {
 
 impl Writer<'_> {
     fn chunk(&mut self, column: &TestColumn, optional: bool, physical: Physical, rows: Range<usize>) -> Struct {
-        const ENCODINGS: [&[i64]; 5] =
-            [&[RLE_DICTIONARY], &[PLAIN], &[RLE_DICTIONARY, PLAIN], &[DELTA_BINARY_PACKED], &[RLE_DICTIONARY, PLAIN, DELTA_BINARY_PACKED]];
         const VERSIONS: [&[i64]; 3] = [&[DATA_PAGE], &[DATA_PAGE_V2], &[DATA_PAGE, DATA_PAGE_V2]];
         let snappy = self.random.below(3) > 0;
-        // Only integers can be delta-packed.
-        let encodings = *self.random.pick(if physical.is_integer() { &ENCODINGS } else { &ENCODINGS[..3] });
+        let others = physical.encodings(self.exotic);
+        let encodings = match self.random.below(5) {
+            0 => vec![RLE_DICTIONARY],
+            1 => vec![RLE_DICTIONARY, PLAIN],
+            2 => [&[RLE_DICTIONARY], others].concat(),
+            _ => vec![*self.random.pick(others)],
+        };
         let versions = *self.random.pick(&VERSIONS);
         let pages = self.split(rows.clone(), 100);
         let dictionary = encodings.contains(&RLE_DICTIONARY).then(|| {
             // The writer can give up on it after some pages.
             let end = if !pages.is_empty() && self.chance(3) { self.random.pick(&pages).end } else { rows.end };
-            self.dictionary(&column.values[rows.start..end], column.ty)
+            self.dictionary(&column.values[rows.start..end], column)
         });
         let declared = if optional { "optional" } else { "required" };
         note!(self, "    {}: {declared} {:?} as {physical:?}{}", column.name, column.ty, if snappy { ", Snappy" } else { "" });
@@ -395,7 +439,7 @@ impl Writer<'_> {
     }
 
     fn metadata(&mut self, chunk: Metadata) -> Struct {
-        let encodings = [PLAIN, RLE, RLE_DICTIONARY, DELTA_BINARY_PACKED].map(zigzag).to_vec();
+        let encodings = [PLAIN, RLE, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY].map(zigzag).to_vec();
         let path = chunk.path.iter().map(|name| binary(name.as_bytes())).collect();
         let size = (self.bytes.len() - chunk.start) as i64;
         let mut metadata = Struct::new().i32(1, chunk.ty).list(2, I32, encodings).list(3, BINARY, path).i32(4, chunk.codec);
@@ -423,7 +467,7 @@ impl Writer<'_> {
         let [has_nulls, has_max, has_min] = [(); 3].map(|()| all || self.chance(2));
         let [has_old, has_max, has_min] = [old || self.chance(2), has_max && !old, has_min && !old];
         let nulls = values.iter().filter(|v| v.is_none()).count();
-        let bounds = values.iter().flatten().min().zip(values.iter().flatten().max());
+        let bounds = physical.bounds(values);
         let encode = |value: i64| physical.encode(value);
 
         let mut statistics = Struct::new();
@@ -433,42 +477,61 @@ impl Writer<'_> {
             // DataFusion trust them anyway.
             let (min, max) = if physical.is_integer() || !self.exotic { (min, max) } else { (max, min) };
             write!(noted, " old max {max}, old min {min},").unwrap();
-            statistics = statistics.binary(1, &encode(*max)).binary(2, &encode(*min));
+            statistics = statistics.binary(1, &encode(max)).binary(2, &encode(min));
         }
         if has_nulls {
             write!(noted, " {nulls} nulls").unwrap();
             statistics = statistics.i64(3, nulls as i64);
         }
         if let Some((min, max)) = bounds {
-            let loose = if self.chance(3) { self.random.below(1000) as i64 } else { 0 };
-            let (lowest, highest) = limits(ty);
-            let (min, max) = (min.saturating_sub(loose).max(lowest), max.saturating_add(loose).min(highest));
+            let is_loose = self.chance(3);
+            let (min, max) = match physical {
+                _ if !is_loose => (encode(min), encode(max)),
+                Physical::Text(_) => self.shortened(encode(min), encode(max)),
+                _ => {
+                    let (loose, (lowest, highest)) = (self.random.below(1000) as i64, limits(ty));
+                    (encode(min.saturating_sub(loose).max(lowest)), encode(max.saturating_add(loose).min(highest)))
+                }
+            };
             if has_max {
-                write!(noted, " max {max}").unwrap();
-                statistics = statistics.binary(5, &encode(max));
+                write!(noted, " max {}", max.escape_ascii()).unwrap();
+                statistics = statistics.binary(5, &max);
             }
             if has_min {
-                write!(noted, " min {min}").unwrap();
-                statistics = statistics.binary(6, &encode(min));
+                write!(noted, " min {}", min.escape_ascii()).unwrap();
+                statistics = statistics.binary(6, &min);
             }
             if self.chance(2) {
-                statistics = statistics.bool(7, loose == 0).bool(8, loose == 0);
+                statistics = statistics.bool(7, !is_loose).bool(8, !is_loose);
             }
         }
         note!(self, "      statistics:{noted}");
         Some(statistics)
     }
 
+    /// Bounds for strings that are shorter than the smallest and largest one.
+    fn shortened(&mut self, min: Vec<u8>, max: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+        let len = self.random.below(20);
+        let mut higher: Vec<char> = String::from_utf8(max.clone()).unwrap().chars().take(len).collect();
+        // Without the rest, it's only a bound if its last character comes later.
+        let higher = higher.pop().map(|last| higher.iter().chain([&char::from_u32(last as u32 + 1).unwrap()]).collect::<String>());
+        let lower: String = String::from_utf8(min).unwrap().chars().take(len).collect();
+        (lower.into_bytes(), higher.map_or(max, String::into_bytes))
+    }
+
     /// A dictionary with these values in any order. Some of its entries may not be used.
-    fn dictionary(&mut self, values: &[Option<i64>], ty: Type) -> Dictionary {
+    fn dictionary(&mut self, values: &[Option<i64>], column: &TestColumn) -> Dictionary {
         let mut entries: Vec<i64> = values.iter().flatten().copied().collect();
         entries.sort();
         entries.dedup();
         let unused = if self.chance(3) { *self.random.pick(&[1, 10, 300, 20_000]) } else { 0 };
         for _ in 0..self.random.below(unused + 1) {
-            let (min, max) = limits(ty);
             let is_new = entries.is_empty() || self.chance(2);
-            entries.push(if is_new { (self.random.next() as i64 % max).max(min) } else { *self.random.pick(&entries) });
+            entries.push(match column.ty {
+                _ if !is_new => *self.random.pick(&entries),
+                Type::Text => self.random.below(column.texts.len()) as i64,
+                ty => (self.random.next() as i64 % limits(ty).1).max(limits(ty).0),
+            });
         }
         if self.random.below(4) > 0 {
             for i in 1..entries.len() {
@@ -508,10 +571,10 @@ impl Writer<'_> {
         let present: Vec<i64> = values.iter().flatten().copied().collect();
         let nulls = values.len() - present.len();
         let codes = chunk.dictionary.as_ref().and_then(|d| present.iter().map(|v| d.codes.get(v).copied()).collect::<Option<Vec<_>>>());
-        let mut encoding = *self.random.pick(chunk.encodings);
+        let mut encoding = *self.random.pick(&chunk.encodings);
         if encoding == RLE_DICTIONARY && codes.is_none() {
             // Some values aren't in the dictionary.
-            encoding = if chunk.physical.is_integer() && self.chance(2) { DELTA_BINARY_PACKED } else { PLAIN };
+            encoding = *self.random.pick(chunk.physical.encodings(self.exotic));
         }
         let mut detail = String::new();
         let content = match (encoding, codes) {
@@ -519,7 +582,12 @@ impl Writer<'_> {
             _ if present.is_empty() && self.exotic && self.chance(2) => vec![],
             (PLAIN, _) => chunk.physical.plain(&present),
             (RLE_DICTIONARY, Some(codes)) => self.codes(&codes, chunk.dictionary.as_ref().unwrap().entries.len(), &mut detail),
-            _ => self.delta(&present, chunk.physical, &mut detail),
+            (DELTA_BINARY_PACKED, _) => self.delta(&present, chunk.physical == Physical::Int32, &mut detail),
+            _ => {
+                let values: Vec<Vec<u8>> = present.iter().map(|value| chunk.physical.encode(*value)).collect();
+                let values: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+                if encoding == DELTA_BYTE_ARRAY { self.delta_bytes(&values, &mut detail) } else { self.delta_length(&values, &mut detail) }
+            }
         };
         let levels: Vec<u64> = values.iter().map(|v| v.is_some() as u64).collect();
         let levels = if chunk.optional { self.hybrid(&levels, 1) } else { vec![] };
@@ -640,12 +708,12 @@ impl Writer<'_> {
         bytes
     }
 
-    fn delta(&mut self, values: &[i64], physical: Physical, detail: &mut String) -> Vec<u8> {
+    fn delta(&mut self, values: &[i64], is_narrow: bool, detail: &mut String) -> Vec<u8> {
         let block: usize = 128 * self.random.pick(&[1, 1, 2, 3, 10]);
         let counts: Vec<usize> = (1..=block / 32).filter(|n| (block / 32).is_multiple_of(*n)).collect();
         let miniblocks = *self.random.pick(&counts);
         // Differences of 32-bit integers should wrap around, but DuckDB writes them with up to 33 bits.
-        let wraps = physical == Physical::Int32 && self.chance(2);
+        let wraps = is_narrow && self.chance(2);
         let widest = if wraps { 32 } else { 64 };
         write!(detail, ", blocks of {block} values in {miniblocks}{}", if wraps { ", wrapping" } else { "" }).unwrap();
 
@@ -668,6 +736,27 @@ impl Writer<'_> {
             bytes.extend([zigzag(min), widths, data].concat());
         }
         bytes
+    }
+
+    /// All lengths, and then the bytes.
+    fn delta_length(&mut self, values: &[&[u8]], detail: &mut String) -> Vec<u8> {
+        let lengths: Vec<i64> = values.iter().map(|value| value.len() as i64).collect();
+        [self.delta(&lengths, true, detail), values.concat()].concat()
+    }
+
+    /// How many bytes each value has in common with the one before, and then the others.
+    fn delta_bytes(&mut self, values: &[&[u8]], detail: &mut String) -> Vec<u8> {
+        // Writers don't have to use everything that they could.
+        let most = *self.random.pick(&[0, 5, 1000, usize::MAX]);
+        let before = [&[][..]].into_iter().chain(values.iter().copied());
+        let common = |(before, value): (&[u8], &&[u8])| before.iter().zip(*value).take_while(|(a, b)| a == b).count().min(most);
+        let mut common: Vec<usize> = before.zip(values).map(common).collect();
+        if self.chance(2) {
+            common.iter_mut().for_each(|len| *len = self.random.below(*len + 1));
+        }
+        let rest: Vec<&[u8]> = values.iter().zip(&common).map(|(value, common)| &value[*common..]).collect();
+        let common: Vec<i64> = common.iter().map(|len| *len as i64).collect();
+        [self.delta(&common, true, detail), self.delta_length(&rest, detail)].concat()
     }
 
     /// Adds random numbers, which readers have to ignore.

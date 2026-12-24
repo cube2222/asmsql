@@ -4,10 +4,11 @@ use super::{
     content::{Content, MOST, PADDING},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
     runs::{Levels, bits_at},
+    strings::{BatchMemory, LengthBuffers, Strings},
     thrift::Reader,
 };
 use crate::{ColumnType, kernels::decode, sink::BATCH};
-use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP};
+use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text};
 use std::{array::from_fn, iter::Peekable, ptr::null_mut, slice::from_raw_parts, vec::IntoIter};
 
 const _: () = {
@@ -117,12 +118,15 @@ impl<'a> ColumnReader<'a> {
                 let width = content.read(|r| r.byte()) as usize;
                 Encoded::Dictionary(Codes::new(width, Some(self.dictionary())))
             }
-            Encoding::Delta => Encoded::Delta(Delta::new(&mut content)),
+            Encoding::Delta => Encoded::Delta(content.read(Delta::new)),
             Encoding::Split => {
                 content = join(&mut content, self.ty.width(), self.stored, self.joined);
                 Encoded::Plain
             }
-            Encoding::DeltaLength => unreachable!("only text has lengths"),
+            Encoding::DeltaLength | Encoding::DeltaBytes => {
+                content = make_plain(&mut content, encoding, self.physical, self.stored, self.joined);
+                Encoded::plain(self.ty, self.physical)
+            }
         };
         OpenPage { rows: page.values, levels: levels.map(Levels::new), values: Values::new(self.ty, encoded, content) }
     }
@@ -212,6 +216,34 @@ fn join<'a>(content: &mut Content, width: usize, split: &mut Vec<u8>, joined: &m
     joined.extend((0..count).flat_map(|i| (0..width).map(move |byte| byte * count + i)).map(|at| split[at]));
     joined.resize(count * width + PADDING, 0);
     Content::uncompressed(unsafe { from_raw_parts(joined.as_ptr(), count * width) })
+}
+
+/// Turns a page of decimals with an encoding for strings into a plain one. The first buffer is only used here.
+fn make_plain<'a>(content: &mut Content, encoding: Encoding, physical: Physical, stored: &mut Vec<u8>, plain: &mut Vec<u8>) -> Content<'a> {
+    stored.clear();
+    while let bytes = content.peek(1)
+        && !bytes.is_empty()
+    {
+        stored.extend_from_slice(bytes);
+        let len = bytes.len();
+        content.skip(len);
+    }
+    let len = stored.len();
+    stored.resize(len + PADDING, 0);
+    let bytes = &stored[..len];
+    let mut values = vec![Text::default(); Delta::new(&mut Reader::new(bytes)).count];
+    let mut memory = BatchMemory::default();
+    Strings::new(encoding, bytes).read(&mut values, &mut LengthBuffers::default(), &mut memory);
+    plain.clear();
+    for value in &values {
+        if physical == Physical::Bytes {
+            plain.extend((value.len() as u32).to_le_bytes());
+        }
+        plain.extend_from_slice(unsafe { value.bytes() });
+    }
+    let len = plain.len();
+    plain.resize(len + PADDING, 0);
+    Content::uncompressed(unsafe { from_raw_parts(plain.as_ptr(), len) })
 }
 
 /// The values of a page that haven't been read yet.
@@ -556,9 +588,10 @@ pub struct Delta {
 }
 
 impl Delta {
-    pub fn new(content: &mut Content) -> Self {
-        let [block_len, miniblocks, values] = [(); 3].map(|()| content.read(|r| r.varint()) as usize);
-        let state = DeltaState { next: content.read(|r| r.zigzag()), min_delta: 0 };
+    /// Only reads the header.
+    pub fn new(reader: &mut Reader) -> Self {
+        let [block_len, miniblocks, values] = [(); 3].map(|()| reader.varint() as usize);
+        let state = DeltaState { next: reader.zigzag(), min_delta: 0 };
         Delta {
             count: values,
             state,
@@ -568,6 +601,25 @@ impl Delta {
             started: miniblocks,
             left: 0,
         }
+    }
+
+    /// 32-bit numbers at the start of some data, and what comes after them.
+    pub fn split(data: &[u8]) -> (Values<'_>, &[u8]) {
+        let mut reader = Reader::new(data);
+        let delta = Delta::new(&mut reader);
+        let start = reader.pos;
+        let mut left = delta.differences;
+        while left > 0 {
+            reader.zigzag();
+            for width in reader.bytes(delta.widths.len()) {
+                if left > 0 {
+                    reader.bytes(*width as usize * delta.miniblock_len / 8);
+                    left = left.saturating_sub(delta.miniblock_len);
+                }
+            }
+        }
+        let (packed, rest) = data.split_at(reader.pos);
+        (Values::new(ColumnType::Int32, Encoded::Delta(delta), Content::uncompressed(&packed[start..])), rest)
     }
 
     /// Writes up to `groups` groups of 8 values, and returns how many values it was.

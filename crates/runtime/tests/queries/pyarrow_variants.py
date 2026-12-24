@@ -14,6 +14,7 @@ delta = {
     f.name: "DELTA_BINARY_PACKED" if pa.types.is_integer(f.type) else "DELTA_LENGTH_BYTE_ARRAY" if pa.types.is_string(f.type) else "BYTE_STREAM_SPLIT"
     for f in table.schema
 }
+shared_starts = {f.name: "DELTA_BYTE_ARRAY" if pa.types.is_string(f.type) else delta[f.name] for f in table.schema}
 
 variants = {
     "default": dict(),
@@ -22,7 +23,7 @@ variants = {
     "plain": dict(use_dictionary=False, compression="none"),
     "delta": dict(use_dictionary=False, column_encoding=delta, compression="none"),
     "delta_small_pages_v2": dict(
-        use_dictionary=False, column_encoding=delta, data_page_version="2.0", data_page_size=900, write_batch_size=77
+        use_dictionary=False, column_encoding=shared_starts, data_page_version="2.0", data_page_size=900, write_batch_size=77
     ),
     "tiny_row_groups": dict(row_group_size=501),
     "no_statistics": dict(row_group_size=501, write_statistics=False),

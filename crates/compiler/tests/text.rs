@@ -2,9 +2,10 @@
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    ColumnType, CompareFn, Comparison, End, Pattern, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, compare_columns, compare_texts,
+    ColumnType, CompareFn, Comparison, End, Pattern, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
+    TextRange, compare_columns, compare_texts,
 };
-use std::ops::Range;
+use std::{ops::Range, ptr::null};
 
 /// SplitMix64.
 struct Random(u64);
@@ -345,6 +346,88 @@ fn prefixes() {
         for b in &strings {
             let [first, second] = [a, b].map(|text| TextFunction::Prefix.apply(text));
             assert!(first == second || first.cmp(&second) == a.cmp(b), "{a:?} and {b:?}");
+        }
+    }
+}
+
+/// Strings the way that a page can store them.
+struct Stored {
+    page: Vec<u8>,
+    lengths: Vec<u32>,
+    shared: Vec<u32>,
+}
+
+impl Stored {
+    fn new(strings: &[Vec<u8>], decoder: TextDecoder, random: &mut Random) -> Self {
+        let mut stored = Stored { page: vec![], lengths: vec![], shared: vec![] };
+        let mut before = &[][..];
+        for text in strings {
+            // A page can leave out fewer bytes than possible.
+            let same = before.iter().zip(text).take_while(|(a, b)| a == b).count();
+            let shared = if decoder == TextDecoder::Shared { random.below(same + 1) } else { 0 };
+            if decoder == TextDecoder::Plain {
+                stored.page.extend((text.len() as u32).to_le_bytes());
+            }
+            stored.page.extend(&text[shared..]);
+            stored.lengths.push((text.len() - shared) as u32);
+            stored.shared.push(shared as u32);
+            before = text;
+        }
+        stored.page.extend([(); TEXT_DECODE_SLACK].map(|()| random.next() as u8));
+        stored
+    }
+}
+
+/// The kernels' tables are static, so they are close to this.
+static STATIC: u8 = 0;
+
+#[test]
+fn stored_strings() {
+    for seed in 0..100 {
+        let mut random = Random(seed);
+        let strings = strings(&mut random);
+        for decoder in TextDecoder::ALL {
+            let code = decoder.generate();
+            let kernel = Kernel::new(&code.allocate(Pool::ALL));
+            let Stored { page, lengths, shared } = Stored::new(&strings, decoder, &mut random);
+            for interpret in [true, false] {
+                let len = if decoder == TextDecoder::Shared { strings.iter().map(Vec::len).sum() } else { 0 };
+                let mut buffer = vec![0x55u8; len + TEXT_DECODE_SLACK + 8];
+                let mut texts = vec![Text::default(); strings.len() + 1];
+                let mut input = TextInput { next: page.as_ptr(), lengths: null(), shared: null(), before: page.as_ptr(), buffer: buffer.as_mut_ptr() };
+                let mut done = 0;
+                while done < strings.len() {
+                    let count = 1 + random.below(strings.len() - done);
+                    (input.lengths, input.shared) = (lengths[done..].as_ptr(), shared[done..].as_ptr());
+                    let out = texts[done..].as_mut_ptr();
+                    if interpret {
+                        let range = |start: usize, len: usize| start..start + len;
+                        let ranges = [
+                            range(&raw const input as usize, size_of::<TextInput>()),
+                            range(page.as_ptr() as usize, page.len()),
+                            range(input.lengths as usize, 4 * count),
+                            range(input.shared as usize, 4 * count),
+                            range(buffer.as_ptr() as usize, buffer.len() - 8),
+                            range(out as usize, count * size_of::<Text>()),
+                            range(&raw const STATIC as usize - (16 << 20), 32 << 20),
+                        ];
+                        unsafe { code.interpret(&[&raw mut input as u64, count as u64, out as u64], &ranges) };
+                    } else {
+                        unsafe { kernel.function::<TextDecodeFn>()(&mut input, count, out) };
+                    }
+                    done += count;
+                    input.buffer = buffer.as_mut_ptr().wrapping_add(strings[..done].iter().map(Vec::len).sum());
+                    input.before = input.buffer.wrapping_sub(strings[done - 1].len());
+                }
+                assert_eq!(input.next, page[page.len() - TEXT_DECODE_SLACK..].as_ptr(), "{decoder:?}");
+                assert!(texts[done] == Text::default() && buffer.ends_with(&[0x55; 8]), "{decoder:?} wrote too much");
+                for (text, expected) in texts.iter().zip(&strings) {
+                    assert_eq!(unsafe { text.bytes() }, expected, "{decoder:?}");
+                    // Unused bytes have to be 0.
+                    let same = Text::new(expected);
+                    assert!(text.first == same.first && (text.has_address() || text.rest == same.rest), "{decoder:?}");
+                }
+            }
         }
     }
 }

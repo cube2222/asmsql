@@ -2,16 +2,17 @@
 //! the results of functions, which only have to be calculated once for each entry of the dictionary.
 
 use super::{
-    column::{Codes, Delta, Encoded, Values},
-    content::{Content, PADDING},
+    column::{Codes, Encoded, Values},
+    content::PADDING,
     metadata::{Encoding, Page, PageKind},
     runs::Levels,
+    strings::{BatchMemory, LengthBuffers, Strings},
 };
 use crate::{batch::TextKernels, kernels::decode, sink::BATCH};
-use compiler::{ColumnBatch, ColumnType, DECODE_SLACK, Decoder, ROWS_PER_STEP, SHORT_TEXT, TEXT_SLACK, Text, TextFn};
+use compiler::{ColumnBatch, ColumnType, DECODE_SLACK, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextFn};
 use std::{iter::Peekable, ptr::null, slice::from_raw_parts, vec::IntoIter};
 
-const _: () = assert!(TEXT_SLACK <= PADDING && DECODE_SLACK <= PADDING);
+const _: () = assert!(TEXT_SLACK <= PADDING && DECODE_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
 
 /// Kernels work on this many values at once, so there has to be room for more than a batch.
 const ROOM: usize = BATCH + ROWS_PER_STEP;
@@ -23,9 +24,9 @@ pub struct TextBuffers {
     dictionary: Vec<Text>,
     /// The current page, if it was compressed.
     page: Vec<u8>,
-    /// Earlier pages whose strings are still in use, and buffers that nothing uses.
-    earlier: Vec<Vec<u8>>,
-    unused: Vec<Vec<u8>>,
+    /// Earlier pages whose strings are still in use, and strings that had to be put together.
+    memory: BatchMemory,
+    lengths: LengthBuffers,
     levels: Vec<u8>,
     /// The values of a batch that aren't null: codes, unless a page has none. Then all of them are strings.
     codes: Vec<u32>,
@@ -67,8 +68,8 @@ pub struct TextReader<'a> {
     open: Option<OpenPage<'a>>,
     dictionary: &'a mut Vec<Text>,
     page: &'a mut Vec<u8>,
-    earlier: &'a mut Vec<Vec<u8>>,
-    unused: &'a mut Vec<Vec<u8>>,
+    memory: &'a mut BatchMemory,
+    lengths: &'a mut LengthBuffers,
     levels: &'a mut Vec<u8>,
     codes: &'a mut Vec<u32>,
     texts: &'a mut Vec<Text>,
@@ -89,16 +90,13 @@ struct OpenPage<'a> {
 
 enum PageValues<'a> {
     Codes(Box<Values<'a>>),
-    /// Each string comes after its length. This is the next one.
-    Plain(*const u8),
-    /// The strings come one after the other. The lengths of those that are left are at the end.
-    Lengths(*const u8, IntoIter<u32>),
+    Strings(Strings<'a>),
 }
 
 impl<'a> TextReader<'a> {
     /// The outputs are columns of the query, by number.
     pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, kernels: &TextKernels, outputs: &[usize]) -> Self {
-        let TextBuffers { dictionary_page, dictionary, page, earlier, unused, levels, codes, texts, valid, outputs: output_buffers } = buffers;
+        let TextBuffers { dictionary_page, dictionary, page, memory, lengths, levels, codes, texts, valid, outputs: output_buffers } = buffers;
         codes.resize(ROOM, 0);
         texts.resize(ROOM, Text::default());
         valid.resize(BATCH / 8 + 8, 0);
@@ -115,8 +113,8 @@ impl<'a> TextReader<'a> {
             open: None,
             dictionary,
             page,
-            earlier,
-            unused,
+            memory,
+            lengths,
             levels,
             codes,
             texts,
@@ -137,7 +135,7 @@ impl<'a> TextReader<'a> {
         };
         if !self.has_codes && self.present > 0 {
             // The buffer still has strings of this batch.
-            self.earlier.push(std::mem::replace(self.page, self.unused.pop().unwrap_or_default()));
+            self.memory.keep(self.page);
         }
         if encoding == Encoding::Dictionary {
             self.load_dictionary();
@@ -153,16 +151,7 @@ impl<'a> TextReader<'a> {
         } else {
             levels
         };
-        let values = match encoding {
-            Encoding::Plain => PageValues::Plain(bytes.as_ptr()),
-            Encoding::DeltaLength => {
-                let lengths = lengths(bytes);
-                let start = bytes.len() - lengths.iter().map(|len| *len as usize).sum::<usize>();
-                PageValues::Lengths(bytes[start..].as_ptr(), lengths.into_iter())
-            }
-            _ => unreachable!("text isn't encoded like numbers"),
-        };
-        OpenPage { rows: page.values, levels: levels.map(Levels::new), values }
+        OpenPage { rows: page.values, levels: levels.map(Levels::new), values: PageValues::Strings(Strings::new(encoding, bytes)) }
     }
 
     fn load_dictionary(&mut self) {
@@ -172,8 +161,7 @@ impl<'a> TextReader<'a> {
         self.dictionary.resize(page.values.max(1), Text::default());
         // Functions of text can read some more.
         self.dictionary.reserve(TEXT_SLACK / size_of::<Text>());
-        let mut at = page.whole(buffer).as_ptr();
-        unsafe { read_plain(&mut at, &mut self.dictionary[..page.values]) };
+        Strings::new(Encoding::Plain, page.whole(buffer)).read(&mut self.dictionary[..page.values], self.lengths, self.memory);
     }
 
     /// Moves on without looking at these rows.
@@ -201,7 +189,7 @@ impl<'a> TextReader<'a> {
     }
 
     fn start_batch(&mut self) {
-        self.unused.append(self.earlier);
+        self.memory.start_batch();
         (self.present, self.has_codes) = (0, true);
     }
 
@@ -225,30 +213,22 @@ impl<'a> TextReader<'a> {
                     let codes = &mut self.codes[self.present..];
                     let bytes = unsafe { std::slice::from_raw_parts_mut(codes.as_mut_ptr().cast(), size_of_val(codes)) };
                     values.read(count, bytes, &mut vec![]);
+                    codes[count..][..ROWS_PER_STEP].fill(0);
                     if !self.has_codes {
-                        look_up(self.dictionary, &codes[..count], &mut self.texts[self.present..]);
+                        gather(self.dictionary, &codes[..count], &mut self.texts[self.present..]);
                     }
                 }
-                strings => {
+                PageValues::Strings(strings) => {
                     if std::mem::take(&mut self.has_codes) {
-                        look_up(self.dictionary, &self.codes[..self.present], self.texts);
+                        gather(self.dictionary, &self.codes[..self.present], self.texts);
                     }
-                    let to = &mut self.texts[self.present..][..count];
-                    match strings {
-                        PageValues::Plain(at) => unsafe { read_plain(at, to) },
-                        PageValues::Lengths(at, lengths) => to.iter_mut().zip(lengths).for_each(|(text, len)| unsafe {
-                            *text = Text::new(from_raw_parts(*at, len as usize));
-                            *at = at.add(len as usize);
-                        }),
-                        PageValues::Codes(_) => unreachable!("that's handled above"),
-                    }
+                    strings.read(&mut self.texts[self.present..][..count], self.lengths, self.memory);
                 }
             }
             page.rows -= n;
             done += n;
             self.present += count;
         }
-        self.codes[self.present..][..ROWS_PER_STEP].fill(0);
     }
 
     /// Something that the query needs, at all rows of the batch or only at some of them.
@@ -271,7 +251,8 @@ impl<'a> TextReader<'a> {
         let mut out = values.as_ptr();
         if self.has_codes {
             let codes = needed.map_or(&self.codes[..count], |needed| {
-                pick(&self.codes[..], needed, codes);
+                codes.resize(ROOM, 0);
+                gather(self.codes, needed, codes);
                 &codes[..count]
             });
             // If the dictionary is large and few values are needed, it's not worth calculating all of it.
@@ -282,7 +263,7 @@ impl<'a> TextReader<'a> {
             match function {
                 Some(function) if !is_entry => {
                     texts.resize(ROOM, Text::default());
-                    look_up(self.dictionary, codes, texts);
+                    gather(self.dictionary, codes, texts);
                     unsafe { function(texts.as_ptr(), count, values.as_mut_ptr()) };
                 }
                 _ => {
@@ -300,7 +281,8 @@ impl<'a> TextReader<'a> {
             }
         } else {
             let texts = needed.map_or(&self.texts[..], |needed| {
-                pick(self.texts, needed, texts);
+                texts.resize(ROOM, Text::default());
+                gather(self.texts, needed, texts);
                 &texts[..]
             });
             match function {
@@ -346,51 +328,24 @@ fn find_present(valid: &[u8], rows: &[u32], positions: &mut Vec<u32>, bits: &mut
     positions.truncate(count);
 }
 
-/// Picks the values at some positions, followed by some that don't matter.
-fn pick<T: Copy + Default>(from: &[T], positions: &[u32], to: &mut Vec<T>) {
-    to.clear();
-    to.extend(positions.iter().map(|at| from[*at as usize]));
-    to.resize(ROOM, T::default());
+trait Gathered {
+    const TYPE: ColumnType;
 }
 
-fn look_up(dictionary: &[Text], codes: &[u32], to: &mut [Text]) {
-    for (code, to) in codes.iter().zip(to) {
-        *to = dictionary[*code as usize];
-    }
+impl Gathered for u32 {
+    const TYPE: ColumnType = ColumnType::Int32;
 }
 
-/// The delta-packed lengths at the start of a page.
-fn lengths(bytes: &[u8]) -> Vec<u32> {
-    let mut content = Content::uncompressed(bytes);
-    if bytes.is_empty() {
-        return vec![];
-    }
-    let delta = Delta::new(&mut content);
-    let count = delta.count;
-    let mut lengths = vec![0; (count + 7) * 4];
-    Values::new(ColumnType::Int32, Encoded::Delta(delta), content).read(count, &mut lengths, &mut vec![]);
-    lengths.as_chunks().0[..count].iter().map(|len| u32::from_le_bytes(*len)).collect()
+impl Gathered for Text {
+    const TYPE: ColumnType = ColumnType::Text;
 }
 
-/// Reads strings, each of which comes after its length, and moves on.
-///
-/// # Safety
-/// There must be as many as `to` has room for, and 16 readable bytes after them.
-unsafe fn read_plain(at: &mut *const u8, to: &mut [Text]) {
-    for text in to {
-        unsafe {
-            // The length and the next 12 bytes are already in the right place.
-            let [first, rest] = at.cast::<[u64; 2]>().read_unaligned();
-            let len = first as u32 as usize;
-            let unused = SHORT_TEXT.saturating_sub(len);
-            *text = if len > SHORT_TEXT {
-                Text { first, rest: at.add(4) as u64 }
-            } else {
-                let all = (u128::from(rest) << 64 | u128::from(first)) << (8 * unused) >> (8 * unused);
-                Text { first: all as u64, rest: (all >> 64) as u64 }
-            };
-            *at = at.add(4 + len);
-        }
+/// Picks the values at some positions. After these come some more, up to a multiple of 8, which have to be valid as well.
+fn gather<T: Gathered>(from: &[T], positions: &[u32], to: &mut [T]) {
+    let groups = positions.len().div_ceil(ROWS_PER_STEP);
+    assert!(to.len() >= groups * ROWS_PER_STEP);
+    if groups > 0 {
+        unsafe { decode(Decoder::Gather { ty: T::TYPE })(from.as_ptr().cast(), groups, positions.as_ptr().cast_mut().cast(), to.as_mut_ptr().cast()) };
     }
 }
 

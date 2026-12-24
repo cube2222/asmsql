@@ -70,9 +70,10 @@ impl RandomTable {
 fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
     let digits = 1 + random.below(18) as u8;
     let decimal = Type::Decimal { digits, scale: random.below(digits as usize + 1) as u8 };
-    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date, decimal, decimal]);
-    let (min, max) = limits(ty);
-    let most_bits = 1 + random.below(ty.stored().width() * 8);
+    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date, decimal, decimal, Type::Text, Type::Text]);
+    let texts = if ty == Type::Text { random_texts(rows, random) } else { vec![] };
+    let (min, max) = if ty == Type::Text { (0, texts.len() as i64 - 1) } else { limits(ty) };
+    let most_bits = 1 + random.below(ty.stored().width().min(8) * 8);
     let limits = [min, min + 1, -1, 0, 1, max - 1, max];
     let has_limits = random.below(4) == 0;
     let mut values = vec![];
@@ -80,10 +81,14 @@ fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn 
         let bits = 1 + random.below(most_bits);
         let number = |random: &mut Random| {
             let number = random.next() as i64 >> (64 - bits);
-            if has_limits && random.below(3) == 0 { *random.pick(&limits) } else { number.clamp(min, max) }
+            match ty {
+                Type::Text => number.rem_euclid(max + 1),
+                _ if has_limits && random.below(3) == 0 => *random.pick(&limits),
+                _ => number.clamp(min, max),
+            }
         };
         let few = [(); 5].map(|()| number(random));
-        let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(20)) as i64);
+        let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(if ty == Type::Text { 2 } else { 20 })) as i64);
         let mut previous = few[0];
         let most = *random.pick(&[10, 300, 3000, 50_000]);
         for _ in 0..1 + random.below(most) {
@@ -110,11 +115,31 @@ fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn 
     values.truncate(rows);
     let nullable = random.below(3) > 0;
     if !nullable {
-        values.iter_mut().for_each(|v| *v = v.or(Some(7)));
+        values.iter_mut().for_each(|v| *v = v.or(Some(max.min(7))));
     }
     // Queries leave out sums that could overflow where they can't be compared.
     let kind = if most_bits > 40 || has_limits { "random" } else { "small" };
-    TestColumn::new(format!("{kind}{number}"), ty, values, nullable)
+    TestColumn { texts, ..TestColumn::new(format!("{kind}{number}"), ty, values, nullable) }
+}
+
+/// Strings for a column to choose from. Many start like the one before.
+fn random_texts(rows: usize, random: &mut Random) -> Vec<String> {
+    let count = *random.pick(&[1, 10, 300, 5000]);
+    // Files should stay small.
+    let longest = (*random.pick(&[5, 13, 30, 300, 5000])).min(2_000_000 / (rows + count));
+    let shared = random.below(4);
+    let mut texts: Vec<String> = vec![];
+    for _ in 0..count {
+        let len = random.below(longest + 1);
+        let same = if random.below(4) < shared { random.below(len + 1) } else { 0 };
+        let start: String = texts.last().map_or(String::new(), |text| text.chars().take(same).collect());
+        let rest = len - start.chars().count();
+        texts.push(start + &(0..rest).map(|_| *random.pick(&['a', 'b', 'c', '0', ' ', '"', ',', 'ß', '😀'])).collect::<String>());
+    }
+    if random.below(2) == 0 {
+        texts.sort();
+    }
+    texts
 }
 
 /// A file that isn't mapped. What comes after the bytes that were asked for is garbage.
@@ -176,13 +201,29 @@ fn check_table(seed: u64) {
     let names: Vec<&str> = columns.iter().map(|c| &c.name[..]).collect();
     let sql = format!("SELECT {} FROM t", names.join(", "));
     check(&sql, engine.query(&sql), &rows);
+    // Some rows that are far apart, and some neighbors. The other columns are then often read for only these.
+    let mut random = Random(seed);
+    for _ in 0..3 {
+        let mut ids: Vec<usize> = (0..1 + random.below(30)).map(|_| random.below(table.rows() + 1)).collect();
+        let (start, most) = (random.below(table.rows() + 1), *random.pick(&[1, 100, 3000]));
+        let end = start + random.below(most);
+        let list: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let query = format!("{sql} WHERE id IN ({}) OR id BETWEEN {start} AND {end}", list.join(", "));
+        ids.extend(start..=end);
+        ids.sort();
+        ids.dedup();
+        let expected: Vec<Row> = ids.into_iter().filter_map(|id| rows.get(id).cloned()).collect();
+        check(&query, engine.query(&query), &expected);
+    }
+
     let (limit, offset) = (seed as usize % 7 * 300, seed as usize % 3 * 100);
-    let sorted = format!("SELECT * FROM t ORDER BY id DESC LIMIT {limit} OFFSET {offset}");
-    // The files can have their columns in any order.
-    let sorted = sorted.replace('*', &names.join(", "));
-    let first: Vec<&Row> = rows.iter().rev().skip(offset).take(limit).collect();
+    // Text can't be in rows that are sorted yet.
+    let sortable: Vec<usize> = (0..columns.len()).filter(|i| columns[*i].ty != Type::Text).collect();
+    let list: Vec<&str> = sortable.iter().map(|i| names[*i]).collect();
+    let sorted = format!("SELECT {} FROM t ORDER BY id DESC LIMIT {limit} OFFSET {offset}", list.join(", "));
+    let first = rows.iter().rev().skip(offset).take(limit).map(|row| sortable.iter().map(|i| row[*i].clone()).collect::<Row>());
     let ours = engine.query(&sorted).unwrap();
-    assert!(cells(&ours).iter().eq(first), "{sorted}");
+    assert!(cells(&ours).into_iter().eq(first), "{sorted}");
 
     let mut queries = queries(columns, "t", 2, seed);
     queries.extend(grouping_queries(columns, "t", 1, seed));
@@ -197,7 +238,7 @@ fn check_table(seed: u64) {
     }
     if !table.exotic {
         let files: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
-        let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}], union_by_name = true);\n", files.join(", "));
+        let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}], union_by_name = true, binary_as_string = true);\n", files.join(", "));
         queries.push(sql);
         let from_files = expected(&view, &queries);
         for (query, (theirs, expected)) in queries.iter().zip(from_files.iter().zip(expected_rows.iter().chain([&rows]))) {

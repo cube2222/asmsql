@@ -4,6 +4,7 @@ mod column;
 mod content;
 mod metadata;
 mod runs;
+mod strings;
 mod text;
 pub mod thrift;
 

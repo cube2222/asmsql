@@ -432,6 +432,9 @@ pub enum Encoding {
     Delta,
     /// Strings, whose lengths come first and are delta-packed.
     DeltaLength,
+    /// Bytes of any or a fixed length, without those at the start that are the same as in the value before. How many that
+    /// is comes first, then the lengths of the rest, and both are delta-packed.
+    DeltaBytes,
     /// The first bytes of all values, then all second ones, and so on.
     Split,
 }
@@ -527,15 +530,14 @@ impl<'a> Page<'a> {
 }
 
 fn encoding(number: i64) -> Result<Encoding> {
-    let unsupported = |name: &str| Err(Error::File(format!("the encoding {name} is not supported yet")));
     match number {
         0 => Ok(Encoding::Plain),
         2 | 8 => Ok(Encoding::Dictionary),
         5 => Ok(Encoding::Delta),
         6 => Ok(Encoding::DeltaLength),
-        7 => unsupported("DELTA_BYTE_ARRAY"),
+        7 => Ok(Encoding::DeltaBytes),
         9 => Ok(Encoding::Split),
-        other => unsupported(&other.to_string()),
+        other => Err(Error::File(format!("the encoding {other} is not supported yet"))),
     }
 }
 

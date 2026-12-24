@@ -1,6 +1,6 @@
 # Where SQL engines disagree
 
-How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore the standard, and what we do. We tried everything here on 2026-12-23 with DuckDB 2.0.1 and DataFusion 56.0.0.
+How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore the standard, and what we do. We tried everything here on 2026-12-23 with DuckDB 2.0.1 and DataFusion 56.0.0, and the part on [floats and text](#floats-and-text) on the day after.
 
 **The rule** is in the [decisions](../clarifications.md#benchmarks-and-correctness): check both. If they agree, that's a good reason to do the same. If they don't, we pick what's more reasonable, or something of our own. (Kuba)
 
@@ -56,6 +56,38 @@ Why we chose what we did, where it isn't obvious:
 - **Dates and numbers** mix where the meaning is clear, which is counting days. True and false can't be compared with numbers, as that's probably a mistake. (Claude)
 - **`ORDER BY -1`** is probably a mistake, as there's no such position. (Claude)
 - **Casting numbers to dates** and **unlabelled text** are there because real files need them, and Kuba agreed to both.
+
+## Floats and text
+
+**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude chose what we do here, and Kuba hasn't commented on it yet. Only comparing floats, their order, and equality of text are built.
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Type of a `FLOAT` column `+ 1.5` | `FLOAT` | `DOUBLE` | `FLOAT` |
+| `f = 0.1` for a `FLOAT` with 0.1 | True | False | True |
+| How a group of -0 and 0 is printed | -0.0, which came first in our test | 0.0 | 0.0 |
+| Casting 2.5 and 1.5 to whole numbers | 2 and 2 | 2 and 1 | 2 and 2 |
+| `CAST(1e300 AS FLOAT)` | Error | Infinity | Error |
+| `7.5::DOUBLE // 2` | 3.75 | Not supported | Not supported |
+| `'a%b' LIKE 'a\%b'` | False | True | True |
+| `WHERE x > 100`, `NaN` in a file from PyArrow | Leaves it out | Leaves it out | Finds it |
+
+- **`f = 0.1`:** no `FLOAT` is exactly 0.1, so DataFusion never finds any. In DuckDB, the constant becomes a `FLOAT` as well.
+- **Casts round to the closest number,** and to the even one in the middle, instead of cutting off the digits. (Claude)
+- **`//` is for whole numbers.** In DuckDB, it's the same as `/` for others.
+- **`\` in `LIKE`** makes the next character stand for itself, also without `ESCAPE`. Someone who writes `\%` most likely means that. (Claude)
+- **`NaN` in files:** PyArrow leaves it out of the smallest and largest value in the footer. DuckDB and DataFusion then skip the row group, although both say that `NaN` is larger than 100, and find it in the same data written by DuckDB, which has no such values in the footer if there's a `NaN`. We never rely on the largest value of a float column for now. (Claude)
+
+They agree on these, so we do the same:
+
+- `FLOAT` with a whole number, a decimal or another `FLOAT` stays `FLOAT`, and `DOUBLE` with anything is `DOUBLE`. The one exception is the first row above.
+- `sum` and `avg` of both are `DOUBLE`, `min` and `max` keep the type.
+- `NaN` is equal to itself, and larger than everything else, also in `max`. 0 and -0 are equal.
+- `7.5 % 0` with floats is `NaN`, and `-7.5 % 2` is -1.5.
+- Text is ordered by its bytes, so `é` comes after `z`. An empty string isn't null.
+- `length` counts characters, and `_` in `LIKE` stands for one, not for a byte.
+
+The scripts for this weren't kept.
 
 ## They agree
 

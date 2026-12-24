@@ -74,7 +74,7 @@ A single fused loop over all columns is often impossible, because columns can di
 
 Decompressed pages will probably be the biggest buffers, whatever the batch size. Decompress one page of a column at a time, and reuse the buffer. Never decompress a whole column chunk at once.
 
-**Plan,** starting with [strings](#strings). After a filter, later kernels only decode the surviving rows, where the encoding allows it. How that works together with `LIMIT` is under [sorting](#sort-and-top-n).
+**Plan, partly built.** After a filter, later kernels only decode the surviving rows, where the encoding allows it. So far, [pages without any](20261224-strings-and-floats-plan.md#how-it-works) are skipped, and functions of text only run on those rows. How that works together with `LIMIT` is under [sorting](#sort-and-top-n).
 
 **Tried, without success.** Decompressing in cache-sized pieces [didn't make queries faster](20261223-snappy-experiments.md#3-decompressing-in-cache-sized-pieces).
 
@@ -105,7 +105,7 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 
 ### Strings
 
-**Plan.** Kuba agreed to this on 2026-12-23. The short version is in [current_status.md](../current_status.md#strings).
+**Plan.** Kuba agreed to this on 2026-12-23. The short version is in [current_status.md](../current_status.md#strings), and what's built already in the [detailed plan](20261224-strings-and-floats-plan.md).
 
 **16 bytes per string.** The length comes first. Strings of up to 12 bytes follow right after it, and longer ones have their first 4 bytes and an address there.
 

@@ -10,7 +10,7 @@ Last updated: 2026-12-24. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT k, sum(v * a), count(*) AS n FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20 ORDER BY n DESC LIMIT 10"
 ```
 
-It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates and true or false, but no strings or floats in columns yet, and no joins. It's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, and true or false. Strings and floats [work in simple queries](#2-strings-and-floats), and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
@@ -30,7 +30,7 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**Next are [strings and floats](#2-strings-and-floats).** The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
+**We're in the middle of [strings and floats](#2-strings-and-floats).** Their shared base is done, and work stopped right before the parallel tracks (Kuba, 2026-12-24). The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
@@ -51,10 +51,17 @@ This is about how many benchmark queries can run after each step, from a rough c
 
 Both can be built at the same time (Kuba, 2026-12-23), after a small base with both types. Otherwise, they'd change the same files.
 
+**Where we are:** everything is in the [detailed plan](research/20261224-strings-and-floats-plan.md), with what the base does and what each track has to do.
+
+- **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Strings can be compared with `=` and `<>`, and floats with constants. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
+- **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
+- **Two things are [open](research/20261224-strings-and-floats-plan.md#open-before-the-tracks-start):** most other queries got 1 to 3% slower on Graviton5, and one test for S3 failed there once.
+- **Next:** look at these two, and then start the five tracks with an agent each: reading strings, string functions, grouping, sorting, and floats. Kuba agreed to that on 2026-12-24.
+
 #### Strings
 
 - **Everywhere:** as results, in filters including `LIKE`, as keys in `GROUP BY`, in `min` and `max`, and for sorting.
-- **All of Parquet's usual encodings for them:** plain, dictionary, delta-length, and [`DELTA_BYTE_ARRAY`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet), which Java's library uses. With the last one, strings have to be put together in a buffer, and can't be used in the page.
+- **All of Parquet's usual encodings for them:** plain, dictionary, delta-length, and [`DELTA_BYTE_ARRAY`](research/20261223-file-formats.md#rarer-encodings), which Java's library uses. With the last one, strings have to be put together in a buffer, and can't be used in the page.
 - **Hash tables with keys of any length.** Joins will need these too, which is why strings come first.
 
 **Goals:** 30 ClickBench queries run. The two string queries of the [prototype](research/20261223-prototype-results.md#against-duckdb-and-datafusion) are within 10% of it. Also measured on strings that aren't from ClickBench, and with nulls.
@@ -70,17 +77,15 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Sorting uses the first 8 bytes as a number,** and compares the rest only if those are equal.
 - **Byte columns without a label are text,** see the [decision](clarifications.md#parquet).
 
-**Tracks,** after a small base: reading pages, functions, grouping with `min` and `max`, and sorting.
-
 #### Floats
 
 - **Columns with 32 and 64-bit floats,** in filters, calculations, aggregates, as keys, and for sorting.
 - **Division,** which always returns a float. [`5 / 2` is 2.5](research/20261223-sql-semantics.md), and `1 / 0` is infinity. For whole numbers, there's `//`, where `5 // 2` is 2 and `1 // 0` is an error.
-- **Parquet's encodings for them:** plain, dictionary, and [`BYTE_STREAM_SPLIT`](research/20261223-file-formats.md#encodings-that-we-cant-read-yet).
+- **Parquet's encodings for them:** plain, dictionary, and [`BYTE_STREAM_SPLIT`](research/20261223-file-formats.md#rarer-encodings).
 - **The unusual values:** `NaN`, infinity, and 0 and -0, which are equal but have different bits. They matter for grouping, sorting, `min` and `max`, and for skipping row groups, because statistics may not mention `NaN`.
 - **Sums depend on the order of the values,** so the last digits can differ between runs. We accept that, as [other engines do](research/20261223-sql-semantics.md). (Kuba)
 
-**Goals:** results match DuckDB's and DataFusion's up to the last digits, on data with all of the unusual values. It's faster than both, on columns in memory and in files. The detailed plan isn't written yet.
+**Goals:** results match DuckDB's and DataFusion's up to the last digits, on data with all of the unusual values. It's faster than both, on columns in memory and in files.
 
 ### 3. Joins
 
@@ -161,6 +166,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
 | The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
+| Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |
@@ -201,6 +207,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
+  src/text.rs                 what strings look like, and functions of them, such as `= 'x'`, with their kernels
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
   src/generate/batch.rs         loops over batches, with SIMD
@@ -210,22 +217,24 @@ crates/compiler/            SQL → functions for the backend
   src/hash.rs                 the hash function that both of these have to match
   src/decode.rs, snappy.rs    generate the kernels for Parquet encodings and for Snappy
   src/sort.rs                 generates the kernels for sorting
-  tests/                      random pipelines, encoded data, Snappy pages and rows to sort, compared with simple versions
+  tests/                      random pipelines, encoded data, Snappy pages, rows to sort and strings, compared with simple versions
 
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
-  src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches
+  src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, and `text.rs`
   src/memory.rs               tables in memory
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling, stopping early
   src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
   src/kernels.rs              compiles kernels, and keeps the shared ones
+  src/batch.rs                reads the columns of a batch when they're needed, and filters first if few rows are left
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part
+  src/text.rs                 copies of strings that outlive the pages they are from
   src/limit.rs                the memory limit of a query
   src/result.rs               the rows of a result, and their values with types
   src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
@@ -335,7 +344,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 ### Known limits
 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
-- **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, and columns that use the encodings `DELTA_BYTE_ARRAY` or `BYTE_STREAM_SPLIT`. The error says why.
+- **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, bytes of a fixed length that aren't decimals, and columns that use the encoding `DELTA_BYTE_ARRAY`. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
 

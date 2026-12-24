@@ -1097,7 +1097,8 @@ fn groups() {
 fn layouts() {
     let types = |rows, max, sql: &str| {
         let column = |name: &str, nullable, max: i64| Column { min: -max, max, ..Column::new(name, Type::Int64, nullable) };
-        let columns = vec![column("k", false, i64::MAX), column("n", true, max), column("v", false, max)];
+        let texts = [("s", false), ("t", true)].map(|(name, nullable)| Column::new(name, Type::Text, nullable));
+        let columns = [column("k", false, i64::MAX), column("n", true, max), column("v", false, max)].into_iter().chain(texts).collect();
         let query = parse(sql, |_| Ok::<_, Error>(Schema { rows, columns, unsupported: vec![] })).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
         let Kind::Groups(grouping) = pipelines.kind else { panic!() };
@@ -1126,4 +1127,8 @@ fn layouts() {
     // The distance from the smallest or largest possible value also says whether there are any.
     assert_eq!(types(few, 9, "SELECT v, min(n), max(n) FROM t GROUP BY v").unwrap(), (vec![Unsigned32, Int32, Unsigned32, Unsigned32], 16));
     assert_eq!(types(few, 9, "SELECT v, max(k) FROM t GROUP BY v").unwrap(), (vec![Unsigned32, Int32, Int64], 16));
+    // With text in the key, the hash comes first. The largest and smallest texts don't need a count.
+    assert_eq!(types(few, 9, "SELECT s, count(*) FROM t GROUP BY s").unwrap(), (vec![Unsigned32, Int64, Int64, Unsigned32], 24));
+    assert_eq!(types(few, 9, "SELECT t, v FROM t GROUP BY t, v").unwrap(), (vec![Unsigned32, Unsigned32, Int64, Int64, Int32], 32));
+    assert_eq!(types(few, 9, "SELECT v, max(t), count(*) FROM t GROUP BY v").unwrap(), (vec![Int32, Int64, Int64, Int64, Unsigned32], 32));
 }

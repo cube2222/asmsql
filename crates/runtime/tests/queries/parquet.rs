@@ -1,6 +1,7 @@
 //! Whole queries over Parquet files from different writers, compared with DuckDB.
 
 use crate::common::*;
+use runtime::Type;
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -66,6 +67,48 @@ fn few_rows() {
 #[test]
 fn many_rows() {
     compare(40_000, 3);
+}
+
+/// Strings of groups have to outlive the pages, whose memory is used again for the next ones. Unlike in memory, a query
+/// has wrong results if it forgets to copy some of them.
+#[test]
+fn groups_of_texts() {
+    const ROWS: usize = 40_000;
+    let random = &mut Random(1);
+    let mut column = |name: &str, texts: Vec<String>, nulls: usize| {
+        let values = (0..ROWS).map(|_| (random.below(100) >= nulls).then(|| random.below(texts.len()) as i64)).collect();
+        TestColumn { texts, ..TestColumn::new(name, Type::Text, values, nulls > 0) }
+    };
+    let text = |i: usize| format!("{}{i}{}", "a long start ".repeat(i % 7), "/end".repeat(i / 7 % 5));
+    let mut columns = vec![
+        column("few", (0..300).map(text).collect(), 0),
+        column("many", (0..100_000).map(text).collect(), 0),
+        column("many_nulls", (0..100_000).map(text).collect(), 20),
+        column("short", (0..100_000).map(|i| i.to_string()).collect(), 0),
+    ];
+    // Here, the best text of each group changes all the time.
+    let sorted = (0..ROWS).map(|i| format!("{i:0width$}", width = 8 + i / 1000)).collect();
+    columns.push(TestColumn { texts: sorted, ..TestColumn::new("sorted", Type::Text, (0..ROWS as i64).map(Some).collect(), false) });
+    columns.push(TestColumn::new("k", Type::Int32, (0..ROWS as i64).map(|i| Some(i * 7919 % 1000)).collect(), false));
+
+    let queries = grouping_queries(&columns, "t", 4, 1);
+    let directory = Directory::new("parquet-test-texts");
+    let setup = create_table(&columns, &directory.0);
+    let files = ["v1", "v2"].map(|version| directory.0.join(format!("{version}.parquet")));
+    let copy = |(file, version): (&PathBuf, &str)| format!("COPY t TO '{}' (FORMAT parquet, PARQUET_VERSION {version}, ROW_GROUP_SIZE 20480);\n", file.display());
+    duckdb(&(setup.clone() + &files.iter().zip(["v1", "v2"]).map(copy).collect::<String>()));
+    let expected = expected(&setup, &queries);
+    std::thread::scope(|scope| {
+        for file in &files {
+            for (name, mut engine) in grouping_engines() {
+                let tests = queries.iter().zip(&expected).filter(move |(_, expected)| !name.starts_with("bad") || expected.len() < 5000);
+                scope.spawn(move || {
+                    engine.add("t", engine.open(&[file]).unwrap());
+                    tests.for_each(|(query, expected)| check(&format!("{query} -- {name}, {}", file.display()), engine.query(query), expected));
+                });
+            }
+        }
+    });
 }
 
 /// The files of a table don't have to look the same.

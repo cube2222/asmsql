@@ -46,18 +46,17 @@ fn compare(files: &[&str], per_column: usize) {
     let mut queries = queries(&columns, "t", per_column, 1);
     // Fewer of these, because their results can be large.
     queries.extend(grouping_queries(&columns, "t", 1, 1).into_iter().step_by(per_column));
-    let expected = expected(&view, &queries);
     let first = first_rows(&columns, "t", 15, 1);
     let expected_first = expected_in_order(&view, &first);
     engine.add("t", table);
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Only a few at once, because some results have millions of strings.
+    let batches = std::sync::Mutex::new(queries.chunks(8));
     std::thread::scope(|scope| {
-        for _ in 0..8 {
+        for _ in 0..3 {
             scope.spawn(|| {
-                while let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    && i < queries.len()
-                {
-                    check(&queries[i], engine.query(&queries[i]), &expected[i]);
+                while let Some(batch) = { batches.lock().unwrap().next() } {
+                    let expected = expected(&view, batch);
+                    batch.iter().zip(&expected).for_each(|(query, expected)| check(query, engine.query(query), expected));
                 }
             });
         }

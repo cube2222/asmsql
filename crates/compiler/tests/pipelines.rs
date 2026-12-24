@@ -132,8 +132,8 @@ struct Expressions<'a> {
     floats: Vec<Expr>,
     /// Neither with these.
     texts: Vec<Expr>,
-    /// Functions of text are only calculated while reading a column.
-    can_read_texts: bool,
+    /// Hashes of text are only calculated while reading a column.
+    can_hash_texts: bool,
     /// Numbers that were used before. They are used again, also where a failure matters in other rows.
     earlier: Vec<Expr>,
 }
@@ -146,7 +146,7 @@ impl Expressions<'_> {
         if columns.is_empty() {
             columns.push(Expr::constant(1, Type::Int32));
         }
-        Expressions { random, columns, floats, texts, can_read_texts: true, earlier: vec![] }
+        Expressions { random, columns, floats, texts, can_hash_texts: true, earlier: vec![] }
     }
 
     fn constant(&mut self) -> Expr {
@@ -191,14 +191,15 @@ impl Expressions<'_> {
             }
             _ if !self.texts.is_empty() && self.random.chance(20) => {
                 let text = self.random.pick(&self.texts);
-                if !self.can_read_texts || self.random.chance(30) {
+                if self.random.chance(30) {
                     return text.is_null();
                 }
                 if self.random.chance(30) {
                     return Expr::compare(self.random.pick(&OPS), text, self.random.pick(&self.texts));
                 }
                 let like = TextFunction::Like(Pattern::new("a%", None, false).into());
-                let function = self.random.pick(&[TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Characters, TextFunction::Hash, like]);
+                let functions = [TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Characters, like, TextFunction::Hash];
+                let function = self.random.pick(if self.can_hash_texts { &functions[..] } else { &functions[..4] });
                 let constant = Expr::constant(self.random.below(2) as i64, function.ty());
                 Expr::compare(self.random.pick(&OPS), Expr::of_text(function, text), constant)
             }
@@ -294,7 +295,7 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
     let input = Box::new(scan(&mut table, schema));
     let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(|a| a.ty())).collect();
     let mut plan = Plan::Aggregate { input, keys, aggregates };
-    let mut groups = Expressions { can_read_texts: false, ..Expressions::new(random, types.into_iter()) };
+    let mut groups = Expressions { can_hash_texts: false, ..Expressions::new(random, types.into_iter()) };
     if groups.random.chance(50) {
         plan = Plan::Filter { input: Box::new(plan), predicate: groups.condition(2) };
     }
@@ -724,7 +725,7 @@ fn check_output(pipeline: &Pipeline, output: &Output, groups: &[Vec<i64>], rando
     let run = |memory: &mut Memory, random: &mut Random| {
         let mut expected = memory.results();
         let status = status(pipeline.interpret(Rows::Groups(groups), &mut expected));
-        let ranges = [vec![range(&bytes)], memory.ranges()].concat();
+        let ranges = [vec![range(&bytes), range(&TEXTS.0)], memory.ranges()].concat();
         assert_eq!(run(pipeline, false, &bytes, groups.len(), &mut memory.state, ranges, random), status, "{}", context());
         (status == DONE).then_some(expected.output)
     };

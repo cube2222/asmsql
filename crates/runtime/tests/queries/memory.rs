@@ -293,8 +293,6 @@ fn unsupported_with_texts() {
     for sql in [
         "SELECT s, count(*) FROM t GROUP BY s ORDER BY count(*)",
         "SELECT k FROM t GROUP BY k ORDER BY min(s)",
-        "SELECT count(*) FROM t GROUP BY s HAVING s = 'a'",
-        "SELECT max(s) = 'a' FROM t",
         "SELECT sum(s) FROM t",
     ] {
         let error = query(columns(), Options::default(), sql).unwrap_err();

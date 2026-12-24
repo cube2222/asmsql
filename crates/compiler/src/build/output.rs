@@ -177,10 +177,10 @@ fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<[Value; 2]> {
     }
     let bounds = |number: usize| table.bounds(&stored.keys[number].expr);
     let mut key = |key: &Expr| {
-        let mut input = |_: &mut Steps, input: &Expr| match &input.kind {
+        let mut input = |steps: &mut Steps, input: &Expr| steps.of_group(input, &mut |_, input| match &input.kind {
             ExprKind::Rest(text) => values[text.column_number()][1],
             _ => values[input.column_number()][0],
-        };
+        });
         let numbers = numbers(key.simplified(&bounds));
         let first = steps.expression(&numbers[0], &mut input);
         [first, numbers.get(1).map_or(first, |rest| steps.expression(rest, &mut input))]

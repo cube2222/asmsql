@@ -265,7 +265,8 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
             keys.extend((0..random.below(4) / 2).map(|_| random.pick(columns)).map(|column| (&column.name[..], column.ty)));
             // `HAVING` hides groups, but they still fail if their sum doesn't fit. That has its own test.
             let having = random.below(3) == 0;
-            let fits = |c: &&TestColumn| !having || c.ty.stored() == ColumnType::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
+            let is_small = |c: &TestColumn| c.values.iter().flatten().all(|value| value.unsigned_abs() < 1 << 32);
+            let fits = |c: &&TestColumn| !having || c.ty.is_float() || is_small(c);
             let values: Vec<&TestColumn> = columns.iter().filter(fits).collect();
             let mut aggregates = vec![];
             for _ in 0..if values.is_empty() { 0 } else { random.below(4) } {
@@ -282,7 +283,7 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
             let mut sql = format!("SELECT {} FROM {table}", outputs.join(", "));
             if random.below(2) == 0 {
                 let column = random.pick(columns);
-                let op = random.pick(if column.ty == Type::Text { &["<>"][..] } else { &["<>", "<", ">="] });
+                let op = random.pick(&["<>", "<", ">="]);
                 sql += &format!(" WHERE {} {op} {}", column.name, column.sample(&mut random));
             }
             sql += &format!(" GROUP BY {}", keys.iter().map(|k| k.0).collect::<Vec<_>>().join(", "));
@@ -291,11 +292,16 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
                     let (what, ty) = random.pick(&aggregates);
                     (&what[..], *ty)
                 };
-                // Groups can't be compared by text yet.
-                let (what, ty) = if ty == Type::Text { ("count(*)", Type::Int64) } else { (what, ty) };
                 let small = random.below(20) as i64;
-                let constant = if ty.is_float() { small.to_string() } else { constant(small, ty) };
-                sql += &format!(" HAVING {what} {} {constant}", random.pick(&["=", "<>", "<", "<=", ">", ">="]));
+                let op = random.pick(&["=", "<>", "<", "<=", ">", ">="]);
+                let texts: Vec<&TestColumn> = columns.iter().filter(|column| column.ty == Type::Text).collect();
+                sql += &match random.below(3) {
+                    _ if ty.is_float() => format!(" HAVING {what} {op} {small}"),
+                    _ if ty != Type::Text => format!(" HAVING {what} {op} {}", constant(small, ty)),
+                    0 => format!(" HAVING length({what}) {op} {small}"),
+                    1 => format!(" HAVING {what} LIKE '%{}%'", random.pick(&["a", "b", "x", "ab", "ß"])),
+                    _ => format!(" HAVING {what} {op} {}", random.pick(&texts).sample(&mut random)),
+                };
             }
             queries.push(sql);
         }

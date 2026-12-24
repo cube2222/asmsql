@@ -48,12 +48,6 @@ impl Pipelines {
             input => (None, last_filter, input),
         };
         let Plan::Scan { schema } = input else { unreachable!("the front end starts with a table") };
-        if let Some(query) = &query {
-            let exprs = query.having.into_iter().chain(ending.sort.iter().map(|key| &key.expr)).chain(outputs);
-            if exprs.flat_map(|expr| expr.inputs()).any(|input| matches!(input.kind, ExprKind::OfText { .. })) {
-                return Err(Error::Unsupported("comparing text after grouping".into()));
-            }
-        }
 
         let mut table = Table::new(schema, filter);
         let kind = match query {

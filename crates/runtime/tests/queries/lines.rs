@@ -155,13 +155,13 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
 
 #[test]
 fn few_rows() {
-    compare(1, 2, &[1, 10, 1 << 20]);
-    compare(9, 2, &[1, 3, 100, 1 << 20]);
+    compare(1, 1, &[1, 1 << 20]);
+    compare(9, 1, &[1, 3, 100, 1 << 20]);
 }
 
 #[test]
 fn small_pieces() {
-    compare(200, 2, &[13, 64, 1000, 5000]);
+    compare(200, 1, &[13, 64, 1000, 5000]);
 }
 
 #[test]

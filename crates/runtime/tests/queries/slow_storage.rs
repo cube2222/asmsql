@@ -204,7 +204,7 @@ fn a_limit_stops_reading() {
     }
     assert_eq!(run("SELECT DISTINCT a % 5 FROM t LIMIT 7"), (5, ROWS.div_ceil(2048)));
     // The last one could fail, as far as the statistics know.
-    for sql in ["SELECT DISTINCT a FROM t ORDER BY a LIMIT 7", "SELECT a FROM t GROUP BY a HAVING a > 5 LIMIT 7", "SELECT DISTINCT count(*) FROM t GROUP BY v LIMIT 1", "SELECT DISTINCT 1000 // (v - v // 2 + 1) FROM t LIMIT 7"] {
+    for sql in ["SELECT DISTINCT a FROM t ORDER BY a LIMIT 7", "SELECT a FROM t GROUP BY a HAVING a > 5 LIMIT 7", "SELECT DISTINCT count(*) FROM t GROUP BY v LIMIT 1", "SELECT DISTINCT a // (1 + a - a % 1000) FROM t LIMIT 7"] {
         assert_eq!(run(sql).1, ROWS.div_ceil(2048), "{sql}");
     }
 }

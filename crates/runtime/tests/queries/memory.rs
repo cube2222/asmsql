@@ -307,7 +307,9 @@ fn sums_with_distinct_values_that_overflow() {
     // Every group has to fit, whatever is left of them in the end.
     let sql = "SELECT DISTINCT k % 2 FROM t GROUP BY k HAVING sum(v) < 5";
     assert_eq!(run(&[(1, 0, 1), (2, 0, 7), (3, 0, 1), (4, 0, 7)], sql).unwrap(), [[Some(1)]]);
-    assert!(run(&[(1, 0, 1), (2, 0, max), (2, 0, 1)], sql).is_err());
+    for sql in [sql, "SELECT DISTINCT sum(v) FROM t GROUP BY k HAVING k = 1", "SELECT DISTINCT count(DISTINCT d), sum(v) FROM t GROUP BY k HAVING k = 1"] {
+        assert!(run(&[(1, 0, 1), (2, 0, max), (2, 0, 1)], sql).is_err(), "{sql}");
+    }
     // Values that a filter removes don't have to exist.
     let sql = "SELECT count(DISTINCT v + 1), count(DISTINCT v) FROM t WHERE k = 1";
     assert_eq!(run(&[(1, 0, 7), (2, 0, max), (1, 0, 7)], sql).unwrap(), [[Some(1), Some(1)]]);

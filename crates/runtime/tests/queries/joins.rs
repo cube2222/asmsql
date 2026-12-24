@@ -544,7 +544,8 @@ fn unsupported_joins() {
         ("SELECT a.i FROM a, b WHERE a.i = 1 AND b.i = 1", equality),
         ("SELECT a.i FROM a, b WHERE a.i = b.i OR a.s = b.s", equality),
         ("SELECT a.i FROM a, b, b AS c WHERE a.i = b.i", equality),
-        ("SELECT a.i FROM a JOIN b ON a.m = b.i", "joining DECIMAL(15, 2) with BIGINT, or something that is calculated from them"),
+        ("SELECT a.i FROM a JOIN b ON a.m = b.i", "joining DECIMAL(15, 2) with BIGINT, where a calculation or a conversion can fail"),
+        ("SELECT a.i FROM a JOIN b ON a.i + 1 = b.i", "joining BIGINT with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.s = b.i", "comparing VARCHAR with BIGINT"),
         ("SELECT a.i FROM a LEFT JOIN b ON a.i = b.i", "LEFT JOIN b ON a.i = b.i"),
     ] {

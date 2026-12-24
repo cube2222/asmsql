@@ -163,14 +163,14 @@ impl Split {
     }
 
     fn not_connected(&self, conditions: &[Expr]) -> Error {
-        // Converting one of the sides can fail, for example if it's a large number that needs more digits after the point.
+        // For example, a large number may not have room for more digits after the point, and `a.x + 1` may not fit.
         let types = |condition: &Expr| {
             let ExprKind::Compare { op: Comparison::Eq, left, right } = &condition.kind else { return None };
             let [left, right] = [left, right].map(|side| side.columns().first().map(|column| column.ty));
             (self.tables_of(condition).len() == 2 && condition.is_fallible()).then_some((left?, right?))
         };
         Error::Unsupported(match conditions.iter().find_map(types) {
-            Some((left, right)) => format!("joining {left} with {right}, or something that is calculated from them"),
+            Some((left, right)) => format!("joining {left} with {right}, where a calculation or a conversion can fail"),
             None => "joining tables without a condition that something in one of them equals something in another one".into(),
         })
     }

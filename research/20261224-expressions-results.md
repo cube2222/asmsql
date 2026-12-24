@@ -85,7 +85,7 @@ These add to the [ones for sorting and limits](20261223-sorting-results.md#rules
 
 ## Limits
 
-- **Not supported yet:** adding months to a column of dates, and lists with more than 5,000 constants. Division, casts that round, `IN` with floats, and calculating with the result of `avg` came with [floats](20261224-strings-and-floats-plan.md#5-floats).
+- **Not supported yet:** lists with more than 5,000 constants. Adding months to a column of dates came with the [functions](20261224-functions-plan.md). Division, casts that round, `IN` with floats, and calculating with the result of `avg` came with [floats](20261224-strings-and-floats-plan.md#5-floats).
 - **A group can have up to 1,000 numbers,** and a query up to 1,000 sort keys.
 
 ## Open questions

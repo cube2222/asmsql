@@ -109,6 +109,28 @@ They agree on these, so we do the same:
 
 The scripts for this weren't kept.
 
+## Dates, `CASE` and regular expressions
+
+**Built** on 2026-12-24, as part of the [functions](20261224-functions-plan.md). Kuba agreed to what `substring` does with a start before the string. The rest was chosen by Claude, and Kuba hasn't commented on it yet.
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Type of `extract` | 64 bits | 32 bits | 64 bits |
+| A date plus an interval of hours | Timestamp | Date, without the time | Timestamp |
+| Timestamps with nanoseconds in Parquet | Kept | Kept | Cut to microseconds |
+| Constants for timestamps with a time zone, or `24:00` | Works | Not tested | Error |
+| `substring` with a negative length | What's before the start | Error | Error |
+| `substring` with positions that aren't constant | Works | Works | Not supported |
+| `CASE` with text and numbers | Converts the numbers | Not tested | Error |
+| Type of `CASE` with `1` and `1.5` | Decimal | 64-bit float | Decimal |
+| `\w` in regular expressions | Only ASCII | Unicode | Only ASCII |
+| A group that the pattern doesn't have | `''`, or an error once a row matches | Not tested | Error |
+
+- **Regular expressions follow RE2,** which is what DuckDB uses. The one exception is `\B`, which never matches in the middle of a character. In RE2 it does, and then DuckDB fails, because half a character isn't valid text.
+- **Timestamps in UTC** are read as plain ones.
+
+Measured by the agent that built it, with DuckDB 2.0.1 and DataFusion 56.0.0. The scripts weren't kept.
+
 ## They agree
 
 So we do the same:

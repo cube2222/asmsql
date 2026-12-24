@@ -2,7 +2,7 @@
 
 For a part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries): the functions that ClickBench and TPC-H use. Distinct counts and subqueries come later.
 
-**Status:** Kuba agreed to it on 2026-12-24. An agent is building it.
+**Status:** Kuba agreed to it on 2026-12-24, and all of it was built on the same day. The [results](#results) are only measured roughly so far.
 
 ## What the benchmarks need
 
@@ -35,6 +35,60 @@ Sources: [ClickBench's queries](https://github.com/ClickHouse/ClickBench/blob/ma
 - **SIMD finds the next `/`** for parts like `[^/]+`.
 - **Results are new strings.** They go into a buffer for the batch, whose size is known before, because a result can't be longer than the string and what replaces it.
 
+## Results
+
+Measured by the agent that built it, on a Graviton5 with 4 cores, while other agents were working. Careful measurements are still missing, also on the M4.
+
+**All four ClickBench queries run.** So do the parts of TPC-H's Q7, 8, 9, 12, 14 and 22 that are about a single table. Best of 9 runs in ms:
+
+| Query | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| ClickBench 19, minutes of a timestamp as a key | 218 | 245 | 75 |
+| ClickBench 29, `regexp_replace` | 1,682 | 720 | 143 |
+| ClickBench 40, `CASE` with text | 100 | 105 | 38 |
+| ClickBench 43, `date_trunc` | 11 | 9 | 3.8 |
+| The year of a date | 26 | 42 | 16.7 |
+| `CASE` with numbers | 27 | 54 | 9.0 |
+| `substring` as a key | 28 | 24 | 8.5 |
+| Rows that match `error\|timeout\|retry` | 190 | 96 | 41 |
+| All `[0-9]+` replaced by `N` | 523 | 281 | 66 |
+
+All 20 queries of this kind were 1.6 to 5.1x faster than the better of the two. Queries without functions didn't get slower.
+
+Source: `cargo bench -p cli -- functions,`
+
+### Regular expressions
+
+- **A pattern becomes blocks of code** with a stack for what else could be tried. If the next byte already decides, nothing goes on the stack. SIMD finds the places where a match could start.
+- **The bitmap** is there for patterns like `(a+)+$`, `a.*b` or `(.*) (\w+)$`. ClickBench's pattern doesn't need one, and a test checks that.
+- **Not supported:** references to groups within the pattern (`\1`), looking ahead or behind, classes such as `\p{L}`, names for groups with `(?<name>`, more than 1,000 repeats, very large patterns, and patterns over the keys or aggregates of groups.
+
+**Compared with RE2 itself,** on one core, in ns per string:
+
+| Strings | Pattern | RE2 | Ours |
+|---|---|---|---|
+| ClickBench's `Referer`, 86 bytes | ClickBench's, replace | 585 | 15 |
+| | `google\|yandex` | 179 | 9.6 |
+| TPC-H's comments, 27 bytes | `furiously` | 49 | 8.6 |
+| | `zebra[0-9]+`, which is rare | 42 | 5.0 |
+| Lines of a log, 50 bytes | `[0-9]{4}-[0-9]{2}` | 49 | 3.6 |
+| | `(\w+)@\w+\.com`, extract | 167 | 42 |
+| Book reviews, 2 KB | `\s+`, replace all | 37,512 | 6,576 |
+| | `character.*plot.*ending` | 1,919 | 1,356 |
+| **Where RE2 is faster** | | | |
+| Book reviews, 2 KB | `^(\w+\W+)+zebra` | 3,654 | 7,893 |
+| | `[a-q][^u-z]{13}x` | 4,040 | 24,105 |
+| | `^(.*?,){11}P` | 3,869 | 65,871 |
+| | `(\w+) (\w+) (\w+)\W*$`, extract | 143 | 8,504 |
+| TPC-H's comments, 27 bytes | `(a\|e\|i\|o\|u)+[a-z]*x` | 84 | 122 |
+
+- **We're faster on all 28 patterns of the first list,** by 1.4 to 39x. After that, the agent looked for patterns that are hard for us, and found the ones at the end.
+- **What an [automaton](#loose-idea) could help with** are those that only ask whether there's a match, which is all of the slow ones but the one with `extract`. RE2 is so fast there because it can start at the end of the string.
+
+Source: `scripts/regex/build_re2.sh`, and then `scripts/regex/compare.py`
+
+**A known limit, which is being fixed:** with the option `g`, a pattern with a bitmap takes quadratic time in the length of a string, because the whole bitmap is cleared after every match. For `(a+b)+` and a single string with 100,000 matches in 300 KB, a query takes 1.0 s, and DuckDB 0.1 s. With 9 KB, both take less than 0.1 s.
+
 ## Testing
 
 Random dates, timestamps, patterns and texts against DuckDB, and the usual random pipelines. Where it can fail, also that the right rows fail.
@@ -65,4 +119,4 @@ Sources: [RE2's README](https://github.com/google/re2), [`bitstate.cc`](https://
 
 ## Loose idea
 
-**An automaton for `regexp_matches`,** which doesn't need groups. (Kuba wants to try it later) It takes the same time for all patterns, but goes through a string character by character, while generated code can skip 16 at once in parts like `[^/]+`. The benchmarks against RE2 should show whether it's worth it.
+**An automaton for `regexp_matches`,** which doesn't need groups. (Kuba wants to try it later) It takes the same time for all patterns, but goes through a string character by character, while generated code can skip 16 at once in parts like `[^/]+`. The [comparison with RE2](#regular-expressions) shows where it could help: with long strings, and patterns that can match in many ways.

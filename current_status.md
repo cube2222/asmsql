@@ -30,15 +30,15 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**[Strings and floats](#2-strings-and-floats) are built,** and what's left are careful measurements. JSON, CSV and functions are being built. The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
+**[Strings and floats](#2-strings-and-floats) are built,** and what's left are careful measurements. The [functions](research/20261224-functions-plan.md) that ClickBench and TPC-H use are built as well, and JSON and CSV are in progress. The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
 | | ClickBench (43) | TPC-H (22) |
 |---|---|---|
 | After the third slice | 13 | 1 |
-| Today, after strings and floats | 31 | 2 |
-| After the [functions](research/20261224-functions-plan.md) that are being built | 35 | 2 |
+| After strings and floats | 31 | 2 |
+| Today, after the [functions](research/20261224-functions-plan.md) | 35 | 2 |
 | After joins | 35 | 6 |
 | After distinct counts and subqueries | 43 | 22 |
 
@@ -61,8 +61,8 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
 - **Sorting by strings works,** also for groups, and in rows that are sorted by something else. So all five tracks are merged since 2026-12-24.
 - **Still open:** careful measurements of all tracks, also on the M4, and whether older queries got slower. They need a machine where nothing else is running.
-- **Running now,** with an agent each on the [remote machine](#practical-notes): the base for [JSON and CSV](research/20261224-json-and-csv-plan.md), and [functions](research/20261224-functions-plan.md). Kuba agreed to start them before joins.
-- **After these two are merged, we measure first,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
+- **Running now,** with an agent on the [remote machine](#practical-notes): the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start it before joins, like the [functions](research/20261224-functions-plan.md), which are merged since 2026-12-24.
+- **After it's merged, we measure first,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
 
 #### Strings
 
@@ -104,7 +104,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### Small: columns with true or false
 
-**Plan,** once the [functions](research/20261224-functions-plan.md) and the base for JSON and CSV are merged and measured. (Kuba, 2026-12-24) Parquet columns with true or false can't be read yet, so even `SELECT *` fails on files that have one.
+**Plan,** once the base for JSON and CSV is merged, and everything is measured. (Kuba, 2026-12-24) Parquet columns with true or false can't be read yet, so even `SELECT *` fails on files that have one.
 
 - **Both encodings that writers use for them:** plain, with one bit per value, and runs, as for definition levels.
 - **Everywhere:** in results, as conditions, as keys, in `min` and `max`, for sorting, and with nulls. Conditions already give such values, so most of it should work once the column can be read.
@@ -119,6 +119,8 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 **Goals:** TPC-H joins the regular benchmark, with the 6 queries that work by then. Joins over plain integers are measured as well, with small and large tables, skewed keys, and few or many matches.
 
 ### 4. Distinct counts, functions and subqueries
+
+**The functions are [done](research/20261224-functions-plan.md)** on 2026-12-24. Kuba agreed to build them before joins.
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
@@ -242,7 +244,8 @@ crates/compiler/            SQL → functions for the backend
   src/build/order.rs            how rows are packed into numbers for sorting
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
-  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists
+  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, and `regex/` for regular expressions, from the pattern to the code
+  src/calendar.rs             functions of dates, such as the year or the start of a month
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
   src/generate/batch.rs         loops over batches, with SIMD
@@ -251,6 +254,7 @@ crates/compiler/            SQL → functions for the backend
   src/generate/pack.rs          the steps of both that pack rows for sorting, and unpack them
   src/generate/floats.rs        calculations with floats
   src/generate/division.rs      divides whole numbers without slow instructions, where it can
+  src/generate/calendar.rs      the functions of dates, with SIMD
   src/generate/texts.rs         strings in groups: comparing keys, the largest and smallest ones, and copying them
   src/hash.rs                 the hash function that both of these have to match
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
@@ -293,6 +297,7 @@ scripts/linux_setup.sh      prepares a fresh Ubuntu machine for tests and benchm
 scripts/s3_data.sh          fills a bucket with the files for the S3 benchmark
 scripts/test.sh             runs all tests
 scripts/compare/            compares the speed of two versions of the engine
+scripts/regex/              compares our regular expressions with RE2
 poc/                        the prototype, a separate workspace with its own README
 research/                   notes, see the table above
 local/                      data and tools, not checked in

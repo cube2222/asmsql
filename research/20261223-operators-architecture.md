@@ -155,19 +155,13 @@ The query for these numbers wasn't kept.
 
 ### Regular expressions
 
-**Plan.** They become machine code, like [all functions in queries](../clarifications.md#code-generation).
+**Plan, built** for patterns that are constants in the query, which nearly all real queries have. They become a kernel for a column, like other functions of text. How that works, and how fast it is, is in the [plan for functions](20261224-functions-plan.md#regular-expressions).
 
-**Loose ideas.** The cache for dynamic patterns is from Kuba.
+**Loose ideas** for other patterns. The cache is from Kuba.
 
-- **Static patterns,** which are constants in the query, are compiled along with the pipeline and inlined into its loop. Nearly all real queries only have these.
 - **Dynamic patterns,** from a column or an expression, become separate kernels. Each one is generated when it's first seen, and kept in a cache with a maximum size. Decode kernels already work like this.
 - **Looking them up happens before the loop,** once per batch, because generated code never compiles or allocates. If a pattern is missing, Rust compiles it between two calls.
 - **If nearly every row has its own pattern,** compiling all of them would take too long, as a kernel takes about 15 to 100 µs. A simple matcher could handle new patterns, and only those that are seen several times would be compiled.
-- **SIMD for parts of a pattern.** In ClickBench's `^https?://(?:www\.)?([^/]+)/.*$`, the `[^/]+` is a search for the next `/`, which can look at 16 bytes at a time.
-- **Start with static patterns,** but let the generator produce a standalone function as well, so that dynamic ones only need the lookup and the cache.
-- **Test with random patterns and texts** against DuckDB.
-
-The hard part is capture groups in patterns that can match in more than one way. In the pattern above, `www.` could also be the start of `[^/]+`.
 
 ### Consequences of real files
 

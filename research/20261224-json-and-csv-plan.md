@@ -45,6 +45,7 @@ So a field that's only needed in the result is only converted for the rows that 
 
 ## Splitting files
 
+- **No thread splits lines for others,** as in [OctoSQL](20261223-file-formats.md#octosqls-json-reader). Pieces are cut by their position, and each thread finds the lines in its own.
 - **A morsel is a piece of about 1 MB,** of any file. Its size has to be measured. Pieces of remote files are fetched like row groups are.
 - **Lines belong to the piece in which they start.** So a thread skips to the first line start, and reads a bit beyond the end.
 - **In JSON, that's all,** because a line break within a string has to be escaped.
@@ -83,4 +84,6 @@ Kuba agreed to these on 2026-12-24:
 1. **A line that's broken after the last needed field isn't noticed.** DuckDB and DataFusion check all of it, and fail. That's the price for not reading it. It also means that if a key comes twice, the first one counts.
 2. **`1.7` in a column of whole numbers becomes 2,** if it only comes after the sample, as in DuckDB. DataFusion makes it 1. **Loose idea** from Claude: make it an error instead, because nobody notices the change otherwise. Or [make the column wider](20261223-file-formats.md#column-types), and start over.
 3. **Nested objects and lists become text,** as they are in the file.
+   - **So does a JSON field with several types** in the sample, such as numbers and strings. Strings keep their quotes there, so `"5"` and `5` stay different. A field with only strings doesn't have them. Once we have a [`JSON` type](../current_status.md#10-json-type), all of these columns get it, as in DuckDB. (Kuba)
+   - Whole numbers together with other numbers are `DOUBLE`.
 4. **Empty fields in CSV are null,** also `""`, because both others do that.

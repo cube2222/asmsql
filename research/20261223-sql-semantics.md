@@ -32,6 +32,7 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 | `sum(x + 5)` | Exact in some cases | 64 bits | Exact |
 | A date plus a `BIGINT`, or a date as a number | Not supported | Works | Works |
 | `sum` of true and false | Counts what's true | Not supported | Counts what's true |
+| Rows without `ORDER BY`, also with a filter or `LIMIT` | Always in the order of the file | Any, and different from run to run | Any. `LIMIT` alone returns the first ones |
 | Comparing true or false with a number, `WHERE` with a number | Works | Not supported | Not supported |
 | `LIMIT 1.7`, `LIMIT '1'` | Works | Error | Error |
 | `ORDER BY ALL`, results with two columns of the same name | Works | Error | Works |

@@ -151,6 +151,14 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **Goals:** know which part of the lead comes from what, whether the comparison is fair, and what may not carry over to other queries.
 
+### 10. JSON type
+
+- **A type for JSON values,** as in DuckDB. (Kuba, 2026-12-24) The value is still the text from the file.
+- **It replaces text for JSON columns** that are nested, or where the sample had several types, such as numbers and strings. Until then, these are plain text, in which strings keep their quotes.
+- **Getting values out,** such as with `->`, `->>` and casts.
+
+**Goals:** a query can work with a field that has several types without knowing how it's written in the file. In DuckDB, even comparing such a column with a number or a string [can fail](research/20261223-file-formats.md#unusual-files).
+
 ## Where to find things
 
 | What | Where |

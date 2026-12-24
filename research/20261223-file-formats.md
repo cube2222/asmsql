@@ -180,6 +180,13 @@ The JSON file is the first 1.05 GB of [book reviews from Amazon](https://snap.st
 
 Source: small files on 2026-12-24, which weren't kept
 
+**A JSON field with several types,** such as `1`, `"x y"` and `2.5`:
+
+- **DuckDB** gives it the type `JSON`, so strings keep their quotes. `a = 5` and `a = 'x y'` both fail if there's a value that can't be converted. `a->>'$' = 'x y'` works. Nested objects that all look alike become a `STRUCT`, and others `JSON`.
+- **DataFusion** makes it text, but then fails at the first number.
+- **ClickHouse** makes it text as well, and converts numbers by default. We only read that in its [documentation](https://clickhouse.com/docs/interfaces/schema-inference).
+- **OctoSQL** has a real union, where each value keeps its type.
+
 ### Column types
 
 Both DuckDB and DataFusion find out the columns and their types from the first rows. OctoSQL uses the first 100, and combines all types that it sees for a field. DataFusion's sample ends somewhere between 500 and 1,500 rows, and DuckDB's between 1,500 and 30,000. DuckDB has the option `sample_size` for this.

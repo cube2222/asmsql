@@ -257,6 +257,8 @@ instructions! { cpu;
         "lsl x{d}, x{n}, #{by}" [0xd3400000 | ((64 - by) % 64) << 16 | (63 - by) << 10 | n << 5 | d] { n << by }
     lsr_x(n: X, by: Shift64) -> (d: X) "lsr x{d}, x{n}, #{by}" [0xd340fc00 | by << 16 | n << 5 | d] { n >> by }
 
+    /// The same bytes in the opposite order.
+    rev_x(n: X) -> (d: X) "rev x{d}, x{n}" [0xdac00c00 | n << 5 | d] { n.swap_bytes() }
     /// Only looks at the low 6 bits of `by`.
     lsr_x_by(n: X, by: X) -> (d: X) "lsr x{d}, x{n}, x{by}" [0x9ac02400 | by << 16 | n << 5 | d] { n >> (by & 63) }
     /// Keeps the sign.
@@ -628,6 +630,10 @@ instructions! { cpu;
     uzp1_4s(n: S4, m: S4) -> (d: S4) "uzp1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e801800 | m << 16 | n << 5 | d] { [n[0], n[2], m[0], m[2]] }
     /// The odd lanes of `n`, then those of `m`.
     uzp2_4s(n: S4, m: S4) -> (d: S4) "uzp2 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e805800 | m << 16 | n << 5 | d] { [n[1], n[3], m[1], m[3]] }
+    /// The low lanes of both.
+    uzp1_2d(n: D2, m: D2) -> (d: D2) "uzp1 v{d}.2d, v{n}.2d, v{m}.2d" [0x4ec01800 | m << 16 | n << 5 | d] { [n[0], m[0]] }
+    /// The high lanes of both.
+    uzp2_2d(n: D2, m: D2) -> (d: D2) "uzp2 v{d}.2d, v{n}.2d, v{m}.2d" [0x4ec05800 | m << 16 | n << 5 | d] { [n[1], m[1]] }
     /// The even lanes of both, taking turns.
     trn1_4s(n: S4, m: S4) -> (d: S4) "trn1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e802800 | m << 16 | n << 5 | d] { [n[0], m[0], n[2], m[2]] }
     /// The low two lanes, with their sign extended.

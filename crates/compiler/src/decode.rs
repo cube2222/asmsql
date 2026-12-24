@@ -12,6 +12,8 @@ pub enum Decoder {
     /// Unpacks codes and looks them up. `extra` is the dictionary, an array with a value for each code
     /// that occurs.
     Dictionary { ty: ColumnType, width: usize },
+    /// Only unpacks codes, to 32 bits each. `extra` isn't used.
+    Codes { width: usize },
     /// Unpacks differences and adds them up. `extra` is a [`DeltaState`]. The differences can have up
     /// to 64 bits for both types, because some writers don't let them wrap around.
     Delta { ty: ColumnType, width: usize },
@@ -23,6 +25,8 @@ pub enum Decoder {
     /// Moves values to the rows that aren't null, and writes 0 for the others. `extra` is a bitmap
     /// of the rows that aren't null.
     Expand { ty: ColumnType },
+    /// Picks the values at some positions. `extra` has these, with 32 bits each. The input is all values.
+    Gather { ty: ColumnType },
 }
 
 /// Takes the input, how many groups of 8 values to write (at least one), `extra`, and the output.
@@ -41,18 +45,23 @@ pub struct DeltaState {
 }
 
 impl Decoder {
-    pub const COUNT: usize = 2 * (MAX_CODE_WIDTH + 1 + 65 + MAX_DECIMAL_BYTES + 1 + 1);
+    pub const COUNT: usize = 3 * (Self::OTHERS + 4);
+    /// The first number after those that depend on a size.
+    const OTHERS: usize = (MAX_CODE_WIDTH + 1) + 65 + (MAX_DECIMAL_BYTES + 1);
 
     /// A different number below `COUNT` for each decoder.
     pub fn number(self) -> usize {
         let (ty, kind) = match self {
             Decoder::Dictionary { ty, width } => (ty, width),
             Decoder::Delta { ty, width } => (ty, MAX_CODE_WIDTH + 1 + width),
-            Decoder::BigEndian { ty, bytes } => (ty, MAX_CODE_WIDTH + 65 + bytes),
-            Decoder::Narrow => (ColumnType::Int32, MAX_CODE_WIDTH + 65 + MAX_DECIMAL_BYTES + 1),
-            Decoder::Expand { ty } => (ty, MAX_CODE_WIDTH + 65 + MAX_DECIMAL_BYTES + 2),
+            // There are no differences between strings.
+            Decoder::Codes { width } => (ColumnType::Text, MAX_CODE_WIDTH + 1 + width),
+            Decoder::BigEndian { ty, bytes } => (ty, MAX_CODE_WIDTH + 66 + bytes),
+            Decoder::Narrow => (ColumnType::Int32, Self::OTHERS),
+            Decoder::Expand { ty } => (ty, Self::OTHERS + 1),
+            Decoder::Gather { ty } => (ty, Self::OTHERS + 2),
         };
-        kind * 2 + (ty == ColumnType::Int64) as usize
+        kind * 3 + ty as usize
     }
 
     pub fn generate(self) -> Function {
@@ -93,6 +102,7 @@ impl Decoder {
                         });
                         f.get(next)
                     }
+                    ColumnType::Text => unreachable!("strings have no differences"),
                 };
                 let next = f.fmov_x_d(next.cast());
                 f.str_x(next, extra, 0);
@@ -118,6 +128,23 @@ impl Decoder {
                 repeat(&mut f, groups, |f| {
                     expand(f, ty, input, extra, out);
                     advance(f, extra, 1);
+                    advance(f, out, 8 * ty.width());
+                });
+            }
+            Decoder::Codes { width } => {
+                assert!(width <= MAX_CODE_WIDTH);
+                repeat(&mut f, groups, |f| {
+                    let codes = unpack32(f, input, width);
+                    f.stp_q(codes[0], codes[1], out, 0);
+                    advance(f, input, width);
+                    advance(f, out, 32);
+                });
+            }
+            Decoder::Gather { ty } => {
+                repeat(&mut f, groups, |f| {
+                    let positions: [Val<X>; 8] = from_fn(|i| f.ldr_w(extra, i * 4));
+                    look_up(f, ty, input, positions, out);
+                    advance(f, extra, 32);
                     advance(f, out, 8 * ty.width());
                 });
             }
@@ -247,29 +274,34 @@ fn unpack_scalar(f: &mut Builder, input: Var<P>, width: usize, i: usize) -> Val<
 /// There are no vector lookups in memory, so the codes are unpacked to general purpose registers.
 fn dictionary(f: &mut Builder, ty: ColumnType, width: usize, input: Var<P>, dictionary: Var<P>, out: Var<P>) {
     let mut loaded = None;
-    let values: [Val<X>; 8] = from_fn(|i| {
-        let code = if width == 0 {
-            f.mov_x_imm(0)
-        } else {
-            // One load covers as many codes as possible.
-            let start = i * width;
-            let (word, at) = loaded.filter(|(_, at)| start + width <= at * 8 + 64).unwrap_or_else(|| {
-                let at = start / 8;
-                (f.ldur_x(input, at), at)
-            });
-            loaded = Some((word, at));
-            f.ubfx_x(word, BitRange { start: (start - at * 8) as u32, len: width as u32 })
-        };
-        match ty {
-            ColumnType::Int32 => f.ldr_w_at(dictionary, code),
-            ColumnType::Int64 => f.ldr_x_at(dictionary, code),
+    let codes = from_fn(|i| {
+        if width == 0 {
+            return f.mov_x_imm(0);
         }
+        // One load covers as many codes as possible.
+        let start = i * width;
+        let (word, at) = loaded.filter(|(_, at)| start + width <= at * 8 + 64).unwrap_or_else(|| {
+            let at = start / 8;
+            (f.ldur_x(input, at), at)
+        });
+        loaded = Some((word, at));
+        f.ubfx_x(word, BitRange { start: (start - at * 8) as u32, len: width as u32 })
     });
-    for (i, pair) in values.as_chunks::<2>().0.iter().enumerate() {
-        match ty {
-            ColumnType::Int32 => f.stp_w(pair[0], pair[1], out, i * 8),
-            ColumnType::Int64 => f.stp_x(pair[0], pair[1], out, i * 16),
+    look_up(f, ty, dictionary, codes, out);
+}
+
+/// Copies the values at 8 positions.
+fn look_up(f: &mut Builder, ty: ColumnType, values: Var<P>, positions: [Val<X>; 8], out: Var<P>) {
+    if ty == ColumnType::Text {
+        let values = positions.map(|at| f.ldr_q_at(values, at));
+        for (i, pair) in values.as_chunks::<2>().0.iter().enumerate() {
+            f.stp_q(pair[0], pair[1], out, i * 32);
         }
+        return;
+    }
+    let values = positions.map(|at| if ty == ColumnType::Int32 { f.ldr_w_at(values, at) } else { f.ldr_x_at(values, at) });
+    for (i, pair) in values.as_chunks::<2>().0.iter().enumerate() {
+        if ty == ColumnType::Int32 { f.stp_w(pair[0], pair[1], out, i * 8) } else { f.stp_x(pair[0], pair[1], out, i * 16) }
     }
 }
 
@@ -341,6 +373,7 @@ fn big_endian(f: &mut Builder, ty: ColumnType, bytes: usize, input: Var<P>, out:
             f.stp_q(a, b, out, 0);
             f.stp_q(c, d, out, 32);
         }
+        ColumnType::Text => unreachable!("strings aren't decimals"),
     }
 }
 
@@ -368,6 +401,7 @@ const fn expansions<const MASKS: usize>(lane_bytes: usize) -> [[u8; 16]; MASKS] 
 
 static EXPAND_32: [[u8; 16]; 16] = expansions(4);
 static EXPAND_64: [[u8; 16]; 4] = expansions(8);
+static EXPAND_128: [[u8; 16]; 2] = expansions(16);
 static COUNT_ONES: [u8; 256] = {
     let mut table = [0; 256];
     let mut i = 0;
@@ -382,6 +416,7 @@ fn expand(f: &mut Builder, ty: ColumnType, input: Var<P>, valid: Var<P>, out: Va
     let (table, lanes) = match ty {
         ColumnType::Int32 => (EXPAND_32.as_ptr() as u64, 4),
         ColumnType::Int64 => (EXPAND_64.as_ptr() as u64, 2),
+        ColumnType::Text => (EXPAND_128.as_ptr() as u64, 1),
     };
     let table = f.constant::<P>(table);
     let count_ones = f.constant::<P>(COUNT_ONES.as_ptr() as u64);

@@ -4,16 +4,18 @@ mod column;
 mod content;
 mod metadata;
 mod runs;
+mod text;
 pub mod thrift;
 
 use crate::{
     Column, Error, Result, Schema, Type,
+    batch::{Columns, TextKernels},
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
     storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER},
 };
-use column::ColumnReader;
-use compiler::{Condition, FirstKey, PipelineColumn, UnsupportedColumn};
+use column::{Buffers as ColumnBuffers, ColumnReader};
+use compiler::{ColumnBatch, Condition, FirstKey, PipelineColumn, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{
@@ -24,9 +26,15 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
+use text::{TextBuffers, TextReader};
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
 
-pub use column::Buffers;
+/// Buffers for reading a column, which are reused for all morsels.
+#[derive(Default)]
+pub struct Buffers {
+    numbers: ColumnBuffers,
+    text: TextBuffers,
+}
 
 /// One or more files. They can have their columns in a different order.
 pub struct ParquetTable {
@@ -137,7 +145,7 @@ impl ParquetTable {
     pub fn schema(&self) -> Schema {
         let groups = || self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().map(move |group| (i, group)));
         let column = |c: &TableColumn| {
-            let ranges = groups().filter_map(|(i, group)| group.values(c.files[i].leaf, c.ty.stored()));
+            let ranges = groups().filter_map(|(i, group)| group.values(c.files[i].leaf, c.ty));
             // Without any values, all bounds are right.
             let (min, max) = ranges.reduce(|(min, max), (a, b)| (min.min(a), max.max(b))).unwrap_or((0, 0));
             // Most writers declare all columns as optional, so the footer often knows better.
@@ -152,7 +160,7 @@ impl ParquetTable {
     /// groups where no row can pass the filter, according to the footer, and the last ones if the others
     /// have enough rows.
     pub(crate) fn morsels(&self, columns: &[PipelineColumn], conditions: &[Condition], enough: Option<usize>) -> Vec<(Morsel, Fetch)> {
-        let (mut morsels, mut rows) = (vec![], 0);
+        let (mut morsels, mut rows, stored) = (vec![], 0, stored_columns(columns));
         for (i, file) in self.files.iter().enumerate() {
             for (row_group, group) in file.metadata.row_groups.iter().enumerate() {
                 if enough.is_some_and(|enough| rows >= enough) {
@@ -160,7 +168,7 @@ impl ParquetTable {
                 }
                 rows += group.rows;
                 if conditions.iter().all(|c| group.can_match(c, self.columns[c.column].files[i].leaf)) {
-                    let ranges = columns.iter().map(|c| group.range(self.columns[c.number].files[i].leaf)).collect();
+                    let ranges = stored.iter().map(|(number, _)| group.range(self.columns[*number].files[i].leaf)).collect();
                     let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING, least: 0 };
                     morsels.push((Morsel { file: i, row_group, least: 0 }, fetch));
                 }
@@ -178,7 +186,7 @@ impl ParquetTable {
             let in_file = &column.files[morsel.file];
             let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
             let nullable = in_file.optional && group.can_have_nulls(in_file.leaf);
-            let words = key.first_words(group.values(in_file.leaf, column.ty.stored()), nullable);
+            let words = key.first_words(group.values(in_file.leaf, column.ty), nullable);
             let (least, most) = words.unwrap_or((u64::MAX, u64::MAX));
             (morsel.least, fetch.least) = (least, least);
             largest.push((most, group.rows));
@@ -197,7 +205,7 @@ impl ParquetTable {
         &self,
         morsel: Morsel,
         data: &Fetched,
-        columns: &[PipelineColumn],
+        columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
         sink: &mut impl Sink,
         stop: &Stop,
@@ -208,28 +216,107 @@ impl ParquetTable {
         }
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
-        buffers.resize_with(columns.len(), Buffers::default);
+        let wanted = stored_columns(columns.columns);
+        buffers.resize_with(wanted.len(), Buffers::default);
         let mut readers = vec![];
-        for ((column, bytes), buffers) in columns.iter().zip(&data.ranges).zip(buffers) {
-            let column = &self.columns[column.number];
+        for ((number, outputs), (bytes, buffers)) in wanted.iter().zip(data.ranges.iter().zip(buffers)) {
+            let column = &self.columns[*number];
             let in_file = &column.files[morsel.file];
             let pages = row_group.pages(in_file.leaf, in_file.optional, bytes)?;
-            readers.push(ColumnReader::new(column.ty.stored(), in_file.physical, in_file.optional, pages, buffers));
+            let kind = if column.ty == Type::Text {
+                ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, &mut buffers.text, columns, outputs)))
+            } else {
+                ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), in_file.physical, in_file.optional, pages, &mut buffers.numbers)))
+            };
+            readers.push(Reader { kind, behind: 0 });
         }
-        let mut batch = Vec::with_capacity(readers.len());
+        let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
+        let places = (0..columns.columns.len()).map(|column| find(column).expect("all columns are read")).collect();
+        let mut batch = RowGroupBatch { readers, places, rows: 0 };
         for start in (0..row_group.rows).step_by(BATCH) {
             if is_done() {
                 break;
             }
-            let rows = BATCH.min(row_group.rows - start);
-            batch.clear();
-            for reader in &mut readers {
-                batch.push(reader.read(rows));
-            }
-            unsafe { sink.batch(&mut batch, rows)? };
+            batch.start(BATCH.min(row_group.rows - start));
+            unsafe { sink.batch(&mut batch, BATCH.min(row_group.rows - start))? };
         }
         sink.end_morsel();
         Ok(())
+    }
+}
+
+/// The columns of the table that a query reads, by number, with the columns of the query that need each of them. There can
+/// be several if it's text.
+fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
+    let mut stored: Vec<(usize, Vec<usize>)> = vec![];
+    for (i, column) in columns.iter().enumerate() {
+        match stored.iter_mut().find(|(number, _)| *number == column.number) {
+            Some((_, outputs)) => outputs.push(i),
+            None => stored.push((column.number, vec![i])),
+        }
+    }
+    stored
+}
+
+struct Reader<'a> {
+    kind: ReaderKind<'a>,
+    /// How many rows before the current batch it hasn't looked at. More than all rows of the batch if it has read that.
+    behind: usize,
+}
+
+enum ReaderKind<'a> {
+    Numbers(Box<ColumnReader<'a>>),
+    Text(Box<TextReader<'a>>),
+}
+
+/// The current batch of a row group.
+struct RowGroupBatch<'a> {
+    readers: Vec<Reader<'a>>,
+    /// Where each column of the query is: its reader, and which of its outputs it is.
+    places: Vec<(usize, usize)>,
+    rows: usize,
+}
+
+/// The reader has read the current batch.
+const UP_TO_DATE: usize = usize::MAX;
+
+impl RowGroupBatch<'_> {
+    fn start(&mut self, rows: usize) {
+        for reader in &mut self.readers {
+            reader.behind = if reader.behind == UP_TO_DATE { 0 } else { reader.behind + self.rows };
+        }
+        self.rows = rows;
+    }
+
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> ColumnBatch {
+        let (reader, output) = self.places[column];
+        let Reader { kind, behind } = &mut self.readers[reader];
+        let behind = std::mem::replace(behind, UP_TO_DATE);
+        match kind {
+            ReaderKind::Numbers(reader) => {
+                assert!(behind != UP_TO_DATE, "nothing is read twice");
+                reader.skip(behind);
+                reader.read(self.rows)
+            }
+            ReaderKind::Text(reader) => {
+                if behind != UP_TO_DATE {
+                    reader.skip(behind);
+                    reader.load(self.rows);
+                }
+                reader.output(output, rows)
+            }
+        }
+    }
+}
+
+impl Columns for RowGroupBatch<'_> {
+    fn all(&mut self, column: usize) -> ColumnBatch {
+        self.read(column, None)
+    }
+
+    fn some(&mut self, column: usize, rows: &[u32]) -> Option<ColumnBatch> {
+        let is_text = matches!(self.readers[self.places[column].0].kind, ReaderKind::Text(_));
+        is_text.then(|| self.read(column, Some(rows)))
     }
 }
 

@@ -10,7 +10,10 @@ table = pq.read_table(source)
 # Columns that are never null are declared that way, so they have no definition levels.
 fields = [f.with_nullable(not f.name.endswith("_never")) for f in table.schema]
 table = pa.Table.from_arrays(table.columns, schema=pa.schema(fields))
-delta = {name: "DELTA_BINARY_PACKED" for name in table.schema.names}
+delta = {
+    f.name: "DELTA_BINARY_PACKED" if pa.types.is_integer(f.type) else "DELTA_LENGTH_BYTE_ARRAY" if pa.types.is_string(f.type) else "BYTE_STREAM_SPLIT"
+    for f in table.schema
+}
 
 variants = {
     "default": dict(),

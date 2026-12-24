@@ -2,20 +2,18 @@
 //! over batches, which only have to find out whether a row is good enough, and one for single rows.
 
 use super::{batch::Group, lanes::{Calculator, Lanes}, rows::Scalar};
-use crate::{Code, Packed, plan::INFINITY};
+use crate::{Code, ColumnType, Packed};
 use backend::{BitRange, Builder, Cond, D2, Mask, P, S4, Val, Var, X};
 use std::array::from_fn;
-
-/// The highest bit is the sign.
-const WITHOUT_SIGN: Mask = Mask(BitRange { start: 0, len: 63 });
 
 // ---- Single rows ----
 
 /// The negative of the bits without the sign, if it's set. So both kinds of zero are 0. NaN is 1 more than
 /// infinity.
-pub fn float_order(f: &mut Builder, value: Scalar) -> Scalar {
-    let (zero, infinity, nan) = (f.constant::<X>(0), f.constant::<X>(INFINITY as u64), f.constant::<X>(INFINITY as u64 + 1));
-    let size = f.and_x_imm(value.number, WITHOUT_SIGN);
+pub fn float_order(f: &mut Builder, value: Scalar, ty: ColumnType) -> Scalar {
+    let infinity = ty.infinity() as u64;
+    let (zero, infinity, nan) = (f.constant::<X>(0), f.constant::<X>(infinity), f.constant::<X>(infinity + 1));
+    let size = f.and_x_imm(value.number, Mask(BitRange { start: 0, len: ty.width() as u32 * 8 - 1 }));
     let negative = f.sub_x(zero, size);
     let number = f.select_x(value.number, Cond::Lt, zero, negative, size);
     let number = f.select_x(size, Cond::Gt, infinity, nan, number);
@@ -111,10 +109,22 @@ pub fn bound(f: &mut Builder, from: Val<P>, words: usize) -> Vec<Var<X>> {
 
 // ---- Batches ----
 
-pub fn float_order_lanes(c: &mut Calculator, lanes: Lanes) -> Lanes {
+pub fn float_order_lanes(c: &mut Calculator, lanes: Lanes, ty: ColumnType) -> Lanes {
+    let numbers = [0, ty.infinity(), ty.infinity() + 1, ty.max()];
+    if ty == ColumnType::Int32 {
+        let lanes = c.narrow(lanes);
+        let f = &mut *c.f;
+        let [zero, infinity, nan, rest] = numbers.map(|number| f.constant::<S4>([number as u32; 4]));
+        let size: Val<S4> = f.and(lanes, rest);
+        let negative = f.sub_4s(zero, size);
+        let is_negative = f.cmgt_4s(zero, lanes);
+        let number = f.select(is_negative, negative, size);
+        let is_nan = f.cmgt_4s(size, infinity);
+        return Lanes::Narrow(f.select(is_nan, nan, number));
+    }
     let lanes = c.wide(lanes);
     let f = &mut *c.f;
-    let [zero, infinity, nan, rest] = [0, INFINITY as u64, INFINITY as u64 + 1, i64::MAX as u64].map(|number| f.constant::<D2>([number; 2]));
+    let [zero, infinity, nan, rest] = numbers.map(|number| f.constant::<D2>([number as u64; 2]));
     Lanes::Wide(lanes.map(|lanes| {
         let size: Val<D2> = f.and(lanes, rest);
         let negative = f.sub_2d(zero, size);

@@ -21,8 +21,9 @@ struct Known {
     when: Option<Vec<(Value, bool)>>,
 }
 
-/// Adds the step for a column of the input.
-pub type ColumnStep<'a> = dyn FnMut(&mut Steps, usize) -> Value + 'a;
+/// Adds the step for something that the input has: a column, the rest of one with text, or a function of one. See
+/// [`Expr::inputs`].
+pub type ColumnStep<'a> = dyn FnMut(&mut Steps, &Expr) -> Value + 'a;
 
 impl Steps {
     /// Adds a step that makes a value about which nothing is known, apart from that it isn't null.
@@ -55,13 +56,17 @@ impl Steps {
         self.push(Step::Keep(passes));
     }
 
-    /// Tells what's known about a column, now that some rows were filtered out.
-    pub fn assume(&mut self, column: &Expr, bounds: Bounds) {
-        if let Some(value) = self.known.get(column).map(|known| known.value)
-            && self.bounds(value) != bounds
-        {
-            let value = self.add_bounded(bounds, |out| Step::Assume { out, value });
-            self.known.insert(column.clone(), Known { value, when: None });
+    /// Tells what's known about the columns, now that some rows were filtered out.
+    pub fn assume(&mut self, bounds: &dyn Fn(usize) -> Bounds) {
+        let is_input = |expr: &&Expr| expr.inputs() == [*expr];
+        let mut inputs: Vec<(Value, Expr)> = self.known.iter().filter(|(expr, _)| is_input(expr)).map(|(expr, known)| (known.value, expr.clone())).collect();
+        inputs.sort_by_key(|(value, _)| *value);
+        for (value, input) in inputs {
+            let bounds = input.bounds(bounds);
+            if self.bounds(value) != bounds {
+                let value = self.add_bounded(bounds, |out| Step::Assume { out, value });
+                self.known.insert(input, Known { value, when: None });
+            }
         }
     }
 
@@ -87,7 +92,7 @@ impl Steps {
 
     fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
         match &expr.kind {
-            ExprKind::Column(number) => column(self, *number),
+            ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } => column(self, expr),
             ExprKind::Constant(value) => self.constant(*value, expr.ty),
             ExprKind::Arithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
@@ -104,9 +109,10 @@ impl Steps {
                 self.add_bounded(bounds, |out| Step::Limit { out, value, check })
             }
             ExprKind::FloatOrder(value) => {
+                let ty = value.ty.stored();
                 let value = self.expression(value, column);
-                let bounds = Bounds { nullable: self.any_nullable(&[value]), ..Bounds::ANY };
-                self.add_bounded(bounds, |out| Step::FloatOrder { out, value })
+                let bounds = Bounds { nullable: self.any_nullable(&[value]), ..expr.ty.limits() };
+                self.add_bounded(bounds, |out| Step::FloatOrder { out, value, ty })
             }
             ExprKind::Compare { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));

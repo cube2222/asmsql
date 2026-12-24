@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
 use super::{Ending, Query, Table, output, states::{Extreme, State, Stored}, steps::Steps};
-use crate::{Input, Pipeline, Step, Totals};
+use crate::{Input, Layout, Step, Totals};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -11,12 +11,12 @@ const PER_LOOP: usize = 16;
 pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let stored = Stored::total(query, table);
     let slots: Vec<(usize, &State)> = stored.states.iter().enumerate().map(|(i, state)| (stored.layout.keys + i, state)).collect();
-    let loops: Vec<_> = slots.chunks(PER_LOOP).map(|states| aggregate(table, states)).collect();
-    let pipeline = |body| Pipeline { columns: table.columns.clone(), loops: vec![body], ..Pipeline::default() };
+    let aggregates = slots.chunks(PER_LOOP).map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
     let passed = stored.field(&State::Rows).filter(|_| !table.filter.is_empty());
     let is_low = |(_, state): &&(usize, &State)| matches!(state, State::Low(_));
     let halves = slots.iter().filter(is_low).map(|(slot, _)| [*slot, slot + 1]).collect();
-    Totals { aggregates: loops.into_iter().map(pipeline).collect(), passed, halves, output: output::of_groups(query, ending, table, &stored) }
+    let (rows, output) = output::of_groups(query, ending, table, &stored);
+    Totals { aggregates, passed, halves, rows, output }
 }
 
 /// The loop that calculates some of the states.

@@ -1,6 +1,6 @@
 //! What happens to the batches of a table.
 
-use crate::{Result, kernels::compile};
+use crate::{Result, batch::Columns, kernels::compile};
 use backend::Kernel;
 use compiler::{ColumnBatch, DONE, Error, GroupState, OUT_OF_RANGE, Pipeline, PipelineFn, SUM_OVERFLOW};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
@@ -15,7 +15,7 @@ pub trait Sink {
     ///
     /// # Safety
     /// The columns must be readable as [`ColumnBatch`] says, for this many rows.
-    unsafe fn batch(&mut self, columns: &mut [ColumnBatch], rows: usize) -> Result<()>;
+    unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()>;
 
     /// Called after the last batch of a morsel, which can have up to 2^31 rows.
     fn end_morsel(&mut self) {}
@@ -24,14 +24,10 @@ pub trait Sink {
 /// The code of a pipeline over batches. Each of its versions is only generated once it's needed.
 pub struct BatchKernel<'a> {
     pipeline: &'a Pipeline,
+    /// The columns that it needs.
+    pub reads: Vec<usize>,
     /// By whether there are nulls, and whether few rows pass the filter.
     versions: [[OnceLock<Kernel>; 2]; 2],
-}
-
-/// Whether so few rows of a batch passed the filter that the version for that is better for the next one. Up
-/// to about 1%, it's faster, but if 10% pass, it's slower.
-pub fn few_pass(passed: usize, rows: usize) -> bool {
-    passed * 64 < rows
 }
 
 /// The bitmap for columns without nulls in batches where others have some.
@@ -39,16 +35,18 @@ static ALL_VALID: [u8; BATCH / 8] = [0xff; BATCH / 8];
 
 impl<'a> BatchKernel<'a> {
     pub fn new(pipeline: &'a Pipeline) -> Self {
-        BatchKernel { pipeline, versions: Default::default() }
+        BatchKernel { pipeline, reads: pipeline.reads().into_iter().collect(), versions: Default::default() }
     }
 
+    /// `few_pass` is a version for filters. Only looks at the columns that it needs.
+    ///
     /// # Safety
     /// See [`Sink::batch`]. The state has to be what the pipeline needs.
     pub unsafe fn run<S>(&self, columns: &mut [ColumnBatch], rows: usize, few_pass: bool, state: *mut S) -> Result<()> {
         debug_assert!(rows <= BATCH);
-        let nulls = columns.iter().any(|c| !c.valid.is_null());
+        let nulls = self.reads.iter().any(|c| !columns[*c].valid.is_null());
         if nulls {
-            columns.iter_mut().filter(|c| c.valid.is_null()).for_each(|c| c.valid = ALL_VALID.as_ptr());
+            self.reads.iter().for_each(|c| if columns[*c].valid.is_null() { columns[*c].valid = ALL_VALID.as_ptr() });
         }
         let kernel = &self.versions[nulls as usize][few_pass as usize];
         let kernel = kernel.get_or_init(|| compile(|| self.pipeline.generate(nulls, few_pass)));

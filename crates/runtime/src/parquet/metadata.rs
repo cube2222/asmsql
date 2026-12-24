@@ -2,7 +2,7 @@
 
 use super::thrift::{Field, Reader};
 use crate::{ColumnType, Error, Result, Type};
-use compiler::Condition;
+use compiler::{Column, Condition, float_order};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -21,10 +21,11 @@ pub struct FileColumn {
     pub leaf: usize,
 }
 
-/// How a file stores the integers of a column, unless they are delta-packed. All but the first two are
-/// only for decimals, and have the most significant byte first.
+/// How a file stores the values of a column, unless they are delta-packed. If they are bytes and stand for decimals, the
+/// most significant one comes first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Physical {
+    /// Or a float of the same size, like the next one.
     Int32,
     Int64,
     /// The same number of bytes for all values.
@@ -52,8 +53,8 @@ struct Chunk {
 
 #[derive(Clone, Copy, Default)]
 struct Statistics {
-    /// The smallest and largest value, or a bound for it. They don't mean anything for types that we can't
-    /// read.
+    /// The smallest and largest value, or a bound for it, or for the order of floats. They don't mean anything for text and
+    /// for types that we can't read.
     min: Option<i64>,
     max: Option<i64>,
     nulls: Option<usize>,
@@ -65,7 +66,11 @@ impl Statistics {
         let integer = |r: &mut Reader| {
             let len = r.varint() as usize;
             let bytes = r.bytes(len);
+            // A bound that is NaN doesn't say anything.
+            let order = |bits: i64, stored: ColumnType| Some(float_order(bits, stored)).filter(|order| *order <= stored.infinity());
             match ty {
+                FLOAT => bytes.try_into().ok().and_then(|b| order(i32::from_le_bytes(b) as i64, ColumnType::Int32)),
+                DOUBLE => bytes.try_into().ok().and_then(|b| order(i64::from_le_bytes(b), ColumnType::Int64)),
                 INT32 => bytes.try_into().map(|b| i32::from_le_bytes(b) as i64).ok(),
                 INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
                 _ => Some(big_endian(bytes)),
@@ -84,6 +89,10 @@ impl Statistics {
                 6 => statistics.min = integer(r),
                 _ => r.skip(field.kind),
             }
+        }
+        if matches!(ty, FLOAT | DOUBLE) {
+            // Some writers leave out NaN, which is larger than everything else.
+            statistics.max = None;
         }
         statistics
     }
@@ -152,7 +161,8 @@ struct SchemaElement {
 #[derive(Clone, Copy, PartialEq)]
 enum Meaning {
     /// Itself. Unsigned integers count as well if they are small enough to be the same.
-    Integer,
+    Itself,
+    Text,
     Date,
     Decimal(Decimal),
     Other,
@@ -167,9 +177,11 @@ struct Decimal {
 impl Meaning {
     fn converted(number: i64, decimal: Decimal) -> Self {
         match number {
+            // Also enumerations and JSON.
+            0 | 4 | 19 => Meaning::Text,
             5 => Meaning::Decimal(decimal),
             6 => Meaning::Date,
-            11 | 12 | 15..=18 => Meaning::Integer,
+            11 | 12 | 15..=18 => Meaning::Itself,
             _ => Meaning::Other,
         }
     }
@@ -180,6 +192,10 @@ impl Meaning {
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
+                1 | 4 | 12 => {
+                    meaning = Meaning::Text;
+                    r.skip(field.kind);
+                }
                 5 => meaning = Meaning::decimal(r),
                 6 => {
                     meaning = Meaning::Date;
@@ -215,7 +231,7 @@ impl Meaning {
                 _ => r.skip(field.kind),
             }
         }
-        if signed || bits <= 16 { Meaning::Integer } else { Meaning::Other }
+        if signed || bits <= 16 { Meaning::Itself } else { Meaning::Other }
     }
 }
 
@@ -249,11 +265,15 @@ impl SchemaElement {
         let converted = self.converted.map(|number| Meaning::converted(number, self.decimal));
         let meaning = match (converted, self.logical) {
             (Some(older), Some(newer)) if older != newer => return Err("whose type is declared in two ways that contradict each other"),
-            (older, newer) => newer.or(older).unwrap_or(Meaning::Integer),
+            (older, newer) => newer.or(older).unwrap_or(Meaning::Itself),
         };
         match (self.physical.ok_or(UNKNOWN)?, meaning) {
-            (INT32, Meaning::Integer) => Ok(Type::Int32),
-            (INT64, Meaning::Integer) => Ok(Type::Int64),
+            (INT32, Meaning::Itself) => Ok(Type::Int32),
+            (INT64, Meaning::Itself) => Ok(Type::Int64),
+            (FLOAT, Meaning::Itself) => Ok(Type::Float32),
+            (DOUBLE, Meaning::Itself) => Ok(Type::Float64),
+            // Many files don't say that it's text.
+            (BYTE_ARRAY, Meaning::Text | Meaning::Itself) => Ok(Type::Text),
             (INT32, Meaning::Date) => Ok(Type::Date),
             (_, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more than 18 digits"),
             // The specification rules this out.
@@ -267,7 +287,7 @@ impl SchemaElement {
 
     fn physical_type(&self) -> Physical {
         match self.physical {
-            Some(INT32) => Physical::Int32,
+            Some(INT32 | FLOAT) => Physical::Int32,
             Some(FIXED_LEN_BYTE_ARRAY) => Physical::FixedBytes(self.len as usize),
             Some(BYTE_ARRAY) => Physical::Bytes,
             // The others are only for types that we can't read.
@@ -279,6 +299,8 @@ impl SchemaElement {
 // The numbers of physical types.
 const INT32: i64 = 1;
 const INT64: i64 = 2;
+const FLOAT: i64 = 4;
+const DOUBLE: i64 = 5;
 const BYTE_ARRAY: i64 = 6;
 const FIXED_LEN_BYTE_ARRAY: i64 = 7;
 
@@ -346,9 +368,14 @@ impl RowGroup {
     }
 
     /// Bounds for the values of a column, or `None` if there are only nulls.
-    pub fn values(&self, leaf: usize, ty: ColumnType) -> Option<(i64, i64)> {
+    pub fn values(&self, leaf: usize, ty: Type) -> Option<(i64, i64)> {
         let Statistics { min, max, nulls } = self.chunks[leaf].statistics;
-        (nulls != Some(self.rows)).then(|| (min.unwrap_or(ty.min()), max.unwrap_or(ty.max())))
+        let widest = Column::widest(ty);
+        match (nulls, ty) {
+            _ if nulls == Some(self.rows) => None,
+            (_, Type::Text) => Some(widest),
+            _ => Some((min.unwrap_or(widest.0), max.unwrap_or(widest.1))),
+        }
     }
 
     /// Whether a column can have nulls, if it's declared as optional.
@@ -382,6 +409,10 @@ pub enum Encoding {
     Plain,
     Dictionary,
     Delta,
+    /// Strings, whose lengths come first and are delta-packed.
+    DeltaLength,
+    /// The first bytes of all values, then all second ones, and so on.
+    Split,
 }
 
 pub struct Page<'a> {
@@ -480,9 +511,9 @@ fn encoding(number: i64) -> Result<Encoding> {
         0 => Ok(Encoding::Plain),
         2 | 8 => Ok(Encoding::Dictionary),
         5 => Ok(Encoding::Delta),
-        6 => unsupported("DELTA_LENGTH_BYTE_ARRAY"),
+        6 => Ok(Encoding::DeltaLength),
         7 => unsupported("DELTA_BYTE_ARRAY"),
-        9 => unsupported("BYTE_STREAM_SPLIT"),
+        9 => Ok(Encoding::Split),
         other => unsupported(&other.to_string()),
     }
 }
@@ -511,7 +542,7 @@ mod tests {
         assert_eq!(ty(INT32, Some(17), none, Some(Meaning::Date)), contradiction);
         assert_eq!(ty(INT32, Some(5), decimal(9, 2), Some(Meaning::Decimal(decimal(9, 3)))), contradiction);
         // An unsigned integer, and a signed one.
-        assert_eq!(ty(INT32, Some(13), none, Some(Meaning::Integer)), contradiction);
+        assert_eq!(ty(INT32, Some(13), none, Some(Meaning::Itself)), contradiction);
         assert_eq!(ty(INT32, Some(5), decimal(12, 2), None), Err("a decimal with more digits than 32 bits can have"));
         assert_eq!(ty(INT32, Some(13), none, None), Err("whose type can't be read yet"));
     }
@@ -538,7 +569,7 @@ mod tests {
         // The bits, and whether it's signed, in the field for integers.
         let meaning = |bits, signed: bool| Meaning::logical(&mut Reader::new(&[0xac, 0x13, bits, if signed { 0x11 } else { 0x12 }, 0, 0]));
         for (bits, signed) in [(8, true), (32, true), (64, true), (8, false), (16, false)] {
-            assert!(meaning(bits, signed) == Meaning::Integer, "{bits} bits");
+            assert!(meaning(bits, signed) == Meaning::Itself, "{bits} bits");
         }
         // The larger half of these would become negative.
         assert!(meaning(32, false) == Meaning::Other && meaning(64, false) == Meaning::Other);

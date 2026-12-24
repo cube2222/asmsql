@@ -220,6 +220,10 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
         (Side::Value(value), Side::Huge(number)) => types::against(op, value, number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), value, number, 0),
         (Side::Value(value), Side::String(expr, text)) if value.ty == Type::Date => types::compare(op, value, date(expr, text)?),
+        (Side::Value(value), Side::String(_, ast::Value::SingleQuotedString(text))) if value.ty == Type::Text => types::against_text(op, value, text),
+        (Side::String(_, ast::Value::SingleQuotedString(text)), Side::Value(value)) if value.ty == Type::Text => {
+            types::against_text(op.swapped(), value, text)
+        }
         (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Date => types::compare(op, date(expr, text)?, value),
         _ => unsupported(format!("comparing `{left}` with `{right}`")),
     }
@@ -227,8 +231,8 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
 
 fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
-    if value.ty == Type::Float {
-        return unsupported("`IN` with floats");
+    if value.ty.is_float() || value.ty == Type::Text {
+        return unsupported(format!("`IN` with {}", value.ty));
     }
     let constant = |expr: &ast::Expr| {
         let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
@@ -347,12 +351,15 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
         let is_possible = types::is_number(value.ty) || others.contains(&value.ty);
         if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
     };
+    let has_order = |aggregate: fn(Expr) -> Aggregate, value: Expr| {
+        if value.ty.is_float() || value.ty == Type::Text { unsupported(format!("`{expr}`, because it's of {}", value.ty)) } else { Ok(aggregate(value)) }
+    };
     match &name[..] {
         "count" => Ok(Aggregate::Count(value?)),
         "sum" => of_numbers(Aggregate::Sum, value?, &[Type::Boolean]),
         "avg" => of_numbers(Aggregate::Average, value?, &[]),
-        "min" => Ok(Aggregate::Min(value?)),
-        "max" => Ok(Aggregate::Max(value?)),
+        "min" => has_order(Aggregate::Min, value?),
+        "max" => has_order(Aggregate::Max, value?),
         _ => unsupported(expr),
     }
 }

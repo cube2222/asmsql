@@ -249,7 +249,7 @@ impl Generator<'_> {
     fn counted(&self, values: &[Value]) -> Counted {
         let can_be_null = |value: &Value| {
             let column = self.body.steps.iter().find_map(|s| match s {
-                Step::Column { out, column } if out == value => Some(&self.columns[column]),
+                Step::Column { out, column, .. } if out == value => Some(&self.columns[column]),
                 _ => None,
             });
             self.bounds(*value).nullable && column.is_none_or(|column| column.valid.is_some())
@@ -305,9 +305,9 @@ impl Generator<'_> {
         let mut values: HashMap<Value, [Group; GROUPS]> = HashMap::new();
         for (number, step) in self.body.steps.iter().enumerate() {
             let (out, groups) = match step {
-                Step::Column { out, column } => {
+                Step::Column { out, column, rest } => {
                     let nullable = self.bounds(*out).nullable;
-                    (out, self.column(*column).map(|group| Group { valid: group.valid.filter(|_| nullable), ..group }))
+                    (out, self.column(*column, *rest).map(|group| Group { valid: group.valid.filter(|_| nullable), ..group }))
                 }
                 Step::Constant { out, value, .. } => (out, [Group { lanes: Lanes::Constant(*value), valid: None }; GROUPS]),
                 Step::Assume { out, value } => {
@@ -406,8 +406,8 @@ impl Generator<'_> {
                     self.append(hashes, active);
                     continue;
                 }
-                Step::FloatOrder { out, value } => {
-                    (out, values[value].map(|group| Group { lanes: pack::float_order_lanes(&mut self.calculator(), group.lanes), ..group }))
+                Step::FloatOrder { out, value, ty } => {
+                    (out, values[value].map(|group| Group { lanes: pack::float_order_lanes(&mut self.calculator(), group.lanes, *ty), ..group }))
                 }
                 Step::Pack { out, word, of } => {
                     let groups = from_fn(|g| {
@@ -464,7 +464,7 @@ impl Generator<'_> {
         calculator.both(matters, when)
     }
 
-    fn column(&mut self, column: usize) -> [Group; GROUPS] {
+    fn column(&mut self, column: usize, rest: bool) -> [Group; GROUPS] {
         let Column { values, valid, ty } = self.columns[&column];
         let f = &mut *self.f;
         let valid = valid.map(|valid| f.ld1r_16b(valid));
@@ -477,6 +477,10 @@ impl Generator<'_> {
                 let (a, b) = f.ldp_q(values, g * 32);
                 Lanes::Wide([a.cast(), b.cast()])
             }),
+            ColumnType::Text => from_fn(|g| Lanes::Wide(from_fn(|i| {
+                let (a, b) = f.ldp_q(values, g * 64 + i * 32);
+                if rest { f.uzp2_2d(a.cast(), b.cast()) } else { f.uzp1_2d(a.cast(), b.cast()) }
+            }))),
         };
         from_fn(|g| Group {
             lanes: lanes[g],

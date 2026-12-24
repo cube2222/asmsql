@@ -12,13 +12,14 @@
 
 use crate::{
     Error, Options, Result,
+    batch::{Batch, Columns, TableKernel},
     limit::{QueryMemory, Reservation},
     result::Rows,
     rows::{Results, Writer, collect},
     schedule::{Cancel, Stop, run_workers},
-    sink::{BATCH, BatchKernel, GroupKernel, NO_STATE, Sink, few_pass},
+    sink::{BATCH, GroupKernel, NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, FieldType, GroupState, Grouping, Layout};
+use compiler::{FieldType, GroupState, Grouping, Layout};
 use std::{ops::Range, ptr::null_mut};
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
@@ -93,9 +94,9 @@ pub struct Groups<'a> {
     query: &'a Grouping,
     options: &'a Options,
     memory: &'a QueryMemory,
-    aggregate: BatchKernel<'a>,
-    aggregate_new: BatchKernel<'a>,
-    partition_rows: BatchKernel<'a>,
+    aggregate: TableKernel<'a>,
+    aggregate_new: TableKernel<'a>,
+    partition_rows: TableKernel<'a>,
     partition_groups: GroupKernel<'a>,
     merge: GroupKernel<'a>,
     output: GroupKernel<'a>,
@@ -107,17 +108,17 @@ impl<'a> Groups<'a> {
             query,
             options,
             memory,
-            aggregate: BatchKernel::new(&query.aggregate),
-            aggregate_new: BatchKernel::new(&query.aggregate_new),
-            partition_rows: BatchKernel::new(&query.partition_rows),
+            aggregate: TableKernel::new(&query.aggregate),
+            aggregate_new: TableKernel::new(&query.aggregate_new),
+            partition_rows: TableKernel::new(&query.partition_rows),
             partition_groups: GroupKernel::new(&query.partition_groups),
             merge: GroupKernel::new(&query.merge),
-            output: GroupKernel::new(&query.output.pipeline),
+            output: GroupKernel::new(&query.rows),
         }
     }
 
     fn layout(&self) -> &'a Layout {
-        &self.query.aggregate.layout
+        &self.query.merge.layout
     }
 
     /// Adds groups to a table, which must have room for them. Only those that belong to the part.
@@ -350,6 +351,7 @@ impl Window {
 /// The first phase of a thread.
 pub struct Worker<'a> {
     shared: &'a Groups<'a>,
+    batch: Batch<'a>,
     table: Table<'a>,
     partitions: Option<Partitions<'a>>,
     /// How many of the next rows go straight to the partitions.
@@ -359,18 +361,17 @@ pub struct Worker<'a> {
     patience: usize,
     /// How many rows are in the table's groups.
     rows: usize,
-    few_pass: bool,
     /// For passing rows from one loop to the next.
     hashes: Vec<u32>,
     numbers: Vec<u32>,
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(shared: &'a Groups<'a>) -> Result<Self> {
+    pub fn new(shared: &'a Groups<'a>, batch: Batch<'a>) -> Result<Self> {
         let table = shared.table(START_SLOTS)?;
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let buffer = || vec![0; BATCH + 8];
-        Ok(Worker { shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, few_pass: false, hashes: buffer(), numbers: buffer() })
+        Ok(Worker { shared, batch, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, hashes: buffer(), numbers: buffer() })
     }
 
     /// Makes room in the table, or decides not to use it for a while.
@@ -394,7 +395,13 @@ impl<'a> Worker<'a> {
 }
 
 impl Sink for Worker<'_> {
-    unsafe fn batch(&mut self, columns: &mut [ColumnBatch], rows: usize) -> Result<()> {
+    unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
+        let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
+        if left == 0 {
+            self.batch.end(0);
+            return Ok(());
+        }
+        let rows = left;
         while self.direct == 0 && !self.table.has_room(rows) {
             self.full()?;
         }
@@ -410,8 +417,8 @@ impl Sink for Worker<'_> {
             (kernel, table.state(Part::ALL))
         };
         (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
-        unsafe { kernel.run(columns, rows, self.few_pass, &raw mut state)? };
-        self.few_pass = few_pass(state.passed as usize, rows);
+        unsafe { self.batch.run(columns, kernel, &raw mut state)? };
+        self.batch.end(state.buffered as usize);
         if direct {
             self.direct = self.direct.saturating_sub(state.buffered as usize);
             self.window.rows += state.buffered as usize;
@@ -533,7 +540,7 @@ impl<'a> Merger<'a> {
     fn output(&mut self, start: usize, slots: usize) -> Result<()> {
         let mut state = self.writer.state(slots)?;
         match unsafe { self.shared.output.run(self.table.pointer(start), slots, &mut state) } {
-            Ok(()) => self.writer.add(&state),
+            Ok(()) => self.writer.add(&state)?,
             // Which groups are next to each other is up to chance, so each one has to fail on its own.
             Err(Error::Compiler(compiler::Error::OutOfRange)) if slots > 1 => {
                 (start..start + slots).try_for_each(|slot| self.output(slot, 1))?;

@@ -5,6 +5,7 @@ use compiler::{ColumnType, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE
 use std::ops::Range;
 
 const TYPES: [ColumnType; 2] = [ColumnType::Int32, ColumnType::Int64];
+const ALL_TYPES: [ColumnType; 3] = [ColumnType::Int32, ColumnType::Int64, ColumnType::Text];
 const GROUPS: usize = 9;
 const VALUES: usize = GROUPS * 8;
 
@@ -37,8 +38,10 @@ fn pack(values: &[u64], width: usize) -> Vec<u8> {
     bytes
 }
 
+/// The second number of a string can be anything, as long as it belongs to the first one.
 fn to_bytes(values: &[i64], ty: ColumnType) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes().into_iter().take(ty.width())).collect()
+    let bytes = |v: &i64| [v.to_le_bytes(), v.wrapping_mul(7).to_le_bytes()].concat();
+    values.iter().flat_map(|v| bytes(v).into_iter().take(ty.width())).collect()
 }
 
 fn range(bytes: &[u8]) -> Range<usize> {
@@ -49,8 +52,9 @@ fn range(bytes: &[u8]) -> Range<usize> {
 /// Runs a kernel as machine code, and in the interpreter to check what memory it accesses.
 fn run(decoder: Decoder, input: &[u8], extra: &mut [u8], tables: Option<Range<usize>>) -> Vec<u8> {
     let ty = match decoder {
-        Decoder::Dictionary { ty, .. } | Decoder::Delta { ty, .. } | Decoder::BigEndian { ty, .. } | Decoder::Expand { ty } => ty,
-        Decoder::Narrow => ColumnType::Int32,
+        Decoder::Dictionary { ty, .. } | Decoder::Delta { ty, .. } | Decoder::BigEndian { ty, .. } => ty,
+        Decoder::Expand { ty } | Decoder::Gather { ty } => ty,
+        Decoder::Narrow | Decoder::Codes { .. } => ColumnType::Int32,
     };
     // What comes after the input must not matter.
     let mut padded = vec![0xee; 1];
@@ -80,7 +84,7 @@ fn run(decoder: Decoder, input: &[u8], extra: &mut [u8], tables: Option<Range<us
 #[test]
 fn dictionary() {
     let mut random = Random(1);
-    for ty in TYPES {
+    for ty in ALL_TYPES {
         for width in 0..=MAX_CODE_WIDTH {
             // Codes can have more bits than they need.
             let needed = width.min(20);
@@ -93,6 +97,29 @@ fn dictionary() {
             let decoded = run(Decoder::Dictionary { ty, width }, &pack(&codes, width), &mut dictionary, None);
             assert_eq!(decoded, to_bytes(&expected, ty), "{ty:?}, {width} bits");
         }
+    }
+}
+
+#[test]
+fn codes() {
+    let mut random = Random(6);
+    for width in 0..=MAX_CODE_WIDTH {
+        let codes: Vec<u64> = (0..VALUES).map(|_| random.bits(width)).collect();
+        let decoded = run(Decoder::Codes { width }, &pack(&codes, width), &mut [], None);
+        let expected: Vec<i64> = codes.iter().map(|code| *code as i64).collect();
+        assert_eq!(decoded, to_bytes(&expected, ColumnType::Int32), "{width} bits");
+    }
+}
+
+#[test]
+fn gather() {
+    let mut random = Random(7);
+    for ty in ALL_TYPES {
+        let values: Vec<i64> = (0..100).map(|_| random.next() as i64).collect();
+        let positions: Vec<u32> = (0..VALUES).map(|_| (random.next() % 100) as u32).collect();
+        let expected: Vec<i64> = positions.iter().map(|at| values[*at as usize]).collect();
+        let mut positions: Vec<u8> = positions.iter().flat_map(|at| at.to_le_bytes()).collect();
+        assert_eq!(run(Decoder::Gather { ty }, &to_bytes(&values, ty), &mut positions, None), to_bytes(&expected, ty), "{ty:?}");
     }
 }
 
@@ -146,7 +173,7 @@ fn narrow() {
 #[test]
 fn expand() {
     let mut random = Random(3);
-    for ty in TYPES {
+    for ty in ALL_TYPES {
         // Covers every byte of the bitmap.
         for round in 0..256 {
             let mut valid: Vec<u8> = (0..GROUPS).map(|_| random.next() as u8).collect();
@@ -164,12 +191,16 @@ fn expand() {
 #[test]
 fn numbers_are_unique() {
     let mut all = vec![];
-    for ty in TYPES {
+    for ty in ALL_TYPES {
         all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Dictionary { ty, width }.number()));
+        all.push(Decoder::Expand { ty }.number());
+        all.push(Decoder::Gather { ty }.number());
+    }
+    for ty in TYPES {
         all.extend((0..=64).map(|width| Decoder::Delta { ty, width }.number()));
         all.extend((1..=MAX_DECIMAL_BYTES).map(|bytes| Decoder::BigEndian { ty, bytes }.number()));
-        all.push(Decoder::Expand { ty }.number());
     }
+    all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Codes { width }.number()));
     all.push(Decoder::Narrow.number());
     all.sort();
     assert!(all.windows(2).all(|w| w[0] < w[1]) && *all.last().unwrap() < Decoder::COUNT);

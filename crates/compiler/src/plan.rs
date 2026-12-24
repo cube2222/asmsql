@@ -1,12 +1,15 @@
 //! What a query computes, with resolved columns and known types.
 
+use crate::TextFunction;
 use std::{collections::BTreeSet, fmt};
 
-/// How the numbers of a column are stored. That's all that generated code knows about them.
+/// How the values of a column are stored. That's all that generated code knows about them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColumnType {
     Int32,
     Int64,
+    /// Two numbers with 64 bits, see [`Text`](crate::Text).
+    Text,
 }
 
 impl ColumnType {
@@ -15,25 +18,36 @@ impl ColumnType {
         match self {
             ColumnType::Int32 => 4,
             ColumnType::Int64 => 8,
+            ColumnType::Text => 16,
         }
     }
 
+    /// The smallest number, for each of the two if it's text.
     pub fn min(self) -> i64 {
         match self {
             ColumnType::Int32 => i32::MIN as i64,
-            ColumnType::Int64 => i64::MIN,
+            ColumnType::Int64 | ColumnType::Text => i64::MIN,
         }
     }
 
     pub fn max(self) -> i64 {
         match self {
             ColumnType::Int32 => i32::MAX as i64,
-            ColumnType::Int64 => i64::MAX,
+            ColumnType::Int64 | ColumnType::Text => i64::MAX,
+        }
+    }
+
+    /// The bits of a float that is infinite, if it's stored like this.
+    pub fn infinity(self) -> i64 {
+        match self {
+            ColumnType::Int32 => f32::INFINITY.to_bits() as i64,
+            ColumnType::Int64 => f64::INFINITY.to_bits() as i64,
+            ColumnType::Text => unreachable!("floats aren't text"),
         }
     }
 }
 
-/// What a value means. Each one is an integer to generated code.
+/// What a value means. Each one is an integer to generated code, or two of them if it's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     /// 1 for true, and 0 for false.
@@ -45,17 +59,29 @@ pub enum Type {
     /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
     /// in total. Results can have up to 38, but we only support those that fit in 64 bits.
     Decimal { digits: u8, scale: u8 },
-    /// The bits of a 64-bit float. Only in results so far, and no column has this type.
-    Float,
+    /// The bits of a float.
+    Float32,
+    Float64,
+    Text,
 }
 
 impl Type {
     pub fn stored(self) -> ColumnType {
         match self {
-            Type::Boolean | Type::Int32 | Type::Date => ColumnType::Int32,
+            Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Decimal { .. } | Type::Float => ColumnType::Int64,
+            Type::Int64 | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Text => ColumnType::Text,
         }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::Float32 | Type::Float64)
+    }
+
+    /// Whether the numbers of its values are also in the order of the values.
+    fn has_order(self) -> bool {
+        !self.is_float() && self != Type::Text
     }
 
     /// The numbers that it can have.
@@ -76,7 +102,7 @@ pub struct Column {
     pub name: String,
     pub ty: Type,
     pub nullable: bool,
-    /// All values are between these two.
+    /// All values are between these two. For floats, that's about their [order](float_order).
     pub min: i64,
     pub max: i64,
 }
@@ -84,9 +110,17 @@ pub struct Column {
 impl Column {
     /// A column that can have any value that fits.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Self {
-        Column { name: name.into(), ty, nullable, min: ty.stored().min(), max: ty.stored().max() }
+        let (min, max) = Column::widest(ty);
+        Column { name: name.into(), ty, nullable, min, max }
     }
 
+    /// What `min` and `max` are if nothing is known about the values.
+    pub fn widest(ty: Type) -> (i64, i64) {
+        let stored = ty.stored();
+        if ty.is_float() { (-stored.infinity(), stored.infinity() + 1) } else { (stored.min(), stored.max()) }
+    }
+
+    /// Also about the order of floats, unlike the bounds of an expression.
     pub fn bounds(&self) -> Bounds {
         let known = Exact::from(Bounds::new(self.min, self.max));
         // Dates can also be infinite.
@@ -142,8 +176,13 @@ pub struct Expr {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExprKind {
-    /// By its number in the input.
+    /// By its number in the input. If it's text, this stands for the first of its two numbers wherever it's not
+    /// just part of a [`TextFunction`].
     Column(usize),
+    /// The second number of a column with text.
+    Rest(Box<Expr>),
+    /// Of a column with text.
+    OfText { function: TextFunction, value: Box<Expr> },
     Constant(i64),
     /// Calculates with the numbers that stand for the values, so both sides of a sum have the same
     /// scale. Null if either side is. Fails if the type can't have the result.
@@ -181,7 +220,19 @@ impl Expr {
     }
 
     pub fn float_order(self) -> Expr {
-        Expr { ty: Type::Int64, kind: ExprKind::FloatOrder(Box::new(self)) }
+        let ty = if self.ty == Type::Float32 { Type::Int32 } else { Type::Int64 };
+        match self.kind {
+            ExprKind::Constant(bits) => Expr::constant(float_order(bits, ty.stored()), ty),
+            _ => Expr { ty, kind: ExprKind::FloatOrder(Box::new(self)) },
+        }
+    }
+
+    pub fn rest(self) -> Expr {
+        Expr { ty: Type::Int64, kind: ExprKind::Rest(Box::new(self)) }
+    }
+
+    pub fn of_text(function: TextFunction, value: Expr) -> Expr {
+        Expr { ty: function.ty(), kind: ExprKind::OfText { function, value: Box::new(value) } }
     }
 
     pub fn compare(op: Comparison, left: Expr, right: Expr) -> Expr {
@@ -219,7 +270,7 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
-            ExprKind::In { value, .. } => vec![value],
+            ExprKind::In { value, .. } | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
         }
     }
 
@@ -234,6 +285,8 @@ impl Expr {
             ExprKind::Or(left, right) => ExprKind::Or(change(left), change(right)),
             ExprKind::Cast(value) => ExprKind::Cast(change(value)),
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
+            ExprKind::Rest(value) => ExprKind::Rest(change(value)),
+            ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
             ExprKind::Not(value) => ExprKind::Not(change(value)),
             ExprKind::IsNull(value) => ExprKind::IsNull(change(value)),
@@ -241,16 +294,24 @@ impl Expr {
         Expr { ty: self.ty, kind }
     }
 
-    /// What's known about its values, given the columns of its input.
+    /// What's known about the numbers that stand for its values, given the columns of its input. For columns with
+    /// floats, `input` is about their order, so it only says something about [`ExprKind::FloatOrder`].
     pub fn bounds(&self, input: &dyn Fn(usize) -> Bounds) -> Bounds {
         let bounds: Vec<Bounds> = self.parts().iter().map(|part| part.bounds(input)).collect();
         let nullable = bounds.iter().any(|b| b.nullable);
         match &self.kind {
-            ExprKind::Column(number) => input(*number),
+            ExprKind::Column(number) if self.ty.has_order() => input(*number),
+            ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
+            ExprKind::Rest(_) => Bounds { nullable, ..Bounds::ANY },
+            ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.range(bounds[0], bounds[1]).within(self.ty.limits()) },
             ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
-            ExprKind::FloatOrder(_) => Bounds { nullable, ..Bounds::new(-INFINITY, INFINITY + 1) },
+            ExprKind::FloatOrder(value) => {
+                let (min, max) = Column::widest(value.ty);
+                let known = if let ExprKind::Column(number) = value.kind { input(number) } else { Bounds::ANY };
+                Bounds { nullable, ..Exact::from(known).within(Bounds::new(min, max)) }
+            }
             ExprKind::Compare { op, .. } => Bounds { nullable, ..op.bounds(bounds[0], bounds[1]) },
             ExprKind::In { list, .. } => {
                 let possible = list.iter().any(|value| bounds[0].contains(*value as i128));
@@ -313,17 +374,35 @@ impl Expr {
 
     /// The columns in it, each of them once.
     pub fn columns(&self) -> Vec<&Expr> {
-        let mut columns = if let ExprKind::Column(_) = self.kind { vec![self] } else { vec![] };
-        for column in self.parts().into_iter().flat_map(|part| part.columns()) {
-            if !columns.contains(&column) {
-                columns.push(column);
+        self.find(|expr| matches!(expr.kind, ExprKind::Column(_)))
+    }
+
+    /// What it needs from its input: columns, the rest of those with text, and functions of text. Each of them once.
+    pub fn inputs(&self) -> Vec<&Expr> {
+        self.find(|expr| matches!(expr.kind, ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. }))
+    }
+
+    /// The outermost parts of this kind, each of them once.
+    fn find(&self, is_wanted: fn(&Expr) -> bool) -> Vec<&Expr> {
+        if is_wanted(self) {
+            return vec![self];
+        }
+        let mut found = vec![];
+        for part in self.parts().into_iter().flat_map(|part| part.find(is_wanted)) {
+            if !found.contains(&part) {
+                found.push(part);
             }
         }
-        columns
+        found
     }
 
     pub fn column_numbers(&self) -> BTreeSet<usize> {
-        self.columns().into_iter().filter_map(|column| if let ExprKind::Column(number) = column.kind { Some(number) } else { None }).collect()
+        self.columns().into_iter().map(|column| column.column_number()).collect()
+    }
+
+    /// Of an expression that is a column. All text is.
+    pub fn column_number(&self) -> usize {
+        if let ExprKind::Column(number) = self.kind { number } else { unreachable!("{self:?} is not a column") }
     }
 
     /// The columns that make it null if they are.
@@ -350,14 +429,15 @@ impl Expr {
     }
 }
 
-/// The bits of a float that is infinite.
-pub const INFINITY: i64 = 0x7ff0 << 48;
-
-/// See [`ExprKind::FloatOrder`]. Takes the bits of a float.
-pub fn float_order(bits: i64) -> i64 {
-    let float = f64::from_bits(bits as u64);
-    let size = if float.is_nan() { INFINITY + 1 } else { float.abs().to_bits() as i64 };
-    if float < 0.0 { -size } else { size }
+/// See [`ExprKind::FloatOrder`]. Takes the bits of a float that's stored like this.
+pub fn float_order(bits: i64, ty: ColumnType) -> i64 {
+    // The first bit is the sign.
+    let (size, infinity) = (bits & ty.max(), ty.infinity());
+    match size {
+        _ if size > infinity => infinity + 1,
+        _ if bits < 0 => -size,
+        _ => size,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -542,7 +622,7 @@ impl Aggregate {
         match self {
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
-            Aggregate::Average(_) => Type::Float,
+            Aggregate::Average(_) => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) => value.ty,
         }
     }
@@ -557,7 +637,9 @@ impl fmt::Display for Type {
             Type::Int64 => write!(f, "BIGINT"),
             Type::Date => write!(f, "DATE"),
             Type::Decimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
-            Type::Float => write!(f, "DOUBLE"),
+            Type::Float32 => write!(f, "FLOAT"),
+            Type::Float64 => write!(f, "DOUBLE"),
+            Type::Text => write!(f, "VARCHAR"),
         }
     }
 }

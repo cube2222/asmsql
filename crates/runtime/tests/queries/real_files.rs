@@ -13,11 +13,13 @@ fn compare(files: &[&str], per_column: usize) {
     let schema = table.schema();
 
     let list: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
-    let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}]);\n", list.join(", "));
+    let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}], binary_as_string = true);\n", list.join(", "));
     // The numbers that we store for values.
     let number = |c: &Column| match c.ty {
         Type::Date => format!("{} - DATE '1970-01-01'", c.name),
         Type::Decimal { scale, .. } => format!("({} * 1{:0<2$})::BIGINT", c.name, "", scale as usize),
+        // So that no string looks like a number.
+        Type::Text => format!("'x' || hex({})", c.name),
         _ => c.name.clone(),
     };
     let numbers: Vec<String> = schema.columns.iter().map(number).collect();
@@ -28,8 +30,17 @@ fn compare(files: &[&str], per_column: usize) {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let values = sample.iter().map(|row| row[0][i].as_ref().map(Cell::number)).collect();
-            TestColumn { name: c.name, ty: c.ty, values, nullable: c.nullable }
+            let cells = sample.iter().map(|row| row[0][i].as_ref());
+            if c.ty != Type::Text {
+                return TestColumn::new(c.name, c.ty, cells.map(|cell| cell.map(Cell::number)).collect(), c.nullable);
+            }
+            let text = |cell: &Cell| {
+                let Cell::Text(hex) = cell else { panic!("{cell:?} is not text") };
+                let bytes = (1..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect();
+                String::from_utf8(bytes).unwrap()
+            };
+            let values = (0..sample.len()).map(|row| sample[row][0][i].is_some().then_some(row as i64)).collect();
+            TestColumn { texts: cells.map(|cell| cell.map_or(String::new(), text)).collect(), ..TestColumn::new(c.name, c.ty, values, c.nullable) }
         })
         .collect();
     let mut queries = queries(&columns, "t", per_column, 1);

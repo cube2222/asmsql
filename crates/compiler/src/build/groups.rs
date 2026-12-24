@@ -5,35 +5,30 @@ use crate::{Arithmetic, Bounds, Expr, Grouping, Input, Loop, Merge, Pipeline, Re
 
 pub fn build(query: &Query, ending: &Ending, table: &mut Table, hash_mask: u32) -> Result<Grouping> {
     let stored = Stored::grouped(query, table)?;
-    let output = output::of_groups(query, ending, table, &stored);
-    Ok(Builder { table, stored, hash_mask }.build(output))
+    let (rows, output) = output::of_groups(query, ending, table, &stored);
+    let mut over_rows = |steps: fn(&mut Builder) -> Steps| {
+        table.over_table(&stored.layout, |table| {
+            let input = Input::Buffer { filtered: table.is_filtered() };
+            let mut builder = Builder { table, stored: &stored, hash_mask };
+            vec![builder.hashes(), steps(&mut builder).build(input)]
+        })
+    };
+    let aggregate = over_rows(|builder| builder.aggregate(false));
+    let aggregate_new = over_rows(|builder| builder.aggregate(true));
+    let partition_rows = over_rows(|builder| builder.partition_rows());
+    let builder = Builder { table, stored: &stored, hash_mask };
+    let over_groups = |steps: Steps| Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
+    let (partition_groups, merge) = (over_groups(builder.partition_groups()), over_groups(builder.merge()));
+    Ok(Grouping { aggregate, aggregate_new, partition_rows, partition_groups, merge, rows, output })
 }
 
 struct Builder<'a, 'b> {
     table: &'a mut Table<'b>,
-    stored: Stored,
+    stored: &'a Stored,
     hash_mask: u32,
 }
 
 impl Builder<'_, '_> {
-    fn build(mut self, output: crate::Output) -> Grouping {
-        let rows = Input::Buffer { filtered: !self.table.filter.is_empty() };
-        let aggregate = self.aggregate(false);
-        let aggregate_new = self.aggregate(true);
-        let partition_rows = self.partition_rows();
-        let (hashes, partition_groups, merge) = (self.hashes(), self.partition_groups(), self.merge());
-        let pipeline = |loops| Pipeline { columns: self.table.columns.clone(), layout: self.stored.layout.clone(), loops };
-        let over_rows = |steps: Steps| pipeline(vec![hashes.clone(), steps.build(rows)]);
-        let over_groups = |steps: Steps| pipeline(vec![steps.build(Input::Groups)]);
-        Grouping {
-            aggregate: over_rows(aggregate),
-            aggregate_new: over_rows(aggregate_new),
-            partition_rows: over_rows(partition_rows),
-            partition_groups: over_groups(partition_groups),
-            merge: over_groups(merge),
-            output,
-        }
-    }
 
     /// The loop that filters the table and calculates hashes.
     fn hashes(&mut self) -> Loop {

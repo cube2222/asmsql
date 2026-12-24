@@ -42,7 +42,7 @@ fn columns(rows: usize, random: &mut Random) -> Vec<TestColumn> {
             };
             let values: Vec<i64> = (0..rows).map(&mut value).collect();
             let values = values.into_iter().map(|value| (random.below(100) >= nulls).then_some(value)).collect();
-            columns.push(TestColumn { name: format!("{name}{}", if nulls > 0 { "_n" } else { "" }), ty, values, nullable: nulls > 0 });
+            columns.push(TestColumn::new(format!("{name}{}", if nulls > 0 { "_n" } else { "" }), ty, values, nulls > 0));
         }
     }
     columns
@@ -532,7 +532,7 @@ impl Expressions<'_> {
             3 => Sql::of("min({})", &[&value], value.ty),
             4 => Sql::of("max({})", &[&value], value.ty),
             5 => {
-                let average = Sql::of("avg({})", &[&number], Type::Float);
+                let average = Sql::of("avg({})", &[&number], Type::Float64);
                 number.exact.as_ref().map_or(average.clone(), |exact| Sql { duckdb: format!("avg({exact})"), ..average })
             }
             _ => {
@@ -549,11 +549,11 @@ impl Expressions<'_> {
         if self.chance(25) {
             let small = |column: &&Sql| ["i_tiny", "i_small", "b_small"].iter().any(|name| column.ours.starts_with(name));
             let small: Vec<Sql> = self.columns.iter().filter(small).cloned().collect();
-            return Sql::of("avg({})", &[self.random.pick(&small)], Type::Float);
+            return Sql::of("avg({})", &[self.random.pick(&small)], Type::Float64);
         }
         loop {
             let aggregate = self.aggregate();
-            if aggregate.ty != Type::Float {
+            if aggregate.ty != Type::Float64 {
                 return aggregate;
             }
         }
@@ -600,7 +600,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     let mut outputs: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();
     // DuckDB doesn't recognize a key with `AND` or `OR` if it's part of a larger one.
     let is_merged = |sql: &Sql| sql.ty == Type::Boolean && (sql.duckdb.contains(" AND ") || sql.duckdb.contains(" OR "));
-    let is_usable = |sql: &&Sql| sql.ty != Type::Float && !is_merged(sql);
+    let is_usable = |sql: &&Sql| sql.ty != Type::Float64 && !is_merged(sql);
     if !outputs.iter().any(|output| is_usable(&output)) {
         outputs.push(Sql::new("count(*)", Type::Int64));
     }

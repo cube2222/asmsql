@@ -4,14 +4,16 @@
 use crate::{Bounds, Comparison, Condition, Expr, ExprKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The conditions that all have to be true. Simple ones that can't fail, whatever the data is, come first, so
-/// that they protect the others.
-pub fn conjuncts(predicate: &Expr, input: &dyn Fn(usize) -> Bounds) -> Vec<Expr> {
-    let mut all = predicate.conjuncts();
-    all.sort_by_key(|expr| expr.is_fallible());
-    // This can split them further, but the order must not depend on statistics.
-    let simplified = all.iter().flat_map(|expr| expr.simplified(input).conjuncts().into_iter().cloned().collect::<Vec<_>>());
-    simplified.filter(|expr| expr.kind != ExprKind::Constant(1)).collect()
+/// The conditions that all have to be true, first the simple ones that can't fail, whatever the data is, and then the
+/// others, which are protected by these.
+pub fn conjuncts(predicate: &Expr, input: &dyn Fn(usize) -> Bounds) -> [Vec<Expr>; 2] {
+    let (others, safe): (Vec<&Expr>, Vec<&Expr>) = predicate.conjuncts().into_iter().partition(|expr| expr.is_fallible());
+    // This can split them further, but which ones come first must not depend on statistics.
+    let simplified = |all: Vec<&Expr>| -> Vec<Expr> {
+        let all = all.into_iter().flat_map(|expr| expr.simplified(input).conjuncts().into_iter().cloned().collect::<Vec<_>>());
+        all.filter(|expr| expr.kind != ExprKind::Constant(1)).collect()
+    };
+    [simplified(safe), simplified(others)]
 }
 
 /// Conditions of a form that the scan can use. Not from anything after a part that can fail, because then it
@@ -61,11 +63,11 @@ fn comparison(expr: &Expr) -> Option<Condition> {
     }
 }
 
-/// The column whose numbers these are.
-fn column(expr: &Expr) -> Option<usize> {
+/// The column whose numbers these are, or the order of its floats.
+pub fn column(expr: &Expr) -> Option<usize> {
     match &expr.kind {
         ExprKind::Column(number) => Some(*number),
-        ExprKind::Cast(value) => column(value),
+        ExprKind::Cast(value) | ExprKind::FloatOrder(value) => column(value),
         _ => None,
     }
 }

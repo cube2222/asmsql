@@ -14,6 +14,7 @@ mod pipeline;
 mod plan;
 mod snappy;
 mod sort;
+mod text;
 
 pub use build::MOST_WORDS_TO_MOVE;
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
@@ -21,14 +22,15 @@ pub use front_end::parse;
 pub use generate::{ColumnBatch, DONE, GroupState, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, constants};
 pub use interpret::{Results, Rows};
 pub use pipeline::{
-    Check, Code, Field, FieldType, FirstKey, Grouping, Input, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, Packed, Pipeline,
-    PipelineColumn, Pipelines, Step, Totals, Value,
+    Check, Code, Field, FieldType, FirstKey, Grouping, Input, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
+    PipelineColumn, Pipelines, Select, Step, Totals, Value,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn, float_order,
 };
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{SortFn, SortState, Sorter, logarithm};
+pub use text::{SHORT_TEXT, TEXT_SLACK, Text, TextFn, TextFunction};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

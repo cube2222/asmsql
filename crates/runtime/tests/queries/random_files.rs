@@ -10,7 +10,7 @@ use crate::{
     common::*,
     parquet_writer::{RandomFile, write},
 };
-use runtime::{BoxFuture, End, Engine, Options, ParquetTable, Storage, Type, Value};
+use runtime::{BoxFuture, End, Engine, Options, ParquetTable, Storage, Type};
 use std::{
     io,
     ops::Range,
@@ -47,7 +47,7 @@ impl RandomTable {
         let rows = random.below(most + 1);
         // With a number for each row, results show which one is wrong.
         let numbers = (0..rows as i64).map(Some).collect();
-        let mut columns = vec![TestColumn { name: "id".into(), ty: Type::Int64, values: numbers, nullable: false }];
+        let mut columns = vec![TestColumn::new("id", Type::Int64, numbers, false)];
         columns.extend((0..1 + random.below(4)).map(|i| random_column(i, rows, &mut random)));
 
         let exotic = random.below(4) == 0;
@@ -114,7 +114,7 @@ fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn 
     }
     // Queries leave out sums that could overflow where they can't be compared.
     let kind = if most_bits > 40 || has_limits { "random" } else { "small" };
-    TestColumn { name: format!("{kind}{number}"), ty, values, nullable }
+    TestColumn::new(format!("{kind}{number}"), ty, values, nullable)
 }
 
 /// A file that isn't mapped. What comes after the bytes that were asked for is garbage.
@@ -154,7 +154,7 @@ fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
 
 /// Every row with all its values. Without aggregates, no value can be hidden by another one.
 fn all_rows(columns: &[TestColumn], rows: usize) -> Vec<Row> {
-    let cell = |c: &TestColumn, row: usize| c.values[row].map(|v| Cell::new(Value::new(v, c.ty)));
+    let cell = |c: &TestColumn, row: usize| c.value(row).map(Cell::new);
     (0..rows).map(|row| columns.iter().map(|c| cell(c, row)).collect()).collect()
 }
 

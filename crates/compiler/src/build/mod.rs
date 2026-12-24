@@ -8,7 +8,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Condition, Error, Expr, Kind, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, Value};
+use crate::{Aggregate, Bounds, ColumnType, Condition, Error, Expr, ExprKind, Input, Kind, Layout, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, Type, Value};
 pub use output::MOST_WORDS_TO_MOVE;
 use std::collections::BTreeSet;
 use steps::Steps;
@@ -35,6 +35,9 @@ impl Pipelines {
             return Err(Error::Unsupported(format!("sorting by more than {MOST_SORT_KEYS} keys")));
         }
         let ending = Ending { sort, offset, limit, outputs };
+        if !sort.is_empty() && sort.iter().map(|key| &key.expr).chain(outputs).any(|expr| expr.ty == Type::Text) {
+            return Err(Error::Unsupported("sorting rows with text".into()));
+        }
         // Of the groups, if there are any, or else of the table.
         let (last_filter, input) = below_filter(input);
         let (query, filter, input) = match input {
@@ -57,12 +60,11 @@ impl Pipelines {
             return Err(Error::Unsupported(format!("results with rows of more than {LARGEST_ROW} numbers")));
         }
         let enough = match &kind {
-            Kind::Rows(output) if table.filter.is_empty() && output.order.is_none() && !output.pipeline.can_fail() => {
-                limit.map(|limit| limit.saturating_add(offset))
-            }
+            Kind::Rows(_) if table.filter.is_empty() && output.order.is_none() && !output.can_fail => limit.map(|limit| limit.saturating_add(offset)),
             _ => None,
         };
-        Ok(Pipelines { conditions: table.conditions, is_filtered: !table.filter.is_empty(), enough, columns: table.columns, kind })
+        let is_filtered = !table.filter.is_empty();
+        Ok(Pipelines { columns: table.columns, conditions: table.conditions, is_filtered, filters: table.filters, enough, kind })
     }
 }
 
@@ -95,6 +97,12 @@ fn columns<'a>(exprs: impl IntoIterator<Item = &'a Expr>, bounds: &dyn Fn(usize)
     exprs.into_iter().flat_map(|expr| expr.simplified(bounds).column_numbers()).collect()
 }
 
+/// The numbers of a value in the result.
+fn numbers(output: &Expr, bounds: &dyn Fn(usize) -> Bounds) -> Vec<Expr> {
+    let first = output.simplified(bounds);
+    if output.ty == Type::Text { vec![first.clone(), first.rest()] } else { vec![first] }
+}
+
 impl Query<'_> {
     /// Whether a group can have no values at all.
     fn can_be_empty(&self, expr: &Expr, table: &Table) -> bool {
@@ -112,44 +120,103 @@ struct Table<'a> {
     bounds: Vec<Bounds>,
     /// The ones that were needed so far.
     columns: Vec<PipelineColumn>,
+    /// See [`Pipelines::filters`].
+    filters: Vec<Pipeline>,
+    /// Whether the loops that are made now only get the rows that are left after these.
+    after_filters: bool,
 }
 
 impl Table<'_> {
     fn new<'a>(schema: &'a Schema, filter: Option<&Expr>) -> Table<'a> {
         let before = |number: usize| schema.columns[number].bounds();
-        let filter = filter.map_or(vec![], |filter| filter::conjuncts(filter, &before));
+        let [safe, others] = filter.map_or_else(Default::default, |filter| filter::conjuncts(filter, &before));
+        let filter = [&safe[..], &others].concat();
         let conditions = filter::conditions(&filter, &before);
         let bounds = filter::narrow(&filter, schema.columns.iter().map(|column| column.bounds()).collect());
-        Table { schema, filter, conditions, bounds, columns: vec![] }
+        let mut table = Table { schema, filter, conditions, bounds, columns: vec![], filters: vec![], after_filters: false };
+        table.make_filters(safe, others);
+        table
+    }
+
+    /// Makes one pipeline for all conditions on numbers, one for each that needs a function of text, and a last one for
+    /// those that can fail, which are still protected by the others.
+    fn make_filters(&mut self, safe: Vec<Expr>, others: Vec<Expr>) {
+        let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. }));
+        let (texts, numbers): (Vec<Expr>, Vec<Expr>) = safe.into_iter().partition(is_text);
+        let mut done: Vec<Expr> = vec![];
+        for predicates in [numbers].into_iter().chain(texts.into_iter().map(|expr| vec![expr])).chain([others]) {
+            if predicates.is_empty() {
+                continue;
+            }
+            let mut steps = Steps::default();
+            let known = filter::narrow(&done, self.schema.columns.iter().map(|column| column.bounds()).collect());
+            for predicate in &predicates {
+                steps.keep(predicate, &mut |steps, input| self.input(steps, input, input.bounds(&|number| known[number])));
+            }
+            self.add_filter(steps);
+            done.extend(predicates);
+        }
+    }
+
+    /// Adds a filter with these steps.
+    fn add_filter(&mut self, mut steps: Steps) {
+        steps.push(Step::Buffer { hash: None });
+        self.filters.push(Pipeline { columns: self.columns.clone(), loops: vec![steps.build(Input::Batch)], ..Pipeline::default() });
+    }
+
+    /// Whether loops have to skip rows that don't pass the filter.
+    fn is_filtered(&self) -> bool {
+        !self.filter.is_empty() && !self.after_filters
+    }
+
+    /// Makes the loops for both versions of a pipeline.
+    fn over_table(&mut self, layout: &Layout, mut loops: impl FnMut(&mut Self) -> Vec<Loop>) -> OverTable {
+        let mut pipeline = |after_filters| {
+            self.after_filters = after_filters;
+            let loops = loops(self);
+            Pipeline { columns: self.columns.clone(), layout: layout.clone(), loops }
+        };
+        let (left, all) = (pipeline(true), pipeline(false));
+        OverTable { all, left }
     }
 
     /// Adds the steps for an expression over the table's columns, in rows that pass the filter.
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
         let expr = expr.simplified(&|number| self.bounds[number]);
-        steps.expression(&expr, &mut |steps, number| self.passing_column(steps, number))
+        steps.expression(&expr, &mut |steps, input| self.passing_input(steps, input))
     }
 
-    /// Adds the step for a column in rows that pass the filter.
-    fn passing_column(&mut self, steps: &mut Steps, number: usize) -> Value {
-        self.column(steps, number, self.bounds[number])
+    /// Adds the step for a column, or a function of one, in rows that pass the filter.
+    fn passing_input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
+        self.input(steps, input, self.bounds(input))
     }
 
-    fn column(&mut self, steps: &mut Steps, number: usize, bounds: Bounds) -> Value {
-        let column = self.columns.iter().position(|c| c.number == number).unwrap_or_else(|| {
+    fn input(&mut self, steps: &mut Steps, input: &Expr, bounds: Bounds) -> Value {
+        let (column, function, rest) = match &input.kind {
+            ExprKind::Rest(text) => (text, None, true),
+            ExprKind::OfText { function, value } => (value, Some(function), false),
+            _ => (&Box::new(input.clone()), None, false),
+        };
+        let number = column.column_number();
+        let column = self.columns.iter().position(|c| c.number == number && c.function.as_ref() == function).unwrap_or_else(|| {
             let column = &self.schema.columns[number];
-            self.columns.push(PipelineColumn { number, ty: column.ty.stored(), nullable: column.nullable });
+            let ty = function.map_or(column.ty.stored(), |function| function.stored());
+            self.columns.push(PipelineColumn { number, function: function.cloned(), ty, nullable: column.nullable });
             self.columns.len() - 1
         });
-        steps.add_bounded(bounds, |out| Step::Column { out, column })
+        steps.add_bounded(bounds, |out| Step::Column { out, column, rest })
     }
 
+    /// Adds the steps that skip rows.
     fn filter(&mut self, steps: &mut Steps) {
+        if self.after_filters {
+            return;
+        }
+        let schema = self.schema;
         for predicate in self.filter.clone() {
-            steps.keep(&predicate, &mut |steps, number| self.column(steps, number, self.schema.columns[number].bounds()));
+            steps.keep(&predicate, &mut |steps, input| self.input(steps, input, input.bounds(&|number| schema.columns[number].bounds())));
         }
-        for (number, bounds) in self.bounds.iter().enumerate() {
-            steps.assume(&Expr::column(number, self.schema.columns[number].ty), *bounds);
-        }
+        steps.assume(&|number| self.bounds[number]);
     }
 
     fn bounds(&self, expr: &Expr) -> Bounds {

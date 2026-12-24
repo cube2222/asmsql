@@ -6,13 +6,17 @@
 
 use crate::{
     Error, Options, Result,
+    batch::{Batch, Columns, TableKernel},
     limit::{QueryMemory, Reservation},
     result::Rows,
     schedule::{Cancel, Stop},
-    sink::{BATCH, BatchKernel, NO_STATE, Sink, few_pass},
+    sink::{BATCH, NO_STATE, Sink},
     sort,
+    text::Texts,
 };
-use compiler::{ColumnBatch, GroupState, Order, Output};
+#[cfg(test)]
+use compiler::ColumnBatch;
+use compiler::{GroupState, Order, Output, Text, Type};
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
@@ -46,7 +50,7 @@ impl<'a> Results<'a> {
             needed: query.limit.map_or(usize::MAX, |limit| limit.saturating_add(query.offset)),
             made: AtomicUsize::new(0),
             largest: AtomicU64::new(0),
-            can_stop: any_rows || !query.pipeline.can_fail(),
+            can_stop: any_rows || !query.can_fail,
             failed: Mutex::new(None),
         }
     }
@@ -118,6 +122,9 @@ pub struct Writer<'a> {
     in_piece: usize,
     /// The largest row that's still good enough.
     bound: Vec<u64>,
+    /// The strings in the rows, and where they are in a row.
+    texts: Texts<'a>,
+    texts_at: Vec<usize>,
 }
 
 impl<'a> Writer<'a> {
@@ -129,23 +136,30 @@ impl<'a> Writer<'a> {
             chunks: vec![],
             in_piece: 0,
             bound: vec![u64::MAX; order.map_or(0, |order| order.key_bits.div_ceil(64))],
+            texts: Texts::new(shared.memory),
+            texts_at: shared.query.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value).collect(),
         }
     }
 
     /// For code that makes at most this many rows.
     pub fn state(&mut self, rows: usize) -> Result<GroupState> {
         self.make_room(rows)?;
+        let output = self.chunks.last_mut().unwrap().numbers.spare_capacity_mut().as_mut_ptr().cast();
+        Ok(GroupState { output, bound: self.bound(), ..NO_STATE })
+    }
+
+    /// The largest row that's still good enough. The pointer is valid until the next rows are added.
+    fn bound(&mut self) -> *const u64 {
         let best = self.shared.stop.bound();
         if self.bound.first().is_some_and(|word| best < *word) {
             self.bound.fill(u64::MAX);
             self.bound[0] = best;
         }
-        let output = self.chunks.last_mut().unwrap().numbers.spare_capacity_mut().as_mut_ptr().cast();
-        Ok(GroupState { output, bound: self.bound.as_ptr(), ..NO_STATE })
+        self.bound.as_ptr()
     }
 
-    /// Adds the rows that were written with this state.
-    pub fn add(&mut self, state: &GroupState) {
+    /// Adds the rows that were written with this state. Copies their strings, so they aren't needed anymore afterwards.
+    pub fn add(&mut self, state: &GroupState) -> Result<()> {
         let numbers = &mut self.chunks.last_mut().unwrap().numbers;
         let new = unsafe { state.output.offset_from(numbers.as_ptr()) as usize } - numbers.len();
         unsafe { numbers.set_len(numbers.len() + new) };
@@ -156,6 +170,9 @@ impl<'a> Writer<'a> {
             let before = made.fetch_add(new, Relaxed);
             let kept = new.min(needed.saturating_sub(before));
             numbers.truncate(numbers.len() - (new - kept) * self.width);
+            for row in numbers.rchunks_exact_mut(self.width).take(kept) {
+                keep_texts(row, &self.texts_at, &mut self.texts)?;
+            }
             if before + new >= *needed {
                 self.enough();
             }
@@ -166,7 +183,12 @@ impl<'a> Writer<'a> {
             if numbers.len() / self.width >= self.shared.needed.saturating_mul(2) {
                 self.tighten(order);
             }
+        } else if self.shared.query.order.is_none() {
+            for row in numbers.rchunks_exact_mut(self.width).take(new / self.width) {
+                keep_texts(row, &self.texts_at, &mut self.texts)?;
+            }
         }
+        Ok(())
     }
 
     /// The next rows are from somewhere else.
@@ -228,33 +250,52 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Replaces the strings of a row by copies that stay.
+fn keep_texts(row: &mut [i64], texts_at: &[usize], texts: &mut Texts) -> Result<()> {
+    for &at in texts_at {
+        let text = unsafe { texts.keep(Text { first: row[at] as u64, rest: row[at + 1] as u64 })? };
+        row[at + 1] = text.rest as i64;
+    }
+    Ok(())
+}
+
 /// The end of a scan for a query about rows.
 pub struct Worker<'a> {
-    kernel: &'a BatchKernel<'a>,
-    few_pass: bool,
+    kernel: &'a TableKernel<'a>,
+    batch: Batch<'a>,
     writer: Writer<'a>,
     /// Row numbers, passed from one loop to the next.
     numbers: Vec<u32>,
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(shared: &'a Results<'a>, kernel: &'a BatchKernel<'a>) -> Self {
-        Worker { kernel, few_pass: false, writer: Writer::new(shared), numbers: vec![0; BATCH + 8] }
+    pub fn new(shared: &'a Results<'a>, kernel: &'a TableKernel<'a>, batch: Batch<'a>) -> Self {
+        Worker { kernel, batch, writer: Writer::new(shared), numbers: vec![0; BATCH + 8] }
     }
 }
 
 impl Sink for Worker<'_> {
-    unsafe fn batch(&mut self, columns: &mut [ColumnBatch], rows: usize) -> Result<()> {
-        // If nothing is filtered, generated code doesn't count the rows.
-        let mut state = GroupState { rows: self.numbers.as_mut_ptr(), passed: rows as u64, ..self.writer.state(rows)? };
-        match unsafe { self.kernel.run(columns, rows, self.few_pass, &raw mut state) } {
-            Ok(()) => {
-                self.few_pass = few_pass(state.passed as usize, rows);
-                self.writer.add(&state);
+    unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
+        let mut needed = 0;
+        let mut run = || -> Result<()> {
+            let state = GroupState { bound: self.writer.bound(), ..NO_STATE };
+            let left = unsafe { self.batch.start(columns, rows, &state)? };
+            needed = left;
+            if left == 0 {
+                return Ok(());
             }
-            Err(error) => self.writer.leave_out(error)?,
+            // If nothing is filtered, generated code doesn't count the rows.
+            let mut state = GroupState { rows: self.numbers.as_mut_ptr(), buffered: left as u64, ..self.writer.state(left)? };
+            unsafe { self.batch.run(columns, self.kernel, &raw mut state)? };
+            needed = state.buffered as usize;
+            self.writer.add(&state)
+        };
+        let result = run();
+        self.batch.end(needed);
+        match result {
+            Err(error @ Error::Compiler(_)) => self.writer.leave_out(error),
+            result => result,
         }
-        Ok(())
     }
 
     fn end_morsel(&mut self) {
@@ -275,12 +316,14 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
         return Err(error);
     }
     let Output { order, columns, width, offset, .. } = shared.query;
-    let chunks: Vec<Chunk> = writers.into_iter().flat_map(|writer| writer.chunks).collect();
+    let (chunks, texts): (Vec<Vec<Chunk>>, Vec<Vec<Vec<u8>>>) = writers.into_iter().map(|writer| (writer.chunks, writer.texts.into_chunks())).unzip();
+    let chunks: Vec<Chunk> = chunks.into_iter().flatten().collect();
     let parts = match order {
         Some(order) => sort::sort(shared, order, &options.sort, chunks, options.threads, cancel)?,
         None => skip(chunks.into_iter().map(|chunk| chunk.numbers).collect(), offset.saturating_mul(*width)),
     };
-    Ok(Rows::new(columns.clone(), *width, parts))
+    // They must not move, because the rows have their addresses.
+    Ok(Rows::new(columns.clone(), *width, parts, texts.into_iter().flatten().collect()))
 }
 
 /// Removes this many numbers.
@@ -301,35 +344,35 @@ fn skip(mut parts: Vec<Vec<i64>>, mut numbers: usize) -> Vec<Vec<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compiler::{Bounds, ColumnType, Input, Loop, OutputColumn, Pipeline, PipelineColumn, Step, Type, Value};
+    use crate::batch::{Filtering, Filters};
+    use compiler::{Column, Kind, Pipelines, Schema};
 
-    /// `SELECT x * 2^32 FROM t LIMIT ... OFFSET ...`, which fails for values that are too large.
-    fn query(limit: Option<usize>, offset: usize) -> Output {
-        let (column, zero, product) = (Value(0), Value(1), Value(2));
-        let steps = vec![
-            Step::Column { out: column, column: 0 },
-            Step::Constant { out: zero, value: 0, ty: ColumnType::Int64 },
-            Step::Whole { out: product, low: zero, high: column },
-            Step::Output { cells: vec![product] },
-        ];
-        let loops = vec![Loop { input: Input::Buffer { filtered: false }, steps, bounds: vec![Bounds::ANY; 3] }];
-        let columns = vec![PipelineColumn { number: 0, ty: ColumnType::Int64, nullable: false }];
-        let pipeline = Pipeline { columns, loops, ..Pipeline::default() };
-        let columns = vec![OutputColumn { ty: Type::Int64, value: 0, present: None }];
-        Output { pipeline, order: None, offset, limit, columns, width: 1 }
+    /// A batch where all values are the same.
+    struct Repeated([i64; 8]);
+
+    impl Columns for Repeated {
+        fn all(&mut self, _: usize) -> ColumnBatch {
+            ColumnBatch { values: self.0.as_ptr().cast(), valid: std::ptr::null() }
+        }
+
+        fn some(&mut self, _: usize, _: &[u32]) -> Option<ColumnBatch> {
+            None
+        }
     }
 
-    /// Runs the query over batches with 8 rows each, and returns how many rows there are.
-    fn run(query: &Output, batches: &[i64]) -> Result<usize> {
+    /// Runs a query that fails for large values over batches with 8 rows each, and returns how many rows there are.
+    fn run(end: &str, batches: &[i64]) -> Result<usize> {
+        let schema = Schema { rows: 1000, columns: vec![Column::new("x", Type::Int64, false)], unsupported: vec![] };
+        let query = compiler::parse(&format!("SELECT x * 4294967296 FROM t {end}"), |_| Ok::<_, Error>(schema))?;
+        let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
+        let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
         let stop = Stop::new(&cancel);
-        let shared = Results::new(query, &memory, &stop, true);
-        let kernel = BatchKernel::new(&query.pipeline);
-        let mut worker = Worker::new(&shared, &kernel);
+        let shared = Results::new(&select.output, &memory, &stop, true);
+        let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(&pipelines, [&select.rows], Filtering::Adaptive));
+        let mut worker = Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.columns));
         for value in batches {
-            let values = [*value; 8];
-            let mut columns = [ColumnBatch { values: values.as_ptr().cast(), valid: std::ptr::null() }];
-            unsafe { worker.batch(&mut columns, values.len())? };
+            unsafe { worker.batch(&mut Repeated([*value; 8]), 8)? };
         }
         finish(&shared, vec![worker], &Options::default(), &cancel).map(|rows| rows.len())
     }
@@ -337,15 +380,15 @@ mod tests {
     #[test]
     fn errors_only_count_if_rows_are_missing() {
         const BAD: i64 = 1 << 40;
-        assert!(run(&query(None, 0), &[1, 2, BAD]).is_err());
-        assert!(run(&query(None, 5), &[1, 2, BAD]).is_err());
+        assert!(run("", &[1, 2, BAD]).is_err());
+        assert!(run("OFFSET 5", &[1, 2, BAD]).is_err());
         // There are 16 rows without an error.
         for batches in [[1, 2, BAD], [BAD, 1, 2], [1, BAD, 2]] {
-            assert_eq!(run(&query(Some(16), 0), &batches).unwrap(), 16);
-            assert_eq!(run(&query(Some(6), 10), &batches).unwrap(), 6);
-            assert!(run(&query(Some(17), 0), &batches).is_err());
-            assert!(run(&query(Some(6), 11), &batches).is_err());
+            assert_eq!(run("LIMIT 16", &batches).unwrap(), 16);
+            assert_eq!(run("LIMIT 6 OFFSET 10", &batches).unwrap(), 6);
+            assert!(run("LIMIT 17", &batches).is_err());
+            assert!(run("LIMIT 6 OFFSET 11", &batches).is_err());
         }
-        assert_eq!(run(&query(Some(17), 0), &[1, 2]).unwrap(), 16);
+        assert_eq!(run("LIMIT 17", &[1, 2]).unwrap(), 16);
     }
 }

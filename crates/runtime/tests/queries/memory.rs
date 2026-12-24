@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub fn table(columns: &[TestColumn]) -> MemoryTable {
     let columns = columns.iter().map(|c| {
-        let column = if c.nullable {
+        let column = if c.ty == Type::Text {
+            MemoryColumn::text(&(0..c.values.len()).map(|row| c.values[row].map(|number| &c.texts[number as usize])).collect::<Vec<_>>())
+        } else if c.nullable {
             MemoryColumn::nullable(c.ty, &c.values)
         } else {
             MemoryColumn::typed(c.ty, &c.values.iter().copied().flatten().collect::<Vec<_>>())
@@ -151,9 +153,10 @@ fn large_sorts() {
         engine
     });
     let check = |sql: String, expected: &[Vec<i64>]| {
-        let number = |value| if let Some(runtime::Value::Integer(value)) = value { value } else { panic!("{sql}") };
+        let number = |value: Option<runtime::Value>| if let Some(runtime::Value::Integer(value)) = value { value } else { panic!("{sql}") };
         for engine in &engines {
-            let rows: Vec<Vec<i64>> = engine.query(&sql).unwrap().rows.iter().map(|row| row.map(number).collect()).collect();
+            let result = engine.query(&sql).unwrap();
+            let rows: Vec<Vec<i64>> = result.rows.iter().map(|row| row.map(number).collect()).collect();
             assert!(rows == expected, "{sql}");
         }
     };
@@ -293,7 +296,7 @@ fn types_and_orders() {
     let random = &mut Random(3);
     let mut column = |ty, values: &[i64]| {
         let values = (0..100).map(|_| (random.below(8) > 0).then(|| *random.pick(values))).collect();
-        TestColumn { name: format!("c{}", ty_name(ty)), ty, values, nullable: true }
+        TestColumn::new(format!("c{}", ty_name(ty)), ty, values, true)
     };
     let floats = [0.0, -0.0, 1.5, 1e300, 1e-300, -1e-300, -2.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MIN_POSITIVE / 2.0];
     let columns = [
@@ -302,16 +305,14 @@ fn types_and_orders() {
         column(Type::Date, &[-700_000, -1, 0, 1, 20_000]),
         column(Type::Decimal { digits: 9, scale: 3 }, &[-999_999_999, -1, 0, 5000, 999_999_999]),
         column(Type::Decimal { digits: 18, scale: 0 }, &[-999_999_999_999_999_999, 7, 999_999_999_999_999_999]),
-        column(Type::Float, &floats.map(|float: f64| float.to_bits() as i64)),
+        column(Type::Float64, &floats.map(|float: f64| float.to_bits() as i64)),
     ];
     let queries = [row_queries(&columns, "t", 300, 5), row_queries(&columns[..columns.len() - 1], "t", 300, 6)].concat();
-    // Both kinds of zero are the same to sort by, and so are both kinds of NaN.
     let directory = Directory::new("types-and-orders-test");
-    let mut expected = expected_in_order(&create_table(&columns, &directory.0), &queries);
+    let expected = expected_in_order(&create_table(&columns, &directory.0), &queries);
     let mut engine = engine();
     engine.add("t", table(&columns));
-    for (query, expected) in queries.iter().zip(&mut expected) {
-        query.same_floats(expected.as_mut().unwrap());
+    for (query, expected) in queries.iter().zip(&expected) {
         check_rows("types", query, engine.query(&query.sql), expected);
     }
 }
@@ -323,7 +324,7 @@ fn ty_name(ty: Type) -> String {
 /// Runs queries over a small table with columns of all types.
 #[test]
 fn types_and_outputs() {
-    let column = |name: &str, ty, values: &[Option<i64>]| TestColumn { name: name.into(), ty, values: values.to_vec(), nullable: true };
+    let column = |name: &str, ty, values: &[Option<i64>]| TestColumn::new(name, ty, values.to_vec(), true);
     let columns = [
         column("i", Type::Int32, &[Some(1), Some(2), None, Some(1)]),
         column("d", Type::Date, &[Some(15_887), Some(-1), None, Some(15_887)]),

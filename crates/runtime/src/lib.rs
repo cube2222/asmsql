@@ -1,5 +1,6 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
+mod batch;
 mod groups;
 mod kernels;
 mod limit;
@@ -14,8 +15,10 @@ mod sink;
 mod snappy;
 mod sort;
 mod storage;
+mod text;
 mod totals;
 
+pub use batch::Filtering;
 pub use compiler::{Column, ColumnType, Schema, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use kernels::Compiled;
@@ -28,11 +31,12 @@ pub use schedule::Cancel;
 pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
+use batch::{Batch, Filters, TableKernel, TextKernels};
 use compiler::{Kind, Pipelines};
 use limit::QueryMemory;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
-use sink::{BatchKernel, Sink};
+use sink::Sink;
 use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -97,6 +101,7 @@ pub struct Options {
     /// The most memory that a query may take for its groups, for rows that are sorted, and for its result. If
     /// it needs more, it fails.
     pub query_memory: usize,
+    pub filtering: Filtering,
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub s3: S3Options,
@@ -110,6 +115,7 @@ impl Default for Options {
             threads,
             memory: 1 << 30,
             query_memory: installed / 2,
+            filtering: Filtering::Adaptive,
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             s3: S3Options::default(),
@@ -202,21 +208,24 @@ impl Engine {
         }
         let memory = QueryMemory::new(self.options.query_memory);
         let stop = Stop::new(cancel);
+        let filtering = self.options.filtering;
         match &pipelines.kind {
-            Kind::Rows(output) => {
-                let kernel = BatchKernel::new(&output.pipeline);
-                let shared = rows::Results::new(output, &memory, &stop, output.order.is_none());
-                let workers = self.scan(table, pipelines, &stop, || Ok(rows::Worker::new(&shared, &kernel)))?;
+            Kind::Rows(select) => {
+                let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(pipelines, [&select.rows], filtering));
+                let shared = rows::Results::new(&select.output, &memory, &stop, select.output.order.is_none());
+                let workers = self.scan(table, pipelines, &stop, || Ok(rows::Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.columns))))?;
                 rows::finish(&shared, workers, &self.options, cancel)
             }
             Kind::Totals(totals) => {
-                let kernels: Vec<_> = totals.aggregates.iter().map(BatchKernel::new).collect();
-                let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernels)))?;
+                let kernels: Vec<_> = totals.aggregates.iter().map(TableKernel::new).collect();
+                let filters = Filters::new(pipelines, &totals.aggregates, filtering);
+                let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernels, Batch::new(&filters, &pipelines.columns))))?;
                 totals::finish(totals, workers)
             }
             Kind::Groups(grouping) => {
+                let filters = Filters::new(pipelines, [&grouping.aggregate, &grouping.partition_rows], filtering);
                 let shared = groups::Groups::new(grouping, &self.options, &memory);
-                let workers = self.scan(table, pipelines, &stop, || groups::Worker::new(&shared))?;
+                let workers = self.scan(table, pipelines, &stop, || groups::Worker::new(&shared, Batch::new(&filters, &pipelines.columns)))?;
                 groups::finish(&shared, workers, cancel)
             }
         }
@@ -279,6 +288,7 @@ impl Engine {
                 fetching = Some(self.io.spawn(fetch));
             }
         }
+        let columns = &TextKernels::new(columns);
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default()));
         let workers = schedule::run_workers(self.options.threads, ready, stop, start, |(sink, buffers), morsel| match (table, morsel) {
             (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, columns, sink, stop),

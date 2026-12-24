@@ -19,7 +19,7 @@ const HISTORY: usize = 64 << 10;
 ///
 /// # Safety
 /// The same as for [`Pieces::new`].
-unsafe fn decompress(data: &[u8], out: *mut u8) {
+pub unsafe fn decompress(data: &[u8], out: *mut u8) {
     let mut state = start(data, out);
     unsafe { run(&mut state, out, |_| false) };
     assert_eq!(state.output, state.output_end, "corrupt Snappy data");

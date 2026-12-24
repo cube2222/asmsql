@@ -1,7 +1,7 @@
 //! How rows are packed into numbers, so that sorting them only means comparing these. See [`Order`].
 
-use super::{Ending, columns, steps::{ColumnStep, Steps}};
-use crate::{Bounds, Code, ExprKind, Field, FieldType, FirstKey, Layout, Merge, Packed, SortKey, Step, Type, Value};
+use super::{Ending, filter::column, numbers, steps::{ColumnStep, Steps}};
+use crate::{Bounds, Code, Expr, Field, FieldType, FirstKey, Layout, Merge, Packed, SortKey, Step, Type, Value};
 
 /// The bits that a value gets. More than one piece if its number and null don't fit into 64 bits.
 type Pieces = Vec<Packed>;
@@ -9,8 +9,8 @@ type Pieces = Vec<Packed>;
 pub struct Packing {
     keys: Vec<(SortKey, Pieces)>,
     pub key_bits: usize,
-    /// Columns that the result needs, by number, apart from those that are keys.
-    others: Vec<(usize, Pieces)>,
+    /// What the result needs of the input, apart from the keys.
+    others: Vec<(Expr, Pieces)>,
     pub words: usize,
     /// See [`Order::keeps_best`](crate::Order::keeps_best).
     pub keeps_best: bool,
@@ -24,7 +24,7 @@ impl Packing {
         let mut keys: Vec<(SortKey, Pieces)> = vec![];
         for &SortKey { ref expr, descending, nulls_first } in ending.sort {
             let expr = expr.simplified(bounds);
-            let expr = if expr.ty == Type::Float { expr.float_order() } else { expr };
+            let expr = if expr.ty.is_float() { expr.float_order() } else { expr };
             // A key that comes again makes no difference.
             if keys.iter().all(|(earlier, _)| earlier.expr != expr) {
                 let pieces = pieces(expr.bounds(bounds), descending, nulls_first, &mut bits);
@@ -40,28 +40,29 @@ impl Packing {
         // Threads only look for the best rows once they have twice as many as needed.
         let keeps_best = ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
         let mut packing = Packing { keys, key_bits, others: vec![], words: 0, keeps_best };
-        for number in columns(ending.outputs, bounds) {
-            if packing.key(number).is_none() {
-                packing.others.push((number, pieces(bounds(number), false, false, &mut bits)));
+        for number in ending.outputs.iter().flat_map(|output| numbers(output, bounds)) {
+            for input in number.inputs() {
+                if packing.pieces(input).is_none() {
+                    packing.others.push((input.clone(), pieces(input.bounds(bounds), false, false, &mut bits)));
+                }
             }
         }
         packing.words = bits.div_ceil(64);
         (key_bits > 0).then_some(packing)
     }
 
-    /// The bits of a column that is also a key. Not for floats, because the number for the order isn't enough to
-    /// get back which kind of zero or NaN it was.
-    fn key(&self, number: usize) -> Option<&Pieces> {
-        self.keys.iter().find(|(key, _)| key.expr.kind == ExprKind::Column(number)).map(|(_, pieces)| pieces)
+    /// Where something is that the result needs. It can also be a key. Not for floats, because the number for the order
+    /// isn't enough to get back which kind of zero or NaN it was.
+    fn pieces(&self, input: &Expr) -> Option<&Pieces> {
+        let key = self.keys.iter().find(|(key, _)| key.expr == *input).map(|(_, pieces)| pieces);
+        key.or_else(|| self.others.iter().find(|(other, _)| other == input).map(|(_, pieces)| pieces))
     }
 
     /// See [`Order::first`](crate::Order::first).
     pub fn first_key(&self, bounds: &dyn Fn(usize) -> Bounds) -> Option<FirstKey> {
         let (key, pieces) = self.keys.iter().find(|(_, pieces)| pieces.iter().any(|piece| piece.bits > 0))?;
-        match key.expr.kind {
-            ExprKind::Column(column) => Some(FirstKey { column, bounds: bounds(column), pieces: pieces.clone() }),
-            _ => None,
-        }
+        let column = column(&key.expr)?;
+        Some(FirstKey { column, bounds: bounds(column), pieces: pieces.clone() })
     }
 
     /// How many words have bits of keys.
@@ -69,12 +70,15 @@ impl Packing {
         self.key_bits.div_ceil(64)
     }
 
-    /// Skips rows in a loop over a batch if their first word shows that they aren't good enough. Returns
-    /// whether that's all of the key, so that they don't have to be checked again.
-    pub fn keep_best_early(&self, steps: &mut Steps, column: &mut ColumnStep) -> bool {
+    /// Skips rows in a loop over a batch if their first word shows that they aren't good enough.
+    pub fn keep_best_early(&self, steps: &mut Steps, column: &mut ColumnStep) {
         let of = self.key_values(steps, column);
         let word = pack(steps, 0, &of);
         steps.push(Step::KeepBest { words: vec![word] });
+    }
+
+    /// Whether that's all of the key, so that they don't have to be checked again.
+    pub fn is_checked_early(&self) -> bool {
         self.key_words() == 1
     }
 
@@ -85,8 +89,8 @@ impl Packing {
         let mut words = vec![];
         for word in 0..self.words {
             // Only gets the columns of this word, so that not all of them need a register at the same time.
-            while let Some((number, pieces)) = others.next_if(|(_, pieces)| pieces[0].start / 64 == word) {
-                let value = column(steps, *number);
+            while let Some((input, pieces)) = others.next_if(|(_, pieces)| pieces[0].start / 64 == word) {
+                let value = column(steps, input);
                 of.extend(pieces.iter().map(|piece| (value, *piece)));
             }
             words.push(pack(steps, word, &of));
@@ -106,11 +110,10 @@ impl Packing {
         of
     }
 
-    /// Adds the steps that get back a column with these bounds from the words of a row. `loaded` has those that were
+    /// Adds the steps that get something with these bounds back from the words of a row. `loaded` has those that were
     /// needed so far.
-    pub fn column(&self, steps: &mut Steps, loaded: &mut [Option<Value>], number: usize, bounds: Bounds) -> Value {
-        let other = || self.others.iter().find(|(other, _)| *other == number).map(|(_, pieces)| pieces);
-        let pieces = self.key(number).or_else(other).expect("all columns that the result needs are packed");
+    pub fn input(&self, steps: &mut Steps, loaded: &mut [Option<Value>], input: &Expr, bounds: Bounds) -> Value {
+        let pieces = self.pieces(input).expect("everything that the result needs is packed");
         let mut unpack = |packed: Packed, bounds| {
             let mut load = |word: usize| *loaded[word].get_or_insert_with(|| steps.add(|out| Step::Field { out, field: word }));
             let words = packed.words().map(&mut load).collect();

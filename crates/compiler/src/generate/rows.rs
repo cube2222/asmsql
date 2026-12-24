@@ -255,8 +255,8 @@ impl Generator<'_> {
         let some = |number| Scalar { number, present: None };
         let f = &mut *self.f;
         let (out, value) = match step {
-            Step::Column { out, column } => {
-                let value = self.column(*column);
+            Step::Column { out, column, rest } => {
+                let value = self.column(*column, *rest);
                 (out, self.known(out, value))
             }
             Step::Constant { out, value, .. } => (out, some(f.constant(*value as u64))),
@@ -366,7 +366,7 @@ impl Generator<'_> {
                 }
                 return;
             }
-            Step::FloatOrder { out, value } => (out, pack::float_order(f, get(value))),
+            Step::FloatOrder { out, value, ty } => (out, pack::float_order(f, get(value), *ty)),
             Step::Pack { out, word, of } => {
                 let of: Vec<_> = of.iter().map(|(value, piece)| (get(value), *piece)).collect();
                 (out, some(pack::pack(f, *word, &of)))
@@ -512,13 +512,17 @@ impl Generator<'_> {
         Scalar { number: f.and_x_imm(number, Mask(BitRange { start: 0, len: 1 })), present: Some(certain) }
     }
 
-    fn column(&mut self, column: usize) -> Scalar {
+    fn column(&mut self, column: usize, rest: bool) -> Scalar {
         let Position::Batch { row, .. } = self.position else { unreachable!("groups have no columns") };
         let Column { ty, values, valid } = self.columns[&column];
         let f = &mut *self.f;
         let number = match ty {
             ColumnType::Int32 => f.ldrsw_at(values, row),
             ColumnType::Int64 => f.ldr_x_at(values, row),
+            ColumnType::Text => {
+                let at = f.add_p_scaled(values, row, 4);
+                f.ldr_x(at, if rest { 8 } else { 0 })
+            }
         };
         let present = valid.map(|valid| {
             let word = f.lsr_x(row, 6);

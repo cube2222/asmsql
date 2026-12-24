@@ -2,7 +2,7 @@
 //! with less than 32 or more than 64 bits.
 
 use super::unsupported;
-use crate::{Arithmetic, Comparison, Expr, ExprKind, Result, Type, plan::float_order};
+use crate::{Arithmetic, Comparison, Expr, ExprKind, Result, TextFunction, Type};
 
 pub const MAX_DIGITS: u8 = 38;
 
@@ -12,7 +12,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Float => None,
+        Type::Boolean | Type::Date | Type::Float32 | Type::Float64 | Type::Text => None,
     }
 }
 
@@ -112,7 +112,7 @@ fn converted(value: Expr, ty: Type) -> Expr {
 }
 
 pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
-    let with_constant = |ty| ty == Type::Float || is_number(ty);
+    let with_constant = |ty: Type| ty.is_float() || is_number(ty);
     match (constant(&left), constant(&right)) {
         (_, Some(number)) if with_constant(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
         (Some(number), _) if with_constant(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
@@ -121,7 +121,8 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(|side| rescaled(side, MAX_DIGITS, to));
             Ok(Expr::compare(op, left, right))
         }
-        _ if left.ty == Type::Float && right.ty == Type::Float => Ok(Expr::compare(op, left.float_order(), right.float_order())),
+        _ if left.ty == right.ty && left.ty.is_float() => Ok(Expr::compare(op, left.float_order(), right.float_order())),
+        _ if left.ty == Type::Text => unsupported("comparing text with other columns"),
         (Some(_), None) if left.ty == right.ty => Ok(Expr::compare(op.swapped(), right, left)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
@@ -131,10 +132,9 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
 /// Compares with a constant that has some digits after the point, and that doesn't have to be one that the
 /// value's type can have.
 pub fn against(op: Comparison, value: Expr, number: i128, digits_after: u8) -> Result<Expr> {
-    if value.ty == Type::Float {
-        let number = number as f64 / 10f64.powi(digits_after as i32);
-        let number = Expr::constant(float_order(number.to_bits() as i64), Type::Int64);
-        return Ok(Expr::compare(op, value.float_order(), number));
+    if value.ty.is_float() {
+        let number = float(number as f64 / 10f64.powi(digits_after as i32), value.ty);
+        return Ok(Expr::compare(op, value.float_order(), number.float_order()));
     }
     if digits(value.ty).is_none() {
         return unsupported(format!("comparing {} with a number", value.ty));
@@ -144,6 +144,22 @@ pub fn against(op: Comparison, value: Expr, number: i128, digits_after: u8) -> R
     let (op, number) = fit(op, number, value.ty);
     let ty = value.ty;
     Ok(Expr::compare(op, value, Expr::constant(number, ty)))
+}
+
+fn float(number: f64, ty: Type) -> Expr {
+    // The bits have a sign, like all numbers with 32 bits.
+    let bits = if ty == Type::Float32 { (number as f32).to_bits() as i32 as i64 } else { number.to_bits() as i64 };
+    Expr::constant(bits, ty)
+}
+
+/// Compares text with a constant.
+pub fn against_text(op: Comparison, value: Expr, text: &str) -> Result<Expr> {
+    let is_same = |value| Expr::of_text(TextFunction::Equals(text.as_bytes().into()), value);
+    match op {
+        Comparison::Eq => Ok(is_same(value)),
+        Comparison::Ne => Ok(is_same(value).negated()),
+        _ => unsupported(format!("`{op:?}` with text")),
+    }
 }
 
 /// The same comparison for numbers with another scale.

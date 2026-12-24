@@ -19,9 +19,20 @@
 //!
 //! Plain queries only have the last one, straight from the batches of the table. If the result is sorted,
 //! that pipeline makes rows to sort instead, and another one turns them into rows of the result.
+//!
+//! All pipelines over batches come in two versions. The first one gets all rows, and skips those that aren't
+//! needed. For the other one, separate pipelines have found the rows that are needed, and only these are left:
+//!
+//! ```text
+//! batch of the table ─────────────────────────────────────→ all
+//!          │  filters
+//!          └──────────→ numbers of rows → smaller batch ──→ left
+//! ```
+//!
+//! This is better if few rows are needed, because the other columns only have to be read for these.
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, Type};
-use std::fmt;
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, TextFunction, Type};
+use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
 #[derive(Debug)]
@@ -33,6 +44,9 @@ pub struct Pipelines {
     pub conditions: Vec<Condition>,
     /// Whether rows of the table have to pass a filter.
     pub is_filtered: bool,
+    /// Finds the rows that are needed. Each of these puts some of its rows into the buffer, and the next one only
+    /// gets those. Empty if all rows are needed.
+    pub filters: Vec<Pipeline>,
     /// If set, this many rows of the table are enough, no matter which ones.
     pub enough: Option<usize>,
     pub kind: Kind,
@@ -40,8 +54,7 @@ pub struct Pipelines {
 
 #[derive(Debug)]
 pub enum Kind {
-    /// A query without groups or aggregates.
-    Rows(Box<Output>),
+    Rows(Box<Select>),
     Totals(Box<Totals>),
     Groups(Box<Grouping>),
 }
@@ -49,11 +62,28 @@ pub enum Kind {
 impl Kind {
     pub fn output(&self) -> &Output {
         match self {
-            Kind::Rows(output) => output,
+            Kind::Rows(select) => &select.output,
             Kind::Totals(totals) => &totals.output,
             Kind::Groups(grouping) => &grouping.output,
         }
     }
+}
+
+/// A pipeline over batches of the table.
+#[derive(Debug)]
+pub struct OverTable {
+    /// Gets all rows of a batch.
+    pub all: Pipeline,
+    /// Only gets the rows that are left after [`Pipelines::filters`].
+    pub left: Pipeline,
+}
+
+/// A query without groups or aggregates.
+#[derive(Debug)]
+pub struct Select {
+    /// Makes the rows of the result or, if there's an order, rows to sort.
+    pub rows: OverTable,
+    pub output: Output,
 }
 
 /// A query without groups.
@@ -63,37 +93,41 @@ impl Kind {
 #[derive(Debug)]
 pub struct Totals {
     /// Each one calculates some of the fields.
-    pub aggregates: Vec<Pipeline>,
+    pub aggregates: Vec<OverTable>,
     /// The field that counts how many rows pass the filter, if there is one.
     pub passed: Option<usize>,
     /// The fields with the low and the high halves of a sum. In the end, whatever doesn't fit in 32 bits
     /// is moved from the first one to the second one.
     pub halves: Vec<[usize; 2]>,
+    /// From the only group to a row of the result.
+    pub rows: Pipeline,
     pub output: Output,
 }
 
 /// A query with groups.
 #[derive(Debug)]
 pub struct Grouping {
-    /// From batches of the table to a hash table.
-    pub aggregate: Pipeline,
+    /// To a hash table.
+    pub aggregate: OverTable,
     /// The same, but faster if many rows start a new group.
-    pub aggregate_new: Pipeline,
-    /// From batches of the table straight to partitions, as one group per row.
-    pub partition_rows: Pipeline,
+    pub aggregate_new: OverTable,
+    /// Straight to partitions, as one group per row.
+    pub partition_rows: OverTable,
     /// From a hash table or a partition to other partitions.
     pub partition_groups: Pipeline,
     /// From hash tables and partitions to another hash table. Only takes the groups of a single
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
+    /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
+    pub rows: Pipeline,
     pub output: Output,
 }
 
-/// From batches of the table, or from groups that are complete, to rows of the result.
+/// What the result looks like.
 #[derive(Debug)]
 pub struct Output {
-    /// Makes the rows of the result or, if there's an order, rows to sort.
-    pub pipeline: Pipeline,
+    /// Whether making its rows can fail, or finding out which ones are needed.
+    pub can_fail: bool,
     /// Not for the totals of a table, which are a single row.
     pub order: Option<Order>,
     /// How many rows to skip, and how many of the others to keep.
@@ -159,7 +193,8 @@ impl FirstKey {
     }
 }
 
-/// For a column that can be null, another number says whether there's a value (1) or not (0).
+/// For a column that can be null, another number says whether there's a value (1) or not (0). Text takes two numbers,
+/// starting at `value`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputColumn {
     pub ty: Type,
@@ -177,10 +212,12 @@ pub struct Pipeline {
     pub loops: Vec<Loop>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PipelineColumn {
     /// Its number in the table.
     pub number: usize,
+    /// If it's text, this can be calculated while reading it, and takes the place of its values.
+    pub function: Option<TextFunction>,
     pub ty: ColumnType,
     pub nullable: bool,
 }
@@ -233,6 +270,7 @@ impl From<ColumnType> for FieldType {
         match ty {
             ColumnType::Int32 => FieldType::Int32,
             ColumnType::Int64 => FieldType::Int64,
+            ColumnType::Text => unreachable!("text has two fields"),
         }
     }
 }
@@ -266,14 +304,15 @@ pub enum Input {
 impl Pipelines {
     /// Whether the query probably doesn't need all of the table.
     pub fn can_end_early(&self) -> bool {
-        matches!(&self.kind, Kind::Rows(output) if output.order.is_none() && output.limit.is_some())
+        matches!(&self.kind, Kind::Rows(select) if select.output.order.is_none() && select.output.limit.is_some())
     }
 
     /// If only the best rows of the table matter, the key that decides about them, and how many are needed. Not if
     /// something can fail, because then all rows have to be looked at.
     pub fn best_first(&self) -> Option<(&FirstKey, usize)> {
-        let Kind::Rows(output) = &self.kind else { return None };
-        let order = output.order.as_ref().filter(|order| order.keeps_best && !output.pipeline.can_fail())?;
+        let Kind::Rows(select) = &self.kind else { return None };
+        let output = &select.output;
+        let order = output.order.as_ref().filter(|order| order.keeps_best && !output.can_fail)?;
         Some((order.first.as_ref()?, output.limit?.saturating_add(output.offset)))
     }
 }
@@ -323,8 +362,8 @@ pub struct Check {
 
 #[derive(Clone, Debug)]
 pub enum Step {
-    /// Reads a column at the current rows.
-    Column { out: Value, column: usize },
+    /// Reads a column at the current rows. If it's text, `rest` says which of its two numbers.
+    Column { out: Value, column: usize, rest: bool },
     Constant { out: Value, value: i64, ty: ColumnType },
     /// The same value, but with other bounds.
     Assume { out: Value, value: Value },
@@ -346,8 +385,9 @@ pub enum Step {
     Keep(Value),
     /// The [`hash`](crate::hash::hash) of several values. Null counts as 0.
     Hash { out: Value, of: Vec<(Value, ColumnType)>, mask: u32 },
-    /// The bits of a 64-bit float as a signed integer with the same order. See [`ExprKind::FloatOrder`](crate::ExprKind::FloatOrder).
-    FloatOrder { out: Value, value: Value },
+    /// The bits of a float that's stored like this, as a signed integer with the same order. See
+    /// [`ExprKind::FloatOrder`](crate::ExprKind::FloatOrder).
+    FloatOrder { out: Value, value: Value, ty: ColumnType },
     /// One word of a row that can be sorted, with the bits that these values have there.
     Pack { out: Value, word: usize, of: Vec<(Value, Packed)> },
     /// Skips rows that are larger than the bound, given their first words. Loops over a batch only look at
@@ -426,6 +466,12 @@ impl Pipeline {
     /// Whether it can end with an error, which depends on the data.
     pub fn can_fail(&self) -> bool {
         self.loops.iter().flat_map(|l| &l.steps).any(|step| step.can_fail())
+    }
+
+    /// The positions of the columns that it reads.
+    pub fn reads(&self) -> BTreeSet<usize> {
+        let steps = self.loops.iter().flat_map(|l| &l.steps);
+        steps.filter_map(|step| if let Step::Column { column, .. } = step { Some(*column) } else { None }).collect()
     }
 }
 
@@ -512,23 +558,24 @@ impl Step {
 
 impl fmt::Display for Pipelines {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let (mut all, output): (Vec<_>, _) = match &self.kind {
-            Kind::Rows(output) => (vec![], &**output),
-            Kind::Totals(t) => (t.aggregates.iter().map(|a| ("aggregate", a)).collect(), &t.output),
-            Kind::Groups(g) => {
-                let pipelines = vec![
-                    ("aggregate", &g.aggregate),
-                    ("aggregate, new", &g.aggregate_new),
-                    ("partition rows", &g.partition_rows),
-                    ("partition groups", &g.partition_groups),
-                    ("merge", &g.merge),
-                ];
-                (pipelines, &g.output)
-            }
+        let (over_table, others, output): (Vec<_>, Vec<_>, _) = match &self.kind {
+            Kind::Rows(select) => (vec![("rows", &select.rows)], vec![], &select.output),
+            Kind::Totals(t) => (t.aggregates.iter().map(|a| ("aggregate", a)).collect(), vec![("rows", &t.rows)], &t.output),
+            Kind::Groups(g) => (
+                vec![("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition rows", &g.partition_rows)],
+                vec![("partition groups", &g.partition_groups), ("merge", &g.merge), ("rows", &g.rows)],
+                &g.output,
+            ),
         };
-        all.push(("output", &output.pipeline));
-        all.extend(output.order.as_ref().map(|order| ("output, sorted", &order.output)));
-        all.iter().try_for_each(|(name, pipeline)| write!(f, "{name}:\n{pipeline}"))
+        self.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;
+        for (name, OverTable { all, left }) in over_table {
+            write!(f, "{name}:\n{all}")?;
+            if !self.filters.is_empty() {
+                write!(f, "{name}, after filters:\n{left}")?;
+            }
+        }
+        let sorted = output.order.as_ref().map(|order| ("rows, sorted", &order.output));
+        others.into_iter().chain(sorted).try_for_each(|(name, pipeline)| write!(f, "{name}:\n{pipeline}"))
     }
 }
 
@@ -571,7 +618,8 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let list = |values: &[Value]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
         match self {
-            Step::Column { out, column } => write!(f, "{out} = column {column}"),
+            Step::Column { out, column, rest: false } => write!(f, "{out} = column {column}"),
+            Step::Column { out, column, rest: true } => write!(f, "{out} = rest of column {column}"),
             Step::Constant { out, value, ty } => write!(f, "{out} = {value} as {ty:?}"),
             Step::Assume { out, value } => write!(f, "{out} = {value}, with other bounds"),
             Step::Arithmetic { out, op, left, right, check: None } => write!(f, "{out} = {left} {op:?} {right}"),
@@ -612,7 +660,7 @@ impl fmt::Display for Step {
                 let sum = high.map_or(vec![*low], |high| vec![*low, high]);
                 write!(f, "{out} = {} / {count} / 10^{scale}", list(&sum))
             }
-            Step::FloatOrder { out, value } => write!(f, "{out} = order of {value} as float"),
+            Step::FloatOrder { out, value, .. } => write!(f, "{out} = order of {value} as float"),
             Step::KeepPartition { hash } => write!(f, "keep if {hash} is in partition"),
             Step::FindGroup { hash, keys, often_new } => {
                 write!(f, "find group {} at {hash}{}", list(keys), if *often_new { ", often new" } else { "" })

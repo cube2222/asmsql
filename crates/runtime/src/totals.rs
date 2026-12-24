@@ -2,25 +2,26 @@
 
 use crate::{
     Result,
+    batch::{Batch, Columns, TableKernel},
     result::Rows,
-    sink::{BatchKernel, GroupKernel, NO_STATE, Sink, few_pass},
+    sink::{GroupKernel, NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, GroupState, Merge, Output, Totals};
+use compiler::{GroupState, Merge, Output, Totals};
 
 /// What a single thread has calculated so far.
 pub struct Worker<'a> {
     query: &'a Totals,
-    kernels: &'a [BatchKernel<'a>],
-    few_pass: bool,
+    kernels: &'a [TableKernel<'a>],
+    batch: Batch<'a>,
     state: Vec<i64>,
     /// The same for all morsels that ended. They never overflow.
     totals: Vec<i128>,
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(query: &'a Totals, kernels: &'a [BatchKernel<'a>]) -> Self {
-        let fields = query.output.pipeline.layout.fields.len();
-        Worker { query, kernels, few_pass: false, state: vec![0; fields], totals: vec![0; fields] }
+    pub fn new(query: &'a Totals, kernels: &'a [TableKernel<'a>], batch: Batch<'a>) -> Self {
+        let fields = query.rows.layout.fields.len();
+        Worker { query, kernels, batch, state: vec![0; fields], totals: vec![0; fields] }
     }
 
     /// How many rows of the morsel have passed the filter so far.
@@ -30,17 +31,19 @@ impl<'a> Worker<'a> {
 }
 
 impl Sink for Worker<'_> {
-    unsafe fn batch(&mut self, columns: &mut [ColumnBatch], rows: usize) -> Result<()> {
+    unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let before = self.passed();
-        for kernel in self.kernels {
-            unsafe { kernel.run(columns, rows, self.few_pass, self.state.as_mut_ptr())? };
+        if unsafe { self.batch.start(columns, rows, &NO_STATE)? } > 0 {
+            for kernel in self.kernels {
+                unsafe { self.batch.run(columns, kernel, self.state.as_mut_ptr())? };
+            }
         }
-        self.few_pass = self.passed().zip(before).is_some_and(|(after, before)| few_pass(after - before, rows));
+        self.batch.end(self.passed().zip(before).map_or(rows, |(after, before)| after - before));
         Ok(())
     }
 
     fn end_morsel(&mut self) {
-        let fields = &self.query.output.pipeline.layout.fields;
+        let fields = &self.query.rows.layout.fields;
         for ((total, slot), field) in self.totals.iter_mut().zip(&mut self.state).zip(fields) {
             let part = std::mem::take(slot);
             merge(total, if field.merge == Merge::Max { part as u64 as i128 } else { part as i128 }, field.merge);
@@ -58,7 +61,7 @@ fn merge(total: &mut i128, part: i128, how: Merge) {
 
 /// The query's only row, or none if a filter or `OFFSET` removes it.
 pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
-    let layout = &query.output.pipeline.layout;
+    let layout = &query.rows.layout;
     let mut totals = vec![0; layout.fields.len()];
     for worker in workers {
         for ((total, part), field) in totals.iter_mut().zip(worker.totals).zip(&layout.fields) {
@@ -76,11 +79,11 @@ pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
         _ => total.try_into().expect("even the largest sum has a small high half"),
     });
     let group: Vec<i64> = group.collect();
-    let Output { pipeline, columns, width, offset, .. } = &query.output;
+    let Output { columns, width, offset, .. } = &query.output;
     let mut row = Vec::with_capacity(*width);
     let mut state = GroupState { output: row.as_mut_ptr(), ..NO_STATE };
-    unsafe { GroupKernel::new(pipeline).run(group.as_ptr().cast(), 1, &mut state)? };
+    unsafe { GroupKernel::new(&query.rows).run(group.as_ptr().cast(), 1, &mut state)? };
     unsafe { row.set_len(state.output.offset_from(row.as_ptr()) as usize) };
     let parts = if *offset == 0 { vec![row] } else { vec![] };
-    Ok(Rows::new(columns.clone(), *width, parts))
+    Ok(Rows::new(columns.clone(), *width, parts, vec![]))
 }

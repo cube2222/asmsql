@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{Type, kernels::Compiled};
-use compiler::OutputColumn;
+use compiler::{OutputColumn, Text};
 use std::fmt;
 
 #[derive(Debug)]
@@ -22,11 +22,13 @@ pub struct Rows {
     width: usize,
     /// Each of these has some whole rows.
     parts: Vec<Vec<i64>>,
+    /// The strings that don't fit into a row.
+    _texts: Vec<Vec<u8>>,
 }
 
 impl Rows {
-    pub(crate) fn new(columns: Vec<OutputColumn>, width: usize, parts: Vec<Vec<i64>>) -> Self {
-        Rows { columns, width, parts }
+    pub(crate) fn new(columns: Vec<OutputColumn>, width: usize, parts: Vec<Vec<i64>>, texts: Vec<Vec<u8>>) -> Self {
+        Rows { columns, width, parts, _texts: texts }
     }
 
     pub fn len(&self) -> usize {
@@ -38,40 +40,49 @@ impl Rows {
     }
 
     /// The values of each row, or `None` for null.
-    pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = Option<Value>>> {
+    pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = Option<Value<'_>>>> {
         self.parts.iter().flat_map(|part| part.chunks_exact(self.width)).map(|row| {
             let is_present = |column: &OutputColumn| column.present.is_none_or(|p| row[p] == 1);
-            self.columns.iter().map(move |column| is_present(column).then(|| Value::new(row[column.value], column.ty)))
+            let value = |column: &OutputColumn| match column.ty {
+                Type::Text => Value::Text(unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() }),
+                ty => Value::new(row[column.value], ty),
+            };
+            self.columns.iter().map(move |column| is_present(column).then(|| value(column)))
         })
     }
 }
 
 /// A value of a result. Prints as in DuckDB, but decimals always have a digit before the point.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Value {
+pub enum Value<'a> {
     Boolean(bool),
     Integer(i64),
     /// Days since 1970-01-01.
     Date(i64),
     /// The number without its point, and how many digits come after it.
     Decimal(i64, u8),
-    Float(f64),
+    Float32(f32),
+    Float64(f64),
+    /// Doesn't have to be valid UTF-8.
+    Text(&'a [u8]),
 }
 
-impl Value {
-    /// From the number that is stored for it, see [`Type`].
-    pub fn new(number: i64, ty: Type) -> Value {
+impl Value<'_> {
+    /// From the number that is stored for it, see [`Type`]. Not for text.
+    pub fn new(number: i64, ty: Type) -> Value<'static> {
         match ty {
             Type::Boolean => Value::Boolean(number == 1),
             Type::Int32 | Type::Int64 => Value::Integer(number),
             Type::Date => Value::Date(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
-            Type::Float => Value::Float(f64::from_bits(number as u64)),
+            Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
+            Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
+            Type::Text => panic!("text has two numbers"),
         }
     }
 }
 
-impl fmt::Display for Value {
+impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
             Value::Boolean(value) => value.fmt(f),
@@ -85,15 +96,23 @@ impl fmt::Display for Value {
                 let (sign, one) = (if value < 0 { "-" } else { "" }, 10u64.pow(scale as u32));
                 write!(f, "{sign}{}.{:0width$}", value.unsigned_abs() / one, value.unsigned_abs() % one, width = scale as usize)
             }
-            Value::Float(value) if value.is_nan() => f.write_str(if value.is_sign_negative() { "-nan" } else { "nan" }),
-            Value::Float(value) => {
-                // Rust has as few digits in the exponent as possible, and DuckDB at least two and always a sign.
-                let text = format!("{value:?}");
-                let Some((number, exponent)) = text.split_once('e') else { return f.write_str(&text) };
-                write!(f, "{number}e{:+03}", exponent.parse::<i32>().expect("it's a number"))
-            }
+            Value::Float32(value) if value.is_nan() => write_nan(f, value.is_sign_negative()),
+            Value::Float64(value) if value.is_nan() => write_nan(f, value.is_sign_negative()),
+            Value::Float32(value) => write_float(f, &format!("{value:?}")),
+            Value::Float64(value) => write_float(f, &format!("{value:?}")),
+            Value::Text(text) => f.write_str(&String::from_utf8_lossy(text)),
         }
     }
+}
+
+fn write_nan(f: &mut fmt::Formatter, is_negative: bool) -> fmt::Result {
+    f.write_str(if is_negative { "-nan" } else { "nan" })
+}
+
+/// Rust has as few digits in the exponent as possible, and DuckDB at least two and always a sign.
+fn write_float(f: &mut fmt::Formatter, text: &str) -> fmt::Result {
+    let Some((number, exponent)) = text.split_once('e') else { return f.write_str(text) };
+    write!(f, "{number}e{:+03}", exponent.parse::<i32>().expect("it's a number"))
 }
 
 /// Year, month and day of a number of days since 1970-01-01.
@@ -138,7 +157,11 @@ mod tests {
             (-f64::NAN, "-nan"),
         ];
         for (value, text) in floats {
-            assert_eq!(Value::Float(value).to_string(), text);
+            assert_eq!(Value::Float64(value).to_string(), text);
         }
+        for (value, text) in [(0.1, "0.1"), (16777216.0, "16777216.0"), (1e20, "1e+20"), (-0.0, "-0.0"), (f32::NAN, "nan")] {
+            assert_eq!(Value::Float32(value).to_string(), text);
+        }
+        assert_eq!(Value::Text("ä".as_bytes()).to_string(), "ä");
     }
 }

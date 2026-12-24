@@ -90,6 +90,9 @@ impl Clauses {
         let mut grouped = vec![];
         for key in keys(&self.select)? {
             let key = expression(self.grouped_by(key, &table)?, &mut table)?;
+            if key.ty.is_float() || key.ty == Type::Text {
+                return unsupported(format!("grouping by {}", key.ty));
+            }
             if !grouped.contains(&key) {
                 grouped.push(key);
             }
@@ -468,7 +471,7 @@ mod tests {
         }
         let all = parts("select sum(price), avg(price), sum(a), min(d), count(d), sum(a < 1) from ints");
         let types: Vec<Type> = all.aggregates.iter().map(|aggregate| aggregate.ty()).collect();
-        assert_eq!(types, [decimal(38, 2), Type::Float, Type::Int64, Type::Date, Type::Int64, Type::Int64]);
+        assert_eq!(types, [decimal(38, 2), Type::Float64, Type::Int64, Type::Date, Type::Int64, Type::Int64]);
     }
 
     #[test]

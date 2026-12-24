@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 /// What a pipeline runs over.
 #[derive(Clone, Copy)]
 pub enum Rows<'a> {
-    /// Columns in the order of `Pipeline::columns`, and the number of rows.
-    Batch(&'a [&'a [Option<i64>]], usize),
+    /// Columns in the order of `Pipeline::columns`, and the number of rows. The second number of a value is only for
+    /// text.
+    Batch(&'a [&'a [Option<[i64; 2]>]], usize),
     /// The fields of each group, or of each row that was sorted.
     Groups(&'a [Vec<i64>]),
 }
@@ -38,6 +39,7 @@ pub struct Results {
 
 impl Pipeline {
     pub fn interpret(&self, input: Rows, results: &mut Results) -> Result<()> {
+        results.buffer.clear();
         for l in &self.loops {
             let mut row = Row { layout: &self.layout, input, row: 0, hash: None, group: None };
             let rows = match (l.input, input) {
@@ -53,7 +55,6 @@ impl Pipeline {
                 row.run(l, results)?;
             }
         }
-        results.buffer.clear();
         Ok(())
     }
 }
@@ -75,9 +76,9 @@ impl Row<'_> {
             let get = |value| -> Option<i64> { values[value] };
             let number = |value| get(value).expect("fields are never null");
             let (out, value) = match step {
-                Step::Column { out, column } => {
+                Step::Column { out, column, rest } => {
                     let Rows::Batch(columns, _) = self.input else { unreachable!() };
-                    (out, columns[*column][self.row])
+                    (out, columns[*column][self.row].map(|value| value[*rest as usize]))
                 }
                 Step::Field { out, field } => {
                     let Rows::Groups(groups) = self.input else { unreachable!() };
@@ -136,7 +137,7 @@ impl Row<'_> {
                     let average = sum / (count * 10f64.powi(*scale as i32));
                     (out, Some(average.to_bits() as i64))
                 }
-                Step::FloatOrder { out, value } => (out, get(value).map(float_order)),
+                Step::FloatOrder { out, value, ty } => (out, get(value).map(|value| float_order(value, *ty))),
                 Step::Keep(value) => match get(value) {
                     Some(1) => continue,
                     _ => return Ok(()),

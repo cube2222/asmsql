@@ -1,37 +1,46 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, filter::conjuncts, order::Packing, states::{Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
-use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, Input, Order, Output, OutputColumn, Pipeline, Step, Type, Value};
+use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, states::{Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
+use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, Input, Layout, Order, Output, OutputColumn, Pipeline, Select, Step, Type, Value};
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
-pub fn of_rows(ending: &Ending, table: &mut Table) -> Output {
+pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
     let passing = table.bounds.clone();
     let bounds = |number: usize| passing[number];
     let filter_can_fail = table.filter.iter().any(|expr| expr.can_fail(&|number| table.schema.columns[number].bounds()));
     let packing = Packing::new(ending, table.schema.rows, filter_can_fail, &bounds);
     let best = packing.as_ref().filter(|packing| packing.keeps_best);
-
-    let (mut loops, mut is_checked) = (vec![], false);
-    let filtered = !table.filter.is_empty() || best.is_some();
-    if filtered {
+    if let Some(best) = best {
         let mut steps = Steps::default();
-        table.filter(&mut steps);
-        if let Some(best) = best {
-            is_checked = best.keep_best_early(&mut steps, &mut |steps, number| table.passing_column(steps, number));
-        }
-        steps.push(Step::Buffer { hash: None });
-        loops.push(steps.build(Input::Batch));
+        best.keep_best_early(&mut steps, &mut |steps, input| table.passing_input(steps, input));
+        table.add_filter(steps);
     }
-    let mut steps = Steps::default();
-    let mut output = finish(&mut steps, ending, packing, is_checked, &mut |steps, number| table.passing_column(steps, number), &bounds);
-    loops.push(steps.build(Input::Buffer { filtered }));
-    output.pipeline = Pipeline { columns: table.columns.clone(), loops, ..Pipeline::default() };
-    output
+
+    let mut output = None;
+    let rows = table.over_table(&Layout::default(), |table| {
+        let (mut loops, is_checked) = (vec![], best.is_some_and(|best| best.is_checked_early()));
+        let filtered = !table.after_filters && (table.is_filtered() || best.is_some());
+        if filtered {
+            let mut steps = Steps::default();
+            table.filter(&mut steps);
+            if let Some(best) = best {
+                best.keep_best_early(&mut steps, &mut |steps, input| table.passing_input(steps, input));
+            }
+            steps.push(Step::Buffer { hash: None });
+            loops.push(steps.build(Input::Batch));
+        }
+        let mut steps = Steps::default();
+        output = Some(finish(&mut steps, ending, packing.as_ref(), is_checked, &mut |steps, input| table.passing_input(steps, input), &bounds));
+        loops.push(steps.build(Input::Buffer { filtered }));
+        loops
+    });
+    let output = output.expect("the loops were made");
+    Select { output: Output { can_fail: rows.all.can_fail(), ..output }, rows }
 }
 
 /// For queries about groups, once they are complete.
-pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored) -> Output {
+pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored) -> (Pipeline, Output) {
     let mut steps = Steps::default();
     let mut groups = Groups::new(&mut steps, query, table, stored);
     let bounds = |number: usize| bounds(query, table, number);
@@ -48,34 +57,34 @@ pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored)
         }
     }
     if let Some(having) = query.having {
-        for predicate in conjuncts(having, &bounds) {
-            steps.keep(&predicate, &mut |steps, number| groups.column(steps, number));
+        for predicate in conjuncts(having, &bounds).concat() {
+            steps.keep(&predicate, &mut |steps, input| groups.input(steps, input));
         }
     }
-    let mut output = finish(&mut steps, ending, packing, false, &mut |steps, number| groups.column(steps, number), &bounds);
-    output.pipeline = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
-    output
+    let output = finish(&mut steps, ending, packing.as_ref(), false, &mut |steps, input| groups.input(steps, input), &bounds);
+    let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
+    let output = Output { can_fail: rows.can_fail(), ..output };
+    (rows, output)
 }
 
-/// Adds the steps that make a row, and returns everything but the pipeline with these steps. `is_checked` says
-/// whether an earlier loop has skipped all rows that aren't good enough.
-fn finish(steps: &mut Steps, ending: &Ending, packing: Option<Packing>, is_checked: bool, column: &mut ColumnStep, bounds: &dyn Fn(usize) -> Bounds) -> Output {
+/// Adds the steps that make a row. `is_checked` says whether something before has skipped all rows that aren't good enough.
+fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_checked: bool, column: &mut ColumnStep, bounds: &dyn Fn(usize) -> Bounds) -> Output {
     let (columns, width, order);
     if let Some(packing) = packing {
         packing.append(steps, is_checked, column);
         let mut steps = Steps::default();
         let mut loaded = vec![None; packing.words];
-        (columns, width) = row(&mut steps, ending, &mut |steps, number| packing.column(steps, &mut loaded, number, bounds(number)), bounds);
+        (columns, width) = row(&mut steps, ending, &mut |steps, input| packing.input(steps, &mut loaded, input, input.bounds(bounds)), bounds);
         // Moving rows around costs more than following pointers if they are large.
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
-        let Packing { words, key_bits, keeps_best, .. } = packing;
+        let Packing { words, key_bits, keeps_best, .. } = *packing;
         order = Some(Order { words, key_bits, keeps_best, first: packing.first_key(bounds), output });
     } else {
         (columns, width) = row(steps, ending, column, bounds);
         order = None;
     }
-    Output { pipeline: Pipeline::default(), order, offset: ending.offset, limit: ending.limit, columns, width }
+    Output { can_fail: false, order, offset: ending.offset, limit: ending.limit, columns, width }
 }
 
 /// The largest rows that are moved when they are sorted. For others, it's a pointer to them.
@@ -85,24 +94,26 @@ pub const MOST_WORDS_TO_MOVE: usize = 2;
 fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn Fn(usize) -> Bounds) -> (Vec<OutputColumn>, usize) {
     let (mut cells, mut columns) = (vec![], vec![]);
     for expr in ending.outputs {
-        let value = steps.expression(&expr.simplified(bounds), column);
-        let mut cell = |value| {
-            cells.push(value);
+        let (first, mut present) = (cells.len(), None);
+        for number in numbers(expr, bounds) {
+            let value = steps.expression(&number, column);
+            let nullable = steps.bounds(value).nullable;
+            present = nullable.then_some(value);
+            cells.push(if nullable { steps.add(|out| Step::OrZero { out, value }) } else { value });
+        }
+        let present = present.map(|value| {
+            cells.push(steps.add(|out| Step::Present { out, value }));
             cells.len() - 1
-        };
-        columns.push(if steps.bounds(value).nullable {
-            let whole = cell(steps.add(|out| Step::OrZero { out, value }));
-            OutputColumn { ty: expr.ty, value: whole, present: Some(cell(steps.add(|out| Step::Present { out, value }))) }
-        } else {
-            OutputColumn { ty: expr.ty, value: cell(value), present: None }
         });
+        columns.push(OutputColumn { ty: expr.ty, value: first, present });
     }
     let width = cells.len();
     steps.push(Step::Output { cells });
     (columns, width)
 }
 
-/// What's known about a key or an aggregate, which are numbered in this order.
+/// What's known about a key or an aggregate, which are numbered in this order. As for the columns of a table, that's about
+/// the order of floats.
 fn bounds(query: &Query, table: &Table, number: usize) -> Bounds {
     let Some(aggregate) = number.checked_sub(query.keys.len()).map(|number| &query.aggregates[number]) else {
         return table.bounds(&query.keys[number]);
@@ -130,6 +141,10 @@ impl<'a> Groups<'a> {
         Groups { query, table, stored, keys: keys(steps, table, stored), aggregates: vec![None; query.aggregates.len()] }
     }
 
+    fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
+        self.column(steps, input.column_number())
+    }
+
     fn column(&mut self, steps: &mut Steps, number: usize) -> Value {
         let Some(number) = number.checked_sub(self.keys.len()) else { return self.keys[number] };
         let Groups { query, table, stored, .. } = *self;
@@ -154,7 +169,7 @@ fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<Value> {
         });
     }
     let bounds = |number: usize| table.bounds(&stored.keys[number]);
-    let keys = stored.derived.iter().map(|key| steps.expression(&key.simplified(&bounds), &mut |_, number| values[number])).collect();
+    let keys = stored.derived.iter().map(|key| steps.expression(&key.simplified(&bounds), &mut |_, input| values[input.column_number()])).collect();
     steps.change_input();
     keys
 }

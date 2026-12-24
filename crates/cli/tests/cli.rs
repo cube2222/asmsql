@@ -51,7 +51,7 @@ fn errors() {
     for (sql, message) in [
         ("SELECT count(*) FROM nothing", "error: there is no table `nothing`\n"),
         ("SELECT count(*) FROM 'nothing.parquet'", "error: there is no table `nothing.parquet`\n"),
-        (&format!("SELECT sum(URL) FROM '{hits}'"), "error: not supported: column `URL`, whose type can't be read yet\n"),
+        (&format!("SELECT sum(URL) FROM '{hits}'"), "error: not supported: `sum(URL)`, because it's of VARCHAR\n"),
         (&format!("SELECT sum(nope) FROM '{hits}'"), "error: there is no column `nope`\n"),
     ] {
         let output = sqlasm(&[sql]);

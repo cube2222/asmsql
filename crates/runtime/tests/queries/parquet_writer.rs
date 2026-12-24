@@ -99,6 +99,7 @@ const DELTA_BINARY_PACKED: i64 = 5;
 const DELTA_LENGTH_BYTE_ARRAY: i64 = 6;
 const DELTA_BYTE_ARRAY: i64 = 7;
 const RLE_DICTIONARY: i64 = 8;
+const BYTE_STREAM_SPLIT: i64 = 9;
 
 const DATA_PAGE: i64 = 0;
 const INDEX_PAGE: i64 = 1;
@@ -576,11 +577,20 @@ impl Writer<'_> {
             // Some values aren't in the dictionary.
             encoding = *self.random.pick(chunk.physical.encodings(self.exotic));
         }
+        // DuckDB can only read this for floats.
+        if encoding == PLAIN && self.exotic && !matches!(chunk.physical, Physical::Bytes { .. }) && self.chance(2) {
+            encoding = BYTE_STREAM_SPLIT;
+        }
         let mut detail = String::new();
         let content = match (encoding, codes) {
             // Strictly, these encodings start with something even if there are no values, which DuckDB insists on.
             _ if present.is_empty() && self.exotic && self.chance(2) => vec![],
             (PLAIN, _) => chunk.physical.plain(&present),
+            (BYTE_STREAM_SPLIT, _) => {
+                let plain = chunk.physical.plain(&present);
+                let size = plain.len() / present.len().max(1);
+                (0..size).flat_map(|byte| plain.iter().skip(byte).step_by(size)).copied().collect()
+            }
             (RLE_DICTIONARY, Some(codes)) => self.codes(&codes, chunk.dictionary.as_ref().unwrap().entries.len(), &mut detail),
             (DELTA_BINARY_PACKED, _) => self.delta(&present, chunk.physical == Physical::Int32, &mut detail),
             _ => {

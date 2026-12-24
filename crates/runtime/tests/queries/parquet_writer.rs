@@ -149,14 +149,14 @@ impl Physical<'_> {
         values.iter().flat_map(encode).collect()
     }
 
-    /// What pages can have apart from codes. DuckDB can't read the last two for decimals.
+    /// What pages can have apart from codes.
     fn encodings(self, exotic: bool) -> &'static [i64] {
         match self {
             Physical::Int32 | Physical::Int64 => &[PLAIN, DELTA_BINARY_PACKED],
-            Physical::FixedBytes(_) if exotic => &[PLAIN, DELTA_BYTE_ARRAY],
-            Physical::Bytes { .. } if exotic => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
-            Physical::Text(_) => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
-            _ => &[PLAIN],
+            Physical::FixedBytes(_) => &[PLAIN, DELTA_BYTE_ARRAY],
+            // DuckDB only reads the lengths of text.
+            Physical::Bytes { .. } if !exotic => &[PLAIN, DELTA_BYTE_ARRAY],
+            Physical::Bytes { .. } | Physical::Text(_) => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
         }
     }
 

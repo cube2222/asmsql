@@ -23,8 +23,8 @@ use std::{
 /// `{}` and a line break.
 pub const SHORTEST_LINE: usize = 3;
 
-/// What ends numbers and other values without quotes, and what ends strings. Nothing can be both.
-const ENDS: [u8; 256] = ends(b",}] \t\r\n", false);
+/// What can come after the value of a field, and what ends dates and timestamps, which are in quotes. Nothing can be both.
+const ENDS: [u8; 256] = ends(b",} \t\r\n", false);
 const STRING_ENDS: [u8; 256] = ends(b"", true);
 
 pub struct Json {
@@ -242,7 +242,7 @@ impl Format for Json {
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]) {
         match self.columns[column].kind {
             Kind::Plain(ty) => (Converter::new(ty), &ENDS),
-            Kind::Strings(Type::Text) => (Some(if self.is_long(&self.columns[column]) { Converter::JsonLongText } else { Converter::JsonText }), &STRING_ENDS),
+            Kind::Strings(Type::Text) => (Some(if self.is_long(&self.columns[column]) { Converter::JsonLongText } else { Converter::JsonText }), &ENDS),
             Kind::Strings(ty) => (Converter::new(ty), &STRING_ENDS),
             Kind::Nothing | Kind::Raw => (Some(Converter::JsonRaw), &ENDS),
         }
@@ -258,7 +258,7 @@ impl Format for Json {
         let has_many = has_many_escapes(lines.bytes, rows.iter().map(|row| places[*row as usize] as usize));
         let mut left = 0;
         memory.add_all(|free| {
-            let mut state = EscapedTexts { start: lines.bytes.as_ptr(), places: places.as_ptr(), rows: rows.as_mut_ptr(), to: free.as_mut_ptr(), texts: texts.as_mut_ptr() };
+            let mut state = EscapedTexts { start: lines.bytes.as_ptr(), places: places.as_ptr(), ends: &ENDS, rows: rows.as_mut_ptr(), to: free.as_mut_ptr(), texts: texts.as_mut_ptr() };
             left = unsafe { kernels::unescape(has_many)(&mut state, rows.len()) as usize };
             unsafe { state.to.offset_from_unsigned(free.as_ptr()) }
         });
@@ -269,8 +269,6 @@ impl Format for Json {
         let kind = self.columns[column].kind;
         match bytes[place] {
             _ if place as u32 == NOWHERE => return Ok(Value::Null),
-            // Nothing comes after the key.
-            b'\n' => return Ok(Value::Null),
             b'"' if let Kind::Strings(_) = kind => return string(bytes, place, memory).map(Value::Text),
             _ => {}
         }
@@ -302,14 +300,26 @@ fn has_many_escapes(bytes: &[u8], places: impl ExactSizeIterator<Item = usize>) 
 
 /// The text of a value exactly as it is in the file.
 fn raw(bytes: &[u8], place: usize) -> Read<&[u8]> {
-    Ok(&bytes[place..value_end(bytes, place)?])
+    let end = value_end(bytes, place)?;
+    check_end(bytes, end)?;
+    Ok(&bytes[place..end])
 }
 
 /// What a string stands for.
 fn string<'a>(bytes: &'a [u8], place: usize, memory: &'a mut Unescaped) -> Read<&'a [u8]> {
     let (end, escapes) = string_end(bytes, place + 1)?;
+    check_end(bytes, end + 1)?;
     let text = &bytes[place + 1..end];
     if escapes { unescape(text, memory).ok_or(Broken { at: place, what: "this string has an invalid escaped character" }) } else { Ok(text) }
+}
+
+/// Fails if a value can't end before this place. That can be a line that was cut off within a string, and goes on with the next one.
+fn check_end(bytes: &[u8], at: usize) -> Read<()> {
+    if is_end(bytes[at]) { Ok(()) } else { Err(Broken { at, what: NO_SEPARATOR }) }
+}
+
+fn is_end(byte: u8) -> bool {
+    ENDS[byte as usize] & 1 == 1
 }
 
 struct JsonFinder {
@@ -443,6 +453,8 @@ struct Object<'a> {
 }
 
 const NOT_AN_OBJECT: &str = "this isn't an object. Files need to have one JSON object in each line";
+const NO_VALUE: &str = "there should be a value";
+const NO_SEPARATOR: &str = "there should be a comma or a closing bracket";
 
 impl<'a> Object<'a> {
     /// The object in a line, or `None` if there's nothing in it.
@@ -466,25 +478,35 @@ impl<'a> Object<'a> {
         match bytes[at] {
             b'}' => {
                 self.at = at;
-                return Ok(None);
+                let after = skip_spaces(bytes, at + 1);
+                return if bytes[after] == b'\n' { Ok(None) } else { Err(Broken { at: after, what: "there should be a line break after an object" }) };
             }
-            b',' if !self.is_first => at = skip_spaces(bytes, at + 1),
+            b',' if !self.is_first => at += 1,
             _ if self.is_first => {}
-            _ => return Err(Broken { at, what: "there should be a comma or a closing bracket" }),
+            _ => return Err(Broken { at, what: NO_SEPARATOR }),
         }
-        if bytes[at] != b'"' {
-            return Err(Broken { at, what: if bytes[at] == b'\n' { NOT_AN_OBJECT } else { "there should be a key in quotes" } });
-        }
-        let start = at + 1;
-        let (end, _) = string_end(bytes, start)?;
-        at = skip_spaces(bytes, end + 1);
-        if bytes[at] != b':' {
-            return Err(Broken { at, what: "there should be a colon after the key" });
-        }
-        self.at = skip_spaces(bytes, at + 1);
-        self.is_first = false;
-        Ok(Some((start..end, self.at)))
+        let (key, place) = find_key(bytes, at)?;
+        (self.at, self.is_first) = (place, false);
+        Ok(Some((key, place)))
     }
+}
+
+/// The next key, without its quotes, and where its value starts.
+fn find_key(bytes: &[u8], at: usize) -> Read<(Range<usize>, usize)> {
+    let at = skip_spaces(bytes, at);
+    if bytes[at] != b'"' {
+        return Err(Broken { at, what: if bytes[at] == b'\n' { NOT_AN_OBJECT } else { "there should be a key in quotes" } });
+    }
+    let (end, _) = string_end(bytes, at + 1)?;
+    let colon = skip_spaces(bytes, end + 1);
+    if bytes[colon] != b':' {
+        return Err(Broken { at: colon, what: "there should be a colon after the key" });
+    }
+    let place = skip_spaces(bytes, colon + 1);
+    if bytes[place] == b'\n' {
+        return Err(Broken { at: place, what: NO_VALUE });
+    }
+    Ok((at + 1..end, place))
 }
 
 /// Stops at the end of the line. The bytes end with a line break, so there is one.
@@ -510,23 +532,69 @@ fn string_end(bytes: &[u8], start: usize) -> Read<(usize, bool)> {
 fn value_end(bytes: &[u8], start: usize) -> Read<usize> {
     match bytes[start] {
         b'"' => string_end(bytes, start + 1).map(|(end, _)| end + 1),
-        b'{' | b'[' => long_value_end(bytes, start).ok_or(Broken { at: start, what: "this has no closing bracket in the same line" }),
+        // If the kernel finds something wrong, the slow way tells what.
+        b'{' | b'[' => long_value_end(bytes, start).map_or_else(|| nested_end(bytes, start), Ok),
         _ => {
-            let len = bytes[start..].iter().position(|byte| ENDS[*byte as usize] & 1 == 1).expect("the last line has an end");
-            match bytes[start] {
-                b'\n' => Err(Broken { at: start, what: NOT_AN_OBJECT }),
-                _ if len == 0 => Err(Broken { at: start, what: "there should be a value" }),
-                _ => Ok(start + len),
+            let ends = |byte: &u8| is_end(*byte) || matches!(byte, b'"' | b':' | b'{' | b'[' | b']');
+            let len = bytes[start..].iter().position(ends).expect("the last line has an end");
+            if len == 0 { Err(Broken { at: start, what: NO_VALUE }) } else { Ok(start + len) }
+        }
+    }
+}
+
+/// Where a nested value ends, going from one value to the next.
+fn nested_end(bytes: &[u8], start: usize) -> Read<usize> {
+    let mut open = vec![];
+    let mut at = start;
+    loop {
+        at = skip_spaces(bytes, at);
+        let opening = bytes[at];
+        if let b'{' | b'[' = opening {
+            open.push(opening);
+            at = skip_spaces(bytes, at + 1);
+            // It can also be empty.
+            if !matches!(bytes[at], b'}' | b']') {
+                if opening == b'{' {
+                    (_, at) = find_key(bytes, at)?;
+                }
+                continue;
+            }
+        } else {
+            at = value_end(bytes, at)?;
+        }
+        // Closes any number of brackets, and goes on with the next value after a comma.
+        loop {
+            at = skip_spaces(bytes, at);
+            match (bytes[at], open.last()) {
+                (b',', last) => {
+                    at += 1;
+                    if last == Some(&b'{') {
+                        (_, at) = find_key(bytes, at)?;
+                    }
+                    break;
+                }
+                (b'}', Some(b'{')) | (b']', Some(b'[')) => {
+                    open.pop();
+                    at += 1;
+                    if open.is_empty() {
+                        return Ok(at);
+                    }
+                }
+                (b'}' | b']', _) => return Err(Broken { at, what: "this bracket closes one of the other kind" }),
+                (b'\n', _) => return Err(Broken { at: start, what: "this has no closing bracket in the same line" }),
+                _ => return Err(Broken { at, what: NO_SEPARATOR }),
             }
         }
     }
 }
 
-/// The same for a nested value or a string with escaped characters. `None` if it has no end in the same line.
+/// The end of a nested value, or of a string with escaped characters. `None` if it has none in the same line, or if something in
+/// it is wrong.
 fn long_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     let place = start as u32;
     let (mut text, mut unusual) = (Text::default(), [0; 2]);
-    let fields = Fields { start: bytes.as_ptr(), places: &place, ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
+    // This can also be a key, so whatever comes after it is checked later.
+    let fields = Fields { start: bytes.as_ptr(), places: &place, ends: &[1; 256], separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
     let left = unsafe { kernels::converter(Converter::JsonRaw)(&fields, 1, (&raw mut text).cast()) };
     (left == 0).then(|| start + text.len())
 }

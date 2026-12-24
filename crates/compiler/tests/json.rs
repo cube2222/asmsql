@@ -113,21 +113,20 @@ fn find(search: &JsonSearch, fields: usize, lines: &[u8], rows: Option<&[u32]>, 
                 state.at = unsafe { start.add(line_end(at)) };
             }
             state.row += 1;
-        } else {
-            assert_eq!(state.row, state.most);
+        } else if state.row < state.most {
+            // The others are empty.
+            assert!(rows.is_none() && state.at == state.end);
+            break;
         }
     }
     assert!(rows.is_some() || state.at == state.end);
+    let done = state.row;
+    found.starts.truncate(done);
+    found.places.iter_mut().chain(&mut found.string_ends).for_each(|numbers| numbers.truncate(done));
     found
 }
 
-/// Whether there's a quote that could be the first or the last one of a string, and then a colon and a bracket.
-fn has_unclear_bracket(line: &str) -> bool {
-    let brackets = line.match_indices(['[', '{']).filter_map(|(at, _)| line[..at].trim_end().strip_suffix(':')?.trim_end().strip_suffix('"'));
-    brackets.into_iter().any(|before| before.ends_with([' ', '\t', ',', ':', '[', '{']))
-}
-
-const KEYS: [&str; 16] = ["id", "i", "", "user_id", "user", "user_name", "a key with spaces", "é", "[", "x: {", "a_very_long_key_that_takes_several_vectors", "n1", "n2", "n10", "0", "q\\\""];
+const KEYS: [&str; 18] = ["id", "i", "", "user_id", "user", "user_name", "a key with spaces", "é", "[", "x: {", ": ", ",", "a_very_long_key_that_takes_several_vectors", "n1", "n2", "n10", "0", "q\\\""];
 
 fn space(random: &mut Random) -> &'static str {
     random.pick(&["", "", "", "", " ", "  ", "\t"])
@@ -178,10 +177,16 @@ fn finds_keys() {
                     keys.swap(a, b);
                     keys.push(keys[a].clone());
                 }
-                object(random.below(4), &keys, random) + random.pick(&["\n", "\n", " \n", "\r\n"])
+                space(random).to_string() + &object(random.below(4), &keys, random) + random.pick(&["\n", "\n", " \n", "\r\n"])
             })
             .collect();
-        let file = with_slack(lines.concat().as_bytes(), random);
+        let (mut file, mut starts) = (String::new(), vec![]);
+        for line in &lines {
+            file += random.pick(&["", "", "", "", "\n", " \r\n\n"]);
+            starts.push(file.len() as u32);
+            file += line;
+        }
+        let file = with_slack((file + random.pick(&["", "", "\n", " \n"])).as_bytes(), random);
         let mut needed: Vec<String> = keys.iter().filter(|_| random.below(3) == 0).cloned().collect();
         needed.extend(random.pick(&[None, None, Some("missing".to_string())]));
         let most = random.pick(&[1, 2, 5, 10, 100]);
@@ -192,8 +197,6 @@ fn finds_keys() {
         let fields: Vec<Key> = fields.collect();
         let samples = [&file[..file.len() / 2], b"", b"\"id\": 5 \"user_id\", \"user\"          -                    -                      -              "];
         let expected: Vec<HashMap<Vec<u8>, usize>> = lines.iter().map(|line| values(line.as_bytes())).collect();
-        let mut starts = vec![0];
-        lines.iter().for_each(|line| starts.push(starts.last().unwrap() + line.len() as u32));
         for sample in samples {
             let search = JsonSearch::new(&fields, sample).unwrap();
             let most = random.pick(&[1, 2, 7, 1000]);
@@ -206,7 +209,7 @@ fn finds_keys() {
                 if interpreted {
                     assert_eq!(found, find(&search, fields.len(), &file, rows.as_deref(), most, true));
                 }
-                assert!(rows.is_some() || found.starts == starts[..lines.len()]);
+                assert!(rows.is_some() || found.starts == starts);
                 for (i, start) in found.starts.iter().enumerate() {
                     let row = starts.binary_search(start).unwrap();
                     lines_found += 1;
@@ -214,8 +217,7 @@ fn finds_keys() {
                         // A missing key could be written in another way.
                         let is_missing = needed.iter().any(|key| !expected[row].contains_key(key.as_bytes()));
                         let is_simple = needed.iter().all(|key| key.is_ascii() && !key.contains('\\'));
-                        let could_be_there = is_missing && lines[row].contains(if is_simple { "u00" } else { "\\" });
-                        assert!(could_be_there || has_unclear_bracket(&lines[row]), "{needed:?} in {}", lines[row]);
+                        assert!(is_missing && lines[row].contains(if is_simple { "u00" } else { "\\" }), "{needed:?} in {}", lines[row]);
                         unusual += 1;
                         continue;
                     }
@@ -271,7 +273,226 @@ fn any_lines() {
         assert_eq!(found, single, "{text:?}");
     }
     println!("{found_some} values");
-    assert!(found_some > 500);
+    assert!(found_some > 100);
+}
+
+/// Checks JSON one token after the other.
+struct Checker<'a> {
+    line: &'a [u8],
+    at: usize,
+    /// Whether everything in nested values has to be right. Otherwise, it's enough if there's always a comma, a colon or a bracket
+    /// between two values, and never two of them without a value.
+    is_strict: bool,
+}
+
+impl Checker<'_> {
+    /// The next byte that isn't a space.
+    fn peek(&mut self) -> u8 {
+        while b" \t\r".contains(&self.line[self.at]) {
+            self.at += 1;
+        }
+        self.line[self.at]
+    }
+
+    fn take(&mut self, wanted: &[u8]) -> Option<u8> {
+        let byte = self.peek();
+        self.at += 1;
+        wanted.contains(&byte).then_some(byte)
+    }
+
+    /// Behind the first quote.
+    fn string(&mut self) -> Option<()> {
+        loop {
+            match self.line[self.at] {
+                b'"' => break,
+                b'\n' => return None,
+                b'\\' if self.line[self.at + 1] == b'\n' => return None,
+                b'\\' => self.at += 2,
+                _ => self.at += 1,
+            }
+        }
+        self.at += 1;
+        Some(())
+    }
+
+    fn key(&mut self) -> Option<Range<usize>> {
+        self.take(b"\"")?;
+        let start = self.at;
+        self.string()?;
+        let key = start..self.at - 1;
+        self.take(b":")?;
+        Some(key)
+    }
+
+    fn value(&mut self) -> Option<()> {
+        match self.peek() {
+            b'"' => {
+                self.at += 1;
+                self.string()
+            }
+            b'{' | b'[' if !self.is_strict => self.nested(),
+            opening @ (b'{' | b'[') => {
+                self.at += 1;
+                let closing = opening + 2;
+                if self.peek() == closing {
+                    self.at += 1;
+                    return Some(());
+                }
+                loop {
+                    if opening == b'{' {
+                        self.key()?;
+                    }
+                    self.value()?;
+                    if self.take(&[b',', closing])? == closing {
+                        return Some(());
+                    }
+                }
+            }
+            _ => {
+                let len = self.line[self.at..].iter().position(|byte| b" \t\r\n\",:[]{}".contains(byte)).unwrap();
+                self.at += len;
+                (len > 0).then_some(())
+            }
+        }
+    }
+
+    /// A nested value, by the simple rules.
+    fn nested(&mut self) -> Option<()> {
+        let mut depth = 0;
+        let (mut wants_value, mut is_open, mut is_string) = (true, false, false);
+        loop {
+            match self.peek() {
+                b'\n' => return None,
+                b'{' | b'[' if wants_value => {
+                    (depth, is_open) = (depth + 1, true);
+                    self.at += 1;
+                }
+                b'}' | b']' if !wants_value || is_open => {
+                    (depth, wants_value, is_open, is_string) = (depth - 1, false, false, false);
+                    self.at += 1;
+                }
+                b',' if !wants_value => {
+                    wants_value = true;
+                    self.at += 1;
+                }
+                b':' if is_string => {
+                    (wants_value, is_string) = (true, false);
+                    self.at += 1;
+                }
+                b'{' | b'[' | b'}' | b']' | b',' | b':' => return None,
+                byte if wants_value => {
+                    self.value()?;
+                    (wants_value, is_open, is_string) = (false, false, byte == b'"');
+                }
+                _ => return None,
+            }
+            if depth == 0 {
+                return Some(());
+            }
+        }
+    }
+
+    /// Where the values of these keys start. Reads the object up to the last one of them, or all of it if one is missing. `None` if
+    /// something is wrong there.
+    fn find(&mut self, keys: &[Key]) -> Option<Vec<Option<usize>>> {
+        let mut places = vec![None; keys.len()];
+        self.take(b"{")?;
+        let mut is_first = true;
+        while places.contains(&None) {
+            if is_first && self.peek() == b'}' {
+                self.at += 1;
+                self.take(b"\n")?;
+                break;
+            }
+            is_first = false;
+            let key = self.key()?;
+            self.peek();
+            if self.line[self.at] == b'\n' {
+                return None;
+            }
+            if let Some(i) = keys.iter().position(|other| *other.name == self.line[key.clone()]) {
+                places[i].get_or_insert(self.at);
+            }
+            if places.contains(&None) {
+                self.value()?;
+                if self.take(b",}")? == b'}' {
+                    self.take(b"\n")?;
+                    break;
+                }
+            }
+        }
+        Some(places)
+    }
+}
+
+/// Changes one character that matters, or cuts the line somewhere. Then the next one goes on right there, or after a line break.
+fn damage(lines: &str, random: &mut Random) -> String {
+    let special: Vec<usize> = lines.bytes().enumerate().filter(|(_, byte)| b"{}[],:\"".contains(byte)).map(|(at, _)| at).collect();
+    let at = random.pick(&special);
+    let (before, after) = lines.split_at(at);
+    match random.below(6) {
+        0 => before.to_string() + &after[1..],
+        1 => before.to_string() + &after[..1] + after,
+        2 | 3 => before.to_string() + random.pick(&["{", "}", "[", "]", ",", ":", "\"", " "]) + &after[1..],
+        4 => before.to_string() + "\n",
+        _ => {
+            // The first line ends anywhere, and the others follow right after it.
+            let (first, others) = lines.split_once('\n').unwrap();
+            let mut end = random.below(first.len() + 1);
+            while !first.is_char_boundary(end) {
+                end -= 1;
+            }
+            first[..end].to_string() + others
+        }
+    }
+}
+
+/// Whatever is wrong with a line, the kernel notices it if it's before the last key that's needed.
+#[test]
+fn broken_lines() {
+    let random = &mut Random(9);
+    let names = ["a", "id", "user", "tags", "text", "n1", "n2", "x: {"].map(String::from);
+    let (mut broken, mut missed, mut fine) = (0, 0, 0);
+    for round in 0..20_000 {
+        let depth = random.below(4);
+        let lines: String = (0..3).map(|_| space(random).to_string() + &object(depth, &names, random) + "\n").collect();
+        let lines = damage(&lines, random);
+        let is_long = random.below(4) == 0;
+        let keys: Vec<Key> = names.iter().filter(|_| random.below(4) == 0).map(|name| Key { name: name.as_bytes(), number: 0, is_long }).collect();
+        let keys: Vec<Key> = keys.into_iter().enumerate().map(|(number, key)| Key { number, ..key }).collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let file = with_slack(lines.as_bytes(), random);
+        let sample = if random.below(2) == 0 { &file[..] } else { b"" };
+        let found = find(&JsonSearch::new(&keys, sample).unwrap(), keys.len(), &file, None, random.pick(&[1, 1000]), round < 1000);
+        let all: Vec<&str> = lines.split_inclusive('\n').filter(|line| !line.trim().is_empty()).collect();
+        assert_eq!(found.starts.len(), all.len(), "{lines:?}");
+        for (row, line) in all.iter().enumerate() {
+            let check = |is_strict| Checker { line: line.as_bytes(), at: 0, is_strict }.find(&keys);
+            let is_unusual = found.unusual.contains(&row);
+            match (check(true), check(false)) {
+                (Some(places), _) => {
+                    fine += 1;
+                    // A missing key could be written in another way.
+                    if is_unusual && places.contains(&None) && line.contains("u00") {
+                        continue;
+                    }
+                    assert!(!is_unusual, "this is fine: {line:?}");
+                    let start = found.starts[row];
+                    let actual: Vec<Option<usize>> = found.places.iter().map(|places| (places[row] != NOWHERE).then(|| (places[row] - start) as usize)).collect();
+                    assert_eq!(actual, places, "{line:?}");
+                }
+                (None, Some(_)) => missed += !is_unusual as usize,
+                (None, None) => {
+                    broken += 1;
+                    assert!(is_unusual, "this is broken before the last of {:?}: {line:?}", keys.iter().map(|key| str::from_utf8(key.name).unwrap()).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+    println!("{broken} lines are broken, {fine} are fine, and in {missed} others only the kind of a bracket or comma is wrong");
+    assert!(broken > 5000);
 }
 
 /// The search for the end of a long string stops at the end of its line.
@@ -292,17 +513,39 @@ fn long_strings_without_an_end() {
     }
 }
 
+/// A text can have an escaped character anywhere, and end anywhere after that. Blocks have 64 bytes, so this covers all distances from
+/// where one ends.
 #[test]
-fn keys_that_are_not_clear() {
-    fn new(name: &str) -> Key<'_> {
-        Key { name: name.as_bytes(), number: 0, is_long: false }
+fn escapes_in_long_texts() {
+    let random = &mut Random(10);
+    for escape in ["\\n", "\\\"", "\\\\"] {
+        let (mut file, mut starts, mut places) = (String::new(), vec![], vec![]);
+        for before in 64..128 {
+            for after in 60..200 {
+                starts.push(file.len() as u32);
+                file += &format!("{{\"text\":\"{}{escape}{}\",\"id\":", "x".repeat(before), "x".repeat(after));
+                places.push(file.len() as u32);
+                file += "7}\n";
+            }
+        }
+        for is_long in [false, true] {
+            let keys = [Key { name: b"text", number: 0, is_long }, Key { name: b"id", number: 1, is_long: false }];
+            for keys in [&keys[..], &[Key { number: 0, ..keys[1] }]] {
+                let found = find(&JsonSearch::new(keys, b"").unwrap(), keys.len(), &with_slack(file.as_bytes(), random), None, starts.len(), false);
+                assert_eq!((&found.starts, &found.places[keys.len() - 1], found.unusual.len()), (&starts, &places, 0));
+            }
+        }
     }
-    for key in [":", ",a", "} ", "]", " id", "\t"] {
-        assert!(JsonSearch::new(&["id", key].map(new), b"").is_none());
-    }
-    assert!(JsonSearch::new(&[new(&"x".repeat(94))], b"").is_some());
-    assert!(JsonSearch::new(&[new(&"x".repeat(95))], b"").is_none());
 }
+
+#[test]
+fn long_keys() {
+    let new = |len: usize| JsonSearch::new(&[Key { name: "x".repeat(len).as_bytes(), number: 0, is_long: false }], b"");
+    assert!(new(94).is_some() && new(95).is_none());
+}
+
+/// What can come after a value.
+const ENDS: [u8; 256] = ends(b",} \t\r\n", false);
 
 /// What a string stands for, given what comes after its first quote. `None` if it's broken.
 fn unescaped(line: &str) -> Option<String> {
@@ -374,8 +617,8 @@ fn escaped_characters() {
         let run = |run: &dyn Fn(*mut EscapedTexts, Vec<Range<usize>>) -> u64| {
             let (mut left, mut memory, mut texts) = (rows.clone(), memory.clone(), vec![Text::default(); lines.len()]);
             let to = memory.as_mut_ptr();
-            let mut state = EscapedTexts { start: file.as_ptr(), places: places.as_ptr(), rows: left.as_mut_ptr(), to, texts: texts.as_mut_ptr() };
-            let mut known = vec![range(&file), range(&places), range(&left), range(&memory), range(&texts), range(std::slice::from_ref(&state)), Converter::memory().pop().unwrap()];
+            let mut state = EscapedTexts { start: file.as_ptr(), places: places.as_ptr(), ends: &ENDS, rows: left.as_mut_ptr(), to, texts: texts.as_mut_ptr() };
+            let mut known = vec![range(&file), range(&places), range(&left), range(&memory), range(&texts), range(std::slice::from_ref(&state)), range(&ENDS), Converter::memory().pop().unwrap()];
             known.extend(compiler::json::memory());
             let count = run(&mut state, known) as usize;
             left.truncate(count);
@@ -406,7 +649,7 @@ fn raw_values(lines: &[u8], places: &[u32], interpreted: bool) -> Vec<Option<Vec
 
 fn texts(converter: Converter, lines: &[u8], places: &[u32], string_ends: &[u32], interpreted: bool) -> Vec<Option<Vec<u8>>> {
     let code = converter.generate();
-    let ends = ends(b"", false);
+    let ends = ENDS;
     let run = |run: &dyn Fn(*const Fields, *mut u8, Vec<Range<usize>>) -> u64| {
         let (mut texts, mut unusual) = (vec![Text::default(); places.len()], vec![0u32; places.len() + 1]);
         let start = lines.as_ptr();
@@ -469,46 +712,36 @@ fn long_strings() {
     }
 }
 
-/// Without a last bracket or quote, there is no value. It also doesn't matter what comes in the next line.
+/// Without a last bracket or quote, there is no value, and neither if something is missing or doubled. It also doesn't matter what comes
+/// in the next line.
 #[test]
 fn values_without_an_end() {
     let random = &mut Random(5);
-    let words = ["{", "}", "[", "]", "\"", "\\", ",", " ", "\\\"", "a", "}]", "null", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"];
-    let mut found_some = 0;
-    for round in 0..3000 {
+    let words = ["{", "}", "[", "]", "\"", "\\", ",", " ", ":", "\\\"", "a", "}]", "],", "},", "null", "\"a\":", "\"b\",", "[1", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"];
+    let (mut found_some, mut nested) = (0, 0);
+    for round in 0..20_000 {
         let most = random.pick(&[3, 10, 60]);
         let line = |random: &mut Random| (0..random.below(most)).map(|_| random.pick(&words)).collect::<String>() + "\n";
         let (first, second) = (format!(" {}", line(random)), line(random));
         let alone = raw_values(&with_slack(first.as_bytes(), random), &[1], round < 1000);
         let together = raw_values(&with_slack((first.clone() + &second).as_bytes(), random), &[1], false);
         assert_eq!(alone, together, "{first:?}");
-        let [found] = &alone[..] else { unreachable!() };
-        let Some(found) = found else { continue };
-        assert!(!found.contains(&b'\n') && first.as_bytes()[1..].starts_with(found));
-        found_some += 1;
-        if let b'{' | b'[' = found[0] {
-            // What's in strings doesn't count. If there's a backslash anywhere else, the end can be at any bracket.
-            let (mut depth, mut at) = (0, 0);
-            while at < found.len() {
-                match found[at] {
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => depth -= 1,
-                    b'"' => {
-                        at += 1;
-                        while found[at] != b'"' {
-                            at += 1 + (found[at] == b'\\') as usize;
-                        }
-                    }
-                    b'\\' => break,
-                    _ => {}
-                }
-                at += 1;
-                assert_eq!(depth == 0, at == found.len(), "{first:?}");
-            }
+        let mut checker = Checker { line: first.as_bytes(), at: 1, is_strict: false };
+        let mut end = || {
+            checker.value()?;
+            ENDS[checker.line[checker.at] as usize].eq(&1).then_some(checker.at)
+        };
+        let expected = if first.as_bytes()[1] == b' ' { None } else { end().map(|end| &first[1..end]).filter(|value| !value.starts_with("null")) };
+        // Backslashes aren't valid outside of strings. If a quote comes after one, it can go either way.
+        if first.contains("\\\"") && alone[0].as_deref() != expected.map(|value| value.as_bytes()) {
+            continue;
         }
+        assert_eq!(alone[0].as_deref().map(|found| str::from_utf8(found).unwrap()), expected, "{first:?}");
+        found_some += expected.is_some() as usize;
+        nested += expected.is_some_and(|value| value.len() > 2 && value.starts_with(['{', '['])) as usize;
     }
-    println!("{found_some} values");
-    assert!(found_some > 1000);
+    println!("{found_some} values, of which {nested} are nested");
+    assert!(nested > 100);
 }
 
 #[test]

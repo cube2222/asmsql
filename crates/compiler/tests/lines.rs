@@ -53,7 +53,7 @@ impl Lines {
     }
 }
 
-const ENDS: [u8; 256] = ends(b",}] \t\r\n", true);
+const ENDS: [u8; 256] = ends(b",} \t\r\n", true);
 
 /// The values and the unusual rows, as machine code, after comparing them with those from the interpreter.
 fn run(converter: Converter, lines: &Lines, interpreted: bool) -> (Vec<u8>, Vec<u32>) {

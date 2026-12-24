@@ -29,6 +29,11 @@ pub trait Columns {
     /// A column in all rows of the batch.
     fn all(&mut self, column: usize) -> Result<ColumnBatch>;
 
+    /// Whether all rows can be read. If not, that's only an error if one of those that can't is left after filtering.
+    fn can_read_all(&mut self) -> bool {
+        true
+    }
+
     /// Only in some of its rows, which are next to each other in the result. `None` if it isn't faster than reading all of
     /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
     /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
@@ -439,6 +444,7 @@ impl<'a> Batch<'a> {
             Filtering::First | Filtering::AnyOrder => true,
             Filtering::Together => false,
         };
+        self.is_filtered = self.is_filtered || !self.order.is_empty() && !source.can_read_all();
         if self.is_filtered {
             if std::mem::take(&mut self.is_new_order) || self.filters.filtering == Filtering::AnyOrder {
                 self.reorder();

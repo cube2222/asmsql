@@ -3,14 +3,16 @@
 mod escapes;
 mod finder;
 mod nested;
+mod tokens;
 
 pub use escapes::{EscapedTexts, UnescapeFn, memory, unescape};
 pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key};
 
 use super::{Fields, Rows, nibbles};
-use backend::{B16, Builder, Cond, Function, X};
-use nested::{BLOCK, Block, bits, is, load, skip_nested, skip_string};
+use backend::{Argument, B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, X};
+use nested::{skip_nested, skip_string};
 use std::{array::from_fn, mem::offset_of};
+use tokens::{BLOCK, Block, Reader, bits, is, load};
 
 /// What takes the place of a string's end if there are escaped characters in it. See [`Fields::string_ends`].
 const HAS_ESCAPES: usize = 1;
@@ -52,7 +54,17 @@ pub fn texts(are_long: bool) -> Function {
     let last = f.ldrb(end, 0);
     f.branch_x_imm(last, Cond::Ne, b'"' as usize, unusual);
     f.place(write);
+    // If the line was cut off within the string, the next one has a quote as well.
+    let after = f.ldrb(to, 1);
+    branch_unless_end(f, rows.ends, after, unusual);
     rows.finish_text(from..to, unusual)
+}
+
+/// Jumps if a value can't end before this byte. `ends` is [`Fields::ends`].
+fn branch_unless_end(f: &mut Builder, ends: impl Argument<P>, after: Val<X>, to: Label) {
+    let ends = f.ldrb_at(ends, after);
+    let ends = f.and_x_imm(ends, Mask(BitRange { start: 0, len: 1 }));
+    f.branch_zero(ends, to);
 }
 
 /// Where a string can end, or has an escaped character.
@@ -85,11 +97,15 @@ pub fn raw_values() -> Function {
     let places = f.uninitialized::<X>();
     f.place(plain);
     let bytes = f.ldr_q(to, 0).cast();
-    let [comma, bracket, bit, visible] = [b',', b'}', b'[' ^ b'{', b' ' + 1].map(|byte| f.constant::<B16>([byte; 16]));
+    // Quotes, colons and opening brackets can't come next, but are never a part of a value either.
+    let [bit, visible] = [b'[' ^ b'{', b' ' + 1].map(|byte| f.constant::<B16>([byte; 16]));
     let folded = f.orr(bytes, bit);
-    let (commas, brackets, spaces) = (f.cmeq_16b(bytes, comma), f.cmeq_16b(folded, bracket), f.cmhi_16b(visible, bytes));
-    let ends = f.orr(commas, brackets);
-    let ends = f.orr(ends, spaces);
+    let spaces = f.cmhi_16b(visible, bytes);
+    let ends = [(bytes, b','), (bytes, b'"'), (bytes, b':'), (folded, b'{'), (folded, b'}')].into_iter().fold(spaces, |ends, (bytes, byte)| {
+        let byte = f.constant::<B16>([byte; 16]);
+        let hits = f.cmeq_16b(bytes, byte);
+        f.orr(ends, hits)
+    });
     let ends = nibbles(f, ends);
     f.set(places, ends);
     f.branch_not_zero(ends, plain_end);
@@ -113,8 +129,11 @@ pub fn raw_values() -> Function {
     f.place(nested);
     let inside = f.add_p_imm(to, 1);
     f.set(to, inside);
-    skip_nested(f, to, unusual);
+    let reader = Reader::new(f);
+    skip_nested(f, reader, to, unusual);
     f.place(write);
+    let after = f.ldrb(to, 0);
+    branch_unless_end(f, rows.ends, after, unusual);
     rows.finish_text(from..to, unusual)
 }
 

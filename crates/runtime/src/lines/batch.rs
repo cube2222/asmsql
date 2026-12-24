@@ -209,8 +209,18 @@ impl<'a, 'b> Batch<'a, 'b> {
         self.buffers.found.starts.clear();
         self.begin = self.at;
         let most = if self.at < self.careful_until { 1 } else { BATCH };
-        let next = finder.next(self.lines, self.at, most, &mut self.buffers.found);
+        let mut next = finder.next(self.lines, self.at, most, &mut self.buffers.found);
         self.others = others;
+        // If a line is broken after the fields that filters need, that doesn't matter if they remove its row. This must not depend on
+        // whether all fields were searched at once.
+        if next.is_err()
+            && others == Others::Everywhere
+            && let Some([first, _]) = &self.finders.separate
+        {
+            self.buffers.found.starts.clear();
+            next = first.next(self.lines, self.at, most, &mut self.buffers.found);
+            self.others = Others::Nowhere;
+        }
         self.rows = self.buffers.found.starts.len();
         match next.map_err(|broken| self.origin.broken(broken)) {
             Ok(next) => self.at = next,
@@ -270,7 +280,11 @@ impl<'a, 'b> Batch<'a, 'b> {
                 &every
             }
         };
-        others.find(self.lines, rows, &mut self.buffers.found).map_err(|broken| self.origin.broken(broken))
+        let found = others.find(self.lines, rows, &mut self.buffers.found);
+        if found.is_err() {
+            self.others = Others::Nowhere;
+        }
+        found.map_err(|broken| self.origin.broken(broken))
     }
 
     /// Converts a field in all rows of the batch, or only in some of them.
@@ -389,6 +403,10 @@ impl Columns for Batch<'_, '_> {
 
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
         self.read(column, Some(rows), are_last).map(Some)
+    }
+
+    fn can_read_all(&mut self) -> bool {
+        self.find_others(None).is_ok()
     }
 }
 

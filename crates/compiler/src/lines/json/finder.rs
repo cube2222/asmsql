@@ -1,30 +1,29 @@
 //! Generates the kernel that finds fields in lines of JSON.
 //!
-//! It doesn't go from one key to the next. Instead, it searches for all keys that are needed at once, in 64 bytes at a time, and
-//! never looks at anything in between:
+//! It doesn't go from one key to the next. Instead, it finds all places that matter in 64 bytes at once, and only looks at these:
 //!
 //! ```text
-//! {"id": 5, "text": "say \"hi\"", "tags": ["id", 7], "user": "x", "size": 3}⏎
-//! ·^···············································································    a quote, and then the start of a needed key
-//! ········································^·········································    a bracket
-//!  id                                     skipped                  size       ⏎
+//! {"id": 5, "text": "say \"hi\"", "tags": ["id", 7], "user": "x" "size": 3}⏎
+//! ·^······································^··································^    a key that could be needed, a bracket, or a line break
+//! ·································································^··········    something that can't come here
+//!  id                                     skipped                  error
 //! ```
 //!
-//! That finds the right places, because a line can't have the text `"size"` with a colon after it in any other meaning: quotes
-//! within a string have a backslash before them. The only exception are keys of nested objects. So these are skipped, and
-//! brackets have to be found as well. If a bracket is a part of a string, no key with a colon is right before it.
+//! To know what's a key, it has to know what's in a string, and what comes before that. This also shows whether all commas, colons
+//! and values are where they should be, see `tokens.rs`. In the middle of a long text, none of that is necessary.
 //!
 //! The next key is usually the one that came next in the sample, so the kernel first compares with that. If its value is usually a
-//! long string, the kernel searches for the end of that, which takes fewer instructions. After the last key that's needed, it only
-//! searches for the end of the line.
+//! long string, it also writes down where that ends. After the last key that's needed, it only searches for the end of the line.
+//! What comes there isn't checked, and neither is the value of that key. Whoever converts it has to do that.
 //!
 //! Lines that aren't as they usually are go to whoever called the kernel. These are ones that are broken before the last key
 //! that's needed, and ones where a key is missing that could be written with escaped characters.
 
 use super::{
     HAS_ESCAPES,
-    nested::{self, BLOCK, Block, any, bits, fold_brackets, is, load, skip_nested},
+    nested::{look_back, skip_nested, skip_spaces_back},
     string_ends,
+    tokens::{self, BLOCK, Block, Reader, any, bits, is, load},
 };
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ptr::null};
@@ -117,6 +116,8 @@ pub struct JsonFinder {
     some_rows: bool,
     count: Count,
     probes: [Option<Probe>; 2],
+    /// Whether to compare the probes at all places at once. Otherwise, every key is looked at.
+    is_filtered: bool,
     /// How many vectors the longest key takes with its quotes.
     vectors: usize,
     /// Whether any of them has long strings.
@@ -149,24 +150,24 @@ const LONGEST: usize = 6 * 16;
 /// How far away from the quote a probe can be, so that everything it reads is within the slack after the lines.
 const FURTHEST: usize = 40;
 
-/// How much a probe and a wrong place cost in comparison, in the time that one probe takes for a block.
-const WRONG_PLACE: usize = 6;
+/// About how many cycles it takes to compare one probe in a block, to compare another one, and to look at a key that isn't needed.
+const ONE_PROBE: usize = 4;
+const SECOND_PROBE: usize = 2;
+const OTHER_KEY: usize = 10;
 
-/// The most quotes of the sample to look at.
-const MOST_QUOTES: usize = 512;
+/// The most keys of the sample to look at.
+const MOST_KEYS: usize = 512;
 
 impl JsonSearch {
-    /// For keys in the order in which they usually come. The sample is only used to find out what's fast. `None` if there's a key
-    /// that the kernel can't search for.
+    /// For keys in the order in which they usually come. The sample is only used to find out what's fast. `None` if a key is too long
+    /// for the kernel.
     pub fn new(keys: &[Key], sample: &[u8]) -> Option<JsonSearch> {
-        // After a string, there can only be one of these. So a quote before anything else has to be the first one.
-        let is_clear = |name: &[u8]| name.first().is_none_or(|byte| !b",:}] \t\r".contains(byte));
-        if keys.iter().any(|key| !is_clear(key.name) || key.name.len() + 2 > LONGEST) {
+        if keys.iter().any(|key| key.name.len() + 2 > LONGEST) {
             return None;
         }
         let quoted: Vec<Vec<u8>> = keys.iter().map(|key| [b"\"", key.name, b"\""].concat()).collect();
         let groups = groups(&quoted);
-        let offsets = Offsets::new(&quoted, &groups, sample);
+        let probes = Probes::new(&quoted, &groups, sample);
         let longest = quoted.iter().map(|key| key.len()).max().unwrap_or(0);
         let vectors = longest.div_ceil(16);
         let finder = JsonFinder {
@@ -176,7 +177,8 @@ impl JsonSearch {
                 1 => Count::One,
                 _ => Count::Several,
             },
-            probes: offsets.0.map(|offset| offset.map(|offset| if same_byte(&quoted, offset).is_some() { Probe::Same } else { Probe::Table })),
+            probes: probes.offsets.map(|offset| offset.map(|offset| if same_byte(&quoted, offset).is_some() { Probe::Same } else { Probe::Table })),
+            is_filtered: probes.are_worth_it,
             vectors,
             has_long: keys.iter().any(|key| key.is_long),
             any_escapes: keys.iter().any(|key| !key.name.is_ascii() || key.name.contains(&b'\\') || key.name.contains(&b'/')),
@@ -201,10 +203,10 @@ impl JsonSearch {
             memory[head + keys.len() * size + vectors][0] = 0xff;
         }
         let search = Search {
-            wanted: offsets.0.map(|offset| offset.map_or([0; 16], |offset| same_byte(&quoted, offset).map_or_else(|| table(&quoted, &groups, offset), |byte| [byte; 16]))),
-            groups: offsets.0.map(|offset| offset.map_or([0xff; 16], |offset| table(&quoted, &groups, offset))),
+            wanted: probes.offsets.map(|offset| offset.map_or([0; 16], |offset| same_byte(&quoted, offset).map_or_else(|| table(&quoted, &groups, offset), |byte| [byte; 16]))),
+            groups: probes.offsets.map(|offset| offset.map_or([0xff; 16], |offset| table(&quoted, &groups, offset))),
             first: from_fn(|group| (0..keys.len()).find(|key| groups[*key] == group).map_or(null(), address)),
-            offsets: offsets.0.map(|offset| offset.unwrap_or(0)),
+            offsets: probes.offsets.map(|offset| offset.unwrap_or(0)),
             keys: address(0),
             count: keys.len(),
         };
@@ -255,37 +257,42 @@ fn table(keys: &[Vec<u8>], groups: &[usize], offset: usize) -> [u8; 16] {
     from_fn(|half| keys.iter().zip(groups).filter(|(key, _)| has(key, half)).fold(0, |bits, (_, group)| bits | 1 << group))
 }
 
-/// Where the probes are.
-struct Offsets([Option<usize>; 2]);
+/// Which bytes of a key to compare first, and whether that's better than looking at every key.
+struct Probes {
+    offsets: [Option<usize>; 2],
+    are_worth_it: bool,
+}
 
-impl Offsets {
-    /// Finds the ones with the fewest wrong places in the sample.
-    fn new(keys: &[Vec<u8>], groups: &[usize], sample: &[u8]) -> Offsets {
+impl Probes {
+    /// Finds the ones that take the least time in the sample.
+    fn new(keys: &[Vec<u8>], groups: &[usize], sample: &[u8]) -> Probes {
         let longest = keys.iter().map(|key| key.len()).max().unwrap_or(0).min(FURTHEST);
-        let quotes: Vec<usize> = (0..sample.len().saturating_sub(FURTHEST)).filter(|at| sample[*at] == b'"').collect();
-        if quotes.is_empty() {
-            return Offsets([(longest > 1).then_some(1), None]);
+        let is_key = |at: &usize| sample[*at] == b'"' && matches!(sample[..*at].trim_ascii_end().last(), Some(b',' | b'{'));
+        let places: Vec<usize> = (0..sample.len().saturating_sub(FURTHEST)).filter(is_key).collect();
+        if places.is_empty() {
+            return Probes { offsets: [(longest > 1).then_some(1), None], are_worth_it: false };
         }
-        let step = quotes.len().div_ceil(MOST_QUOTES);
-        let quotes: Vec<usize> = quotes.into_iter().step_by(step).collect();
-        // The groups that each quote could belong to if there's only a probe at this offset.
+        let step = places.len().div_ceil(MOST_KEYS);
+        let places: Vec<usize> = places.into_iter().step_by(step).collect();
+        let needed = places.iter().filter(|at| keys.iter().any(|key| sample[**at..].starts_with(key))).count();
+        // The groups that each key could belong to if there's only a probe at this offset.
         let hits = (1..longest).map(|offset| {
             let (same, table) = (same_byte(keys, offset), table(keys, groups, offset));
             let hit = |at: &usize| {
                 let byte = sample[at + offset];
                 if same.is_some_and(|same| same != byte) { 0 } else { table[byte as usize % 16] }
             };
-            quotes.iter().map(hit).collect()
+            places.iter().map(hit).collect()
         });
         let hits: Vec<Vec<u8>> = hits.collect();
         let count = |a: usize, b: usize| hits[a].iter().zip(&hits[b]).filter(|(a, b)| *a & *b != 0).count();
-        let one = (0..hits.len()).map(|a| (count(a, a), [a, a])).min();
-        let two = (0..hits.len()).flat_map(|a| (0..a).map(move |b| [b, a])).map(|[a, b]| (count(a, b), [a, b])).min();
-        match (one, two) {
-            (Some((one, _)), Some((two, [a, b]))) if (one - two) * step * WRONG_PLACE > sample.len() / BLOCK => Offsets([Some(a + 1), Some(b + 1)]),
-            (Some((_, [a, _])), _) => Offsets([Some(a + 1), None]),
-            _ => Offsets([None, None]),
-        }
+        let one = (0..hits.len()).map(|a| (count(a, a), [Some(a + 1), None])).min();
+        let two = (0..hits.len()).flat_map(|a| (0..a).map(move |b| (b, a))).map(|(a, b)| (count(a, b), [Some(a + 1), Some(b + 1)])).min();
+        let cost = |others: usize, per_block: usize| others * step * OTHER_KEY + sample.len() / BLOCK * per_block;
+        let one = one.map(|(count, offsets)| (cost(count.saturating_sub(needed), ONE_PROBE), offsets));
+        let two = two.map(|(count, offsets)| (cost(count.saturating_sub(needed), ONE_PROBE + SECOND_PROBE), offsets));
+        let Some((least, offsets)) = one.into_iter().chain(two).min() else { return Probes { offsets: [None, None], are_worth_it: false } };
+        Probes { offsets, are_worth_it: least < cost(places.len() - needed, 0) }
     }
 }
 
@@ -315,12 +322,21 @@ struct Code {
     left: Var<X>,
     /// The current place.
     place: Var<P>,
+    /// `None` if there are no fields. Then only the line breaks matter.
+    reader: Option<Reader>,
+    /// 1 if the last block ended in a value of the object, or before one: after its colon.
+    in_value: Var<X>,
+    /// Places in the current block that show that the line is broken.
+    wrong: Var<X>,
+    /// Where a line can't end in the current block: in a string, or where a value or a comma has to come next.
+    unfinished: Var<X>,
     wanted: [Var<B16>; 2],
     offsets: [Var<X>; 2],
 
     /// Starts the next row.
     next_line: Label,
-    /// Searches the block at `at`.
+    /// Searches the block after the current one, or the one at `at`.
+    next_block: Label,
     search_block: Label,
     /// Takes the next place from the current block.
     next_place: Label,
@@ -356,13 +372,14 @@ impl JsonFinder {
             let number = f.ldr_x(arguments, offset);
             f.variable(number)
         });
-        let [found, number]: [Var<X>; 2] = from_fn(|_| f.uninitialized());
+        let [found, number, in_value, wrong, unfinished]: [Var<X>; 5] = from_fn(|_| f.uninitialized());
         let [at, place]: [Var<P>; 2] = from_fn(|_| f.uninitialized());
-        let [next_line, search_block, next_place, unusual] = from_fn(|_| f.label());
+        let reader = (self.count != Count::Nothing).then(|| Reader::new(&mut f));
+        let [next_line, next_block, search_block, next_place, unusual] = from_fn(|_| f.label());
         let number = if self.some_rows { number } else { row };
         let code = Code {
-            f, kind: self, arguments, start, end, starts, places, nowhere, search, keys, count, most, row, number, line, at, found, key, left, place, wanted, offsets, next_line,
-            search_block, next_place, unusual,
+            f, kind: self, arguments, start, end, starts, places, nowhere, search, keys, count, most, row, number, line, at, found, key, left, place, reader, in_value, wrong, unfinished, wanted, offsets, next_line,
+            next_block, search_block, next_place, unusual,
         };
         code.generate()
     }
@@ -373,15 +390,25 @@ impl Code {
         let done = self.f.label();
         self.start_line(done);
         self.blocks();
-        if self.kind.count != Count::Nothing {
+        if let Some(reader) = self.reader {
             let (is_key, other, key) = (self.f.label(), self.f.label(), self.key);
             self.branch_different(key, other);
+            // It can have the right name, but be in the wrong place.
+            let is_wrong = self.is_here(self.wrong);
+            self.f.branch_not_zero(is_wrong, self.unusual);
             self.f.place(is_key);
-            self.take_value();
+            self.take_value(reader);
             self.f.place(other);
-            self.other_places(is_key);
+            self.other_places(reader, is_key);
         }
         self.end_line();
+        if let Some(reader) = self.reader {
+            reader.skip_text(&mut self.f, self.at, self.search_block);
+            self.f.set_rare(true);
+            self.read_block(reader, true, self.next_block);
+            self.f.jump(self.next_place);
+            self.f.set_rare(false);
+        }
         self.f.place(done);
         self.finish(0);
         let unusual = self.unusual;
@@ -413,18 +440,31 @@ impl Code {
             let left = f.distance(self.end, self.line);
             f.branch_zero(left, done);
         }
+        f.set(self.at, self.line.fixed());
+        let (is_open, is_space) = (f.label(), f.label());
+        f.set_rare(true);
+        let next = f.place_here();
+        let first = f.ldrb(self.at, 0);
+        let after = f.add_p_imm(self.at, 1);
+        f.set(self.at, after);
+        f.branch_x_imm(first, Cond::Eq, b'{' as usize, is_open);
+        f.branch_x_imm(first, Cond::Above, b' ' as usize, self.unusual);
+        f.branch_x_imm(first, Cond::Ne, b'\n' as usize, is_space);
+        // Lines without anything in them aren't rows.
+        f.set(self.line, self.at.fixed());
+        f.jump(self.next_line);
+        f.place(is_space);
+        f.jump(next);
+        f.set_rare(false);
+        f.place(is_open);
         self.open_line();
-        let f = &mut self.f;
-        let at = f.add_p_imm(self.line, 1);
-        f.set(self.at, at);
-        f.jump(self.search_block);
+        self.start_object();
+        self.f.jump(self.search_block);
     }
 
-    /// Goes on if a line starts with a bracket.
+    /// Prepares for the keys of the next line.
     fn open_line(&mut self) {
         let f = &mut self.f;
-        let first = f.ldrb(self.line, 0);
-        f.branch_x_imm(first, Cond::Ne, b'{' as usize, self.unusual);
         if !self.kind.some_rows {
             let start = f.distance(self.line, self.start);
             f.str_w_at(start, self.starts, self.row);
@@ -433,22 +473,71 @@ impl Code {
         f.set(self.left, self.count.fixed());
     }
 
+    /// The next block starts after the first bracket of a line.
+    fn start_object(&mut self) {
+        if let Some(reader) = self.reader {
+            reader.start(&mut self.f, true);
+            self.set_in_value(false);
+        }
+    }
+
+    fn set_in_value(&mut self, in_value: bool) {
+        let in_value = self.f.mov_x_imm(in_value as usize);
+        self.f.set(self.in_value, in_value);
+    }
+
     /// Searches one block after the other, and goes on with a place.
     fn blocks(&mut self) {
-        let next_block = self.f.place_here();
+        let next_block = self.next_block;
+        self.f.place(next_block);
         let at = self.f.add_p_imm(self.at, BLOCK);
         self.f.set(self.at, at);
         self.f.place(self.search_block);
-        let hits = self.compare_block();
-        let f = &mut self.f;
-        let any = any(f, hits);
-        f.branch_zero(any, next_block);
-        let places = bits(f, hits);
-        f.set(self.found, places);
-
-        f.place(self.next_place);
-        f.branch_zero(self.found, next_block);
+        if let Some(reader) = self.reader {
+            self.read_block(reader, false, next_block);
+        } else {
+            let f = &mut self.f;
+            let bytes = load(f, self.at.fixed());
+            let breaks = is(f, bytes, b'\n');
+            let any = any(f, breaks);
+            f.branch_zero(any, next_block);
+            let places = bits(f, breaks);
+            f.set(self.found, places);
+        }
+        self.f.place(self.next_place);
+        self.f.branch_zero(self.found, next_block);
         self.take_place();
+    }
+
+    /// Finds line breaks, brackets that open something, what could be a needed key, and what's wrong. Goes on with the next block if
+    /// there's nothing. See [`Reader::tokens`] for `escapes`.
+    fn read_block(&mut self, reader: Reader, escapes: bool, next_block: Label) {
+        let tokens = reader.tokens(&mut self.f, self.at, escapes);
+        let hits = self.kind.is_filtered.then(|| self.compare_probes());
+        let f = &mut self.f;
+        // Colons take turns with commas and the last bracket. So the difference between the two numbers has only ones from each colon up
+        // to before the next one of the others, which is where values are. If one of them is missing, a bit is wrong at the next one.
+        let starts = f.add_x(tokens.colons, self.in_value);
+        let (values, in_value) = f.sub_x_borrow(tokens.ends, starts);
+        f.set(self.in_value, in_value);
+        let turns = f.orr_x(tokens.ends, tokens.colons);
+        let out_of_turn = f.eor_x(values, tokens.colons);
+        let out_of_turn = f.and_x(out_of_turn, turns);
+        // Outside of values, there can only be keys.
+        let wanted = f.bic_x(tokens.wanted, values);
+        let not_keys = f.bic_x(wanted, tokens.strings);
+        let wrong = f.orr_x(tokens.wrong, out_of_turn);
+        let wrong = f.orr_x(wrong, not_keys);
+        let keys = f.and_x(wanted, tokens.strings);
+        let keys = hits.map_or(keys, |hits| f.and_x(keys, hits));
+        let found = f.orr_x(keys, tokens.opening);
+        let found = f.orr_x(found, tokens.breaks);
+        let found = f.orr_x(found, wrong);
+        f.branch_zero(found, next_block);
+        f.set(self.found, found);
+        f.set(self.wrong, wrong);
+        let unfinished = f.orr_x(tokens.in_strings, values);
+        f.set(self.unfinished, unfinished);
     }
 
     /// Sets the current place to the next one that was found in the block. There has to be one.
@@ -462,17 +551,10 @@ impl Code {
         f.set(self.found, others);
     }
 
-    /// Where there's a line break, a bracket that opens something, or what could be a needed key.
-    fn compare_block(&mut self) -> Block {
+    /// Where a needed key could start in the current block.
+    fn compare_probes(&mut self) -> Val<X> {
         let f = &mut self.f;
-        let bytes = load(f, self.at.fixed());
-        let breaks = is(f, bytes, b'\n');
-        if self.kind.count == Count::Nothing {
-            return breaks;
-        }
-        let folded = fold_brackets(f, bytes);
-        let brackets = is(f, folded, b'{');
-        let mut keys = is(f, bytes, b'"');
+        let mut all: Option<Block> = None;
         for (i, probe) in self.kind.probes.into_iter().enumerate() {
             let Some(probe) = probe else { continue };
             let at = f.add_p(self.at, self.offsets[i]);
@@ -488,16 +570,14 @@ impl Code {
                     })
                 }
             };
-            keys = from_fn(|i| f.and(keys[i], hits[i]));
+            all = Some(all.map_or(hits, |all| from_fn(|i| f.and(all[i], hits[i]))));
         }
+        let mut hits = all.expect("there's a probe");
         if self.kind.probes.contains(&Some(Probe::Table)) {
             // These have a bit for each group.
-            keys = keys.map(|keys| f.cmtst_16b(keys, keys));
+            hits = hits.map(|hits| f.cmtst_16b(hits, hits));
         }
-        from_fn(|i| {
-            let others = f.orr(breaks[i], brackets[i]);
-            f.orr(others, keys[i])
-        })
+        bits(f, hits)
     }
 
     /// Jumps if the current place doesn't have this key.
@@ -521,16 +601,13 @@ impl Code {
     }
 
     /// Sets the place of a field, given that its key is at the current one.
-    fn take_value(&mut self) {
+    fn take_value(&mut self, reader: Reader) {
         let len = self.info(offset_of!(KeyInfo, len));
         let number = self.info(offset_of!(KeyInfo, number));
+        let is_long = self.info(offset_of!(KeyInfo, is_long));
         let (all_found, is_apart, no_value, set) = (self.f.label(), self.f.label(), self.f.label(), self.f.label());
         let f = &mut self.f;
         let value: Var<P> = f.uninitialized();
-        // Another key can end with the same text, after a quote that's a part of it.
-        let before = f.sub_p_imm(self.place, 1);
-        let before = f.ldrb(before, 0);
-        f.branch_x_imm(before, Cond::Eq, b'\\' as usize, self.next_place);
         let len = f.ldr_x(self.key, len);
         let after = f.add_p(self.place, len);
         f.set(value, after);
@@ -555,30 +632,31 @@ impl Code {
         let left = f.sub_x_imm(self.left, 1);
         f.set(self.left, left);
         f.branch_zero(left, all_found);
+        let long = f.label();
         if self.kind.has_long {
-            self.long_string(value);
+            let is_long = f.ldr_x(self.key, is_long);
+            f.branch_not_zero(is_long, long);
         }
-        let f = &mut self.f;
         let next = f.add_p_imm(self.key, key_size(self.kind.vectors));
         f.set(self.key, next);
         f.jump(self.next_place);
+        f.place(long);
+        if self.kind.has_long {
+            self.long_string(reader, value);
+        }
 
-        // There's something between the key and the colon, or it's a string and not a key.
+        // There can be more spaces.
+        let f = &mut self.f;
+        let after_colon = f.label();
+        f.set_rare(true);
         f.place(is_apart);
         let byte = f.ldrb(value, 0);
-        let (after_colon, others) = (f.label(), f.label());
         f.branch_x_imm(byte, Cond::Eq, b':' as usize, after_colon);
-        f.branch_x_imm(byte, Cond::Above, b' ' as usize, others);
+        f.branch_x_imm(byte, Cond::Above, b' ' as usize, self.unusual);
         f.branch_x_imm(byte, Cond::Eq, b'\n' as usize, self.unusual);
         let next = f.add_p_imm(value, 1);
         f.set(value, next);
         f.jump(is_apart);
-        f.place(others);
-        let byte = f.ldrb(value, 0);
-        f.branch_x_imm(byte, Cond::Eq, b',' as usize, self.next_place);
-        f.branch_x_imm(byte, Cond::Eq, b'}' as usize, self.next_place);
-        f.jump(self.unusual);
-
         f.place(after_colon);
         let next = f.add_p_imm(value, 1);
         f.set(value, next);
@@ -587,21 +665,25 @@ impl Code {
         f.branch_x_imm(byte, Cond::Above, b' ' as usize, set);
         f.branch_x_imm(byte, Cond::Eq, b'\n' as usize, self.unusual);
         f.jump(after_colon);
+        f.set_rare(false);
 
         f.place(all_found);
         self.leave_line();
     }
 
-    /// If the current key usually has a long string, finds the end of it, and goes on after that.
-    fn long_string(&mut self, value: Var<P>) {
-        let (is_long, number) = (self.info(offset_of!(KeyInfo, is_long)), self.info(offset_of!(KeyInfo, number)));
+    /// The value of the current key is usually a long string. Finds its end, and goes on with that block.
+    fn long_string(&mut self, reader: Reader, value: Var<P>) {
+        let number = self.info(offset_of!(KeyInfo, number));
         let f = &mut self.f;
-        let (block, found, done) = (f.label(), f.label(), f.label());
+        let (block, found, is_string) = (f.label(), f.label(), f.label());
         let places: Var<X> = f.uninitialized();
-        let is_long = f.ldr_x(self.key, is_long);
-        f.branch_zero(is_long, done);
-        let first = f.ldrb(value, 0);
-        f.branch_x_imm(first, Cond::Ne, b'"' as usize, done);
+        let (first, number) = (f.ldrb(value, 0), f.ldr_x(self.key, number));
+        let number = f.variable(number);
+        let next = f.add_p_imm(self.key, key_size(self.kind.vectors));
+        f.set(self.key, next);
+        f.branch_x_imm(first, Cond::Eq, b'"' as usize, is_string);
+        f.jump(self.next_place);
+        f.place(is_string);
         let inside = f.add_p_imm(value, 1);
         f.set(self.at, inside);
 
@@ -619,25 +701,17 @@ impl Code {
         f.place(found);
         let place = f.trailing_zeros_x(places);
         let place = f.add_p(self.at, place);
-        // Everything before this was searched. The next block starts there.
-        let at = f.sub_p_imm(place, BLOCK - 1);
-        f.set(self.at, at);
-        let zero = f.mov_x_imm(0);
-        f.set(self.found, zero);
         let byte = f.ldrb(place, 0);
         let end = f.distance(place, self.start);
         let escaped = f.constant::<X>(HAS_ESCAPES as u64);
         let quote = f.constant::<X>(b'"' as u64);
         let end = f.select_x(byte, Cond::Eq, quote, end, escaped);
-        let number = f.ldr_x(self.key, number);
         let ends = f.ldr_p(self.arguments, offset_of!(JsonLines, string_ends));
         let ends = f.ldr_p_at(ends, number);
         f.str_w_at(end, ends, self.number);
-        f.branch_x(byte, Cond::Eq, quote, done);
-        // If that's a line break, it has to be found again.
-        let at = f.sub_p_imm(self.at, 1);
-        f.set(self.at, at);
-        f.place(done);
+        reader.start_in_string(f);
+        self.set_in_value(true);
+        self.f.jump(self.search_block);
     }
 
     /// Goes to the next line, after the last field that's needed in this one.
@@ -648,12 +722,20 @@ impl Code {
             return;
         }
         let far = self.f.label();
-        let near = self.f.place_here();
-        self.f.branch_zero(self.found, far);
-        self.take_place();
         let f = &mut self.f;
-        let byte = f.ldrb(self.place, 0);
-        f.branch_x_imm(byte, Cond::Ne, b'\n' as usize, near);
+        // The line can end in the current block. This looks for it again, because nothing else needs a register for that.
+        let bytes = load(f, self.at.fixed());
+        let breaks = is(f, bytes, b'\n');
+        let breaks = bits(f, breaks);
+        let breaks = f.and_x(breaks, self.found);
+        f.branch_zero(breaks, far);
+        let first = f.trailing_zeros_x(breaks);
+        let place = f.add_p(self.at, first);
+        f.set(self.place, place);
+        let before = f.sub_x_imm(breaks, 1);
+        let until = f.eor_x(breaks, before);
+        let others = f.bic_x(self.found, until);
+        f.set(self.found, others);
         self.end_line();
 
         // Nothing else matters from here on.
@@ -695,11 +777,17 @@ impl Code {
         // What's found after the last line isn't a part of it.
         let left = f.distance(self.end, self.line);
         f.branch_zero(left, self.next_line);
-        self.open_line();
+        let first = f.ldrb(self.line, 0);
+        f.branch_x_imm(first, Cond::Ne, b'{' as usize, self.next_line);
         if self.kind.count == Count::Nothing {
+            self.open_line();
             self.f.jump(self.next_place);
             return;
         }
+        // If the end of the line is broken, that's not an error, but it says nothing about the next one.
+        let is_unfinished = self.is_here(self.unfinished);
+        self.f.branch_not_zero(is_unfinished, self.next_line);
+        self.open_line();
         // The first place in the line is its bracket.
         let f = &mut self.f;
         let others = f.sub_x_imm(self.found, 1);
@@ -708,22 +796,55 @@ impl Code {
         f.jump(self.next_place);
     }
 
-    /// If the current place doesn't have the key that should come next, it can be a nested value, another key, or something that
-    /// doesn't matter. Goes on if it's the end of the line.
-    fn other_places(&mut self, is_key: Label) {
-        let (is_break, is_bracket) = (self.f.label(), self.f.label());
+    /// 1 if the bit for the current place is set, or 0.
+    fn is_here(&mut self, bits: Var<X>) -> Val<X> {
         let f = &mut self.f;
+        let bit = f.distance(self.place, self.at);
+        let bits = f.lsr_x_by(bits, bit);
+        f.and_x_imm(bits, Mask(BitRange { start: 0, len: 1 }))
+    }
+
+    /// If the current place doesn't have the key that should come next, it can be a nested value, another key, or something
+    /// that's wrong. Goes on if it's the end of the line.
+    fn other_places(&mut self, reader: Reader, is_key: Label) {
+        let (is_break, is_bracket, is_wrong) = (self.f.label(), self.f.label(), self.f.label());
+        let is_wrong_here = self.is_here(self.wrong);
+        let f = &mut self.f;
+        f.branch_not_zero(is_wrong_here, is_wrong);
         let byte = f.ldrb(self.place, 0);
         f.branch_x_imm(byte, Cond::Eq, b'\n' as usize, is_break);
         f.branch_x_imm(byte, Cond::Ne, b'"' as usize, is_bracket);
         if self.kind.count == Count::Several {
             self.other_key(is_key);
         }
-        self.f.jump(self.next_place);
-        self.f.place(is_bracket);
-        self.bracket();
+        let f = &mut self.f;
+        f.jump(self.next_place);
+
+        f.place(is_bracket);
+        let inside = f.add_p_imm(self.place, 1);
+        f.set(self.at, inside);
+        let nested = reader.another(f);
+        skip_nested(f, nested, self.at, self.unusual);
+        reader.start(f, false);
+        self.set_in_value(true);
+        self.f.jump(self.search_block);
+
+        // An object without anything in it isn't wrong.
+        let f = &mut self.f;
+        f.set_rare(true);
+        f.place(is_wrong);
+        let byte = f.ldrb(self.place, 0);
+        f.branch_x_imm(byte, Cond::Ne, b'}' as usize, self.unusual);
+        look_back(f, self.place, self.unusual);
+        let after = f.add_p_imm(self.place, 1);
+        f.set(self.at, after);
+        reader.start(f, false);
+        self.set_in_value(false);
+        self.f.jump(self.search_block);
+
         self.f.place(is_break);
         self.missing_key();
+        self.f.set_rare(false);
     }
 
     /// Finds out which of the other keys is at the current place, if any. Only looks at those in the right groups.
@@ -771,67 +892,16 @@ impl Code {
         f.jump(is_key);
     }
 
-    /// Moves a pointer back to the last character that isn't a space. That's the first bracket of the line at the latest.
-    fn skip_spaces_back(&mut self, before: Var<P>) {
-        let f = &mut self.f;
-        let (next, visible) = (f.place_here(), f.label());
-        let byte = f.ldrb(before, 0);
-        f.branch_x_imm(byte, Cond::Above, b' ' as usize, visible);
-        let next_before = f.sub_p_imm(before, 1);
-        f.set(before, next_before);
-        f.jump(next);
-        f.place(visible);
-    }
-
-    /// Skips a nested value if the bracket at the current place opens one, and not if it's in a string. A value has a key before it.
-    fn bracket(&mut self) {
-        let before = self.f.sub_p_imm(self.place, 1);
-        let before = self.f.variable(before);
-        for wanted in [b':', b'"'] {
-            self.skip_spaces_back(before);
-            let f = &mut self.f;
-            let byte = f.ldrb(before, 0);
-            f.branch_x_imm(byte, Cond::Ne, wanted as usize, self.next_place);
-            let next_before = f.sub_p_imm(before, 1);
-            f.set(before, next_before);
-        }
-        // That's either the last quote of a key, or the first one of a string like `": {"`.
-        let f = &mut self.f;
-        let (is_nested, slashes) = (f.label(), f.label());
-        let byte = f.ldrb(before, 0);
-        f.branch_x_imm(byte, Cond::BelowEq, b' ' as usize, self.unusual);
-        for first in [b',', b':', b'[', b'{'] {
-            f.branch_x_imm(byte, Cond::Eq, first as usize, self.unusual);
-        }
-        f.branch_x_imm(byte, Cond::Ne, b'\\' as usize, is_nested);
-        // An odd number of backslashes means that the quote is a part of a string.
-        let zero = f.mov_x_imm(0);
-        let is_odd = f.variable(zero);
-        f.place(slashes);
-        let one = f.mov_x_imm(1);
-        let other = f.eor_x(is_odd, one);
-        f.set(is_odd, other);
-        let next_before = f.sub_p_imm(before, 1);
-        f.set(before, next_before);
-        let byte = f.ldrb(next_before, 0);
-        f.branch_x_imm(byte, Cond::Eq, b'\\' as usize, slashes);
-        f.branch_not_zero(is_odd, self.next_place);
-
-        f.place(is_nested);
-        let inside = f.add_p_imm(self.place, 1);
-        f.set(self.at, inside);
-        skip_nested(f, self.at, self.unusual);
-        f.jump(self.search_block);
-    }
-
-    /// At the end of a line that doesn't have all keys, checks that it wasn't cut off, and looks for keys that are written in
-    /// another way than in the sample.
+    /// At the end of a line that doesn't have all keys, checks that it ends with the last bracket of the object, and looks for keys that
+    /// are written in another way than in the sample.
     fn missing_key(&mut self) {
+        let is_unfinished = self.is_here(self.unfinished);
         let f = &mut self.f;
+        f.branch_not_zero(is_unfinished, self.unusual);
+        // Some bracket was the last one, but it could be of the wrong kind.
         let before = f.sub_p_imm(self.place, 1);
         let before = f.variable(before);
-        self.skip_spaces_back(before);
-        let f = &mut self.f;
+        skip_spaces_back(f, before);
         let last = f.ldrb(before, 0);
         f.branch_x_imm(last, Cond::Ne, b'}' as usize, self.unusual);
         let at: Var<P> = f.uninitialized();
@@ -847,7 +917,7 @@ impl Code {
         });
         let hits: Vec<Block> = hits.collect();
         let hits = hits.into_iter().reduce(|a, b| from_fn(|i| f.and(a[i], b[i]))).unwrap();
-        let some = nested::any(f, hits);
+        let some = tokens::any(f, hits);
         f.branch_zero(some, go_on);
         let places = bits(f, hits);
         let first = f.trailing_zeros_x(places);

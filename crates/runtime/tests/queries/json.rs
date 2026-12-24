@@ -1,7 +1,7 @@
 //! JSON files with an object in each line.
 
 use crate::{common::*, lines::*};
-use runtime::{LineFormat, Type, Value};
+use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type, Value};
 
 /// Writes a table in one or more files, with everything that the format allows.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<String> {
@@ -133,7 +133,7 @@ fn strings() {
 fn types() {
     let of = |values: &[&str]| {
         let file: String = values.iter().map(|value| format!("{{\"x\": {value}}}\n")).collect();
-        let engine = engine_with(100, runtime::Filtering::Adaptive);
+        let engine = engine_with(100, Filtering::Adaptive);
         let ty = open(&engine, LineFormat::Json, &[&file], false).unwrap().schema().columns[0].ty;
         (ty, select(&file, "SELECT x FROM t").unwrap().into_iter().map(|mut row| row.swap_remove(0).unwrap_or("NULL".into())).collect::<Vec<_>>())
     };
@@ -176,7 +176,7 @@ fn unusual_lines() {
     }
     // What comes after the last field that's needed isn't looked at.
     let broken = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"b\": }\n{\"a\": 3, oops\n";
-    let mut engine = runtime::Engine::new(runtime::Options { threads: 1, lines: runtime::LineOptions { sample: 1, ..Default::default() }, ..Default::default() });
+    let mut engine = Engine::new(Options { threads: 1, lines: LineOptions { sample: 1, ..Default::default() }, ..Default::default() });
     engine.add("t", open(&engine, LineFormat::Json, &[&broken], false).unwrap());
     assert_eq!(crate::common::rows(&engine.query("SELECT sum(a), count(*) FROM t").unwrap()), [[Some(8), Some(5)]]);
     assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 65: there should be a value");
@@ -209,7 +209,7 @@ fn keys_that_are_written_differently_later() {
     for (first, later) in [("a", "\\u0061"), ("a/b", "a\\/b"), ("a\\/b", "a/b"), ("é", "\\u00e9"), ("\\u00e9", "é"), ("\\u00e9", "\\u00E9"), ("a\\nb", "a\\u000ab"), ("\\\"", "\\u0022")] {
         let line = |key: &str, value: usize| format!("{{\"x\": \"\\n\", \"{key}\": {value}, \"y\": [{value}]}}\n");
         let file = line(first, 1).repeat(5) + &line(later, 10) + "{\"x\": \"\", \"y\": 0}\n" + &line(first, 100);
-        let mut engine = runtime::Engine::new(runtime::Options { lines: runtime::LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
+        let mut engine = Engine::new(Options { lines: LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
         let table = open(&engine, LineFormat::Json, &[&file], false).unwrap();
         let name = table.schema().columns[1].name.replace('"', "\"\"");
         engine.add("t", table);
@@ -236,7 +236,7 @@ fn long_strings() {
     let (a, b) = (texts(5000), texts(5000));
     let string = |text: &Option<String>| text.as_ref().map_or("null".into(), |text| write_string(text, false));
     let file: String = (0..5000).map(|id| format!("{{\"a\":{},\"id\":{id},\"b\":{}}}\n", string(&a[id]), string(&b[id]))).collect();
-    for (piece, filtering) in [(5000, runtime::Filtering::First), (1 << 20, runtime::Filtering::Together), (1 << 20, runtime::Filtering::First)] {
+    for (piece, filtering) in [(5000, Filtering::First), (1 << 20, Filtering::Together), (1 << 20, Filtering::First)] {
         let mut engine = engine_with(piece, filtering);
         engine.add("t", open(&engine, LineFormat::Json, &[&file], false).unwrap());
         for (filter, passes) in [("", &(|_| true) as &dyn Fn(usize) -> bool), ("WHERE id % 50 = 7", &|id| id % 50 == 7), ("WHERE id % 50 <> 7", &|id| id % 50 != 7), ("WHERE length(a) > 200", &|id| a[id].as_ref().is_some_and(|text| text.chars().count() > 200))] {
@@ -251,4 +251,275 @@ fn long_strings() {
             }
         }
     }
+}
+
+/// Runs a query on lines that come after good ones, which give the columns. Everything that can change the way that a file is read must
+/// give the same result.
+fn after_good_lines(good: &str, lines: &str, sql: &str) -> runtime::Result<Vec<Vec<Option<String>>>> {
+    let mut results = vec![];
+    for (piece, filtering) in [(1 << 20, Filtering::Together), (1 << 20, Filtering::First), (1, Filtering::Adaptive)] {
+        let lines_options = LineOptions { sample: good.lines().count(), piece, remote_piece: piece };
+        let mut engine = Engine::new(Options { threads: 1, filtering, lines: lines_options, ..Default::default() });
+        engine.add("t", open(&engine, LineFormat::Json, &[&format!("{good}{lines}")], false).unwrap());
+        results.push(engine.query(sql).map(|result| texts(cells(&result))));
+    }
+    let first = results.swap_remove(0);
+    for other in results {
+        match (&first, &other) {
+            (Ok(first), Ok(other)) => assert_eq!(first, other, "{sql}: {lines:?}"),
+            (first, other) => assert!(first.is_err() && other.is_err(), "{sql} is {first:?} or {other:?}: {lines:?}"),
+        }
+    }
+    first
+}
+
+/// Whatever is wrong up to the last field that's needed is an error. What comes after it doesn't matter.
+#[test]
+fn broken_lines() {
+    let good = r#"{"a": 1, "b": "TEXT", "c": 3}"#;
+    let cases = [
+        ("a missing comma", r#"{"a": 1 "b": "TEXT", "c": 3}"#),
+        ("a missing comma after a string", r#"{"a": 1, "b": "TEXT" "c": 3}"#),
+        ("two commas", r#"{"a": 1, , "b": "TEXT", "c": 3}"#),
+        ("a comma at the start", r#"{, "b": "TEXT", "c": 3}"#),
+        ("a missing value", r#"{"a": 1, "b": , "c": 3}"#),
+        ("a missing colon", r#"{"a": 1, "b" "TEXT", "c": 3}"#),
+        ("two colons", r#"{"a": 1, "b": : "TEXT", "c": 3}"#),
+        ("a comma in place of a colon", r#"{"a": 1, "b", "TEXT", "c": 3}"#),
+        ("a colon in place of a comma", r#"{"a": 1, "b": "TEXT": "c": 3}"#),
+        ("a string without its last quote", r#"{"a": 1, "b": "TEXT, "c": 3}"#),
+        ("a string without its first quote", r#"{"a": 1, "b": TEXT", "c": 3}"#),
+        ("a key without quotes", r#"{"a": 1, b: "TEXT", "c": 3}"#),
+        ("two values", r#"{"a": 1 hello, "b": "TEXT", "c": 3}"#),
+        ("something after a string", r#"{"a": 1, "b": "TEXT" hello, "c": 3}"#),
+        ("something between two fields", r#"{"a": 1, hello "b": "TEXT", "c": 3}"#),
+        ("a word instead of a field", r#"{"a": 1, hello, "b": "TEXT", "c": 3}"#),
+        ("a bracket too many", r#"{"a": 1}, "b": "TEXT", "c": 3}"#),
+        ("the wrong bracket", r#"["a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off before a comma", r#"{"a": 1{"a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off after a comma", r#"{"a": 1, {"a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off in a key", r#"{"a": 1, "b{"a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off after a key", r#"{"a": 1, "b"{"a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off before a value", r#"{"a": 1, "b": {"a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off in a string", r#"{"a": 1, "b": "TEXT{"a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off after a string", r#"{"a": 1, "b": "TEXT"{"a": 1, "b": "TEXT", "c": 3}"#),
+        ("cut off right at the start", r#"{{"a": 1, "b": "TEXT", "c": 3}"#),
+        ("the end is missing", r#"{"a": 1, "b": "TEXT""#),
+    ];
+    let spaces: [&dyn Fn(&str) -> String; 5] = [
+        &|line| line.to_string(), &|line| line.replace(", ", ",").replace(": ", ":"), &|line| line.replace(' ', "  "), &|line| line.replace(' ', "\t \t"),
+        &|line| line.replace(',', " ,").replace(':', " :").replace('}', " } ").replace('{', " { "),
+    ];
+    // Blocks have 64 bytes, so things that belong together are in different ones for some of these.
+    for len in (0..70).step_by(7).chain([64, 128]) {
+        for (i, space) in spaces.iter().enumerate() {
+            let line = |line: &str| space(line).replace("TEXT", &"x".repeat(len)) + "\n";
+            let good = line(good);
+            assert_eq!(after_good_lines(&good, &good, "SELECT c, b FROM t").unwrap().len(), 2);
+            for (name, broken) in cases {
+                let broken = line(broken);
+                let Err(Error::File(error)) = after_good_lines(&good, &(broken.clone() + &good), "SELECT c FROM t") else { panic!("{name} isn't noticed: {broken:?}") };
+                let at: usize = error.strip_prefix("file 000, at byte ").and_then(|rest| rest.split(':').next()?.parse().ok()).unwrap_or_else(|| panic!("{error}"));
+                assert!((good.len()..good.len() + broken.len()).contains(&at), "{name}, with spaces {i} and {len} bytes: {error}, in {broken:?} after {} bytes", good.len());
+            }
+            // The first field is fine in this one.
+            let later = line(r#"{"a": 1, "b" "TEXT" oops,, "c": }"#);
+            assert_eq!(after_good_lines(&good, &later, "SELECT a FROM t").unwrap().len(), 2);
+            error_of(after_good_lines(&good, &later, "SELECT b FROM t"));
+        }
+    }
+}
+
+/// If a line is broken after the fields that a filter or a join needs, that's only an error if they keep its row.
+#[test]
+fn broken_lines_with_filters() {
+    let line = |id: usize, end: &str| format!("{{\"id\": {id}, \"s\": \"{}\", {end}}}\n", "text ".repeat(id % 30));
+    for (rows, broken) in [(10, 5), (6000, 0), (6000, 2047), (6000, 2048), (6000, 5999)] {
+        let file: String = (0..rows).map(|id| line(id, if id == broken { "\"x\" 1" } else { "\"x\": 1" })).collect();
+        for filtering in [Filtering::Adaptive, Filtering::First, Filtering::Together] {
+            for piece in [10_000, 1 << 20] {
+                let mut engine = Engine::new(Options { threads: 2, filtering, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..Default::default() });
+                let good = line(7, "\"x\": 1");
+                engine.add("t", open(&engine, LineFormat::Json, &[&(good + &file)], false).unwrap());
+                // The first one doesn't have the broken line's row.
+                for (name, first) in [("others", broken + 1), ("all_rows", 0)] {
+                    let keys: String = (first..first + rows).map(|key| format!("{{\"key\": {}}}\n", key % (rows + 1))).collect();
+                    engine.add(name, open(&engine, LineFormat::Json, &[&keys], false).unwrap());
+                }
+                let run = |filter: &str| engine.query(&format!("SELECT sum(x) FROM t WHERE {filter}")).map(|result| crate::common::rows(&result));
+                let join = |other: &str| engine.query(&format!("SELECT sum(x) FROM t JOIN {other} ON id = key")).map(|result| crate::common::rows(&result));
+                assert_eq!(join("others").unwrap(), [[Some(rows as i128)]], "a join with {filtering:?}");
+                error_of(join("all_rows"));
+                for filter in [format!("id <> {broken}"), format!("id <> {broken} AND length(s) >= 0")] {
+                    assert_eq!(run(&filter).unwrap(), [[Some(rows as i128)]], "{filter} with {filtering:?}");
+                }
+                for filter in [format!("id = {broken}"), format!("id >= {broken}"), format!("id = {broken} AND length(s) >= 0")] {
+                    error_of(run(&filter));
+                }
+            }
+        }
+    }
+}
+
+/// Reads an object, and checks everything up to the end of the last value that's needed. If a key is missing, that's the whole line.
+struct Strict<'a> {
+    rest: &'a str,
+}
+
+/// What's wrong with a line.
+#[derive(Clone, Copy, PartialEq)]
+enum Broken {
+    InObject,
+    InNested,
+}
+
+impl Strict<'_> {
+    fn peek(&mut self) -> Option<char> {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\r']);
+        self.rest.chars().next()
+    }
+
+    fn take(&mut self, char: char) -> Option<()> {
+        self.peek().filter(|next| *next == char)?;
+        self.rest = &self.rest[1..];
+        Some(())
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.take('"')?;
+        let mut is_escaped = false;
+        let end = self.rest.find(|char| {
+            let is_end = char == '"' && !is_escaped;
+            is_escaped = char == '\\' && !is_escaped;
+            is_end
+        })?;
+        let text = self.rest[..end].to_string();
+        self.rest = &self.rest[end + 1..];
+        Some(text)
+    }
+
+    /// The values of a list, or of an object if they have keys.
+    fn nested(&mut self, end: char) -> Option<()> {
+        self.rest = &self.rest[1..];
+        if self.peek()? == end {
+            return self.take(end);
+        }
+        loop {
+            if end == '}' {
+                self.string()?;
+                self.take(':')?;
+            }
+            self.value()?;
+            if self.peek()? == end {
+                return self.take(end);
+            }
+            self.take(',')?;
+        }
+    }
+
+    fn value(&mut self) -> Option<()> {
+        match self.peek()? {
+            '"' => self.string().map(|_| ()),
+            '{' => self.nested('}'),
+            '[' => self.nested(']'),
+            _ => {
+                let len = self.rest.find([' ', '\t', '\r', '"', ',', ':', '[', ']', '{', '}']).unwrap_or(self.rest.len());
+                self.rest = &self.rest[len..];
+                (len > 0).then_some(())
+            }
+        }
+    }
+
+    fn object(line: &str, needed: &[&str]) -> Result<(), Broken> {
+        let (mut strict, mut left) = (Strict { rest: line }, needed.to_vec());
+        strict.take('{').ok_or(Broken::InObject)?;
+        let mut is_first = true;
+        loop {
+            if !(is_first && strict.peek() == Some('}')) {
+                let key = strict.string().ok_or(Broken::InObject)?;
+                strict.take(':').ok_or(Broken::InObject)?;
+                let is_nested = matches!(strict.peek(), Some('{' | '['));
+                strict.value().ok_or(if is_nested { Broken::InNested } else { Broken::InObject })?;
+                left.retain(|needed| **needed != key);
+                if left.is_empty() {
+                    // Nothing has to come after the last value, but it has to end.
+                    return if strict.rest.is_empty() || strict.rest.starts_with([' ', '\t', '\r', ',', '}']) { Ok(()) } else { Err(Broken::InObject) };
+                }
+            }
+            is_first = false;
+            if strict.take('}').is_some() {
+                return if strict.peek().is_none() { Ok(()) } else { Err(Broken::InObject) };
+            }
+            strict.take(',').ok_or(Broken::InObject)?;
+        }
+    }
+}
+
+/// Damages lines at random, and compares whether a query fails with a parser that's as strict as can be.
+#[test]
+fn randomly_broken_lines() {
+    let random = &mut Random(11);
+    let columns = ["id", "text", "tags", "n", "is_ok", "x"];
+    let texts = ["", "some words", "a \\\"quote\\\"", "\\\\", "{\\\"id\\\": 1}", ", ", "x: [", "é", "\\n"];
+    let good = "{\"id\": 1, \"text\": \"a\", \"tags\": [1, {\"a\": \"b\"}], \"n\": 2.5, \"is_ok\": true, \"x\": \"y\"}\n";
+    let (mut fine, mut broken, mut nested, mut missed) = (0, 0, 0, 0);
+    for _ in 0..1500 {
+        let mut object = || {
+            let text = |random: &mut Random| (0..random.below(5)).map(|_| *random.pick(&texts)).collect::<String>();
+            let mut fields = vec![];
+            for column in columns {
+                let value = match column {
+                    "id" => random.below(1000).to_string(),
+                    "tags" => {
+                        let values: Vec<String> = (0..random.below(4)).map(|_| match random.below(3) {
+                            0 => format!("{{{}\"a\"{}:{}\"{}\"}}", space(random), space(random), space(random), text(random)),
+                            1 => "[ ]".into(),
+                            _ => format!("{}5", space(random)),
+                        }).collect();
+                        format!("[{}]", values.join(&format!("{},{}", space(random), space(random))))
+                    }
+                    "n" => format!("{}.5", random.below(100)),
+                    "is_ok" => random.pick(&["true", "false", "null"]).to_string(),
+                    _ => format!("\"{}\"", text(random)),
+                };
+                fields.push(format!("\"{column}\"{}:{}{value}", space(random), space(random)));
+            }
+            format!("{{{}{}{}}}{}", space(random), fields.join(&format!("{},{}", space(random), space(random))), space(random), space(random))
+        };
+        let (line, next) = (object(), object());
+        let special: Vec<usize> = line.bytes().enumerate().filter(|(_, byte)| b"{}[],:\"".contains(byte)).map(|(at, _)| at).collect();
+        let at = *random.pick(&special);
+        let line = match random.below(5) {
+            0 => format!("{}{}", &line[..at], &line[at + 1..]),
+            1 => format!("{}{}", &line[..=at], &line[at..]),
+            2 => format!("{}{}{}", &line[..at], random.pick(&["{", "}", "[", "]", ",", ":", "\"", " ", "x"]), &line[at + 1..]),
+            3 => line[..at].to_string(),
+            _ => format!("{}{next}", &line[..at]),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut needed: Vec<&str> = columns.iter().copied().filter(|_| random.below(3) == 0).collect();
+        if needed.is_empty() {
+            needed.push(random.pick(&columns));
+        }
+        let filter = if needed.contains(&"id") { "WHERE id >= 0 OR id IS NULL" } else { "" };
+        let result = after_good_lines(good, &format!("{line}\n{next}\n"), &format!("SELECT {} FROM t {filter}", needed.join(", ")));
+        match Strict::object(&line, &needed) {
+            // The value itself can be of another type now, or have something like `\,` in it.
+            Ok(()) if matches!(&result, Err(Error::File(message)) if ["in the first rows", "invalid escaped"].iter().any(|text| message.contains(text))) => {}
+            Ok(()) => {
+                fine += 1;
+                assert_eq!(result.unwrap_or_else(|error| panic!("{error}, but this is fine for {needed:?}: {line:?}")).len(), 3);
+            }
+            Err(Broken::InNested) if result.is_ok() => missed += 1,
+            Err(Broken::InNested) => nested += 1,
+            Err(Broken::InObject) => {
+                broken += 1;
+                assert!(result.is_err(), "this is broken before the last of {needed:?}: {line:?}");
+            }
+        }
+    }
+    println!("{fine} lines are fine, {broken} are broken, and {nested} have a broken nested value. {missed} others also do, but aren't noticed");
+    assert!(fine > 200 && broken > 400 && nested > 50 && missed < nested);
 }

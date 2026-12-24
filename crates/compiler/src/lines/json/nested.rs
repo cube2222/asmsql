@@ -1,57 +1,16 @@
-//! Finds the end of nested objects and lists, and of strings with escaped characters.
-//!
-//! Brackets only count outside of strings, so this has to know which bytes are in one. That takes the same few instructions for
-//! any 64 bytes, whatever is in them:
+//! Finds the end of nested objects and lists, and checks them on the way. Also of strings with escaped characters.
 //!
 //! ```text
 //! {"a": ["}\"", 1]}
-//!  1 1   1    1        quotes that aren't escaped
-//!  11    1111          in a string: an odd number of them up to here
-//!       1         1    brackets that open something, or close it
+//! 1     2        10     how many brackets are open
 //! ```
+//!
+//! Brackets of both kinds are the same here, so `[1}` isn't noticed, and neither is a colon in a list, or a comma in place of a colon.
+//! That would take a list of all brackets that are open.
 
-use backend::{B16, Builder, Cond, Label, P, Val, Var, X};
+use super::tokens::{BLOCK, Reader, bits, is, load, without_escaped};
+use backend::{Builder, Cond, Label, P, Val, Var, X};
 use std::array::from_fn;
-
-/// How many bytes are looked at together.
-pub const BLOCK: usize = 64;
-
-pub type Block = [Val<B16>; BLOCK / 16];
-
-pub fn load(f: &mut Builder, at: Val<P>) -> Block {
-    let [(a, b), (c, d)] = [0, 32].map(|from| f.ldp_q(at, from));
-    [a, b, c, d].map(|bytes| bytes.cast())
-}
-
-/// Where these bytes are the same as this one.
-pub fn is(f: &mut Builder, block: Block, byte: u8) -> Block {
-    let byte = f.constant::<B16>([byte; 16]);
-    block.map(|bytes| f.cmeq_16b(bytes, byte))
-}
-
-/// Makes brackets of both kinds the same: `[` becomes `{`, and `]` becomes `}`. Nothing else does.
-pub fn fold_brackets(f: &mut Builder, block: Block) -> Block {
-    let bit = f.constant::<B16>([b'[' ^ b'{'; 16]);
-    block.map(|bytes| f.orr(bytes, bit))
-}
-
-/// Something other than 0 if any byte of a comparison is a hit.
-pub fn any(f: &mut Builder, hits: Block) -> Val<X> {
-    let any = hits.into_iter().reduce(|a, b| f.orr(a, b)).unwrap();
-    // The sum of both halves is only 0 if they are.
-    let any = f.addp_d(any.cast());
-    f.fmov_x_d(any)
-}
-
-/// A bit for each byte of a comparison.
-pub fn bits(f: &mut Builder, hits: Block) -> Val<X> {
-    let bits = f.constant::<B16>(from_fn(|i| 1 << (i % 8)));
-    let [a, b, c, d] = hits.map(|hits| f.and(hits, bits));
-    let (low, high) = (f.addp_16b(a, b), f.addp_16b(c, d));
-    let all = f.addp_16b(low, high);
-    let all = f.addp_16b(all, all);
-    f.fmov_x_d(all.cast())
-}
 
 /// The bits before the given one.
 fn before(f: &mut Builder, bits: Val<X>, place: Val<X>) -> Val<X> {
@@ -68,83 +27,87 @@ fn count(f: &mut Builder, bits: Val<X>) -> Val<X> {
     f.fmov_x_d(count)
 }
 
-/// The backslashes that escape something, given all of them. The others are escaped themselves.
-pub fn escapes(f: &mut Builder, slashes: Val<X>) -> Val<X> {
-    let even = f.constant::<X>(0x5555_5555_5555_5555);
-    // In several in a row, every second one is escaped. So it matters whether the first one has an even place.
-    let after = f.lsl_x(slashes, 1);
-    let starts = f.bic_x(slashes, after);
-    let even_starts = f.and_x(starts, even);
-    // Adding 1 to the first one clears all of them, and sets the bit after them.
-    let sum = f.add_x(slashes, even_starts);
-    let from_even = f.bic_x(slashes, sum);
-    let from_odd = f.eor_x(slashes, from_even);
-    let (escapes, others) = (f.and_x(from_even, even), f.bic_x(from_odd, even));
-    f.orr_x(escapes, others)
+/// Moves a pointer back to the last character that isn't a space. There has to be one.
+pub fn skip_spaces_back(f: &mut Builder, before: Var<P>) {
+    let (next, visible) = (f.place_here(), f.label());
+    let byte = f.ldrb(before, 0);
+    f.branch_x_imm(byte, Cond::Above, b' ' as usize, visible);
+    let next_before = f.sub_p_imm(before, 1);
+    f.set(before, next_before);
+    f.jump(next);
+    f.place(visible);
 }
 
-/// Leaves out the quotes that are escaped. `carry` is 1 if the last byte of the block before escapes the next one.
-fn without_escaped(f: &mut Builder, quotes: Val<X>, slashes: Val<X>, carry: Var<X>) -> Val<X> {
-    let slashes = f.bic_x(slashes, carry);
-    let escapes = escapes(f, slashes);
-    let escaped = f.lsl_x(escapes, 1);
-    let escaped = f.orr_x(escaped, carry);
-    let next = f.lsr_x(escapes, 63);
-    f.set(carry, next);
-    f.bic_x(quotes, escaped)
+/// Goes on if spaces explain what looks wrong at a place: a colon that comes after a string, or a bracket that closes one without
+/// anything in it. Otherwise, it jumps. This starts new blocks.
+pub fn look_back(f: &mut Builder, place: Var<P>, broken: Label) {
+    let was_rare = f.set_rare(true);
+    let before = f.sub_p_imm(place, 1);
+    let before = f.variable(before);
+    skip_spaces_back(f, before);
+    let (is_colon, fine) = (f.label(), f.label());
+    let (byte, last) = (f.ldrb(place, 0), f.ldrb(before, 0));
+    f.branch_x_imm(byte, Cond::Eq, b':' as usize, is_colon);
+    // The brackets of both kinds only differ in this bit.
+    let bit = f.constant::<X>((b'[' ^ b'{') as u64);
+    let (byte, last) = (f.orr_x(byte, bit), f.orr_x(last, bit));
+    f.branch_x_imm(byte, Cond::Ne, b'}' as usize, broken);
+    f.branch_x_imm(last, Cond::Ne, b'{' as usize, broken);
+    f.jump(fine);
+    f.place(is_colon);
+    let last = f.ldrb(before, 0);
+    f.branch_x_imm(last, Cond::Ne, b'"' as usize, broken);
+    f.set_rare(was_rare);
+    f.place(fine);
 }
 
-/// Moves a pointer from behind the first bracket of a nested value to behind the last one. If the line ends before that, it jumps
-/// to `broken`. This starts new blocks.
-pub fn skip_nested(f: &mut Builder, at: Var<P>, broken: Label) {
-    let (one, zero) = (f.mov_x_imm(1), f.mov_x_imm(0));
-    // All bits of `in_string` are set if the last block ended in a string.
-    let (depth, in_string, carry) = (f.variable(one), f.variable(zero), f.variable(zero));
-    let [quotes, opening, closing, breaks]: [Var<X>; 4] = from_fn(|_| f.uninitialized());
-    let (plain, go_on, last, close, found) = (f.label(), f.label(), f.label(), f.label(), f.label());
+/// Moves a pointer from behind the first bracket of a nested value to behind the last one. If the line ends before that, or
+/// something is wrong with the value, it jumps to `broken`. The reader has to start again after this. This starts new blocks.
+pub fn skip_nested(f: &mut Builder, reader: Reader, at: Var<P>, broken: Label) {
+    reader.start(f, true);
+    let one = f.mov_x_imm(1);
+    let zero = f.mov_x_imm(0);
+    let (depth, after_opening, after_string) = (f.variable(one), f.variable(one), f.variable(zero));
+    let [opening, closing, wrong]: [Var<X>; 3] = from_fn(|_| f.uninitialized());
+    let [block, go_on, looks_wrong, is_fine, last, close, found, done] = from_fn(|_| f.label());
 
-    let block = f.place_here();
-    let bytes = load(f, at.fixed());
-    let folded = fold_brackets(f, bytes);
-    for (variable, bytes, byte) in [(quotes, bytes, b'"'), (opening, folded, b'{'), (closing, folded, b'}')] {
-        let hits = is(f, bytes, byte);
-        let places = bits(f, hits);
-        f.set(variable, places);
+    f.place(block);
+    for escapes in [false, true] {
+        f.set_rare(escapes);
+        let tokens = reader.tokens(f, at, escapes);
+        f.set(opening, tokens.opening);
+        f.set(closing, tokens.closing);
+        // A bracket can close one without anything in it.
+        let after_openings = f.add_x_lsl(after_opening, tokens.opening, 1);
+        let next = f.lsr_x(tokens.opening, 63);
+        f.set(after_opening, next);
+        let empty = f.and_x(tokens.closing, after_openings);
+        let all_wrong = f.bic_x(tokens.wrong, empty);
+        // A colon has to come right after a string. If there are spaces in between, it only looks wrong.
+        let ends = f.bic_x(tokens.quotes, tokens.in_strings);
+        let after_strings = f.add_x_lsl(after_string, ends, 1);
+        let next = f.lsr_x(ends, 63);
+        f.set(after_string, next);
+        let apart = f.bic_x(tokens.colons, after_strings);
+        let all_wrong = f.orr_x(all_wrong, apart);
+        let all_wrong = f.orr_x(all_wrong, tokens.breaks);
+        f.set(wrong, all_wrong);
+        let closed = count(f, tokens.closing);
+        f.branch_x(closed, Cond::AboveEq, depth, last);
+        f.jump(go_on);
     }
-    let hits = is(f, bytes, b'\n');
-    let any_break = any(f, hits);
-    f.set(breaks, any_break);
-    let slashes = is(f, bytes, b'\\');
-    let any_slash = any(f, slashes);
-    let any_slash = f.orr_x(any_slash, carry);
-    f.branch_zero(any_slash, plain);
-    let slashes = bits(f, slashes);
-    let real = without_escaped(f, quotes.fixed(), slashes, carry);
-    f.set(quotes, real);
-
-    f.place(plain);
-    let ones = f.constant::<X>(u64::MAX);
-    let (low, ones) = (f.fmov_d_x(quotes.fixed()), f.fmov_d_x(ones));
-    let strings = f.pmull_1q(low, ones);
-    let strings = f.fmov_x_d(strings.cast());
-    let strings = f.eor_x(strings, in_string);
-    let end = f.asr_x(strings, 63);
-    f.set(in_string, end);
-    let (opened, closed) = (f.bic_x(opening, strings), f.bic_x(closing, strings));
-    f.set(opening, opened);
-    f.set(closing, closed);
-    let closed = count(f, closed);
-    f.branch_x(closed, Cond::AboveEq, depth, last);
+    f.set_rare(false);
 
     f.place(go_on);
+    f.branch_not_zero(wrong, looks_wrong);
+    f.place(is_fine);
     let (opened, closed) = (count(f, opening.fixed()), count(f, closing.fixed()));
     let next = f.add_x(depth, opened);
     let next = f.sub_x(next, closed);
     f.set(depth, next);
     let next = f.add_p_imm(at, BLOCK);
     f.set(at, next);
-    f.branch_zero(breaks, block);
-    f.jump(broken);
+    f.jump(block);
 
     // This could be the last block. The end is the first bracket that closes as many as were opened.
     f.place(last);
@@ -164,17 +127,38 @@ pub fn skip_nested(f: &mut Builder, at: Var<P>, broken: Label) {
     let opened = count(f, opened);
     let opened = f.add_x(depth, opened);
     f.branch_x(opened, Cond::Ne, closed, close);
-
-    f.branch_zero(breaks, found);
-    let bytes = load(f, at.fixed());
-    let hits = is(f, bytes, b'\n');
-    let hits = bits(f, hits);
-    let hits = before(f, hits, place.fixed());
-    f.branch_not_zero(hits, broken);
+    // What comes after the last bracket doesn't matter.
+    let ones = f.constant::<X>(u64::MAX);
+    let after = f.eor_x(place, ones);
+    let until_end = f.lsl_x_by(wrong, after);
+    f.branch_zero(until_end, found);
+    let until_end = f.lsr_x_by(until_end, after);
+    f.set(wrong, until_end);
+    look_back_all(f, at, wrong, broken);
     f.place(found);
     let end = f.add_p(at, place);
     let end = f.add_p_imm(end, 1);
     f.set(at, end);
+    f.jump(done);
+
+    f.place(looks_wrong);
+    look_back_all(f, at, wrong, broken);
+    f.jump(is_fine);
+    reader.skip_text(f, at, block);
+    f.place(done);
+}
+
+/// Looks at all of these places in the block at `at`.
+fn look_back_all(f: &mut Builder, at: Var<P>, places: Var<X>, broken: Label) {
+    let next = f.place_here();
+    let first = f.trailing_zeros_x(places);
+    let place = f.add_p(at, first);
+    let place = f.variable(place);
+    let others = f.sub_x_imm(places, 1);
+    let others = f.and_x(places, others);
+    f.set(places, others);
+    look_back(f, place, broken);
+    f.branch_not_zero(places, next);
 }
 
 /// Moves a pointer from behind the first quote of a string to behind the last one, or jumps to `broken`. This starts new blocks.

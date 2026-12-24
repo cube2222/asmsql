@@ -16,7 +16,10 @@
 //! character after a backslash, and then moves 8 bytes at a time together with a table. Whatever isn't simple goes to the first
 //! version.
 
-use super::nested::{BLOCK, Block, bits, escapes, is, load};
+use super::{
+    branch_unless_end,
+    tokens::{BLOCK, Block, bits, escapes, is, load},
+};
 use crate::text::{Text, text_at};
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
@@ -28,6 +31,8 @@ pub struct EscapedTexts {
     /// Where the lines start, and where each string is after that, by row. See [`Fields`](crate::Fields).
     pub start: *const u8,
     pub places: *const u32,
+    /// What can come after a string, see [`Fields::ends`](crate::Fields::ends).
+    pub ends: *const [u8; 256],
     /// The numbers of the rows to look at. Afterwards, those that are left: they aren't strings, or broken.
     pub rows: *mut u32,
     /// Free memory for characters, and what's still free afterwards. It has to be [`LINES_SLACK`](crate::LINES_SLACK) bytes
@@ -454,6 +459,8 @@ pub fn unescape(has_many: bool) -> Function {
 
     let end = f.ldrb(at, 0);
     f.branch_x_imm(end, Cond::Ne, b'"' as usize, unusual);
+    let (after, ends) = (f.ldrb(at, 1), f.ldr_p(arguments, offset_of!(EscapedTexts, ends)));
+    branch_unless_end(&mut f, ends, after, unusual);
     let size = f.distance(to, text);
     let [first, rest] = text_at(&mut f, size, text.fixed());
     let value = f.add_p_scaled(texts, row, 4);

@@ -40,12 +40,14 @@ Queries that existed before, compared with the version before the base. The two 
 
 **One goal isn't met: no query should be slower.** On Graviton5, most of the 32 queries take 1 to 3% longer, and very short ones up to 9%. On the M4, it's between 5% faster and 8% slower where nothing should have changed, which is partly noise. We haven't looked for the reason. Two candidates are the extra work for each batch in `batch.rs`, and one more kernel to compile when a thread starts to filter first (about 0.04 ms).
 
-Speed with text and floats hasn't been measured at all. The scripts for this comparison weren't kept.
+Speed with text and floats hasn't been measured at all.
+
+Source: `scripts/compare/compare.py`, compared with revision `pkmumuop`
 
 ### Open before the tracks start
 
 - **The slowdown above.** The goal was that nothing gets slower.
-- **A test failed once on Linux:** `s3::failures_are_tried_again`, when all tests ran at the same time on Graviton5. We didn't keep the error, and don't know the reason. The base didn't change the code for S3. On the M4, the test passed 89 times in a row, also with 16 of them at once. All other tests passed on both machines.
+- **A test failed once on Linux:** `s3::failures_are_tried_again`, when all tests ran at the same time on Graviton5. We didn't keep the error, and don't know the reason. The base didn't change the code for S3. On the M4, the test passed 89 times in a row, also with 16 of them at once, and it passed in the next full run on a Graviton5 with 4 cores. All other tests passed everywhere.
 
 ## The tracks
 

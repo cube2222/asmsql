@@ -248,6 +248,8 @@ crates/cli/                 the `sqlasm` tool
 
 scripts/linux_setup.sh      prepares a fresh Ubuntu machine for tests and benchmarks
 scripts/s3_data.sh          fills a bucket with the files for the S3 benchmark
+scripts/test.sh             runs all tests
+scripts/compare/            compares the speed of two versions of the engine
 poc/                        the prototype, a separate workspace with its own README
 research/                   notes, see the table above
 local/                      data and tools, not checked in
@@ -550,7 +552,8 @@ Beyond what's in `clarifications.md`:
 **Commands:**
 
 ```sh
-cargo test                       # takes seconds; run it after every change
+cargo test                       # run it after every change. `scripts/test.sh` is a bit faster, and only prints what failed
+scripts/compare/compare.py main  # some queries against an earlier version of the engine, taking turns
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name
 cargo bench -p cli -- all        # everything, about 11 minutes
@@ -569,6 +572,12 @@ S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
 - **Inventory:** `local/aws_resources.md` lists everything we have in AWS. Add a resource as `creating` before creating it, mark it as `removing` before deleting it, and only remove it from the list once it's really gone. (Kuba, 2026-12-23)
 - **Pause it when it isn't needed, instead of deleting it** (Kuba, 2026-12-23), with `local/aws/stop.sh`. `local/aws/start.sh` starts it again, with all data and tools still there. It also loads the data into memory, because a benchmark right after starting was up to 30% slower without that. A pause is recorded as `stopped`.
 - **Other scripts:** `local/aws/sync.sh` copies the code there, and `ssh -F local/aws/ssh_config graviton` connects. `create.sh` and `remove.sh` create and delete everything. SSH keys stay in `local/`, which isn't checked in.
+
+**Working away from the laptop.** `asm-compiler-claude-remote` is a second machine for that, an `m9g.xlarge` with 4 cores and Ubuntu (Kuba, 2026-12-24). Claude's own cloud sessions don't fit, because they [run on x86](https://code.claude.com/docs/en/cloud-environments.md), and we only generate code for ARM64.
+
+- **Access:** Kuba connects with [Rex](https://www.superlogical.com/rex/docs/what-is-rex.md), whose server runs there. The repository is in `~/sql-asm-compiler`, with Claude Code, `jj`, all data and tools, and a GitHub token for only this repository.
+- **On the laptop:** `local/aws/remote.sh start` and `stop`, and `pair` for a new device. Nothing stops it automatically, and it's in the same inventory.
+- **On that machine,** there are no AWS credentials, no `local/aws`, and no M4. So a session there can't start the benchmark machine. Times from it can't be compared with the ones in the notes, but [comparing two versions](scripts/compare/compare.py) works.
 
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
 

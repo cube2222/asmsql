@@ -101,6 +101,14 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) got simpler:** with only a `LIMIT`, an error counts if its row comes before the last one that's needed.
 - **Groups without `ORDER BY`** still come in any order, and so do rows whose sort keys are the same.
 
+### Small: columns with true or false
+
+**Plan,** once the [functions](research/20261224-functions-plan.md) are merged. (Kuba, 2026-12-24) Parquet columns with true or false can't be read yet, so even `SELECT *` fails on files that have one.
+
+- **Both encodings that writers use for them:** plain, with one bit per value, and runs, as for definition levels.
+- **Everywhere:** in results, as conditions, as keys, in `min` and `max`, for sorting, and with nulls. Conditions already give such values, so most of it should work once the column can be read.
+- **In the random Parquet files** of the tests as well.
+
 ### 3. Joins
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.

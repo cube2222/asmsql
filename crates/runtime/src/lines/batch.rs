@@ -344,3 +344,46 @@ impl Columns for Batch<'_, '_> {
         self.read(column, Some(rows), are_last).map(Some)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, LineFormat, Options, storage::InMemory};
+    use compiler::LINES_SLACK;
+    use std::sync::Arc;
+
+    /// Others may look at what's in place of a null. That's never a string from an earlier batch, which may not exist anymore,
+    /// and never a number that something could fail for.
+    #[test]
+    fn nulls_are_empty() {
+        let long = "a string with an address";
+        let csv = format!("n,s\n7,{long}\n{}", ",\n".repeat(BATCH + 5));
+        let json = format!("{{\"n\": 7, \"s\": \"{long}\"}}\n{{\"n\": null, \"s\": null}}\n{}", "{}\n".repeat(BATCH + 5));
+        for (format, file) in [(LineFormat::Csv { delimiter: b',' }, csv), (LineFormat::Json, json)] {
+            let bytes = [file.as_bytes(), &[0; LINES_SLACK]].concat();
+            let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
+            let table = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap();
+            let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
+            let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+            let kernels = TextKernels::new(&pipelines.columns);
+            let scan = Scan::new(&table, 1 << 20, &pipelines, &kernels);
+            let start = if format == LineFormat::Json { 0 } else { 4 };
+            let lines = Lines { bytes: &bytes[start..file.len()], has_quotes: true };
+            let mut buffers = Buffers::default();
+            let mut batch = Batch::new(&scan, 0, lines, start as u64, &mut buffers);
+            let mut row = 0;
+            while let Some(rows) = batch.next().unwrap() {
+                let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());
+                for i in 0..rows {
+                    let is_valid = |column: ColumnBatch| column.valid.is_null() || unsafe { *column.valid.add(i / 8) } >> (i % 8) & 1 == 1;
+                    let (number, text) = unsafe { (*numbers.values.cast::<i64>().add(i), *texts.values.cast::<Text>().add(i)) };
+                    assert_eq!((is_valid(numbers), is_valid(texts)), (row == 0, row == 0));
+                    let expected = if row == 0 { (7, long) } else { (0, "") };
+                    assert_eq!((number, unsafe { text.bytes() }), (expected.0, expected.1.as_bytes()));
+                    row += 1;
+                }
+            }
+            assert!(row > BATCH + 5);
+        }
+    }
+}

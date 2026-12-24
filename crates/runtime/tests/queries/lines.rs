@@ -121,6 +121,16 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
     let mut columns = some_columns(rows, rows as u64);
     let mut queries = [queries(&columns, "t", per_column, 1), grouping_queries(&columns, "t", 1, 2)].concat();
     columns.push(TestColumn::new("booleans", Type::Boolean, (0..rows).map(|row| (row % 7 != 3).then(|| random.below(2) as i64)).collect(), true));
+    // Several things that need the same text, before and after filtering.
+    for column in columns.iter().filter(|column| column.ty == Type::Text) {
+        let (x, text) = (&column.name, random.pick(&column.texts).replace('\'', "''"));
+        let start: String = text.chars().take(2).filter(|char| !['%', '_', '\\'].contains(char)).collect();
+        queries.extend([
+            format!("SELECT {x}, length({x}), small32_never FROM t WHERE {x} LIKE '%{start}%' AND length({x}) > 2 AND small32_never < 50"),
+            format!("SELECT max({x}), min(length({x})), count(small32_never), sum(prices) FROM t WHERE {x} <> '{text}' AND ({x} LIKE '%a%' OR small32_never > 0)"),
+            format!("SELECT length({x}) AS n, {x} < '{text}' AS b, count(*), max({x}) FROM t WHERE small32_never > -50 AND {x} IS NOT NULL GROUP BY n, b"),
+        ]);
+    }
     queries.push("SELECT booleans, count(*) FROM t GROUP BY booleans".into());
     queries.push("SELECT count(*), max(dates) FROM t WHERE NOT booleans".into());
     let directory = Directory::new(&format!("lines-test-{rows}"));

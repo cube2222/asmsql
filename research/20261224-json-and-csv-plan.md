@@ -2,7 +2,7 @@
 
 For [step 5](../current_status.md#5-json-and-csv). Kuba asked for this plan on 2026-12-24.
 
-**Status: a proposal by Claude. Kuba hasn't agreed to it yet,** apart from what's marked as decided. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
+**Status:** Kuba agreed to it on 2026-12-24. The base is being built. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
 
 ## What matters most
 
@@ -58,7 +58,7 @@ So a field that's only needed in the result is only converted for the rows that 
 
 ## Who builds what
 
-1. **The base, first and by the main session:** a table made of text files, splitting, the sample, numbers and dates as kernels, both steps from above, and a simple version of both formats that works from SQL.
+1. **The base, first:** a table made of text files, splitting, the sample, numbers and dates as kernels, both steps from above, and a simple version of both formats that works from SQL.
 2. **An agent for JSON:** order of keys, escaped characters, nested values, missing fields.
 3. **An agent for CSV:** SIMD for commas, quotes, line breaks in quotes, delimiters and headers.
 
@@ -76,9 +76,11 @@ Not included: compressed files, reading into nested values, and options such as 
 - Faster than DuckDB and DataFusion on all queries, with few and with many columns.
 - **Unused fields are measured for every change:** a query over one of the first fields takes at most a third of the time of one over all fields, for files like the two above.
 
-## Choices for Kuba
+## Choices
 
-1. **A line that's broken after the last needed field isn't noticed.** DuckDB and DataFusion check all of it, and fail. That's the price for not reading it, so Claude suggests accepting it. It also means that if a key comes twice, the first one counts.
-2. **Numbers that don't fit are errors,** such as `1.7` in a column of whole numbers. Both others silently round there, one to 2 and the other to 1.
+Kuba agreed to these on 2026-12-24:
+
+1. **A line that's broken after the last needed field isn't noticed.** DuckDB and DataFusion check all of it, and fail. That's the price for not reading it. It also means that if a key comes twice, the first one counts.
+2. **`1.7` in a column of whole numbers becomes 2,** if it only comes after the sample, as in DuckDB. DataFusion makes it 1. **Loose idea** from Claude: make it an error instead, because nobody notices the change otherwise. Or [make the column wider](20261223-file-formats.md#column-types), and start over.
 3. **Nested objects and lists become text,** as they are in the file.
 4. **Empty fields in CSV are null,** also `""`, because both others do that.

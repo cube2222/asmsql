@@ -58,7 +58,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **String functions work:** `LIKE`, `ILIKE`, comparisons, `IN`, and the length. Filters on strings change their order while a query runs, and row groups are skipped by their smallest and largest string.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
-- **Running now:** sorting by strings, by an agent on the [remote machine](#practical-notes). The other four tracks are merged since 2026-12-24: reading strings, string functions, grouping, and floats. Careful measurements of all of them come after that.
+- **Running now,** with an agent each on the [remote machine](#practical-notes): sorting by strings, the base for [JSON and CSV](research/20261224-json-and-csv-plan.md), and [functions](research/20261224-functions-plan.md). Kuba agreed to start the last two before joins. The other four tracks are merged since 2026-12-24: reading strings, string functions, grouping, and floats. Careful measurements of all of them come after that.
 
 #### Strings
 
@@ -169,7 +169,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
-| Proposed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
+| Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |

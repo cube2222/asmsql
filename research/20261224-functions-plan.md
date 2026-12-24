@@ -2,7 +2,7 @@
 
 For a part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries): the functions that ClickBench and TPC-H use. Distinct counts and subqueries come later.
 
-**Status: a proposal by Claude, from 2026-12-24. Kuba hasn't agreed to it yet.**
+**Status:** Kuba agreed to it on 2026-12-24, apart from which regular expressions to reject, which is still open. An agent is building it.
 
 ## What the benchmarks need
 
@@ -44,7 +44,7 @@ Random dates, timestamps, patterns and texts against DuckDB, and the usual rando
 - The four ClickBench queries run, and are faster than in DuckDB and DataFusion.
 - `regexp_replace` is also measured on strings and patterns that aren't from ClickBench.
 
-## Choices for Kuba
+## Choices
 
-1. **Rejecting some regular expressions at first.** The alternative always takes a time that's proportional to the string, but it's slower for simple patterns and more work. Claude suggests adding it once somebody needs it.
-2. **`substring('abc', -2, 2)`** is `bc` in DuckDB, which counts from the end, and empty in DataFusion. Claude suggests DuckDB's way.
+1. **Rejecting some regular expressions at first.** The alternative always takes a time that's proportional to the string, but it's slower for simple patterns and more work. Claude suggests adding it once somebody needs it. **Still open.**
+2. **`substring('abc', -2, 2)`** is `bc` in DuckDB, which counts from the end, and empty in DataFusion. We do the same as DuckDB. (Kuba agreed)

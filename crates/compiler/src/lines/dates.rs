@@ -1,12 +1,12 @@
-//! Dates such as `1994-01-31`.
+//! Dates such as `1994-01-31`, and timestamps such as `1994-01-31 10:20:30.5`.
 
 use super::{Rows, nibbles, skip_quote};
-use crate::Type;
-use backend::{B16, BitRange, Cond, Function, Mask, P, X};
-use std::ops::Range;
-
-/// The length of a date.
-const LEN: usize = 10;
+use crate::{
+    Type,
+    calendar::{DAY, MINUTE},
+};
+use backend::{B16, BitRange, Builder, Cond, D2, Function, H8, Mask, P, S4, Val, X};
+use std::{array::from_fn, ops::Range};
 
 /// For each month from 0 to 127, and that again for years with 366 days: how many days there are in it, and from bit 8 on, in
 /// all months before. Months that don't exist have none.
@@ -34,38 +34,149 @@ pub fn memory() -> Range<usize> {
     range.start as usize..range.end as usize
 }
 
+const fn bits(start: u32, len: u32) -> BitRange {
+    BitRange { start, len }
+}
+
 pub fn dates() -> Function {
     let (mut rows, at) = Rows::new();
     let f = &mut rows.f;
     let (at, quoted) = skip_quote(f, at);
-    let is_digit = |i: usize| i < LEN && i != 4 && i != 7;
-    // What's subtracted from each character, and the most that can be left.
-    let from = f.constant::<B16>(std::array::from_fn(|i| if is_digit(i) { b'0' } else { b'-' }));
-    let most = f.constant::<B16>(std::array::from_fn(|i| if is_digit(i) { 9 } else if i < LEN { 0 } else { 0xff }));
+    let form = b"0000-00-00";
     let bytes = f.ldr_q(at, 0);
-    let digits = f.sub_16b(bytes.cast(), from);
+    let (digits, has_form) = digits(f, bytes.cast(), form);
+    let (days, exists) = days(f, digits);
+    let exists = f.and_x(exists, has_form);
+    let end = f.add_p_imm(at, form.len());
+    let ends = rows.ends_at(end, quoted);
+    let is_usual = rows.f.and_x(ends, exists);
+    rows.finish(days, is_usual, Type::Date).finish()
+}
+
+/// There's a space or a `T` before the time. After the seconds, there can be a point with up to 9 digits, of which only the first 6
+/// count, and then a `Z`.
+pub fn timestamps() -> Function {
+    let (mut rows, at) = Rows::new();
+    let f = &mut rows.f;
+    let (at, quoted) = skip_quote(f, at);
+    let (start, rest) = f.ldp_q(at, 0);
+    let (start, has_start) = digits(f, start.cast(), b"0000-00-00?00:00");
+    let (rest, has_seconds) = digits(f, rest.cast(), b":00");
+    let between = f.ldrb(at, 10);
+    let is_space = f.compare_x_imm(between, Cond::Eq, b' ' as usize);
+    let is_letter = f.compare_x_imm(between, Cond::Eq, b'T' as usize);
+    let is_between = f.orr_x(is_space, is_letter);
+
+    let (days, is_date) = days(f, start);
+    let time = pairs(f, start, [11, 12, 14, 15]);
+    let time = f.fmov_x_d(time.cast());
+    let (hour, minute) = (f.ubfx_x(time, bits(0, 16)), f.ubfx_x(time, bits(16, 16)));
+    let is_hour = f.compare_x_imm(hour, Cond::Below, 24);
+    let is_minute = f.compare_x_imm(minute, Cond::Below, 60);
+
+    // How many bytes the point and the digits after it take. Without a point, that's none.
+    let nines = f.constant::<B16>([9; 16]);
+    let others = f.cmhi_16b(rest, nines);
+    let others = nibbles(f, others);
+    let others = f.lsr_x(others, 4 * 4);
+    let count = f.trailing_zeros_x(others);
+    let count = f.lsr_x(count, 2);
+    let with_point = f.add_x_imm(count, 1);
+    let point = f.ldrb(at, 19);
+    let zero = f.constant::<X>(0);
+    let has_point = f.compare_x_imm(point, Cond::Eq, b'.' as usize);
+    let size = f.select_x(has_point, Cond::Ne, zero, with_point, zero);
+    let has_digits = f.compare_x_imm(size, Cond::Ne, 1);
+    let is_short = f.compare_x_imm(size, Cond::BelowEq, 10);
+
+    // The seconds and 6 digits after them are a single number. Digits that aren't there are zeros.
+    let places = f.constant::<B16>(places([1, 2, 4, 5, 6, 7, 8, 9]));
+    let digits = f.tbl_16b(rest, places);
+    let first_missing = f.add_x_imm(size, 1);
+    let first_missing = f.dup_16b(first_missing);
+    let numbers = f.constant::<B16>(from_fn(|i| if i < 2 { 0 } else { i as u8 }));
+    let is_there = f.cmhi_16b(first_missing, numbers);
+    let digits = f.and::<B16>(digits, is_there);
+    let pairs = neighbors(f, digits);
+    let hundreds = f.constant::<H8>(from_fn(|i| if i % 2 == 0 { 100 } else { 1 }));
+    let scaled = f.mul_8h(pairs, hundreds);
+    let fours = f.uaddlp_4s(scaled);
+    let ten_thousands = f.constant::<S4>([10_000, 1, 10_000, 1]);
+    let scaled = f.mul_4s(fours, ten_thousands);
+    let micros: Val<D2> = f.uaddlp_2d(scaled);
+    let micros = f.fmov_x_d(micros.cast());
+    let one_minute = f.constant::<X>(MINUTE as u64);
+    let is_second = f.compare_x(micros, Cond::Below, one_minute);
+
+    let sixty = f.constant::<X>(60);
+    let minutes = f.madd_x(hour, sixty, minute);
+    let time = f.madd_x(minutes, one_minute, micros);
+    let one_day = f.constant::<X>(DAY as u64);
+    let timestamp = f.madd_x(days, one_day, time);
+
+    let checks = [has_start, has_seconds, is_between, is_date, is_hour, is_minute, is_second, has_digits, is_short];
+    let exists = checks.into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
+    let end = f.add_p(at, size);
+    let zone = f.ldrb(end, 19);
+    let is_utc = f.compare_x_imm(zone, Cond::Eq, b'Z' as usize);
+    let end = f.add_p(end, is_utc);
+    let end = f.add_p_imm(end, 19);
+    let ends = rows.ends_at(end, quoted);
+    let is_usual = rows.f.and_x(ends, exists);
+    rows.finish(timestamp, is_usual, Type::Timestamp).finish()
+}
+
+/// Subtracts what a character has to be at least, and says whether all of them are right. In the form, `0` stands for any digit, and
+/// `?` for anything, as does everything after it.
+fn digits(f: &mut Builder, bytes: Val<B16>, form: &[u8]) -> (Val<B16>, Val<X>) {
+    let form: [u8; 16] = from_fn(|i| form.get(i).copied().unwrap_or(b'?'));
+    let from = f.constant::<B16>(form.map(|char| if char == b'?' { b'0' } else { char }));
+    let most = f.constant::<B16>(form.map(|char| match char {
+        b'0' => 9,
+        b'?' => 0xff,
+        _ => 0,
+    }));
+    let digits = f.sub_16b(bytes, from);
     let wrong = f.cmhi_16b(digits, most);
     let wrong = nibbles(f, wrong);
-    let has_form = f.compare_x_imm(wrong, Cond::Eq, 0);
+    (digits, f.compare_x_imm(wrong, Cond::Eq, 0))
+}
 
-    let places = f.constant::<B16>([0, 1, 2, 3, 5, 6, 8, 9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-    let digits = f.tbl_16b(digits, places);
-    let tens = f.constant::<B16>(std::array::from_fn(|i| if i % 2 == 0 { 10 } else { 1 }));
+/// For a table lookup that picks these lanes, and fills all others with zeros.
+fn places<const N: usize>(lanes: [u8; N]) -> [u8; 16] {
+    from_fn(|i| lanes.get(i).copied().unwrap_or(0xff))
+}
+
+/// Makes a number of every two digits.
+fn neighbors(f: &mut Builder, digits: Val<B16>) -> Val<H8> {
+    let tens = f.constant::<B16>(from_fn(|i| if i % 2 == 0 { 10 } else { 1 }));
     let scaled = f.mul_16b(digits, tens);
-    let pairs = f.uaddlp_8h(scaled);
+    f.uaddlp_8h(scaled)
+}
+
+/// The same for the digits in these lanes.
+fn pairs<const N: usize>(f: &mut Builder, digits: Val<B16>, lanes: [u8; N]) -> Val<H8> {
+    let lanes = f.constant::<B16>(places(lanes));
+    let digits = f.tbl_16b(digits, lanes);
+    neighbors(f, digits)
+}
+
+/// The days from 1970-01-01 to a date in the first ten lanes, and whether there is such a date.
+fn days(f: &mut Builder, digits: Val<B16>) -> (Val<X>, Val<X>) {
+    let pairs = pairs(f, digits, [0, 1, 2, 3, 5, 6, 8, 9]);
     let pairs = f.fmov_x_d(pairs.cast());
-    let [century, year, month, day] = [0, 16, 32, 48].map(|start| f.ubfx_x(pairs, BitRange { start, len: 16 }));
+    let [century, year, month, day] = [0, 16, 32, 48].map(|start| f.ubfx_x(pairs, bits(start, 16)));
 
     // Only every fourth century has a year with 366 days at its start.
     let zero = f.constant::<X>(0);
     let decides = f.select_x(year, Cond::Eq, zero, century, year);
-    let rest = f.and_x_imm(decides, Mask(BitRange { start: 0, len: 2 }));
+    let rest = f.and_x_imm(decides, Mask(bits(0, 2)));
     let is_leap = f.compare_x_imm(rest, Cond::Eq, 0);
-    let month = f.and_x_imm(month, Mask(BitRange { start: 0, len: 7 }));
+    let month = f.and_x_imm(month, Mask(bits(0, 7)));
     let row = f.add_x_lsl(month, is_leap, 7);
     let months = f.constant::<P>(MONTHS.as_ptr() as u64);
     let month = f.ldr_w_at(months, row);
-    let longest = f.and_x_imm(month, Mask(BitRange { start: 0, len: 8 }));
+    let longest = f.and_x_imm(month, Mask(bits(0, 8)));
     let before = f.lsr_x(month, 8);
 
     // The years before this one.
@@ -90,10 +201,5 @@ pub fn dates() -> Function {
     let day_before = f.sub_x_imm(day, 1);
     let has_day = f.compare_x(day_before, Cond::Below, longest);
     let has_year = f.compare_x_imm(year, Cond::Ne, 0);
-    let exists = f.and_x(has_day, has_year);
-    let exists = f.and_x(exists, has_form);
-    let end = f.add_p_imm(at, LEN);
-    let ends = rows.ends_at(end, quoted);
-    let is_usual = rows.f.and_x(ends, exists);
-    rows.finish(days, is_usual, Type::Date).finish()
+    (days, f.and_x(has_day, has_year))
 }

@@ -212,13 +212,50 @@ fn dates_and_booleans() {
     assert_eq!(check(Converter::Boolean, &words, random, true), [""; 0]);
 }
 
+/// Everything that's written in the usual way is converted, and other ways are left out.
+#[test]
+fn timestamps() {
+    let random = &mut Random(8);
+    for round in 0..400 {
+        let mut fields = vec![];
+        for _ in 0..100 {
+            let (hours, others) = if random.below(10) == 0 { (30, 70) } else { (24, 60) };
+            let date = format!("{:04}-{:02}-{:02}", random.pick(&[1, 4, 1900, 1969, 1970, 2000, 2024, 9999]), 1 + random.below(12), 1 + random.below(31));
+            let time = format!("{:02}:{:02}:{:02}", random.below(hours), random.below(others), random.below(others));
+            let digits = random.pick(&[0, 0, 1, 3, 6, 9, 9, 10, 14]);
+            let fraction: String = (0..digits).map(|_| char::from(b'0' + random.below(10) as u8)).collect();
+            let point = if digits > 0 || random.below(30) == 0 { "." } else { "" };
+            fields.push(format!("{date}{}{time}{point}{fraction}{}", random.pick(&[" ", " ", "T", "t", "  "]), random.pick(&["", "", "Z", "ZZ", "+01:00"])));
+            // One character is something else.
+            let mut other = format!("{date} {time}.{fraction}");
+            let at = random.below(other.len());
+            other.replace_range(at..at + 1, random.pick(&["0", "9", "/", ":", ".", "-", "x"]));
+            fields.push(other);
+        }
+        let fields: Vec<_> = fields.into_iter().map(|field| quoted(field, random)).map(|(field, after)| (field, if after == b" " { &b","[..] } else { after })).collect();
+        let unusual = check(Converter::Timestamp, &fields, random, round < 40);
+        assert!(!unusual.iter().any(|text| is_usual_timestamp(text)), "{unusual:?}");
+    }
+}
+
+/// Whether all digits are where they usually are, with 1 to 9 of them after the point. Year 0 is unusual, as for dates.
+fn is_usual_timestamp(text: &str) -> bool {
+    let text = text.trim_matches('"');
+    let Some((start, rest)) = text.split_at_checked(19) else { return false };
+    let is_right = |(char, form): (u8, u8)| if form == b'0' { char.is_ascii_digit() } else { char == form || form == b' ' && char == b'T' };
+    let rest = rest.strip_suffix('Z').unwrap_or(rest);
+    let is_fraction = |digits: &str| (1..=9).contains(&digits.len()) && digits.bytes().all(|digit| digit.is_ascii_digit());
+    let has_form = start.bytes().zip(*b"0000-00-00 00:00:00").all(is_right) && !start.starts_with("0000");
+    has_form && (rest.is_empty() || rest.strip_prefix('.').is_some_and(is_fraction))
+}
+
 /// Anything can be in a file. Nothing that isn't a value may look like one, and no other memory may be read.
 #[test]
 fn anything_else() {
     let random = &mut Random(5);
     for round in 0..400 {
         let fields: Vec<_> = (0..100).map(|_| quoted(garbage(random), random)).collect();
-        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date] {
+        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Timestamp] {
             // Fields end at the first comma or space here.
             let ends = |byte: &u8| ENDS[*byte as usize] & 1 == 1;
             let fields: Vec<_> = fields.iter().map(|(field, after)| (field[..field.iter().position(ends).unwrap_or(field.len())].to_vec(), *after)).collect();

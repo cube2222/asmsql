@@ -31,6 +31,8 @@ pub enum Converter {
     Float,
     Boolean,
     Date,
+    /// In microseconds.
+    Timestamp,
     /// A string in JSON, without its quotes. Anything that isn't a string is unusual, and so are escaped characters.
     JsonText,
     /// Any field in a CSV file, whose end is marked. If it's in quotes, they aren't part of the value. Empty ones are unusual, and
@@ -93,6 +95,7 @@ impl Converter {
             Type::Float64 => Some(Converter::Float),
             Type::Boolean => Some(Converter::Boolean),
             Type::Date => Some(Converter::Date),
+            Type::Timestamp => Some(Converter::Timestamp),
             _ => None,
         }
     }
@@ -103,6 +106,7 @@ impl Converter {
             Converter::Float => Type::Float64,
             Converter::Boolean => Type::Boolean,
             Converter::Date => Type::Date,
+            Converter::Timestamp => Type::Timestamp,
             Converter::JsonText | Converter::CsvText => Type::Text,
         }
     }
@@ -113,6 +117,7 @@ impl Converter {
             Converter::Float => numbers::floats(),
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),
+            Converter::Timestamp => dates::timestamps(),
             Converter::JsonText => json::texts(),
             Converter::CsvText => csv::texts(),
         }

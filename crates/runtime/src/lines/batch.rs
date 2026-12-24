@@ -352,6 +352,7 @@ impl Origin<'_> {
             Type::Float64 => "numbers",
             Type::Boolean => "true or false",
             Type::Date => "dates",
+            Type::Timestamp => "timestamps",
             _ => "strings",
         };
         let value: String = String::from_utf8_lossy(value).chars().take(50).collect();

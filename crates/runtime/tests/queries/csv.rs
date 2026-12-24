@@ -1,7 +1,7 @@
 //! CSV files, and others with something else between the values.
 
 use crate::{common::*, lines::*};
-use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type};
+use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type, Value};
 
 /// Writes a table in one or more files, with everything that the format allows. Also returns what's between the values.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> (LineFormat, Vec<String>) {
@@ -213,5 +213,53 @@ fn types() {
         (&["2020-01-31", ""], Type::Date), (&["2020-01-31", "1"], Type::Text), (&["1", "x"], Type::Text), (&["01", "02"], Type::Text), (&["", ""], Type::Text), (&["true", "1"], Type::Text),
     ] {
         assert_eq!(ty(values), expected, "{values:?}");
+    }
+}
+
+#[test]
+fn timestamps() {
+    let read = |values: &[&str]| {
+        let file = "x,n\n".to_string() + &values.iter().zip(0..).map(|(value, i)| format!("{value},{i}\n")).collect::<String>();
+        let mut engine = Engine::new(Options { threads: 2, lines: LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
+        let table = open(&engine, COMMAS, &[file], false).unwrap();
+        let ty = table.schema().columns[0].ty;
+        engine.add("t", table);
+        let text = |value: Option<Value>| value.map_or("NULL".into(), |value| value.to_string());
+        (ty, engine.query("SELECT x FROM t").map(|result| result.rows.iter().flatten().map(text).collect::<Vec<String>>()))
+    };
+    let (ty, rows) = read(&[
+        "2024-01-05 10:11:12", "\"2024-01-05T10:11:12.5\"", "", "2024-01-05 10:11:12.123456789", "2024-01-05T10:11:12Z", "2024-01-05 10:11:12.000001Z", "2024-01-05 01:11:12+02:00",
+        "2024-01-05 10:11", "2024-01-05", "1969-12-31 23:59:59.999999", "0001-01-01 00:00:00", "9999-12-31 23:59:59.12345678912",
+    ]);
+    let times = [
+        "2024-01-05 10:11:12", "2024-01-05 10:11:12.5", "NULL", "2024-01-05 10:11:12.123456", "2024-01-05 10:11:12", "2024-01-05 10:11:12.000001", "2024-01-04 23:11:12",
+        "2024-01-05 10:11:00", "2024-01-05 00:00:00", "1969-12-31 23:59:59.999999", "0001-01-01 00:00:00", "9999-12-31 23:59:59.123456",
+    ];
+    assert_eq!((ty, rows.unwrap()), (Type::Timestamp, times.map(String::from).to_vec()));
+    assert_eq!(read(&["2024-01-05", "2024-01-05 10:11:12"]).0, Type::Timestamp);
+    assert_eq!(read(&["2024-01-05 10:11:12", "1"]).0, Type::Text);
+    for wrong in ["2024-02-30 10:11:12", "2024-01-05 24:00:00", "2024-01-05 10:11:60", "10:11:12", "5"] {
+        let message = error_of(read(&["2024-01-05 10:11:12", "", wrong]).1);
+        assert!(message.ends_with(&format!("column `x` only has timestamps in the first rows, but this is `{wrong}`")), "{message}");
+    }
+
+    // The same queries in DuckDB.
+    let random = &mut Random(1);
+    let rows = 3000;
+    let mut column = |name: &str, (first, last): (i64, i64)| {
+        let values = (0..rows).map(|row| (row % 7 != 3).then(|| first + random.below((last - first) as usize) as i64)).collect();
+        TestColumn::new(name, Type::Timestamp, values, true)
+    };
+    let columns = [column("times", limits(Type::Timestamp)), column("hour", (1_700_000_000_000_000, 1_700_003_600_000_000)), column("few", (0, 20))];
+    let queries = [queries(&columns, "t", 5, 1), grouping_queries(&columns, "t", 2, 2)].concat();
+    let directory = Directory::new("csv-timestamps-test");
+    let expected = expected(&create_table(&columns, &directory.0), &queries);
+    for piece in [1000, 1 << 20] {
+        let (format, files) = write(&columns, rows, random);
+        let mut engine = engine_with(piece, Filtering::Adaptive);
+        engine.add("t", open(&engine, format, &files, false).unwrap());
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(query, engine.query(query), expected);
+        }
     }
 }

@@ -174,6 +174,38 @@ Source: `local/experiments/joins/job.py`, which isn't checked in
 - **Reading is ignored so far.** The rule only counts rows. But a slow filter, such as `LIKE` on 4M names, is cheaper if another table has already removed most rows. That's probably why some queries were up to 1.5 times slower than in DuckDB's order.
 - **Cycles where every key repeats often,** such as finding triangles in a graph. That needs other algorithms.
 
+### What papers support, and what's our own
+
+Kuba asked how much of this comes from the literature.
+
+| Part of the plan | Where it's from |
+|---|---|
+| All lookups before any copies | Proven for joins without cycles by [Umbra's authors](https://db.in.tum.de/~birler/papers/diamond.pdf) |
+| Smaller tables filter larger ones, and the largest comes last | [Predicate transfer](https://arxiv.org/abs/2502.15181). But it takes the largest table before filtering |
+| Looking up samples in other tables | [Leis et al. 2017](https://www.cidrdb.org/cidr2017/papers/p9-leis-cidr17.pdf), with indexes |
+| Taking the largest table after filtering | Our own, because of what we saw in TPC-H |
+| No filters back from the last table to the others | Our own simplification. Predicate transfer needs them, because its tables are joined in any order afterwards |
+| **A simple rule instead of an optimizer that searches** | **Our own.** Zhao et al. think that a random order would be good enough with their filters. Umbra's authors keep a classical optimizer, and add lookups and copies to it |
+
+So the parts are well supported, but nobody has published this combination. The evidence for it is our [test](#tried-on-real-data), which used a single machine and DuckDB's engine.
+
+### What stays open for later
+
+**The rule only makes a plan, and doesn't run it.** That's a requirement for the base, so that we can replace the rule without touching the rest:
+
+- **A plan says which table is stored when, and who looks it up.** The engine runs any plan of this kind, whoever made it. It can also store the result of a join. So a classical optimizer could take the place of the rule, or compete with it.
+- **Finished tables can change the plan,** but only through the same interface.
+
+These are the cases where we'd need more than the rule, and what each would take:
+
+| Later | What it takes |
+|---|---|
+| Looking up rows in an external database, instead of reading a table | A new way to get rows. Deciding late helps, because we then know how many keys there are |
+| Grouping before a join | The rule has to compare two plans, and needs an estimate of the number of groups |
+| Tables that don't fit in memory | Splitting both sides into partitions, as another way to run a join |
+| Files that are sorted by the key | Merging them, also as another way to run a join |
+| Cycles where keys repeat often | [Another kind of copying](https://db.in.tum.de/~birler/papers/diamond.pdf), which looks at two tables at once |
+
 ### What's left for an optimizer
 
 This only replaces the search for a join order, and the estimates behind it. Everything else is still needed: moving filters down to the tables, reading only the columns that are needed, turning subqueries into joins, and grouping before a join if that's better.

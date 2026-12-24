@@ -1,6 +1,6 @@
 //! Parses SQL and resolves names and types.
 
-mod dates;
+pub(crate) mod dates;
 mod expression;
 mod types;
 

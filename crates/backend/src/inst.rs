@@ -299,6 +299,9 @@ instructions! { cpu;
     /// The high 64 bits of the signed product.
     smulh_x(n: X, m: X) -> (d: X)
         "smulh x{d}, x{n}, x{m}" [0x9b407c00 | m << 16 | n << 5 | d] { ((n as i64 as i128 * m as i64 as i128) >> 64) as u64 }
+    /// The high 64 bits of the unsigned product.
+    umulh_x(n: X, m: X) -> (d: X)
+        "umulh x{d}, x{n}, x{m}" [0x9bc07c00 | m << 16 | n << 5 | d] { ((n as u128 * m as u128) >> 64) as u64 }
     /// Without the digits after the point. 0 if `m` is 0, and it wraps around for the smallest number divided by -1.
     sdiv_x(n: X, m: X) -> (d: X)
         "sdiv x{d}, x{n}, x{m}" [0x9ac00c00 | m << 16 | n << 5 | d] { if m == 0 { 0 } else { (n as i64).wrapping_div(m as i64) as u64 } }
@@ -327,6 +330,8 @@ instructions! { cpu;
     /// How many of the low bits are 0 before the first one that isn't. 64 if there is none.
     trailing_zeros_x(n: X) -> (d: X)
         "rbit x{d}, x{n}\nclz x{d}, x{d}" [0xdac00000 | n << 5 | d, 0xdac01000 | d << 5 | d] { n.trailing_zeros() as u64 }
+    /// How many of the high bits are 0 before the first one that isn't.
+    leading_zeros_x(n: X) -> (d: X) "clz x{d}, x{n}" [0xdac01000 | n << 5 | d] { n.leading_zeros() as u64 }
     /// Only looks at the low 6 bits of `by`.
     lsr_x_by(n: X, by: X) -> (d: X) "lsr x{d}, x{n}, x{by}" [0x9ac02400 | by << 16 | n << 5 | d] { n >> (by & 63) }
     /// The same in the other direction.
@@ -343,6 +348,15 @@ instructions! { cpu;
         "cmp x{a}, x{b}\ncset x{d}, {cond}"
         [0xeb00001f | b << 16 | a << 5, 0x9a9f07e0 | (cond ^ 1) << 12 | d]
         { cond.holds(a, b) as u64 }
+    compare_x_imm(a: X, cond: Cond, imm: U12) -> (d: X)
+        "cmp x{a}, #{imm}\ncset x{d}, {cond}"
+        [0xf100001f | imm << 10 | a << 5, 0x9a9f07e0 | (cond ^ 1) << 12 | d]
+        { cond.holds(a, imm) as u64 }
+    /// `-n` if `a` isn't 0, else `n`.
+    negate_if_x(n: X, a: X) -> (d: X)
+        "cmp x{a}, #0\ncneg x{d}, x{n}, ne"
+        [0xf100001f | a << 5, 0xda800400 | n << 16 | n << 5 | d]
+        { if a != 0 { n.wrapping_neg() } else { n } }
     /// Picks `yes` if the comparison holds, else `no`.
     select_x(a: X, cond: Cond, b: X, yes: X, no: X) -> (d: X)
         "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
@@ -551,6 +565,23 @@ instructions! { cpu;
         "sub v{d}.16b, v{n}.16b, v{m}.16b" [0x6e208400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
     ushr_16b(n: B16, by: Right8) -> (d: B16)
         "ushr v{d}.16b, v{n}.16b, #{by}" [0x6f000400 | (16 - by) << 16 | n << 5 | d] { n.map(|n| (n as u32 >> by) as u8) }
+    /// The low product of each lane.
+    mul_16b(n: B16, m: B16) -> (d: B16)
+        "mul v{d}.16b, v{n}.16b, v{m}.16b" [0x4e209c00 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_mul(m[i])) }
+    mul_8h(n: H8, m: H8) -> (d: H8)
+        "mul v{d}.8h, v{n}.8h, v{m}.8h" [0x4e609c00 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_mul(m[i])) }
+    /// The sums of neighboring lanes, which are unsigned.
+    uaddlp_8h(n: B16) -> (d: H8)
+        "uaddlp v{d}.8h, v{n}.16b" [0x6e202800 | n << 5 | d] { from_fn(|i| n[2 * i] as u16 + n[2 * i + 1] as u16) }
+    uaddlp_4s(n: H8) -> (d: S4)
+        "uaddlp v{d}.4s, v{n}.8h" [0x6e602800 | n << 5 | d] { from_fn(|i| n[2 * i] as u32 + n[2 * i + 1] as u32) }
+    uaddlp_2d(n: S4) -> (d: D2)
+        "uaddlp v{d}.2d, v{n}.4s" [0x6ea02800 | n << 5 | d] { from_fn(|i| n[2 * i] as u64 + n[2 * i + 1] as u64) }
+    /// The low 8 bits of each lane after shifting it. If all bits of each byte are the same, shifting by 4 leaves 4 bits of
+    /// each byte.
+    shrn_8b(n: H8, by: Right8) -> (d: D)
+        "shrn v{d}.8b, v{n}.8h, #{by}" [0x0f008400 | (16 - by) << 16 | n << 5 | d]
+        { u64::from_le_bytes(n.map(|n| (n >> by) as u8)) }
     /// The sums of neighboring lanes of `n`, then those of `m`.
     /// The four bits in the middle of each pair of bytes. If all bits of each byte are the same, these are four bits for each
     /// byte.

@@ -298,10 +298,8 @@ impl TextFunction {
             TextFunction::In(list) => list.memory().collect(),
             _ => vec![],
         };
-        let table = BITS.as_ptr_range();
-        let table = table.start as usize..table.end as usize;
         let of_regex = if let TextFunction::Regex(regex) = self { regex.memory() } else { vec![] };
-        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_regex).chain([table]).collect()
+        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_regex).chain([constants()]).collect()
     }
 }
 
@@ -346,6 +344,12 @@ static BITS: [[u64; 2]; SHORT_TEXT + 1] = {
     }
     bits
 };
+
+/// The memory that [`text_at`] reads apart from the string.
+pub fn constants() -> Range<usize> {
+    let range = BITS.as_ptr_range();
+    range.start as usize..range.end as usize
+}
 
 /// The two numbers of the string with this length at an address. This reads at least the first 12 bytes there.
 pub fn text_at(f: &mut Builder, len: Val<X>, address: Val<P>) -> [Val<X>; 2] {

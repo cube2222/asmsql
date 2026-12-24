@@ -83,10 +83,17 @@ fn tpch() {
     }
 }
 
-/// Q6, and the sums of Q1, which are groups of strings there.
+/// Q1 and Q6, and some more about the same columns.
 #[test]
 fn tpch_queries() {
     let charge = "l_extendedprice * (1 - l_discount)";
+    let sums = format!("sum(l_quantity) AS sum_qty, sum(l_extendedprice), sum({charge}), sum({charge} * (1 + l_tax)), avg(l_quantity), avg(l_extendedprice), avg(l_discount), count(*)");
+    let flags = "FROM t WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus";
+    let first = RowQuery {
+        sql: format!("SELECT l_returnflag, l_linestatus, {sums} {flags}"),
+        all: format!("SELECT l_returnflag, l_linestatus, {sums}, false, l_returnflag, l_linestatus {flags}"),
+        outputs: 10, sorts: true, grouped: true, offset: 0, limit: None,
+    };
     let queries = [
         "SELECT sum(l_extendedprice * l_discount) AS revenue FROM t WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1994-01-01' + INTERVAL '1' YEAR AND l_discount BETWEEN 0.06 - 0.01 AND 0.06 + 0.01 AND l_quantity < 24".to_string(),
         format!("SELECT l_linenumber, sum(l_quantity), sum({charge}), sum({charge} * (1 + l_tax)), avg(l_quantity), avg(l_discount), min(l_shipdate), count(*) FROM t WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY GROUP BY l_linenumber"),
@@ -96,10 +103,12 @@ fn tpch_queries() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../local/data/tpch/lineitem_{writer}.parquet"));
         let mut engine = engine();
         engine.add("t", engine.open(&[&path]).unwrap());
-        let expected = expected(&format!("CREATE VIEW t AS SELECT * FROM '{}';\n", path.display()), &queries);
+        let view = format!("CREATE VIEW t AS SELECT * FROM '{}';\n", path.display());
+        let expected = expected(&view, &queries);
         for (query, expected) in queries.iter().zip(&expected) {
             check(&format!("{query} -- {writer}"), engine.query(query), expected);
         }
+        check_rows(writer, &first, engine.query(&first.sql), &expected_in_order(&view, std::slice::from_ref(&first))[0]);
     }
 }
 
@@ -119,14 +128,16 @@ fn clickbench_queries() {
         "SELECT UserID FROM hits WHERE UserID = 435090932899640449".into(),
         format!("SELECT {} FROM hits", widths.join(", ")),
     ];
-    let sorted = |outputs: usize, columns: &str, rest: String, limit: Option<usize>, offset: usize| {
+    let sorted_by = |outputs: usize, columns: &str, rest: String, key: &str, limit: Option<usize>, offset: usize| {
         let end = limit.map_or(String::new(), |limit| format!(" LIMIT {limit} OFFSET {offset}"));
+        let keys = key.trim_end_matches(" DESC");
         RowQuery {
-            sql: format!("SELECT {columns} FROM hits {rest} ORDER BY COUNT(*) DESC{end}"),
-            all: to_dates(&format!("SELECT {columns}, false, COUNT(*) FROM hits {rest} ORDER BY COUNT(*) DESC")),
-            outputs, sorts: true, grouped: true, offset, limit,
+            sql: format!("SELECT {columns} FROM hits {rest} ORDER BY {key}{end}"),
+            all: to_dates(&format!("SELECT {columns}, false, {keys} FROM hits {rest} ORDER BY {key}")),
+            outputs, sorts: true, grouped: rest.contains("GROUP BY"), offset, limit,
         }
     };
+    let sorted = |outputs: usize, columns: &str, rest: String, limit: Option<usize>, offset: usize| sorted_by(outputs, columns, rest, "COUNT(*) DESC", limit, offset);
     let sorted = [
         sorted(2, "AdvEngineID, COUNT(*)", "WHERE AdvEngineID <> 0 GROUP BY AdvEngineID".into(), None, 0),
         sorted(2, "UserID, COUNT(*)", "GROUP BY UserID".into(), Some(10), 0),
@@ -134,11 +145,28 @@ fn clickbench_queries() {
         sorted(5, "ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c", "GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3".into(), Some(10), 0),
         sorted(3, "URLHash, CAST(EventDate AS DATE), COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, CAST(EventDate AS DATE)"), Some(10), 100),
         sorted(3, "WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight"), Some(10), 10_000),
+        sorted(2, "SearchPhrase, COUNT(*) AS c", "WHERE SearchPhrase <> '' GROUP BY SearchPhrase".into(), Some(10), 0),
+        sorted(3, "SearchEngineID, SearchPhrase, COUNT(*) AS c", "WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase".into(), Some(10), 0),
+        sorted(3, "UserID, SearchPhrase, COUNT(*)", "GROUP BY UserID, SearchPhrase".into(), Some(10), 0),
+        sorted(3, "SearchPhrase, MIN(URL), COUNT(*) AS c", "WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase".into(), Some(10), 0),
+        sorted_by(4, "URL, Title, UserID, EventTime", "WHERE URL LIKE '%google%'".into(), "EventTime", Some(10), 0),
+        sorted_by(1, "SearchPhrase", "WHERE SearchPhrase <> ''".into(), "EventTime", Some(10), 0),
+        sorted_by(1, "SearchPhrase", "WHERE SearchPhrase <> ''".into(), "SearchPhrase", Some(10), 0),
+        sorted_by(1, "SearchPhrase", "WHERE SearchPhrase <> ''".into(), "EventTime, SearchPhrase", Some(10), 0),
+        sorted_by(3, "CounterID, AVG(STRLEN(URL)) AS l, COUNT(*) AS c", "WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 10000".into(), "AVG(STRLEN(URL)) DESC", Some(25), 0),
+        sorted(5, "SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth)", "WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP".into(), Some(10), 0),
+        sorted(2, "URL, COUNT(*) AS c", "GROUP BY URL".into(), Some(10), 0),
+        sorted(3, "1, URL, COUNT(*) AS c", "GROUP BY 1, URL".into(), Some(10), 0),
+        sorted(2, "Title, COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND DontCountHits = 0 AND Title <> '' GROUP BY Title"), Some(10), 0),
+        sorted(2, "URL, COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL"), Some(10), 1000),
+        // Not from there, but all of the strings have to be sorted.
+        sorted_by(2, "URL, UserID", "WHERE RegionID = 229".into(), "URL", None, 0),
+        sorted_by(2, "Title, COUNT(*)", "GROUP BY Title".into(), "Title DESC", Some(5000), 100),
     ];
     let path = data.join("hits/hits_0.parquet");
     let mut engine = engine();
     engine.add("hits", engine.open(&[&path]).unwrap());
-    let view = format!("CREATE VIEW hits AS SELECT * FROM '{}';\n", path.display());
+    let view = format!("CREATE VIEW hits AS SELECT * FROM read_parquet('{}', binary_as_string = true);\n", path.display());
     let expected = expected(&view, &queries.iter().map(|sql| to_dates(sql)).collect::<Vec<_>>());
     for (query, expected) in queries.iter().zip(&expected) {
         check(query, engine.query(query), expected);

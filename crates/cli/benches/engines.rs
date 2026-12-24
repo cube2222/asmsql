@@ -124,6 +124,33 @@ fn spreads() -> PathBuf {
     output
 }
 
+/// Columns with strings to sort by, which are often the same in their first bytes, or repeated.
+const TEXTS: [(&str, &str); 8] = [
+    ("hex", "md5(i::VARCHAR)"),
+    ("short", "substr(md5((i * 7)::VARCHAR), 1, 4 + (hash(i) % 9)::INTEGER)"),
+    ("few", "'category ' || hash(i) % 100"),
+    ("urls", "'https://www.example.com/products/category-' || hash(i) % 7 || '/item-' || hash(i, 1) % 100000000"),
+    ("repeated_urls", "'https://www.example.com/products/category-' || hash(i, 1) % 7 || '/item-' || hash(i) % 5000"),
+    ("sorted", "printf('Customer#%09d', i)"),
+    ("nearly_sorted", "printf('Customer#%09d', i + (hash(i) % 100000)::BIGINT)"),
+    (
+        "sentences",
+        "CASE WHEN hash(i, 1) % 10 > 2 THEN array_to_string(list_transform([2, 3, 4, 5, 6], lambda n: \
+         (['the', 'quick', 'brown', 'fox', 'jumps', 'over', 'lazy', 'dog', 'query', 'engine'])[1 + (hash(i, n) % 10)::INTEGER]), ' ') END",
+    ),
+];
+
+/// Writes these columns to a file, unless it exists.
+fn texts() -> PathBuf {
+    let output = data().join("bench/texts.parquet");
+    if !output.exists() {
+        let columns: Vec<String> = TEXTS.iter().map(|(name, sql)| format!("{sql} AS {name}")).collect();
+        let select = format!("SELECT (hash(i, 7) % 1000000000)::INTEGER AS n, {} FROM range(5000000) t(i)", columns.join(", "));
+        duckdb(None, &format!("COPY ({select}) TO '{}' (FORMAT parquet, PARQUET_VERSION v2);\n", output.display()));
+    }
+    output
+}
+
 /// Columns with floats, and some others to go with them. `x` has random digits, `price` two digits after the point, and
 /// `f` is like what a sensor would measure.
 const FLOATS: [(&str, Type, &str); 10] = [
@@ -271,6 +298,29 @@ fn sorting_queries(queries: &mut Vec<Query>) {
         add(&format!("sort, tpch lineitem, {writer}"), sql, Source::Files(data().join(format!("tpch/lineitem_{writer}.parquet"))));
     }
 
+    for (text, _) in TEXTS {
+        add(&format!("sort, text, {text}"), &format!("SELECT {text}, n FROM {{}} ORDER BY {text}"), Source::Files(texts()));
+    }
+    for (name, sql) in [
+        ("descending", "SELECT urls, n FROM {} ORDER BY urls DESC"),
+        ("two keys", "SELECT few, n FROM {} ORDER BY few, n"),
+        ("by a number", "SELECT n, urls FROM {} ORDER BY n"),
+    ] {
+        add(&format!("sort, text, {name}"), sql, Source::Files(texts()));
+    }
+    for (name, sql) in [
+        ("hex", "SELECT hex, n FROM {} ORDER BY hex LIMIT 10"),
+        ("urls", "SELECT urls, n FROM {} ORDER BY urls LIMIT 10"),
+        ("urls, 100,000", "SELECT urls, n FROM {} ORDER BY urls LIMIT 100000"),
+        ("sorted", "SELECT sorted, hex FROM {} ORDER BY sorted LIMIT 10"),
+        ("reversed", "SELECT sorted, hex FROM {} ORDER BY sorted DESC LIMIT 10"),
+        ("two keys", "SELECT few, hex FROM {} ORDER BY few, hex LIMIT 10"),
+        ("by a number", "SELECT n, urls, hex, sentences FROM {} ORDER BY n LIMIT 10"),
+        ("groups", "SELECT repeated_urls, count(*) FROM {} GROUP BY repeated_urls ORDER BY count(*) DESC, repeated_urls LIMIT 10"),
+    ] {
+        add(&format!("top, text, {name}"), sql, Source::Files(texts()));
+    }
+
     add("top, 10, memory", "SELECT v, a FROM {} ORDER BY v LIMIT 10", Source::Memory("ints"));
     for (name, sql) in [
         ("10", "SELECT random, a FROM {} ORDER BY random LIMIT 10"),
@@ -287,6 +337,8 @@ fn sorting_queries(queries: &mut Vec<Query>) {
     }
     for (name, sql) in [
         ("UserID", "SELECT \"UserID\", count(*) FROM {} GROUP BY \"UserID\" ORDER BY count(*) DESC LIMIT 10"),
+        ("URL", "SELECT \"URL\", count(*) AS n FROM {} GROUP BY \"URL\" ORDER BY n DESC LIMIT 10"),
+        ("SearchPhrase", "SELECT \"SearchPhrase\" FROM {} WHERE \"SearchPhrase\" <> '' ORDER BY \"SearchPhrase\" LIMIT 10"),
         ("window", "SELECT \"WindowClientWidth\", \"WindowClientHeight\", count(*) AS n FROM {} GROUP BY \"WindowClientWidth\", \"WindowClientHeight\" ORDER BY n DESC LIMIT 10 OFFSET 10000"),
     ] {
         add(&format!("top, clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet")));

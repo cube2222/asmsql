@@ -72,6 +72,9 @@ struct Found {
     unusual: Vec<usize>,
 }
 
+/// The place of missing fields. Any number is fine that isn't another place.
+const NOWHERE: u32 = 3_000_000_000;
+
 /// Runs a kernel over some lines. `rows` are the starts of the ones to look at, or `None` for all of them. `most` is how many rows
 /// each call gets.
 fn find(search: &JsonSearch, fields: usize, lines: &[u8], rows: Option<&[u32]>, most: usize, interpreted: bool) -> Found {
@@ -80,13 +83,13 @@ fn find(search: &JsonSearch, fields: usize, lines: &[u8], rows: Option<&[u32]>, 
     let len = lines.len() - LINES_SLACK;
     let line_end = |at: usize| at + lines[at..].iter().position(|byte| *byte == b'\n').unwrap() + 1;
     let count = rows.map_or(lines[..len].iter().filter(|byte| **byte == b'\n').count(), |rows| rows.len());
-    let mut found = Found { starts: rows.map_or(vec![0; count], |rows| rows.to_vec()), places: vec![vec![0; count]; fields], string_ends: vec![vec![0; count]; fields], unusual: vec![] };
+    let mut found = Found { starts: rows.map_or(vec![0; count], |rows| rows.to_vec()), places: vec![vec![NOWHERE; count]; fields], string_ends: vec![vec![0; count]; fields], unusual: vec![] };
     let numbers: Vec<u32> = (0..count as u32).collect();
     let [places, string_ends] = [&mut found.places, &mut found.string_ends].map(|all| all.iter_mut().map(|numbers| numbers.as_mut_ptr()).collect::<Vec<*mut u32>>());
     let start = lines.as_ptr();
     let mut state = JsonLines {
         start, end: unsafe { start.add(len) }, at: start, row: 0, most: 0, starts: found.starts.as_mut_ptr(), rows: numbers.as_ptr(), places: places.as_ptr(),
-        string_ends: string_ends.as_ptr(), search: search.as_ptr(),
+        nowhere: NOWHERE as usize, string_ends: string_ends.as_ptr(), search: search.as_ptr(),
     };
     while state.row < count {
         state.most = count.min(state.row + most);
@@ -99,7 +102,8 @@ fn find(search: &JsonSearch, fields: usize, lines: &[u8], rows: Option<&[u32]>, 
         };
         if is_unusual == 1 {
             found.unusual.push(state.row);
-            found.places.iter_mut().chain(&mut found.string_ends).for_each(|numbers| numbers[state.row] = 0);
+            found.places.iter_mut().for_each(|places| places[state.row] = NOWHERE);
+            found.string_ends.iter_mut().for_each(|ends| ends[state.row] = 0);
             if rows.is_none() {
                 let at = unsafe { state.at.offset_from(start) } as usize;
                 found.starts[state.row] = at as u32;
@@ -213,12 +217,12 @@ fn finds_keys() {
                         continue;
                     }
                     let last = fields.iter().map(|key| found.places[key.number][i]).max();
-                    let has_all = fields.iter().all(|key| found.places[key.number][i] > 0);
+                    let has_all = fields.iter().all(|key| found.places[key.number][i] != NOWHERE);
                     for (key, name) in fields.iter().zip(&needed) {
-                        let place = expected[row].get(key.name).map_or(0, |place| start + *place as u32);
+                        let place = expected[row].get(key.name).map_or(NOWHERE, |place| start + *place as u32);
                         assert_eq!(found.places[key.number][i], place, "{name:?} in {}", lines[row]);
                         let mut end = 0;
-                        if key.is_long && file[place as usize] == b'"' && !(has_all && Some(place) == last) {
+                        if key.is_long && place != NOWHERE && file[place as usize] == b'"' && !(has_all && Some(place) == last) {
                             let inside = &file[place as usize + 1..];
                             let len = inside.iter().position(|byte| b"\"\\".contains(byte)).unwrap();
                             end = if inside[len] == b'"' { place + 1 + len as u32 } else { 1 };
@@ -250,14 +254,14 @@ fn any_lines() {
         let results = samples.map(|sample| find(&JsonSearch::new(keys, sample).unwrap(), keys.len(), &file, None, 1000, round < 500));
         assert!(results[0] == results[1] && results[1] == results[2], "{text:?}: {results:?}");
         let [found, ..] = results;
-        found_some += found.places.iter().flatten().filter(|place| **place > 0).count();
-        let nothing = vec![vec![0; found.starts.len()]; keys.len()];
-        let mut single = Found { starts: found.starts.clone(), places: nothing.clone(), string_ends: nothing, unusual: vec![] };
+        found_some += found.places.iter().flatten().filter(|place| **place != NOWHERE).count();
+        let all = |value: u32| vec![vec![value; found.starts.len()]; keys.len()];
+        let mut single = Found { starts: found.starts.clone(), places: all(NOWHERE), string_ends: all(0), unusual: vec![] };
         let search = JsonSearch::new(keys, &file).unwrap();
         for (row, start) in found.starts.iter().enumerate() {
             let line = file[*start as usize..].split_inclusive(|byte| *byte == b'\n').next().unwrap();
             let alone = find(&search, keys.len(), &with_slack(line, random), None, 1, false);
-            alone.places.iter().zip(&mut single.places).filter(|(from, _)| from[0] > 0).for_each(|(from, to)| to[row] = from[0] + start);
+            alone.places.iter().zip(&mut single.places).filter(|(from, _)| from[0] != NOWHERE).for_each(|(from, to)| to[row] = from[0] + start);
             alone.string_ends.iter().zip(&mut single.string_ends).for_each(|(from, to)| to[row] = if from[0] > 1 { from[0] + start } else { from[0] });
             single.unusual.extend(alone.unusual.iter().map(|_| row));
         }

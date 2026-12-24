@@ -159,6 +159,11 @@ fn unusual_lines() {
     assert_eq!(rows("{\"a\": 1, \"a\": 2}\n{\"\\u0061\": 3}\n", "SELECT a FROM t"), ["1", "3"]);
     assert_eq!(rows("{}\n{\"a\": 1}\n{}", "SELECT a FROM t"), ["NULL", "1", "NULL"]);
     assert_eq!(rows("{}\n{}", "SELECT count(*) FROM t"), ["2"]);
+    // The kernel can't search for these keys.
+    for key in [":", ", a", "}", " ", &"long".repeat(30)] {
+        let line = |value: &str| format!("{{\"a\": \": 1, b\", \"{key}\":{value}, \"\": 5}}\n");
+        assert_eq!(rows(&(line("1") + &line("[2]") + "{}"), &format!("SELECT \"{key}\", a FROM t")), ["1 : 1, b", "[2] : 1, b", "NULL NULL"]);
+    }
     // What comes after the last field that's needed isn't looked at.
     let broken = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"b\": }\n{\"a\": 3, oops\n";
     let mut engine = runtime::Engine::new(runtime::Options { threads: 1, lines: runtime::LineOptions { sample: 1, ..Default::default() }, ..Default::default() });

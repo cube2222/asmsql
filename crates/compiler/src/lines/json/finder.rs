@@ -14,8 +14,9 @@
 //! within a string have a backslash before them. The only exception are keys of nested objects. So these are skipped, and
 //! brackets have to be found as well. If a bracket is a part of a string, no key with a colon is right before it.
 //!
-//! The next key is usually the one that came next in the sample, so the kernel first compares with that. After the last key that's
-//! needed, it only searches for the end of the line.
+//! The next key is usually the one that came next in the sample, so the kernel first compares with that. If its value is usually a
+//! long string, the kernel searches for the end of that, which takes fewer instructions. After the last key that's needed, it only
+//! searches for the end of the line.
 //!
 //! Lines that aren't as they usually are go to whoever called the kernel. These are ones that are broken before the last key
 //! that's needed, and ones where a key is missing that could be written with escaped characters.
@@ -45,9 +46,11 @@ pub struct JsonLines {
     pub starts: *mut u32,
     /// If the kernel is for some of the rows, their numbers. `row` and `most` are positions in this list.
     pub rows: *const u32,
-    /// For each field, where its value starts in each row. They all have to be 0 before, and stay like this if there is none.
+    /// For each field, where its value starts in each row. All of them have to be `nowhere` before, and stay like this if there is
+    /// none.
     pub places: *const *mut u32,
-    /// The same for the ends of long strings, see [`Fields::string_ends`](crate::Fields::string_ends). Others can be null.
+    pub nowhere: usize,
+    /// The same for the ends of long strings, which have to be 0 before. See [`Fields::string_ends`](crate::Fields::string_ends).
     pub string_ends: *const *mut u32,
     pub search: *const Search,
 }
@@ -294,6 +297,7 @@ struct Code {
     end: Var<P>,
     starts: Var<P>,
     places: Var<P>,
+    nowhere: Var<X>,
     search: Var<P>,
     keys: Var<P>,
     count: Var<X>,
@@ -346,15 +350,18 @@ impl JsonFinder {
             f.variable(offset)
         });
         let count = f.ldr_x(search, offset_of!(Search, count));
-        let [row, most] = [offset_of!(JsonLines, row), offset_of!(JsonLines, most)].map(|offset| f.ldr_x(arguments, offset));
-        let (row, most, count, left) = (f.variable(row), f.variable(most), f.variable(count), f.variable(count));
+        let (count, left) = (f.variable(count), f.variable(count));
+        let [row, most, nowhere] = [offset_of!(JsonLines, row), offset_of!(JsonLines, most), offset_of!(JsonLines, nowhere)].map(|offset| {
+            let number = f.ldr_x(arguments, offset);
+            f.variable(number)
+        });
         let [found, number]: [Var<X>; 2] = from_fn(|_| f.uninitialized());
         let [at, place]: [Var<P>; 2] = from_fn(|_| f.uninitialized());
         let [next_line, search_block, next_place, unusual] = from_fn(|_| f.label());
         let number = if self.some_rows { number } else { row };
         let code = Code {
-            f, kind: self, arguments, start, end, starts, places, search, keys, count, most, row, number, line, at, found, key, left, place, wanted, offsets, next_line, search_block, next_place,
-            unusual,
+            f, kind: self, arguments, start, end, starts, places, nowhere, search, keys, count, most, row, number, line, at, found, key, left, place, wanted, offsets, next_line,
+            search_block, next_place, unusual,
         };
         code.generate()
     }
@@ -541,7 +548,7 @@ impl Code {
         let places = f.ldr_p_at(self.places, number);
         let known = f.ldr_w_at(places, self.number);
         // If a key comes twice, the first one counts.
-        f.branch_not_zero(known, self.next_place);
+        f.branch_x(known, Cond::Ne, self.nowhere, self.next_place);
         let place = f.distance(value, self.start);
         f.str_w_at(place, places, self.number);
         let left = f.sub_x_imm(self.left, 1);

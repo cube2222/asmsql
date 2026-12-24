@@ -313,7 +313,8 @@ struct JsonFinder {
     fields: Vec<(usize, Vec<u8>)>,
 }
 
-/// The place of a field that a line doesn't have. No value can be there, because lines start with a bracket.
+/// The place of a field that a line doesn't have, which is the start of the first line. No value can be there, because lines start
+/// with a bracket.
 const NOWHERE: u32 = 0;
 
 impl Finder for JsonFinder {
@@ -386,8 +387,8 @@ impl Pointers {
 
     fn state(&self, search: &JsonSearch, lines: Lines) -> JsonLines {
         let Range { start, end } = lines.bytes.as_ptr_range();
-        let (places, string_ends) = (self.places.as_ptr(), self.string_ends.as_ptr());
-        JsonLines { start, end, at: start, row: 0, most: 0, starts: null_mut(), rows: null(), places, string_ends, search: search.as_ptr() }
+        let (places, string_ends, nowhere) = (self.places.as_ptr(), self.string_ends.as_ptr(), NOWHERE as usize);
+        JsonLines { start, end, at: start, row: 0, most: 0, starts: null_mut(), rows: null(), places, nowhere, string_ends, search: search.as_ptr() }
     }
 }
 

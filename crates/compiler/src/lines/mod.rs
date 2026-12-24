@@ -10,10 +10,12 @@
 pub mod csv;
 mod dates;
 mod json;
+mod nulls;
 mod numbers;
 mod parse;
 
-pub use json::{JsonFindFn, JsonFinder, JsonLines, JsonSearch};
+pub use json::{EscapedTexts, JsonFindFn, JsonFinder, JsonLines, JsonSearch, UnescapeFn, nulls as json_nulls, unescape, unescape_memory};
+pub use nulls::NullsFn;
 pub use parse::{Guess, parse};
 
 use crate::{
@@ -36,6 +38,8 @@ pub enum Converter {
     Timestamp,
     /// A string in JSON, without its quotes. Anything that isn't a string is unusual, and so are escaped characters.
     JsonText,
+    /// Any value in JSON as it is in the file. Only null is unusual, or if there's no value.
+    JsonRaw,
     /// Any field in a CSV file, whose end is marked. If it's in quotes, they aren't part of the value. Empty ones are unusual, and
     /// so are those with quotes inside of quotes.
     CsvText,
@@ -108,7 +112,7 @@ impl Converter {
             Converter::Boolean => Type::Boolean,
             Converter::Date => Type::Date,
             Converter::Timestamp => Type::Timestamp,
-            Converter::JsonText | Converter::CsvText => Type::Text,
+            Converter::JsonText | Converter::JsonRaw | Converter::CsvText => Type::Text,
         }
     }
 
@@ -120,6 +124,7 @@ impl Converter {
             Converter::Date => dates::dates(),
             Converter::Timestamp => dates::timestamps(),
             Converter::JsonText => json::texts(),
+            Converter::JsonRaw => json::raw_values(),
             Converter::CsvText => csv::texts(),
         }
     }
@@ -133,7 +138,8 @@ impl Converter {
 /// A kernel that goes from row to row.
 struct Rows {
     f: Builder,
-    /// See [`Fields::end`].
+    /// See [`Fields`].
+    start: Var<P>,
     end: Var<P>,
     ends: Var<P>,
     unusual: Var<P>,
@@ -159,7 +165,7 @@ impl Rows {
         let next = f.place_here();
         let place = f.ldr_w_at(places, row);
         let at = f.add_p(start, place);
-        (Rows { f, end, ends, unusual, unusual_count, row, count, out, next }, at)
+        (Rows { f, start, end, ends, unusual, unusual_count, row, count, out, next }, at)
     }
 
     /// Whether a value can end before this byte. `quoted` is 1 if it started after a quote.

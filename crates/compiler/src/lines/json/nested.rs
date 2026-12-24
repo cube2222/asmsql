@@ -69,11 +69,9 @@ fn count(f: &mut Builder, bits: Val<X>) -> Val<X> {
     f.fmov_x_d(count)
 }
 
-/// The characters that come after a backslash which isn't escaped itself, given the backslashes. `carry` is 1 if the block before
-/// ended with such a backslash.
-fn escaped(f: &mut Builder, slashes: Val<X>, carry: Var<X>) -> Val<X> {
+/// The backslashes that escape something, given all of them. The others are escaped themselves.
+pub fn escapes(f: &mut Builder, slashes: Val<X>) -> Val<X> {
     let even = f.constant::<X>(0x5555_5555_5555_5555);
-    let slashes = f.bic_x(slashes, carry);
     // In several in a row, every second one is escaped. So it matters whether the first one has an even place.
     let after = f.lsl_x(slashes, 1);
     let starts = f.bic_x(slashes, after);
@@ -83,19 +81,14 @@ fn escaped(f: &mut Builder, slashes: Val<X>, carry: Var<X>) -> Val<X> {
     let from_even = f.bic_x(slashes, sum);
     let from_odd = f.eor_x(slashes, from_even);
     let (escapes, others) = (f.and_x(from_even, even), f.bic_x(from_odd, even));
-    let escapes = f.orr_x(escapes, others);
-    let escaped = f.lsl_x(escapes, 1);
-    let escaped = f.orr_x(escaped, carry);
-    let next = f.lsr_x(escapes, 63);
-    f.set(carry, next);
-    escaped
+    f.orr_x(escapes, others)
 }
 
 /// Moves a pointer from behind the first bracket of a nested value to behind the last one. If the line ends before that, it jumps
 /// to `broken`. This starts new blocks.
 pub fn skip_nested(f: &mut Builder, at: Var<P>, broken: Label) {
     let (one, zero) = (f.mov_x_imm(1), f.mov_x_imm(0));
-    // All bits of `in_string` are set if the last block ended in a string.
+    // All bits of `in_string` are set if the last block ended in a string. `carry` is 1 if its last byte escapes the next one.
     let (depth, in_string, carry) = (f.variable(one), f.variable(zero), f.variable(zero));
     let [quotes, opening, closing, breaks]: [Var<X>; 4] = from_fn(|_| f.uninitialized());
     let (plain, go_on, last, close, found) = (f.label(), f.label(), f.label(), f.label(), f.label());
@@ -116,7 +109,12 @@ pub fn skip_nested(f: &mut Builder, at: Var<P>, broken: Label) {
     let any_slash = f.orr_x(any_slash, carry);
     f.branch_zero(any_slash, plain);
     let slashes = bits(f, slashes);
-    let escaped = escaped(f, slashes, carry);
+    let slashes = f.bic_x(slashes, carry);
+    let escapes = escapes(f, slashes);
+    let escaped = f.lsl_x(escapes, 1);
+    let escaped = f.orr_x(escaped, carry);
+    let next = f.lsr_x(escapes, 63);
+    f.set(carry, next);
     let real = f.bic_x(quotes, escaped);
     f.set(quotes, real);
 

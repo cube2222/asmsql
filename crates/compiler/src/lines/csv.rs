@@ -6,7 +6,7 @@ mod values;
 
 pub use columns::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, LinesFn, MOST_COLUMNS, lines};
 pub use marks::{Before, MARKED_AT_ONCE, MarkFn, Marked, Marker, UnquoteFn, Unquoted, unquote};
-pub use values::{NullsFn, nulls, texts};
+pub use values::{nulls, texts};
 
 use backend::{Builder, P, Val, Var, X};
 

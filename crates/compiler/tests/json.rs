@@ -1,8 +1,8 @@
 //! Compares the kernels that only JSON needs with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{JsonFindFn, JsonLines, JsonSearch, LINES_SLACK};
-use std::{collections::HashMap, ops::Range};
+use compiler::{ConvertFn, Converter, EscapedTexts, Fields, JsonFindFn, JsonLines, JsonSearch, LINES_SLACK, Text, UnescapeFn, ends, unescape, unescape_memory};
+use std::{collections::HashMap, ops::Range, ptr::null};
 
 /// SplitMix64.
 struct Random(u64);
@@ -257,4 +257,186 @@ fn keys_that_are_not_clear() {
     }
     assert!(JsonSearch::new(&[(0, "x".repeat(94).as_bytes())], b"").is_some());
     assert!(JsonSearch::new(&[(0, "x".repeat(95).as_bytes())], b"").is_none());
+}
+
+/// What a string stands for, given what comes after its first quote. `None` if it's broken.
+fn unescaped(line: &str) -> Option<String> {
+    let (mut units, mut rest) = (vec![], line.chars());
+    loop {
+        let char = match rest.next()? {
+            '"' => break,
+            '\n' => return None,
+            '\\' => match rest.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'u' => {
+                    let digits: String = rest.by_ref().take(4).collect();
+                    units.push(u16::from_str_radix(&digits, 16).ok().filter(|_| digits.len() == 4 && !digits.starts_with('+'))?);
+                    continue;
+                }
+                char @ ('"' | '\\' | '/') => char,
+                _ => return None,
+            },
+            char => char,
+        };
+        units.extend(char.encode_utf16(&mut [0; 2]).iter());
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+#[test]
+fn escaped_characters() {
+    let random = &mut Random(3);
+    let code = unescape();
+    let kernel = Kernel::new(&code.allocate(Pool::ALL));
+    let common = ["\\n", "\\\"", "\\\\", "\\/", "\\t", "\\r", "\\b", "\\f", "\\u0041", "\\u00e9", "\\u20AC", "\\uffff", "\\ud83d\\ude00", "\\u007f\\u0080", "\\u07ff\\u0800", "\\u0000", "é", "😀", "abc", "a text", " "];
+    let rare = ["\\ud83d", "\\ude00", "\\ud83d\\ud83d\\ude00", "\\udbff\\udfff", "\\ud800\\n", "\\ud7ff\\ue000", "\\ud83d\\u0041", "\\ud83d\\n", "\\ud83dde00"];
+    let broken = ["\\x", "\\u12", "\\u123g", "\\u+123", "\\ud83d\\u12", "\n", "\\\n", "\\\u{0}", "\\é"];
+    let (mut rows_seen, mut rows_left) = (0, 0);
+    for round in 0..800 {
+        let parts = random.pick(&[1, 5, 30, 200]);
+        let other: Option<String> = random.pick(&[None, Some("null\n".into()), Some("5\"\n".into())]);
+        let (between, is_dense) = ("x".repeat(random.below(70)), random.below(2) == 0);
+        let lines: Vec<String> = (0..random.below(40) + 1)
+            .map(|_| {
+                let mut line = String::from("\"");
+                for _ in 0..random.below(parts) {
+                    let is_rare = random.below(10) == 0;
+                    line += random.pick(if is_rare { &rare } else { &common });
+                    line += if is_dense { "" } else { &between[..random.below(between.len() + 1)] };
+                }
+                if random.below(20) == 0 {
+                    line += random.pick(&broken);
+                }
+                line + random.pick(&["\"", "\"", "\"", "\"", "\",\"\\", ""]) + "\n"
+            })
+            .chain(other)
+            .collect();
+        let bytes = lines.concat();
+        let file = with_slack(bytes.as_bytes(), random);
+        let mut places = vec![0];
+        lines.iter().for_each(|line| places.push(places.last().unwrap() + line.len() as u32));
+        let mut rows: Vec<u32> = (0..lines.len() as u32).filter(|_| random.below(4) > 0).collect();
+        if rows.is_empty() {
+            rows.push(0);
+        }
+        // Everything together needs at most as much as before, and some slack.
+        let memory = vec![0x55u8; bytes.len() + LINES_SLACK];
+        let run = |run: &dyn Fn(*mut EscapedTexts, Vec<Range<usize>>) -> u64| {
+            let (mut left, mut memory, mut texts) = (rows.clone(), memory.clone(), vec![Text::default(); lines.len()]);
+            let to = memory.as_mut_ptr();
+            let mut state = EscapedTexts { start: file.as_ptr(), places: places.as_ptr(), rows: left.as_mut_ptr(), to, texts: texts.as_mut_ptr() };
+            let mut known = vec![range(&file), range(&places), range(&left), range(&memory), range(&texts), range(std::slice::from_ref(&state)), Converter::memory().pop().unwrap()];
+            known.extend(unescape_memory());
+            let count = run(&mut state, known) as usize;
+            left.truncate(count);
+            assert!(unsafe { state.to.offset_from(to) } as usize <= bytes.len());
+            let texts: Vec<Vec<u8>> = texts.iter().map(|text| unsafe { text.bytes() }.to_vec()).collect();
+            (left, texts)
+        };
+        let (left, texts) = run(&|state, _| unsafe { kernel.function::<UnescapeFn>()(state, rows.len()) });
+        if round < 80 {
+            let slow = run(&|state, known| unsafe { code.interpret(&[state as u64, rows.len() as u64], &known) });
+            assert_eq!((&left, &texts), (&slow.0, &slow.1));
+        }
+        for row in rows {
+            let expected = lines[row as usize].strip_prefix('"').and_then(unescaped);
+            assert_eq!(expected.is_none(), left.contains(&row), "{:?}", lines[row as usize]);
+            assert_eq!(expected.unwrap_or_default().as_bytes(), texts[row as usize], "{:?}", lines[row as usize]);
+            rows_seen += 1;
+        }
+        rows_left += left.len();
+    }
+    println!("{rows_left} of {rows_seen} rows were left");
+}
+
+/// Converts one field per line. Returns the texts, or `None` where a value is unusual.
+fn raw_values(lines: &[u8], places: &[u32], interpreted: bool) -> Vec<Option<Vec<u8>>> {
+    let code = Converter::JsonRaw.generate();
+    let ends = ends(b"", false);
+    let run = |run: &dyn Fn(*const Fields, *mut u8, Vec<Range<usize>>) -> u64| {
+        let (mut texts, mut unusual) = (vec![Text::default(); places.len()], vec![0u32; places.len() + 1]);
+        let start = lines.as_ptr();
+        let end = unsafe { start.add(lines.len() - LINES_SLACK) };
+        let fields = Fields { start, end, places: places.as_ptr(), ends: &ends, separators: null(), quotes: null(), unusual: unusual.as_mut_ptr() };
+        let mut memory = vec![range(lines), range(places), range(&ends), range(&texts), range(&unusual), range(std::slice::from_ref(&fields))];
+        memory.extend(Converter::memory());
+        let left = run(&fields, texts.as_mut_ptr().cast(), memory) as usize;
+        let value = |(row, text): (usize, &Text)| (!unusual[..left].contains(&(row as u32))).then(|| unsafe { text.bytes() }.to_vec());
+        texts.iter().enumerate().map(value).collect::<Vec<_>>()
+    };
+    let kernel = Kernel::new(&code.allocate(Pool::ALL));
+    let result = run(&|fields, values, _| unsafe { kernel.function::<ConvertFn>()(fields, places.len(), values) });
+    if interpreted {
+        assert_eq!(result, run(&|fields, values, memory| unsafe { code.interpret(&[fields as u64, places.len() as u64, values as u64], &memory) }));
+    }
+    result
+}
+
+#[test]
+fn values_as_they_are() {
+    let random = &mut Random(4);
+    for round in 0..400 {
+        let depth = random.below(6);
+        let values: Vec<String> = (0..random.below(30) + 1).map(|_| value(depth, random)).collect();
+        let (mut file, mut places) = (String::new(), vec![]);
+        for value in &values {
+            file += "{\"x\":";
+            places.push(file.len() as u32);
+            file += &format!("{value}{}\n", random.pick(&["}", "}", ",\"y\": [\"]}\"]}", " }", "\t,\"y\": 5}"]));
+        }
+        // A field that's missing.
+        places.push(0);
+        let found = raw_values(&with_slack(file.as_bytes(), random), &places, round < 100);
+        for (value, found) in values.iter().zip(&found) {
+            let expected = (value != "null").then_some(value.as_str());
+            assert_eq!(found.as_deref().map(|found| str::from_utf8(found).unwrap()), expected);
+        }
+        assert_eq!(found.last(), Some(&None));
+    }
+}
+
+/// Without a last bracket or quote, there is no value. It also doesn't matter what comes in the next line.
+#[test]
+fn values_without_an_end() {
+    let random = &mut Random(5);
+    let words = ["{", "}", "[", "]", "\"", "\\", ",", " ", "\\\"", "a", "}]", "null", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"];
+    let mut found_some = 0;
+    for round in 0..3000 {
+        let most = random.pick(&[3, 10, 60]);
+        let line = |random: &mut Random| (0..random.below(most)).map(|_| random.pick(&words)).collect::<String>() + "\n";
+        let (first, second) = (format!(" {}", line(random)), line(random));
+        let alone = raw_values(&with_slack(first.as_bytes(), random), &[1], round < 1000);
+        let together = raw_values(&with_slack((first.clone() + &second).as_bytes(), random), &[1], false);
+        assert_eq!(alone, together, "{first:?}");
+        let [found] = &alone[..] else { unreachable!() };
+        let Some(found) = found else { continue };
+        assert!(!found.contains(&b'\n') && first.as_bytes()[1..].starts_with(found));
+        found_some += 1;
+        if let b'{' | b'[' = found[0] {
+            // What's in strings doesn't count. If there's a backslash anywhere else, the end can be at any bracket.
+            let (mut depth, mut at) = (0, 0);
+            while at < found.len() {
+                match found[at] {
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => depth -= 1,
+                    b'"' => {
+                        at += 1;
+                        while found[at] != b'"' {
+                            at += 1 + (found[at] == b'\\') as usize;
+                        }
+                    }
+                    b'\\' => break,
+                    _ => {}
+                }
+                at += 1;
+                assert_eq!(depth == 0, at == found.len(), "{first:?}");
+            }
+        }
+    }
+    println!("{found_some} values");
+    assert!(found_some > 1000);
 }

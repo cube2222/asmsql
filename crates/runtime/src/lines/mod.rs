@@ -29,7 +29,7 @@ use crate::{
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
-use compiler::{Converter, LINES_SLACK, Pipelines, csv::NullsFn};
+use compiler::{Converter, LINES_SLACK, NullsFn, Pipelines, Text};
 use marks::Marks;
 use sample::Density;
 use split::{Joined, Piece, STATES, Split, State};
@@ -134,6 +134,12 @@ pub trait Format: Send + Sync {
         None
     }
 
+    /// Converts strings that the kernel left out, as far as that's possible for many at once. `rows` has their numbers. Returns how
+    /// many are left for [`Format::value`], which are the first ones in `rows` then. Every row has room in `texts`.
+    fn convert_texts(&self, _column: usize, _lines: Lines, _places: &[u32], rows: &mut [u32], _texts: &mut [Text], _memory: &mut Unescaped) -> usize {
+        rows.len()
+    }
+
     /// The value of a column at a place. This is for those that kernels leave out. There must be [`TEXT_SLACK`] readable bytes
     /// after the text, which is the case for both the lines and the memory.
     ///
@@ -178,13 +184,22 @@ impl Unescaped {
         (self.used, self.most) = (0, most);
     }
 
-    /// Adds a string. `write` gets the free memory, and returns how many bytes it used.
-    pub fn add(&mut self, write: impl FnOnce(&mut [u8]) -> usize) -> &[u8] {
+    /// Adds any number of strings. `write` gets the free memory, with [`LINES_SLACK`] more bytes, and returns how many it used.
+    pub fn add_all(&mut self, write: impl FnOnce(&mut [u8]) -> usize) {
         if self.used == 0 {
             self.bytes.resize(self.bytes.len().max(self.most + LINES_SLACK), 0);
         }
-        let len = write(&mut self.bytes[self.used..self.most]);
-        self.used += len;
+        self.used += write(&mut self.bytes[self.used..self.most + LINES_SLACK]);
+    }
+
+    /// Adds a string. `write` gets the free memory, and returns how many bytes it used.
+    pub fn add(&mut self, write: impl FnOnce(&mut [u8]) -> usize) -> &[u8] {
+        let mut len = 0;
+        self.add_all(|to| {
+            let most = to.len() - LINES_SLACK;
+            len = write(&mut to[..most]);
+            len
+        });
         &self.bytes[self.used - len..self.used]
     }
 }

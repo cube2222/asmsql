@@ -1,7 +1,10 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{ConvertFn, Converter, DecodeFn, Decoder, JsonFindFn, JsonFinder, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, csv};
+use compiler::{
+    ConvertFn, Converter, DecodeFn, Decoder, JsonFindFn, JsonFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, UnescapeFn, csv, json_nulls as generate_json_nulls,
+    unescape as generate_unescape,
+};
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -80,15 +83,27 @@ pub fn lines(with_empty: bool) -> csv::LinesFn {
 }
 
 /// The kernel that finds the nulls among the values that couldn't be converted, given how many bytes each one takes.
-pub fn nulls(width: usize) -> csv::NullsFn {
+pub fn nulls(width: usize) -> NullsFn {
     static KERNELS: Shared<usize> = LazyLock::new(Default::default);
     unsafe { shared(&KERNELS, width, csv::nulls) }
+}
+
+/// The same for JSON.
+pub fn json_nulls(width: usize) -> NullsFn {
+    static KERNELS: Shared<usize> = LazyLock::new(Default::default);
+    unsafe { shared(&KERNELS, width, generate_json_nulls) }
 }
 
 /// The kernel that finds fields in lines of JSON.
 pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
     static KERNELS: Shared<JsonFinder> = LazyLock::new(Default::default);
     unsafe { shared(&KERNELS, finder, JsonFinder::generate) }
+}
+
+/// The kernel for strings in JSON with escaped characters. The first caller generates it.
+pub fn unescape() -> UnescapeFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(generate_unescape)).function() }
 }
 
 /// The kernel for a Snappy decompressor. The first caller generates it.

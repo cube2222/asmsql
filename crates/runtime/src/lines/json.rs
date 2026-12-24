@@ -9,8 +9,8 @@ use super::{
     search::{find, find_far},
     split::{STATES, State},
 };
-use crate::{Result, Type, kernels::json_finder};
-use compiler::{Converter, Guess, JsonLines, JsonSearch, ends};
+use crate::{Result, Type, kernels};
+use compiler::{Converter, EscapedTexts, Guess, JsonLines, JsonSearch, NullsFn, Text, ends};
 use std::{collections::HashMap, ops::Range, ptr::null};
 
 /// `{}` and a line break.
@@ -213,8 +213,24 @@ impl Format for Json {
         match self.columns[column].kind {
             Kind::Plain(ty) => (Converter::new(ty), &ENDS),
             Kind::Strings(ty) => (Some(Converter::new(ty).unwrap_or(Converter::JsonText)), &STRING_ENDS),
-            Kind::Nothing | Kind::Raw => (None, &ENDS),
+            Kind::Nothing | Kind::Raw => (Some(Converter::JsonRaw), &ENDS),
         }
+    }
+
+    fn nulls(&self, width: usize) -> Option<NullsFn> {
+        Some(kernels::json_nulls(width))
+    }
+
+    fn convert_texts(&self, column: usize, lines: Lines, places: &[u32], rows: &mut [u32], texts: &mut [Text], memory: &mut Unescaped) -> usize {
+        // Other values keep their escaped characters.
+        let Kind::Strings(_) = self.columns[column].kind else { return rows.len() };
+        let mut left = 0;
+        memory.add_all(|free| {
+            let mut state = EscapedTexts { start: lines.bytes.as_ptr(), places: places.as_ptr(), rows: rows.as_mut_ptr(), to: free.as_mut_ptr(), texts: texts.as_mut_ptr() };
+            left = unsafe { kernels::unescape()(&mut state, rows.len()) as usize };
+            unsafe { state.to.offset_from_unsigned(free.as_ptr()) }
+        });
+        left
     }
 
     fn value<'a>(&self, column: usize, Lines { bytes, .. }: Lines<'a>, place: usize, memory: &'a mut Unescaped) -> Read<Value<'a>> {
@@ -303,7 +319,7 @@ fn search_lines(search: &JsonSearch, lines: Lines, at: usize, most: usize, found
     found.starts.reserve(most - found.starts.len());
     let (row, starts) = (found.starts.len(), found.starts.as_mut_ptr());
     let mut state = JsonLines { start, end, at: lines.bytes[at..].as_ptr(), row, most, starts, rows: null(), places: places.as_ptr(), search: search.as_ptr() };
-    let is_unusual = unsafe { json_finder(search.finder(false))(&mut state) } == 1;
+    let is_unusual = unsafe { kernels::json_finder(search.finder(false))(&mut state) } == 1;
     unsafe { found.starts.set_len(state.row) };
     (unsafe { state.at.offset_from_unsigned(start) }, is_unusual)
 }
@@ -314,7 +330,7 @@ fn search_rows<'a>(search: &JsonSearch, lines: Lines, rows: &'a [u32], found: &m
     let places: Vec<*mut u32> = found.places.iter_mut().map(|places| places.as_mut_ptr()).collect();
     let starts = found.starts.as_mut_ptr();
     let mut state = JsonLines { start, end, at: start, row: 0, most: rows.len(), starts, rows: rows.as_ptr(), places: places.as_ptr(), search: search.as_ptr() };
-    unsafe { json_finder(search.finder(true))(&mut state) };
+    unsafe { kernels::json_finder(search.finder(true))(&mut state) };
     &rows[state.row..]
 }
 

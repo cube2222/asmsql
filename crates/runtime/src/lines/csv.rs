@@ -21,8 +21,8 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    Converter, Guess,
-    csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker, NullsFn},
+    Converter, Guess, NullsFn,
+    csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
     ends, parse_value,
 };
 use std::{borrow::Cow, ops::Range, sync::OnceLock};

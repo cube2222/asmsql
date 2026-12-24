@@ -1,7 +1,7 @@
 //! Compares the kernels that find lines and columns in CSV files with a simple version, which looks at one byte after the other.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{Fields, LINES_SLACK, Text, csv::*, ends};
+use compiler::{Fields, LINES_SLACK, NullsFn, Text, csv::*, ends};
 use std::ops::Range;
 
 /// SplitMix64.

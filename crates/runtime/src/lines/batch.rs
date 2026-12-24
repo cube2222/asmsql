@@ -311,6 +311,10 @@ impl<'a, 'b> Batch<'a, 'b> {
             left = others;
         }
         unescaped.start(self.lines.bytes.len());
+        if ty == Type::Text && left > 0 {
+            let texts = unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), count) };
+            left = format.convert_texts(column, self.lines, places, &mut unusual[..left], texts, unescaped);
+        }
         for &row in &unusual[..left] {
             let (row, place) = (row as usize, places[row as usize] as usize);
             let to = &mut values[row * width..][..width];

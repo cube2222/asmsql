@@ -3,7 +3,7 @@
 //! ```sh
 //! cargo bench -p cli            # a few queries of different kinds, takes about 20 seconds
 //! cargo bench -p cli -- tpch    # only queries whose name contains "tpch"
-//! cargo bench -p cli -- all     # everything, takes several minutes
+//! cargo bench -p cli -- all     # everything, takes about 25 minutes, so rarely
 //! ```
 //!
 //! It needs the data and tools described in `poc/README.md`, and makes its own synthetic files the

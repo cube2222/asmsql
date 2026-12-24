@@ -617,7 +617,7 @@ cargo test                       # run it after every change. `scripts/test.sh` 
 scripts/compare/compare.py main  # some queries against an earlier version of the engine, taking turns
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name. `json,` and `csv,` also run OctoSQL
-cargo bench -p cli -- all        # everything, about 11 minutes
+cargo bench -p cli -- all        # everything, about 25 minutes. Rarely needed, see below
 
 # Files on S3, from a machine in the same region as the bucket. Takes several minutes.
 S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
@@ -625,7 +625,7 @@ S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
 
 **Later: larger benchmarks.** Nearly all of our queries take a few milliseconds. [Times grow evenly](research/20261223-graviton-results.md#with-25-times-as-many-rows) up to 500M rows, but Kuba suggested adding queries over something larger and different, such as the New York taxi dataset. (Kuba, 2026-12-24)
 
-**Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them when a slice or an experiment is finished.
+**Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them only when a slice is finished, because that takes about 25 minutes by now. (Kuba, 2026-12-24)
 
 **Linux and Graviton5.** Copy the repository to an Ubuntu machine on ARM64, without `local/` and `target/`, and run `./scripts/linux_setup.sh` in it. After that, the same commands work. We have such a machine for a full benchmark now and then:
 
@@ -650,7 +650,7 @@ While several agents work at once (Kuba, 2026-12-23):
 - **Agents use the same model as the main session,** Opus 5.6 with `xhigh` effort.
 - **Benchmarks only run on the Graviton machine, one at a time.** This is for sessions on the laptop, and the [remote machine](#practical-notes) has its own way. `local/aws/run.sh cargo bench -p cli -- tpch` waits for `local/benchmark.lock`, copies the workspace there, and runs the command. It also starts the machine if it's paused. After an hour without use, the machine stops by itself. The M4 is still the primary target, so it gets a full benchmark once the agents are done.
 - **Each agent has its own copy of the repository,** made with `local/add_workspace.sh <name>`. It's a `jj` workspace in `local/workspaces/`, with links to the shared data and tools. This also works on the remote machine.
-- **Agents only run the tests and benchmarks that matter most for their part,** because four of them share 4 cores on the remote machine. The main session runs all tests, and the careful benchmarks, after each merge. (Kuba, 2026-12-24)
+- **Agents only run the tests and benchmarks that matter most for their part,** because they share 4 cores on the remote machine. They never run the whole benchmark, and compare with other engines only at the end. (Kuba) The main session runs all tests, and the careful benchmarks, after each merge. (Kuba, 2026-12-24)
 - **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`. Changes can merge without a conflict and still not fit together: one track narrowed the bounds of values, and another one relied on the old ones. So after each merge, look for what one side assumes and the other one changes, and test both together.
 - **Tracks shouldn't change the same files.** Expressions and rows overlapped in 20 of them, and moving one on top of the other was a good part of the work. A smaller base with more of the shared parts would have helped.
 - **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.

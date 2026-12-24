@@ -188,6 +188,10 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Function(function) => self::function(expr, function, scope),
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
+        ast::Expr::IsTrue(value) => Ok(certain(predicate(value, scope)?)),
+        ast::Expr::IsNotTrue(value) => Ok(not(certain(predicate(value, scope)?))),
+        ast::Expr::IsFalse(value) => Ok(certain(not(predicate(value, scope)?))),
+        ast::Expr::IsNotFalse(value) => Ok(not(certain(not(predicate(value, scope)?)))),
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             if let (Some(value), Some(ty)) = (string(value), day_type(data_type)) {
                 return day(expr, value, ty);
@@ -349,6 +353,11 @@ fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &m
 fn from_units(expr: &ast::Expr, count: &ast::Expr, unit: i64, ty: Type, scope: &mut dyn Scope) -> Result<Expr> {
     let count = expression(count, scope)?;
     if matches!(count.ty, Type::Int32 | Type::Int64) { Ok(types::from_units(count, unit, ty)) } else { unsupported(expr) }
+}
+
+/// A condition that's false instead of null.
+fn certain(condition: Expr) -> Expr {
+    condition.clone().and(condition.is_null().negated())
 }
 
 /// An expression that is true or false.

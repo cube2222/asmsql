@@ -1,0 +1,72 @@
+# Bugs in other engines
+
+Bugs that we came across in other engines and libraries while testing ours. It's a living list, so it has no date in its name. (Kuba suggested it on 2026-12-24)
+
+- **What belongs here:** wrong results, crashes, and errors where a valid query should work. Each one with the shortest query that shows it, and the version.
+- **What doesn't:** where engines simply made another choice. That's in the [note on semantics](20261223-sql-semantics.md).
+- **None of them are reported yet,** and we haven't searched whether others did.
+
+All were tried again on 2026-12-24, with DuckDB 2.0.1 and DataFusion 56.0.0, unless noted otherwise.
+
+## DuckDB
+
+### Comparing a date with `date_trunc` leaves out rows
+
+```sql
+SELECT count(*) FROM (SELECT DATE '1994-02-03' + i::INTEGER AS d FROM range(3) t(i))
+WHERE DATE '1994-02-03' >= date_trunc('hour', d);  -- 0, but the first of the three should count
+```
+
+- **When:** the first argument is `hour` or shorter, and `d` is a date. With `day` and longer ones, it's right.
+- **Why:** `EXPLAIN` shows that the condition became `d < DATE '1994-02-03'`, and with `PRAGMA disable_optimizer`, the result is right. Our guess is that it's rewritten to `d < DATE '1994-02-03' + 1 hour`, and that the hour is then lost, because the comparison is about dates.
+- **Found by** a random query in our tests.
+
+### `date_trunc` can return a later time
+
+```sql
+SELECT date_trunc('second', TIMESTAMP_NS '1969-12-31 23:59:59.999999999');  -- 1970-01-01 00:00:00
+```
+
+The start of a second can't come after it. Timestamps with nanoseconds are rounded to the closest microsecond first. DataFusion returns `1969-12-31 23:59:59`.
+
+### `\B` in regular expressions causes an internal error
+
+```sql
+SELECT regexp_replace('aéb', '\B', '-');
+-- INTERNAL Error: ... Regular expression result is not valid UTF-8 - \C matched part of
+```
+
+`\B` is any place that isn't the start or end of a word. RE2 also finds one between the two bytes of `é`, and DuckDB then notices that the result isn't valid text. DataFusion returns `a-é-b`.
+
+### `NaN` in Parquet files from PyArrow
+
+A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the largest value is 3, and [doesn't mention](20261223-file-formats.md#floats-in-the-footer) the `NaN`:
+
+| | DuckDB | DataFusion | Without using the footer |
+|---|---|---|---|
+| `count(*)` with `x > 100` | 0 | 0 | 1, as `NaN` is larger than all other values in both |
+| `count(*)` with `x < 100` | **4** | 3 | 3 |
+| `max(x)` | 3 | 3 | `NaN` |
+
+Parquet's specification says that readers shouldn't rely on these bounds when they look for `NaN`. We do the same as the others for filters, [on purpose](20261223-sql-semantics.md#floats-and-text), but not for `max`.
+
+### Comparing nanoseconds with a date that's far away fails
+
+```sql
+SELECT count(*) FROM (SELECT TIMESTAMP_NS '2024-01-01 00:00:00' AS t) WHERE t < TIMESTAMP '3000-01-01 00:00:00';
+-- Conversion Error: Could not convert Timestamp to higher precision
+```
+
+The answer is clear without converting anything. DataFusion fails as well.
+
+### Parquet files with differences that are too wide
+
+For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](20261223-file-formats.md#delta-packed-integers), found on 2026-12-23)
+
+## DataFusion
+
+- **`NaN` in files from PyArrow,** and **nanoseconds compared with the year 3000,** both as above.
+
+## Libraries that write Parquet files
+
+What Java's `parquet-java` gets wrong is in the [note on file formats](20261223-file-formats.md#what-writers-and-readers-get-wrong). We only know that from its source code, and from comments in Arrow's.

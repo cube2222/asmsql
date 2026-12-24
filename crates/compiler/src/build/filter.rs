@@ -130,6 +130,9 @@ fn ranges(expr: &Expr) -> BTreeMap<usize, Range> {
         return BTreeMap::from([(column, range)]);
     }
     match &expr.kind {
+        // It's true or false, because this is a condition.
+        ExprKind::Column(number) => BTreeMap::from([(*number, (1, 1))]),
+        ExprKind::Not(value) if let ExprKind::Column(number) = value.kind => BTreeMap::from([(number, (0, 0))]),
         ExprKind::In { value, list } => {
             let range = (list.iter().copied().min().unwrap_or(NONE.0), list.iter().copied().max().unwrap_or(NONE.1));
             column(value).map(|column| (column, range)).into_iter().collect()

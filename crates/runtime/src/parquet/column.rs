@@ -141,12 +141,18 @@ impl<'a> ColumnReader<'a> {
         let open = if encoding == Encoding::DeltaBytes { Page::open_whole } else { Page::open };
         let (levels, mut content) = open(&page, self.optional, self.levels, self.page);
         let encoded = match encoding {
+            Encoding::Plain if self.physical == Physical::Bit => Encoded::Dictionary(Codes::bits()),
             Encoding::Plain => Encoded::plain(self.ty, self.physical),
             // Pages with only nulls can be empty.
             _ if content.peek(1).is_empty() => Encoded::Plain,
             Encoding::Dictionary => {
                 let width = content.read(|r| r.byte()) as usize;
                 Encoded::Dictionary(Codes::new(width, Some(self.dictionary())))
+            }
+            Encoding::Runs => {
+                // They come after their size, which nobody needs.
+                content.copy_to(&mut [0; 4]);
+                Encoded::Dictionary(Codes::new(1, None))
             }
             Encoding::Delta => Encoded::Delta(content.read(Delta::new)),
             Encoding::Split => {
@@ -335,7 +341,7 @@ fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Vec<u8>) -> Content<'
     let width = match physical {
         Physical::Int64 => 8,
         Physical::FixedBytes(size) => size,
-        Physical::Int32 | Physical::Int96 | Physical::Bytes => unreachable!("these are never split and converted"),
+        Physical::Bit | Physical::Int32 | Physical::Int96 | Physical::Bytes => unreachable!("these are never split and converted"),
     };
     let count = bytes.len() / width;
     let mut joined: Vec<u8> = (0..count).flat_map(|i| (0..width).map(move |byte| bytes[byte * count + i])).collect();
@@ -411,6 +417,11 @@ enum Run {
 impl<'a> Codes<'a> {
     pub fn new(width: usize, dictionary: Option<&'a [u8]>) -> Self {
         Codes { width, dictionary, run: Run::Packed { count: 0 } }
+    }
+
+    /// For values with one bit each, up to the end of the page. That's the same as a single packed run.
+    fn bits() -> Self {
+        Codes { width: 1, dictionary: None, run: Run::Packed { count: usize::MAX / 8 * 8 } }
     }
 
     /// The value for a code, which has to be real.
@@ -730,6 +741,7 @@ impl<'a> Values<'a> {
 /// Writes the next `count` values, which are stored differently than in memory. `out` needs room for 7 more.
 fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usize, out: &mut [u8], stored: &mut Vec<u8>) {
     let (kernel, size) = match physical {
+        Physical::Bit => unreachable!("these are packed runs"),
         Physical::Int32 => unreachable!("there's no type that needs more"),
         Physical::Int64 => (Decoder::Narrow, 8),
         Physical::Int96 => (Decoder::Timestamps(TimeUnit::Julian), 12),
@@ -897,6 +909,32 @@ mod tests {
     }
 
     /// Neither DuckDB nor PyArrow write pages like these.
+    /// Pages end anywhere within a byte.
+    #[test]
+    fn true_and_false() {
+        for rows in [1, 5, 8, 9, 13, 16, 17, 64, 100, 2047] {
+            let values: Vec<i32> = (0..rows).map(|row| (row % 3 == 0 || row % 7 == 5) as i32).collect();
+            let mut bits = vec![0u8; values.len().div_ceil(8)];
+            values.iter().enumerate().for_each(|(row, value)| bits[row / 8] |= (*value as u8) << (row % 8));
+            // The same as one packed run. Its size comes first, and then how many groups it has.
+            let groups = bits.len();
+            let header = if groups < 64 { vec![(groups << 1 | 1) as u8] } else { vec![(groups << 1 | 0x81) as u8, (groups >> 6) as u8] };
+            let runs = [&((header.len() + bits.len()) as u32).to_le_bytes()[..], &header, &bits].concat();
+            for (encoding, data) in [(Encoding::Plain, &bits), (Encoding::Runs, &runs)] {
+                let padded = [&data[..], &[0xff; PADDING]].concat();
+                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], uncompressed_len: data.len(), snappy: false };
+                let mut buffers = Buffers::default();
+                let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Bit, None, false, vec![page(), page()], &mut buffers);
+                let mut read = vec![];
+                for n in [3.min(values.len()), values.len() - 3.min(values.len()), values.len()] {
+                    let batch = reader.read(n);
+                    read.extend_from_slice(unsafe { from_raw_parts(batch.values.cast::<i32>(), n) });
+                }
+                assert_eq!(read, [&values[..], &values].concat(), "{rows} rows, {encoding:?}");
+            }
+        }
+    }
+
     #[test]
     fn pages_that_are_cut_short() {
         let entries: Vec<u8> = (0..8).flat_map(|i: i32| (i * 100).to_le_bytes()).collect();

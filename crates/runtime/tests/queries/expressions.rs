@@ -14,6 +14,11 @@ const UNUSUAL: [f64; 16] = [
     0.0, -0.0, 0.1, 0.5, 1.5, 2.5, -2.5, 7.0, 1e30, -1e-30, 3e38, 2147483647.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN,
 ];
 
+/// For longer hunts, `EXPRESSION_SEED` changes all random tables and queries.
+fn first_seed() -> u64 {
+    std::env::var("EXPRESSION_SEED").map_or(0, |seed| seed.parse().expect("it's a number"))
+}
+
 /// The float that a random number stands for.
 fn float(name: &str, number: i64, ty: Type) -> i64 {
     let float = match &name[1..] {
@@ -535,10 +540,13 @@ impl Expressions<'_> {
             4 => {
                 let time = self.column(|ty| ty == Type::Timestamp).filter(|c| !c.ours.contains("any"));
                 let value = if self.chance(50) { self.day(0) } else { time.unwrap_or(self.day(0)) };
-                Sql::of(self.pattern(&["CAST({} AS TIMESTAMP_NS)", "coalesce({}, TIMESTAMP_NS '1996-02-29 00:00:00.000000001')"]), &[&value], Type::TimestampNs)
+                let pattern = self.pattern(&["CAST({} AS TIMESTAMP_NS)", "coalesce({}, TIMESTAMP_NS '1996-02-29 00:00:00.000000001')"]);
+                let sql = Sql::of(pattern, &[&value], Type::TimestampNs);
+                // Going by their types, they could be too far away. The second one is never null.
+                Sql { can_fail: true, columns: sql.columns.clone().filter(|_| pattern.starts_with("CAST")), ..sql }
             }
             5 => {
-                let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.starts_with("b_any")) else { return column };
+                let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.contains("b_any")) else { return column };
                 let sql = Sql::of("make_timestamp_ns({})", &[&number], Type::TimestampNs);
                 Sql { duckdb: format!("make_timestamp_ns(CAST({} AS BIGINT))", number.duckdb), can_fail: true, ..sql }
             }
@@ -588,7 +596,7 @@ impl Expressions<'_> {
                 Sql::of(&format!("({{}} {op} {interval})"), &[&value], Type::Timestamp)
             }
             6 => {
-                let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.starts_with("b_any")) else { return column };
+                let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.contains("b_any")) else { return column };
                 let sql = Sql::of(self.pattern(&["epoch_ms({})", "make_timestamp({})"]), &[&number], Type::Timestamp);
                 // Sums have 128 bits.
                 Sql { duckdb: sql.duckdb.replacen('(', "(CAST(", 1).replace(&format!("{})", number.duckdb), &format!("{} AS BIGINT))", number.duckdb)), can_fail: true, ..sql }
@@ -597,6 +605,8 @@ impl Expressions<'_> {
                 let unit = *self.random.pick(&["year", "quarter", "month", "week", "day", "hour", "minute", "second", "milliseconds"]);
                 let value = match self.any_day(depth - 1) {
                     nano if nano.ty == Type::TimestampNs => Self::without_nanos(&nano),
+                    // For hours and less of a date, DuckDB's optimizer makes `d >= date_trunc('hour', d)` false.
+                    day if day.ty == Type::Date => Sql { duckdb: format!("({})::TIMESTAMP", day.duckdb), ..day },
                     other => other,
                 };
                 Sql::of(&format!("date_trunc('{unit}', {{}})"), &[&value], Type::Timestamp)
@@ -721,7 +731,8 @@ impl Expressions<'_> {
             }
             1 => {
                 let day = self.any_day(1);
-                boolean(self.pattern(&["({} >= '1995-06-01')", "('1996-01-01' > {})", "({} BETWEEN '1993-01-01' AND DATE '1997-01-01')", "({} IN ('1994-02-28', '1994-03-01'))"]), &[&day])
+                let sql = boolean(self.pattern(&["({} >= '1995-06-01')", "('1996-01-01' > {})", "({} BETWEEN '1993-01-01' AND DATE '1997-01-01')", "({} IN ('1994-02-28', '1994-03-01'))"]), &[&day]);
+                Sql { is_moved: day.can_fail, ..sql }
             }
             2 => self.column(|ty| ty == Type::Boolean).unwrap_or(Sql::constant("true", Type::Boolean)),
             3 => {
@@ -764,7 +775,10 @@ impl Expressions<'_> {
             }
             10 => {
                 let inner = self.condition_as_value(depth - 1);
-                boolean("(NOT {})", &[&inner])
+                let pattern = self.pattern(&["(NOT {})", "(NOT {})", "({} IS TRUE)", "({} IS NOT TRUE)", "({} IS FALSE)", "({} IS NOT FALSE)"]);
+                let sql = boolean(pattern, &[&inner]);
+                // The others are never null.
+                Sql { columns: sql.columns.clone().filter(|_| pattern.starts_with("(NOT")), ..sql }
             }
             11 => {
                 let [left, right] = [self.condition_as_value(0), self.condition_as_value(0)];
@@ -1098,7 +1112,7 @@ fn compare_ordered(queries: &[RowQuery], setup: &str, engines: &[(&str, runtime:
 }
 
 fn compare_in_memory(rows: usize, count: usize, grouped: bool) {
-    let mut random = Random(rows as u64);
+    let mut random = Random(first_seed() + rows as u64);
     let columns = columns(rows, &mut random);
     let queries: Vec<Query> = (0..count).map(|_| {
         let keys = if grouped { 1 + random.below(3) } else { 0 };
@@ -1115,7 +1129,7 @@ fn compare_in_memory(rows: usize, count: usize, grouped: bool) {
 #[test]
 fn sorted_and_limited() {
     for (rows, count) in [(0, 50), (9, 400), (3000, 250), (20_000, 50)] {
-        let mut random = Random(rows as u64 + 1);
+        let mut random = Random(first_seed() + rows as u64 + 1);
         let columns = columns(rows, &mut random);
         let queries: Vec<RowQuery> = (0..count).map(|i| ordered(&mut random, &columns, i % 3)).collect();
         let directory = Directory::new(&format!("expressions-test-sorted-{rows}"));

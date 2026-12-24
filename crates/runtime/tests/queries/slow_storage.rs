@@ -353,7 +353,8 @@ fn only_the_row_groups_with_the_best_texts_are_read() {
 fn row_groups_that_cannot_match_are_not_read() {
     // 10 row groups. `n` is null in the first 5, and always 7 in the others, but the last has a null.
     let rows = "SELECT range::INTEGER a, range::BIGINT b,
-        CASE WHEN range >= 5 * 2048 AND range <> 20000 THEN 7 END::INTEGER n FROM range(20480)";
+        CASE WHEN range >= 5 * 2048 AND range <> 20000 THEN 7 END::INTEGER n,
+        range < 5000 f, CASE WHEN range < 2048 THEN range % 2 = 0 WHEN range < 6144 THEN false END g FROM range(20480)";
     let rows = rows.replace('\n', " ");
     let (engine, slow) = setup_with(&rows, Duration::ZERO, Fails::Never, 1 << 30);
     // The first and last value of a row group, and what's around them.
@@ -380,6 +381,15 @@ fn row_groups_that_cannot_match_are_not_read() {
         ("n < 7", 0),
         ("n > 6", 5),
         ("n <> 8", 5),
+        ("f", 3),
+        ("NOT f", 8),
+        ("f = false", 8),
+        ("f IS NOT TRUE", 8),
+        ("NOT (f AND g)", 10),
+        ("f OR g", 10),
+        ("g", 1),
+        ("NOT g", 3),
+        ("g AND a > 100", 1),
     ];
     let query = |filter: &str| format!("SELECT count(*), sum(b), sum(n) FROM t WHERE {filter}");
     let queries: Vec<String> = cases.iter().map(|(filter, _)| query(filter)).collect();
@@ -387,7 +397,7 @@ fn row_groups_that_cannot_match_are_not_read() {
     for (((filter, row_groups), query), expected) in cases.iter().zip(&queries).zip(&expected) {
         let before = slow.0.finished.load(SeqCst);
         check(query, engine.query(query), expected);
-        let columns = if filter.starts_with('a') { 3 } else { 2 };
+        let columns = 2 + ['a', 'f', 'g'].iter().filter(|column| filter.split(|char: char| !char.is_alphanumeric()).any(|word| word.chars().eq([**column]))).count();
         assert_eq!(slow.0.finished.load(SeqCst) - before, row_groups * columns, "{filter}");
     }
 }

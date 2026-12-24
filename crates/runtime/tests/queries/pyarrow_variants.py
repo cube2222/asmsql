@@ -11,7 +11,7 @@ table = pq.read_table(source)
 fields = [f.with_nullable(not f.name.endswith("_never")) for f in table.schema]
 table = pa.Table.from_arrays(table.columns, schema=pa.schema(fields))
 delta = {
-    f.name: "DELTA_BINARY_PACKED" if pa.types.is_integer(f.type) else "DELTA_LENGTH_BYTE_ARRAY" if pa.types.is_string(f.type) else "BYTE_STREAM_SPLIT"
+    f.name: "RLE" if pa.types.is_boolean(f.type) else "DELTA_BINARY_PACKED" if pa.types.is_integer(f.type) else "DELTA_LENGTH_BYTE_ARRAY" if pa.types.is_string(f.type) else "BYTE_STREAM_SPLIT"
     for f in table.schema
 }
 shared_starts = {f.name: "DELTA_BYTE_ARRAY" if pa.types.is_string(f.type) else delta[f.name] for f in table.schema}

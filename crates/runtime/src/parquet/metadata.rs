@@ -29,6 +29,8 @@ pub struct FileColumn {
 /// most significant one comes first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Physical {
+    /// One bit for each value, for true and false.
+    Bit,
     /// Or a float of the same size, like the next one.
     Int32,
     Int64,
@@ -98,6 +100,7 @@ impl Statistics {
         // A bound that is NaN doesn't say anything.
         let order = |bits: i64, stored: ColumnType| Some(float_order(bits, stored)).filter(|order| *order <= stored.infinity());
         let number = |bytes: &[u8]| match ty {
+            BOOLEAN => bytes.first().map(|byte| (*byte != 0) as i64),
             INT32 => bytes.try_into().map(|b| i32::from_le_bytes(b) as i64).ok(),
             INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
             FLOAT => bytes.try_into().ok().and_then(|b| order(i32::from_le_bytes(b) as i64, ColumnType::Int32)),
@@ -107,7 +110,7 @@ impl Statistics {
             _ => Some(big_endian(bytes)),
         };
         // Older writers only have the older fields. For bytes, they didn't agree on the order.
-        let older = if matches!(ty, INT32 | INT64) { older } else { [None; 2] };
+        let older = if matches!(ty, BOOLEAN | INT32 | INT64) { older } else { [None; 2] };
         let [max, min] = [0, 1].map(|i| newer[i].or(older[i]).and_then(number));
         let [max_text, min_text] = places;
         Statistics { min, max, nulls, min_text, max_text }
@@ -352,6 +355,7 @@ impl SchemaElement {
         }
         let meaning = self.meaning()?;
         match (self.physical.ok_or(UNKNOWN)?, meaning) {
+            (BOOLEAN, Meaning::Itself) => Ok(Type::Boolean),
             (INT32, Meaning::Itself) => Ok(Type::Int32),
             (INT64, Meaning::Itself) => Ok(Type::Int64),
             (FLOAT, Meaning::Itself) => Ok(Type::Float32),
@@ -374,6 +378,7 @@ impl SchemaElement {
 
     fn physical_type(&self) -> Physical {
         match self.physical {
+            Some(BOOLEAN) => Physical::Bit,
             Some(INT32 | FLOAT) => Physical::Int32,
             Some(FIXED_LEN_BYTE_ARRAY) => Physical::FixedBytes(self.len as usize),
             Some(INT96) => Physical::Int96,
@@ -385,6 +390,7 @@ impl SchemaElement {
 }
 
 // The numbers of physical types.
+const BOOLEAN: i64 = 0;
 const INT32: i64 = 1;
 const INT64: i64 = 2;
 const INT96: i64 = 3;
@@ -501,6 +507,8 @@ impl RowGroup {
 pub enum Encoding {
     Plain,
     Dictionary,
+    /// The same mix of runs and bit-packed groups as for dictionary codes, but these are the values. Only for true and false.
+    Runs,
     Delta,
     /// Strings, whose lengths come first and are delta-packed.
     DeltaLength,
@@ -605,6 +613,7 @@ fn encoding(number: i64) -> Result<Encoding> {
     match number {
         0 => Ok(Encoding::Plain),
         2 | 8 => Ok(Encoding::Dictionary),
+        3 => Ok(Encoding::Runs),
         5 => Ok(Encoding::Delta),
         6 => Ok(Encoding::DeltaLength),
         7 => Ok(Encoding::DeltaBytes),

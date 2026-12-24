@@ -82,6 +82,7 @@ pub struct TestColumn {
 /// The smallest and largest value that a column of this type can have in our tests.
 pub fn limits(ty: Type) -> (i64, i64) {
     match ty {
+        Type::Boolean => (0, 1),
         // DuckDB can't read its own output for years before 1 or after 9999.
         Type::Date => (-719_162, 2_932_896),
         Type::Timestamp => (-719_162 * DAY, 2_932_897 * DAY - 1),
@@ -100,7 +101,7 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     let integers = [Type::Int32, Type::Int64].map(|ty| (ty, vec!["random", "small", "sorted", "repeated", "skewed", "extreme"], vec!["never", "none", "some", "runs", "most", "all"]));
     // Fewer combinations of these, because every column makes the tests longer.
     let others = [("random", "never"), ("repeated", "most"), ("extreme", "some")];
-    let others = [Type::Float32, Type::Float64, Type::Text].into_iter().flat_map(|ty| others.map(|(kind, nulls)| (ty, vec![kind], vec![nulls])));
+    let others = [Type::Float32, Type::Float64, Type::Text, Type::Boolean].into_iter().flat_map(|ty| others.map(|(kind, nulls)| (ty, vec![kind], vec![nulls])));
     for (ty, kinds, all_nulls) in integers.into_iter().chain(others) {
         let stored = ty.stored();
         for kind in kinds {
@@ -113,6 +114,10 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
                         // Half of the rows have one of a few different ones.
                         (Type::Text, "extreme") => Some(if random.below(2) == 0 { random.below(5) } else { random.below(texts.len()) } as i64),
                         (Type::Text, _) => Some(random.below(texts.len()) as i64),
+                        // The last one is hardly ever true.
+                        (Type::Boolean, "random") => Some(random.below(2) as i64),
+                        (Type::Boolean, "repeated") => Some((row / 37 % 2) as i64),
+                        (Type::Boolean, _) => Some((random.below(1000) == 0) as i64),
                         _ if ty.is_float() => Some(random_float(kind, row, ty, &mut random)),
                         _ => None,
                     };
@@ -139,7 +144,7 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
                     (!null).then_some(other.unwrap_or(value))
                 });
                 let values = values.collect();
-                let suffix = if ty.is_float() || ty == Type::Text { format!("{ty}").to_lowercase() } else { (stored.width() * 8).to_string() };
+                let suffix = if ty.is_float() || matches!(ty, Type::Text | Type::Boolean) { format!("{ty}").to_lowercase() } else { (stored.width() * 8).to_string() };
                 let texts = if ty == Type::Text { texts.clone() } else { vec![] };
                 columns.push(TestColumn { name: format!("{kind}{suffix}_{nulls}"), ty, values, texts, nullable: nulls != "never" });
             }
@@ -229,7 +234,7 @@ impl TestColumn {
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
             2 => (format!("count({name})"), Type::Int64),
             _ if matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) => (format!("max({name})"), self.ty),
-            3 => (format!("avg({name})"), Type::Float64),
+            3 if self.ty != Type::Boolean => (format!("avg({name})"), Type::Float64),
             _ => (format!("sum({name})"), if let Type::Decimal { .. } = self.ty { self.ty } else { Type::Int64 }),
         }
     }

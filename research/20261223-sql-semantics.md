@@ -4,6 +4,8 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 
 **The rule** is in the [decisions](../clarifications.md#benchmarks-and-correctness): check both. If they agree, that's a good reason to do the same. If they don't, we pick what's more reasonable, or something of our own. (Kuba)
 
+Where another engine is simply wrong, it's in the [list of bugs](other_engine_bugs.md).
+
 ## They differ
 
 | | DuckDB | DataFusion | Ours |

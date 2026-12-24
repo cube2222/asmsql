@@ -44,6 +44,12 @@ Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodi
 
 Sources: [Logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md), `parquet_schema` in DuckDB on our own files, ClickBench's scripts for [DuckDB](https://github.com/ClickHouse/ClickBench/blob/main/duckdb-parquet/create.sql) and [DataFusion](https://github.com/ClickHouse/ClickBench/blob/main/datafusion/create.sql)
 
+### True and false
+
+They take one bit per value, starting with the lowest bit of the first byte. The alternative is the same mix of runs and bit-packed groups as for dictionary codes, after 4 bytes with their size. That's meant for pages of version 2, but DuckDB 2.0.1 writes plain bits there as well.
+
+Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), and `parquet_metadata` in DuckDB on a file of our own
+
 ### Rarer encodings
 
 **`DELTA_BYTE_ARRAY`** stores how many bytes a value shares with the start of the one before, and then only the rest. So each value depends on the previous one.

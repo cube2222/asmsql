@@ -63,7 +63,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Still open:** the same on the M4 and on the Graviton5 with 8 cores, which only a session on the laptop can start.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
 - **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. (2026-12-24)
-- **Running now,** on the [remote machine](#practical-notes): one agent for [JSON and one for CSV](research/20261224-json-and-csv-plan.md#the-base), and the main session adds [columns with true or false](#small-columns-with-true-or-false).
+- **Running now,** on the [remote machine](#practical-notes): one agent for [JSON and one for CSV](research/20261224-json-and-csv-plan.md#the-base).
 
 #### Strings
 
@@ -105,11 +105,12 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### Small: columns with true or false
 
-**Plan,** once the base for JSON and CSV is merged, and everything is measured. (Kuba, 2026-12-24) Parquet columns with true or false can't be read yet, so even `SELECT *` fails on files that have one.
+**Done** on 2026-12-24. (Kuba agreed to it) Before that, even `SELECT *` failed on Parquet files that have such a column.
 
 - **Both encodings that writers use for them:** plain, with one bit per value, and runs, as for definition levels.
-- **Everywhere:** in results, as conditions, as keys, in `min` and `max`, for sorting, and with nulls. Conditions already give such values, so most of it should work once the column can be read.
-- **In the random Parquet files** of the tests as well.
+- **Everywhere:** in results, as conditions, as keys, in `min` and `max`, for sorting, and with nulls. `WHERE x` and `WHERE NOT x` also skip row groups.
+- **`IS TRUE`, `IS NOT TRUE`, `IS FALSE` and `IS NOT FALSE`** work as well, for any condition.
+- **In the random Parquet files** of the tests as well, and in all other test data.
 
 ### 3. Joins
 
@@ -213,6 +214,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
 | Papers and articles we've read, and what we took from them | [references](research/references.md) |
+| Bugs that we found in other engines. Add new ones when they come up | [bugs in other engines](research/other_engine_bugs.md) |
 | History of major rearchitectures | [rearchitectures](research/rearchitectures.md) |
 | Copies of some papers | `research/papers/` |
 | OctoSQL's source, for reference | `local/octosql` (not checked in) |
@@ -552,7 +554,7 @@ How it works, and all measurements, are in the [sorting results](research/202612
 
 ### Random Parquet files
 
-`cargo test -p runtime random_files` writes 200 random tables, reads them with the engine and with DuckDB, and compares both with the values that were written. If it fails, it prints how the file is built and how to repeat it. For a longer hunt, set `PARQUET_SEED` and `PARQUET_TABLES`.
+`cargo test -p runtime random_files` writes 200 random tables, reads them with the engine and with DuckDB, and compares both with the values that were written. If it fails, it prints how the file is built and how to repeat it. For a longer hunt, set `PARQUET_SEED` and `PARQUET_TABLES`. For random queries, `EXPRESSION_SEED` does the same.
 
 - **It found three bugs,** all fixed. The engine rejected files that Java's Parquet library can write, crashed on some of its pages with only nulls, and rejected dictionary codes that are wider than necessary. None of them gave wrong results.
 - **About 27,000 tables** were checked after that, without a failure.

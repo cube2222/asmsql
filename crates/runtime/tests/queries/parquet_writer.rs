@@ -72,6 +72,8 @@ struct Metadata<'a> {
 /// How numbers are stored. Bytes start with the most significant one if they are for decimals.
 #[derive(Clone, Copy, PartialEq)]
 enum Physical<'a> {
+    /// For true and false.
+    Bit,
     Int32,
     Int64,
     /// Timestamps that aren't in microseconds.
@@ -86,6 +88,7 @@ enum Physical<'a> {
 }
 
 // Numbers in `parquet.thrift`.
+const BOOLEAN: i64 = 0;
 const INT32: i64 = 1;
 const INT64: i64 = 2;
 const INT96: i64 = 3;
@@ -115,6 +118,7 @@ const DATA_PAGE_V2: i64 = 3;
 impl fmt::Debug for Physical<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Physical::Bit => write!(f, "Bit"),
             Physical::Int32 => write!(f, "Int32"),
             Physical::Int64 => write!(f, "Int64"),
             Physical::Milliseconds => write!(f, "Milliseconds"),
@@ -129,6 +133,7 @@ impl fmt::Debug for Physical<'_> {
 impl Physical<'_> {
     fn number(self) -> i64 {
         match self {
+            Physical::Bit => BOOLEAN,
             Physical::Int32 => INT32,
             Physical::Int64 | Physical::Milliseconds => INT64,
             Physical::Int96 => INT96,
@@ -151,6 +156,7 @@ impl Physical<'_> {
 
     fn encode(self, value: i64) -> Vec<u8> {
         let len = match self {
+            Physical::Bit => return vec![value as u8],
             Physical::Int32 => return (value as i32).to_le_bytes().to_vec(),
             Physical::Int64 | Physical::Milliseconds => return self.stored(value).to_le_bytes().to_vec(),
             Physical::Int96 => {
@@ -166,6 +172,9 @@ impl Physical<'_> {
     }
 
     fn plain(self, values: &[i64]) -> Vec<u8> {
+        if self == Physical::Bit {
+            return pack(&values.iter().map(|value| *value as u64).collect::<Vec<_>>(), 1);
+        }
         let with_len = |bytes: Vec<u8>| [(bytes.len() as u32).to_le_bytes().to_vec(), bytes].concat();
         let encode = |value: &i64| if self.number() == BYTE_ARRAY { with_len(self.encode(*value)) } else { self.encode(*value) };
         values.iter().flat_map(encode).collect()
@@ -175,6 +184,7 @@ impl Physical<'_> {
     fn encodings(self, exotic: bool) -> &'static [i64] {
         match self {
             _ if self.is_integer() => &[PLAIN, DELTA_BINARY_PACKED],
+            Physical::Bit => &[PLAIN, RLE],
             Physical::Int96 => &[PLAIN],
             Physical::FixedBytes(_) => &[PLAIN, DELTA_BYTE_ARRAY],
             // DuckDB only reads the lengths of text.
@@ -252,6 +262,7 @@ impl Writer<'_> {
     fn physical<'a>(&mut self, column: &'a TestColumn) -> Physical<'a> {
         let digits = match column.ty {
             Type::Decimal { digits, .. } => digits,
+            Type::Boolean => return Physical::Bit,
             Type::Int64 | Type::TimestampNs => return Physical::Int64,
             Type::Text => return Physical::Text(&column.texts),
             Type::Timestamp => {
@@ -305,6 +316,7 @@ impl Writer<'_> {
                 let kinds = [None, Some((0, 1)), Some((4, 4)), Some((19, 12))];
                 self.random.pick(&kinds[..if self.exotic { 4 } else { 3 }]).map(|(older, newer)| (older, newer, Struct::new()))
             }
+            Type::Boolean => None,
             _ => self.integer(column),
         };
         if let Some((converted, logical, detail)) = meaning {
@@ -427,6 +439,8 @@ impl Writer<'_> {
         let snappy = self.random.below(3) > 0;
         let others = physical.encodings(self.exotic);
         let encodings = match self.random.below(5) {
+            // A dictionary makes no sense for these.
+            _ if physical == Physical::Bit => others.to_vec(),
             0 => vec![RLE_DICTIONARY],
             1 => vec![RLE_DICTIONARY, PLAIN],
             2 => [&[RLE_DICTIONARY], others].concat(),
@@ -521,7 +535,7 @@ impl Writer<'_> {
         if let Some((min, max)) = bounds.filter(|_| has_old) {
             // It was never clear how to compare bytes for these, so they can be the wrong way around. DuckDB and
             // DataFusion trust them anyway.
-            let (min, max) = if physical.is_integer() || !self.exotic { (min, max) } else { (max, min) };
+            let (min, max) = if physical.is_integer() || physical == Physical::Bit || !self.exotic { (min, max) } else { (max, min) };
             write!(noted, " old max {max}, old min {min},").unwrap();
             statistics = statistics.binary(1, &encode(max)).binary(2, &encode(min));
         }
@@ -623,7 +637,7 @@ impl Writer<'_> {
             encoding = *self.random.pick(chunk.physical.encodings(self.exotic));
         }
         // All values need the same size. DuckDB can only read this for floats.
-        if encoding == PLAIN && self.exotic && ![BYTE_ARRAY, INT96].contains(&chunk.physical.number()) && self.chance(2) {
+        if encoding == PLAIN && self.exotic && ![BYTE_ARRAY, INT96, BOOLEAN].contains(&chunk.physical.number()) && self.chance(2) {
             encoding = BYTE_STREAM_SPLIT;
         }
         let mut detail = String::new();
@@ -637,6 +651,10 @@ impl Writer<'_> {
                 (0..size).flat_map(|byte| plain.iter().skip(byte).step_by(size)).copied().collect()
             }
             (RLE_DICTIONARY, Some(codes)) => self.codes(&codes, chunk.dictionary.as_ref().unwrap().entries.len(), &mut detail),
+            (RLE, _) => {
+                let runs = self.hybrid(&present.iter().map(|value| *value as u64).collect::<Vec<_>>(), 1);
+                [(runs.len() as u32).to_le_bytes().to_vec(), runs].concat()
+            }
             (DELTA_BINARY_PACKED, _) => {
                 let stored: Vec<i64> = present.iter().map(|value| chunk.physical.stored(*value)).collect();
                 self.delta(&stored, chunk.physical == Physical::Int32, &mut detail)
@@ -718,6 +736,7 @@ fn pack(values: &[u64], width: usize) -> Vec<u8> {
             used -= 8;
         }
     }
+    bytes.extend((used > 0).then_some(buffer as u8));
     bytes
 }
 

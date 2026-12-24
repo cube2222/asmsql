@@ -2,7 +2,7 @@
 //! put together first.
 
 use crate::text::{SHORT_TEXT, Text};
-use backend::{Builder, Cond, Function, P, Val, Var, X};
+use backend::{B16, Builder, Cond, Function, P, Q, Val, Var, X};
 use std::mem::offset_of;
 
 /// How a page stores its strings.
@@ -59,6 +59,12 @@ impl TextDecoder {
         let [lengths, shared, before, buffer] =
             [offset_of!(TextInput, lengths), offset_of!(TextInput, shared), offset_of!(TextInput, before), offset_of!(TextInput, buffer)].map(pointer);
 
+        // The first bytes of the string before. They stay in a register, because loading what was just written in several
+        // parts takes long.
+        let starts_with = (self == TextDecoder::Shared).then(|| {
+            let bytes = f.ldr_q(before, 0);
+            f.variable::<B16>(bytes.cast())
+        });
         let start = f.place_here();
         match self {
             TextDecoder::Plain => {
@@ -87,11 +93,26 @@ impl TextDecoder {
                     let len = load_next(&mut f, lengths);
                     f.variable(len)
                 });
-                copy(&mut f, before.fixed(), buffer.fixed(), same);
-                let to = f.add_p(buffer, same);
-                copy(&mut f, next.fixed(), to, more);
                 let len = f.add_x(same, more);
-                write_from(&mut f, len, buffer.fixed(), out);
+                let len = f.variable(len);
+                let (table, most) = (f.constant::<P>(AFTER.as_ptr() as u64), f.constant::<X>(16));
+                let row = f.select_x(same, Cond::Above, most, most, same);
+                let (new, places) = (f.ldr_q(next, 0), f.ldr_q_at(table, row));
+                let bytes = starts_with.unwrap();
+                let joined = f.tbx_16b(bytes, new.cast(), places.cast());
+                f.set(bytes, joined);
+                let (low, high) = (f.fmov_x_d(joined.cast()), f.ext_16b(joined, joined, 4));
+                let (first, rest) = (f.add_x_lsl(len, low, 32), f.fmov_x_d(high.cast()));
+                write(&mut f, len.fixed(), first, rest, buffer.fixed(), out);
+                f.str_q(joined.cast::<Q>(), buffer, 0);
+
+                let done = f.label();
+                f.branch_x_imm(len, Cond::BelowEq, 16, done);
+                let (from, to, left) = (f.add_p_imm(before, 16), f.add_p_imm(buffer, 16), f.sub_or_zero_x(same, most));
+                copy(&mut f, from, to, left);
+                let to = f.add_p(buffer, same);
+                copy(&mut f, next.fixed(), to, more.fixed());
+                f.place(done);
                 f.set(before, buffer.fixed());
                 let after = f.add_p(buffer, len);
                 f.set(buffer, after);
@@ -122,9 +143,11 @@ fn load_next(f: &mut Builder, lengths: Var<P>) -> Val<X> {
     len
 }
 
-/// Copies a string and some bytes after it. This starts new blocks.
-fn copy(f: &mut Builder, from: Val<P>, to: Val<P>, len: Var<X>) {
-    let (from, to, left) = (f.variable(from), f.variable(to), f.variable(len.fixed()));
+/// Copies whole vectors. This starts new blocks.
+fn copy(f: &mut Builder, from: Val<P>, to: Val<P>, len: Val<X>) {
+    let (from, to, left) = (f.variable(from), f.variable(to), f.variable(len));
+    let end = f.label();
+    f.branch_zero(left, end);
     let start = f.place_here();
     let (a, b) = f.ldp_q(from, 0);
     f.stp_q(a, b, to, 0);
@@ -133,7 +156,23 @@ fn copy(f: &mut Builder, from: Val<P>, to: Val<P>, len: Var<X>) {
     let fewer = f.sub_x_imm(left, TEXT_DECODE_SLACK);
     f.set(left, fewer);
     f.branch_x_imm(left, Cond::Gt, 0, start);
+    f.place(end);
 }
+
+/// By how many bytes stay, which bytes of another vector come after them.
+static AFTER: [[u8; 16]; 17] = {
+    let mut table = [[0xff; 16]; 17];
+    let mut stay = 0;
+    while stay < 16 {
+        let mut i = stay;
+        while i < 16 {
+            table[stay][i] = (i - stay) as u8;
+            i += 1;
+        }
+        stay += 1;
+    }
+    table
+};
 
 /// The bits of a short string with each length. The others have to be 0.
 static BITS: [[u64; 2]; SHORT_TEXT + 1] = {

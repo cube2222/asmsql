@@ -116,7 +116,8 @@ impl<'a> ColumnReader<'a> {
             Dictionary::Values(entries) => entries,
             Dictionary::Page(page, buffer, dictionary) => {
                 let len = page.values * self.ty.width();
-                let mut values = Values::new(self.ty, Encoded::plain(self.ty, self.physical), page.content(buffer));
+                let (_, content) = page.open(false, &mut vec![], buffer);
+                let mut values = Values::new(self.ty, Encoded::plain(self.ty, self.physical), content);
                 if let Some(start) = values.in_place(page.values) {
                     unsafe { from_raw_parts(start, len) }
                 } else {
@@ -134,7 +135,8 @@ impl<'a> ColumnReader<'a> {
     fn next_page(&mut self) -> OpenPage<'a> {
         let page = self.pages.next().expect("the pages have as many rows as the row group");
         let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
-        let (levels, mut content) = page.open(self.optional, self.levels, self.page);
+        let open = if encoding == Encoding::DeltaBytes { Page::open_whole } else { Page::open };
+        let (levels, mut content) = open(&page, self.optional, self.levels, self.page);
         let encoded = match encoding {
             Encoding::Plain => Encoded::plain(self.ty, self.physical),
             // Pages with only nulls can be empty.
@@ -149,7 +151,7 @@ impl<'a> ColumnReader<'a> {
                 Encoded::Plain
             }
             Encoding::DeltaLength | Encoding::DeltaBytes => {
-                content = make_plain(&mut content, encoding, self.physical, self.stored, self.joined);
+                content = make_plain(content, encoding, self.physical, self.joined);
                 Encoded::plain(self.ty, self.physical)
             }
         };
@@ -317,22 +319,12 @@ fn join<'a>(content: &mut Content, width: usize, split: &mut Vec<u8>, joined: &m
     Content::uncompressed(unsafe { from_raw_parts(joined.as_ptr(), count * width) })
 }
 
-/// Turns a page of decimals with an encoding for strings into a plain one. The first buffer is only used here.
-fn make_plain<'a>(content: &mut Content, encoding: Encoding, physical: Physical, stored: &mut Vec<u8>, plain: &mut Vec<u8>) -> Content<'a> {
-    stored.clear();
-    while let bytes = content.peek(1)
-        && !bytes.is_empty()
-    {
-        stored.extend_from_slice(bytes);
-        let len = bytes.len();
-        content.skip(len);
-    }
-    let len = stored.len();
-    stored.resize(len + PADDING, 0);
-    let bytes = &stored[..len];
-    let mut values = vec![Text::default(); Delta::new(&mut Reader::new(bytes)).count];
+/// Turns a page of decimals with an encoding for strings into a plain one.
+fn make_plain<'a>(content: Content, encoding: Encoding, physical: Physical, plain: &mut Vec<u8>) -> Content<'a> {
+    let mut strings = Strings::new(encoding, content);
+    let mut values = vec![Text::default(); strings.count()];
     let mut buffers = StringBuffers::default();
-    Strings::new(encoding, bytes).read(&mut values, &mut buffers);
+    strings.read(&mut values, &mut buffers);
     plain.clear();
     for value in &values {
         if physical == Physical::Bytes {
@@ -528,7 +520,27 @@ impl<'a> Page<'a> {
     /// The definition levels, if the column is optional, and the content after them. The buffers must not be used for
     /// anything else while these are.
     pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
-        let mut content = self.content(buffer);
+        let content = if self.snappy { unsafe { Content::snappy(self.data, self.uncompressed_len, buffer) } } else { Content::uncompressed(self.data) };
+        self.split(optional, levels, content)
+    }
+
+    /// The same, but the content is in one piece.
+    pub fn open_whole(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
+        if !self.snappy {
+            return self.open(optional, levels, buffer);
+        }
+        let len = self.uncompressed_len + PADDING.max(crate::snappy::SLACK);
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
+        let bytes = unsafe {
+            crate::snappy::decompress(self.data, buffer.as_mut_ptr());
+            from_raw_parts(buffer.as_ptr(), self.uncompressed_len)
+        };
+        self.split(optional, levels, Content::uncompressed(bytes))
+    }
+
+    fn split(&self, optional: bool, levels: &mut Vec<u8>, mut content: Content<'a>) -> (Option<&'a [u8]>, Content<'a>) {
         match self.kind {
             PageKind::V1(_) if optional => {
                 let mut len = [0; 4];
@@ -540,11 +552,6 @@ impl<'a> Page<'a> {
             PageKind::V2(_, levels) if optional => (Some(levels), content),
             _ => (None, content),
         }
-    }
-
-    /// The buffer is used if it's compressed.
-    fn content(&self, buffer: &mut Vec<u8>) -> Content<'a> {
-        if self.snappy { unsafe { Content::snappy(self.data, self.uncompressed_len, buffer) } } else { Content::uncompressed(self.data) }
     }
 }
 
@@ -637,12 +644,7 @@ impl<'a> Values<'a> {
             Encoded::Dictionary(_) => return self.pick_codes(count, &[], &mut [], values, stored),
             _ => return self.read(count, values, stored),
         };
-        let mut left = count * size;
-        while left > 0 {
-            let n = self.content.peek(1).len().min(left);
-            self.content.skip(n);
-            left -= n;
-        }
+        self.content.skip_far(count * size);
     }
 
     /// Writes the next `count` values. `out` needs room for 7 more. `stored` is only a buffer.
@@ -764,23 +766,27 @@ impl Delta {
         }
     }
 
-    /// 32-bit numbers at the start of some data, and what comes after them.
-    pub fn split(data: &[u8]) -> (Values<'_>, &[u8]) {
-        let mut reader = Reader::new(data);
-        let delta = Delta::new(&mut reader);
-        let start = reader.pos;
-        let mut left = delta.differences;
+    /// Moves past all blocks, and returns a copy of them.
+    pub fn blocks(&self, content: &mut Content) -> Vec<u8> {
+        let (mut blocks, mut left) = (vec![], self.differences);
         while left > 0 {
-            reader.zigzag();
-            for width in reader.bytes(delta.widths.len()) {
-                if left > 0 {
-                    reader.bytes(*width as usize * delta.miniblock_len / 8);
-                    left = left.saturating_sub(delta.miniblock_len);
-                }
-            }
+            let start = blocks.len();
+            let mut header = Reader::new(content.peek(MOST));
+            header.zigzag();
+            let widths = header.pos;
+            blocks.resize(start + widths + self.widths.len(), 0);
+            content.copy_to(&mut blocks[start..]);
+            let miniblocks = left.div_ceil(self.miniblock_len).min(self.widths.len());
+            let len: usize = blocks[start + widths..][..miniblocks].iter().map(|width| *width as usize * self.miniblock_len / 8).sum();
+            let end = blocks.len();
+            blocks.resize(end + len, 0);
+            content.copy_to(&mut blocks[end..]);
+            left = left.saturating_sub(miniblocks * self.miniblock_len);
         }
-        let (packed, rest) = data.split_at(reader.pos);
-        (Values::new(ColumnType::Int32, Encoded::Delta(delta), Content::uncompressed(&packed[start..])), rest)
+        let len = blocks.len();
+        blocks.resize(len + PADDING, 0);
+        blocks.truncate(len);
+        blocks
     }
 
     /// Writes up to `groups` groups of 8 values, and returns how many values it was.

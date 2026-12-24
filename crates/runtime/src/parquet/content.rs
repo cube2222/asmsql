@@ -58,6 +58,48 @@ impl<'a> Content<'a> {
         self.at = self.at.wrapping_add(n);
     }
 
+    /// Moves on by `n` bytes, which must exist, in as many pieces as it takes.
+    pub fn skip_far(&mut self, mut n: usize) {
+        while n > 0 {
+            let now = self.peek(1).len().min(n);
+            debug_assert!(now > 0, "the content ends too early");
+            self.skip(now);
+            n -= now;
+        }
+    }
+
+    /// How many bytes can be taken at once. This can be 0 before the end, but not twice in a row if something was copied.
+    pub fn in_one_piece(&mut self) -> usize {
+        // The rest of a joint is also in the literal after it.
+        if self.left == 0 || self.is_joint() && !self.literal.is_empty() && self.left <= MOST {
+            self.next_piece();
+        }
+        if self.is_joint() { 0 } else { self.left }
+    }
+
+    /// Whether everything that's left is in one piece.
+    pub fn is_last_piece(&self) -> bool {
+        self.literal.is_empty() && self.pieces.is_none()
+    }
+
+    /// Where the bytes are that can be taken.
+    pub fn start(&self) -> *const u8 {
+        self.at
+    }
+
+    fn is_joint(&self) -> bool {
+        (self.joint..self.joint.wrapping_add(JOINT)).contains(&self.at.cast_mut())
+    }
+
+    /// Moves on by up to as many bytes as there are in one piece, and returns them. Unlike the result of `peek`, they are
+    /// valid for as long as the page and its buffer aren't used for anything else.
+    pub fn take(&mut self, n: usize) -> &'a [u8] {
+        assert!(n <= self.in_one_piece());
+        let bytes = unsafe { from_raw_parts(self.at, n) };
+        self.skip(n);
+        bytes
+    }
+
     fn next_piece(&mut self) -> bool {
         if !self.literal.is_empty() {
             // What's left of the joint comes from the literal as well.
@@ -112,14 +154,22 @@ mod tests {
 
     /// Goes through the content in steps of random sizes.
     fn check(mut content: Content, expected: &[u8], random: &mut Random) {
-        let mut at = 0;
+        let (mut at, mut taken) = (0, vec![]);
         while at < expected.len() {
             let left = expected.len() - at;
+            let len = random.below(3000).min(left);
             if random.below(4) == 0 {
-                let mut bytes = vec![0; random.below(3000).min(left)];
+                let mut bytes = vec![0; len];
                 content.copy_to(&mut bytes);
-                assert!(bytes == expected[at..at + bytes.len()]);
-                at += bytes.len();
+                assert!(bytes == expected[at..at + len]);
+                at += len;
+            } else if random.below(4) == 0 {
+                let len = len.min(content.in_one_piece());
+                taken.push((content.take(len), at));
+                at += len;
+            } else if random.below(20) == 0 {
+                content.skip_far(len);
+                at += len;
             } else {
                 let n = random.below(MOST + 1);
                 let bytes = content.peek(n);
@@ -133,6 +183,8 @@ mod tests {
             }
         }
         assert!(content.peek(1).is_empty());
+        // These have to stay as they are.
+        assert!(taken.iter().all(|(bytes, at)| **bytes == expected[*at..at + bytes.len()]));
     }
 
     #[test]

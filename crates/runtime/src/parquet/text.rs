@@ -3,19 +3,21 @@
 
 use super::{
     column::{Codes, Encoded, Values, gather},
-    content::PADDING,
+    content::{Content, PADDING},
     metadata::{Encoding, Page, PageKind},
     runs::{Levels, find_present},
     strings::{StringBuffers, Strings},
 };
 use crate::{batch::TextKernels, kernels::decode, sink::BATCH};
 use compiler::{ColumnBatch, ColumnType, DECODE_SLACK, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextFn};
-use std::{iter::Peekable, ptr::null, slice::from_raw_parts, vec::IntoIter};
+use std::{iter::Peekable, ptr::null, vec::IntoIter};
 
 const _: () = assert!(TEXT_SLACK <= PADDING && DECODE_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
 
-/// Kernels work on this many values at once, so there has to be room for more than a batch.
+/// Kernels work on this many values at once, so there has to be room for more than a batch. Functions of text can also read
+/// [`TEXT_SLACK`] bytes after the last string.
 const ROOM: usize = BATCH + ROWS_PER_STEP;
+const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Text>());
 
 /// Buffers for reading a column, which are reused for all morsels.
 #[derive(Default)]
@@ -139,30 +141,26 @@ impl<'a> TextReader<'a> {
 
     fn next_page(&mut self) -> OpenPage<'a> {
         let page = self.pages.next().expect("the pages have as many rows as the row group");
-        let (encoding, levels) = match page.kind {
-            PageKind::V1(encoding) => (encoding, None),
-            PageKind::V2(encoding, levels) => (encoding, self.optional.then_some(levels)),
-            PageKind::Dictionary => unreachable!("only the first page can be a dictionary"),
-        };
+        let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
         if !self.has_codes && self.present > 0 {
             // The buffer still has strings of this batch.
             self.strings.keep(self.page);
         }
-        if encoding == Encoding::Dictionary {
-            self.load_dictionary();
-            let (levels, values) = page.codes(self.optional, self.levels, self.page);
-            return OpenPage { rows: page.values, levels: levels.map(Levels::new), values: PageValues::Codes(Box::new(values)) };
-        }
-        let mut bytes = page.whole(self.page);
-        let levels = if matches!(page.kind, PageKind::V1(_)) && self.optional {
-            let (len, rest) = bytes.split_at(4);
-            let (levels, rest) = rest.split_at(u32::from_le_bytes(len.try_into().unwrap()) as usize);
-            bytes = rest;
-            Some(levels)
+        // Long literals can stay where they are. But they are at most 64 KB long, and wherever Snappy found something to
+        // compress, it needs about as much of what came before. So that's only faster if this hardly ever happened.
+        let is_literal = encoding == Encoding::DeltaLength && page.data.len() + page.data.len() / (32 << 10) >= page.uncompressed_len;
+        let (levels, content) = if encoding == Encoding::Dictionary || is_literal {
+            page.open(self.optional, self.levels, self.page)
         } else {
-            levels
+            page.open_whole(self.optional, self.levels, self.page)
         };
-        OpenPage { rows: page.values, levels: levels.map(Levels::new), values: PageValues::Strings(Strings::new(encoding, bytes)) }
+        let values = if encoding == Encoding::Dictionary {
+            self.load_dictionary();
+            PageValues::Codes(Box::new(codes(content)))
+        } else {
+            PageValues::Strings(Strings::new(encoding, content))
+        };
+        OpenPage { rows: page.values, levels: levels.map(Levels::new), values }
     }
 
     fn load_dictionary(&mut self) {
@@ -172,7 +170,8 @@ impl<'a> TextReader<'a> {
         self.dictionary.resize(page.values.max(1), Text::default());
         // Functions of text can read some more.
         self.dictionary.reserve(TEXT_SLACK / size_of::<Text>());
-        Strings::new(Encoding::Plain, page.whole(buffer)).read(&mut self.dictionary[..page.values], self.strings);
+        let (_, content) = page.open_whole(false, &mut vec![], buffer);
+        Strings::new(Encoding::Plain, content).read(&mut self.dictionary[..page.values], self.strings);
     }
 
     /// Moves on without looking at these rows. The strings of the last batch can't be used anymore.
@@ -335,6 +334,9 @@ impl<'a> TextReader<'a> {
         expanded.resize(ROOM * ty.width(), 0);
         if count > 0 {
             unsafe { decode(Decoder::Expand { ty: *ty })(out, rows.div_ceil(8), valid.as_mut_ptr(), expanded.as_mut_ptr()) };
+        } else {
+            // What's there can have addresses that nothing is at anymore. Expanding also writes empty strings for nulls.
+            expanded.fill(0);
         }
         ColumnBatch { values: expanded.as_ptr(), valid: valid.as_ptr() }
     }
@@ -363,27 +365,38 @@ where
     unsafe { gather(ty, from.as_ptr().cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
 }
 
-impl<'a> Page<'a> {
-    /// All of its content in one piece. The buffer is used if it's compressed.
-    fn whole(&self, buffer: &mut Vec<u8>) -> &'a [u8] {
-        if !self.snappy {
-            return self.data;
-        }
-        let len = self.uncompressed_len + PADDING.max(crate::snappy::SLACK);
-        if buffer.len() < len {
-            buffer.resize(len, 0);
-        }
-        unsafe {
-            crate::snappy::decompress(self.data, buffer.as_mut_ptr());
-            from_raw_parts(buffer.as_ptr(), self.uncompressed_len)
-        }
-    }
+/// The codes of a page.
+fn codes(mut content: Content) -> Values {
+    // Pages with only nulls can be empty.
+    let width = if content.peek(1).is_empty() { 0 } else { content.read(|r| r.byte()) as usize };
+    Values::new(ColumnType::Int32, Encoded::Dictionary(Codes::new(width, None)), content)
+}
 
-    /// The levels and the codes of a page that has some.
-    fn codes(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Values<'a>) {
-        let (levels, mut content) = self.open(optional, levels, buffer);
-        // Pages with only nulls can be empty.
-        let width = if content.peek(1).is_empty() { 0 } else { content.read(|r| r.byte()) as usize };
-        (levels, Values::new(ColumnType::Int32, Encoded::Dictionary(Codes::new(width, None)), content))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Column, Error, Schema, Type};
+    use compiler::Pipelines;
+
+    /// Others may look at the strings in place of nulls, and the ones from an earlier batch may not exist anymore.
+    #[test]
+    fn nulls_are_empty_strings() {
+        let schema = Schema { rows: 6, columns: vec![Column::new("x", Type::Text, true)], unsupported: vec![] };
+        let query = compiler::parse("SELECT x FROM t", |_| Ok::<_, Error>(schema)).unwrap();
+        let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+        let text = b"a string with an address";
+        let data = [&(text.len() as u32).to_le_bytes(), &text[..], &[0; PADDING]].concat();
+        // Two rows of which one is null, and then only nulls.
+        let page = |values, levels, data| Page { kind: PageKind::V2(Encoding::Plain, levels), values, data, uncompressed_len: data.len(), snappy: false };
+        let pages = vec![page(2, &[2, 1, 2, 0], &data[..4 + text.len()]), page(5, &[10, 0], &[])];
+        let (kernels, mut buffers) = (TextKernels::new(&pipelines.columns), TextBuffers::default());
+        let mut reader = TextReader::new(true, pages, &mut buffers, &kernels, &[0]);
+        for (rows, some, expected) in [(2, None, vec![&text[..], b""]), (3, None, vec![b""; 3]), (2, Some([1, 0, 0, 0, 0, 0, 0, 0]), vec![b""])] {
+            reader.load(rows, some.as_ref().map(|rows| &rows[..1]), true);
+            let ColumnBatch { values, valid } = reader.output(0, some.as_ref().map(|rows| &rows[..1]));
+            assert!(!valid.is_null());
+            let texts = unsafe { std::slice::from_raw_parts(values.cast::<Text>(), expected.len()) };
+            assert!(texts.iter().zip(expected).all(|(text, expected)| unsafe { text.bytes() } == expected), "{texts:?}");
+        }
     }
 }

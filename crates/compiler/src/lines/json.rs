@@ -1,5 +1,10 @@
 //! Kernels that only JSON needs.
 
+mod finder;
+mod nested;
+
+pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch};
+
 use super::{Rows, Search};
 use backend::{B16, Cond, Function};
 

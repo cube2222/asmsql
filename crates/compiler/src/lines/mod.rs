@@ -13,6 +13,7 @@ mod json;
 mod numbers;
 mod parse;
 
+pub use json::{JsonFindFn, JsonFinder, JsonLines, JsonSearch};
 pub use parse::{Guess, parse};
 
 use crate::{

@@ -1,7 +1,7 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{ConvertFn, Converter, DecodeFn, Decoder, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, csv};
+use compiler::{ConvertFn, Converter, DecodeFn, Decoder, JsonFindFn, JsonFinder, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, csv};
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -83,6 +83,12 @@ pub fn lines(with_empty: bool) -> csv::LinesFn {
 pub fn nulls(width: usize) -> csv::NullsFn {
     static KERNELS: Shared<usize> = LazyLock::new(Default::default);
     unsafe { shared(&KERNELS, width, csv::nulls) }
+}
+
+/// The kernel that finds fields in lines of JSON.
+pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
+    static KERNELS: Shared<JsonFinder> = LazyLock::new(Default::default);
+    unsafe { shared(&KERNELS, finder, JsonFinder::generate) }
 }
 
 /// The kernel for a Snappy decompressor. The first caller generates it.

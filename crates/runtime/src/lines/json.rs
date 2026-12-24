@@ -1,6 +1,7 @@
 //! JSON with an object in each line.
 //!
-//! This is a simple version, which looks at one key after the other.
+//! Generated code finds the fields. Some lines are written in an unusual way, and what's here takes care of them: a simple
+//! version that looks at one key after the other. It also reads the sample.
 
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
@@ -8,9 +9,9 @@ use super::{
     search::{find, find_far},
     split::{STATES, State},
 };
-use crate::{Result, Type};
-use compiler::{Converter, Guess, ends};
-use std::{collections::HashMap, ops::Range};
+use crate::{Result, Type, kernels::json_finder};
+use compiler::{Converter, Guess, JsonLines, JsonSearch, ends};
+use std::{collections::HashMap, ops::Range, ptr::null};
 
 /// `{}` and a line break.
 pub const SHORTEST_LINE: usize = 3;
@@ -20,7 +21,22 @@ const ENDS: [u8; 256] = ends(b",}] \t\r\n", false);
 const STRING_ENDS: [u8; 256] = ends(b"", true);
 
 pub struct Json {
-    columns: Vec<(String, Kind)>,
+    columns: Vec<Column>,
+    /// The numbers of the columns, in the order in which they usually come.
+    order: Vec<usize>,
+    /// Some parts of the sample.
+    excerpt: Vec<u8>,
+}
+
+struct Column {
+    name: String,
+    kind: Kind,
+    /// How the name is written in the sample. Characters can be escaped, so there can be several ways.
+    keys: Vec<Vec<u8>>,
+    /// The last line of the sample that had it.
+    last: usize,
+    /// The one that usually comes after it.
+    next: Option<usize>,
 }
 
 /// What the values of a field in the sample have in common, apart from nulls.
@@ -38,6 +54,29 @@ enum Kind {
 }
 
 impl Kind {
+    /// For a field that also has the value at this place.
+    fn with_value(self, bytes: &[u8], place: usize) -> Read<Kind> {
+        let kind = match (self, bytes[place]) {
+            (Kind::Raw, _) | (_, b'{' | b'[') => Kind::Raw,
+            (Kind::Strings(Type::Text), b'"') => self,
+            // Numbers in quotes stay strings, because someone wanted them to be.
+            (_, b'"') => {
+                let mut memory = Unescaped::default();
+                memory.start(string_end(bytes, place + 1)?.0 - place);
+                let is_date = Guess::new(string(bytes, place, &mut memory)?) == Guess::Is(Type::Date);
+                Kind::Strings(if is_date { Type::Date } else { Type::Text })
+            }
+            _ => match raw(bytes, place)? {
+                b"null" => Kind::Nothing,
+                text => match Guess::new(text) {
+                    Guess::Is(ty) if ty != Type::Text && ty != Type::Date => Kind::Plain(ty),
+                    _ => return Err(Broken { at: place, what: "this isn't a value in JSON" }),
+                },
+            },
+        };
+        Ok(self.or(kind))
+    }
+
     /// For a field that has both.
     fn or(self, other: Kind) -> Kind {
         match (self, other) {
@@ -57,71 +96,87 @@ impl Kind {
     }
 }
 
+/// How much of the sample is kept to find out what's fast: some parts of this size.
+const EXCERPTS: usize = 4;
+const EXCERPT: usize = 4 << 10;
+
 impl Json {
     /// Also returns the names and types of the columns.
     pub fn new(samples: &[Sample]) -> Result<(Json, Vec<(String, Type)>)> {
-        let mut columns: Vec<(String, Kind)> = vec![];
-        // For each name, the number of its column, and the last line that had it.
-        let mut known: HashMap<Vec<u8>, (usize, usize)> = HashMap::new();
-        let mut before = 0;
+        let mut known = Known::default();
         for sample in samples {
-            let mut add = |line: usize, name: &[u8], kind: Kind| {
-                let (number, last) = known.entry(name.to_vec()).or_insert_with(|| {
-                    columns.push((String::from_utf8_lossy(name).into(), Kind::Nothing));
-                    (columns.len() - 1, 0)
-                });
-                // If a key comes twice, the first one counts.
-                if std::mem::replace(last, before + line) != before + line {
-                    columns[*number].1 = columns[*number].1.or(kind);
-                }
-            };
-            let lines = find_kinds(sample, &mut add).map_err(|Broken { at, what }| sample.error(at, what))?;
-            before += lines;
+            known.read(sample).map_err(|Broken { at, what }| sample.error(at, what))?;
         }
-        let types = columns.iter().map(|(name, kind)| (name.clone(), kind.ty())).collect();
-        Ok((Json { columns }, types))
+        let order = std::iter::successors(known.first, |number| known.columns[*number].next).collect();
+        let bytes = samples[0].bytes();
+        let excerpts = (0..EXCERPTS).map(|i| i * (bytes.len() / EXCERPTS)).flat_map(|at| &bytes[at..bytes.len().min(at + EXCERPT)]);
+        let types = known.columns.iter().map(|column| (column.name.clone(), column.kind.ty())).collect();
+        Ok((Json { columns: known.columns, order, excerpt: excerpts.copied().collect() }, types))
     }
 }
 
-/// Goes through all values in a sample, and passes on the number of the line, starting at 1, the name, and the kind. Returns
-/// how many lines there are.
-fn find_kinds(sample: &Sample, add: &mut dyn FnMut(usize, &[u8], Kind)) -> Read<usize> {
-    let bytes = without_mark(sample.bytes());
-    let skipped = sample.bytes().len() - bytes.len();
-    let mut memory = Unescaped::default();
-    memory.start(bytes.len());
-    let (mut at, mut count) = (0, 0);
-    let mut go_through = || -> Read<()> {
-        while at < bytes.len() && count < sample.lines {
-            if let Some(mut object) = Object::start(bytes, at)? {
-                count += 1;
-                while let Some((key, place)) = object.next()? {
-                    let kind = match bytes[place] {
-                        // Numbers in quotes stay strings, because someone wanted them to be.
-                        b'"' => match Guess::new(string(bytes, place, &mut memory)?) {
-                            Guess::Is(Type::Date) => Kind::Strings(Type::Date),
-                            _ => Kind::Strings(Type::Text),
-                        },
-                        b'{' | b'[' => Kind::Raw,
-                        _ => match raw(bytes, place)? {
-                            b"null" => Kind::Nothing,
-                            text => match Guess::new(text) {
-                                Guess::Is(ty) if ty != Type::Text && ty != Type::Date => Kind::Plain(ty),
-                                _ => return Err(Broken { at: place, what: "this isn't a value in JSON" }),
-                            },
-                        },
-                    };
-                    let mut unescaped = Unescaped::default();
-                    unescaped.start(key.len());
-                    add(count, name(&bytes[key], &mut unescaped), kind);
-                }
-            }
+/// What's known about the columns while reading the sample.
+#[derive(Default)]
+struct Known {
+    columns: Vec<Column>,
+    /// The first one in the usual order.
+    first: Option<usize>,
+    by_key: HashMap<Vec<u8>, usize>,
+    by_name: HashMap<Vec<u8>, usize>,
+    /// How many lines there were.
+    lines: usize,
+}
+
+impl Known {
+    fn read(&mut self, sample: &Sample) -> Read<()> {
+        let bytes = without_mark(sample.bytes());
+        let skipped = sample.bytes().len() - bytes.len();
+        let (mut at, end) = (0, self.lines + sample.lines);
+        while at < bytes.len() && self.lines < end {
+            self.read_line(bytes, at).map_err(|broken| Broken { at: broken.at + skipped, ..broken })?;
             at = find_far(bytes, at, b'\n').expect("each line has an end") + 1;
         }
         Ok(())
-    };
-    go_through().map_err(|broken| Broken { at: broken.at + skipped, ..broken })?;
-    Ok(count)
+    }
+
+    fn read_line(&mut self, bytes: &[u8], line: usize) -> Read<()> {
+        let Some(mut object) = Object::start(bytes, line)? else { return Ok(()) };
+        self.lines += 1;
+        let mut before = None;
+        while let Some((key, place)) = object.next()? {
+            let number = self.column(&bytes[key], before);
+            before = Some(number);
+            let column = &mut self.columns[number];
+            // If a key comes twice, the first one counts.
+            if std::mem::replace(&mut column.last, self.lines) != self.lines {
+                column.kind = column.kind.with_value(bytes, place)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The number of a column, given its key and the column before it. Keys usually come in the same order, so this first tries
+    /// the next one.
+    fn column(&mut self, key: &[u8], before: Option<usize>) -> usize {
+        let next = before.map_or(self.first, |before| self.columns[before].next);
+        if let Some(next) = next.filter(|next| self.columns[*next].keys[0] == key) {
+            return next;
+        }
+        if let Some(number) = self.by_key.get(key) {
+            return *number;
+        }
+        let mut memory = Unescaped::default();
+        memory.start(key.len());
+        let name = name(key, &mut memory);
+        let number = *self.by_name.entry(name.to_vec()).or_insert(self.columns.len());
+        if number == self.columns.len() {
+            self.columns.push(Column { name: String::from_utf8_lossy(name).into(), kind: Kind::Nothing, keys: vec![], last: 0, next });
+            *before.map_or(&mut self.first, |before| &mut self.columns[before].next) = Some(number);
+        }
+        self.columns[number].keys.push(key.to_vec());
+        self.by_key.insert(key.to_vec(), number);
+        number
+    }
 }
 
 /// Some files start with a mark that says that they're UTF-8.
@@ -145,11 +200,17 @@ impl Format for Json {
     }
 
     fn finder(&self, fields: &[(usize, usize)]) -> Box<dyn Finder> {
-        Box::new(JsonFinder { fields: fields.iter().map(|(place, column)| (*place, self.columns[*column].0.clone().into_bytes())).collect() })
+        let place = |column: usize| fields.iter().find(|(_, other)| *other == column).map(|(place, _)| *place);
+        let fields: Vec<(usize, &Column)> = self.order.iter().filter_map(|column| Some((place(*column)?, &self.columns[*column]))).collect();
+        // The kernel only searches for one way to write each key.
+        let has_one = fields.iter().all(|(_, column)| column.keys.len() == 1);
+        let keys: Vec<(usize, &[u8])> = fields.iter().map(|(place, column)| (*place, &column.keys[0][..])).collect();
+        let search = if has_one { JsonSearch::new(&keys, &self.excerpt) } else { None };
+        Box::new(JsonFinder { search, fields: fields.into_iter().map(|(place, column)| (place, column.name.clone().into_bytes())).collect() })
     }
 
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]) {
-        match self.columns[column].1 {
+        match self.columns[column].kind {
             Kind::Plain(ty) => (Converter::new(ty), &ENDS),
             Kind::Strings(ty) => (Some(Converter::new(ty).unwrap_or(Converter::JsonText)), &STRING_ENDS),
             Kind::Nothing | Kind::Raw => (None, &ENDS),
@@ -157,9 +218,10 @@ impl Format for Json {
     }
 
     fn value<'a>(&self, column: usize, Lines { bytes, .. }: Lines<'a>, place: usize, memory: &'a mut Unescaped) -> Read<Value<'a>> {
-        let kind = self.columns[column].1;
+        let kind = self.columns[column].kind;
         match bytes[place] {
-            // A missing field.
+            _ if place as u32 == NOWHERE => return Ok(Value::Null),
+            // Nothing comes after the key.
             b'\n' => return Ok(Value::Null),
             b'"' if let Kind::Strings(_) = kind => return string(bytes, place, memory).map(Value::Text),
             _ => {}
@@ -187,16 +249,26 @@ fn string<'a>(bytes: &'a [u8], place: usize, memory: &'a mut Unescaped) -> Read<
 }
 
 struct JsonFinder {
+    /// `None` if the kernel can't search for these fields.
+    search: Option<JsonSearch>,
     /// The number of each field, and its name.
     fields: Vec<(usize, Vec<u8>)>,
 }
 
-/// Places that aren't known yet. No value is there, because the line starts with a bracket.
+/// The place of a field that a line doesn't have. No value can be there, because lines start with a bracket.
 const NOWHERE: u32 = 0;
 
 impl Finder for JsonFinder {
     fn next(&self, lines: Lines, mut at: usize, most: usize, found: &mut Found) -> Read<usize> {
+        self.fields.iter().for_each(|(number, _)| found.places[*number][..most].fill(NOWHERE));
         while at < lines.bytes.len() && found.starts.len() < most {
+            if let Some(search) = &self.search {
+                let is_unusual;
+                (at, is_unusual) = search_lines(search, lines, at, most, found);
+                if !is_unusual {
+                    break;
+                }
+            }
             let mut end = at;
             if let Some(object) = Object::start(lines.bytes, at)? {
                 end = self.find_in(object, found.starts.len(), &mut found.places)?;
@@ -207,13 +279,43 @@ impl Finder for JsonFinder {
         Ok(at)
     }
 
-    fn find(&self, lines: Lines, rows: &[u32], found: &mut Found) -> Read<()> {
-        for &row in rows {
-            let object = Object::start(lines.bytes, found.starts[row as usize] as usize)?.expect("every row has an object");
-            self.find_in(object, row as usize, &mut found.places)?;
+    fn find(&self, lines: Lines, mut rows: &[u32], found: &mut Found) -> Read<()> {
+        let count = found.starts.len();
+        self.fields.iter().for_each(|(number, _)| found.places[*number][..count].fill(NOWHERE));
+        while !rows.is_empty() {
+            if let Some(search) = &self.search {
+                rows = search_rows(search, lines, rows, found);
+            }
+            if let Some((row, others)) = rows.split_first() {
+                let object = Object::start(lines.bytes, found.starts[*row as usize] as usize)?.expect("every row has an object");
+                self.find_in(object, *row as usize, &mut found.places)?;
+                rows = others;
+            }
         }
         Ok(())
     }
+}
+
+/// Runs the kernel for whole lines. Returns where the next line is, and whether that one is unusual.
+fn search_lines(search: &JsonSearch, lines: Lines, at: usize, most: usize, found: &mut Found) -> (usize, bool) {
+    let Range { start, end } = lines.bytes.as_ptr_range();
+    let places: Vec<*mut u32> = found.places.iter_mut().map(|places| places.as_mut_ptr()).collect();
+    found.starts.reserve(most - found.starts.len());
+    let (row, starts) = (found.starts.len(), found.starts.as_mut_ptr());
+    let mut state = JsonLines { start, end, at: lines.bytes[at..].as_ptr(), row, most, starts, rows: null(), places: places.as_ptr(), search: search.as_ptr() };
+    let is_unusual = unsafe { json_finder(search.finder(false))(&mut state) } == 1;
+    unsafe { found.starts.set_len(state.row) };
+    (unsafe { state.at.offset_from_unsigned(start) }, is_unusual)
+}
+
+/// The same for some of the rows. Returns those that are left, of which the first one is unusual.
+fn search_rows<'a>(search: &JsonSearch, lines: Lines, rows: &'a [u32], found: &mut Found) -> &'a [u32] {
+    let Range { start, end } = lines.bytes.as_ptr_range();
+    let places: Vec<*mut u32> = found.places.iter_mut().map(|places| places.as_mut_ptr()).collect();
+    let starts = found.starts.as_mut_ptr();
+    let mut state = JsonLines { start, end, at: start, row: 0, most: rows.len(), starts, rows: rows.as_ptr(), places: places.as_ptr(), search: search.as_ptr() };
+    unsafe { json_finder(search.finder(true))(&mut state) };
+    &rows[state.row..]
 }
 
 impl JsonFinder {
@@ -221,16 +323,9 @@ impl JsonFinder {
     fn find_in(&self, mut object: Object, row: usize, places: &mut [Vec<u32>]) -> Read<usize> {
         self.fields.iter().for_each(|(number, _)| places[*number][row] = NOWHERE);
         let mut missing = self.fields.len();
-        while missing > 0 {
-            let Some((key, place)) = object.next()? else {
-                let end = find_far(object.bytes, object.at, b'\n').expect("each line has an end");
-                for (number, _) in &self.fields {
-                    if places[*number][row] == NOWHERE {
-                        places[*number][row] = end as u32;
-                    }
-                }
-                return Ok(end);
-            };
+        while missing > 0
+            && let Some((key, place)) = object.next()?
+        {
             let key = &object.bytes[key];
             let is_named = |field: &&(usize, Vec<u8>)| key == field.1 || key.contains(&b'\\') && is_escaped(key, &field.1);
             // If a key comes twice, the first one counts.

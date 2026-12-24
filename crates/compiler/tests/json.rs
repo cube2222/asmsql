@@ -1,0 +1,260 @@
+//! Compares the kernels that only JSON needs with simple versions.
+
+use backend::{Kernel, Pool};
+use compiler::{JsonFindFn, JsonLines, JsonSearch, LINES_SLACK};
+use std::{collections::HashMap, ops::Range};
+
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+        let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
+        z ^ z >> 31
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())].clone()
+    }
+}
+
+fn range<T>(of: &[T]) -> Range<usize> {
+    of.as_ptr() as usize..of.as_ptr() as usize + size_of_val(of)
+}
+
+/// Whole lines, and something after them that could be mistaken for a part of the last one.
+fn with_slack(lines: &[u8], random: &mut Random) -> Vec<u8> {
+    let after = random.pick(&[&b"\"id\":1,"[..], b"}", b"]", b"\"", b"\\", b"\n", b" ", b"{\"id\":"]);
+    let mut bytes: Vec<u8> = lines.iter().chain(after.iter().cycle().take(LINES_SLACK)).copied().collect();
+    // The interpreter only notices reads outside of it if this isn't followed by other known memory.
+    bytes.shrink_to_fit();
+    bytes
+}
+
+/// Where each value of a valid object starts, by its key as it's written in the file. If one comes twice, the first one counts.
+fn values(line: &[u8]) -> HashMap<Vec<u8>, usize> {
+    let (mut found, mut depth, mut at) = (HashMap::new(), 0, 0);
+    while at < line.len() {
+        match line[at] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b'"' => {
+                let start = at + 1;
+                at = start;
+                while line[at] != b'"' {
+                    at += 1 + (line[at] == b'\\') as usize;
+                }
+                let after = |from: usize| from + line[from..].iter().position(|byte| !byte.is_ascii_whitespace()).unwrap();
+                let colon = after(at + 1);
+                if depth == 1 && line[colon] == b':' {
+                    found.entry(line[start..at].to_vec()).or_insert(after(colon + 1));
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+/// Where lines start, the places of all fields in each of them, and which ones are unusual. Those have no places.
+#[derive(Debug, PartialEq)]
+struct Found {
+    starts: Vec<u32>,
+    places: Vec<Vec<u32>>,
+    unusual: Vec<usize>,
+}
+
+/// Runs a kernel over some lines. `rows` are the starts of the ones to look at, or `None` for all of them. `most` is how many rows
+/// each call gets.
+fn find(search: &JsonSearch, fields: usize, lines: &[u8], rows: Option<&[u32]>, most: usize, interpreted: bool) -> Found {
+    let code = search.finder(rows.is_some()).generate();
+    let kernel = Kernel::new(&code.allocate(Pool::ALL));
+    let len = lines.len() - LINES_SLACK;
+    let line_end = |at: usize| at + lines[at..].iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    let count = rows.map_or(lines[..len].iter().filter(|byte| **byte == b'\n').count(), |rows| rows.len());
+    let mut found = Found { starts: rows.map_or(vec![0; count], |rows| rows.to_vec()), places: vec![vec![0; count]; fields], unusual: vec![] };
+    let numbers: Vec<u32> = (0..count as u32).collect();
+    let pointers: Vec<*mut u32> = found.places.iter_mut().map(|places| places.as_mut_ptr()).collect();
+    let start = lines.as_ptr();
+    let mut state = JsonLines {
+        start, end: unsafe { start.add(len) }, at: start, row: 0, most: 0, starts: found.starts.as_mut_ptr(), rows: numbers.as_ptr(), places: pointers.as_ptr(), search: search.as_ptr(),
+    };
+    while state.row < count {
+        state.most = count.min(state.row + most);
+        let is_unusual = if interpreted {
+            let mut memory = vec![range(lines), search.memory(), range(&found.starts), range(&numbers), range(&pointers), range(std::slice::from_ref(&state))];
+            memory.extend(found.places.iter().map(|places| range(places)));
+            unsafe { code.interpret(&[&raw mut state as u64], &memory) }
+        } else {
+            unsafe { kernel.function::<JsonFindFn>()(&mut state) }
+        };
+        if is_unusual == 1 {
+            found.unusual.push(state.row);
+            found.places.iter_mut().for_each(|places| places[state.row] = 0);
+            if rows.is_none() {
+                let at = unsafe { state.at.offset_from(start) } as usize;
+                found.starts[state.row] = at as u32;
+                state.at = unsafe { start.add(line_end(at)) };
+            }
+            state.row += 1;
+        } else {
+            assert_eq!(state.row, state.most);
+        }
+    }
+    assert!(rows.is_some() || state.at == state.end);
+    found
+}
+
+/// Whether there's a quote that could be the first or the last one of a string, and then a colon and a bracket.
+fn has_unclear_bracket(line: &str) -> bool {
+    let brackets = line.match_indices(['[', '{']).filter_map(|(at, _)| line[..at].trim_end().strip_suffix(':')?.trim_end().strip_suffix('"'));
+    brackets.into_iter().any(|before| before.ends_with([' ', '\t', ',', ':', '[', '{']))
+}
+
+const KEYS: [&str; 16] = ["id", "i", "", "user_id", "user", "user_name", "a key with spaces", "é", "[", "x: {", "a_very_long_key_that_takes_several_vectors", "n1", "n2", "n10", "0", "q\\\""];
+
+fn space(random: &mut Random) -> &'static str {
+    random.pick(&["", "", "", "", " ", "  ", "\t"])
+}
+
+/// Text of a string, with everything that looks like something else.
+fn text(random: &mut Random) -> String {
+    let words = ["a", "text", " ", ", ", "[", "]", "{", "}", "\\\"", "\\\\", "\\n", ":", ": ", "\\\"id\\\": 5", "\\\"id\\\": {", "\\\\\\\"id\\\\\\\":[", "id", "é", "\\u00e9", "x: {", "],"];
+    let most = random.pick(&[1, 3, 8, 60]);
+    (0..random.below(most)).map(|_| random.pick(&words)).collect()
+}
+
+fn value(depth: usize, random: &mut Random) -> String {
+    match random.below(if depth == 0 { 6 } else { 9 }) {
+        0 => random.pick(&["true", "false", "null", "-1.5e3"]).into(),
+        1 | 2 => (random.next() >> random.below(64)).to_string(),
+        3 => format!("\"{}\"", random.pick(&KEYS)),
+        4 | 5 => format!("\"{}\"", text(random)),
+        6 => {
+            let values: Vec<String> = (0..random.below(5)).map(|_| space(random).to_string() + &value(depth - 1, random) + space(random)).collect();
+            format!("[{}]", values.join(","))
+        }
+        _ => object(depth - 1, &KEYS.map(String::from), random),
+    }
+}
+
+fn object(depth: usize, keys: &[String], random: &mut Random) -> String {
+    let fields: Vec<String> = keys
+        .iter()
+        .filter_map(|key| (random.below(8) > 0).then(|| format!("{}\"{key}\"{}:{}{}{}", space(random), space(random), space(random), value(depth, random), space(random))))
+        .collect();
+    format!("{{{}}}", if fields.is_empty() { space(random).into() } else { fields.join(",") })
+}
+
+#[test]
+fn finds_keys() {
+    let random = &mut Random(1);
+    let (mut lines_found, mut unusual) = (0, 0);
+    for round in 0..400 {
+        // Most lines have the same keys in the same order.
+        let mut keys: Vec<String> = KEYS.iter().filter(|_| random.below(3) > 0).map(|key| key.to_string()).collect();
+        keys.extend((0..random.pick(&[0, 0, 40])).map(|i| format!("field_{i}")));
+        let lines: Vec<String> = (0..random.below(60) + 1)
+            .map(|_| {
+                let mut keys = keys.clone();
+                if random.below(5) == 0 && !keys.is_empty() {
+                    let (a, b) = (random.below(keys.len()), random.below(keys.len()));
+                    keys.swap(a, b);
+                    keys.push(keys[a].clone());
+                }
+                object(random.below(4), &keys, random) + random.pick(&["\n", "\n", " \n", "\r\n"])
+            })
+            .collect();
+        let file = with_slack(lines.concat().as_bytes(), random);
+        let mut needed: Vec<String> = keys.iter().filter(|_| random.below(3) == 0).cloned().collect();
+        needed.extend(random.pick(&[None, None, Some("missing".to_string())]));
+        let most = random.pick(&[1, 2, 5, 10, 100]);
+        needed.truncate(most);
+        // Any order of the places.
+        let fields: Vec<(usize, &[u8])> = needed.iter().enumerate().map(|(i, key)| (needed.len() - 1 - i, key.as_bytes())).collect();
+        let samples = [&file[..file.len() / 2], b"", b"\"id\": 5 \"user_id\", \"user\"          -                    -                      -              "];
+        let expected: Vec<HashMap<Vec<u8>, usize>> = lines.iter().map(|line| values(line.as_bytes())).collect();
+        let mut starts = vec![0];
+        lines.iter().for_each(|line| starts.push(starts.last().unwrap() + line.len() as u32));
+        for sample in samples {
+            let search = JsonSearch::new(&fields, sample).unwrap();
+            let most = random.pick(&[1, 2, 7, 1000]);
+            let interpreted = round < 100 && sample.len() == samples[round % 3].len();
+            for rows in [None, Some((0..lines.len()).filter(|_| random.below(3) == 0).map(|row| starts[row]).collect::<Vec<u32>>())] {
+                if rows.is_some() && fields.is_empty() {
+                    continue;
+                }
+                let found = find(&search, fields.len(), &file, rows.as_deref(), most, false);
+                if interpreted {
+                    assert_eq!(found, find(&search, fields.len(), &file, rows.as_deref(), most, true));
+                }
+                assert!(rows.is_some() || found.starts == starts[..lines.len()]);
+                for (i, start) in found.starts.iter().enumerate() {
+                    let row = starts.binary_search(start).unwrap();
+                    lines_found += 1;
+                    if found.unusual.contains(&i) {
+                        // A missing key could be written in another way.
+                        let is_missing = needed.iter().any(|key| !expected[row].contains_key(key.as_bytes()));
+                        let is_simple = needed.iter().all(|key| key.is_ascii() && !key.contains('\\'));
+                        let could_be_there = is_missing && lines[row].contains(if is_simple { "u00" } else { "\\" });
+                        assert!(could_be_there || has_unclear_bracket(&lines[row]), "{needed:?} in {}", lines[row]);
+                        unusual += 1;
+                        continue;
+                    }
+                    for ((number, key), name) in fields.iter().zip(&needed) {
+                        let place = expected[row].get(*key).map_or(0, |place| start + *place as u32);
+                        assert_eq!(found.places[*number][i], place, "{name:?} in {}", lines[row]);
+                    }
+                }
+            }
+        }
+    }
+    println!("{unusual} of {lines_found} lines were unusual");
+}
+
+/// Whatever is in a line, the result is the same with any probes, and doesn't depend on the lines around it.
+#[test]
+fn any_lines() {
+    let random = &mut Random(2);
+    let words = ["{", "}", "[", "]", "\"", "\\", ":", ",", " ", "\"id\"", "\"user\"", "\"id\":", "\"user\": ", "{\"id\":1,", "\\\"", "\\u00", "1", "\n", "\n{", "\r", "é", "\0"];
+    let mut found_some = 0;
+    for round in 0..3000 {
+        let most = random.pick(&[3, 20, 150]);
+        let text: String = (0..random.below(most)).map(|_| random.pick(&words)).collect::<String>() + "\n";
+        let file = with_slack(text.as_bytes(), random);
+        let keys: [(usize, &[u8]); 3] = [(1, b"user"), (0, b"id"), (2, b"x\\\"")];
+        let keys = random.pick(&[&keys[..], &keys[..2], &[(0, b"id")]]);
+        let samples = [&file[..], b"", b"\"id\" \"us  \"i:   \"xd\"       \"u\"        -            -              -              -                     "];
+        let results = samples.map(|sample| find(&JsonSearch::new(keys, sample).unwrap(), keys.len(), &file, None, 1000, round < 500));
+        assert!(results[0] == results[1] && results[1] == results[2], "{text:?}: {results:?}");
+        let [found, ..] = results;
+        found_some += found.places.iter().flatten().filter(|place| **place > 0).count();
+        let mut single = Found { starts: found.starts.clone(), places: vec![vec![0; found.starts.len()]; keys.len()], unusual: vec![] };
+        let search = JsonSearch::new(keys, &file).unwrap();
+        for (row, start) in found.starts.iter().enumerate() {
+            let line = file[*start as usize..].split_inclusive(|byte| *byte == b'\n').next().unwrap();
+            let alone = find(&search, keys.len(), &with_slack(line, random), None, 1, false);
+            alone.places.iter().zip(&mut single.places).filter(|(from, _)| from[0] > 0).for_each(|(from, to)| to[row] = from[0] + start);
+            single.unusual.extend(alone.unusual.iter().map(|_| row));
+        }
+        assert_eq!(found, single, "{text:?}");
+    }
+    println!("{found_some} values");
+    assert!(found_some > 500);
+}
+
+#[test]
+fn keys_that_are_not_clear() {
+    for key in [":", ",a", "} ", "]", " id", "\t"] {
+        assert!(JsonSearch::new(&[(0, b"id"), (1, key.as_bytes())], b"").is_none());
+    }
+    assert!(JsonSearch::new(&[(0, "x".repeat(94).as_bytes())], b"").is_some());
+    assert!(JsonSearch::new(&[(0, "x".repeat(95).as_bytes())], b"").is_none());
+}

@@ -28,7 +28,7 @@ pub use generate::{
     ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{Results, Rows};
-pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, csv, ends, parse as parse_value};
+pub use lines::{ConvertFn, Converter, Fields, Guess, JsonFindFn, JsonFinder, JsonLines, JsonSearch, LINES_SLACK, csv, ends, parse as parse_value};
 pub use pipeline::{
     BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyText, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
     PipelineColumn, Pipelines, Select, Step, Totals, Value,

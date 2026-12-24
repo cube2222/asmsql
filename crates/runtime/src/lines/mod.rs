@@ -82,7 +82,7 @@ pub struct Lines<'a> {
 }
 
 /// Where things are in the lines of a batch, as distances from the start of [`Lines::bytes`]. If a line doesn't have a field,
-/// the place of that is its line break.
+/// its place is one where no value can start: the line break, or 0 in JSON.
 #[derive(Default)]
 pub struct Found {
     /// Where each line starts. Lines that aren't rows are left out.

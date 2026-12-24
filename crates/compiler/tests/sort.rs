@@ -414,7 +414,7 @@ fn order(random: &mut Random) -> (Order, Vec<usize>) {
     let words = key_bits.div_ceil(64) + random.below(2);
     let texts: Vec<KeyText> = after.into_iter().enumerate().map(|(key, after)| KeyText { after, at: words + 2 * key, descending: random.below(2) == 0 }).collect();
     let strings = texts.iter().map(|text| text.at).collect();
-    let output = Pipeline { columns: vec![], layout: Layout::default(), loops: vec![Loop { input: Input::RowPointers, steps: vec![], bounds: vec![] }] };
+    let output = Pipeline { columns: vec![], layout: Layout::default(), loops: vec![Loop { input: Input::RowPointers, steps: vec![], bounds: vec![] }], ..Pipeline::default() };
     let order = Order { words: words + 2 * keys, key_bits, texts, strings, keeps_best: false, first: None, output };
     let strings = order.strings.clone();
     (order, strings)

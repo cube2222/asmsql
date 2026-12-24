@@ -134,7 +134,9 @@ fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
 /// The same for all of them, as the input of another grouping.
 pub fn facts(query: &Query, facts: &Facts) -> Facts {
     let bounds = (0..query.keys.len() + query.aggregates.len()).map(|number| bounds(query, facts, number)).collect();
-    Facts { bounds, ..*facts }
+    // Without keys, there's a group even if there are no rows.
+    let [most_rows, estimated_rows] = if query.keys.is_empty() { [1; 2] } else { [facts.most_rows, facts.estimated_rows] };
+    Facts { bounds, most_rows, estimated_rows }
 }
 
 /// The keys and aggregates of a group. Each one is only calculated when it's needed, and then kept.

@@ -47,7 +47,10 @@ impl Pipelines {
         queries.reverse();
         let Plan::Scan { schema } = input else { unreachable!("the front end starts with a table") };
 
-        let mut table = Table::new(schema, last_filter);
+        // If only the different values of the whole table matter, rows without one don't.
+        let present = queries.first().and_then(Query::only_value).map(|value| value.clone().is_null().negated());
+        let filter = last_filter.cloned().into_iter().chain(present).reduce(Expr::and);
+        let mut table = Table::new(schema, filter.as_ref());
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if query.keys.is_empty() && !query.has_distinct() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
@@ -120,7 +123,14 @@ impl Query {
     }
 
     fn has_distinct(&self) -> bool {
-        self.aggregates.iter().any(|aggregate| matches!(aggregate, Aggregate::Distinct(_)))
+        self.aggregates.iter().any(|aggregate| aggregate.distinct_value().is_some())
+    }
+
+    /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys.
+    fn only_value(&self) -> Option<&Expr> {
+        let value = self.aggregates.first()?.distinct_value()?;
+        let is_only = self.keys.is_empty() && self.aggregates.iter().all(|aggregate| aggregate.distinct_value() == Some(value));
+        is_only.then_some(value)
     }
 }
 

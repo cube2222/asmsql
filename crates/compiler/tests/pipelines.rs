@@ -1211,7 +1211,8 @@ impl Memory {
             partitions: vec![vec![0; room * layout.size]; PARTITIONS],
             ends: vec![],
             hashes: vec![0; 48],
-            rows: vec![0; 48],
+            // Also for the slots of a hash table.
+            rows: vec![0; 2048],
             output: vec![0; room * cells],
             bound: vec![u64::MAX; cells + 8],
             new_texts: vec![],
@@ -1457,18 +1458,29 @@ fn groups() {
                 if number == stages.len() - 1 {
                     failed_later += !check_output(to_rows, output, &groups, random, &context) as usize;
                 }
-                for (Added { memory, expected, .. }, ways) in next.iter_mut().zip(&grouping.next) {
+                for (Added { memory, expected, grouping }, way) in next.iter_mut().zip(&grouping.next) {
+                    let Next::Rows(ways) = way else {
+                        // That's up to the runtime.
+                        assert!(grouping.is_total);
+                        continue;
+                    };
                     // Some of them into the table, and the others into partitions.
                     for groups in groups.chunks(1 + random.below(40)) {
                         let pipeline = random.pick(&[&ways.aggregate, &ways.aggregate_new, &ways.partition_rows]);
                         let status = status(pipeline.interpret(Rows::Groups(groups), expected));
-                        let bytes = write(layout, groups);
+                        // With empty slots in between.
+                        let mut slots = groups.to_vec();
+                        for _ in 0..random.below(80) {
+                            slots.insert(random.below(slots.len() + 1), vec![0; layout.fields.len()]);
+                        }
+                        let bytes = write(layout, &slots);
                         let ranges = [vec![range(&bytes), range(&TEXTS.0)], memory.ranges()].concat();
-                        assert_eq!(run(pipeline, false, &bytes, groups.len(), &mut memory.state, ranges, random), status, "{}", context());
+                        assert_eq!(run(pipeline, false, &bytes, slots.len(), &mut memory.state, ranges, random), status, "{}", context());
                         if status != DONE {
                             failed_between += 1;
                             continue 'queries;
                         }
+                        assert_eq!(memory.state[0].buffered as usize, groups.len());
                         // The texts stay where they are.
                         assert_eq!([memory.state[0].new_text_count, memory.state[0].better_text_count], [0; 2]);
                     }

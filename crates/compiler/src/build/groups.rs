@@ -15,7 +15,7 @@
 //! merged, and each of them is a single row for the aggregates of that value.
 
 use super::{Ending, Query, Table, facts::Facts, numbers, output::{self, Groups}, states::{Extreme, Kept, Key, State, Stored, states}, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Expr, Grouped, Grouping, Input, Loop, Merge, Pipeline, Result, Step, TextFunction, Type, Value, Ways};
+use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Expr, Grouped, Grouping, Input, Loop, Merge, Next, OverTable, Pipeline, Result, Step, TextFunction, Type, Value, Ways};
 use std::ops::Range;
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -42,14 +42,18 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
             })
         })
     });
-    let scan = scan.collect();
+    let scan: Vec<Ways<OverTable>> = scan.collect();
     let last = &stages.last().expect("there is at least one grouping")[0];
     let (rows, output) = output::of_groups(&last.query, ending, &last.facts, &last.stored);
+    // Not if there's something to count or to filter, or if a row could fail that isn't looked at then.
+    let any_is_right = stages.len() == 1 && last.stored.states.is_empty() && last.query.having.is_none() && ending.sort.is_empty();
+    let can_fail = output.can_fail || scan[0].aggregate.all.can_fail();
+    let enough = ending.limit.filter(|_| any_is_right && !can_fail).map(|limit| limit.saturating_add(ending.offset));
     let stages = stages.iter().enumerate().map(|(number, stage)| {
         let next: Vec<&Level> = stages.get(number + 1).into_iter().flatten().collect();
         stage.iter().map(|level| level.grouping(&next, hash_mask)).collect()
     });
-    Ok(Grouped { scan, stages: stages.collect(), rows, output })
+    Ok(Grouped { scan, stages: stages.collect(), enough, rows, output })
 }
 
 /// A grouping, before its pipelines are made.
@@ -104,21 +108,44 @@ impl Level {
         Ways { aggregate: pipeline(Way::Aggregate), aggregate_new: pipeline(Way::AggregateNew), partition_rows: pipeline(Way::Partition) }
     }
 
+    /// For a state in the next stage.
+    fn origin(&self, state: &State) -> Origin {
+        let Some(names) = &self.parts_of else { return Origin::Values };
+        let value = names.last().expect("the value is always there").column_number();
+        match self.stored.fields(state) {
+            Some(fields) => Origin::Fields(fields),
+            None if state.columns().contains(&value) => Origin::Values,
+            None => Origin::None,
+        }
+    }
+
+    /// The field that counts the values, if the next grouping has a single group that doesn't need anything else of them.
+    fn only_counted(&self, next: &Level) -> Option<usize> {
+        let (value, name) = (self.query.keys.last()?, self.parts_of.as_ref()?.last()?);
+        let mut needed = next.stored.states.iter().filter(|kept| !matches!(self.origin(&kept.state), Origin::None));
+        let (Some(kept), None) = (needed.next(), needed.next()) else { return None };
+        let is_count = kept.state == State::Values(vec![name.clone()]) && !self.facts.bounds(value).nullable;
+        (next.query.keys.is_empty() && is_count).then_some(kept.fields.start)
+    }
+
     fn grouping(&self, next: &[&Level], hash_mask: u32) -> Grouping {
-        let over_groups = |steps: Steps| Pipeline { layout: self.stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
+        let pipeline = |steps: Steps, input| Pipeline { layout: self.stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let to_next = |next: &&Level| {
-            next.ways(|way| {
+            if let Some(field) = self.only_counted(next) {
+                return Next::Count { field };
+            }
+            Next::Rows(next.ways(|way| {
                 let mut steps = Steps::default();
                 let source = &mut CompleteGroups { level: self, groups: Groups::passing(&mut steps, &self.query, &self.facts, &self.stored) };
                 let mut builder = Builder { source, facts: &next.facts, stored: &next.stored, hash_mask };
                 let hash = builder.hash_of_row(&mut steps);
                 builder.row(&mut steps, hash, way);
-                Pipeline { next: Some(next.stored.layout.clone()), ..over_groups(steps) }
-            })
+                Pipeline { next: Some(next.stored.layout.clone()), ..pipeline(steps, Input::Slots) }
+            }))
         };
         Grouping {
-            partition_groups: over_groups(self.stored.partition_groups(&self.facts, hash_mask)),
-            merge: over_groups(self.stored.merge(&self.facts, hash_mask)),
+            partition_groups: pipeline(self.stored.partition_groups(&self.facts, hash_mask), Input::Groups),
+            merge: pipeline(self.stored.merge(&self.facts, hash_mask), Input::Groups),
             next: next.iter().map(to_next).collect(),
             is_total: self.query.keys.is_empty(),
         }
@@ -126,15 +153,6 @@ impl Level {
 }
 
 impl Aggregate {
-    /// The value of which each one only counts once.
-    fn distinct_value(&self) -> Option<&Expr> {
-        let Aggregate::Distinct(of) = self else { return None };
-        match &**of {
-            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) => Some(value),
-            _ => unreachable!("it makes no difference for the others"),
-        }
-    }
-
     /// The same if its input only has different values, in this column.
     fn of_column(&self, column: &dyn Fn(&Expr) -> Expr) -> Aggregate {
         let Aggregate::Distinct(of) = self else { return self.clone() };
@@ -212,13 +230,7 @@ impl Source for CompleteGroups<'_> {
     }
 
     fn origin(&self, state: &State) -> Origin {
-        let Some(names) = &self.level.parts_of else { return Origin::Values };
-        let value = names.last().expect("the value is always there").column_number();
-        match self.level.stored.fields(state) {
-            Some(fields) => Origin::Fields(fields),
-            None if state.columns().contains(&value) => Origin::Values,
-            None => Origin::None,
-        }
+        self.level.origin(state)
     }
 }
 

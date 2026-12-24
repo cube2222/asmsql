@@ -30,7 +30,7 @@ pub use generate::{
 pub use interpret::{Results, Rows};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouped, Grouping, Input, KeyText, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
+    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouped, Grouping, Input, KeyText, Kind, Layout, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
     PipelineColumn, Pipelines, Select, Step, Totals, Value, Ways,
 };
 pub use plan::{

@@ -26,7 +26,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::GroupTexts,
 };
-use compiler::{FieldType, GroupState, Grouped, Grouping, Layout, Output, Ways};
+use compiler::{FieldType, GroupState, Grouped, Grouping, Layout, Next, Output, Ways};
 use std::{ops::Range, ptr::null_mut};
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
@@ -102,18 +102,23 @@ pub struct Groups<'a> {
     memory: &'a QueryMemory,
     scan: Vec<Ways<TableKernel<'a>>>,
     stages: Vec<Vec<Shared<'a>>>,
+    enough: Option<usize>,
+    /// Ends the scan.
+    stop: &'a Stop,
     rows: GroupKernel<'a>,
     output: &'a Output,
 }
 
 impl<'a> Groups<'a> {
-    pub fn new(query: &'a Grouped, options: &'a Options, memory: &'a QueryMemory) -> Self {
+    pub fn new(query: &'a Grouped, options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         let shared = |grouping| Shared::new(grouping, options, memory);
         Groups {
             options,
             memory,
             scan: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
             stages: query.stages.iter().map(|stage| stage.iter().map(shared).collect()).collect(),
+            enough: query.enough,
+            stop,
             rows: GroupKernel::new(&query.rows),
             output: &query.output,
         }
@@ -127,18 +132,28 @@ struct Shared<'a> {
     memory: &'a QueryMemory,
     partition_groups: GroupKernel<'a>,
     merge: GroupKernel<'a>,
-    next: Vec<Ways<GroupKernel<'a>>>,
+    next: Vec<NextKernel<'a>>,
+}
+
+/// See [`Next`].
+enum NextKernel<'a> {
+    Rows(Ways<GroupKernel<'a>>),
+    Count { field: usize },
 }
 
 impl<'a> Shared<'a> {
     fn new(grouping: &'a Grouping, options: &'a Options, memory: &'a QueryMemory) -> Self {
+        let next = |next: &'a Next| match next {
+            Next::Rows(ways) => NextKernel::Rows(ways.each(GroupKernel::new)),
+            Next::Count { field } => NextKernel::Count { field: *field },
+        };
         Shared {
             grouping,
             options,
             memory,
             partition_groups: GroupKernel::new(&grouping.partition_groups),
             merge: GroupKernel::new(&grouping.merge),
-            next: grouping.next.iter().map(|ways| ways.each(GroupKernel::new)).collect(),
+            next: grouping.next.iter().map(next).collect(),
         }
     }
 
@@ -234,14 +249,25 @@ impl Table<'_> {
         }
     }
 
-    /// Adds the group without any rows, if there's only one.
-    fn add_empty_group(&mut self) {
+    /// The group of a grouping without keys, which has nothing in it if it's new.
+    fn only_group(&mut self) -> *mut u8 {
+        // Its hash is always 0.
+        let group = self.memory.as_mut_ptr().cast::<u8>();
         if self.used == 0 {
             let marker = &self.layout.fields[self.layout.marker];
             assert_eq!(marker.ty, FieldType::Unsigned32);
-            // Without keys, its hash is 0.
-            unsafe { self.memory.as_mut_ptr().byte_add(marker.offset).cast::<u32>().write(1) };
+            unsafe { group.add(marker.offset).cast::<u32>().write(1) };
             self.used = 1;
+        }
+        group
+    }
+
+    fn add_to_only_group(&mut self, field: usize, count: usize) {
+        let field = &self.layout.fields[field];
+        let number = unsafe { self.only_group().add(field.offset) };
+        match field.ty {
+            FieldType::Int64 => unsafe { *number.cast::<u64>() += count as u64 },
+            _ => unsafe { *number.cast::<u32>() += count as u32 },
         }
     }
 
@@ -518,6 +544,9 @@ impl Sink for Worker<'_> {
             }
         }
         batch.end(needed);
+        if shared.enough.is_some_and(|enough| collectors[0].table.used >= enough) {
+            shared.stop.enough();
+        }
         Ok(())
     }
 }
@@ -645,20 +674,39 @@ impl Groups<'_> {
     }
 }
 
-/// Adds complete groups to the groupings of the next stage.
-fn pass_on(shared: &Shared, table: &Table, next: &mut [Collector]) -> Result<()> {
-    for start in (0..table.slots).step_by(BATCH) {
-        let slots = BATCH.min(table.slots - start);
-        // Hashes spread them evenly.
-        let rows = (table.used * slots).div_ceil(table.slots);
-        for (collector, ways) in next.iter_mut().zip(&shared.next) {
-            collector.add(slots, ways, |kernel, state| {
-                unsafe { kernel.run(table.pointer(start), slots, state)? };
-                Ok(rows)
-            })?;
-        }
+/// What a thread has of the next stage, while it goes through the complete groups of this one.
+struct NextStage<'a> {
+    collectors: Vec<Collector<'a>>,
+    /// Where in a table the groups are.
+    offsets: Vec<u32>,
+}
+
+impl<'a> NextStage<'a> {
+    fn new(stage: &'a [Shared<'a>]) -> Result<Self> {
+        Ok(NextStage { collectors: collectors(stage)?, offsets: vec![0; BATCH] })
     }
-    Ok(())
+
+    /// Adds groups to all of its groupings.
+    fn add(&mut self, shared: &Shared, table: &Table) -> Result<()> {
+        for (collector, next) in self.collectors.iter_mut().zip(&shared.next) {
+            let ways = match next {
+                NextKernel::Rows(ways) => ways,
+                NextKernel::Count { field } => {
+                    collector.table.add_to_only_group(*field, table.used);
+                    continue;
+                }
+            };
+            for start in (0..table.slots).step_by(BATCH) {
+                let slots = BATCH.min(table.slots - start);
+                collector.add(slots, ways, |kernel, state| {
+                    state.rows = self.offsets.as_mut_ptr();
+                    unsafe { kernel.run(table.pointer(start), slots, state)? };
+                    Ok(state.buffered as usize)
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Merges what all threads have for the groupings of a stage. `start` makes what a thread needs for the complete groups, and
@@ -684,7 +732,7 @@ fn merge_all<'a, T: Send>(
     for (number, chunks) in all_chunks.into_iter().enumerate() {
         let tables = &mut all_tables[number];
         if stage[number].grouping.is_total {
-            tables[0].add_empty_group();
+            tables[0].only_group();
         }
         // If everything is still in the tables, they can be split into any number of partitions.
         let groups = tables.iter().map(|t| t.used).sum::<usize>();
@@ -719,7 +767,8 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
         }
         let stop = Stop::new(cancel);
         if let Some(next) = stages.peek() {
-            threads = merge_all(stage, threads, &stop, || collectors(next), |collectors, number, table| pass_on(&stage[number], table, collectors))?.0;
+            let (results, _) = merge_all(stage, threads, &stop, || NextStage::new(next), |next, number, table| next.add(&stage[number], table))?;
+            threads = results.into_iter().map(|next| next.collectors).collect();
             continue;
         }
         let results = Results::of_groups(shared.output, shared.memory, &stop);
@@ -729,5 +778,95 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
         let (writers, all) = merge_all(stage, threads, &stop, || Ok(Writer::new(&results)), take)?;
         let rows = collect(&results, writers, shared.options, cancel)?;
         return rows.keep_texts(all, texts.into_iter().flat_map(GroupTexts::into_chunks).collect(), shared.memory);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, MemoryColumn, MemoryTable, Table};
+    use compiler::{Aggregate, Comparison, Expr, Pipelines, Plan, Type};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// SQL for most of this comes later, as subqueries in `FROM`.
+    #[test]
+    fn groups_of_groups() {
+        // About 3 rows for each of 40,000 keys.
+        let rows = || (0..120_000u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32).map(|hash| (hash as i64 % 40_000, (hash >> 16) as i64 % 1000));
+        let (keys, values): (Vec<i64>, Vec<i64>) = rows().unzip();
+        let table = Table::from(MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&keys)), ("v".into(), MemoryColumn::int64(&values))]));
+        let mut groups: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        rows().for_each(|(k, v)| {
+            let group = groups.entry(k).or_default();
+            *group = (group.0 + 1, group.1 + v);
+        });
+        groups.retain(|_, (count, _)| *count > 1);
+
+        let long = |number| Expr::column(number, Type::Int64);
+        // SELECT k, count(*), sum(v) FROM t GROUP BY k HAVING count(*) > 1
+        let first = || Plan::Filter {
+            input: Box::new(Plan::Aggregate { input: Box::new(Plan::Scan { schema: table.schema() }), keys: vec![long(0)], aggregates: vec![Aggregate::CountRows, Aggregate::Sum(long(1))] }),
+            predicate: Expr::compare(Comparison::Gt, long(1), Expr::constant(1, Type::Int64)),
+        };
+        let second = |keys: Vec<Expr>, aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(first()), keys, aggregates };
+        let options = |strategy, table_size, merge_size, hash_mask| GroupOptions { strategy, table_size, merge_size, hash_mask };
+        let all = [
+            GroupOptions::default(),
+            options(Strategy::Adaptive, 0, usize::MAX, u32::MAX),
+            options(Strategy::Aggregate, 0, 1, u32::MAX),
+            options(Strategy::Partition, 0, 1, u32::MAX),
+            options(Strategy::Partition, 0, usize::MAX, 0xc0ff_0000),
+        ];
+        let run = |plan: Plan| {
+            let columns = if let Plan::Aggregate { keys, aggregates, .. } = &plan { keys.len() + aggregates.len() } else { panic!() };
+            let plan = Plan::Project { input: Box::new(plan), columns: (0..columns).map(long).collect() };
+            let results = all.clone().map(|groups| {
+                let engine = Engine::new(Options { threads: 3, groups, ..Options::default() });
+                let pipelines = Pipelines::new(&plan, engine.options.groups.hash_mask).unwrap();
+                let rows = engine.run(&table, &pipelines, &Cancel::new()).unwrap();
+                let mut rows: Vec<Vec<String>> = rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
+                rows.sort();
+                rows
+            });
+            assert!(results.iter().all(|result| *result == results[0]));
+            results[0].iter().map(|row| row.iter().map(|value| value.parse().unwrap()).collect()).collect::<Vec<Vec<i64>>>()
+        };
+        // Not even that needs any rows.
+        let empty = Table::from(MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[]))]));
+        let total = Plan::Aggregate { input: Box::new(Plan::Scan { schema: empty.schema() }), keys: vec![], aggregates: vec![Aggregate::CountRows] };
+        let total = Plan::Aggregate { input: Box::new(total), keys: vec![long(0)], aggregates: vec![Aggregate::CountRows, Aggregate::Max(long(0))] };
+        let pipelines = Pipelines::new(&Plan::Project { input: Box::new(total), columns: (0..3).map(long).collect() }, u32::MAX).unwrap();
+        let rows = Engine::new(Options::default()).run(&empty, &pipelines, &Cancel::new()).unwrap();
+        assert_eq!(rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(), [["0", "1", "0"]]);
+
+        let sorted = |mut rows: Vec<Vec<i64>>| {
+            rows.sort_by_key(|row| row.iter().map(|value| value.to_string()).collect::<Vec<_>>());
+            rows
+        };
+
+        // As in Q13 of TPC-H: how many keys have how many rows. With distinct values, there are three stages.
+        let distinct = Aggregate::Distinct(Box::new(Aggregate::Count(Expr::arithmetic(compiler::Arithmetic::Remainder, long(2), Expr::constant(10, Type::Int64), Type::Int64))));
+        let mut expected: BTreeMap<i64, (i64, i64, i64, BTreeSet<i64>)> = BTreeMap::new();
+        for (k, (count, sum)) in &groups {
+            let group = expected.entry(*count).or_default();
+            (group.0, group.1, group.2) = (group.0 + 1, group.1 + sum, group.2.max(*k));
+            group.3.insert(sum % 10);
+        }
+        let expected = expected.into_iter().map(|(count, (groups, sum, max, last))| vec![count, groups, sum, max, last.len() as i64]).collect();
+        let aggregates = vec![Aggregate::CountRows, Aggregate::Sum(long(2)), Aggregate::Max(long(0)), distinct];
+        assert_eq!(run(second(vec![long(1)], aggregates)), sorted(expected));
+
+        // Without keys, also if no groups are left.
+        let count_distinct = |number| Aggregate::Distinct(Box::new(Aggregate::Count(long(number))));
+        let expected = vec![
+            groups.len() as i64,
+            groups.values().map(|group| group.1).sum(),
+            groups.values().map(|group| group.0).collect::<BTreeSet<_>>().len() as i64,
+            groups.values().map(|group| group.1).collect::<BTreeSet<_>>().len() as i64,
+        ];
+        assert_eq!(run(second(vec![], vec![Aggregate::CountRows, Aggregate::Sum(long(2)), count_distinct(1), count_distinct(2)])), [expected]);
+        let Plan::Filter { input, .. } = first() else { unreachable!() };
+        let none = Plan::Filter { input, predicate: Expr::compare(Comparison::Lt, long(1), Expr::constant(0, Type::Int64)) };
+        assert_eq!(run(Plan::Aggregate { input: Box::new(none), keys: vec![], aggregates: vec![Aggregate::CountRows, count_distinct(2)] }), [[0, 0]]);
     }
 }

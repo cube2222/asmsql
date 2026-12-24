@@ -35,6 +35,8 @@ enum Position {
     Group(Var<P>),
     /// Where the pair with the pointer to the row is, and the row itself.
     Pointer { next: Var<P>, row: Var<P> },
+    /// Where the offset of the group is, and the group itself.
+    Slot { next: Var<P>, row: Var<P> },
 }
 
 struct Table {
@@ -165,6 +167,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let (done, next) = (f.label(), f.label());
     let left = match body.input {
         Input::Buffer { filtered: true } => f.ldr_x(state, offset_of!(GroupState, buffered)),
+        Input::Slots => find_groups(f, &pipeline.layout, parameters),
         _ => f.get(rows),
     };
     let left = f.variable(left);
@@ -189,6 +192,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             let first = f.get(input);
             Position::Pointer { next: f.variable(first), row: f.uninitialized() }
         }
+        Input::Slots => Position::Slot { next: pointer(f, offset_of!(GroupState, rows)), row: f.uninitialized() },
     };
     let start = f.place_here();
     match position {
@@ -206,6 +210,11 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
         Position::Pointer { next, row } => {
             let pointer = f.ldr_p(next, 8);
+            f.set(row, pointer);
+        }
+        Position::Slot { next, row } => {
+            let offset = f.ldr_w(next, 0);
+            let pointer = f.add_p(input, offset);
             f.set(row, pointer);
         }
     }
@@ -245,12 +254,40 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
         Position::Group(group) => advance(f, *group, layout.size),
         Position::Pointer { next, .. } => advance(f, *next, 16),
+        Position::Slot { next, .. } => advance(f, *next, 4),
     }
     f.branch_not_zero(left, start);
     f.jump(done);
     g.rest_of_search();
     g.f.place(done);
     g.finish();
+}
+
+/// Writes down the offsets of all slots that aren't empty, and returns how many there are.
+fn find_groups(f: &mut Builder, layout: &Layout, Parameters { input, rows, state }: Parameters) -> Val<X> {
+    let found = f.ldr_p(state, offset_of!(GroupState, rows));
+    let found = f.variable(found);
+    let zero = f.constant::<X>(0);
+    let [count, offset, left] = [zero, zero, f.get(rows)].map(|start| f.variable(start));
+    let done = f.label();
+    f.branch_zero(left, done);
+    let next = f.place_here();
+    let group = f.add_p(input, offset);
+    let group = f.variable(group);
+    let marker = load(f, group, layout.fields[layout.marker]);
+    f.str_w_at(offset.fixed(), found, count);
+    let is_taken = f.compare_x(marker, Cond::Ne, zero);
+    let more = f.add_x(count, is_taken);
+    f.set(count, more);
+    let size = f.constant::<X>(layout.size as u64);
+    let after = f.add_x(offset, size);
+    f.set(offset, after);
+    let fewer = f.sub_x_imm(left, 1);
+    f.set(left, fewer);
+    f.branch_not_zero(left, next);
+    f.place(done);
+    f.str_x(count, state, offset_of!(GroupState, buffered));
+    count.fixed()
 }
 
 fn load(f: &mut Builder, group: Var<P>, field: Field) -> Val<X> {
@@ -381,7 +418,7 @@ impl Generator<'_> {
                 (out, some(f.ldr_w_at(hashes, index)))
             }
             Step::Field { out, field } => {
-                let (Position::Group(group) | Position::Pointer { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
+                let (Position::Group(group) | Position::Pointer { row: group, .. } | Position::Slot { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
                 let field = self.layout.fields[*field];
                 if field.ty == FieldType::Int64 {
                     // The same as for columns.

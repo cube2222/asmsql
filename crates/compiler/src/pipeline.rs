@@ -84,6 +84,12 @@ impl<P> Ways<P> {
     }
 }
 
+impl Next {
+    fn named(&self) -> Vec<(&'static str, &Pipeline)> {
+        if let Next::Rows(ways) = self { ways.named().to_vec() } else { vec![] }
+    }
+}
+
 impl Kind {
     pub fn output(&self) -> &Output {
         match self {
@@ -100,7 +106,7 @@ impl Kind {
             Kind::Totals(totals) => vec![&totals.rows],
             Kind::Groups(grouped) => {
                 let next = grouped.stages.iter().flatten().flat_map(|grouping| &grouping.next);
-                next.flat_map(Ways::named).map(|(_, pipeline)| pipeline).chain([&grouped.rows]).collect()
+                next.flat_map(Next::named).map(|(_, pipeline)| pipeline).chain([&grouped.rows]).collect()
             }
         }
     }
@@ -151,6 +157,8 @@ pub struct Grouped {
     /// Each stage gets its rows from the one before. Its groupings all get the same rows, and those of a single stage can work
     /// at the same time. The last one only has one.
     pub stages: Vec<Vec<Grouping>>,
+    /// If set, any groups are right as long as there are this many, so the query doesn't need all of the table.
+    pub enough: Option<usize>,
     /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
     pub rows: Pipeline,
     pub output: Output,
@@ -165,9 +173,18 @@ pub struct Grouping {
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
     /// From groups that are complete to each grouping of the next stage.
-    pub next: Vec<Ways<Pipeline>>,
+    pub next: Vec<Next>,
     /// Whether there's always a group, also without any rows, because there are no keys.
     pub is_total: bool,
+}
+
+/// How complete groups are added to a grouping of the next stage.
+#[derive(Debug)]
+pub enum Next {
+    /// Each of them is a row.
+    Rows(Ways<Pipeline>),
+    /// There's only a single group, and all that it needs is how many they are. This is the field for that.
+    Count { field: usize },
 }
 
 /// How rows are added to a grouping.
@@ -420,6 +437,9 @@ pub enum Input {
     /// Groups, one at a time: slots of a hash table, where empty ones are skipped, or groups in a
     /// partition, where there are none.
     Groups,
+    /// Slots of a hash table, of which a good part is empty. The others are found first, so that the CPU doesn't have to guess
+    /// which ones these are. Also counts them.
+    Slots,
     /// Rows that another pipeline made, one at a time. The layout says where their numbers are.
     Rows,
     /// The same, but the input has pairs of a number and a pointer to the row.
@@ -431,7 +451,11 @@ pub enum Input {
 impl Pipelines {
     /// Whether the query probably doesn't need all of the table.
     pub fn can_end_early(&self) -> bool {
-        matches!(&self.kind, Kind::Rows(select) if select.output.order.is_none() && select.output.limit.is_some())
+        match &self.kind {
+            Kind::Rows(select) => select.output.order.is_none() && select.output.limit.is_some(),
+            Kind::Groups(grouped) => grouped.enough.is_some(),
+            Kind::Totals(_) => false,
+        }
     }
 
     /// If only the best rows of the table matter, the key that decides about them, and how many are needed. Not if
@@ -767,7 +791,7 @@ impl fmt::Display for Pipelines {
             Kind::Groups(g) => {
                 let groupings = g.stages.iter().flatten().flat_map(|grouping| {
                     let own = [("partition groups", &grouping.partition_groups), ("merge", &grouping.merge)];
-                    own.into_iter().chain(grouping.next.iter().flat_map(Ways::named))
+                    own.into_iter().chain(grouping.next.iter().flat_map(Next::named))
                 });
                 (g.scan.iter().flat_map(Ways::named).collect(), groupings.chain([("rows", &g.rows)]).collect(), &g.output)
             }
@@ -791,7 +815,7 @@ impl fmt::Display for Pipeline {
                 Input::Batch => writeln!(f, "loop over batch")?,
                 Input::Buffer { filtered: true } => writeln!(f, "loop over buffered rows")?,
                 Input::Buffer { filtered: false } => writeln!(f, "loop over rows")?,
-                Input::Groups => writeln!(f, "loop over groups")?,
+                Input::Groups | Input::Slots => writeln!(f, "loop over groups")?,
                 Input::Rows | Input::RowPointers => writeln!(f, "loop over sorted rows")?,
                 Input::NewTexts => writeln!(f, "loop over new texts")?,
             }

@@ -48,7 +48,7 @@ impl Pipeline {
             let rows = match (l.input, input) {
                 (Input::Batch | Input::Buffer { filtered: false }, Rows::Batch(_, rows)) => rows,
                 (Input::Buffer { filtered: true }, _) => results.buffer.len(),
-                (Input::Groups | Input::Rows | Input::RowPointers, Rows::Groups(groups)) => groups.len(),
+                (Input::Groups | Input::Slots | Input::Rows | Input::RowPointers, Rows::Groups(groups)) => groups.len(),
                 // Here, texts can stay where they are.
                 (Input::NewTexts, _) => 0,
                 _ => unreachable!("pipelines get the input that they are made for"),

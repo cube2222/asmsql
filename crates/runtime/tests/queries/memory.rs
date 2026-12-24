@@ -2,8 +2,11 @@
 
 use crate::common::*;
 use compiler::DAY;
-use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, SortOptions, Type};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use runtime::{Cancel, Engine, Error, MemoryColumn, MemoryTable, Options, SortOptions, Type};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Instant,
+};
 
 pub fn table(columns: &[TestColumn]) -> MemoryTable {
     let columns = columns.iter().map(|c| {
@@ -275,6 +278,77 @@ fn sums_of_groups_that_overflow() {
     }
 }
 
+/// The same with distinct values. The sums of the rows with one value are only parts of a sum, so they may not fit.
+#[test]
+fn sums_with_distinct_values_that_overflow() {
+    let (max, min) = (i64::MAX, i64::MIN);
+    let run = |rows: &[(i32, i64, i64)], sql: &str| {
+        let columns = || {
+            let (k, d): (Vec<i32>, Vec<i64>) = rows.iter().map(|row| (row.0, row.1)).unzip();
+            let v: Vec<i64> = rows.iter().map(|row| row.2).collect();
+            vec![("k", MemoryColumn::int32(&k)), ("d", MemoryColumn::int64(&d)), ("v", MemoryColumn::int64(&v))]
+        };
+        query(columns(), Options::default(), sql).map(|result| self::rows(&result))
+    };
+    let both = ["SELECT k, count(DISTINCT d), sum(v) FROM t GROUP BY k", "SELECT min(k), count(DISTINCT d), sum(v) FROM t"];
+    for sql in both {
+        assert_eq!(run(&[(1, 1, max), (1, 1, max), (1, 2, min), (1, 2, min)], sql).unwrap(), [[Some(1), Some(2), Some(-2)]]);
+        let overflow = run(&[(1, 1, max), (1, 2, 1)], sql).unwrap_err();
+        assert!(matches!(overflow, Error::Compiler(compiler::Error::SumOverflow)));
+    }
+    // These only fit because each value counts once, and some don't fit then.
+    for sql in ["SELECT k, sum(DISTINCT v) FROM t GROUP BY k", "SELECT min(k), sum(DISTINCT v) FROM t"] {
+        assert_eq!(run(&[(1, 0, max), (1, 0, max), (1, 0, -5)], sql).unwrap(), [[Some(1), Some(max as i128 - 5)]]);
+        let rows = [(1, 0, max), (1, 0, 1), (1, 0, -1), (1, 0, -1)];
+        assert_eq!(run(&rows, &sql.replace("DISTINCT ", "")).unwrap(), [[Some(1), Some(max as i128 - 1)]]);
+        assert_eq!(run(&rows, sql).unwrap(), [[Some(1), Some(max as i128)]]);
+        assert!(run(&rows[..2], sql).is_err());
+    }
+    // Every group has to fit, whatever is left of them in the end.
+    let sql = "SELECT DISTINCT k % 2 FROM t GROUP BY k HAVING sum(v) < 5";
+    assert_eq!(run(&[(1, 0, 1), (2, 0, 7), (3, 0, 1), (4, 0, 7)], sql).unwrap(), [[Some(1)]]);
+    assert!(run(&[(1, 0, 1), (2, 0, max), (2, 0, 1)], sql).is_err());
+    // Values that a filter removes don't have to exist.
+    let sql = "SELECT count(DISTINCT v + 1), count(DISTINCT v) FROM t WHERE k = 1";
+    assert_eq!(run(&[(1, 0, 7), (2, 0, max), (1, 0, 7)], sql).unwrap(), [[Some(1), Some(1)]]);
+    assert!(run(&[(1, 0, 7), (1, 0, max)], sql).is_err());
+}
+
+/// Nulls are no values, but they are rows and keys.
+#[test]
+fn distinct_values_and_nulls() {
+    let columns = || {
+        let (k, v) = ([Some(1), Some(1), None, None, Some(2), Some(1)], [Some(5), Some(5), Some(5), None, None, Some(6)]);
+        let s = ["a", "b", "a longer string", "a", "a longer string", "b"].map(Some);
+        let floats = [0.0, -0.0, f64::NAN, -f64::NAN, 1.5, 1.5].map(|float| Some(float.to_bits() as i64));
+        vec![("k", MemoryColumn::nullable(Type::Int32, &k)), ("v", MemoryColumn::nullable(Type::Int64, &v)), ("s", MemoryColumn::text(&s)), ("f", MemoryColumn::nullable(Type::Float64, &floats))]
+    };
+    let run = |sql: &str| {
+        let mut rows: Vec<Vec<String>> = vec![];
+        for (name, mut engine) in grouping_engines() {
+            engine.add("t", MemoryTable::new(columns().into_iter().map(|(name, column)| (name.into(), column)).collect()));
+            let result = engine.query(sql).unwrap();
+            let mut ours: Vec<Vec<String>> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect()).collect();
+            ours.sort();
+            assert!(rows.is_empty() || rows == ours, "{sql} -- {name}");
+            rows = ours;
+        }
+        rows.iter().map(|row| row.join(" ")).collect::<Vec<_>>()
+    };
+    assert_eq!(run("SELECT k, count(DISTINCT v), sum(DISTINCT v), count(*) FROM t GROUP BY k"), ["1 2 11 3", "2 0 NULL 1", "NULL 1 5 2"]);
+    assert_eq!(run("SELECT count(DISTINCT v), count(DISTINCT k), count(DISTINCT s), count(DISTINCT f), avg(DISTINCT f) FROM t WHERE f <= 1.5"), ["2 2 3 2 0.75"]);
+    assert_eq!(run("SELECT count(DISTINCT v), sum(DISTINCT v) FROM t"), ["2 11"]);
+    assert_eq!(run("SELECT count(DISTINCT v), avg(DISTINCT v) FROM t WHERE k = 2"), ["0 NULL"]);
+    assert_eq!(run("SELECT count(DISTINCT s), min(v) FROM t WHERE k = 7"), ["0 NULL"]);
+    assert_eq!(run("SELECT count(DISTINCT s) FROM t WHERE k = 7"), ["0"]);
+    assert_eq!(run("SELECT count(DISTINCT 7), sum(DISTINCT 7), count(DISTINCT f) FROM t"), ["1 7 3"]);
+    assert_eq!(run("SELECT DISTINCT k, v IS NULL FROM t"), ["1 false", "2 true", "NULL false", "NULL true"]);
+    assert_eq!(run("SELECT DISTINCT f FROM t"), ["0.0", "1.5", "nan"]);
+    assert_eq!(run("SELECT DISTINCT 7, 'text' FROM t"), ["7 text"]);
+    assert_eq!(run("SELECT DISTINCT k FROM t WHERE k = 7"), [""; 0]);
+    assert_eq!(run("SELECT DISTINCT count(DISTINCT v) FROM t GROUP BY k"), ["0", "1", "2"]);
+}
+
 /// First only new groups, then a single one, and then new ones again.
 #[test]
 fn groups_that_change_along_the_way() {
@@ -304,6 +378,45 @@ fn groups_need_memory() {
     assert_eq!(error.to_string(), "the query needs more than the limit of 12 MB of memory");
     // Only the groups count, not the rows.
     assert_eq!(run(12, "SELECT count(*) FROM t WHERE k < 1000 GROUP BY k").unwrap().rows.len(), 1000);
+    assert_eq!(run(12, "SELECT count(DISTINCT k % 1000), sum(k) FROM t").unwrap().rows.len(), 1);
+    // Those of all stages do.
+    for sql in ["SELECT count(DISTINCT k) FROM t", "SELECT k % 10, count(DISTINCT k) FROM t GROUP BY k % 10", "SELECT DISTINCT k FROM t"] {
+        assert!(run(1000, sql).is_ok());
+        assert_eq!(run(12, sql).unwrap_err().to_string(), "the query needs more than the limit of 12 MB of memory", "{sql}");
+    }
+    let sql = "SELECT k, count(DISTINCT k % 7) FROM t GROUP BY k HAVING count(DISTINCT k % 7) > 1";
+    assert!(run(40, sql).is_err() && run(1000, sql).unwrap().rows.is_empty());
+}
+
+/// Wherever a query is when it's cancelled, it ends without a wrong result.
+#[test]
+fn cancelling_between_stages() {
+    let numbers: Vec<i64> = (0..300_000).collect();
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&numbers))]));
+    let sql = "SELECT count(DISTINCT k // 3), count(DISTINCT k % 1000), sum(k) FROM t";
+    let start = Instant::now();
+    let expected = [[Some(100_000), Some(1000), Some(299_999 * 150_000)]];
+    assert_eq!(rows(&engine.query(sql).unwrap()), expected);
+    let (duration, mut cancelled) = (start.elapsed(), 0);
+    for i in 0..60 {
+        let cancel = Cancel::new();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(duration * i / 50);
+                cancel.cancel();
+            });
+            engine.query_with(sql, &cancel)
+        });
+        match result {
+            Ok(result) => assert_eq!(rows(&result), expected),
+            Err(error) => {
+                assert!(matches!(error, Error::Cancelled), "{error}");
+                cancelled += 1;
+            }
+        }
+    }
+    assert!(cancelled > 0);
 }
 
 /// The strings of groups count as well, but not those of all rows.
@@ -327,6 +440,7 @@ fn texts_of_groups_need_memory() {
         // Every row has the best text of its group so far.
         "SELECT k, max(\"all\") FROM t GROUP BY k",
         "SELECT few, max(\"all\"), min(\"all\") FROM t GROUP BY few",
+        "SELECT few, max(\"all\"), count(DISTINCT k) FROM t GROUP BY few",
     ] {
         assert_eq!(run(10, sql).unwrap().rows.len(), 100, "{sql}");
     }

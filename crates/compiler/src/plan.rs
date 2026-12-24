@@ -180,9 +180,16 @@ pub enum Plan {
 impl Plan {
     /// The strings in the query that can be part of its result.
     pub fn constant_texts(&self) -> Vec<ConstantText> {
-        let Plan::Project { columns, .. } = self else { return vec![] };
-        let texts = columns.iter().flat_map(|column| column.find(|expr| matches!(expr.kind, ExprKind::Text(_))));
-        texts.filter_map(|text| if let ExprKind::Text(text) = &text.kind { Some(text.clone()) } else { None }).collect()
+        let (input, exprs) = match self {
+            Plan::Project { input, columns } => (input, &columns[..]),
+            // Keys that are the same in all groups aren't copied.
+            Plan::Aggregate { input, keys, .. } => (input, &keys[..]),
+            Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => (input, &[][..]),
+            Plan::Scan { .. } => return vec![],
+        };
+        let texts = exprs.iter().flat_map(|expr| expr.find(|part| matches!(part.kind, ExprKind::Text(_))));
+        let texts = texts.filter_map(|text| if let ExprKind::Text(text) = &text.kind { Some(text.clone()) } else { None });
+        texts.chain(input.constant_texts()).collect()
     }
 }
 
@@ -945,6 +952,15 @@ impl Aggregate {
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) => value.ty,
+        }
+    }
+
+    /// The value of which each one only counts once.
+    pub fn distinct_value(&self) -> Option<&Expr> {
+        let Aggregate::Distinct(of) = self else { return None };
+        match &**of {
+            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) => Some(value),
+            _ => unreachable!("it makes no difference for the others"),
         }
     }
 }

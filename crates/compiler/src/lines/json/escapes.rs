@@ -264,6 +264,8 @@ pub fn unescape() -> Function {
     f.set(ends, all_ends);
     let backslashes = bits(&mut f, backslashes);
     f.set(slashes, backslashes);
+    let zero = f.constant::<X>(0);
+    f.set(done, zero);
     f.branch_not_zero(backslashes, has_slashes);
     f.branch_not_zero(all_ends, last);
     let from = f.add_p_imm(at, 64);
@@ -284,32 +286,36 @@ pub fn unescape() -> Function {
     let escapes = f.and_x(escapes, before);
     f.set(slashes, escapes);
     f.set(ends, real);
-    f.set(done, zero);
     let mut code = Code { f, at, done, to, slashes, next_slash, unusual };
     code.slashes(end_of_slashes);
 
     let mut f = code.f;
     f.place(end_of_slashes);
-    // An escaped character can reach into the next 64 bytes. Without an end, this is at least 64.
+    f.branch_not_zero(ends, last);
+    // Usually, the next 64 bytes start right after these. They can be loaded before the CPU knows what's in these.
+    let is_apart = f.label();
+    f.branch_x_imm(done, Cond::Above, 64, is_apart);
+    let from = f.add_p_imm(at, 64);
+    f.set(at, from);
+    let all = f.constant::<X>(64);
+    let copied = f.sub_x(all, done);
+    let next_to = f.add_p(to, copied);
+    f.set(to, next_to);
+    f.jump(next_block);
+    // The last escaped character reaches into them.
+    f.place(is_apart);
+    let from = f.add_p(at, done);
+    f.set(at, from);
+    f.jump(next_block);
+
+    f.place(last);
     let end = f.trailing_zeros_x(ends);
-    let end = f.select_x(end, Cond::Above, done, end, done.fixed());
     let copied = f.sub_x(end, done);
     let next_to = f.add_p(to, copied);
     f.set(to, next_to);
     let from = f.add_p(at, end);
     f.set(at, from);
-    f.branch_zero(ends, next_block);
-    let write = f.label();
-    f.jump(write);
 
-    f.place(last);
-    let end = f.trailing_zeros_x(ends);
-    let next_to = f.add_p(to, end);
-    f.set(to, next_to);
-    let from = f.add_p(at, end);
-    f.set(at, from);
-
-    f.place(write);
     let end = f.ldrb(at, 0);
     f.branch_x_imm(end, Cond::Ne, b'"' as usize, unusual);
     let size = f.distance(to, text);

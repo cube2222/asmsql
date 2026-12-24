@@ -10,7 +10,7 @@ Last updated: 2026-12-24. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT k, sum(v * a), count(*) AS n FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20 ORDER BY n DESC LIMIT 10"
 ```
 
-It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, and true or false. Strings and floats [work as well](#2-strings-and-floats), and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, timestamps, and true or false. Strings and floats [work as well](#2-strings-and-floats), and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
@@ -403,7 +403,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 ### Known limits
 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
-- **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, and bytes of a fixed length that aren't decimals. The error says why.
+- **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, times without a date, nested columns, and bytes of a fixed length that aren't decimals. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
 
@@ -572,7 +572,7 @@ Kuba agreed to these on 2026-12-23:
 
 - **PyArrow's decimals are included,** although they aren't stored as integers. They need one more decode kernel. Without it, Q6 would only run on DuckDB's file.
 - **`CAST(EventDate AS DATE)` is supported,** for integers that count days since 1970. ClickBench stores its dates like this, and its setup scripts [convert them in a view](research/20261223-file-formats.md#dates-and-decimals). We don't have views, so the cast goes into our version of the queries. 3 of the 13 use this column.
-- **`avg` returns a 64-bit float,** as in DuckDB. The sum stays exact, and is only divided at the end. If it doesn't fit in 64 bits, that's not an error, unlike for `sum`. The sum of ClickBench's `UserID` doesn't, for example. Columns with floats still have to wait.
+- **`avg` returns a 64-bit float,** as in DuckDB. The sum stays exact, and is only divided at the end. If it doesn't fit in 64 bits, that's not an error, unlike for `sum`. The sum of ClickBench's `UserID` doesn't, for example. Columns with floats came with [step 2](#floats).
 - **Arithmetic that overflows is an error,** as in DuckDB. DataFusion silently wraps around. The check is left out where statistics prove that it can't happen, and a row that the filter removes never causes an error.
 
 ## Loose ideas

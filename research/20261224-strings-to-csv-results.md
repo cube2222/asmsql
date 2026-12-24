@@ -169,3 +169,4 @@ The scripts for this weren't kept.
 - **The M4 and the Graviton5 with 8 cores.**
 - **The prototype's two string queries,** which ours should be within 10% of. The prototype needs Google's Snappy library, which this machine doesn't have.
 - **JSON and CSV files on S3.**
+- **Filters and groups with synthetic strings,** of different lengths, with nulls, and with few or many different ones. Only ClickBench's were measured here.

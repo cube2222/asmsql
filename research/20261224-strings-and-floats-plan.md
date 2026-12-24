@@ -109,7 +109,7 @@ What was planned:
 
 ### 2. String functions
 
-**Done,** also for keys that are text after grouping. Careful measurements are still missing. A rough one on a busy machine had 24 of 25 queries 1.5 to 3.7x faster than the better of DuckDB and DataFusion. The exception compares two columns of short strings in the same table, where DuckDB takes 1 ms and we take 15. (Measured by the agent for this track)
+**Done,** also for keys that are text after grouping. Careful measurements only exist for [ClickBench's queries](20261224-strings-to-csv-results.md#clickbench-and-tpc-h), and not for synthetic strings. A rough one on a busy machine had 24 of 25 queries 1.5 to 3.7x faster than the better of DuckDB and DataFusion. The exception compares two columns of short strings in the same table, where DuckDB takes 1 ms and we take 15. (Measured by the agent for this track)
 
 - **`LIKE`, `ILIKE`, `<`, `IN`, `BETWEEN`, comparing two columns, `length` and `strlen`,** as generated code with SIMD.
 - **Functions of a string after grouping,** such as `HAVING k LIKE 'a%'`. There, no column is read, so the code has to go into the loop over groups. `TextFunction::emit` is made for that.
@@ -118,7 +118,7 @@ What was planned:
 
 ### 3. Grouping by strings
 
-**Done,** but careful measurements are still missing. The agent for this track measured 11 kinds of keys on a busy Graviton5, from memory and from files. All were 1.3 to 4.6x faster than the better of DuckDB and DataFusion, except for 1,000 long keys in a file, where DuckDB took 24 ms and we took 34.
+**Done.** Careful measurements only exist for [ClickBench's queries](20261224-strings-to-csv-results.md#clickbench-and-tpc-h), and not for synthetic strings. The agent for this track measured 11 kinds of keys on a busy Graviton5, from memory and from files. All were 1.3 to 4.6x faster than the better of DuckDB and DataFusion, except for 1,000 long keys in a file, where DuckDB took 24 ms and we took 34.
 
 - **The hash is made of rounds of AES,** which the CPU has instructions for. It takes 2.4 ns for a string with 13 to 64 bytes, instead of 3.8 for the one from the base. Its first bits decide about partitions and slots, so a test checks how evenly it spreads difficult strings, such as numbers, dates, and long shared beginnings.
 - **Each partition of a thread has its own memory for strings.** Before, waiting for strings that were all over the memory took over 40% of the time when merging repeated keys.
@@ -133,7 +133,7 @@ What was planned:
 
 ### 4. Sorting by strings
 
-**Done,** but careful measurements are still missing. [How it works](20261223-sorting-results.md#strings) is in the note on sorting. The agent for this track measured this on a busy Graviton5 with 4 cores, best of 9 runs in ms, over 5M rows in a file. Each query returns the key and an integer:
+**Done,** and [measured carefully](20261224-strings-to-csv-results.md#strings) later. [How it works](20261223-sorting-results.md#strings) is in the note on sorting. The agent for this track measured this on a busy Graviton5 with 4 cores, best of 9 runs in ms, over 5M rows in a file. Each query returns the key and an integer:
 
 | Key | DuckDB | DataFusion | Ours |
 |---|---|---|---|
@@ -157,7 +157,7 @@ Other queries, best of 5, with 10M rows from ClickBench or 6M from TPC-H:
 - **The best groups by a string** looked slower than in DataFusion in one noisy run. They [aren't](20261224-strings-to-csv-results.md#strings).
 - **Queries without strings didn't get slower,** by 0.6% on average over 32 of them, which is less than the noise.
 - **Sharing the copies of equal strings** wasn't faster, and took 23% more CPU time for ClickBench's `Title`. But it halved the memory there, from 458 to 230 MB for 1M rows, so it's an option if memory matters.
-- **ClickBench: 31 of the 43 queries run now.** 8 need `COUNT(DISTINCT)`, and 4 the [functions](20261224-functions-plan.md) that are being built.
+- **ClickBench: 31 of the 43 queries ran after this.** 8 need `COUNT(DISTINCT)`, and 4 needed the [functions](20261224-functions-plan.md), which were built right after.
 
 Source: `cargo bench -p cli -- "sort, text"` for the first table, and a script that wasn't kept for the second
 
@@ -169,7 +169,7 @@ What was planned:
 
 ### 5. Floats
 
-**Done,** but careful measurements are still missing. In those of the agent for this track, on a busy Graviton5, all queries were 2.0 to 8.6x faster than the better of DuckDB and DataFusion over 10M rows in memory, and 1.6 to 4.2x from files.
+**Done,** and [measured carefully](20261224-strings-to-csv-results.md#floats) later. In those of the agent for this track, on a busy Graviton5, all queries were 2.0 to 8.6x faster than the better of DuckDB and DataFusion over 10M rows in memory, and 1.6 to 4.2x from files.
 
 What was planned:
 
@@ -194,4 +194,4 @@ What floats should do in detail, and why, is in the [note on semantics](20261223
 - Add queries over strings and floats to the benchmark that aren't from ClickBench: different lengths, numbers of different values, shares of rows that pass, and nulls.
 - A full benchmark on both machines, and then the notes.
 
-**Goals:** 30 ClickBench queries run (31 do), the prototype's two string queries are within 10% of it, and everything is faster than DuckDB and DataFusion.
+**Goals:** 30 ClickBench queries run (31 did), the prototype's two string queries are within 10% of it, and everything is faster than DuckDB and DataFusion.

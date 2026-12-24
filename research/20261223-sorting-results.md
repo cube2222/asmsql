@@ -54,7 +54,7 @@ If no row can be better than the bound, because all rows of the result have the 
 
 ### Strings
 
-Built on 2026-12-24, and only [measured roughly](20261224-strings-and-floats-plan.md#4-sorting-by-strings) so far.
+Built on 2026-12-24. How fast it is, is in the [latest results](20261224-strings-to-csv-results.md#strings).
 
 - **The first bytes fill up a word of the row,** as many as fit after the keys before them. The whole string, which takes two words, is at the end of the row.
 - **Rows with the same first bytes** are sorted by the next 7 bytes, starting where not all of their strings are the same anymore. So a long common start, as in URLs, is only looked at once. Up to 12 strings are compared directly instead.

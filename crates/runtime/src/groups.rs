@@ -7,6 +7,9 @@
 //! 2. Once all rows are read, each partition is merged by one thread. No other partition has groups
 //!    with the same keys. Groups that are still in the threads' tables are merged from there. If a
 //!    partition has too many groups for the cache, it's split into smaller ones first.
+//! 3. The groups of a merged partition are complete. They become rows of the result, or go into the next grouping
+//!    if the query has one, in the same thread and while they are still in the cache. That one then works in the
+//!    same way.
 //!
 //! Generated code does all of the work on rows and groups. This makes sure that it has the memory.
 //!
@@ -23,7 +26,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::GroupTexts,
 };
-use compiler::{FieldType, GroupState, Grouping, Layout};
+use compiler::{FieldType, GroupState, Grouped, Grouping, Layout, Output, Ways};
 use std::{ops::Range, ptr::null_mut};
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
@@ -95,34 +98,52 @@ impl Part {
 
 /// What all threads share.
 pub struct Groups<'a> {
-    query: &'a Grouping,
     options: &'a Options,
     memory: &'a QueryMemory,
-    aggregate: TableKernel<'a>,
-    aggregate_new: TableKernel<'a>,
-    partition_rows: TableKernel<'a>,
-    partition_groups: GroupKernel<'a>,
-    merge: GroupKernel<'a>,
-    output: GroupKernel<'a>,
+    scan: Vec<Ways<TableKernel<'a>>>,
+    stages: Vec<Vec<Shared<'a>>>,
+    rows: GroupKernel<'a>,
+    output: &'a Output,
 }
 
 impl<'a> Groups<'a> {
-    pub fn new(query: &'a Grouping, options: &'a Options, memory: &'a QueryMemory) -> Self {
+    pub fn new(query: &'a Grouped, options: &'a Options, memory: &'a QueryMemory) -> Self {
+        let shared = |grouping| Shared::new(grouping, options, memory);
         Groups {
-            query,
             options,
             memory,
-            aggregate: TableKernel::new(&query.aggregate),
-            aggregate_new: TableKernel::new(&query.aggregate_new),
-            partition_rows: TableKernel::new(&query.partition_rows),
-            partition_groups: GroupKernel::new(&query.partition_groups),
-            merge: GroupKernel::new(&query.merge),
-            output: GroupKernel::new(&query.rows),
+            scan: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
+            stages: query.stages.iter().map(|stage| stage.iter().map(shared).collect()).collect(),
+            rows: GroupKernel::new(&query.rows),
+            output: &query.output,
+        }
+    }
+}
+
+/// What all threads share for a single grouping.
+struct Shared<'a> {
+    grouping: &'a Grouping,
+    options: &'a Options,
+    memory: &'a QueryMemory,
+    partition_groups: GroupKernel<'a>,
+    merge: GroupKernel<'a>,
+    next: Vec<Ways<GroupKernel<'a>>>,
+}
+
+impl<'a> Shared<'a> {
+    fn new(grouping: &'a Grouping, options: &'a Options, memory: &'a QueryMemory) -> Self {
+        Shared {
+            grouping,
+            options,
+            memory,
+            partition_groups: GroupKernel::new(&grouping.partition_groups),
+            merge: GroupKernel::new(&grouping.merge),
+            next: grouping.next.iter().map(|ways| ways.each(GroupKernel::new)).collect(),
         }
     }
 
     fn layout(&self) -> &'a Layout {
-        &self.query.merge.layout
+        &self.grouping.merge.layout
     }
 
     /// Adds groups to a table, which must have room for them. Only those that belong to the part.
@@ -210,6 +231,17 @@ impl Table<'_> {
             mask: self.slots as u64 - 1,
             used: self.used as u64,
             ..NO_STATE
+        }
+    }
+
+    /// Adds the group without any rows, if there's only one.
+    fn add_empty_group(&mut self) {
+        if self.used == 0 {
+            let marker = &self.layout.fields[self.layout.marker];
+            assert_eq!(marker.ty, FieldType::Unsigned32);
+            // Without keys, its hash is 0.
+            unsafe { self.memory.as_mut_ptr().byte_add(marker.offset).cast::<u32>().write(1) };
+            self.used = 1;
         }
     }
 
@@ -367,10 +399,9 @@ impl Window {
     }
 }
 
-/// The first phase of a thread.
-pub struct Worker<'a> {
-    shared: &'a Groups<'a>,
-    batch: Batch<'a>,
+/// The first phase of a thread, for a single grouping.
+struct Collector<'a> {
+    shared: &'a Shared<'a>,
     table: Table<'a>,
     partitions: Option<Partitions<'a>>,
     /// How many of the next rows go straight to the partitions.
@@ -380,19 +411,52 @@ pub struct Worker<'a> {
     patience: usize,
     /// How many rows are in the table's groups.
     rows: usize,
-    /// For passing rows from one loop to the next.
-    hashes: Vec<u32>,
-    numbers: Vec<u32>,
     texts: GroupTexts<'a>,
 }
 
-impl<'a> Worker<'a> {
-    pub fn new(shared: &'a Groups<'a>, batch: Batch<'a>) -> Result<Self> {
+impl<'a> Collector<'a> {
+    fn new(shared: &'a Shared<'a>) -> Result<Self> {
         let table = shared.table(START_SLOTS)?;
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
-        let buffer = || vec![0; BATCH + 8];
         let texts = GroupTexts::new(shared.layout(), shared.memory);
-        Ok(Worker { shared, batch, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, hashes: buffer(), numbers: buffer(), texts })
+        Ok(Collector { shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, texts })
+    }
+
+    /// Adds at most this many rows. `run` does it with one of the kernels, and returns how many there were.
+    fn add<K>(&mut self, most: usize, ways: &Ways<K>, run: impl FnOnce(&K, &mut GroupState) -> Result<usize>) -> Result<()> {
+        while self.direct == 0 && !self.table.has_room(most) {
+            self.full()?;
+        }
+        let Collector { shared, table, .. } = self;
+        let direct = self.direct > 0;
+        let (kernel, mut state) = if direct {
+            let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
+            partitions.make_room(most, shared.layout().size, shared.memory)?;
+            (&ways.partition_rows, partitions.state())
+        } else {
+            // Once a table was full, a good part of the rows start a new group.
+            let kernel = if self.partitions.is_some() { &ways.aggregate_new } else { &ways.aggregate };
+            (kernel, table.state(Part::ALL))
+        };
+        self.texts.start(&mut state, self.partitions.is_some().then_some(PARTITION_BITS));
+        let rows = run(kernel, &mut state)?;
+        unsafe { self.texts.finish(&state)? };
+        if direct {
+            self.direct = self.direct.saturating_sub(rows);
+            self.window.rows += rows;
+            let partitions = self.partitions.as_mut().expect("rows were just added to them");
+            partitions.added(most, shared.layout().size);
+            if self.window.rows >= WINDOW && shared.options.groups.strategy == Strategy::Adaptive {
+                if self.window.is_uneven(partitions, shared.layout().size) {
+                    (self.direct, self.patience) = (0, PATIENCE);
+                }
+                self.window.start(partitions);
+            }
+        } else {
+            table.used = state.used as usize;
+            self.rows += rows;
+        }
+        Ok(())
     }
 
     /// Makes room in the table, or decides not to use it for a while.
@@ -401,7 +465,7 @@ impl<'a> Worker<'a> {
         if self.table.bytes() * 2 <= options.table_size {
             return self.shared.grow(&mut self.table, Part::ALL);
         }
-        let Worker { shared, table, .. } = self;
+        let Collector { shared, table, .. } = self;
         let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
         unsafe { shared.partition(table.pointer(0), table.slots, partitions)? };
         if options.strategy == Strategy::Adaptive && self.patience == 0 && table.used * 100 >= self.rows * FEW_SHARED {
@@ -415,71 +479,70 @@ impl<'a> Worker<'a> {
     }
 }
 
+/// The end of a scan for a query with groups.
+pub struct Worker<'a> {
+    shared: &'a Groups<'a>,
+    batch: Batch<'a>,
+    /// One for each grouping of the first stage.
+    collectors: Vec<Collector<'a>>,
+    /// For passing rows from one loop to the next.
+    hashes: Vec<u32>,
+    numbers: Vec<u32>,
+}
+
+impl<'a> Worker<'a> {
+    pub fn new(shared: &'a Groups<'a>, batch: Batch<'a>) -> Result<Self> {
+        let buffer = || vec![0; BATCH + 8];
+        Ok(Worker { shared, batch, collectors: collectors(&shared.stages[0])?, hashes: buffer(), numbers: buffer() })
+    }
+}
+
+fn collectors<'a>(stage: &'a [Shared<'a>]) -> Result<Vec<Collector<'a>>> {
+    stage.iter().map(Collector::new).collect()
+}
+
 impl Sink for Worker<'_> {
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
-        if left == 0 {
-            self.batch.end(0);
-            return Ok(());
-        }
-        let rows = left;
-        while self.direct == 0 && !self.table.has_room(rows) {
-            self.full()?;
-        }
-        let Worker { shared, table, .. } = self;
-        let direct = self.direct > 0;
-        let (kernel, mut state) = if direct {
-            let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
-            partitions.make_room(rows, shared.layout().size, shared.memory)?;
-            (&shared.partition_rows, partitions.state())
-        } else {
-            // Once a table was full, a good part of the rows start a new group.
-            let kernel = if self.partitions.is_some() { &shared.aggregate_new } else { &shared.aggregate };
-            (kernel, table.state(Part::ALL))
-        };
-        (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
-        self.texts.start(&mut state, self.partitions.is_some().then_some(PARTITION_BITS));
-        unsafe {
-            self.batch.run(columns, kernel, &raw mut state)?;
-            self.texts.finish(&state)?;
-        }
-        self.batch.end(state.buffered as usize);
-        if direct {
-            self.direct = self.direct.saturating_sub(state.buffered as usize);
-            self.window.rows += state.buffered as usize;
-            let partitions = self.partitions.as_mut().expect("rows were just added to them");
-            partitions.added(state.buffered as usize, shared.layout().size);
-            if self.window.rows >= WINDOW && shared.options.groups.strategy == Strategy::Adaptive {
-                if self.window.is_uneven(partitions, shared.layout().size) {
-                    (self.direct, self.patience) = (0, PATIENCE);
-                }
-                self.window.start(partitions);
+        let Worker { shared, batch, collectors, hashes, numbers } = self;
+        let left = unsafe { batch.start(columns, rows, &NO_STATE)? };
+        let mut needed = 0;
+        if left > 0 {
+            for (collector, ways) in collectors.iter_mut().zip(&shared.scan) {
+                collector.add(left, ways, |kernel, state| {
+                    (state.hashes, state.rows) = (hashes.as_mut_ptr(), numbers.as_mut_ptr());
+                    unsafe { batch.run(columns, kernel, &raw mut *state)? };
+                    // It's the same for all of them.
+                    needed = state.buffered as usize;
+                    Ok(needed)
+                })?;
             }
-        } else {
-            table.used = state.used as usize;
-            self.rows += state.buffered as usize;
         }
+        batch.end(needed);
         Ok(())
     }
 }
 
-/// The second phase of a thread.
+/// The second phase of a thread, for a single grouping.
 struct Merger<'a> {
-    shared: &'a Groups<'a>,
+    shared: &'a Shared<'a>,
     table: Table<'a>,
     /// About how many different groups there are in total, going by the last part. Hashes spread them
     /// evenly, while a single group can have most of the rows.
     groups: usize,
     /// For splitting a part. Kept for the next one, because new memory is expensive.
     split: Partitions<'a>,
-    writer: Writer<'a>,
     /// How many groups there were so far.
     all: usize,
 }
 
 impl<'a> Merger<'a> {
-    /// Merges a part, whose groups are in the chunks and in the threads' tables.
-    fn run(&mut self, part: Part, chunks: Vec<Chunk<'a>>, tables: &[Table]) -> Result<()> {
+    fn new(shared: &'a Shared<'a>) -> Result<Self> {
+        Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), all: 0 })
+    }
+
+    /// Merges a part, whose groups are in the chunks and in the threads' tables. `take` gets a table with the result, or
+    /// several ones after each other, which each have other groups.
+    fn run(&mut self, part: Part, chunks: Vec<Chunk<'a>>, tables: &[Table], take: &mut dyn FnMut(&Table) -> Result<()>) -> Result<()> {
         // The estimate can be wrong, so it may only turn out while merging that this is too much for the
         // cache.
         let limit = self.shared.options.groups.merge_size;
@@ -487,7 +550,7 @@ impl<'a> Merger<'a> {
         let can_split = part.bits < MAX_BITS && !chunks.is_empty();
         let tries = !can_split || table_size(self.expected(part, &chunks, tables)) <= limit;
         if tries && self.merge(part, &chunks, tables, if can_split { limit } else { usize::MAX })? {
-            return self.finish(part);
+            return self.finish(part, take);
         }
 
         let (shared, size) = (self.shared, self.table.layout.size);
@@ -503,7 +566,7 @@ impl<'a> Merger<'a> {
         for number in 0..1 << bits {
             let (part, chunks) = (part.split(bits, number), std::mem::take(&mut self.split.chunks[number]));
             self.merge(part, &chunks, tables, usize::MAX)?;
-            self.finish(part)?;
+            self.finish(part, take)?;
             self.split.chunks[number] = chunks;
         }
         self.split.clear();
@@ -556,25 +619,25 @@ impl<'a> Merger<'a> {
         Ok(())
     }
 
-    /// Turns the merged groups of a part into rows of the result.
-    fn finish(&mut self, part: Part) -> Result<()> {
+    /// Hands over the merged groups of a part.
+    fn finish(&mut self, part: Part, take: &mut dyn FnMut(&Table) -> Result<()>) -> Result<()> {
         self.groups = self.table.used << part.bits;
         self.all += self.table.used;
-        for start in (0..self.table.slots).step_by(BATCH) {
-            self.output(start, BATCH.min(self.table.slots - start))?;
-        }
-        Ok(())
+        take(&self.table)
     }
+}
 
-    fn output(&mut self, start: usize, slots: usize) -> Result<()> {
-        let mut state = self.writer.state(slots)?;
-        match unsafe { self.shared.output.run(self.table.pointer(start), slots, &mut state) } {
-            Ok(()) => self.writer.add(&state)?,
+impl Groups<'_> {
+    /// Turns complete groups into rows of the result.
+    fn output(&self, table: &Table, writer: &mut Writer, start: usize, slots: usize) -> Result<()> {
+        let mut state = writer.state(slots)?;
+        match unsafe { self.rows.run(table.pointer(start), slots, &mut state) } {
+            Ok(()) => writer.add(&state)?,
             // Which groups are next to each other is up to chance, so each one has to fail on its own.
             Err(Error::Compiler(compiler::Error::OutOfRange | compiler::Error::DivisionByZero)) if slots > 1 => {
-                (start..start + slots).try_for_each(|slot| self.output(slot, 1))?;
+                (start..start + slots).try_for_each(|slot| self.output(table, writer, slot, 1))?;
             }
-            Err(error @ Error::Compiler(compiler::Error::OutOfRange | compiler::Error::DivisionByZero)) => self.writer.leave_out(error)?,
+            Err(error @ Error::Compiler(compiler::Error::OutOfRange | compiler::Error::DivisionByZero)) => writer.leave_out(error)?,
             // A sum that doesn't fit is an error for every group.
             Err(error) => return Err(error),
         }
@@ -582,37 +645,89 @@ impl<'a> Merger<'a> {
     }
 }
 
-/// Merges what all threads have, and returns the result.
-pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<Rows> {
-    let mut tables = vec![];
-    let mut chunks: Vec<Vec<Chunk>> = (0..1 << PARTITION_BITS).map(|_| vec![]).collect();
-    let mut partitioned = false;
-    // They have to stay until the end.
-    let mut texts = vec![];
-    for worker in workers {
-        tables.push(worker.table);
-        texts.push(worker.texts);
-        if let Some(mut partitions) = worker.partitions {
-            partitioned = true;
-            chunks.iter_mut().zip(partitions.finish()).for_each(|(all, part)| all.append(part));
+/// Adds complete groups to the groupings of the next stage.
+fn pass_on(shared: &Shared, table: &Table, next: &mut [Collector]) -> Result<()> {
+    for start in (0..table.slots).step_by(BATCH) {
+        let slots = BATCH.min(table.slots - start);
+        // Hashes spread them evenly.
+        let rows = (table.used * slots).div_ceil(table.slots);
+        for (collector, ways) in next.iter_mut().zip(&shared.next) {
+            collector.add(slots, ways, |kernel, state| {
+                unsafe { kernel.run(table.pointer(start), slots, state)? };
+                Ok(rows)
+            })?;
         }
     }
-    // If everything is still in the tables, they can be split into any number of partitions.
-    let groups = tables.iter().map(|t| t.used).sum::<usize>();
-    let bits = if partitioned { PARTITION_BITS } else { (groups / SMALL_PARTITION + 1).ilog2().min(PARTITION_BITS as u32) as usize };
-    let (sender, ready) = crossbeam_channel::unbounded();
-    let mut parts: Vec<_> = chunks.into_iter().take(1 << bits).enumerate().map(|(number, chunks)| (Part { number, bits }, chunks)).collect();
+    Ok(())
+}
+
+/// Merges what all threads have for the groupings of a stage. `start` makes what a thread needs for the complete groups, and
+/// `take` gets these, together with the number of their grouping. Also returns how many groups there were.
+fn merge_all<'a, T: Send>(
+    stage: &'a [Shared<'a>],
+    threads: Vec<Vec<Collector<'a>>>,
+    stop: &Stop,
+    start: impl Fn() -> Result<T> + Sync,
+    take: impl Fn(&mut T, usize, &Table) -> Result<()> + Sync,
+) -> Result<(Vec<T>, usize)> {
+    let mut all_tables: Vec<Vec<Table>> = stage.iter().map(|_| vec![]).collect();
+    let mut all_chunks: Vec<Vec<Vec<Chunk>>> = stage.iter().map(|_| (0..1 << PARTITION_BITS).map(|_| vec![]).collect()).collect();
+    let mut partitioned = vec![false; stage.len()];
+    for (number, collector) in threads.into_iter().flat_map(|collectors| collectors.into_iter().enumerate()) {
+        all_tables[number].push(collector.table);
+        if let Some(mut partitions) = collector.partitions {
+            partitioned[number] = true;
+            all_chunks[number].iter_mut().zip(partitions.finish()).for_each(|(all, part)| all.append(part));
+        }
+    }
+    let mut parts = vec![];
+    for (number, chunks) in all_chunks.into_iter().enumerate() {
+        let tables = &mut all_tables[number];
+        if stage[number].grouping.is_total {
+            tables[0].add_empty_group();
+        }
+        // If everything is still in the tables, they can be split into any number of partitions.
+        let groups = tables.iter().map(|t| t.used).sum::<usize>();
+        let bits = if partitioned[number] { PARTITION_BITS } else { (groups / SMALL_PARTITION + 1).ilog2().min(PARTITION_BITS as u32) as usize };
+        parts.extend(chunks.into_iter().take(1 << bits).enumerate().map(|(part, chunks)| (number, Part { number: part, bits }, chunks)));
+    }
     // The largest ones first, so that all threads finish at about the same time.
-    parts.sort_by_key(|(_, chunks)| std::cmp::Reverse(chunks.iter().map(|chunk| chunk.used).sum::<usize>()));
+    parts.sort_by_key(|(_, _, chunks)| std::cmp::Reverse(chunks.iter().map(|chunk| chunk.used).sum::<usize>()));
+    let threads = stage[0].options.threads.min(parts.len());
+    let (sender, ready) = crossbeam_channel::unbounded();
     parts.into_iter().for_each(|part| sender.send(Ok(part)).expect("the queue is open"));
     drop(sender);
 
-    let stop = Stop::new(cancel);
-    let results = Results::of_groups(&shared.query.output, shared.memory, &stop);
-    let start = || Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), writer: Writer::new(&results), all: 0 });
-    let threads = shared.options.threads.min(1 << bits);
-    let mergers = run_workers(threads, ready, &stop, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
-    let all: usize = mergers.iter().map(|merger| merger.all).sum();
-    let rows = collect(&results, mergers.into_iter().map(|merger| merger.writer).collect(), shared.options, cancel)?;
-    rows.keep_texts(all, texts.into_iter().flat_map(GroupTexts::into_chunks).collect(), shared.memory)
+    let start = || Ok((stage.iter().map(Merger::new).collect::<Result<Vec<_>>>()?, start()?));
+    let results = run_workers(threads, ready, stop, start, |(mergers, target), (number, part, chunks)| {
+        mergers[number].run(part, chunks, &all_tables[number], &mut |table| take(target, number, table))
+    })?;
+    let count = results.iter().flat_map(|(mergers, _)| mergers).map(|merger| merger.all).sum();
+    Ok((results.into_iter().map(|(_, target)| target).collect(), count))
+}
+
+/// Merges what all threads have, and returns the result.
+pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<Rows> {
+    let mut threads: Vec<Vec<Collector>> = workers.into_iter().map(|worker| worker.collectors).collect();
+    // They have to stay until the end, because later groups still have their addresses.
+    let mut texts = vec![];
+    let mut stages = shared.stages.iter().peekable();
+    loop {
+        let stage = stages.next().expect("the last one returns");
+        for collector in threads.iter_mut().flatten() {
+            texts.push(std::mem::replace(&mut collector.texts, GroupTexts::new(&Layout::default(), shared.memory)));
+        }
+        let stop = Stop::new(cancel);
+        if let Some(next) = stages.peek() {
+            threads = merge_all(stage, threads, &stop, || collectors(next), |collectors, number, table| pass_on(&stage[number], table, collectors))?.0;
+            continue;
+        }
+        let results = Results::of_groups(shared.output, shared.memory, &stop);
+        let take = |writer: &mut Writer, _, table: &Table| {
+            (0..table.slots).step_by(BATCH).try_for_each(|start| shared.output(table, writer, start, BATCH.min(table.slots - start)))
+        };
+        let (writers, all) = merge_all(stage, threads, &stop, || Ok(Writer::new(&results)), take)?;
+        let rows = collect(&results, writers, shared.options, cancel)?;
+        return rows.keep_texts(all, texts.into_iter().flat_map(GroupTexts::into_chunks).collect(), shared.memory);
+    }
 }

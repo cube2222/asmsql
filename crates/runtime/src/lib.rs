@@ -276,9 +276,9 @@ impl Engine {
                 let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernels, &memory, Batch::new(&filters, &pipelines.columns))))?;
                 totals::finish(totals, workers)
             }
-            Kind::Groups(grouping) => {
-                let filters = Filters::new(pipelines, [&grouping.aggregate, &grouping.partition_rows], filtering);
-                let shared = groups::Groups::new(grouping, &self.options, &memory);
+            Kind::Groups(grouped) => {
+                let filters = Filters::new(pipelines, grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]), filtering);
+                let shared = groups::Groups::new(grouped, &self.options, &memory);
                 let workers = self.scan(table, pipelines, &stop, || groups::Worker::new(&shared, Batch::new(&filters, &pipelines.columns)))?;
                 groups::finish(&shared, workers, cancel)
             }

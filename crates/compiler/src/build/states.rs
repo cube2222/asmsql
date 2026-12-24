@@ -1,8 +1,8 @@
 //! What is kept for each group while going through its rows.
 
-use super::{Query, Table};
+use super::{Query, facts::Facts};
 use crate::{Aggregate, Arithmetic, Bounds, Error, Exact, Expr, ExprKind, Field, FieldType, Layout, Merge, Result, Type};
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 /// Something that is kept for each group. Most of these are a single number.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,31 +78,31 @@ pub struct Stored {
 }
 
 impl Stored {
-    /// For queries without keys. All rows are in one group, whose fields all have 64 bits, and which can
-    /// be empty.
-    pub fn total(query: &Query, table: &Table) -> Stored {
-        let mut states = states(query, table);
-        // This tells the runtime how many rows pass. Most queries need it anyway.
-        if !table.filter.is_empty() && !states.contains(&State::Rows) {
+    /// For queries without keys, if the runtime adds up the numbers of each thread. All rows are in one group, whose fields all
+    /// have 64 bits, and which can be empty. `counts_rows` is for the runtime to know how many rows pass the filter. Most
+    /// queries need that anyway.
+    pub fn total(query: &Query, facts: &Facts, counts_rows: bool) -> Stored {
+        let mut states = states(query, facts);
+        if counts_rows && !states.contains(&State::Rows) {
             states.push(State::Rows);
         }
         let mut types = vec![(FieldType::Int64, Merge::Same)];
-        let states = keep(states, table, &mut types);
+        let states = keep(states, facts, &mut types);
         let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
         let (size, texts) = (fields.len() * 8, texts(&[], &states));
         Stored { layout: Layout { fields, keys: 1, texts, marker: 0, size }, hash: None, tag: Some(0), keys: vec![], derived: vec![], states }
     }
 
-    /// For queries with keys. Uses as little memory as the table's statistics allow.
-    pub fn grouped(query: &Query, table: &Table) -> Result<Stored> {
-        let states = states(query, table);
-        if !has_few_rows(table) && states.iter().any(|state| matches!(state, State::Halves(_))) {
+    /// For groups in hash tables. Uses as little memory as the statistics allow. `has_rows` says whether every group has rows
+    /// from the start, if these are counted, so that the count is never 0.
+    pub fn grouped(keys: &[Expr], states: Vec<State>, facts: &Facts, has_rows: bool) -> Result<Stored> {
+        if !has_few_rows(facts) && states.iter().any(|state| matches!(state, State::Halves(_))) {
             return Err(Error::Unsupported("grouping more than 2^32 rows, if a sum might not fit in 64 bits".into()));
         }
-        let ordered: Vec<Expr> = query.keys.iter().map(|key| key.clone().ordered()).collect();
-        let (keys, derived) = derive(&ordered);
-        let derived = derived.into_iter().zip(query.keys).map(|(key, of)| if of.ty.is_float() { key.from_float_order(of.ty) } else { key }).collect();
-        let nullable = keys.iter().filter(|key| table.bounds(key).nullable).count();
+        let ordered: Vec<Expr> = keys.iter().map(|key| key.clone().ordered()).collect();
+        let (stored, derived) = derive(&ordered);
+        let derived = derived.into_iter().zip(keys).map(|(key, of)| if of.ty.is_float() { key.from_float_order(of.ty) } else { key }).collect();
+        let nullable = stored.iter().filter(|key| facts.bounds(key).nullable).count();
         if nullable > 31 {
             return Err(Error::Unsupported("grouping by more than 31 columns that can be null".into()));
         }
@@ -111,17 +111,17 @@ impl Stored {
             types.push((FieldType::Unsigned32, Merge::Same));
             types.len() - 1
         });
-        let hash = add(keys.iter().any(|key| key.ty == Type::Text));
-        let tag = add(nullable > 0 || !states.contains(&State::Rows));
+        let hash = add(stored.iter().any(|key| key.ty == Type::Text));
+        let tag = add(nullable > 0 || !has_rows || !states.contains(&State::Rows));
         let mut add = |expr: Expr| {
             let field = types.len();
-            let ty = if expr.ty == Type::Text { &[FieldType::Int64; 2][..] } else { &[FieldType::from(table.stored(&expr))] };
+            let ty = if expr.ty == Type::Text { &[FieldType::Int64; 2][..] } else { &[FieldType::from(facts.stored(&expr))] };
             types.extend(ty.iter().map(|ty| (*ty, Merge::Same)));
             Key { expr, field }
         };
-        let keys: Vec<Key> = keys.into_iter().map(&mut add).collect();
+        let keys: Vec<Key> = stored.into_iter().map(&mut add).collect();
         let first = types.len();
-        let states = keep(states, table, &mut types);
+        let states = keep(states, facts, &mut types);
         let marker = tag.unwrap_or_else(|| states.iter().find(|kept| kept.state == State::Rows).unwrap().fields.start);
         if types.len() > MAX_FIELDS {
             return Err(Error::Unsupported(format!("groups with more than {MAX_FIELDS} numbers")));
@@ -138,10 +138,10 @@ impl Stored {
 }
 
 /// Adds the fields of all states after the ones that are there already.
-fn keep(states: Vec<State>, table: &Table, types: &mut Vec<(FieldType, Merge)>) -> Vec<Kept> {
+fn keep(states: Vec<State>, facts: &Facts, types: &mut Vec<(FieldType, Merge)>) -> Vec<Kept> {
     let add = |state: State| {
         let start = types.len();
-        types.extend(state.fields(table));
+        types.extend(state.fields(facts));
         Kept { state, fields: start..types.len() }
     };
     states.into_iter().map(add).collect()
@@ -155,8 +155,8 @@ fn texts(keys: &[Key], states: &[Kept]) -> Vec<usize> {
 }
 
 /// Whether 32 bits are enough to count them.
-fn has_few_rows(table: &Table) -> bool {
-    table.schema.most_rows <= u32::MAX as usize
+fn has_few_rows(facts: &Facts) -> bool {
+    facts.most_rows <= u32::MAX as usize
 }
 
 /// All numbers of a group have to fit into a stack frame, and loads and stores have to reach them.
@@ -176,13 +176,22 @@ fn place(types: Vec<(FieldType, Merge)>) -> (Vec<Field>, usize) {
     (fields, end.next_multiple_of(largest))
 }
 
-/// Leaves out keys that can be calculated from the others, such as `a + 1` if there's also `a`. Returns the
-/// ones that are left, and how to get all of them from these.
+/// Leaves out keys that are there twice, or that can be calculated from the others, such as `a + 1` if there's also `a`.
+/// Returns the ones that are left, and how to get all of them from these.
 fn derive(keys: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
-    let mut left = keys.to_vec();
+    // Not functions of text, because some of these can only be calculated while reading a column.
+    let from = |key: &Expr, others: &[Expr]| {
+        key.in_terms_of(others).filter(|expr| expr.find(|part| matches!(part.kind, ExprKind::OfText { .. })).is_empty())
+    };
+    let mut left: Vec<Expr> = vec![];
     for key in keys {
-        let others: Vec<Expr> = left.iter().filter(|other| *other != key).cloned().collect();
-        if !others.is_empty() && from(key, &others).is_some() {
+        if !left.contains(key) {
+            left.push(key.clone());
+        }
+    }
+    for key in left.clone() {
+        let others: Vec<Expr> = left.iter().filter(|other| **other != key).cloned().collect();
+        if !others.is_empty() && from(&key, &others).is_some() {
             left = others;
         }
     }
@@ -190,57 +199,53 @@ fn derive(keys: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
     (left, derived)
 }
 
-/// The expression with other ones as its input, if it doesn't need anything else. Functions of text are only calculated
-/// while reading a column.
-fn from(expr: &Expr, others: &[Expr]) -> Option<Expr> {
-    if let Some(number) = others.iter().position(|other| other == expr) {
-        return Some(Expr::column(number, expr.ty));
-    }
-    if let ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Rest(_) = expr.kind {
-        return None;
-    }
-    let parts: Option<Vec<Expr>> = expr.parts().into_iter().map(|part| from(part, others)).collect();
-    let mut parts = parts?.into_iter();
-    Some(expr.map_parts(|_| parts.next().unwrap()))
-}
-
 impl State {
     /// How its numbers are stored, and what happens to them when two parts of a group are merged.
-    fn fields(&self, table: &Table) -> Vec<(FieldType, Merge)> {
+    fn fields(&self, facts: &Facts) -> Vec<(FieldType, Merge)> {
         let unsigned = |is_small| if is_small { FieldType::Unsigned32 } else { FieldType::Int64 };
         match self {
-            State::Rows | State::Values(_) => vec![(unsigned(has_few_rows(table)), Merge::Add)],
+            State::Rows | State::Values(_) => vec![(unsigned(has_few_rows(facts)), Merge::Add)],
             State::Sum(_) => vec![(FieldType::Int64, Merge::Add)],
             State::FloatSum(_) => vec![(FieldType::Int64, Merge::AddFloats)],
             State::Halves(_) => vec![(FieldType::Int64, Merge::Add); 2],
             State::Extreme { value, largest } => {
-                let is_small = Extreme::new(table.bounds(value), *largest).distance <= u32::MAX as u64;
+                let is_small = Extreme::new(facts.bounds(value), *largest).distance <= u32::MAX as u64;
                 vec![(unsigned(is_small), Merge::Max)]
             }
             State::ExtremeText { largest, .. } => [Merge::Text { largest: *largest }, Merge::Rest, Merge::Rest].map(|merge| (FieldType::Int64, merge)).to_vec(),
         }
     }
 
+    /// The columns that it's about.
+    pub fn columns(&self) -> BTreeSet<usize> {
+        match self {
+            State::Rows => BTreeSet::new(),
+            State::Values(exprs) => exprs.iter().flat_map(Expr::column_numbers).collect(),
+            State::Sum(value) | State::FloatSum(value) | State::Halves(value) => value.column_numbers(),
+            State::Extreme { value, .. } | State::ExtremeText { value, .. } => value.column_numbers(),
+        }
+    }
+
     /// The number of rows where the expression isn't null.
-    pub fn count(expr: &Expr, table: &Table) -> State {
-        if !table.bounds(expr).nullable {
+    pub fn count(expr: &Expr, facts: &Facts) -> State {
+        if !facts.bounds(expr).nullable {
             return State::Rows;
         }
         if !expr.is_strict() {
             return State::Values(vec![expr.clone()]);
         }
         // Several expressions over the same columns can share it, and it can't fail.
-        let mut nullable: Vec<Expr> = expr.columns().into_iter().filter(|column| table.bounds(column).nullable).cloned().collect();
+        let mut nullable: Vec<Expr> = expr.columns().into_iter().filter(|column| facts.bounds(column).nullable).cloned().collect();
         nullable.sort_by_key(Expr::column_numbers);
         State::Values(nullable)
     }
 }
 
 /// The numbers that a query needs for its aggregates.
-fn states(query: &Query, table: &Table) -> Vec<State> {
+pub fn states(query: &Query, facts: &Facts) -> Vec<State> {
     let mut states = vec![];
-    for aggregate in query.aggregates {
-        for state in aggregate_states(query, table, aggregate) {
+    for aggregate in &query.aggregates {
+        for state in aggregate_states(query, facts, aggregate) {
             if !states.contains(&state) {
                 states.push(state);
             }
@@ -249,22 +254,22 @@ fn states(query: &Query, table: &Table) -> Vec<State> {
     states
 }
 
-fn aggregate_states(query: &Query, table: &Table, aggregate: &Aggregate) -> Vec<State> {
+fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<State> {
     match aggregate {
         Aggregate::CountRows => vec![State::Rows],
-        Aggregate::Count(expr) => vec![State::count(expr, table)],
+        Aggregate::Count(expr) => vec![State::count(expr, facts)],
         Aggregate::Sum(expr) | Aggregate::Average(expr) if expr.ty.is_float() => {
-            let needs_count = matches!(aggregate, Aggregate::Average(_)) || query.can_be_empty(expr, table);
-            let count = needs_count.then(|| State::count(expr, table));
+            let needs_count = matches!(aggregate, Aggregate::Average(_)) || query.can_be_empty(expr, facts);
+            let count = needs_count.then(|| State::count(expr, facts));
             count.into_iter().chain([State::FloatSum(expr.clone())]).collect()
         }
         Aggregate::Sum(expr) | Aggregate::Average(expr) => {
-            let sum = Sum::of(expr, table);
+            let sum = Sum::of(expr, facts);
             let is_average = matches!(aggregate, Aggregate::Average(_));
-            let needs_count = is_average || sum.offset != 0 || query.can_be_empty(expr, table);
+            let needs_count = is_average || sum.offset != 0 || query.can_be_empty(expr, facts);
             let mut states = vec![];
-            states.extend(needs_count.then(|| State::count(expr, table)));
-            states.extend(sum.state(table));
+            states.extend(needs_count.then(|| State::count(expr, facts)));
+            states.extend(sum.state(facts));
             states
         }
         Aggregate::Min(value) | Aggregate::Max(value) if value.ty == Type::Text => {
@@ -272,23 +277,24 @@ fn aggregate_states(query: &Query, table: &Table, aggregate: &Aggregate) -> Vec<
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {
             let (value, largest) = (&value.clone().ordered(), matches!(aggregate, Aggregate::Max(_)));
-            let needs_count = query.can_be_empty(value, table) && !Extreme::new(table.bounds(value), largest).is_beyond;
+            let needs_count = query.can_be_empty(value, facts) && !Extreme::new(facts.bounds(value), largest).is_beyond;
             let mut states = vec![];
-            states.extend(needs_count.then(|| State::count(value, table)));
+            states.extend(needs_count.then(|| State::count(value, facts)));
             states.push(State::Extreme { value: value.clone(), largest });
             states
         }
+        Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
     }
 }
 
 impl Sum {
-    pub fn of(expr: &Expr, table: &Table) -> Sum {
-        if !table.can_fail(expr) && let Some(sum) = Sum::linear(expr).filter(|sum| sum.fits(table)) {
+    pub fn of(expr: &Expr, facts: &Facts) -> Sum {
+        if !facts.can_fail(expr) && let Some(sum) = Sum::linear(expr).filter(|sum| sum.fits(facts)) {
             return sum;
         }
         // Adding constants at the end is exact, so this can't fail anymore. With more rows, the product of the
         // count and the offset may not fit.
-        let (value, offset) = if table.schema.most_rows < 1 << 31 { without_offset(expr) } else { (expr, 0) };
+        let (value, offset) = if facts.most_rows < 1 << 31 { without_offset(expr) } else { (expr, 0) };
         match offset.try_into() {
             Ok(offset) => Sum { value: value.clone(), factor: 1, offset },
             Err(_) => Sum { value: expr.clone(), factor: 1, offset: 0 },
@@ -320,24 +326,24 @@ impl Sum {
 
     /// All values that the result can have, also for only some of the rows. Unlike the expression itself, it can be
     /// beyond what the type's limits allow for each row, because the offset is only added at the end.
-    pub fn bounds(&self, table: &Table) -> Exact {
-        let Bounds { min, max, .. } = table.bounds(&self.value);
-        let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset as i128) * table.schema.most_rows as i128);
+    pub fn bounds(&self, facts: &Facts) -> Exact {
+        let Bounds { min, max, .. } = facts.bounds(&self.value);
+        let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset as i128) * facts.most_rows as i128);
         Exact { min: ends[0].min(ends[1]).min(0), max: ends[0].max(ends[1]).max(0) }
     }
 
     /// Whether 64 bits are enough for all sums and products, which the statistics have to prove.
-    pub fn fits(&self, table: &Table) -> bool {
-        let rows = Bounds::new(0, table.schema.most_rows as i64);
+    pub fn fits(&self, facts: &Facts) -> bool {
+        let rows = Bounds::new(0, facts.most_rows as i64);
         let times = |a: Bounds, b: Bounds| Some(Arithmetic::Multiply.range(a, b)).filter(|exact| exact.fits(Bounds::ANY)).map(|exact| exact.within(Bounds::ANY));
-        let sum = times(table.bounds(&self.value), rows).and_then(|sum| times(sum, Bounds::constant(self.factor)));
+        let sum = times(facts.bounds(&self.value), rows).and_then(|sum| times(sum, Bounds::constant(self.factor)));
         let offsets = times(rows, Bounds::constant(self.offset));
         sum.zip(offsets).is_some_and(|(sum, offsets)| Arithmetic::Add.range(sum, offsets).fits(Bounds::ANY))
     }
 
     /// The state with the sum of `value`, if it's needed.
-    pub fn state(&self, table: &Table) -> Option<State> {
-        let fits = table.sum_bounds(&self.value).fits(Bounds::ANY);
+    pub fn state(&self, facts: &Facts) -> Option<State> {
+        let fits = facts.sum_bounds(&self.value).fits(Bounds::ANY);
         (self.factor != 0).then(|| if fits { State::Sum(self.value.clone()) } else { State::Halves(self.value.clone()) })
     }
 }
@@ -353,15 +359,4 @@ fn without_offset(expr: &Expr) -> (&Expr, i128) {
     };
     let (value, offset) = without_offset(inner);
     (value, offset + constant)
-}
-
-impl Table<'_> {
-    pub fn count_bounds(&self) -> Bounds {
-        Bounds::new(0, self.schema.most_rows as i64)
-    }
-
-    /// All values that the sum of an expression can have, also of only some of the rows.
-    pub fn sum_bounds(&self, expr: &Expr) -> Exact {
-        Arithmetic::Multiply.range(self.bounds(expr), self.count_bounds())
-    }
 }

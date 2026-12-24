@@ -17,6 +17,16 @@
 //!       └─────────────────────→ partitions ────────────┘
 //! ```
 //!
+//! Some queries group the groups again. For example, `COUNT(DISTINCT x)` first groups by the keys and `x`, and then only by
+//! the keys. So once a partition of the first grouping is merged, its groups go into the second one like rows of a table:
+//!
+//! ```text
+//!                                aggregate
+//! table of a partition ─────────────────────────────────→ a thread's table of the next grouping
+//!                      └────────────────────────────────→ its partitions
+//!                              partition_rows
+//! ```
+//!
 //! Plain queries only have the last one, straight from the batches of the table. If the result is sorted,
 //! that pipeline makes rows to sort instead, and another one turns them into rows of the result.
 //!
@@ -60,7 +70,18 @@ pub struct Pipelines {
 pub enum Kind {
     Rows(Box<Select>),
     Totals(Box<Totals>),
-    Groups(Box<Grouping>),
+    Groups(Box<Grouped>),
+}
+
+impl<P> Ways<P> {
+    /// Something for each of them.
+    pub fn each<'a, T>(&'a self, make: impl Fn(&'a P) -> T) -> Ways<T> {
+        Ways { aggregate: make(&self.aggregate), aggregate_new: make(&self.aggregate_new), partition_rows: make(&self.partition_rows) }
+    }
+
+    fn named(&self) -> [(&'static str, &P); 3] {
+        [("aggregate", &self.aggregate), ("aggregate, new", &self.aggregate_new), ("partition rows", &self.partition_rows)]
+    }
 }
 
 impl Kind {
@@ -68,7 +89,19 @@ impl Kind {
         match self {
             Kind::Rows(select) => &select.output,
             Kind::Totals(totals) => &totals.output,
-            Kind::Groups(grouping) => &grouping.output,
+            Kind::Groups(grouped) => &grouped.output,
+        }
+    }
+
+    /// The pipelines that calculate something from complete groups.
+    pub fn over_groups(&self) -> Vec<&Pipeline> {
+        match self {
+            Kind::Rows(_) => vec![],
+            Kind::Totals(totals) => vec![&totals.rows],
+            Kind::Groups(grouped) => {
+                let next = grouped.stages.iter().flatten().flat_map(|grouping| &grouping.next);
+                next.flat_map(Ways::named).map(|(_, pipeline)| pipeline).chain([&grouped.rows]).collect()
+            }
         }
     }
 }
@@ -112,21 +145,40 @@ pub struct Totals {
 
 /// A query with groups.
 #[derive(Debug)]
+pub struct Grouped {
+    /// From batches of the table to each grouping of the first stage.
+    pub scan: Vec<Ways<OverTable>>,
+    /// Each stage gets its rows from the one before. Its groupings all get the same rows, and those of a single stage can work
+    /// at the same time. The last one only has one.
+    pub stages: Vec<Vec<Grouping>>,
+    /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
+    pub rows: Pipeline,
+    pub output: Output,
+}
+
+/// Puts together the parts of each group that all threads have.
+#[derive(Debug)]
 pub struct Grouping {
-    /// To a hash table.
-    pub aggregate: OverTable,
-    /// The same, but faster if many rows start a new group.
-    pub aggregate_new: OverTable,
-    /// Straight to partitions, as one group per row.
-    pub partition_rows: OverTable,
     /// From a hash table or a partition to other partitions.
     pub partition_groups: Pipeline,
     /// From hash tables and partitions to another hash table. Only takes the groups of a single
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
-    /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
-    pub rows: Pipeline,
-    pub output: Output,
+    /// From groups that are complete to each grouping of the next stage.
+    pub next: Vec<Ways<Pipeline>>,
+    /// Whether there's always a group, also without any rows, because there are no keys.
+    pub is_total: bool,
+}
+
+/// How rows are added to a grouping.
+#[derive(Debug)]
+pub struct Ways<P> {
+    /// To a hash table.
+    pub aggregate: P,
+    /// The same, but faster if many rows start a new group.
+    pub aggregate_new: P,
+    /// Straight to partitions, as one group per row.
+    pub partition_rows: P,
 }
 
 /// What the result looks like.
@@ -263,6 +315,8 @@ pub struct Pipeline {
     pub columns: Vec<PipelineColumn>,
     /// How groups are stored. Empty if there are none.
     pub layout: Layout,
+    /// The same for those that it makes, if they are other ones than those in its input.
+    pub next: Option<Layout>,
     pub loops: Vec<Loop>,
 }
 
@@ -579,6 +633,11 @@ impl Packed {
 }
 
 impl Pipeline {
+    /// How the groups that it makes are stored.
+    pub fn made(&self) -> &Layout {
+        self.next.as_ref().unwrap_or(&self.layout)
+    }
+
     /// Whether it can end with an error, which depends on the data.
     pub fn can_fail(&self) -> bool {
         self.loops.iter().flat_map(|l| &l.steps).any(|step| step.can_fail())
@@ -705,11 +764,13 @@ impl fmt::Display for Pipelines {
                 let texts = t.texts.iter().map(|a| ("aggregate text", a));
                 (t.aggregates.iter().map(|a| ("aggregate", a)).chain(texts).collect(), vec![("rows", &t.rows)], &t.output)
             }
-            Kind::Groups(g) => (
-                vec![("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition rows", &g.partition_rows)],
-                vec![("partition groups", &g.partition_groups), ("merge", &g.merge), ("rows", &g.rows)],
-                &g.output,
-            ),
+            Kind::Groups(g) => {
+                let groupings = g.stages.iter().flatten().flat_map(|grouping| {
+                    let own = [("partition groups", &grouping.partition_groups), ("merge", &grouping.merge)];
+                    own.into_iter().chain(grouping.next.iter().flat_map(Ways::named))
+                });
+                (g.scan.iter().flat_map(Ways::named).collect(), groupings.chain([("rows", &g.rows)]).collect(), &g.output)
+            }
         };
         self.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;
         for (name, OverTable { all, left }) in over_table {

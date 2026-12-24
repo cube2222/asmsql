@@ -30,8 +30,8 @@ pub use generate::{
 pub use interpret::{Results, Rows};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyText, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
-    PipelineColumn, Pipelines, Select, Step, Totals, Value,
+    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouped, Grouping, Input, KeyText, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
+    PipelineColumn, Pipelines, Select, Step, Totals, Value, Ways,
 };
 pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,

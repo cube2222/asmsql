@@ -1,6 +1,6 @@
 //! Pipelines for queries without groups.
 
-use super::{Ending, Query, Table, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
+use super::{Ending, Query, Table, groups::text_and_present, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
 use crate::{Input, Layout, OverTable, Step, Totals};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
@@ -9,7 +9,8 @@ use crate::{Input, Layout, OverTable, Step, Totals};
 const PER_LOOP: usize = 16;
 
 pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
-    let stored = Stored::total(query, table);
+    let facts = table.facts();
+    let stored = Stored::total(query, &facts, !table.filter.is_empty());
     let (mut loops, mut room): (Vec<Vec<&Kept>>, usize) = (vec![], 0);
     let (texts, numbers): (Vec<&Kept>, Vec<&Kept>) = stored.states.iter().partition(|kept| matches!(kept.state, State::ExtremeText { .. }));
     for kept in numbers {
@@ -24,7 +25,7 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let texts = (!texts.is_empty()).then(|| extreme_texts(table, &stored.layout, &texts));
     let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);
     let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
-    let (rows, output) = output::of_groups(query, ending, table, &stored);
+    let (rows, output) = output::of_groups(query, ending, &facts, &stored);
     Totals { aggregates, texts, passed, halves, rows, output }
 }
 
@@ -42,7 +43,8 @@ fn extreme_texts(table: &mut Table, layout: &Layout, states: &[&Kept]) -> OverTa
         steps.push(Step::OnlyGroup);
         for Kept { state, fields } in states {
             let State::ExtremeText { value, largest } = state else { unreachable!("the others are numbers") };
-            let value = table.text_and_present(&mut steps, value);
+            let text = [value.clone(), value.clone().rest()].map(|number| table.expression(&mut steps, &number));
+            let value = text_and_present(&mut steps, text, table.bounds(value).nullable);
             steps.push(Step::RaiseText { field: fields.start, value, largest: *largest });
         }
         loops.push(steps.build(Input::Buffer { filtered }));

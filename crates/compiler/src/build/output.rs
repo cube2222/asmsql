@@ -1,7 +1,7 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, states::{Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
+use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, states::{Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
 use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, ExprKind, Input, Layout, Order, Output, OutputColumn, Pipeline, Select, Step, Type, Value};
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
@@ -46,13 +46,13 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
 }
 
 /// For queries about groups, once they are complete.
-pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored) -> (Pipeline, Output) {
+pub fn of_groups(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored) -> (Pipeline, Output) {
     let mut steps = Steps::default();
-    let mut groups = Groups::new(&mut steps, query, table, stored);
-    let bounds = |number: usize| bounds(query, table, number);
+    let mut groups = Groups::new(&mut steps, query, facts, stored);
+    let bounds = |number: usize| bounds(query, facts, number);
     // A single row doesn't have to be sorted.
-    let having_can_fail = query.having.is_some_and(|having| having.can_fail(&bounds));
-    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, table.schema.estimated_rows, having_can_fail, &bounds) };
+    let having_can_fail = query.having.as_ref().is_some_and(|having| having.can_fail(&bounds));
+    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, facts.estimated_rows, having_can_fail, &bounds) };
     // Before filtering, because a sum that doesn't fit is an error for every group. If nothing is filtered, most
     // aggregates can wait until they're needed, so that not all of them need a register at the same time.
     let is_filtered = query.having.is_some() || packing.as_ref().is_some_and(|packing| packing.keeps_best);
@@ -62,11 +62,7 @@ pub fn of_groups(query: &Query, ending: &Ending, table: &Table, stored: &Stored)
             groups.column(&mut steps, number);
         }
     }
-    if let Some(having) = query.having {
-        for predicate in conjuncts(having, &bounds).concat() {
-            steps.keep(&predicate, &mut |steps, input| groups.input(steps, input));
-        }
-    }
+    groups.filter(&mut steps);
     let output = finish(&mut steps, ending, packing.as_ref(), false, &mut |steps, input| groups.input(steps, input), &bounds);
     let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
     let output = Output { can_fail: rows.can_fail(), ..output };
@@ -120,24 +116,31 @@ fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn
 
 /// What's known about a key or an aggregate, which are numbered in this order. As for the columns of a table, that's about
 /// the order of floats.
-fn bounds(query: &Query, table: &Table, number: usize) -> Bounds {
+fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
     let Some(aggregate) = number.checked_sub(query.keys.len()).map(|number| &query.aggregates[number]) else {
-        return table.bounds(&query.keys[number].clone().ordered());
+        return facts.bounds(&query.keys[number].clone().ordered());
     };
-    let of = |expr: &Expr, bounds: Bounds| Bounds { nullable: query.can_be_empty(expr, table), ..bounds };
+    let of = |expr: &Expr, bounds: Bounds| Bounds { nullable: query.can_be_empty(expr, facts), ..bounds };
     match aggregate {
-        Aggregate::CountRows | Aggregate::Count(_) => table.count_bounds(),
+        Aggregate::CountRows | Aggregate::Count(_) => facts.count_bounds(),
         Aggregate::Sum(expr) if expr.ty.is_float() => of(expr, Bounds::ANY),
-        Aggregate::Sum(expr) => of(expr, Sum::of(expr, table).bounds(table).within(Bounds::ANY)),
+        Aggregate::Sum(expr) => of(expr, Sum::of(expr, facts).bounds(facts).within(Bounds::ANY)),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
-        Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, table.bounds(&expr.clone().ordered())),
+        Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, facts.bounds(&expr.clone().ordered())),
+        Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
 
+/// The same for all of them, as the input of another grouping.
+pub fn facts(query: &Query, facts: &Facts) -> Facts {
+    let bounds = (0..query.keys.len() + query.aggregates.len()).map(|number| bounds(query, facts, number)).collect();
+    Facts { bounds, ..*facts }
+}
+
 /// The keys and aggregates of a group. Each one is only calculated when it's needed, and then kept.
-struct Groups<'a> {
-    query: &'a Query<'a>,
-    table: &'a Table<'a>,
+pub struct Groups<'a> {
+    query: &'a Query,
+    facts: &'a Facts,
     stored: &'a Stored,
     /// If they are text, these are both of its numbers.
     keys: Vec<[Value; 2]>,
@@ -145,8 +148,33 @@ struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    fn new(steps: &mut Steps, query: &'a Query, table: &'a Table, stored: &'a Stored) -> Self {
-        Groups { query, table, stored, keys: keys(steps, table, stored), aggregates: vec![None; query.aggregates.len()] }
+    fn new(steps: &mut Steps, query: &'a Query, facts: &'a Facts, stored: &'a Stored) -> Self {
+        Groups { query, facts, stored, keys: keys(steps, facts, stored), aggregates: vec![None; query.aggregates.len()] }
+    }
+
+    /// Only those that pass the filter. All of their aggregates are calculated, because a sum that doesn't fit is an error for
+    /// every group.
+    pub fn passing(steps: &mut Steps, query: &'a Query, facts: &'a Facts, stored: &'a Stored) -> Self {
+        let mut groups = Groups::new(steps, query, facts, stored);
+        (0..query.keys.len() + query.aggregates.len()).for_each(|number| {
+            groups.column(steps, number);
+        });
+        groups.filter(steps);
+        groups
+    }
+
+    fn filter(&mut self, steps: &mut Steps) {
+        let Some(having) = &self.query.having else { return };
+        let (query, facts) = (self.query, self.facts);
+        for predicate in conjuncts(having, &|number| bounds(query, facts, number)).concat() {
+            steps.keep(&predicate, &mut |steps, input| self.input(steps, input));
+        }
+    }
+
+    /// An expression over the keys and aggregates.
+    pub fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
+        let (query, facts) = (self.query, self.facts);
+        steps.expression(&expr.simplified(&|number| bounds(query, facts, number)), &mut |steps, input| self.input(steps, input))
     }
 
     fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
@@ -158,17 +186,17 @@ impl<'a> Groups<'a> {
 
     fn column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
         let Some(number) = number.checked_sub(self.keys.len()) else { return self.keys[number] };
-        let Groups { query, table, stored, .. } = *self;
-        *self.aggregates[number].get_or_insert_with(|| aggregated(steps, query, table, stored, &query.aggregates[number]))
+        let Groups { query, facts, stored, .. } = *self;
+        *self.aggregates[number].get_or_insert_with(|| aggregated(steps, query, facts, stored, &query.aggregates[number]))
     }
 }
 
 /// The values of the query's keys. All of them, because they may have to fail.
-fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<[Value; 2]> {
+fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
     let mut nulls = 0;
     let mut values = vec![];
     for key in &stored.keys {
-        let bounds = table.bounds(&key.expr);
+        let bounds = facts.bounds(&key.expr);
         nulls += bounds.nullable as usize;
         let mut read = |field: usize| {
             let field = |out| Step::Field { out, field };
@@ -182,7 +210,7 @@ fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<[Value; 2]> {
         let first = read(key.field);
         values.push([first, if key.expr.ty == Type::Text { read(key.field + 1) } else { first }]);
     }
-    let bounds = |number: usize| table.bounds(&stored.keys[number].expr);
+    let bounds = |number: usize| facts.bounds(&stored.keys[number].expr);
     let mut key = |key: &Expr| {
         let mut input = |steps: &mut Steps, input: &Expr| steps.of_group(input, &mut |_, input| match &input.kind {
             ExprKind::Rest(text) => values[text.column_number()][1],
@@ -198,32 +226,32 @@ fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<[Value; 2]> {
 }
 
 /// The value of an aggregate, or both of its numbers if it's text.
-fn aggregated(steps: &mut Steps, query: &Query, table: &Table, stored: &Stored, aggregate: &Aggregate) -> [Value; 2] {
+fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, aggregate: &Aggregate) -> [Value; 2] {
     if let Aggregate::Min(value) | Aggregate::Max(value) = aggregate
         && value.ty == Type::Text
     {
         let state = State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) };
         let [first, rest, room] = stored.read_all(steps, &state, Bounds::ANY).try_into().expect("they have three fields");
-        if !query.can_be_empty(value, table) {
+        if !query.can_be_empty(value, facts) {
             return [first, rest];
         }
         return [first, rest].map(|value| steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value, count: room }));
     }
-    [aggregated_number(steps, query, table, stored, aggregate); 2]
+    [aggregated_number(steps, query, facts, stored, aggregate); 2]
 }
 
-fn aggregated_number(steps: &mut Steps, query: &Query, table: &Table, stored: &Stored, aggregate: &Aggregate) -> Value {
-    let count = |steps: &mut Steps, expr: &Expr| stored.read(steps, &State::count(expr, table), table.count_bounds());
+fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, aggregate: &Aggregate) -> Value {
+    let count = |steps: &mut Steps, expr: &Expr| stored.read(steps, &State::count(expr, facts), facts.count_bounds());
     let null_if_none = |steps: &mut Steps, value, count| {
         let bounds = Bounds { nullable: true, ..steps.bounds(value) };
         steps.add_bounded(bounds, |out| Step::NullIfNone { out, value, count })
     };
     match aggregate {
-        Aggregate::CountRows => stored.read(steps, &State::Rows, table.count_bounds()),
+        Aggregate::CountRows => stored.read(steps, &State::Rows, facts.count_bounds()),
         Aggregate::Count(expr) => count(steps, expr),
         Aggregate::Sum(expr) | Aggregate::Average(expr) if expr.ty.is_float() => {
             let mut value = stored.read(steps, &State::FloatSum(expr.clone()), Bounds::ANY);
-            let (is_average, can_be_empty) = (matches!(aggregate, Aggregate::Average(_)), query.can_be_empty(expr, table));
+            let (is_average, can_be_empty) = (matches!(aggregate, Aggregate::Average(_)), query.can_be_empty(expr, facts));
             if !is_average && !can_be_empty {
                 return value;
             }
@@ -235,11 +263,11 @@ fn aggregated_number(steps: &mut Steps, query: &Query, table: &Table, stored: &S
             if can_be_empty { null_if_none(steps, value, count) } else { value }
         }
         Aggregate::Sum(expr) => {
-            let value = match sum(steps, table, stored, expr) {
+            let value = match sum(steps, facts, stored, expr) {
                 (sum, None) => sum,
                 (low, Some(high)) => steps.add(|out| Step::Whole { out, low, high }),
             };
-            if !query.can_be_empty(expr, table) {
+            if !query.can_be_empty(expr, facts) {
                 return value;
             }
             let count = count(steps, expr);
@@ -247,21 +275,21 @@ fn aggregated_number(steps: &mut Steps, query: &Query, table: &Table, stored: &S
         }
         Aggregate::Average(expr) => {
             let scale = if let Type::Decimal { scale, .. } = expr.ty { scale } else { 0 };
-            let (low, high) = sum(steps, table, stored, expr);
+            let (low, high) = sum(steps, facts, stored, expr);
             let count = count(steps, expr);
             let value = steps.add(|out| Step::Average { out, low, high, count, scale });
-            if query.can_be_empty(expr, table) { null_if_none(steps, value, count) } else { value }
+            if query.can_be_empty(expr, facts) { null_if_none(steps, value, count) } else { value }
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {
             let expr = &value.clone().ordered();
-            let (largest, bounds) = (matches!(aggregate, Aggregate::Max(_)), table.bounds(expr));
+            let (largest, bounds) = (matches!(aggregate, Aggregate::Max(_)), facts.bounds(expr));
             let from_order = |steps: &mut Steps, result| if value.ty.is_float() { steps.float_with_order(result, value.ty) } else { result };
             let Extreme { start, is_beyond, .. } = Extreme::new(bounds, largest);
             let distance = stored.read(steps, &State::Extreme { value: expr.clone(), largest }, Bounds::ANY);
             let start = steps.constant(start, Type::Int64);
             let op = if largest { Arithmetic::Add } else { Arithmetic::Subtract };
             let result = |out| Step::Arithmetic { out, op, left: start, right: distance, check: None };
-            if !query.can_be_empty(expr, table) {
+            if !query.can_be_empty(expr, facts) {
                 let result = steps.add_bounded(Bounds { nullable: false, ..bounds }, result);
                 return from_order(steps, result);
             }
@@ -270,26 +298,27 @@ fn aggregated_number(steps: &mut Steps, query: &Query, table: &Table, stored: &S
             let result = steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value: result, count });
             from_order(steps, result)
         }
+        Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
 
 /// The sum of an expression. If that may not fit in 64 bits, it has two halves, as in `Step::Whole`.
-fn sum(steps: &mut Steps, table: &Table, stored: &Stored, expr: &Expr) -> (Value, Option<Value>) {
-    let sum = Sum::of(expr, table);
+fn sum(steps: &mut Steps, facts: &Facts, stored: &Stored, expr: &Expr) -> (Value, Option<Value>) {
+    let sum = Sum::of(expr, facts);
     let Sum { factor, offset, .. } = sum;
-    let (low, high) = match sum.state(table) {
+    let (low, high) = match sum.state(facts) {
         None => (steps.constant(0, Type::Int64), None),
         Some(state @ State::Halves(_)) => {
             let halves = stored.read_all(steps, &state, Bounds::ANY);
             (halves[0], Some(halves[1]))
         }
-        Some(state) => (stored.read(steps, &state, table.sum_bounds(&sum.value).within(Bounds::ANY)), None),
+        Some(state) => (stored.read(steps, &state, facts.sum_bounds(&sum.value).within(Bounds::ANY)), None),
     };
     if offset == 0 {
         return (if factor == 1 { low } else { calculate(steps, Arithmetic::Multiply, low, factor) }, high);
     }
-    let count = stored.read(steps, &State::count(expr, table), table.count_bounds());
-    if high.is_none() && sum.fits(table) {
+    let count = stored.read(steps, &State::count(expr, facts), facts.count_bounds());
+    if high.is_none() && sum.fits(facts) {
         let product = if factor == 1 { low } else { calculate(steps, Arithmetic::Multiply, low, factor) };
         let offsets = calculate(steps, Arithmetic::Multiply, count, offset);
         return (add(steps, product, offsets), None);

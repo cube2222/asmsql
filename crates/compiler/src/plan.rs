@@ -554,7 +554,7 @@ impl Expr {
     }
 
     /// The outermost parts of this kind, each of them once.
-    fn find(&self, is_wanted: fn(&Expr) -> bool) -> Vec<&Expr> {
+    pub fn find(&self, is_wanted: fn(&Expr) -> bool) -> Vec<&Expr> {
         if is_wanted(self) {
             return vec![self];
         }
@@ -592,6 +592,19 @@ impl Expr {
     /// Whether it's null exactly if one of its columns is.
     pub fn is_strict(&self) -> bool {
         self.strict_columns() == self.column_numbers() && self.find(|expr| expr.kind == ExprKind::Null).is_empty()
+    }
+
+    /// The same expression with other ones as the columns of its input. `None` if it needs anything else.
+    pub fn in_terms_of(&self, others: &[Expr]) -> Option<Expr> {
+        if let Some(number) = others.iter().position(|other| other == self) {
+            return Some(Expr::column(number, self.ty));
+        }
+        if let ExprKind::Column(_) = self.kind {
+            return None;
+        }
+        let parts: Option<Vec<Expr>> = self.parts().into_iter().map(|part| part.in_terms_of(others)).collect();
+        let mut parts = parts?.into_iter();
+        Some(self.map_parts(|_| parts.next().unwrap()))
     }
 
     /// Splits it at every `AND` that isn't inside of something else.
@@ -919,11 +932,14 @@ pub enum Aggregate {
     Average(Expr),
     Min(Expr),
     Max(Expr),
+    /// A count, a sum or an average where each value only counts once.
+    Distinct(Box<Aggregate>),
 }
 
 impl Aggregate {
     pub fn ty(&self) -> Type {
         match self {
+            Aggregate::Distinct(of) => of.ty(),
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,

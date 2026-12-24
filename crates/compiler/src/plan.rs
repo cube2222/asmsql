@@ -192,6 +192,8 @@ pub enum ExprKind {
     /// An integer that compares to others of its kind like the float does. Both kinds of zero are the same, and
     /// so are all NaNs, which are larger than everything else.
     FloatOrder(Box<Expr>),
+    /// The float with this order, without a sign if it's zero or NaN.
+    FromFloatOrder(Box<Expr>),
     /// Of numbers with the same scale. Null if either side is.
     Compare { op: Comparison, left: Box<Expr>, right: Box<Expr> },
     /// Whether the value is one of these, which are sorted. Null if it's null.
@@ -225,6 +227,16 @@ impl Expr {
             ExprKind::Constant(bits) => Expr::constant(float_order(bits, ty.stored()), ty),
             _ => Expr { ty, kind: ExprKind::FloatOrder(Box::new(self)) },
         }
+    }
+
+    /// `ty` is the one of the float.
+    pub fn from_float_order(self, ty: Type) -> Expr {
+        Expr { ty, kind: ExprKind::FromFloatOrder(Box::new(self)) }
+    }
+
+    /// A number with the same order: the order of a float, or anything else as it is.
+    pub fn ordered(self) -> Expr {
+        if self.ty.is_float() { self.float_order() } else { self }
     }
 
     pub fn rest(self) -> Expr {
@@ -270,7 +282,7 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
-            ExprKind::In { value, .. } | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
+            ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
         }
     }
 
@@ -285,6 +297,7 @@ impl Expr {
             ExprKind::Or(left, right) => ExprKind::Or(change(left), change(right)),
             ExprKind::Cast(value) => ExprKind::Cast(change(value)),
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
+            ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
             ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
@@ -302,7 +315,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
-            ExprKind::Rest(_) => Bounds { nullable, ..Bounds::ANY },
+            ExprKind::Rest(_) | ExprKind::FromFloatOrder(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.range(bounds[0], bounds[1]).within(self.ty.limits()) },

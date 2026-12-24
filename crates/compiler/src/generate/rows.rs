@@ -367,6 +367,7 @@ impl Generator<'_> {
                 return;
             }
             Step::FloatOrder { out, value, ty } => (out, pack::float_order(f, get(value), *ty)),
+            Step::FromFloatOrder { out, value, ty } => (out, pack::from_float_order(f, get(value), *ty)),
             Step::Pack { out, word, of } => {
                 let of: Vec<_> = of.iter().map(|(value, piece)| (get(value), *piece)).collect();
                 (out, some(pack::pack(f, *word, &of)))

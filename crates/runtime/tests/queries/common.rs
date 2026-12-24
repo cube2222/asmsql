@@ -93,12 +93,14 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     let mut random = Random(seed);
     let mut columns = vec![];
     let texts = texts(&mut random);
-    let integers = [Type::Int32, Type::Int64].map(|ty| (ty, &["random", "small", "sorted", "repeated", "skewed", "extreme"][..], &["never", "none", "some", "runs", "most", "all"][..]));
-    let others = [Type::Float32, Type::Float64, Type::Text].map(|ty| (ty, &["random", "repeated", "extreme"][..], &["never", "some", "most"][..]));
+    let integers = [Type::Int32, Type::Int64].map(|ty| (ty, vec!["random", "small", "sorted", "repeated", "skewed", "extreme"], vec!["never", "none", "some", "runs", "most", "all"]));
+    // Fewer combinations of these, because every column makes the tests longer.
+    let others = [("random", "never"), ("repeated", "most"), ("extreme", "some")];
+    let others = [Type::Float32, Type::Float64, Type::Text].into_iter().flat_map(|ty| others.map(|(kind, nulls)| (ty, vec![kind], vec![nulls])));
     for (ty, kinds, all_nulls) in integers.into_iter().chain(others) {
         let stored = ty.stored();
-        for &kind in kinds {
-            for &nulls in all_nulls {
+        for kind in kinds {
+            for &nulls in &all_nulls {
                 let mut previous = random.below(1000) as i64;
                 let mut null = false;
                 let values = (0..rows).map(|row| {
@@ -197,9 +199,8 @@ impl TestColumn {
     fn aggregate(&self, random: &mut Random) -> (String, Type) {
         let name = &self.name;
         match random.below(10) {
+            0 | 1 if self.ty != Type::Text => (format!("{}({name})", random.pick(&["min", "max"])), self.ty),
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
-            0 => (format!("min({name})"), self.ty),
-            1 => (format!("max({name})"), self.ty),
             2 => (format!("count({name})"), Type::Int64),
             _ if self.ty == Type::Date => (format!("max({name})"), self.ty),
             3 => (format!("avg({name})"), Type::Float64),
@@ -239,7 +240,7 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
 pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
     let mut random = Random(seed);
     let mut queries = vec![];
-    let can_group = |c: &&TestColumn| !c.ty.is_float() && c.ty != Type::Text;
+    let can_group = |c: &&TestColumn| c.ty != Type::Text;
     let keys: Vec<&TestColumn> = columns.iter().filter(can_group).collect();
     for first in &keys {
         for _ in 0..per_column {
@@ -274,7 +275,7 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
                     (&what[..], *ty)
                 };
                 let small = random.below(20) as i64;
-                let constant = if ty == Type::Float64 { small.to_string() } else { constant(small, ty) };
+                let constant = if ty.is_float() { small.to_string() } else { constant(small, ty) };
                 sql += &format!(" HAVING {what} {} {constant}", random.pick(&["=", "<>", "<", "<=", ">", ">="]));
             }
             queries.push(sql);
@@ -337,7 +338,7 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
         let constant = if column.values.is_empty() { 5 } else { random.pick(&column.values).unwrap_or(1) };
         rest += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
     }
-    // Groups of floats aren't supported yet.
+    // Groups of text aren't supported yet. DuckDB keeps the sign of zero, so rows with floats can't be compared as text.
     let grouped = random.below(3) == 0 && columns.iter().all(|c| !c.ty.is_float() && c.ty != Type::Text);
     if grouped {
         // Sums of these always fit.
@@ -641,8 +642,9 @@ pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected:
     }
 }
 
-/// The cells of a row that have to be the same, and its floats, which only have to be close.
-type SplitRow = (Row, Vec<Option<f64>>);
+/// The cells of a row that have to be the same, and its floats, which only have to be close. NaN comes last, as in SQL.
+type SplitRow = (Row, Vec<Float>);
+type Float = Option<(bool, f64)>;
 
 /// Compares rows in any order.
 pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row]) {
@@ -668,15 +670,18 @@ pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row
 }
 
 fn split(row: Row, floats: &[bool]) -> SplitRow {
-    let float = |cell: &Option<Cell>| cell.as_ref().map(|cell| if let Cell::Text(text) = cell { text.parse().unwrap() } else { cell.number() as f64 });
+    let float = |cell: &Option<Cell>| cell.as_ref().map(|cell| {
+        let float: f64 = if let Cell::Text(text) = cell { text.parse().unwrap() } else { cell.number() as f64 };
+        if float.is_nan() { (true, 0.0) } else { (false, float) }
+    });
     let (cells, floats): (Vec<_>, Vec<_>) = row.into_iter().zip(floats).partition(|(_, is_float)| !**is_float);
     (cells.into_iter().map(|(cell, _)| cell).collect(), floats.iter().map(|(cell, _)| float(cell)).collect())
 }
 
 /// Floats may be rounded differently.
-fn close((a, b): (&Option<f64>, &Option<f64>)) -> bool {
+fn close((a, b): (&Float, &Float)) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => (a - b).abs() <= 1e-14 * a.abs().max(b.abs()),
+        (Some((a_is_nan, a)), Some((b_is_nan, b))) => a_is_nan == b_is_nan && (a == b || (a - b).abs() <= 1e-14 * a.abs().max(b.abs())),
         (a, b) => a.is_none() && b.is_none(),
     }
 }

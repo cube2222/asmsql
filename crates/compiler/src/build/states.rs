@@ -14,7 +14,7 @@ pub enum State {
     /// They are always next to each other.
     Low(Expr),
     High(Expr),
-    /// The largest or smallest value, as its distance from [`Extreme::start`].
+    /// The largest or smallest value, as its distance from [`Extreme::start`]. For floats, that's about their order.
     Extreme { value: Expr, largest: bool },
 }
 
@@ -50,7 +50,7 @@ pub struct Stored {
     pub layout: Layout,
     /// The first field, unless it's not needed. It says which keys are null, and is never 0.
     pub tagged: bool,
-    /// The keys that are stored.
+    /// The keys that are stored. For floats, it's their order, so that all zeros are the same, and all NaNs.
     pub keys: Vec<Expr>,
     /// How to calculate each key of the query from the stored ones, which are the columns here.
     pub derived: Vec<Expr>,
@@ -81,7 +81,9 @@ impl Stored {
         if !small && states.iter().any(|state| matches!(state, State::Low(_))) {
             return Err(Error::Unsupported("grouping more than 2^32 rows, if a sum might not fit in 64 bits".into()));
         }
-        let (keys, derived) = derive(query.keys);
+        let ordered: Vec<Expr> = query.keys.iter().map(|key| key.clone().ordered()).collect();
+        let (keys, derived) = derive(&ordered);
+        let derived = derived.into_iter().zip(query.keys).map(|(key, of)| if of.ty.is_float() { key.from_float_order(of.ty) } else { key }).collect();
         let nullable = keys.iter().filter(|key| table.bounds(key).nullable).count();
         if nullable > 31 {
             return Err(Error::Unsupported("grouping by more than 31 columns that can be null".into()));
@@ -205,7 +207,7 @@ fn aggregate_states(query: &Query, table: &Table, aggregate: &Aggregate) -> Vec<
             states
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {
-            let largest = matches!(aggregate, Aggregate::Max(_));
+            let (value, largest) = (&value.clone().ordered(), matches!(aggregate, Aggregate::Max(_)));
             let needs_count = query.can_be_empty(value, table) && !Extreme::new(table.bounds(value), largest).is_beyond;
             let mut states = vec![];
             states.extend(needs_count.then(|| State::count(value, table)));

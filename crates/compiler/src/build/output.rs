@@ -116,14 +116,14 @@ fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn
 /// the order of floats.
 fn bounds(query: &Query, table: &Table, number: usize) -> Bounds {
     let Some(aggregate) = number.checked_sub(query.keys.len()).map(|number| &query.aggregates[number]) else {
-        return table.bounds(&query.keys[number]);
+        return table.bounds(&query.keys[number].clone().ordered());
     };
     let of = |expr: &Expr, bounds: Bounds| Bounds { nullable: query.can_be_empty(expr, table), ..bounds };
     match aggregate {
         Aggregate::CountRows | Aggregate::Count(_) => table.count_bounds(),
         Aggregate::Sum(expr) => of(expr, Sum::of(expr, table).bounds(table).within(Bounds::ANY)),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
-        Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, table.bounds(expr)),
+        Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, table.bounds(&expr.clone().ordered())),
     }
 }
 
@@ -201,19 +201,23 @@ fn aggregated(steps: &mut Steps, query: &Query, table: &Table, stored: &Stored, 
             let value = steps.add(|out| Step::Average { out, low, high, count, scale });
             if query.can_be_empty(expr, table) { null_if_none(steps, value, count) } else { value }
         }
-        Aggregate::Min(expr) | Aggregate::Max(expr) => {
+        Aggregate::Min(value) | Aggregate::Max(value) => {
+            let expr = &value.clone().ordered();
             let (largest, bounds) = (matches!(aggregate, Aggregate::Max(_)), table.bounds(expr));
+            let from_order = |steps: &mut Steps, result| if value.ty.is_float() { steps.float_with_order(result, value.ty) } else { result };
             let Extreme { start, is_beyond, .. } = Extreme::new(bounds, largest);
             let distance = stored.read(steps, &State::Extreme { value: expr.clone(), largest }, Bounds::ANY);
             let start = steps.constant(start, Type::Int64);
             let op = if largest { Arithmetic::Add } else { Arithmetic::Subtract };
-            let value = |out| Step::Arithmetic { out, op, left: start, right: distance, check: None };
+            let result = |out| Step::Arithmetic { out, op, left: start, right: distance, check: None };
             if !query.can_be_empty(expr, table) {
-                return steps.add_bounded(Bounds { nullable: false, ..bounds }, value);
+                let result = steps.add_bounded(Bounds { nullable: false, ..bounds }, result);
+                return from_order(steps, result);
             }
-            let value = steps.add(value);
+            let result = steps.add(result);
             let count = if is_beyond { distance } else { count(steps, expr) };
-            steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value, count })
+            let result = steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value: result, count });
+            from_order(steps, result)
         }
     }
 }

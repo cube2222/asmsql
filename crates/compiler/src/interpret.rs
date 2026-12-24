@@ -138,6 +138,7 @@ impl Row<'_> {
                     (out, Some(average.to_bits() as i64))
                 }
                 Step::FloatOrder { out, value, ty } => (out, get(value).map(|value| float_order(value, *ty))),
+                Step::FromFloatOrder { out, value, ty } => (out, get(value).map(|order| if order < 0 { ty.min() - order } else { order })),
                 Step::Keep(value) => match get(value) {
                     Some(1) => continue,
                     _ => return Ok(()),

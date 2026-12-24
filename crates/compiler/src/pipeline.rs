@@ -388,6 +388,8 @@ pub enum Step {
     /// The bits of a float that's stored like this, as a signed integer with the same order. See
     /// [`ExprKind::FloatOrder`](crate::ExprKind::FloatOrder).
     FloatOrder { out: Value, value: Value, ty: ColumnType },
+    /// The opposite. See [`ExprKind::FromFloatOrder`](crate::ExprKind::FromFloatOrder).
+    FromFloatOrder { out: Value, value: Value, ty: ColumnType },
     /// One word of a row that can be sorted, with the bits that these values have there.
     Pack { out: Value, word: usize, of: Vec<(Value, Packed)> },
     /// Skips rows that are larger than the bound, given their first words. Loops over a batch only look at
@@ -483,7 +485,7 @@ impl Step {
             Step::Arithmetic { check, .. } => check.is_some(),
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Assume { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
-            Step::Hash { .. } | Step::FloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
+            Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
             Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
             Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. } => false,
@@ -519,6 +521,7 @@ impl Step {
             | Step::Whole { out, .. }
             | Step::Average { out, .. }
             | Step::FloatOrder { out, .. }
+            | Step::FromFloatOrder { out, .. }
             | Step::Pack { out, .. }
             | Step::Unpack { out, .. } => Some(*out),
             _ => None,
@@ -536,7 +539,8 @@ impl Step {
             Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
             Step::Extreme { value, .. } => vec![*value],
-            Step::Assume { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } | Step::FloatOrder { value, .. } => vec![*value],
+            Step::Assume { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
+            Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } => vec![*value],
             Step::Buffer { hash } => hash.iter().copied().collect(),
@@ -661,6 +665,7 @@ impl fmt::Display for Step {
                 write!(f, "{out} = {} / {count} / 10^{scale}", list(&sum))
             }
             Step::FloatOrder { out, value, .. } => write!(f, "{out} = order of {value} as float"),
+            Step::FromFloatOrder { out, value, .. } => write!(f, "{out} = float with order {value}"),
             Step::KeepPartition { hash } => write!(f, "keep if {hash} is in partition"),
             Step::FindGroup { hash, keys, often_new } => {
                 write!(f, "find group {} at {hash}{}", list(keys), if *often_new { ", often new" } else { "" })

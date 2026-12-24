@@ -23,8 +23,7 @@ impl Packing {
         let mut bits = 0;
         let mut keys: Vec<(SortKey, Pieces)> = vec![];
         for &SortKey { ref expr, descending, nulls_first } in ending.sort {
-            let expr = expr.simplified(bounds);
-            let expr = if expr.ty.is_float() { expr.float_order() } else { expr };
+            let expr = expr.simplified(bounds).ordered();
             // A key that comes again makes no difference.
             if keys.iter().all(|(earlier, _)| earlier.expr != expr) {
                 let pieces = pieces(expr.bounds(bounds), descending, nulls_first, &mut bits);

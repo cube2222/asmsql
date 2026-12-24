@@ -409,6 +409,9 @@ impl Generator<'_> {
                 Step::FloatOrder { out, value, ty } => {
                     (out, values[value].map(|group| Group { lanes: pack::float_order_lanes(&mut self.calculator(), group.lanes, *ty), ..group }))
                 }
+                Step::FromFloatOrder { out, value, ty } => {
+                    (out, values[value].map(|group| Group { lanes: pack::from_float_order_lanes(&mut self.calculator(), group.lanes, *ty), ..group }))
+                }
                 Step::Pack { out, word, of } => {
                     let groups = from_fn(|g| {
                         let of: Vec<_> = of.iter().map(|(value, piece)| (values[value][g], *piece)).collect();

@@ -20,6 +20,13 @@ pub fn float_order(f: &mut Builder, value: Scalar, ty: ColumnType) -> Scalar {
     Scalar { number, ..value }
 }
 
+/// The opposite. A negative number is the size of a float with a sign.
+pub fn from_float_order(f: &mut Builder, value: Scalar, ty: ColumnType) -> Scalar {
+    let (zero, sign) = (f.constant::<X>(0), f.constant::<X>(ty.min() as u64));
+    let negative = f.sub_x(sign, value.number);
+    Scalar { number: f.select_x(value.number, Cond::Lt, zero, negative, value.number), ..value }
+}
+
 pub fn pack(f: &mut Builder, word: usize, of: &[(Scalar, Packed)]) -> Val<X> {
     let mut packed: Option<Val<X>> = None;
     for (value, piece) in of {
@@ -132,6 +139,21 @@ pub fn float_order_lanes(c: &mut Calculator, lanes: Lanes, ty: ColumnType) -> La
         let number = f.select(is_negative, negative, size);
         let is_nan = f.cmgt_2d(size, infinity);
         f.select(is_nan, nan, number)
+    }))
+}
+
+pub fn from_float_order_lanes(c: &mut Calculator, lanes: Lanes, ty: ColumnType) -> Lanes {
+    if ty == ColumnType::Int32 {
+        let lanes = c.narrow(lanes);
+        let (zero, sign) = (c.f.constant::<S4>([0; 4]), c.f.constant::<S4>([ty.min() as u32; 4]));
+        let (negative, is_negative) = (c.f.sub_4s(sign, lanes), c.f.cmgt_4s(zero, lanes));
+        return Lanes::Narrow(c.f.select(is_negative, negative, lanes));
+    }
+    let lanes = c.wide(lanes);
+    let (zero, sign) = (c.f.constant::<D2>([0; 2]), c.f.constant::<D2>([ty.min() as u64; 2]));
+    Lanes::Wide(lanes.map(|lanes| {
+        let (negative, is_negative) = (c.f.sub_2d(sign, lanes), c.f.cmgt_2d(zero, lanes));
+        c.f.select(is_negative, negative, lanes)
     }))
 }
 

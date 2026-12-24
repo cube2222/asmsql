@@ -114,6 +114,10 @@ impl Steps {
                 let bounds = Bounds { nullable: self.any_nullable(&[value]), ..expr.ty.limits() };
                 self.add_bounded(bounds, |out| Step::FloatOrder { out, value, ty })
             }
+            ExprKind::FromFloatOrder(value) => {
+                let value = self.expression(value, column);
+                self.float_with_order(value, expr.ty)
+            }
             ExprKind::Compare { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
                 self.compare(*op, left, right)
@@ -140,6 +144,11 @@ impl Steps {
                 self.boolean(&[], |out| Step::Not { out, value: present })
             }
         }
+    }
+
+    pub fn float_with_order(&mut self, value: Value, ty: Type) -> Value {
+        let bounds = Bounds { nullable: self.any_nullable(&[value]), ..ty.limits() };
+        self.add_bounded(bounds, |out| Step::FromFloatOrder { out, value, ty: ty.stored() })
     }
 
     /// Whether a condition is true, so false where it's null. As in DuckDB, a row that `AND` or `OR` have

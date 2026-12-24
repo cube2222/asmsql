@@ -352,7 +352,7 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
         if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
     };
     let has_order = |aggregate: fn(Expr) -> Aggregate, value: Expr| {
-        if value.ty.is_float() || value.ty == Type::Text { unsupported(format!("`{expr}`, because it's of {}", value.ty)) } else { Ok(aggregate(value)) }
+        if value.ty == Type::Text { unsupported(format!("`{expr}`, because it's of {}", value.ty)) } else { Ok(aggregate(value)) }
     };
     match &name[..] {
         "count" => Ok(Aggregate::Count(value?)),

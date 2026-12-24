@@ -24,8 +24,8 @@ pub struct Buffers {
     dictionary: Vec<u8>,
     levels: Vec<u8>,
     page: Vec<u8>,
-    /// The values of a page whose bytes were split up.
-    joined: Vec<u8>,
+    /// A page whose values have their bytes in different places, if it wasn't all in one piece.
+    split: Vec<u8>,
     /// Stored values that weren't all in one piece.
     stored: Vec<u8>,
     /// The values of a batch, without gaps for nulls.
@@ -49,7 +49,7 @@ pub struct ColumnReader<'a> {
     dictionary: Dictionary<'a>,
     levels: &'a mut Vec<u8>,
     page: &'a mut Vec<u8>,
-    joined: &'a mut Vec<u8>,
+    split: &'a mut Vec<u8>,
     stored: &'a mut Vec<u8>,
     values: &'a mut [u8],
     expanded: &'a mut [u8],
@@ -82,7 +82,7 @@ struct OpenPage<'a> {
 
 impl<'a> ColumnReader<'a> {
     pub fn new(ty: ColumnType, physical: Physical, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
-        let Buffers { dictionary_page, dictionary, levels, page, joined, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
+        let Buffers { dictionary_page, dictionary, levels, page, split, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
         let values = aligned(values, (BATCH + 8) * 8 + PADDING);
         let expanded = aligned(expanded, BATCH * 8 + PADDING);
         let valid = aligned(valid, BATCH / 8 + 8);
@@ -100,7 +100,7 @@ impl<'a> ColumnReader<'a> {
             dictionary,
             levels,
             page,
-            joined,
+            split,
             stored,
             values,
             expanded,
@@ -147,11 +147,17 @@ impl<'a> ColumnReader<'a> {
             }
             Encoding::Delta => Encoded::Delta(content.read(Delta::new)),
             Encoding::Split => {
-                content = join(&mut content, self.ty.width(), self.stored, self.joined);
-                Encoded::Plain
+                let bytes = std::mem::replace(&mut content, Content::uncompressed(&[])).rest(self.split);
+                match Encoded::plain(self.ty, self.physical) {
+                    Encoded::Converted(physical) => {
+                        content = join(bytes, physical, self.split);
+                        Encoded::Converted(physical)
+                    }
+                    _ => Encoded::Split { bytes, count: bytes.len() / self.ty.width(), at: 0 },
+                }
             }
             Encoding::DeltaLength | Encoding::DeltaBytes => {
-                content = make_plain(content, encoding, self.physical, self.joined);
+                content = make_plain(content, encoding, self.physical, self.split);
                 Encoded::plain(self.ty, self.physical)
             }
         };
@@ -237,7 +243,7 @@ impl<'a> ColumnReader<'a> {
             Encoded::Dictionary(_) => true,
             Encoded::Plain => wanted.len() * FEW_PLAIN <= rows,
             // All of them have to be decoded anyway.
-            Encoded::Converted(_) | Encoded::Delta(_) => false,
+            Encoded::Converted(_) | Encoded::Delta(_) | Encoded::Split { .. } => false,
         };
         if !is_faster {
             return None;
@@ -308,21 +314,19 @@ pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: *const u32, cou
     }
 }
 
-/// Puts the bytes of values together that a page has in different places. The first buffer is only used here.
-fn join<'a>(content: &mut Content, width: usize, split: &mut Vec<u8>, joined: &mut Vec<u8>) -> Content<'a> {
-    split.clear();
-    while let bytes = content.peek(1)
-        && !bytes.is_empty()
-    {
-        split.extend_from_slice(bytes);
-        let len = bytes.len();
-        content.skip(len);
-    }
-    let count = split.len() / width;
-    joined.clear();
-    joined.extend((0..count).flat_map(|i| (0..width).map(move |byte| byte * count + i)).map(|at| split[at]));
+/// Puts the bytes of each value together, for decimals that are stored in some other way than in memory. That's rare, so
+/// there's no kernel for it. The bytes can be in the buffer, which has the result afterwards.
+fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Vec<u8>) -> Content<'a> {
+    let width = match physical {
+        Physical::Int64 => 8,
+        Physical::FixedBytes(size) => size,
+        Physical::Int32 | Physical::Bytes => unreachable!("these are never split and converted"),
+    };
+    let count = bytes.len() / width;
+    let mut joined: Vec<u8> = (0..count).flat_map(|i| (0..width).map(move |byte| bytes[byte * count + i])).collect();
     joined.resize(count * width + PADDING, 0);
-    Content::uncompressed(unsafe { from_raw_parts(joined.as_ptr(), count * width) })
+    *buffer = joined;
+    Content::uncompressed(unsafe { from_raw_parts(buffer.as_ptr(), count * width) })
 }
 
 /// Turns a page of decimals with an encoding for strings into a plain one.
@@ -362,6 +366,8 @@ pub enum Encoded<'a> {
     Converted(Physical),
     Dictionary(Codes<'a>),
     Delta(Delta),
+    /// The first bytes of all values, then all second ones, and so on. `at` is the number of the next value.
+    Split { bytes: &'a [u8], count: usize, at: usize },
 }
 
 /// Dictionary codes, which are a mix of runs and bit-packed groups.
@@ -647,6 +653,7 @@ impl<'a> Values<'a> {
         self.extra_start += extra * width;
         count -= extra;
         let size = match self.encoded {
+            Encoded::Split { ref mut at, .. } => return *at += count,
             Encoded::Plain => width,
             Encoded::Converted(Physical::Int64) => 8,
             Encoded::Converted(Physical::FixedBytes(size)) => size,
@@ -677,6 +684,12 @@ impl<'a> Values<'a> {
                     return;
                 }
                 Encoded::Converted(physical) => return convert(*physical, &mut self.content, self.ty, count, out, stored),
+                Encoded::Split { bytes, count: distance, at } => {
+                    let (from, distance) = (bytes[*at..].as_ptr(), &raw mut *distance);
+                    unsafe { decode(Decoder::Split { ty: self.ty })(from, count.div_ceil(8), distance.cast(), out.as_mut_ptr()) };
+                    *at += count;
+                    return;
+                }
                 Encoded::Dictionary(codes) => {
                     let count = (end - at) / width;
                     let to = out[at..].as_mut_ptr();

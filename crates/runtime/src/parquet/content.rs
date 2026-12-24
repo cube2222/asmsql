@@ -100,6 +100,21 @@ impl<'a> Content<'a> {
         bytes
     }
 
+    /// All that's left, in one piece. The buffer is only used if it isn't already.
+    pub fn rest(mut self, buffer: &mut Vec<u8>) -> &'a [u8] {
+        if self.pieces.is_none() {
+            return unsafe { from_raw_parts(self.at, self.left) };
+        }
+        buffer.clear();
+        while !self.peek(1).is_empty() {
+            buffer.extend_from_slice(self.peek(1));
+            self.skip(self.left);
+        }
+        let len = buffer.len();
+        buffer.resize(len + PADDING, 0);
+        unsafe { from_raw_parts(buffer.as_ptr(), len) }
+    }
+
     fn next_piece(&mut self) -> bool {
         if !self.literal.is_empty() {
             // What's left of the joint comes from the literal as well.

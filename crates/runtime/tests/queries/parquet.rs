@@ -217,3 +217,30 @@ fn nan_that_is_not_in_the_footer() {
         }
     }
 }
+
+/// Writers can also split up the bytes of whole numbers and decimals.
+#[test]
+fn split_bytes_of_other_types() {
+    let directory = Directory::new("parquet-test-split");
+    let file = directory.0.join("t.parquet");
+    let script = "import sys, decimal, pyarrow as pa, pyarrow.parquet as pq\n\
+        rows = range(-5000, 5000)\n\
+        decimals = lambda digits: pa.array([None if i % 7 == 0 else decimal.Decimal(i).scaleb(-2) for i in rows], pa.decimal128(digits, 2))\n\
+        t = pa.table({'i': pa.array(rows, pa.int32()), 'b': pa.array([i << 40 for i in rows], pa.int64()), 'small': decimals(6), 'large': decimals(18)})\n\
+        encodings = {name: 'BYTE_STREAM_SPLIT' for name in t.column_names}\n\
+        pq.write_table(t, sys.argv[1], use_dictionary=False, column_encoding=encodings, compression=sys.argv[2], data_page_size=5000, write_batch_size=700)";
+    for compression in ["none", "snappy"] {
+        let mut command = Command::new("uv");
+        command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-c", script]).arg(&file).arg(compression);
+        assert!(command.status().unwrap().success());
+        for mut engine in filtering_engines() {
+            engine.add("t", engine.open(&[&file]).unwrap());
+            for (from, to) in [(-5000, 5000), (-17, 3000), (4999, 5000)] {
+                let sql = format!("SELECT i, b, small, large FROM t WHERE i >= {from} AND i < {to} ORDER BY i");
+                let decimal = |i: i64| (i % 7 != 0).then(|| Cell::new(runtime::Value::Decimal(i, 2)));
+                let expected: Vec<Row> = (from..to).map(|i| vec![Some(Cell::Number(i as i128)), Some(Cell::Number((i as i128) << 40)), decimal(i), decimal(i)]).collect();
+                assert!(cells(&engine.query(&sql).unwrap()) == expected, "{sql} with {compression}");
+            }
+        }
+    }
+}

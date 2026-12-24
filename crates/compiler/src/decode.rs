@@ -27,6 +27,9 @@ pub enum Decoder {
     Expand { ty: ColumnType },
     /// Picks the values at some positions. `extra` has these, with 32 bits each. The input is all values.
     Gather { ty: ColumnType },
+    /// Puts together values whose bytes are in different places: the first ones of all values, then all second ones, and
+    /// so on. `extra` has the distance between these, as 64 bits.
+    Split { ty: ColumnType },
 }
 
 /// Takes the input, how many groups of 8 values to write (at least one), `extra`, and the output.
@@ -60,6 +63,7 @@ impl Decoder {
             Decoder::Narrow => (ColumnType::Int32, Self::OTHERS),
             Decoder::Expand { ty } => (ty, Self::OTHERS + 1),
             Decoder::Gather { ty } => (ty, Self::OTHERS + 2),
+            Decoder::Split { ty } => (ty, Self::OTHERS + 3),
         };
         kind * 3 + ty as usize
     }
@@ -145,6 +149,22 @@ impl Decoder {
                     let positions: [Val<X>; 8] = from_fn(|i| f.ldr_w(extra, i * 4));
                     look_up(f, ty, input, positions, out);
                     advance(f, extra, 32);
+                    advance(f, out, 8 * ty.width());
+                });
+            }
+            Decoder::Split { ty } => {
+                let distance = f.ldr_x(extra, 0);
+                let mut places = vec![input];
+                for _ in 1..ty.width() {
+                    let next = f.add_p(*places.last().unwrap(), distance);
+                    places.push(f.variable(next));
+                }
+                let zero = f.mov_x_imm(0);
+                let at = f.variable(zero);
+                repeat(&mut f, groups, |f| {
+                    join(f, &places, at, out);
+                    let next = f.add_x_imm(at, 8);
+                    f.set(at, next);
                     advance(f, out, 8 * ty.width());
                 });
             }
@@ -374,6 +394,22 @@ fn big_endian(f: &mut Builder, ty: ColumnType, bytes: usize, input: Var<P>, out:
             f.stp_q(c, d, out, 32);
         }
         ColumnType::Text => unreachable!("strings aren't decimals"),
+    }
+}
+
+/// Writes 8 values, given where each of their bytes starts.
+fn join(f: &mut Builder, places: &[Var<P>], at: Var<X>, out: Var<P>) {
+    let mut parts: Vec<Vec<Val<B16>>> = places.iter().map(|place| vec![f.ldr_q_byte(*place, at).cast()]).collect();
+    while parts.len() > 1 {
+        // Each part has some of the bytes of all values. Taking turns between two of them puts those of a value next to
+        // each other, and in the end they are in the right order. Only half of what was loaded is needed.
+        let is_first = parts.len() == places.len();
+        let (low, high) = parts.split_at(parts.len() / 2);
+        let mut both = |a: Val<B16>, b: Val<B16>| if is_first { vec![f.zip1_16b(a, b)] } else { vec![f.zip1_16b(a, b), f.zip2_16b(a, b)] };
+        parts = low.iter().zip(high).map(|(a, b)| a.iter().zip(b).flat_map(|(a, b)| both(*a, *b)).collect()).collect();
+    }
+    for (i, pair) in parts[0].as_chunks::<2>().0.iter().enumerate() {
+        f.stp_q(pair[0], pair[1], out, i * 32);
     }
 }
 

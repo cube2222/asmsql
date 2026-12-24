@@ -53,7 +53,7 @@ fn range(bytes: &[u8]) -> Range<usize> {
 fn run(decoder: Decoder, input: &[u8], extra: &mut [u8], tables: Option<Range<usize>>) -> Vec<u8> {
     let ty = match decoder {
         Decoder::Dictionary { ty, .. } | Decoder::Delta { ty, .. } | Decoder::BigEndian { ty, .. } => ty,
-        Decoder::Expand { ty } | Decoder::Gather { ty } => ty,
+        Decoder::Expand { ty } | Decoder::Gather { ty } | Decoder::Split { ty } => ty,
         Decoder::Narrow | Decoder::Codes { .. } => ColumnType::Int32,
     };
     // What comes after the input must not matter.
@@ -189,12 +189,28 @@ fn expand() {
 }
 
 #[test]
+fn split() {
+    let mut random = Random(8);
+    for ty in TYPES {
+        // The last group of a page can be cut short.
+        for count in [VALUES, VALUES - 7, VALUES - 1] {
+            let values: Vec<i64> = (0..count).map(|_| random.next() as i64).collect();
+            let bytes = to_bytes(&values, ty);
+            let split: Vec<u8> = (0..ty.width()).flat_map(|byte| (0..count).map(move |i| i * ty.width() + byte)).map(|at| bytes[at]).collect();
+            let decoded = run(Decoder::Split { ty }, &split, &mut (count as u64).to_le_bytes(), None);
+            assert_eq!(decoded[..bytes.len()], bytes, "{ty:?}, {count} values");
+        }
+    }
+}
+
+#[test]
 fn numbers_are_unique() {
     let mut all = vec![];
     for ty in ALL_TYPES {
         all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Dictionary { ty, width }.number()));
         all.push(Decoder::Expand { ty }.number());
         all.push(Decoder::Gather { ty }.number());
+        all.push(Decoder::Split { ty }.number());
     }
     for ty in TYPES {
         all.extend((0..=64).map(|width| Decoder::Delta { ty, width }.number()));

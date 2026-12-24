@@ -91,6 +91,8 @@ pub struct Found {
     pub ends: Vec<u32>,
     /// For each field that the query needs, where its value starts in each line. They have room for a whole batch.
     pub places: Vec<Vec<u32>>,
+    /// The same for [`Fields::string_ends`](compiler::Fields::string_ends), if the format finds out about them.
+    pub string_ends: Vec<Vec<u32>>,
 }
 
 /// Something in a file that can't be read, and where it is, as a distance from the start of [`Lines::bytes`].

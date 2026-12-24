@@ -14,7 +14,7 @@ mod nulls;
 mod numbers;
 mod parse;
 
-pub use json::{EscapedTexts, JsonFindFn, JsonFinder, JsonLines, JsonSearch, UnescapeFn, nulls as json_nulls, unescape, unescape_memory};
+pub use json::{EscapedTexts, JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key as JsonKey, UnescapeFn, nulls as json_nulls, unescape, unescape_memory};
 pub use nulls::NullsFn;
 pub use parse::{Guess, parse};
 
@@ -38,6 +38,8 @@ pub enum Converter {
     Timestamp,
     /// A string in JSON, without its quotes. Anything that isn't a string is unusual, and so are escaped characters.
     JsonText,
+    /// The same if [`Fields::string_ends`] is known.
+    JsonLongText,
     /// Any value in JSON as it is in the file. Only null is unusual, or if there's no value.
     JsonRaw,
     /// Any field in a CSV file, whose end is marked. If it's in quotes, they aren't part of the value. Empty ones are unusual, and
@@ -60,6 +62,9 @@ pub struct Fields {
     /// Marks for the ends of values, and for quotes, see [`csv::Marked`]. Only for text in CSV files.
     pub separators: *const u64,
     pub quotes: *const u64,
+    /// Where strings end, which is before their last quote, as distances from `start`. Can also be 0 if that isn't known, or 1 if
+    /// there are escaped characters. Only for long strings in JSON.
+    pub string_ends: *const u32,
     /// Gets the numbers of the rows that the kernel couldn't convert. Needs room for one more than there are rows.
     pub unusual: *mut u32,
 }
@@ -112,7 +117,7 @@ impl Converter {
             Converter::Boolean => Type::Boolean,
             Converter::Date => Type::Date,
             Converter::Timestamp => Type::Timestamp,
-            Converter::JsonText | Converter::JsonRaw | Converter::CsvText => Type::Text,
+            Converter::JsonText | Converter::JsonLongText | Converter::JsonRaw | Converter::CsvText => Type::Text,
         }
     }
 
@@ -123,7 +128,8 @@ impl Converter {
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),
             Converter::Timestamp => dates::timestamps(),
-            Converter::JsonText => json::texts(),
+            Converter::JsonText => json::texts(false),
+            Converter::JsonLongText => json::texts(true),
             Converter::JsonRaw => json::raw_values(),
             Converter::CsvText => csv::texts(),
         }
@@ -138,9 +144,9 @@ impl Converter {
 /// A kernel that goes from row to row.
 struct Rows {
     f: Builder,
+    fields: Var<P>,
     /// See [`Fields`].
     start: Var<P>,
-    end: Var<P>,
     ends: Var<P>,
     unusual: Var<P>,
     unusual_count: Var<X>,
@@ -155,8 +161,8 @@ impl Rows {
     fn new() -> (Rows, Val<P>) {
         let mut f = Builder::new();
         let (fields, count, out) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
-        let offsets = [offset_of!(Fields, start), offset_of!(Fields, end), offset_of!(Fields, places), offset_of!(Fields, ends), offset_of!(Fields, unusual)];
-        let [start, end, places, ends, unusual] = offsets.map(|offset| {
+        let offsets = [offset_of!(Fields, start), offset_of!(Fields, places), offset_of!(Fields, ends), offset_of!(Fields, unusual)];
+        let [start, places, ends, unusual] = offsets.map(|offset| {
             let pointer = f.ldr_p(fields, offset);
             f.variable(pointer)
         });
@@ -165,7 +171,7 @@ impl Rows {
         let next = f.place_here();
         let place = f.ldr_w_at(places, row);
         let at = f.add_p(start, place);
-        (Rows { f, start, end, ends, unusual, unusual_count, row, count, out, next }, at)
+        (Rows { f, fields, start, ends, unusual, unusual_count, row, count, out, next }, at)
     }
 
     /// Whether a value can end before this byte. `quoted` is 1 if it started after a quote.
@@ -256,67 +262,6 @@ fn booleans() -> Function {
     let ends = rows.ends_at(end, quoted);
     let is_usual = rows.f.and_x(ends, is_word);
     rows.finish(is_true, is_usual, Type::Boolean).finish()
-}
-
-/// Searches for the first of some bytes.
-struct Search<'a> {
-    wanted: &'a [Val<B16>],
-    /// Where to go if none comes before this.
-    end: Var<P>,
-    none: Label,
-}
-
-impl Search<'_> {
-    /// Moves `at` to the first one. If the string is long, most of it is searched 64 bytes at once. This starts new blocks.
-    fn run(&self, f: &mut Builder, at: Var<P>) {
-        let (long, step, found) = (f.label(), f.label(), f.label());
-        let places: Var<X> = f.uninitialized();
-        let hits = self.hits(f, at, 0);
-        let bits = nibbles(f, hits);
-        f.set(places, bits);
-        f.branch_not_zero(places, found);
-
-        // The end is at most as far behind as the slack after it, because the search started before it.
-        let after = f.add_p_imm(at, 16);
-        f.set(at, after);
-        f.place(long);
-        self.stop_at_end(f, at);
-        let hits: Vec<Val<B16>> = [0, 16, 32, 48].into_iter().map(|offset| self.hits(f, at, offset)).collect();
-        let any = hits.into_iter().reduce(|a, b| f.orr(a, b)).unwrap();
-        let any = nibbles(f, any);
-        f.branch_not_zero(any, step);
-        let after = f.add_p_imm(at, 64);
-        f.set(at, after);
-        f.jump(long);
-
-        // It's one of the next 64 bytes.
-        f.place(step);
-        let hits = self.hits(f, at, 0);
-        let bits = nibbles(f, hits);
-        f.set(places, bits);
-        f.branch_not_zero(places, found);
-        let after = f.add_p_imm(at, 16);
-        f.set(at, after);
-        f.jump(step);
-
-        f.place(found);
-        let first = f.trailing_zeros_x(places);
-        let first = f.lsr_x(first, 2);
-        let place = f.add_p(at, first);
-        f.set(at, place);
-        self.stop_at_end(f, at);
-    }
-
-    fn stop_at_end(&self, f: &mut Builder, at: Var<P>) {
-        let left = f.distance(self.end, at);
-        f.branch_x_imm(left, Cond::Le, 0, self.none);
-    }
-
-    fn hits(&self, f: &mut Builder, at: Var<P>, offset: usize) -> Val<B16> {
-        let bytes = f.ldr_q(at, offset).cast();
-        let hits: Vec<Val<B16>> = self.wanted.iter().map(|wanted| f.cmeq_16b(bytes, *wanted)).collect();
-        hits.into_iter().reduce(|a, b| f.orr(a, b)).unwrap()
-    }
 }
 
 /// Four bits for each byte of a comparison.

@@ -87,8 +87,9 @@ pub struct Buffers {
 
 #[derive(Default)]
 struct FieldBuffers {
-    /// Where the field is in the rows that are needed, if that's not all of them.
+    /// Where the field is in the rows that are needed, if that's not all of them, and where long strings end.
     places: Vec<u32>,
+    string_ends: Vec<u32>,
     values: Vec<u8>,
     valid: Vec<u8>,
     unusual: Vec<u32>,
@@ -179,6 +180,8 @@ impl<'a, 'b> Batch<'a, 'b> {
         buffers.fields.resize_with(fields, Default::default);
         buffers.found.places.resize_with(fields, Default::default);
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
+        buffers.found.string_ends.resize_with(fields, Default::default);
+        buffers.found.string_ends.iter_mut().for_each(|ends| ends.resize(ROOM, 0));
         Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers }
     }
 
@@ -274,14 +277,16 @@ impl<'a, 'b> Batch<'a, 'b> {
     fn convert(&mut self, number: usize, rows: Option<&[u32]>) -> Result<()> {
         let Field { ty, column, .. } = self.scan.plan.fields[number];
         let (format, origin) = (&*self.scan.table.format, self.origin);
-        let FieldBuffers { places: some_places, values, valid, unusual, unescaped, .. } = &mut self.buffers.fields[number];
-        let all_places = &self.buffers.found.places[number];
-        let (places, count) = match rows {
-            None => (all_places, self.rows),
+        let FieldBuffers { places: some_places, string_ends: some_ends, values, valid, unusual, unescaped, .. } = &mut self.buffers.fields[number];
+        let (all_places, all_ends) = (&self.buffers.found.places[number], &self.buffers.found.string_ends[number]);
+        let (places, string_ends, count) = match rows {
+            None => (all_places, all_ends, self.rows),
             Some(rows) => {
-                some_places.clear();
-                some_places.extend(rows.iter().map(|row| all_places[*row as usize]));
-                (&*some_places, rows.len())
+                for (some, all) in [(&mut *some_places, all_places), (&mut *some_ends, all_ends)] {
+                    some.clear();
+                    some.extend(rows.iter().map(|row| all[*row as usize]));
+                }
+                (&*some_places, &*some_ends, rows.len())
             }
         };
         let width = ty.stored().width();
@@ -290,7 +295,16 @@ impl<'a, 'b> Batch<'a, 'b> {
         let bytes = self.lines.bytes.as_ptr_range();
         let (kind, ends) = format.converter(column);
         let marks = self.lines.marks;
-        let fields = Fields { start: bytes.start, end: bytes.end, places: places.as_ptr(), ends, separators: marks.separators(), quotes: marks.quotes(), unusual: unusual.as_mut_ptr() };
+        let fields = Fields {
+            start: bytes.start,
+            end: bytes.end,
+            places: places.as_ptr(),
+            ends,
+            separators: marks.separators(),
+            quotes: marks.quotes(),
+            string_ends: string_ends.as_ptr(),
+            unusual: unusual.as_mut_ptr(),
+        };
         let mut left = match kind {
             Some(kind) if count > 0 => unsafe { converter(kind)(&fields, count, values.as_mut_ptr()) as usize },
             _ => {

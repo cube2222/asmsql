@@ -334,6 +334,7 @@ fn texts_and_nulls() {
                 ends: &ENDS,
                 separators: separators.as_ptr(),
                 quotes: quotes.as_ptr(),
+                string_ends: std::ptr::null(),
                 unusual: unusual.as_mut_ptr(),
             };
             let mut memory = compiler::Converter::memory();

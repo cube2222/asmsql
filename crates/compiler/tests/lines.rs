@@ -66,7 +66,7 @@ fn run(converter: Converter, lines: &Lines, interpreted: bool) -> (Vec<u8>, Vec<
         let (mut values, mut unusual) = (vec![0x55u8; count * width], vec![0x5555_5555u32; count + 1]);
         let start = lines.bytes.as_ptr();
         let end = unsafe { start.add(lines.len) };
-        let fields = Fields { start, end, places: lines.places.as_ptr(), ends: &ENDS, separators: null(), quotes: null(), unusual: unusual.as_mut_ptr() };
+        let fields = Fields { start, end, places: lines.places.as_ptr(), ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
         let mut memory = Converter::memory();
         memory.extend([range(&lines.bytes), range(&lines.places), range(&ENDS), range(&values), range(&unusual), range(std::slice::from_ref(&fields))]);
         let left = run(&fields, values.as_mut_ptr(), memory) as usize;

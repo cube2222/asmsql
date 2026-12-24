@@ -29,8 +29,8 @@ pub use generate::{
 };
 pub use interpret::{Results, Rows};
 pub use lines::{
-    ConvertFn, Converter, EscapedTexts, Fields, Guess, JsonFindFn, JsonFinder, JsonLines, JsonSearch, LINES_SLACK, NullsFn, UnescapeFn, csv, ends, json_nulls, parse as parse_value,
-    unescape, unescape_memory,
+    ConvertFn, Converter, EscapedTexts, Fields, Guess, JsonFindFn, JsonFinder, JsonKey, JsonLines, JsonSearch, LINES_SLACK, NullsFn, UnescapeFn, csv, ends, json_nulls,
+    parse as parse_value, unescape, unescape_memory,
 };
 pub use pipeline::{
     BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyText, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,

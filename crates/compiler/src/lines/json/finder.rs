@@ -20,7 +20,11 @@
 //! Lines that aren't as they usually are go to whoever called the kernel. These are ones that are broken before the last key
 //! that's needed, and ones where a key is missing that could be written with escaped characters.
 
-use super::nested::{self, BLOCK, Block, any, bits, fold_brackets, is, load, skip_nested};
+use super::{
+    HAS_ESCAPES,
+    nested::{self, BLOCK, Block, any, bits, fold_brackets, is, load, skip_nested},
+    string_ends,
+};
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ptr::null};
 
@@ -43,6 +47,8 @@ pub struct JsonLines {
     pub rows: *const u32,
     /// For each field, where its value starts in each row. They all have to be 0 before, and stay like this if there is none.
     pub places: *const *mut u32,
+    /// The same for the ends of long strings, see [`Fields::string_ends`](crate::Fields::string_ends). Others can be null.
+    pub string_ends: *const *mut u32,
     pub search: *const Search,
 }
 
@@ -75,6 +81,20 @@ struct KeyInfo {
     number: usize,
     /// The next key of the same group, or null.
     next: *const u8,
+    /// See [`Key::is_long`].
+    is_long: usize,
+}
+
+/// A field to search for.
+#[derive(Clone, Copy, Debug)]
+pub struct Key<'a> {
+    /// As it's written in the file, without its quotes.
+    pub name: &'a [u8],
+    /// See [`JsonLines::places`].
+    pub number: usize,
+    /// Whether it usually has long strings. Then the kernel looks for the end of them, instead of searching for keys in the text, and
+    /// also writes it down. After the last key in a line, only the end of the line matters.
+    pub is_long: bool,
 }
 
 /// Another byte that's compared, apart from the quote.
@@ -95,6 +115,8 @@ pub struct JsonFinder {
     probes: [Option<Probe>; 2],
     /// How many vectors the longest key takes with its quotes.
     vectors: usize,
+    /// Whether any of them has long strings.
+    has_long: bool,
     /// Whether a key that can't be found could be written with other escaped characters than `\u00..`.
     any_escapes: bool,
 }
@@ -130,16 +152,15 @@ const WRONG_PLACE: usize = 6;
 const MOST_QUOTES: usize = 512;
 
 impl JsonSearch {
-    /// For keys as they are written in the file, without their quotes, in the order in which they usually come. Each has a number,
-    /// see [`JsonLines::places`]. The sample is only used to find out what's fast. `None` if there's a key that the kernel can't
-    /// search for.
-    pub fn new(keys: &[(usize, &[u8])], sample: &[u8]) -> Option<JsonSearch> {
+    /// For keys in the order in which they usually come. The sample is only used to find out what's fast. `None` if there's a key
+    /// that the kernel can't search for.
+    pub fn new(keys: &[Key], sample: &[u8]) -> Option<JsonSearch> {
         // After a string, there can only be one of these. So a quote before anything else has to be the first one.
-        let is_clear = |key: &[u8]| key.first().is_none_or(|byte| !b",:}] \t\r".contains(byte));
-        if keys.iter().any(|(_, key)| !is_clear(key) || key.len() + 2 > LONGEST) {
+        let is_clear = |name: &[u8]| name.first().is_none_or(|byte| !b",:}] \t\r".contains(byte));
+        if keys.iter().any(|key| !is_clear(key.name) || key.name.len() + 2 > LONGEST) {
             return None;
         }
-        let quoted: Vec<Vec<u8>> = keys.iter().map(|(_, key)| [b"\"", *key, b"\""].concat()).collect();
+        let quoted: Vec<Vec<u8>> = keys.iter().map(|key| [b"\"", key.name, b"\""].concat()).collect();
         let groups = groups(&quoted);
         let offsets = Offsets::new(&quoted, &groups, sample);
         let longest = quoted.iter().map(|key| key.len()).max().unwrap_or(0);
@@ -153,7 +174,8 @@ impl JsonSearch {
             },
             probes: offsets.0.map(|offset| offset.map(|offset| if same_byte(&quoted, offset).is_some() { Probe::Same } else { Probe::Table })),
             vectors,
-            any_escapes: keys.iter().any(|(_, key)| !key.is_ascii() || key.contains(&b'\\') || key.contains(&b'/')),
+            has_long: keys.iter().any(|key| key.is_long),
+            any_escapes: keys.iter().any(|key| !key.name.is_ascii() || key.name.contains(&b'\\') || key.name.contains(&b'/')),
         };
 
         let (head, size) = (size_of::<Search>() / 16, key_size(vectors) / 16);
@@ -161,14 +183,15 @@ impl JsonSearch {
         let mut memory = vec![[0u8; 16]; head + (keys.len() + 1) * size];
         let start = memory.as_ptr();
         let address = |key: usize| unsafe { start.add(head + key * size) }.cast::<u8>();
-        for (i, (quoted, (number, _))) in quoted.iter().zip(keys).enumerate() {
+        for (i, (quoted, key)) in quoted.iter().zip(keys).enumerate() {
             let entry = &mut memory[head + i * size..][..size];
             for (at, byte) in quoted.iter().enumerate() {
                 entry[at / 16][at % 16] = *byte;
                 entry[vectors + at / 16][at % 16] = 0xff;
             }
             let next = (i + 1..keys.len()).find(|other| groups[*other] == groups[i]).map_or(null(), address);
-            unsafe { entry[2 * vectors..].as_mut_ptr().cast::<KeyInfo>().write(KeyInfo { len: quoted.len(), number: *number, next }) };
+            let info = KeyInfo { len: quoted.len(), number: key.number, next, is_long: key.is_long as usize };
+            unsafe { entry[2 * vectors..].as_mut_ptr().cast::<KeyInfo>().write(info) };
         }
         if vectors > 0 {
             memory[head + keys.len() * size + vectors][0] = 0xff;
@@ -521,11 +544,15 @@ impl Code {
         f.branch_not_zero(known, self.next_place);
         let place = f.distance(value, self.start);
         f.str_w_at(place, places, self.number);
-        let next = f.add_p_imm(self.key, key_size(self.kind.vectors));
-        f.set(self.key, next);
         let left = f.sub_x_imm(self.left, 1);
         f.set(self.left, left);
         f.branch_zero(left, all_found);
+        if self.kind.has_long {
+            self.long_string(value);
+        }
+        let f = &mut self.f;
+        let next = f.add_p_imm(self.key, key_size(self.kind.vectors));
+        f.set(self.key, next);
         f.jump(self.next_place);
 
         // There's something between the key and the colon, or it's a string and not a key.
@@ -555,6 +582,54 @@ impl Code {
 
         f.place(all_found);
         self.leave_line();
+    }
+
+    /// If the current key usually has a long string, finds the end of it, and goes on after that.
+    fn long_string(&mut self, value: Var<P>) {
+        let (is_long, number) = (self.info(offset_of!(KeyInfo, is_long)), self.info(offset_of!(KeyInfo, number)));
+        let f = &mut self.f;
+        let (block, found, done) = (f.label(), f.label(), f.label());
+        let places: Var<X> = f.uninitialized();
+        let is_long = f.ldr_x(self.key, is_long);
+        f.branch_zero(is_long, done);
+        let first = f.ldrb(value, 0);
+        f.branch_x_imm(first, Cond::Ne, b'"' as usize, done);
+        let inside = f.add_p_imm(value, 1);
+        f.set(self.at, inside);
+
+        f.place(block);
+        let bytes = load(f, self.at.fixed());
+        let ends = string_ends(f, bytes);
+        let some = any(f, ends);
+        let ends = bits(f, ends);
+        f.set(places, ends);
+        f.branch_not_zero(some, found);
+        let at = f.add_p_imm(self.at, BLOCK);
+        f.set(self.at, at);
+        f.jump(block);
+
+        f.place(found);
+        let place = f.trailing_zeros_x(places);
+        let place = f.add_p(self.at, place);
+        // Everything before this was searched. The next block starts there.
+        let at = f.sub_p_imm(place, BLOCK - 1);
+        f.set(self.at, at);
+        let zero = f.mov_x_imm(0);
+        f.set(self.found, zero);
+        let byte = f.ldrb(place, 0);
+        let end = f.distance(place, self.start);
+        let escaped = f.constant::<X>(HAS_ESCAPES as u64);
+        let quote = f.constant::<X>(b'"' as u64);
+        let end = f.select_x(byte, Cond::Eq, quote, end, escaped);
+        let number = f.ldr_x(self.key, number);
+        let ends = f.ldr_p(self.arguments, offset_of!(JsonLines, string_ends));
+        let ends = f.ldr_p_at(ends, number);
+        f.str_w_at(end, ends, self.number);
+        f.branch_x(byte, Cond::Eq, quote, done);
+        // If that's a line break, it has to be found again.
+        let at = f.sub_p_imm(self.at, 1);
+        f.set(self.at, at);
+        f.place(done);
     }
 
     /// Goes to the next line, after the last field that's needed in this one.

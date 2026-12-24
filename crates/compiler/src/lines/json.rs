@@ -5,41 +5,60 @@ mod finder;
 mod nested;
 
 pub use escapes::{EscapedTexts, UnescapeFn, memory as unescape_memory, unescape};
-pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch};
+pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key};
 
-use super::{Rows, nibbles};
-use backend::{B16, Cond, Function, X};
-use nested::{BLOCK, bits, is, load, skip_nested, skip_string};
+use super::{Fields, Rows, nibbles};
+use backend::{B16, Builder, Cond, Function, X};
+use nested::{BLOCK, Block, bits, is, load, skip_nested, skip_string};
+use std::{array::from_fn, mem::offset_of};
 
-/// See [`Converter::JsonText`](super::Converter::JsonText).
-pub fn texts() -> Function {
+/// What takes the place of a string's end if there are escaped characters in it. See [`Fields::string_ends`].
+const HAS_ESCAPES: usize = 1;
+
+/// See [`Converter::JsonText`](super::Converter::JsonText) and [`Converter::JsonLongText`](super::Converter::JsonLongText).
+pub fn texts(are_long: bool) -> Function {
     let (mut rows, at) = Rows::new();
     let f = &mut rows.f;
-    let unusual = f.label();
-    let first = f.ldrb(at, 0);
+    let (unusual, search, found, write) = (f.label(), f.label(), f.label(), f.label());
+    let places = f.uninitialized::<X>();
     let from = f.add_p_imm(at, 1);
     let (from, to) = (f.variable(from), f.variable(from));
+    let first = f.ldrb(at, 0);
     f.branch_x_imm(first, Cond::Ne, b'"' as usize, unusual);
-    let found = f.label();
-    let places = f.uninitialized::<X>();
-    let next = f.place_here();
+    if are_long {
+        let ends = f.ldr_p(rows.fields, offset_of!(Fields, string_ends));
+        let end = f.ldr_w_at(ends, rows.row);
+        f.branch_zero(end, search);
+        f.branch_x_imm(end, Cond::Eq, HAS_ESCAPES, unusual);
+        let end = f.add_p(rows.start, end);
+        f.set(to, end);
+        f.jump(write);
+    }
+
+    f.place(search);
     let bytes = load(f, to.fixed());
     // The line ends at a line break at the latest.
-    let hits = [b'"', b'\\', b'\n'].map(|byte| is(f, bytes, byte));
-    let hits = hits.into_iter().reduce(|a, b| std::array::from_fn(|i| f.orr(a[i], b[i]))).unwrap();
-    let hits = bits(f, hits);
-    f.set(places, hits);
-    f.branch_not_zero(hits, found);
+    let ends = string_ends(f, bytes);
+    let ends = bits(f, ends);
+    f.set(places, ends);
+    f.branch_not_zero(ends, found);
     let after = f.add_p_imm(to, BLOCK);
     f.set(to, after);
-    f.jump(next);
+    f.jump(search);
     f.place(found);
     let first = f.trailing_zeros_x(places);
     let end = f.add_p(to, first);
     f.set(to, end);
     let last = f.ldrb(end, 0);
     f.branch_x_imm(last, Cond::Ne, b'"' as usize, unusual);
+    f.place(write);
     rows.finish_text(from..to, unusual)
+}
+
+/// Where a string can end, or has an escaped character.
+fn string_ends(f: &mut Builder, bytes: Block) -> Block {
+    let hits = [b'"', b'\\', b'\n'].map(|byte| is(f, bytes, byte));
+    hits.into_iter().reduce(|a, b| from_fn(|i| f.orr(a[i], b[i]))).unwrap()
 }
 
 /// See [`Converter::JsonRaw`](super::Converter::JsonRaw).

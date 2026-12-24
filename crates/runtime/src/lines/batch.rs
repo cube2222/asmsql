@@ -1,6 +1,6 @@
 //! Batches of lines. Their fields are only converted to values once something needs them.
 
-use super::{Broken, Finder, Found, LineTable, Lines, Scan, Unescaped, Value};
+use super::{Broken, Finder, Format, Found, LineTable, Lines, Scan, Unescaped, Value};
 use crate::{
     Error, Result,
     batch::{Columns, Picked, Results, TextKernels, stored_columns},
@@ -21,11 +21,28 @@ pub struct ScanPlan<'a> {
     fields: Vec<Field>,
     /// Where each column of the query is: its field, and which of the outputs it is.
     outputs: Vec<(usize, usize)>,
-    /// Finds all of the fields.
+    pub finders: Finders,
+}
+
+/// These find the fields in a file.
+pub struct Finders {
+    /// Finds all of them.
     all: Box<dyn Finder>,
     /// Finds only those that filters need, and only the others. If few rows are left after filtering, that's faster. `None`
     /// if one of the two has no fields.
     separate: Option<[Box<dyn Finder>; 2]>,
+}
+
+impl Finders {
+    fn new(fields: &[Field], format: &dyn Format) -> Self {
+        let finder = |is_wanted: &dyn Fn(&Field) -> bool| {
+            let wanted: Vec<(usize, usize)> = fields.iter().enumerate().filter(|(_, field)| is_wanted(field)).map(|(i, field)| (i, field.column)).collect();
+            format.finder(&wanted)
+        };
+        let is_mixed = fields.iter().any(|field| field.is_first) && !fields.iter().all(|field| field.is_first);
+        let separate = is_mixed.then(|| [finder(&|field| field.is_first), finder(&|field| !field.is_first)]);
+        Finders { all: finder(&|_| true), separate }
+    }
 }
 
 struct Field {
@@ -49,13 +66,13 @@ impl<'a> ScanPlan<'a> {
         let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().map(field).collect();
         let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
         let outputs = (0..kernels.columns.len()).map(|column| place(column).expect("all columns are read")).collect();
-        let finder = |is_wanted: &dyn Fn(&Field) -> bool| {
-            let wanted: Vec<(usize, usize)> = fields.iter().enumerate().filter(|(_, field)| is_wanted(field)).map(|(i, field)| (i, field.column)).collect();
-            table.format.finder(&wanted)
-        };
-        let is_mixed = fields.iter().any(|field| field.is_first) && !fields.iter().all(|field| field.is_first);
-        let separate = is_mixed.then(|| [finder(&|field| field.is_first), finder(&|field| !field.is_first)]);
-        ScanPlan { kernels, all: finder(&|_| true), separate, columns: fields.iter().map(|field| field.column).collect(), fields, outputs }
+        let finders = Finders::new(&fields, &*table.format);
+        ScanPlan { kernels, columns: fields.iter().map(|field| field.column).collect(), fields, outputs, finders }
+    }
+
+    /// For a file that has its own format.
+    pub fn finders_for(&self, format: &dyn Format) -> Finders {
+        Finders::new(&self.fields, format)
     }
 }
 
@@ -139,6 +156,7 @@ struct Origin<'a> {
 
 pub struct Batch<'a, 'b> {
     scan: &'a Scan<'a>,
+    finders: &'a Finders,
     origin: Origin<'a>,
     lines: Lines<'a>,
     /// Where the current batch starts, and the next line after it.
@@ -156,12 +174,12 @@ pub struct Batch<'a, 'b> {
 }
 
 impl<'a, 'b> Batch<'a, 'b> {
-    pub fn new(scan: &'a Scan<'a>, file: usize, lines: Lines<'a>, start: u64, buffers: &'b mut Buffers) -> Self {
+    pub fn new(scan: &'a Scan<'a>, file: usize, finders: &'a Finders, lines: Lines<'a>, start: u64, buffers: &'b mut Buffers) -> Self {
         let fields = scan.plan.fields.len();
         buffers.fields.resize_with(fields, Default::default);
         buffers.found.places.resize_with(fields, Default::default);
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
-        Batch { scan, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers }
+        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers }
     }
 
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
@@ -181,10 +199,9 @@ impl<'a, 'b> Batch<'a, 'b> {
             field.outputs.iter_mut().for_each(|output| output.results.start_batch());
         }
         self.left = 0;
-        let plan = &self.scan.plan;
-        let (finder, others) = match &plan.separate {
+        let (finder, others) = match &self.finders.separate {
             Some([first, _]) if !self.buffers.together => (first, Others::Nowhere),
-            _ => (&plan.all, Others::Everywhere),
+            _ => (&self.finders.all, Others::Everywhere),
         };
         self.buffers.found.starts.clear();
         self.begin = self.at;
@@ -236,7 +253,7 @@ impl<'a, 'b> Batch<'a, 'b> {
 
     /// Finds the fields that no filter needs, if they weren't found in these rows yet.
     fn find_others(&mut self, rows: Option<&[u32]>) -> Result<()> {
-        let Some([_, others]) = &self.scan.plan.separate else { return Ok(()) };
+        let Some([_, others]) = &self.finders.separate else { return Ok(()) };
         let every: Vec<u32>;
         let rows = match (self.others, rows) {
             (Others::Everywhere, _) | (Others::Some, Some(_)) => return Ok(()),
@@ -375,7 +392,7 @@ mod tests {
         let long = "a string with an address";
         let csv = format!("n,s\n7,{long}\n{}", ",\n".repeat(BATCH + 5));
         let json = format!("{{\"n\": 7, \"s\": \"{long}\"}}\n{{\"n\": null, \"s\": null}}\n{}", "{}\n".repeat(BATCH + 5));
-        for (format, file) in [(LineFormat::Csv { delimiter: b',' }, csv), (LineFormat::Json, json)] {
+        for (format, file) in [(LineFormat::Csv { delimiter: None }, csv), (LineFormat::Json, json)] {
             let bytes = [file.as_bytes(), &[0; LINES_SLACK]].concat();
             let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
             let table = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap();
@@ -388,7 +405,7 @@ mod tests {
             table.format.explore(bytes, &scan.plan.columns, &mut marks);
             table.format.lines(bytes, State::default(), &mut marks);
             let mut buffers = Buffers::default();
-            let mut batch = Batch::new(&scan, 0, Lines { bytes, start, marks: &marks }, 0, &mut buffers);
+            let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, marks: &marks }, 0, &mut buffers);
             let mut row = 0;
             while let Some(rows) = batch.next().unwrap() {
                 let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());

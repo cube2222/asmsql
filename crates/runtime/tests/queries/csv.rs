@@ -1,7 +1,7 @@
 //! CSV files, and others with something else between the values.
 
 use crate::{common::*, lines::*};
-use runtime::{Filtering, LineFormat, Type};
+use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type};
 
 /// Writes a table in one or more files, with everything that the format allows. Also returns what's between the values.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> (LineFormat, Vec<String>) {
@@ -35,10 +35,10 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> (LineF
     for file in files.iter_mut().filter(|_| random.below(2) == 0) {
         file.truncate(file.trim_end_matches(['\r', '\n']).len());
     }
-    (LineFormat::Csv { delimiter: delimiter as u8 }, files)
+    (LineFormat::Csv { delimiter: Some(delimiter as u8) }, files)
 }
 
-const COMMAS: LineFormat = LineFormat::Csv { delimiter: b',' };
+const COMMAS: LineFormat = LineFormat::Csv { delimiter: Some(b',') };
 
 /// The names of the columns, and the rows, with `NULL` in place of nulls.
 fn read(file: &str) -> (Vec<String>, Vec<Vec<String>>) {
@@ -88,13 +88,118 @@ fn names() {
     assert_eq!(names("name,city\nann,rome\n"), "name city");
     assert_eq!(names("\u{feff}a,b\n1,2\n"), "a b");
     assert_eq!(names("a,,b,a,A,a_1\n1,2,3,4,5,6\n"), "a column1 b a_1 A_2 a_1_1");
-    // The first line is a row if there's anything but text in it.
-    assert_eq!(read("ann,5\nbob,6\n"), (vec!["column0".into(), "column1".into()], vec![vec!["ann".into(), "5".into()], vec!["bob".into(), "6".into()]]));
     assert_eq!(names(&["1"; 11].join(",")), (0..11).map(|i| format!("column{i:02}")).collect::<Vec<_>>().join(" "));
-    // Every file has the same names.
+}
+
+/// The first line has names if one of them doesn't fit the values below, or if everything is text.
+#[test]
+fn headers() {
+    for (file, expected) in [
+        ("x,2.5\nann,rome\nbob,paris\n", "x 2.5"),
+        ("x,1\n5,6\n7,8\n", "x 1"),
+        ("5\nx\ny\n", "5"),
+        ("true,1\n5,2\n", "true 1"),
+        ("a,\n1,2\n", "a column1"),
+        ("a,b\n", "a b"),
+        // Rows.
+        ("ann,5\nbob,6\n", "column0 column1"),
+        ("country,2019,2020\nfr,1,2\nde,3,4\n", "column0 column1 column2"),
+        ("1,2\n5,x\n7,y\n", "column0 column1"),
+        ("2020-01-01,5\nabc,6\n", "column0 column1"),
+        (",5\na,6\n", "column0 column1"),
+        ("x,5\n", "column0 column1"),
+        // Numbers fit other numbers, and those that start with zeros as well, although they are text.
+        ("1.5,1\n2,3\n", "column0 column1"),
+        ("007,1\n5,3\n", "column0 column1"),
+    ] {
+        let (names, rows) = read(file);
+        assert_eq!(names.join(" "), expected, "{file:?}");
+        assert_eq!(rows.len(), file.lines().count() - !expected.contains("column0") as usize, "{file:?}");
+    }
+    // Empty lines before that don't count, but if there's a single column, they do later.
+    for start in ["\n", "\n\n\n", "\r\n\r\n", "\u{feff}\n"] {
+        assert_eq!(read(&format!("{start}a,b\n1,x\n")), read("a,b\n1,x\n"), "{start:?}");
+        assert_eq!(read(&format!("{start}5\n\n6\n")), (vec!["column0".into()], vec![vec!["NULL".into()], vec!["5".into()], vec!["6".into()]]), "{start:?}");
+        assert_eq!(read(&format!("{start}\"a,b\",\"c\nd\"\n1,2\n")).0, ["a,b", "c\nd"], "{start:?}");
+    }
+}
+
+/// The names of the columns, in a file where nobody says what's between them.
+#[test]
+fn delimiters() {
     let engine = engine_with(5, Filtering::Adaptive);
-    assert!(open(&engine, COMMAS, &["a,b\n1,2\n", "a,b\n3,4\n"], false).is_ok());
-    error_of(open(&engine, COMMAS, &["a,b\n1,2\n", "b,a\n3,4\n"], false).map(|_| ()));
+    let columns = |file: &str| {
+        let table = open(&engine, LineFormat::Csv { delimiter: None }, &[file], false).unwrap();
+        table.schema().columns.into_iter().map(|column| column.name).collect::<Vec<_>>()
+    };
+    for (file, expected) in [
+        ("a,b\n1,2\n", vec!["a", "b"]),
+        ("a|b\n1|2\n", vec!["a", "b"]),
+        ("a;b\n1;2\n", vec!["a", "b"]),
+        ("a\tb\n1\t2\n", vec!["a", "b"]),
+        // Others in the values, with and without quotes.
+        ("a;b\n1,5;2\n3;4,5\n", vec!["a", "b"]),
+        ("a;b\n\"x,1;2\";3\n\"y\n,2;4\";5\n", vec!["a", "b"]),
+        ("a|b,c|d\n1|x,y|2\n3|z|4\n", vec!["a", "b,c", "d"]),
+        ("id,path\n1,a|b|c\n2,d|e|f\n", vec!["id", "path"]),
+        ("x;y\n1,5;2,5\n3,5;4,5\n", vec!["x", "y"]),
+        // More columns are better, and otherwise the first one of these.
+        ("1|a,b,c\n2|d,e,5\n", vec!["1|a", "b", "c"]),
+        ("1,2;3\n4,5;6\n", vec!["column0", "column1"]),
+        // Some lines may have more or fewer values, but not most of them.
+        ("a;b;c\n1;2;3\n4;5\n6;7;8\n", vec!["a", "b", "c"]),
+        ("text\nhello; world\nbye\n", vec!["text"]),
+        ("text\nhello\n", vec!["text"]),
+        ("\u{feff}\n\na;b\n1;2\n", vec!["a", "b"]),
+    ] {
+        assert_eq!(columns(file), expected, "{file:?}");
+    }
+}
+
+/// Files of which the columns are in another order, or where some are missing.
+#[test]
+fn several_files() {
+    let first = "a,b,c\n1,x,1.5\n";
+    for (other, expected) in [
+        ("a,b,c\n2,y,2.5\n3,z,3.5\n", Ok(["2 y 2.5", "3 z 3.5"])),
+        ("c,a,b\n2.5,2,y\n3.5,3,z\n", Ok(["2 y 2.5", "3 z 3.5"])),
+        ("\n\nB,C,A\ny,2.5,2\nz,3.5,3", Ok(["2 y 2.5", "3 z 3.5"])),
+        ("d,c,b,a\n0,2.5,\"y\",2\n,3.5,z,3\n", Ok(["2 y 2.5", "3 z 3.5"])),
+        ("a,b,c,d,e\n2,y,2.5,0,0\n3,z,3.5\n", Ok(["2 y 2.5", "3 z 3.5"])),
+        ("c,a\n2.5,2\n3.5,3\n", Err("there's no column `b`, which is in the first file")),
+        ("x,y,z\n1,2,3\n", Err("the first line has other names than in the first file")),
+        ("\"c,a\n2.5,2\n3.5,3\n", Err("this value starts with a quote, but there's no other one that ends it")),
+    ] {
+        for piece in [1, 4, 1 << 20] {
+            // Only the first file is in the sample.
+            let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..Default::default() });
+            engine.add("t", open(&engine, COMMAS, &[first, other, "", first], piece == 4).unwrap());
+            let run = |sql: &str| engine.query(sql).map(|result| texts(cells(&result)).into_iter().map(|row| row.into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>());
+            for sql in ["SELECT a, b, c FROM t", "SELECT a, b, c FROM t WHERE a > 0"] {
+                match expected {
+                    Ok(rows) => assert_eq!(run(sql).unwrap(), ["1 x 1.5", rows[0], rows[1], "1 x 1.5"], "{other:?}"),
+                    Err(message) => assert!(error_of(run(sql)).ends_with(message), "{other:?}"),
+                }
+            }
+            // If a query doesn't need what's missing, or doesn't get that far, nothing is wrong.
+            assert_eq!(run("SELECT a FROM t LIMIT 1").unwrap(), ["1"]);
+            if !matches!(expected, Err(message) if !message.contains("column")) {
+                assert_eq!(run("SELECT a FROM t").unwrap(), ["1", "2", "3", "1"], "{other:?}");
+                assert_eq!(run("SELECT sum(c), count(*) FROM t WHERE a > 1").unwrap(), ["6.0 2"], "{other:?}");
+            }
+            // The types can come from all of them.
+            let mut engine = engine_with(piece, Filtering::Adaptive);
+            match (open(&engine, COMMAS, &["a,b,c\n1,5,\n", other], false), expected) {
+                (Err(Error::File(_)), Err(message)) => assert!(!message.contains("column")),
+                (table, _) => {
+                    let table = table.unwrap();
+                    assert_eq!(table.schema().columns.iter().map(|column| column.ty).collect::<Vec<_>>(), [Type::Int64, if other.starts_with("c,a\n") { Type::Int64 } else { Type::Text }, Type::Float64]);
+                    engine.add("t", table);
+                    assert_eq!(cells(&engine.query("SELECT a FROM t").unwrap()).len(), 3);
+                }
+            }
+        }
+    }
 }
 
 #[test]

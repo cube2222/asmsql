@@ -8,15 +8,22 @@
 
 use super::split::{STATES, State};
 use crate::kernels::{marker, unquote};
-use compiler::csv::{Before, MARKED_AT_ONCE, Marked, Marker, Unquoted, numbers_after_end};
+use compiler::csv::{Before, MARKED_AT_ONCE, Marked, Marker, Unquoted};
 use std::ops::Range;
 
+/// At the start of a file, if there was nothing before except for empty lines. These don't count.
+pub const EMPTY: State = State(0);
 /// Where a value can start. After a quote in a value that started with one, it's the same: either that was the end of it, or
 /// another quote continues it.
-const START: State = State(0);
+const START: State = State(1);
 /// In a value, or after one in quotes.
-const INSIDE: State = State(1);
-const QUOTED: State = State(2);
+const INSIDE: State = State(2);
+const QUOTED: State = State(3);
+
+/// What can come before the first line: other line breaks, and the bytes of the mark that says that a file is in UTF-8.
+pub fn is_nothing(byte: &u8) -> bool {
+    b"\r\n\xef\xbb\xbf".contains(byte)
+}
 
 /// How many numbers with marks to look at before checking again whether all states are the same.
 const AT_ONCE: usize = 4;
@@ -29,22 +36,25 @@ pub struct Marks {
     breaks: Vec<u64>,
     quotes: Vec<u64>,
     len: usize,
-    /// How many numbers with only separators have to come after them.
-    after: usize,
     /// How many numbers come before the first quote. Their marks are right, unless all of that is in quotes.
     before_quotes: usize,
-    /// What comes after that for each state, until all states are the same: separators and line breaks.
-    firsts: [[Vec<u64>; 2]; STATES],
+    /// What comes after that for each state but the first one, until all of them are the same: separators and line breaks.
+    firsts: [[Vec<u64>; 2]; STATES - 1],
 }
 
 impl Marks {
-    /// Marks some bytes (at least one), for lines with this many columns. [`LINES_SLACK`](compiler::LINES_SLACK) more bytes must be
-    /// readable. Returns the state after them for each one in which they could start. The marks can only be used after
-    /// [`Marks::start_in`].
-    pub fn mark(&mut self, bytes: &[u8], kind: Marker, columns: usize) -> [State; STATES] {
+    /// Marks some bytes (at least one). [`LINES_SLACK`](compiler::LINES_SLACK) more bytes must be readable. Returns the state after
+    /// them for each one in which they could start. The marks can only be used after [`Marks::start_in`].
+    pub fn mark(&mut self, bytes: &[u8], kind: Marker) -> [State; STATES] {
+        let [start, inside, quoted] = self.mark_from_all(bytes, kind);
+        [if bytes.iter().all(is_nothing) { EMPTY } else { start }, start, inside, quoted]
+    }
+
+    fn mark_from_all(&mut self, bytes: &[u8], kind: Marker) -> [State; STATES - 1] {
         let (steps, count) = (bytes.len().div_ceil(MARKED_AT_ONCE), bytes.len().div_ceil(64));
-        (self.len, self.after) = (bytes.len(), numbers_after_end(columns));
-        let room = 2 * steps + self.after + 1;
+        self.len = bytes.len();
+        // Kernels also read the number after the last one.
+        let room = 2 * steps + 1;
         for marks in [&mut self.separators, &mut self.breaks, &mut self.quotes].into_iter().filter(|marks| marks.len() < room) {
             marks.resize(room, 0);
         }
@@ -88,7 +98,7 @@ impl Marks {
             let (separators_left, breaks_left) = (self.separators[at..].as_mut_ptr(), self.breaks[at..].as_mut_ptr());
             let unquoted = Unquoted { separators: separators_left, breaks: breaks_left, quotes: self.quotes[at..].as_ptr(), separators_left, breaks_left };
             unsafe { unquote()(&unquoted, count - at, &mut before[0]) };
-            before = [before[0]; STATES];
+            before = [before[0]; STATES - 1];
         }
         before.map(|Before { quoted, ends }| match ends >> ((bytes.len() - 1) % 64) & 1 {
             _ if quoted != 0 => QUOTED,
@@ -103,21 +113,43 @@ impl Marks {
             self.separators[..self.before_quotes].fill(0);
             self.breaks[..self.before_quotes].fill(0);
         }
-        for (marks, first) in [&mut self.separators, &mut self.breaks].into_iter().zip(&self.firsts[state.0 as usize]) {
+        for (marks, first) in [&mut self.separators, &mut self.breaks].into_iter().zip(&self.firsts[state.0.saturating_sub(1) as usize]) {
             marks[self.before_quotes..][..first.len()].copy_from_slice(first);
         }
-        // Kernels stop at these if there's nothing else.
-        let after = &mut self.separators[self.len / 64..];
-        after[0] |= u64::MAX << (self.len % 64);
-        after[1..=self.after].fill(u64::MAX);
     }
 
-    /// From the end of the first line to the end of the last one, after their line breaks. `None` if there is none.
-    pub fn lines(&self) -> Option<Range<usize>> {
+    /// From the end of the first line that ends at this place or later to the end of the last one, after their line breaks. `None` if
+    /// there is none.
+    pub fn lines(&self, from: usize) -> Option<Range<usize>> {
         let breaks = &self.breaks[..self.len.div_ceil(64)];
-        let first = breaks.iter().position(|marks| *marks != 0)?;
+        let marks = |number: usize| if number == from / 64 { breaks[number] & u64::MAX << (from % 64) } else { breaks[number] };
+        let first = (from / 64..breaks.len()).find(|number| marks(*number) != 0)?;
         let last = breaks.iter().rposition(|marks| *marks != 0)?;
-        Some(first * 64 + breaks[first].trailing_zeros() as usize + 1..(last + 1) * 64 - breaks[last].leading_zeros() as usize)
+        Some(first * 64 + marks(first).trailing_zeros() as usize + 1..(last + 1) * 64 - breaks[last].leading_zeros() as usize)
+    }
+
+    /// How many values there are in each line, apart from empty ones. That only works from the start of a file.
+    pub fn values_per_line(&mut self, bytes: &[u8], delimiter: u8) -> Vec<usize> {
+        self.mark(bytes, Marker { delimiter, separators: true });
+        self.start_in(EMPTY);
+        let (mut counts, mut count, mut start) = (vec![], 0, 0);
+        for (number, (separators, breaks)) in self.separators.iter().zip(&self.breaks).enumerate().take(bytes.len().div_ceil(64)) {
+            let (mut separators, mut breaks) = (*separators, *breaks);
+            while breaks != 0 {
+                let end = breaks.trailing_zeros();
+                let line = u64::MAX >> (63 - end);
+                count += (separators & line).count_ones() as usize;
+                let end = number * 64 + end as usize;
+                if !matches!(&bytes[start..end], b"" | b"\r") {
+                    counts.push(count);
+                }
+                (count, start) = (0, end + 1);
+                separators &= !line;
+                breaks &= breaks - 1;
+            }
+            count += separators.count_ones() as usize;
+        }
+        counts
     }
 
     pub fn separators(&self) -> *const u64 {

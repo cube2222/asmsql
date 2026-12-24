@@ -114,7 +114,7 @@ pub const MOST_COLUMNS: usize = 1000;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ColumnSearch {
-    /// After the last line, all bits are set, for as many numbers as [`numbers_after_end`] says.
+    /// One number after the one with the end of the last line has to be readable.
     pub separators: *const u64,
     /// See [`LineSearch`].
     pub starts: *const u32,
@@ -128,12 +128,6 @@ pub struct ColumnSearch {
 
 /// Takes how many lines there are, which is at least one. Always returns 0.
 pub type ColumnsFn = unsafe extern "C" fn(*const ColumnSearch, usize) -> u64;
-
-/// How many numbers with only separators have to follow the marks. So a line with too few columns ends the search, even if it's the
-/// last one.
-pub const fn numbers_after_end(columns: usize) -> usize {
-    columns / 64 + 3
-}
 
 /// To get to a column that's at most this many separators away, their bits are removed one after the other. That's faster than
 /// counting them.
@@ -270,7 +264,7 @@ impl Line {
         // A constant for each column would be too many of them.
         let distance = if distance < 1 << 16 { f.mov_x_imm(distance) } else { f.constant::<X>(distance as u64) };
         let left = f.variable(distance);
-        let (further, again) = (f.label(), f.label());
+        let (further, again, missing) = (f.label(), f.label(), f.label());
         f.place(again);
         // For each byte, how many bits there are up to the end of it.
         let marks = f.fmov_d_x(self.marks);
@@ -318,8 +312,18 @@ impl Line {
         f.set(left, less);
         let base = f.add_x_imm(self.base, 64);
         f.set(self.base, base);
+        f.branch_x(base, Cond::Above, self.end, missing);
         self.load();
         self.f.jump(again);
+
+        // The same happens for all columns after this one.
+        let f = &mut self.f;
+        f.place(missing);
+        let none = f.mov_x_imm(0);
+        f.set(self.marks, none);
+        let end = f.get(self.end);
+        self.write(column, end);
+        self.f.jump(found);
     }
 
     /// The column starts after this separator. If that isn't in this line anymore, the line doesn't have the column.

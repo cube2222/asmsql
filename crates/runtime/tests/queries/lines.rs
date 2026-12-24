@@ -212,7 +212,7 @@ fn any_bytes_in_any_pieces() {
         "{\"b\": \"y\", \"a\": 2}\n", "{\"b\": {\"a\": [1, \"}\"]}, \"a\": 3}\n", "\u{feff}", "é",
     ];
     const CSV: [&str; 18] = ["a", "b", ",", ",", "\n", "\n", "\"", "\"\"", "\"x\"", "\"x\ny\"", "\r\n", "1", "2.5", "a,b\n", "1,\"q \"\"r\"\"\"\n", ",\n", "\u{feff}", "2020-01-01"];
-    let csv = LineFormat::Csv { delimiter: b',' };
+    let csv = LineFormat::Csv { delimiter: Some(b',') };
     let random = &mut Random(3);
     let mut engines = [1 << 20, 1, 2, 3, 7, 10, 25].map(|piece| (piece, engine_with(piece, [Filtering::First, Filtering::Together][piece % 2])));
     let mut valid = [0; 2];
@@ -253,7 +253,7 @@ fn first_rows() {
     let numbers = |from: usize, line: &dyn Fn(usize) -> String| (from..from + 5000).map(line).collect::<String>();
     let json = |from| numbers(from, &|i| format!("{{\"x\": \"{}\", \"i\": {i}}}\n", "x".repeat(i % 50)));
     let csv = |from| format!("x,i\n{}", numbers(from, &|i| format!("\"{}\n\",{i}\n", "x".repeat(i % 50))));
-    for (format, files) in [(LineFormat::Json, [json(0), json(5000)]), (LineFormat::Csv { delimiter: b',' }, [csv(0), csv(5000)])] {
+    for (format, files) in [(LineFormat::Json, [json(0), json(5000)]), (LineFormat::Csv { delimiter: Some(b',') }, [csv(0), csv(5000)])] {
         for is_slow in [false, true] {
             let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 100, ..Default::default() }, ..Default::default() });
             engine.add("t", open(&engine, format, &files, is_slow).unwrap());
@@ -292,7 +292,7 @@ fn many_files() {
 /// Also if lines are longer than a piece, so that some have no line that ends in them.
 #[test]
 fn a_limit_stops_reading() {
-    for (format, is_json) in [(LineFormat::Json, true), (LineFormat::Csv { delimiter: b',' }, false)] {
+    for (format, is_json) in [(LineFormat::Json, true), (LineFormat::Csv { delimiter: Some(b',') }, false)] {
         let line = |i: usize| if is_json { format!("{{\"i\": {i}, \"x\": \"{}\"}}\n", "x".repeat(1000)) } else { format!("{i},{}\n", "x".repeat(1000)) };
         let bytes = (if is_json { "" } else { "i,x\n" }.to_string() + &(0..20_000).map(line).collect::<String>()).into_bytes();
         for piece in [300, 100_000] {
@@ -313,7 +313,7 @@ fn a_limit_stops_reading() {
 #[test]
 fn errors_after_a_limit() {
     const BAD: usize = 7000;
-    let csv = LineFormat::Csv { delimiter: b',' };
+    let csv = LineFormat::Csv { delimiter: Some(b',') };
     // A value that doesn't fit, and a line where it can't be found.
     for (format, bad, message) in [
         (LineFormat::Json, "{\"n\": 7000, \"i\": \"x\"}", "`\"x\"`"),
@@ -358,7 +358,7 @@ fn values_that_come_later() {
         assert_eq!(rows(&engine.query("SELECT count(*), sum(i) FROM t").unwrap()), [[Some(12), Some(12)]]);
         engine.query("SELECT x FROM t").map(|result| texts(cells(&result)).swap_remove(10).swap_remove(0))
     };
-    let (json, csv) = (LineFormat::Json, LineFormat::Csv { delimiter: b',' });
+    let (json, csv) = (LineFormat::Json, LineFormat::Csv { delimiter: Some(b',') });
     for (format, first, later, expected) in [
         // Rounded to the closest one, and to the even one in the middle.
         (json, "5", "1.7", Some("2")), (json, "5", "2.5", Some("2")), (json, "5", "-3.5", Some("-4")), (json, "5", "1e3", Some("1000")), (json, "5", "null", None),
@@ -387,7 +387,7 @@ fn values_that_come_later() {
 /// Files that aren't there, are empty, or have no rows.
 #[test]
 fn empty_files() {
-    for format in [LineFormat::Json, LineFormat::Csv { delimiter: b',' }] {
+    for format in [LineFormat::Json, LineFormat::Csv { delimiter: Some(b',') }] {
         // An empty line can be a row in CSV.
         let files = ["", "\n", "\n\n", "\r\n", "\u{feff}"];
         for file in &files[..if format == LineFormat::Json { 5 } else { 1 }] {
@@ -409,7 +409,7 @@ fn wrong_estimates() {
         let text = |row: usize| "x".repeat(if row < count { first } else { others });
         let json: String = values.iter().enumerate().map(|(row, value)| format!("{{\"v\": {value}, \"row\": {row}, \"s\": \"{}\"}}\n", text(row))).collect();
         let csv: String = values.iter().enumerate().map(|(row, value)| format!("{value},{row},{}\n", text(row))).collect();
-        for (format, file) in [(LineFormat::Json, json), (LineFormat::Csv { delimiter: b',' }, format!("v,row,s\n{csv}"))] {
+        for (format, file) in [(LineFormat::Json, json), (LineFormat::Csv { delimiter: Some(b',') }, format!("v,row,s\n{csv}"))] {
             let engine = |sample: usize| {
                 let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample, piece: 100_000, ..Default::default() }, ..Default::default() });
                 let table = open(&engine, format, &[&file], false).unwrap();

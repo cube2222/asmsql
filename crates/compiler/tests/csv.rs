@@ -181,14 +181,11 @@ fn marks() {
     }
 }
 
-/// Marks for a file without quotes, as bits, and with separators after the end.
+/// Marks as bits, and some more numbers after them, where they can be anything.
 fn bits(marks: impl Iterator<Item = bool>, after: usize) -> Vec<u64> {
     let marks: Vec<bool> = marks.collect();
     let mut bits: Vec<u64> = marks.chunks(64).map(|marks| marks.iter().rev().fold(0, |bits, mark| bits << 1 | *mark as u64)).collect();
-    if after > 0 && marks.len() % 64 > 0 {
-        *bits.last_mut().unwrap() |= u64::MAX << (marks.len() % 64);
-    }
-    bits.extend(vec![u64::MAX; after]);
+    bits.extend(vec![0; after]);
     bits.shrink_to_fit();
     bits
 }
@@ -256,7 +253,7 @@ fn finds_columns() {
             let count = if random.below(10) == 0 { 1 + random.below(2 * columns) } else { columns };
             file += &((0..count).map(|_| value(random)).collect::<Vec<_>>().join(",") + "\n");
         }
-        let separators = bits(file.bytes().map(|byte| byte == b',' || byte == b'\n'), numbers_after_end(columns));
+        let separators = bits(file.bytes().map(|byte| byte == b',' || byte == b'\n'), 1);
         let (starts, ends): (Vec<u32>, Vec<u32>) = simple_lines(file.as_bytes(), 0, true).into_iter().unzip();
         let wanted = random.pick(&[1, 2, 5, columns]);
         let mut needed: Vec<usize> = (0..wanted).map(|_| random.below(columns)).collect();
@@ -324,7 +321,7 @@ fn texts_and_nulls() {
         }
         let len = file.len();
         let (separators, _, _) = simple_marks(&file, State::Start);
-        let (separators, quotes) = (bits(separators.into_iter(), 3), bits(file.iter().map(|byte| *byte == b'"').chain([false; 128]), 0));
+        let (separators, quotes) = (bits(separators.into_iter(), 1), bits(file.iter().map(|byte| *byte == b'"').chain([false; 128]), 0));
         file.extend((0..LINES_SLACK).map(|_| random.pick(b"\",\na")));
         file.shrink_to_fit();
         for i in 0..if round < 50 { 2 } else { 1 } {

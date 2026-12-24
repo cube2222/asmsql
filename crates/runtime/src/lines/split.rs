@@ -12,7 +12,8 @@
 //! because it can be a header.
 //!
 //! In CSV files, a line break can also be a part of a value. Whether it is depends on the quotes in all pieces before. So
-//! every piece is searched for quotes first, and waits if those before it aren't done with that.
+//! every piece is searched for quotes first, and waits if those before it aren't done with that. This also makes sure that the
+//! first line of a file is known before others are processed, because it says where the columns are.
 
 use super::{Format, marks::Marks};
 use crate::schedule::Fetched;
@@ -28,7 +29,7 @@ use std::{
 pub struct State(pub u8);
 
 /// How many different states there can be. The first one is where files start.
-pub const STATES: usize = 3;
+pub const STATES: usize = 4;
 
 /// A piece of a file.
 pub struct Piece {
@@ -72,6 +73,8 @@ struct Progress {
     /// The first piece whose state isn't known, and the state before it.
     next: usize,
     state: State,
+    /// What there is of the first line of the file, until it's complete.
+    first_line: Option<Vec<u8>>,
     /// Pieces that wait for this, and the state after them for each one before them.
     waiting: BTreeMap<usize, (Piece, [State; STATES])>,
     parts: BTreeMap<usize, Part>,
@@ -92,21 +95,30 @@ impl Split {
         let part = || Part { bytes: vec![], start: 0, is_middle: false };
         // The start and the end of the file are parts of the first and the last line.
         let parts = BTreeMap::from([(1, part()), (2 * (pieces + 1), part())]);
-        Split(Mutex::new(Progress { next: 0, state: State::default(), waiting: BTreeMap::new(), parts }))
+        Split(Mutex::new(Progress { next: 0, state: State::default(), first_line: Some(vec![]), waiting: BTreeMap::new(), parts }))
     }
 
     /// Finds out in which state a piece starts, and returns all pieces for which that's certain now. The first one should be
-    /// processed right away, and others can be passed on.
-    pub fn arrange(&self, mut piece: Piece, format: &dyn Format, columns: &[usize]) -> Vec<(Piece, State)> {
+    /// processed right away, and others can be passed on. If the first line ends in one of them, `see_first_line` gets it before
+    /// anyone gets the piece.
+    pub fn arrange(&self, mut piece: Piece, format: &dyn Format, columns: &[usize], see_first_line: impl Fn(&[u8])) -> Vec<(Piece, State)> {
         // This takes a while, and others can do the same for their pieces.
         let Some(ends) = format.explore(&piece.data.ranges[0], columns, &mut piece.marks) else { return vec![(piece, State::default())] };
         let mut progress = self.0.lock().unwrap();
         progress.waiting.insert(piece.number, (piece, ends));
         let mut done = vec![];
         let next = progress.next;
-        while let Some((piece, ends)) = progress.waiting.remove(&(next + done.len())) {
+        while let Some((mut piece, ends)) = progress.waiting.remove(&(next + done.len())) {
             let state = progress.state;
             progress.state = ends[state.0 as usize];
+            if let Some(line) = &mut progress.first_line {
+                let lines = format.lines(&piece.data.ranges[0], state, &mut piece.marks);
+                line.extend(&piece[..lines.as_ref().map_or(piece.len(), |lines| lines.start)]);
+                if lines.is_some() {
+                    see_first_line(line);
+                    progress.first_line = None;
+                }
+            }
             done.push((piece, state));
         }
         progress.next += done.len();

@@ -10,6 +10,7 @@
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     json::without_mark,
+    marks::{EMPTY, is_nothing},
     sample::Sample,
     search::find,
     split::{STATES, State},
@@ -22,72 +23,89 @@ use backend::Kernel;
 use compiler::{
     Converter, Guess,
     csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker, NullsFn},
-    ends,
+    ends, parse_value,
 };
 use std::{ops::Range, sync::OnceLock};
 
 /// If there's only one column, an empty line is a row with a null.
 pub const SHORTEST_LINE: usize = 1;
 
+/// What can be between values, if nobody says what it is. If several would work equally well, it's the first one.
+const DELIMITERS: [u8; 4] = [b',', b'|', b';', b'\t'];
+
+/// A row with its values, or nothing where they are null.
+type Row = Vec<Option<Vec<u8>>>;
+
+#[derive(Clone)]
 pub struct Csv {
     delimiter: u8,
     columns: usize,
     /// The names in the first line of every file, unless there aren't any.
     header: Option<Vec<String>>,
+    /// Which column of the file each column of the table is, if they aren't the same. Some may be missing.
+    places: Option<Vec<Option<usize>>>,
+    /// Whether that can happen, because there are several files.
+    has_others: bool,
     ends: [u8; 256],
     types: Vec<Type>,
 }
 
 impl Csv {
-    /// Also returns the names and types of the columns.
-    pub fn new(samples: &[Sample], delimiter: u8) -> Result<(Csv, Vec<(String, Type)>)> {
-        let mut csv = Csv { delimiter, columns: 0, header: None, ends: ends(&[delimiter, b'\n', b'\r'], true), types: vec![] };
-        let mut guesses: Vec<Guess> = vec![];
-        let samples = samples.iter().filter(|sample| !without_mark(sample.bytes()).is_empty());
-        for (i, sample) in samples.enumerate() {
-            let mut bytes = without_mark(sample.bytes());
-            let error = |at: usize, what: &str| sample.error(at, what);
-            if i == 0 {
-                let (row, end) = csv.row(bytes, 0).map_err(|broken| error(broken.at, broken.what))?;
-                // Names are text. So if anything else is in the first line, it's a row like all others.
-                let is_name = |text: &Option<Vec<u8>>| text.as_ref().is_none_or(|text| Guess::new(text) == Guess::Is(Type::Text));
-                if row.iter().all(is_name) && row.iter().any(|text| text.is_some()) {
-                    csv.header = Some(names(&row));
-                    bytes = &bytes[end..];
-                }
-                csv.columns = row.len();
-            } else {
-                bytes = csv.first_line(bytes).map_err(|broken| error(broken.at, broken.what))?;
-            }
-            let skipped = sample.bytes().len() - bytes.len();
-            let (mut at, mut lines) = (0, 0);
-            while at < bytes.len() && lines < sample.lines {
-                let (row, end) = match csv.row(bytes, at) {
-                    Ok(row) => row,
-                    // The sample ends in the middle of a value.
-                    Err(_) if !sample.is_whole => break,
-                    Err(broken) => return Err(error(broken.at + skipped, broken.what)),
-                };
-                if !csv.is_blank(bytes, at) {
-                    if csv.header.is_none() {
-                        csv.columns = csv.columns.max(row.len());
-                    }
-                    guesses.resize(csv.columns, Guess::Nothing);
-                    guesses.iter_mut().zip(&row).for_each(|(guess, text)| *guess = guess.or(text.as_ref().map_or(Guess::Nothing, |text| Guess::new(text))));
-                    lines += 1;
-                }
-                at = end;
-            }
+    /// Given the start of the first files, and how many there are. Also returns the names and types of the columns.
+    pub fn new(samples: &[Sample], files: usize, delimiter: Option<u8>) -> Result<(Csv, Vec<(String, Type)>)> {
+        let delimiter = delimiter.unwrap_or_else(|| find_delimiter(samples));
+        let mut csv = Csv { delimiter, columns: 0, header: None, places: None, has_others: files > 1, ends: ends(&[delimiter, b'\n', b'\r'], true), types: vec![] };
+        let mut samples = samples.iter().filter(|sample| !content(sample.bytes()).is_empty());
+        let Some(first) = samples.next() else { return Ok((csv, vec![])) };
+        let mut rows = csv.rows(first)?;
+        if is_header(&rows[0], &rows[1..]) {
+            csv.header = Some(names(&rows.remove(0)));
         }
-        guesses.resize(csv.columns, Guess::Nothing);
+        rows.truncate(first.lines);
+        for sample in samples {
+            let mut others = csv.rows(sample)?;
+            if csv.header.is_some() {
+                let places = csv.places(&names(&others.remove(0))).map_err(|what| sample.error(0, what))?;
+                let value = |row: &mut Row, place: &Option<usize>| place.and_then(|place| row.get_mut(place)?.take());
+                others.iter_mut().for_each(|row| *row = places.iter().map(|place| value(row, place)).collect());
+            }
+            rows.extend(others.into_iter().take(sample.lines));
+        }
+        if csv.header.is_none() {
+            csv.columns = rows.iter().map(|row| row.len()).max().unwrap_or(0);
+        }
+        csv.types = guesses(&rows, csv.columns).into_iter().map(Guess::ty).collect();
         let names = column_names(csv.header.as_deref().unwrap_or_default(), csv.columns);
-        csv.types = guesses.into_iter().map(Guess::ty).collect();
         let columns = names.into_iter().zip(csv.types.iter().copied()).collect();
         Ok((csv, columns))
     }
 
+    /// The first rows of a file that isn't empty, including the names of the columns if it has them, so that's at least one. The first
+    /// file says how many columns there are.
+    fn rows(&mut self, sample: &Sample) -> Result<Vec<Row>> {
+        let bytes = content(sample.bytes());
+        let (mut at, mut rows) = (0, vec![]);
+        while at < bytes.len() && rows.len() <= sample.lines {
+            let (row, end) = match self.row(bytes, at) {
+                Ok(row) => row,
+                // The sample ends in the middle of a value.
+                Err(_) if !sample.is_whole && !rows.is_empty() => break,
+                Err(broken) => return Err(sample.error(broken.at + sample.bytes().len() - bytes.len(), broken.what)),
+            };
+            if self.columns == 0 {
+                self.columns = row.len();
+            }
+            // If there's only one column, a line with nothing in it is a row.
+            if self.columns == 1 || !matches!(&bytes[at..end], b"\n" | b"\r\n") {
+                rows.push(row);
+            }
+            at = end;
+        }
+        Ok(rows)
+    }
+
     /// All values of a row, and where the next one starts.
-    fn row(&self, bytes: &[u8], mut at: usize) -> Read<(Vec<Option<Vec<u8>>>, usize)> {
+    fn row(&self, bytes: &[u8], mut at: usize) -> Read<(Row, usize)> {
         let mut row = vec![];
         loop {
             let mut memory = Unescaped::default();
@@ -101,11 +119,69 @@ impl Csv {
         }
     }
 
-    /// Whether there's nothing in a line that could be a row.
-    fn is_blank(&self, bytes: &[u8], line: usize) -> bool {
-        self.columns != 1 && (bytes[line] == b'\n' || bytes[line] == b'\r' && bytes[line + 1] == b'\n')
+    /// Where the columns of the table are in a file with these names. If a name comes more than once, so does the column. Fails if
+    /// none of them are there.
+    fn places(&self, names: &[String]) -> std::result::Result<Vec<Option<usize>>, String> {
+        let header = self.header.as_deref().unwrap_or_default();
+        let place = |(column, name): (usize, &String)| {
+            let before = header[..column].iter().filter(|other| other.eq_ignore_ascii_case(name)).count();
+            names.iter().enumerate().filter(|(_, other)| other.eq_ignore_ascii_case(name)).nth(before).map(|(place, _)| place)
+        };
+        let places: Vec<Option<usize>> = header.iter().enumerate().map(place).collect();
+        let is_known = places.iter().any(|place| place.is_some());
+        is_known.then_some(places).ok_or_else(|| "the first line has other names than in the first file".into())
     }
+}
 
+/// A file without what comes before the first line.
+fn content(bytes: &[u8]) -> &[u8] {
+    let mut rest = without_mark(bytes);
+    while let Some(after) = rest.strip_prefix(b"\n").or(rest.strip_prefix(b"\r\n")) {
+        rest = after;
+    }
+    rest
+}
+
+/// Finds out what's between the values: something that splits the first line into as many values as most of the others, and into as
+/// many as possible.
+fn find_delimiter(samples: &[Sample]) -> u8 {
+    let mut marks = Marks::default();
+    let mut score = |delimiter: u8| {
+        let mut counts = vec![];
+        for sample in samples.iter().filter(|sample| !sample.bytes().is_empty()) {
+            counts.extend(marks.values_per_line(without_mark(sample.bytes()), delimiter).into_iter().take(sample.lines));
+        }
+        let first = counts.first().copied().unwrap_or(1);
+        let same = counts.iter().filter(|count| **count == first).count();
+        if same * 2 >= counts.len() { same * (first - 1) } else { 0 }
+    };
+    let scores = DELIMITERS.map(|delimiter| (delimiter, score(delimiter)));
+    scores.into_iter().reduce(|best, other| if other.1 > best.1 { other } else { best }).expect("there are some").0
+}
+
+/// Whether the first row has the names of the columns. That's the case if one of its values doesn't fit those of the others, or if
+/// all columns are text, because then nothing speaks against it.
+fn is_header(first: &Row, others: &[Row]) -> bool {
+    let fits = |text: &[u8], ty: Type| match ty {
+        Type::Text => true,
+        // Whole numbers and others can be in the same column.
+        Type::Int64 | Type::Float64 => parse_value(text, Type::Float64).is_some(),
+        _ => parse_value(text, ty).is_some(),
+    };
+    // A single row only has names if it looks like that.
+    let rows = if others.is_empty() { std::slice::from_ref(first) } else { others };
+    let types: Vec<Type> = guesses(rows, first.len()).into_iter().map(Guess::ty).collect();
+    let mut values = first.iter().zip(&types).filter_map(|(text, ty)| Some((text.as_ref()?, *ty))).peekable();
+    values.peek().is_some() && (types.iter().all(|ty| *ty == Type::Text) || values.any(|(text, ty)| !fits(text, ty)))
+}
+
+/// What the values of each column could be.
+fn guesses(rows: &[Row], columns: usize) -> Vec<Guess> {
+    let mut guesses = vec![Guess::Nothing; columns];
+    for row in rows {
+        guesses.iter_mut().zip(row).for_each(|(guess, text)| *guess = guess.or(text.as_ref().map_or(Guess::Nothing, |text| Guess::new(text))));
+    }
+    guesses
 }
 
 const NO_END: &str = "this value starts with a quote, but there's no other one that ends it";
@@ -129,7 +205,7 @@ fn quoted_end(bytes: &[u8], start: usize) -> Read<usize> {
     }
 }
 
-fn names(row: &[Option<Vec<u8>>]) -> Vec<String> {
+fn names(row: &Row) -> Vec<String> {
     row.iter().map(|text| text.as_ref().map_or(String::new(), |text| String::from_utf8_lossy(text).into())).collect()
 }
 
@@ -149,27 +225,44 @@ fn column_names(header: &[String], columns: usize) -> Vec<String> {
 
 impl Format for Csv {
     fn explore(&self, piece: &[u8], columns: &[usize], marks: &mut Marks) -> Option<[State; STATES]> {
-        let kind = Marker { delimiter: self.delimiter, separators: columns.iter().any(|column| *column > 0 || self.types[*column] == Type::Text) };
-        Some(marks.mark(piece, kind, self.columns))
+        // Without these, only the start of a line can be found, and whatever ends by itself.
+        let separators = columns.iter().any(|column| *column > 0 || self.types[*column] == Type::Text || self.has_others);
+        Some(marks.mark(piece, Marker { delimiter: self.delimiter, separators }))
     }
 
-    fn lines(&self, _: &[u8], state: State, marks: &mut Marks) -> Option<Range<usize>> {
+    fn lines(&self, piece: &[u8], state: State, marks: &mut Marks) -> Option<Range<usize>> {
         marks.start_in(state);
-        marks.lines()
+        let from = if state == EMPTY { piece.iter().take_while(|byte| is_nothing(byte)).count() } else { 0 };
+        marks.lines(from)
     }
 
     fn first_line<'a>(&self, line: &'a [u8]) -> Read<&'a [u8]> {
-        let line = without_mark(line);
-        let Some(header) = self.header.as_ref().filter(|_| !line.is_empty()) else { return Ok(line) };
-        let (row, end) = self.row(line, 0)?;
-        if names(&row) != *header {
-            return Err(Broken { at: 0, what: "the first line has other names than in the first file" });
+        let line = content(line);
+        if self.header.is_none() || line.is_empty() {
+            return Ok(line);
         }
+        let (_, end) = self.row(line, 0)?;
         Ok(&line[end..])
     }
 
+    fn adapt(&self, first_line: &[u8], columns: &[usize]) -> std::result::Result<Option<Box<dyn Format>>, (usize, String)> {
+        let line = content(first_line);
+        let Some(header) = self.header.as_ref().filter(|_| !line.is_empty()) else { return Ok(None) };
+        let (row, _) = self.row(line, 0).map_err(|broken| (broken.at + first_line.len() - line.len(), broken.what.into()))?;
+        let names = names(&row);
+        if names == *header {
+            return Ok(None);
+        }
+        let places = self.places(&names).map_err(|what| (0, what))?;
+        if let Some(missing) = columns.iter().find(|column| places[**column].is_none()) {
+            return Err((0, format!("there's no column `{}`, which is in the first file", header[*missing])));
+        }
+        Ok(Some(Box::new(Csv { columns: names.len(), places: Some(places), ..self.clone() })))
+    }
+
     fn finder(&self, fields: &[(usize, usize)]) -> Box<dyn Finder> {
-        let mut fields = fields.to_vec();
+        let place = |column: usize| self.places.as_ref().map_or(column, |places| places[column].expect("the file has all columns that are needed"));
+        let mut fields: Vec<(usize, usize)> = fields.iter().map(|(number, column)| (*number, place(*column))).collect();
         fields.sort_by_key(|(_, column)| *column);
         let part = |fields: &[(usize, usize)]| {
             let (numbers, columns) = fields.iter().copied().unzip();

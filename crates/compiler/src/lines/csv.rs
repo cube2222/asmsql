@@ -4,7 +4,7 @@ mod columns;
 mod marks;
 mod values;
 
-pub use columns::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, LinesFn, MOST_COLUMNS, lines, numbers_after_end};
+pub use columns::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, LinesFn, MOST_COLUMNS, lines};
 pub use marks::{Before, MARKED_AT_ONCE, MarkFn, Marked, Marker, UnquoteFn, Unquoted, unquote};
 pub use values::{NullsFn, nulls, texts};
 

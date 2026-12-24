@@ -27,15 +27,15 @@ use crate::{
     sink::Sink,
     storage::Storage,
 };
-use batch::Batch;
 pub use batch::Buffers;
+use batch::{Batch, Finders};
 use compiler::{Converter, LINES_SLACK, Pipelines, csv::NullsFn};
 use marks::Marks;
 use sample::Density;
 use split::{Joined, Piece, STATES, Split, State};
 use std::{
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
 
@@ -67,8 +67,8 @@ impl Default for LineOptions {
 pub enum LineFormat {
     /// An object in each line.
     Json,
-    /// Values with something between them.
-    Csv { delimiter: u8 },
+    /// Values with something between them. If it's not known what, that's found out from the first rows.
+    Csv { delimiter: Option<u8> },
 }
 
 /// Some whole lines. Each of them ends with a line break, and [`LINES_SLACK`] more bytes can be read after the last one.
@@ -114,6 +114,12 @@ pub trait Format: Send + Sync {
 
     /// What's left of the first line of a file: the end of it, or nothing if it only has the names of the columns.
     fn first_line<'a>(&self, line: &'a [u8]) -> Read<&'a [u8]>;
+
+    /// The format of a single file, given its first line, if it has its columns in other places than most. Fails if one of those that
+    /// the query needs isn't there, with the reason, and the place that it's about.
+    fn adapt(&self, _first_line: &[u8], _columns: &[usize]) -> std::result::Result<Option<Box<dyn Format>>, (usize, String)> {
+        Ok(None)
+    }
 
     /// Finds some fields in every line. Each one is given by its number in [`Found::places`], and by that of its column.
     fn finder(&self, fields: &[(usize, usize)]) -> Box<dyn Finder>;
@@ -261,7 +267,7 @@ impl LineTable {
                 (Box::new(json), columns, json::SHORTEST_LINE)
             }
             LineFormat::Csv { delimiter } => {
-                let (csv, columns) = csv::Csv::new(&sample, delimiter)?;
+                let (csv, columns) = csv::Csv::new(&sample, files.len(), delimiter)?;
                 (Box::new(csv), columns, csv::SHORTEST_LINE)
             }
         };
@@ -318,26 +324,35 @@ impl LineTable {
 pub struct Scan<'a> {
     table: &'a LineTable,
     plan: batch::ScanPlan<'a>,
-    /// One for each file, and the number of its first morsel.
-    splits: Vec<(Split, usize)>,
+    files: Vec<FileScan>,
     /// Pieces that nobody works on yet, but that were in the queue already.
     ready: Mutex<Vec<(Piece, State)>>,
     /// Memory for the marks of the next pieces.
     spare: Mutex<Vec<Marks>>,
 }
 
+struct FileScan {
+    split: Split,
+    /// The number of its first morsel.
+    first: usize,
+    /// If the file has its own format, what finds the fields there. This is set before anything else of the file is processed, but
+    /// only if there are formats for single files.
+    finders: OnceLock<std::result::Result<Option<Finders>, (usize, String)>>,
+}
+
 impl<'a> Scan<'a> {
     pub fn new(table: &'a LineTable, piece: usize, pipelines: &Pipelines, kernels: &'a TextKernels<'a>) -> Self {
-        let splits = table.files.iter().map(|file| Split::new(file.pieces(piece))).zip(first_morsels(&table.files, piece)).collect();
-        Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), splits, ready: Mutex::default(), spare: Mutex::default() }
+        let first = first_morsels(&table.files, piece).into_iter();
+        let files = table.files.iter().zip(first).map(|(file, first)| FileScan { split: Split::new(file.pieces(piece)), first, finders: OnceLock::new() }).collect();
+        Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), files, ready: Mutex::default(), spare: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
     pub fn run(&self, Morsel { file, piece, start }: Morsel, data: Fetched, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let (split, _) = &self.splits[file];
         let piece = Piece { file, number: piece, start, data, marks: self.spare_marks() };
-        let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns).into_iter();
+        let split = &self.files[file].split;
+        let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns, |line| self.see_first_line(file, line)).into_iter();
         let mut next = done.next();
         self.ready.lock().unwrap().extend(done.rev());
         while let Some((mut piece, state)) = next.take().or_else(|| self.ready.lock().unwrap().pop()) {
@@ -354,8 +369,21 @@ impl<'a> Scan<'a> {
         self.spare.lock().unwrap().pop().unwrap_or_default()
     }
 
+    fn see_first_line(&self, file: usize, line: &[u8]) {
+        let format = &self.table.format;
+        self.files[file].finders.get_or_init(|| Ok(format.adapt(line, &self.plan.columns)?.map(|format| self.plan.finders_for(&*format))));
+    }
+
+    fn finders(&self, file: usize) -> Result<&Finders> {
+        match self.files[file].finders.get() {
+            Some(Err((at, what))) => Err(self.error(file, *at as u64, what)),
+            Some(Ok(Some(finders))) => Ok(finders),
+            _ => Ok(&self.plan.finders),
+        }
+    }
+
     fn run_piece(&self, piece: &mut Piece, state: State, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let (split, first) = &self.splits[piece.file];
+        let FileScan { split, first, .. } = &self.files[piece.file];
         let number = first + 2 * piece.number;
         // Later lines need it even less.
         if !stop.needs(number) {
@@ -386,6 +414,7 @@ impl<'a> Scan<'a> {
                 return Err(self.error(file, joined.start, "this line has more than 4 GB"));
             }
             if joined.start == 0 {
+                self.see_first_line(file, bytes);
                 bytes = format.first_line(bytes).map_err(|broken| self.error(file, broken.at as u64, broken.what))?;
                 start = (joined.bytes().len() - bytes.len()) as u64;
             }
@@ -396,8 +425,7 @@ impl<'a> Scan<'a> {
             Ok(bytes)
         };
         let row = find_row().map(|bytes| Lines { bytes, start: 0, marks: &marks });
-        let (_, first) = &self.splits[file];
-        self.run_lines(first + 2 * joined.ends_in, file, row, start, buffers, sink, stop)?;
+        self.run_lines(self.files[file].first + 2 * joined.ends_in, file, row, start, buffers, sink, stop)?;
         self.spare.lock().unwrap().push(marks);
         Ok(())
     }
@@ -407,7 +435,7 @@ impl<'a> Scan<'a> {
     fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         sink.start_morsel(number);
         let result = lines.and_then(|lines| {
-            let mut batch = Batch::new(self, file, lines, start, buffers);
+            let mut batch = Batch::new(self, file, self.finders(file)?, lines, start, buffers);
             while !stop.is_stopped()
                 && stop.needs(number)
                 && let Some(rows) = batch.next()?

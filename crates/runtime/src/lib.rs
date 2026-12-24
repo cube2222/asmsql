@@ -120,8 +120,8 @@ impl FileFormat {
         match name.rsplit_once('.')?.1 {
             "parquet" => Some(FileFormat::Parquet),
             "json" | "jsonl" | "ndjson" => Some(FileFormat::Lines(LineFormat::Json)),
-            "csv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: b',' })),
-            "tsv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: b'\t' })),
+            "csv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: None })),
+            "tsv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: Some(b'\t') })),
             _ => None,
         }
     }

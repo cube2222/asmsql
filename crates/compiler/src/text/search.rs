@@ -476,65 +476,74 @@ struct Search {
 impl Search {
     /// Finds the two bytes that should be the fastest to search for. The part doesn't start with `_`.
     fn new(part: &[Symbol]) -> Search {
-        let mut best: Option<(f64, Search)> = None;
+        let mut best: Option<(f64, [(usize, usize); 2])> = None;
         // The characters between two `_`. More of them than this don't help.
         const MOST: usize = 40;
         for run in runs(part) {
             let run = run.start..run.end.min(run.start + MOST);
-            for first in run.clone() {
-                for second in first..run.end {
-                    for search in Search::with(part, run.start, first, second) {
-                        let cost = search.cost();
-                        if best.as_ref().is_none_or(|(least, _)| cost < *least) {
-                            best = Some((cost, search));
-                        }
+            let bytes = run.flat_map(|symbol| {
+                let bytes = 0..usual(&part[symbol])[0].len();
+                bytes.map(move |byte| (symbol, byte, share(&Probe::new(&part[symbol], byte, 0))))
+            });
+            let bytes: Vec<(usize, usize, f64)> = bytes.collect();
+            for (i, &(first, a, first_share)) in bytes.iter().enumerate() {
+                let (mut last, mut count) = (first, unusual(&part[first]).count());
+                for &(second, b, second_share) in &bytes[i..] {
+                    if second > last {
+                        (last, count) = (second, count + unusual(&part[second]).count());
+                    }
+                    let is_same = (first, a) == (second, b);
+                    let cost = cost(if is_same { first_share } else { first_share * second_share }, 2 - is_same as usize, count);
+                    if best.is_none_or(|(least, _)| cost < least) {
+                        best = Some((cost, [(first, a), (second, b)]));
                     }
                 }
             }
         }
-        best.expect("the part has a character").1
+        Search::with(part, best.expect("the part has a character").1)
     }
 
-    /// The ways to compare one byte of each of these two characters.
-    fn with(part: &[Symbol], start: usize, first: usize, second: usize) -> Vec<Search> {
-        let cases = |symbol: usize| if let Symbol::One(cases) = &part[symbol] { &cases[..] } else { unreachable!("it's in a run") };
-        let is_usual = |symbol: usize| cases(symbol).iter().all(|case| case.len() == cases(symbol)[0].len());
-        let origin = (start..first).rev().take_while(|symbol| is_usual(*symbol)).last().unwrap_or(first);
-        let offset = |symbol: usize| (origin..symbol).map(|symbol| cases(symbol)[0].len()).sum::<usize>();
-        let probe = |symbol: usize, byte: usize| {
-            let usual = cases(symbol).iter().filter(|case| case.len() == cases(symbol)[0].len());
-            let fold = usual.map(|case| case[byte] ^ cases(symbol)[0][byte]).fold(0, |all, bits| all | bits);
-            Probe { offset: offset(symbol) + byte, byte: cases(symbol)[0][byte] | fold, fold }
-        };
-        let mut unusual = vec![];
-        for symbol in origin..=second {
-            let longer = cases(symbol).iter().filter(|case| case.len() > cases(symbol)[0].len());
-            unusual.extend(longer.map(|case| [0, 1].map(|i| Probe { offset: offset(symbol) + i, byte: case[i], fold: 0 }).to_vec()));
+    /// Compares these bytes, given by their symbol and the position in its character.
+    fn with(part: &[Symbol], [first, second]: [(usize, usize); 2]) -> Search {
+        let before = part[..first.0].iter().rev();
+        let origin = first.0 - before.take_while(|symbol| **symbol != Symbol::Any && unusual(symbol).next().is_none()).count();
+        let offset = |symbol: usize| part[origin..symbol].iter().map(|symbol| usual(symbol)[0].len()).sum::<usize>();
+        let mut probes = [first, second].map(|(symbol, byte)| Probe::new(&part[symbol], byte, offset(symbol))).to_vec();
+        probes.dedup();
+        let pieces = pieces(part);
+        let is_exact = matches!(pieces[..], [Piece::Bytes { .. }]) && least(&pieces) == probes.len();
+        let mut wanted = vec![probes];
+        for symbol in origin..=second.0 {
+            wanted.extend(unusual(&part[symbol]).map(|case| [0, 1].map(|i| Probe { offset: offset(symbol) + i, byte: case[i], fold: 0 }).to_vec()));
         }
-        let size: usize = least(&pieces(part));
-        let is_certain = matches!(&pieces(part)[..], [Piece::Bytes { .. }]);
-        let mut all = vec![];
-        for a in 0..cases(first)[0].len() {
-            for b in 0..cases(second)[0].len() {
-                let (a, b) = (probe(first, a), probe(second, b));
-                if a.offset > b.offset {
-                    continue;
-                }
-                let usual = if a == b { vec![a] } else { vec![a, b] };
-                let is_exact = is_certain && size == usual.len();
-                all.push(Search { origin, wanted: [vec![usual], unusual.clone()].concat(), is_exact });
-            }
-        }
-        all
+        Search { origin, wanted, is_exact }
     }
+}
 
-    /// Roughly how many cycles 64 places take.
-    fn cost(&self) -> f64 {
-        const WRONG_GUESS: f64 = 20.0;
-        let [usual, unusual @ ..] = &self.wanted[..] else { unreachable!("there is always one") };
-        let hits: f64 = usual.iter().map(share).product::<f64>() * BLOCK as f64;
-        hits.min(1.0) * WRONG_GUESS + 3.0 * usual.len() as f64 + 5.0 * unusual.len() as f64
+impl Probe {
+    /// For a byte of a character in all of its usual cases. This can also find a few others.
+    fn new(symbol: &Symbol, byte: usize, offset: usize) -> Probe {
+        let usual = usual(symbol);
+        let fold = usual.iter().fold(0, |all, case| all | case[byte] ^ usual[0][byte]);
+        Probe { offset: offset + byte, byte: usual[0][byte] | fold, fold }
     }
+}
+
+/// The cases of a character that take the fewest bytes.
+fn usual(symbol: &Symbol) -> &[Vec<u8>] {
+    let Symbol::One(cases) = symbol else { unreachable!("it isn't searched for") };
+    &cases[..cases.partition_point(|case| case.len() == cases[0].len())]
+}
+
+fn unusual(symbol: &Symbol) -> impl Iterator<Item = &Vec<u8>> {
+    let Symbol::One(cases) = symbol else { unreachable!("it isn't searched for") };
+    cases[usual(symbol).len()..].iter()
+}
+
+/// Roughly how many cycles it takes to compare a block, given which share of the places looks right.
+fn cost(share: f64, probes: usize, unusual: usize) -> f64 {
+    const WRONG_GUESS: f64 = 20.0;
+    (share * BLOCK as f64).min(1.0) * WRONG_GUESS + 3.0 * probes as f64 + 5.0 * unusual as f64
 }
 
 /// The characters between each `_`.

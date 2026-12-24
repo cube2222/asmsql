@@ -118,7 +118,15 @@ impl Guess {
         if starts_with_zeros || !text.last().is_some_and(|byte| byte.is_ascii_graphic()) {
             return Type::Text;
         }
-        let is_whole = digits.iter().all(|byte| byte.is_ascii_digit());
+        // Most numbers don't have to be read for this.
+        let end = digits.iter().position(|byte| !byte.is_ascii_digit()).unwrap_or(digits.len());
+        let is_whole = end == digits.len();
+        if is_whole && (1..=18).contains(&end) {
+            return Type::Int64;
+        }
+        if !is_whole && end > 0 && digits[end] == b'.' && digits[end + 1..].iter().all(|byte| byte.is_ascii_digit()) {
+            return Type::Float64;
+        }
         if is_whole && parse(text, Type::Int64).is_some() {
             Type::Int64
         } else if parse(text, Type::Float64).is_some() {

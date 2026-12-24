@@ -107,8 +107,9 @@ pub struct ColumnFinder {
     pub some: bool,
 }
 
-/// With more columns, branches wouldn't reach the end of the kernel anymore.
-pub const MOST_COLUMNS: usize = 1000;
+/// Each kernel starts at the beginning of the line, so more columns would be slightly faster. But compiling takes four times as long
+/// for twice as many of them.
+pub const MOST_COLUMNS: usize = 64;
 
 /// Some lines, and where to write the places of their columns.
 #[repr(C)]
@@ -171,7 +172,8 @@ impl ColumnFinder {
         let next = f.place_here();
         let row = if self.some { f.ldr_w_at(rows, number) } else { f.get(number) };
         let (start, end) = (f.ldr_w_at(starts, row), f.ldr_w_at(ends, row));
-        let mut line = Line { separators, places, row: f.variable(row), end: f.variable(end), base: f.variable(start), marks: f.uninitialized(), f };
+        let (marks, left, sums) = (f.uninitialized(), f.uninitialized(), f.uninitialized());
+        let mut line = Line { separators, places, row: f.variable(row), end: f.variable(end), base: f.variable(start), marks, left, sums, f };
         if self.columns[0] == 0 {
             line.write(0, start);
         }
@@ -220,6 +222,9 @@ struct Line {
     /// 64 bytes of the file, and the marks in there that are after the last column.
     base: Var<X>,
     marks: Var<X>,
+    /// While counting: how many separators are still needed, and for each byte of the marks, how many there are up to the end of it.
+    left: Var<X>,
+    sums: Var<X>,
 }
 
 /// The blocks for a column that's usually near.
@@ -263,16 +268,16 @@ impl Line {
         let f = &mut self.f;
         // A constant for each column would be too many of them.
         let distance = if distance < 1 << 16 { f.mov_x_imm(distance) } else { f.constant::<X>(distance as u64) };
-        let left = f.variable(distance);
+        let (left, sums) = (self.left, self.sums);
+        f.set(left, distance);
         let (further, again, missing) = (f.label(), f.label(), f.label());
         f.place(again);
-        // For each byte, how many bits there are up to the end of it.
         let marks = f.fmov_d_x(self.marks);
         let counts = f.cnt_8b(marks);
         let counts = f.fmov_x_d(counts);
         let each = f.constant::<X>(0x0101_0101_0101_0101);
-        let sums = f.mul_x(counts, each);
-        let sums = f.variable(sums);
+        let all_sums = f.mul_x(counts, each);
+        f.set(sums, all_sums);
         let all = f.lsr_x(sums, 56);
         f.branch_x(all, Cond::Below, left, further);
 

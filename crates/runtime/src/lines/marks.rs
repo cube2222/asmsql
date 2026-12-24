@@ -128,8 +128,8 @@ impl Marks {
         Some(first * 64 + marks(first).trailing_zeros() as usize + 1..(last + 1) * 64 - breaks[last].leading_zeros() as usize)
     }
 
-    /// How many values there are in each line, apart from empty ones. That only works from the start of a file.
-    pub fn values_per_line(&mut self, bytes: &[u8], delimiter: u8) -> Vec<usize> {
+    /// How many values there are in each of the first lines, apart from empty ones. That only works from the start of a file.
+    pub fn values_per_line(&mut self, bytes: &[u8], delimiter: u8, most: usize) -> Vec<usize> {
         self.mark(bytes, Marker { delimiter, separators: true });
         self.start_in(EMPTY);
         let (mut counts, mut count, mut start) = (vec![], 0, 0);
@@ -148,7 +148,11 @@ impl Marks {
                 breaks &= breaks - 1;
             }
             count += separators.count_ones() as usize;
+            if counts.len() >= most {
+                break;
+            }
         }
+        counts.truncate(most);
         counts
     }
 

@@ -275,3 +275,52 @@ fn cancelling() {
     server.answer(|_| NOW);
     assert_correct(&engine, SMALL);
 }
+
+/// The bytes of some lines.
+fn lines(rows: Range<usize>, line: impl Fn(usize) -> String) -> Vec<u8> {
+    rows.map(line).collect::<String>().into_bytes()
+}
+
+/// Many small CSV files, and a large one with JSON.
+#[test]
+fn files_with_lines() {
+    const LINES: usize = 1000;
+    let small = (0..FILES).map(|i| {
+        let rows = lines(i * LINES..(i + 1) * LINES, |row| format!("{row},\"{}\"\n", if row % 9 == 0 { "a\nb,\"\"" } else { "c" }));
+        (format!("lines/{i:03}.csv"), [b"n,s\n", &rows[..]].concat())
+    });
+    let large = lines(0..200_000, |row| format!("{{\"n\": {row}, \"s\": \"{}\"}}\n", "x".repeat(row % 100)));
+    let size = large.len();
+    let server = Server::start(small.chain([("large.json".to_string(), large)]), 10);
+    let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: IMPATIENT };
+    let engine = Engine::new(Options { threads: 3, s3, ..Default::default() });
+    let all = |count: usize| [[Some(count as i128), Some((count * (count - 1) / 2) as i128)]];
+
+    // Slow, in another order, and with failures.
+    let answers = |i: usize| match i % 15 {
+        3 => Answer::Status(503),
+        7 => Answer::BreakOff,
+        _ => Answer::After(Duration::from_millis(Random(i as u64).below(20) as u64)),
+    };
+    server.answer(answers);
+    assert_eq!(rows(&engine.query("SELECT count(*), sum(n) FROM 's3://bucket/lines/*.csv'").unwrap()), all(FILES * LINES));
+    assert_eq!(engine.query("SELECT n FROM 's3://bucket/lines/*.csv' WHERE length(s) > 3").unwrap().rows.len(), (FILES * LINES).div_ceil(9));
+    assert_eq!(rows(&engine.query("SELECT count(*), sum(n) FROM 's3://bucket/large.json'").unwrap()), all(200_000));
+
+    // Listing says how large the small files are, and the first one has enough rows for the sample. So that's all a query needs
+    // that only wants a few.
+    let first = |table: &str| {
+        server.answer(|_| NOW);
+        let result = engine.query(&format!("SELECT n FROM 's3://bucket/{table}' LIMIT 3")).unwrap();
+        assert_eq!(rows(&result), [[Some(0)], [Some(1)], [Some(2)]]);
+        server.ranges().into_iter().map(|(_, range)| range).collect::<Vec<_>>()
+    };
+    assert_eq!(first("lines/*.csv").len(), 1);
+    // The first request is for the size.
+    assert_eq!(first("large.json"), [0..1 << 20, size - 1..size]);
+    // No bytes are read twice, apart from those of the sample if a piece only has some of them.
+    server.answer(|_| NOW);
+    engine.query("SELECT sum(n) FROM 's3://bucket/large.json'").unwrap();
+    let total: usize = server.ranges().into_iter().map(|(_, range)| range.len()).sum();
+    assert!(total <= size + (1 << 20) + 1, "{total} of {size} bytes");
+}

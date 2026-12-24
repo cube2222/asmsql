@@ -40,7 +40,7 @@ pub struct LineOptions {
     pub sample: usize,
     /// The size of the pieces that local files are split into.
     pub piece: usize,
-    /// The same for files where every read takes a while to start.
+    /// The same for files where every read takes a while to start. On S3, this is one request.
     pub remote_piece: usize,
 }
 
@@ -53,7 +53,7 @@ const SMALLEST_PIECE: usize = 16 << 10;
 
 impl Default for LineOptions {
     fn default() -> Self {
-        LineOptions { sample: 1000, piece: 1 << 20, remote_piece: 4 << 20 }
+        LineOptions { sample: 1000, piece: 1 << 20, remote_piece: 2 << 20 }
     }
 }
 

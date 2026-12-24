@@ -100,10 +100,10 @@ pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
     unsafe { shared(&KERNELS, finder, JsonFinder::generate) }
 }
 
-/// The kernel for strings in JSON with escaped characters. The first caller generates it.
-pub fn unescape() -> UnescapeFn {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    unsafe { KERNEL.get_or_init(|| compile(generate_unescape)).function() }
+/// The kernel for strings in JSON with escaped characters, either few or many of them. The first caller generates it.
+pub fn unescape(has_many: bool) -> UnescapeFn {
+    static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
+    unsafe { KERNELS[has_many as usize].get_or_init(|| compile(|| generate_unescape(has_many))).function() }
 }
 
 /// The kernel for a Snappy decompressor. The first caller generates it.

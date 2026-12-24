@@ -310,13 +310,14 @@ fn unescaped(line: &str) -> Option<String> {
 #[test]
 fn escaped_characters() {
     let random = &mut Random(3);
-    let code = unescape();
-    let kernel = Kernel::new(&code.allocate(Pool::ALL));
-    let common = ["\\n", "\\\"", "\\\\", "\\/", "\\t", "\\r", "\\b", "\\f", "\\u0041", "\\u00e9", "\\u20AC", "\\uffff", "\\ud83d\\ude00", "\\u007f\\u0080", "\\u07ff\\u0800", "\\u0000", "é", "😀", "abc", "a text", " "];
+    let codes = [false, true].map(unescape);
+    let kernels = codes.each_ref().map(|code| Kernel::new(&code.allocate(Pool::ALL)));
+    let common = ["\\n", "\\\"", "\\\\", "\\/", "\\t", "\\r", "\\b", "\\f", "\\u0041", "\\u00e9", "\\u20AC", "\\uffff", "\\ud83d\\ude00", "\\u007f\\u0080", "\\u07ff\\u0800", "\\u0000", "é", "😀", "abc", "a text", " ", "\\\"id\\\":", "\\\\\\\\"];
     let rare = ["\\ud83d", "\\ude00", "\\ud83d\\ud83d\\ude00", "\\udbff\\udfff", "\\ud800\\n", "\\ud7ff\\ue000", "\\ud83d\\u0041", "\\ud83d\\n", "\\ud83dde00"];
     let broken = ["\\x", "\\u12", "\\u123g", "\\u+123", "\\ud83d\\u12", "\n", "\\\n", "\\\u{0}", "\\é"];
     let (mut rows_seen, mut rows_left) = (0, 0);
-    for round in 0..800 {
+    for round in 0..1600 {
+        let (code, kernel) = (&codes[round % 2], &kernels[round % 2]);
         let parts = random.pick(&[1, 5, 30, 200]);
         let other: Option<String> = random.pick(&[None, Some("null\n".into()), Some("5\"\n".into())]);
         let (between, is_dense) = ("x".repeat(random.below(70)), random.below(2) == 0);
@@ -358,7 +359,7 @@ fn escaped_characters() {
             (left, texts)
         };
         let (left, texts) = run(&|state, _| unsafe { kernel.function::<UnescapeFn>()(state, rows.len()) });
-        if round < 80 {
+        if round < 160 {
             let slow = run(&|state, known| unsafe { code.interpret(&[state as u64, rows.len() as u64], &known) });
             assert_eq!((&left, &texts), (&slow.0, &slow.1));
         }

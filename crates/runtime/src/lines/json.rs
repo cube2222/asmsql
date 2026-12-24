@@ -249,10 +249,11 @@ impl Format for Json {
     fn convert_texts(&self, column: usize, lines: Lines, places: &[u32], rows: &mut [u32], texts: &mut [Text], memory: &mut Unescaped) -> usize {
         // Other values keep their escaped characters.
         let Kind::Strings(_) = self.columns[column].kind else { return rows.len() };
+        let has_many = has_many_escapes(lines.bytes, rows.iter().map(|row| places[*row as usize] as usize));
         let mut left = 0;
         memory.add_all(|free| {
             let mut state = EscapedTexts { start: lines.bytes.as_ptr(), places: places.as_ptr(), rows: rows.as_mut_ptr(), to: free.as_mut_ptr(), texts: texts.as_mut_ptr() };
-            left = unsafe { kernels::unescape()(&mut state, rows.len()) as usize };
+            left = unsafe { kernels::unescape(has_many)(&mut state, rows.len()) as usize };
             unsafe { state.to.offset_from_unsigned(free.as_ptr()) }
         });
         left
@@ -275,6 +276,22 @@ impl Format for Json {
             Kind::Plain(_) | Kind::Strings(_) => Value::Misfit(text),
         })
     }
+}
+
+/// How much of a few strings to look at, to find out which kernel is faster for all of them.
+const PROBES: usize = 4;
+const PROBE: usize = 256;
+
+/// Whether there's at least one simple escaped character in 64 bytes, on average. Below that, the kernel for many of them is up to
+/// 1.3 times slower than the other one, and with nine up to 1.6 times faster.
+fn has_many_escapes(bytes: &[u8], places: impl ExactSizeIterator<Item = usize>) -> bool {
+    let step = places.len().div_ceil(PROBES);
+    let parts = places.step_by(step).map(|place| &bytes[place..bytes.len().min(place + PROBE)]);
+    let (escapes, len) = parts.fold((0, 0), |(escapes, len), part| {
+        let is_simple = |pair: &&[u8]| pair[0] == b'\\' && pair[1] != b'u';
+        (escapes + part.windows(2).filter(is_simple).count(), len + part.len())
+    });
+    escapes * 64 >= len
 }
 
 /// The text of a value exactly as it is in the file.

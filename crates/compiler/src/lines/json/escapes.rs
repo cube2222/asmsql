@@ -11,8 +11,12 @@
 //! ```
 //!
 //! So how much there is between them doesn't matter, and there's nothing that the CPU would have to guess.
+//!
+//! If there are many, such as in JSON within a string, another version does the same for all of them at once: it replaces every
+//! character after a backslash, and then moves 8 bytes at a time together with a table. Whatever isn't simple goes to the first
+//! version.
 
-use super::nested::{bits, escapes, is, load};
+use super::nested::{BLOCK, Block, bits, escapes, is, load};
 use crate::text::{Text, text_at};
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
@@ -62,9 +66,53 @@ static DIGITS: [u8; 256] = {
 
 const NO_DIGIT: u8 = 0x80;
 
-/// The memory that the kernel reads apart from what it gets as arguments.
-pub fn memory() -> [Range<usize>; 2] {
-    [&CHARACTERS, &DIGITS].map(|table| table.as_ptr() as usize..table.as_ptr() as usize + table.len())
+/// The places of the bytes to keep, given a bit for each of 8, and how many there are.
+static KEPT: [[u8; 8]; 256] = {
+    let mut table = [[0; 8]; 256];
+    let mut bits = 0;
+    while bits < 256 {
+        let (mut i, mut len) = (0, 0);
+        while i < 8 {
+            if bits >> i & 1 == 1 {
+                table[bits][len] = i as u8;
+                len += 1;
+            }
+            i += 1;
+        }
+        bits += 1;
+    }
+    table
+};
+static COUNTS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut bits = 0;
+    while bits < 256 {
+        table[bits] = (bits as u8).count_ones() as u8;
+        bits += 1;
+    }
+    table
+};
+
+/// Multiplying the simple characters by this gives each of them other high bits, which are their place in [`simple`].
+const SPREAD: u8 = 7;
+
+/// The simple characters that can come after a backslash, and what they stand for.
+fn simple() -> [[u8; 16]; 2] {
+    let (mut from, mut to) = ([0; 16], [0; 16]);
+    for (byte, char) in CHARACTERS.iter().enumerate().filter(|(_, char)| **char != 0) {
+        let place = (byte as u8).wrapping_mul(SPREAD) as usize >> 4;
+        (from[place], to[place]) = (byte as u8, *char);
+    }
+    [from, to]
+}
+
+/// The memory that the kernels read apart from what they get as arguments.
+pub fn memory() -> [Range<usize>; 4] {
+    fn range<T>(table: &'static [T]) -> Range<usize> {
+        let range = table.as_ptr_range();
+        range.start as usize..range.end as usize
+    }
+    [range(&CHARACTERS), range(&DIGITS), range(&KEPT), range(&COUNTS)]
 }
 
 /// Copies 64 bytes.
@@ -224,8 +272,84 @@ fn encode(f: &mut Builder, char: Val<X>) -> (Val<X>, Val<X>) {
     (bytes, f.add_x(len, even_more))
 }
 
-/// See [`UnescapeFn`].
-pub fn unescape() -> Function {
+/// Which bytes come before the first one of these. All of them if there is none.
+fn before_first(f: &mut Builder, places: Val<X>) -> Val<X> {
+    let zero = f.constant::<X>(0);
+    let negative = f.sub_x(zero, places);
+    let first = f.and_x(places, negative);
+    f.sub_x_imm(first, 1)
+}
+
+/// All bits of a byte are set if its bit is.
+fn bytes_of(f: &mut Builder, places: Val<X>) -> Block {
+    let places: Val<B16> = f.fmov_d_x(places).cast();
+    let bits = f.constant::<B16>(from_fn(|i| 1 << (i % 8)));
+    from_fn(|i| {
+        let from = f.constant::<B16>(from_fn(|byte| (2 * i + byte / 8) as u8));
+        let all = f.tbl_16b(places, from);
+        f.cmtst_16b(all, bits)
+    })
+}
+
+/// Replaces all escaped characters in 64 bytes, and leaves out their backslashes. `carry` is 1 if the first byte is escaped. Goes to
+/// `special` without changing anything if one of them isn't simple, and to `last` if the string ends here.
+fn replace_all(f: &mut Builder, [at, to]: [Var<P>; 2], [carry, done, ends]: [Var<X>; 3], special: Label, last: Label) {
+    let bytes = load(f, at.fixed());
+    let (slashes, quotes, breaks) = (is(f, bytes, b'\\'), is(f, bytes, b'"'), is(f, bytes, b'\n'));
+    let slashes = bits(f, slashes);
+    let slashes = f.bic_x(slashes, carry);
+    let escapes = escapes(f, slashes);
+    let escaped = f.lsl_x(escapes, 1);
+    let escaped = f.orr_x(escaped, carry);
+    let hits: Block = from_fn(|i| f.orr(quotes[i], breaks[i]));
+    let hits = bits(f, hits);
+    let real = f.bic_x(hits, escaped);
+    let before = before_first(f, real);
+    let escaped = f.and_x(escaped, before);
+    let is_escaped = bytes_of(f, escaped);
+
+    let [spread, from, chars] = [[SPREAD; 16], simple()[0], simple()[1]].map(|table| f.constant::<B16>(table));
+    let mut replaced = bytes;
+    let mut special_ones: Option<Val<B16>> = None;
+    for i in 0..bytes.len() {
+        let place = f.mul_16b(bytes[i], spread);
+        let place = f.ushr_16b(place, 4);
+        let (simple, char) = (f.tbl_16b(from, place), f.tbl_16b(chars, place));
+        let is_simple = f.cmeq_16b(simple, bytes[i]);
+        let others = f.bic_q(is_escaped[i], is_simple).cast();
+        special_ones = Some(special_ones.map_or(others, |all| f.orr(all, others)));
+        replaced[i] = f.select(is_escaped[i], char, bytes[i]);
+    }
+    let special_ones = f.addp_d(special_ones.expect("there are several vectors").cast());
+    let special_ones = f.fmov_x_d(special_ones);
+    f.branch_not_zero(special_ones, special);
+
+    let kept = f.bic_x(before, escapes);
+    let (tables, counts) = (f.constant::<P>(KEPT.as_ptr() as u64), f.constant::<P>(COUNTS.as_ptr() as u64));
+    let mut next = f.get(to);
+    for i in 0..BLOCK / 8 {
+        let kept = f.ubfx_x(kept, BitRange { start: 8 * i as u32, len: 8 });
+        let half = if i % 2 == 0 { replaced[i / 2] } else { f.ext_16b(replaced[i / 2], replaced[i / 2], 8) };
+        let places = f.ldr_d_at(tables, kept);
+        let together = f.tbl_16b(half, places.cast());
+        f.str_d(together.cast(), next, 0);
+        let count = f.ldrb_at(counts, kept);
+        next = f.add_p(next, count);
+    }
+    f.set(to, next);
+    let next_carry = f.lsr_x(escapes, 63);
+    f.set(carry, next_carry);
+    // Everything before the end is done.
+    let end = f.trailing_zeros_x(real);
+    f.set(done, end);
+    f.set(ends, real);
+    f.branch_not_zero(real, last);
+    let next = f.add_p_imm(at, BLOCK);
+    f.set(at, next);
+}
+
+/// See [`UnescapeFn`]. There's one version for few escaped characters, and one for many of them.
+pub fn unescape(has_many: bool) -> Function {
     let mut f = Builder::new();
     let (arguments, count) = (f.parameter::<P>(), f.parameter::<X>());
     let offsets = [offset_of!(EscapedTexts, start), offset_of!(EscapedTexts, places), offset_of!(EscapedTexts, rows), offset_of!(EscapedTexts, to), offset_of!(EscapedTexts, texts)];
@@ -239,6 +363,7 @@ pub fn unescape() -> Function {
     let [row, done, slashes, ends]: [Var<X>; 4] = from_fn(|_| f.uninitialized());
     let (at, text): (Var<P>, Var<P>) = (f.uninitialized(), f.uninitialized());
     let [next_block, has_slashes, last, next_slash, end_of_slashes, unusual, advance] = from_fn(|_| f.label());
+    let carry = f.variable(zero);
 
     let next_row = f.place_here();
     let number = f.ldr_w_at(rows, next);
@@ -251,6 +376,21 @@ pub fn unescape() -> Function {
     f.set(text, to.fixed());
     f.branch_x_imm(first, Cond::Ne, b'"' as usize, unusual);
 
+    let mut go_on = next_block;
+    if has_many {
+        let special = f.label();
+        let zero = f.constant::<X>(0);
+        f.set(carry, zero);
+        go_on = f.place_here();
+        replace_all(&mut f, [at, to], [carry, done, ends], special, last);
+        f.jump(go_on);
+        // The first version looks at these 64 bytes, starting with the backslash if it's in the ones before.
+        f.place(special);
+        let from = f.sub_p(at, carry);
+        f.set(at, from);
+        let zero = f.constant::<X>(0);
+        f.set(carry, zero);
+    }
     f.place(next_block);
     let bytes = load(&mut f, at.fixed());
     let [a, b, c, d] = bytes;
@@ -272,17 +412,13 @@ pub fn unescape() -> Function {
     f.set(at, from);
     let next_to = f.add_p_imm(to, 64);
     f.set(to, next_to);
-    f.jump(next_block);
+    f.jump(go_on);
 
     f.place(has_slashes);
-    let zero = f.constant::<X>(0);
     let escapes = escapes(&mut f, slashes.fixed());
     let escaped = f.lsl_x(escapes, 1);
     let real = f.bic_x(ends, escaped);
-    // Everything before the first end, or all of it.
-    let negative = f.sub_x(zero, real);
-    let first = f.and_x(real, negative);
-    let before = f.sub_x_imm(first, 1);
+    let before = before_first(&mut f, real);
     let escapes = f.and_x(escapes, before);
     f.set(slashes, escapes);
     f.set(ends, real);
@@ -301,12 +437,12 @@ pub fn unescape() -> Function {
     let copied = f.sub_x(all, done);
     let next_to = f.add_p(to, copied);
     f.set(to, next_to);
-    f.jump(next_block);
+    f.jump(go_on);
     // The last escaped character reaches into them.
     f.place(is_apart);
     let from = f.add_p(at, done);
     f.set(at, from);
-    f.jump(next_block);
+    f.jump(go_on);
 
     f.place(last);
     let end = f.trailing_zeros_x(ends);

@@ -144,7 +144,28 @@ The same two files as in the [plan](20261224-json-and-csv-plan.md#what-matters-m
 
 OctoSQL can't run the queries without a number, and its times are for the whole process.
 
-**CSV got much faster right after this,** see [fast CSV](20261224-json-and-csv-plan.md#fast-csv).
+**Both got much faster right after this,** with [kernels that find the fields](20261224-json-and-csv-plan.md#fast-csv). Measured again on the same evening, on the same quiet machine:
+
+| Query | DuckDB | DataFusion | OctoSQL | Ours | Speedup |
+|---|---|---|---|---|---|
+| JSON, `count(*)` | 152 | 113 | 304 | 16.1 | 7.0x |
+| The 1st field | 171 | 120 | 325 | 19.2 | 6.2x |
+| The 6th, after the long text | 172 | 120 | 309 | 32.0 | 3.7x |
+| The long text | 212 | 142 | 526 | 54.4 | 2.6x |
+| 8 of 9 fields | 240 | 181 | - | 89.4 | 2.0x |
+| Few rows left after a filter | 173 | 126 | 324 | 21.5 | 5.9x |
+| `GROUP BY` text | 180 | 129 | 373 | 41.6 | 3.1x |
+| `LIMIT` | 44 | 7 | 6 | 0.7 | 7.6x |
+| CSV, `count(*)` | 329 | 202 | 2,344 | 22.6 | 9.0x |
+| The 1st column | 334 | 222 | 2,654 | 33.9 | 6.6x |
+| The 6th | 340 | 226 | 2,728 | 39.1 | 5.8x |
+| The 16th, which is the last | 373 | 213 | 4,078 | 48.0 | 4.4x |
+| All 16 columns | 614 | 517 | - | 198.7 | 2.6x |
+| Similar to TPC-H's Q6 | 392 | 299 | 5,250 | 63.1 | 4.7x |
+| `GROUP BY` | 377 | 267 | 4,533 | 62.4 | 4.3x |
+
+- **So we're faster on all 15 queries,** also on the last column of the CSV file.
+- **A part of the gain isn't from the new kernels.** Here, the files were read again before, [which matters a lot](20261223-execution-and-io.md#how-a-file-got-into-the-page-cache). In the table above, they weren't. The other engines gained up to 7% from that.
 
 ## Did older queries get slower?
 

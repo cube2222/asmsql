@@ -15,6 +15,8 @@
 //! query is repeated at the end. If its times differ a lot, the others can't be trusted either. It also
 //! needs a while to reach its full speed after a pause, so all engines first run a query a few times
 //! without measuring it, and more often if it's short.
+//!
+//! On Linux, files are first read again from the disk. How they got into the page cache can make a query 2.5 times slower.
 
 use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, allow_many_files, use_large_regions};
 use std::{
@@ -793,6 +795,13 @@ fn memory_tables() -> [(&'static str, MemoryTable); 2] {
     ]
 }
 
+/// Drops files from Linux's page cache, and reads them from start to end. If that happens in another way, the cache can consist of
+/// more and smaller parts, and mapping these into memory takes longer.
+fn read_again(pattern: &Path) {
+    let script = format!(r#"for f in {}; do dd if="$f" iflag=nocache count=0 status=none && cat "$f" > /dev/null; done"#, pattern.display());
+    assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
+}
+
 fn main() {
     use_large_regions();
     allow_many_files();
@@ -818,7 +827,11 @@ fn main() {
     }
     println!("Best (median) of {RUNS} runs, in ms.\n");
     println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
+    let mut last = None;
     for query in &queries {
+        if let Source::Files(path) = &query.source && last.replace(path) != Some(path) && cfg!(target_os = "linux") {
+            read_again(path);
+        }
         let pause = || std::thread::sleep(Duration::from_millis(300));
         pause();
         let (ours, warmups) = time_ours(query, &mut engine);

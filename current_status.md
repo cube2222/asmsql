@@ -63,7 +63,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Still open:** the same on the M4 and on the Graviton5 with 8 cores, which only a session on the laptop can start.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
 - **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. (2026-12-24)
-- **Fast [CSV](research/20261224-json-and-csv-plan.md#fast-csv) and [JSON](research/20261224-json-and-csv-plan.md#fast-json) are merged** since 2026-12-24. That fixed the query that was slower.
+- **Fast [CSV](research/20261224-json-and-csv-plan.md#fast-csv) and [JSON](research/20261224-json-and-csv-plan.md#fast-json) are merged** since 2026-12-24. We're 2.0 to 9.0x faster than the best of DuckDB, DataFusion and OctoSQL on [all 15 queries](research/20261224-strings-to-csv-results.md#json-and-csv).
 
 #### Strings
 
@@ -589,6 +589,7 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - specializing code for a file's statistics, beyond what `GROUP BY` does with them
 - the "ticket" design for shared `GROUP BY` tables
 - optional debug logs that print whenever a query adapts while it runs: the order of filters, filtering first, the strategy for `GROUP BY`, and second requests to S3. Plus a summary at the end of the query, also for what's decided too often to print each time, such as the variant of Snappy for every page (Kuba's idea, 2026-12-24)
+- merging filters into a single kernel, [with statistics that lead to new orders](research/20261223-operators-architecture.md#strings) (Kuba, 2026-12-24), as an experiment once joins work
 - an automaton for [regular expressions](research/20261224-functions-plan.md#loose-idea) without groups (Kuba, 2026-12-24)
 - finding every `NaN` in Parquet files, [and still skipping row groups](research/20261223-sql-semantics.md#floats-and-text)
 - jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261223-graviton-results.md#what-each-setting-does) (Kuba's idea, the only one here that we measured already)
@@ -679,7 +680,7 @@ While several agents work at once (Kuba, 2026-12-23):
 - With 16 GB of memory, `cargo bench -p cli -- all` keeps so much in memory that large files can drop out of the page cache. `csv, count` then took 2,287 instead of 76 ms, in DuckDB as well. If a time looks strange, repeat that query on its own.
 - If something small gets slower without a reason, a function may not be inlined anymore, because it's used in one more place. It has happened twice. Sampling the program counter shows it right away.
 - Short queries need a warm-up of about 0.1 s before measuring, and the same one for all engines. Without it, the CPU isn't at full speed yet, and a query of 1.4 ms looked like 2.7 ms.
-- On Linux, how a file got into the page cache matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory. Dropping the file from the cache (`posix_fadvise` with `DONTNEED`) and reading it again from start to end fixed it. Do this for all files before a full benchmark. Other queries got up to 17% slower after that, with the same code, so always compare versions in turns, and never with older numbers.
+- On Linux, [how a file got into the page cache](research/20261223-execution-and-io.md#how-a-file-got-into-the-page-cache) matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory, and one on a large JSON file 41 instead of 16. Dropping the file from the cache and reading it again from start to end fixes it. `cargo bench` does this by itself, but other scripts don't. Other queries got up to 17% slower after that, with the same code, so always compare versions in turns, and never with older numbers.
 - The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that the query that's repeated at the end takes about as long as at the start.
 - DuckDB 2.0 changes its CLI output when it detects an AI agent. Pass `-no-agent`.
 - No PDF tools are installed, and the Read tool can't open PDFs without them. Text can be extracted with a few lines of Swift using PDFKit (`PDFDocument(url:)`, then `page(at:)?.string`).

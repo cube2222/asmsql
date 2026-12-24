@@ -53,6 +53,32 @@ Neither fewer readers nor a smaller memory budget made reading faster. Our expla
 
 The catch is that the process crashes if another one shortens the file while it's being read.
 
+**The same is true on a Graviton5,** although its memory pages only have 4 KB instead of the M4's 16, so there are more of them to set up. Median in ms with 4 cores, when a query is repeated (2026-12-24):
+
+| | Mapped | Read into buffers that are used again |
+|---|---|---|
+| JSON with 1 GB, `count(*)` | 18.3 | 33.5 |
+| JSON, the 6th field | 34.3 | 47.5 |
+| CSV with 0.8 GB, `count(*)` | 24.4 | 35.7 |
+| Integers, plain | 18.1 | 19.9 |
+| Integers, delta-packed | 7.1 | 8.5 |
+
+### How a file got into the page cache
+
+**It can make a query on Linux 2.5 times slower,** also in other engines, but less. `count(*)` on the JSON file with 1 GB, after it was dropped from the page cache and then read by:
+
+| | Repeated queries afterwards |
+|---|---|
+| `cat` | 16 ms |
+| Written as a new file by `cp` | 20 ms |
+| DuckDB | 23 ms |
+| Our engine | 27 to 30 ms |
+| Whatever happened on that day before | 41 ms |
+
+- **Our explanation,** which we haven't verified: Linux keeps a file in larger parts if it's read from start to end, and these are faster to map. We read pieces of 1 MB with several threads at once.
+- **Opening the file again for each piece,** so that Linux sees each one as a separate reader, made no difference.
+- **The [benchmark](../crates/cli/benches/engines.rs) reads files again** from start to end before it measures, since 2026-12-24. Before that, results for large files could be too slow for all engines, and for ours the most.
+
 **On Linux, this only works for files that the user can write to.** For others, `mincore` always says that everything is in memory. We tried it with a file that belonged to root and was in no cache. Such files are always mapped, so workers may have to wait for the disk.
 
 The scripts weren't kept. Source of the design: `crates/runtime/src/storage.rs`

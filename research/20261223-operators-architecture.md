@@ -132,6 +132,17 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 - **The best filter to start with** takes the least time per row that it removes. That's only known for a filter that gets all rows, so threads sometimes try another one first, for up to 3% of the time.
 - **All threads share what they measured,** and sort the filters again after every 8 batches. Only the last 200,000 rows count, so that the order can follow the data.
 
+**Loose idea: merge the filters into one kernel.** (Kuba, 2026-12-24) Today, each filter that can move has a kernel of its own, and a new order only means calling them in another one. Instead, a single kernel could have all of them, count how many rows each one removes, and be compiled again if another order looks better. Compiling takes about 0.1 ms, and the code could be swapped between morsels.
+
+What we expect, before trying it:
+
+- **It could help with several cheap filters,** such as lookups in small tables that fit in the cache. They could share one loop without branches. Then all of them run for every row, so there's no order to choose either.
+- **It could hurt with expensive ones.** Skipping the others after the first filter that fails needs a branch for each, and the CPU can't predict those. Separate kernels avoid that, and can prefetch for a whole batch.
+- **There's little to save:** a call and a list of row numbers for each filter and batch of 2,048 rows.
+- **Counting inside of a kernel has a blind spot:** later filters only see the rows that the earlier ones left. So now and then, another order has to be tried anyway.
+
+So the first experiment would be small lookups in one loop, compared with separate kernels, once [joins](20261224-joins-plan.md#the-order-of-lookups) work.
+
 **Loose ideas.** For plain strings, which are most of the bytes in ClickBench:
 
 - for a rare `LIKE '%x%'`, search the page buffer as one block (only 8% faster than per-value search in the prototype, so not a priority). A page without matches is skipped without walking its lengths. Otherwise walk them to map matches to rows, rejecting any match that isn't fully inside one value. Per-value search is better when matches are common or few rows are left to check, so we'd need both

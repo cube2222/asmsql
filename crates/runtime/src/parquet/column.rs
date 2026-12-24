@@ -46,9 +46,16 @@ pub struct ColumnReader<'a> {
     page: &'a mut Vec<u8>,
     joined: &'a mut Vec<u8>,
     stored: &'a mut Vec<u8>,
-    values: &'a mut Vec<u8>,
-    expanded: &'a mut Vec<u8>,
-    valid: &'a mut Vec<u8>,
+    values: &'a mut [u8],
+    expanded: &'a mut [u8],
+    valid: &'a mut [u8],
+}
+
+/// Part of a buffer that starts at a cache line, so that no vector is in two of them.
+fn aligned(buffer: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    buffer.resize(len + 63, 0);
+    let start = buffer.as_ptr().align_offset(64);
+    &mut buffer[start..start + len]
 }
 
 /// It's only read if a page needs it.
@@ -68,9 +75,9 @@ struct OpenPage<'a> {
 impl<'a> ColumnReader<'a> {
     pub fn new(ty: ColumnType, physical: Physical, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
         let Buffers { dictionary_page, dictionary, levels, page, joined, stored, values, expanded, valid } = buffers;
-        values.resize((BATCH + 8) * 8 + PADDING, 0);
-        expanded.resize(BATCH * 8 + PADDING, 0);
-        valid.resize(BATCH / 8 + 8, 0);
+        let values = aligned(values, (BATCH + 8) * 8 + PADDING);
+        let expanded = aligned(expanded, BATCH * 8 + PADDING);
+        let valid = aligned(valid, BATCH / 8 + 8);
 
         let mut pages = pages.into_iter().peekable();
         let page_with_dictionary = pages.next_if(|page| matches!(page.kind, PageKind::Dictionary));
@@ -135,10 +142,13 @@ impl<'a> ColumnReader<'a> {
                 continue;
             };
             let now = rows.min(BATCH);
-            let count = page.levels.as_mut().map_or(now, |levels| {
+            let are_present = page.levels.as_mut().is_none_or(|levels| levels.skip_present(now));
+            let count = if are_present {
+                now
+            } else {
                 self.valid.fill(0);
-                levels.read(self.valid, 0, now)
-            });
+                page.levels.as_mut().map_or(now, |levels| levels.read(self.valid, 0, now))
+            };
             page.values.skip(count, self.values, self.stored);
             page.rows -= now;
             rows -= now;
@@ -163,7 +173,9 @@ impl<'a> ColumnReader<'a> {
                 }
             };
             let n = page.rows.min(rows - done);
-            let count = page.levels.as_mut().map_or(n, |levels| levels.read(self.valid, done, n));
+            // If there are no nulls in the batch, nobody needs the bits.
+            let are_present = n == rows && page.levels.as_mut().is_none_or(|levels| levels.skip_present(n));
+            let count = if are_present { n } else { page.levels.as_mut().map_or(n, |levels| levels.read(self.valid, done, n)) };
             if n == rows && let Some(values) = page.values.in_place(count) {
                 start = values;
             } else {
@@ -247,8 +259,11 @@ impl<'a> Codes<'a> {
 
     /// The value for a code, which has to be real.
     fn entry<T: Copy>(&self, code: usize) -> T {
-        let entry = self.dictionary.map_or((&raw const code).cast::<T>(), |dictionary| unsafe { dictionary.as_ptr().cast::<T>().add(code) });
-        unsafe { entry.read_unaligned() }
+        // Not a choice between two addresses, because then the code would have to be in memory.
+        match self.dictionary {
+            Some(dictionary) => unsafe { dictionary.as_ptr().cast::<T>().add(code).read_unaligned() },
+            None => unsafe { (&raw const code).cast::<T>().read_unaligned() },
+        }
     }
 
     /// Moves on by up to `count` values, as many as there are in this piece and as it takes no decoding. Returns how many

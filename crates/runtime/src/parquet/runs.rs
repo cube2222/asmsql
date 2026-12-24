@@ -53,6 +53,21 @@ impl<'a> Levels<'a> {
         Levels { runs: Runs::new(data, 1), run: Run::Repeated { value: 0, count: 0 }, read: 0 }
     }
 
+    /// Moves on by this many rows if none of them is null, as long as that's clear without looking at each of them.
+    pub fn skip_present(&mut self, rows: usize) -> bool {
+        if let Run::Repeated { count, .. } | Run::Packed { count, .. } = self.run
+            && self.read == count
+            && let Some(run) = self.runs.next()
+        {
+            (self.run, self.read) = (run, 0);
+        }
+        let are_present = matches!(self.run, Run::Repeated { value: 1, count } if count - self.read >= rows);
+        if are_present {
+            self.read += rows;
+        }
+        are_present
+    }
+
     /// Sets the bits of the next `rows` rows that aren't null, starting with bit `at`. They have to
     /// be 0 before. Returns how many were set.
     ///

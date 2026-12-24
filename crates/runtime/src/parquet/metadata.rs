@@ -63,34 +63,38 @@ struct Statistics {
 impl Statistics {
     /// `ty` is the number of the physical type.
     fn parse(r: &mut Reader, ty: i64) -> Self {
-        let integer = |r: &mut Reader| {
-            let len = r.varint() as usize;
-            let bytes = r.bytes(len);
-            // A bound that is NaN doesn't say anything.
-            let order = |bits: i64, stored: ColumnType| Some(float_order(bits, stored)).filter(|order| *order <= stored.infinity());
-            match ty {
-                FLOAT => bytes.try_into().ok().and_then(|b| order(i32::from_le_bytes(b) as i64, ColumnType::Int32)),
-                DOUBLE => bytes.try_into().ok().and_then(|b| order(i64::from_le_bytes(b), ColumnType::Int64)),
-                INT32 => bytes.try_into().map(|b| i32::from_le_bytes(b) as i64).ok(),
-                INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
-                _ => Some(big_endian(bytes)),
-            }
-        };
-        let is_integer = matches!(ty, INT32 | INT64);
-        let mut statistics = Statistics::default();
+        // The largest and the smallest value.
+        let (mut older, mut newer, mut nulls) = ([None; 2], [None; 2], None);
         let mut field = Field::default();
         while r.next(&mut field) {
-            match field.id {
-                // What older writers have instead of 5 and 6. For bytes, they didn't agree on the order.
-                1 if is_integer => statistics.max = integer(r),
-                2 if is_integer => statistics.min = integer(r),
-                3 => statistics.nulls = Some(r.zigzag() as usize),
-                5 => statistics.max = integer(r),
-                6 => statistics.min = integer(r),
-                _ => r.skip(field.kind),
-            }
+            let bound = match field.id {
+                1 | 2 => &mut older[field.id as usize - 1],
+                5 | 6 => &mut newer[field.id as usize - 5],
+                3 => {
+                    nulls = Some(r.zigzag() as usize);
+                    continue;
+                }
+                _ => {
+                    r.skip(field.kind);
+                    continue;
+                }
+            };
+            let len = r.varint() as usize;
+            *bound = Some(r.bytes(len));
         }
-        statistics
+        // A bound that is NaN doesn't say anything.
+        let order = |bits: i64, stored: ColumnType| Some(float_order(bits, stored)).filter(|order| *order <= stored.infinity());
+        let number = |bytes: &[u8]| match ty {
+            INT32 => bytes.try_into().map(|b| i32::from_le_bytes(b) as i64).ok(),
+            INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
+            FLOAT => bytes.try_into().ok().and_then(|b| order(i32::from_le_bytes(b) as i64, ColumnType::Int32)),
+            DOUBLE => bytes.try_into().ok().and_then(|b| order(i64::from_le_bytes(b), ColumnType::Int64)),
+            _ => Some(big_endian(bytes)),
+        };
+        // Older writers only have the older fields. For bytes, they didn't agree on the order.
+        let older = if matches!(ty, INT32 | INT64) { older } else { [None; 2] };
+        let [max, min] = [0, 1].map(|i| newer[i].or(older[i]).and_then(number));
+        Statistics { min, max, nulls }
     }
 }
 

@@ -8,7 +8,13 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{ColumnBatch, ColumnType, Decoder, GroupState, OverTable, PipelineColumn, Pipelines, ROWS_PER_STEP, TextFn};
-use std::{ptr::null, sync::OnceLock};
+use std::{
+    ptr::null,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
 
 /// Where a batch comes from. Columns are numbered as in [`Pipelines::columns`], and nothing is read twice.
 pub trait Columns {
@@ -50,9 +56,12 @@ pub enum Filtering {
 }
 
 /// If at least one in this many rows is left, it's better to filter them together with everything else. A thread also
-/// does so at first, until a batch has no rows left at all. Reading only some of the values isn't much faster, but not
+/// does so at first, until batches have no rows left at all. Reading only some of the values isn't much faster, but not
 /// reading any is.
 const MANY_LEFT: usize = 8;
+
+/// How many batches without any rows left it takes until filtering first pays off, because it needs more kernels.
+const ENOUGH_EMPTY: usize = 32;
 
 /// If fewer than one in this many rows pass a filter, the version of the code for that is better for the next batch. If
 /// one in 10 rows passes, it's slower.
@@ -64,6 +73,8 @@ pub struct Filters<'a> {
     /// For each column, the number of the last filter that reads it, or how many there are if something after them does.
     last: Vec<usize>,
     filtering: Filtering,
+    /// How many batches had no rows left so far, on all threads.
+    empty: AtomicUsize,
 }
 
 impl<'a> Filters<'a> {
@@ -79,7 +90,7 @@ impl<'a> Filters<'a> {
         // Text is so expensive to read that everything else hardly matters.
         let has_text = query.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
         let filtering = if has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
-        Filters { kernels: query.filters.iter().map(BatchKernel::new).collect(), last, filtering }
+        Filters { kernels: query.filters.iter().map(BatchKernel::new).collect(), last, filtering, empty: Default::default() }
     }
 }
 
@@ -192,7 +203,11 @@ impl<'a> Batch<'a> {
 
     /// Tells how many rows of the batch were needed in the end.
     pub fn end(&mut self, needed: usize) {
-        self.filter_first = if self.is_filtered { needed * MANY_LEFT < self.rows } else { needed == 0 };
+        self.filter_first = if self.is_filtered {
+            needed * MANY_LEFT < self.rows
+        } else {
+            needed == 0 && self.filters.empty.fetch_add(1, Relaxed) >= ENOUGH_EMPTY
+        };
         *self.few_pass.last_mut().unwrap() = needed * FEW_PASS < self.rows;
     }
 

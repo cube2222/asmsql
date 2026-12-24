@@ -150,6 +150,7 @@ impl<'a> Groups<'a> {
             let count = BATCH.min(count - start);
             partitions.make_room(count, size, self.memory)?;
             unsafe { self.partition_groups.run(groups.add(start * size), count, &mut partitions.state())? };
+            partitions.added(count, size);
         }
         Ok(())
     }
@@ -254,6 +255,8 @@ struct Partitions<'a> {
     chunks: Vec<Vec<Chunk<'a>>>,
     /// How much is in all chunks but the last one, in bytes.
     full: Vec<usize>,
+    /// How much certainly fits into every partition, in bytes. So most batches don't have to look at all of them.
+    room: usize,
 }
 
 // The pointers are to memory that it owns.
@@ -262,14 +265,20 @@ unsafe impl Send for Partitions<'_> {}
 impl<'a> Partitions<'a> {
     fn new(skip: usize, bits: usize) -> Self {
         let none = || vec![null_mut(); 1 << bits];
-        Partitions { skip, bits, next: none(), end: none(), chunks: (0..1 << bits).map(|_| vec![]).collect(), full: vec![0; 1 << bits] }
+        Partitions { skip, bits, next: none(), end: none(), chunks: (0..1 << bits).map(|_| vec![]).collect(), full: vec![0; 1 << bits], room: 0 }
     }
 
     /// Makes sure that this many groups fit into every partition.
     fn make_room(&mut self, groups: usize, size: usize, memory: &'a QueryMemory) -> Result<()> {
         let bytes = groups * size;
+        if self.room >= bytes {
+            return Ok(());
+        }
+        self.room = usize::MAX;
         for p in 0..self.next.len() {
-            if self.end[p] as usize - self.next[p] as usize >= bytes {
+            let left = self.end[p] as usize - self.next[p] as usize;
+            if left >= bytes {
+                self.room = self.room.min(left);
                 continue;
             }
             self.full[p] = self.bytes(p);
@@ -282,8 +291,14 @@ impl<'a> Partitions<'a> {
             self.next[p] = chunk.memory.as_mut_ptr().cast();
             self.end[p] = unsafe { self.next[p].add(capacity) };
             chunks.push(chunk);
+            self.room = self.room.min(capacity);
         }
         Ok(())
+    }
+
+    /// To be called after generated code added groups. All of them could be in the same partition.
+    fn added(&mut self, groups: usize, size: usize) {
+        self.room -= groups * size;
     }
 
     /// Sets the size of the last chunk.
@@ -422,8 +437,9 @@ impl Sink for Worker<'_> {
         if direct {
             self.direct = self.direct.saturating_sub(state.buffered as usize);
             self.window.rows += state.buffered as usize;
+            let partitions = self.partitions.as_mut().expect("rows were just added to them");
+            partitions.added(state.buffered as usize, shared.layout().size);
             if self.window.rows >= WINDOW && shared.options.groups.strategy == Strategy::Adaptive {
-                let partitions = self.partitions.as_ref().expect("rows were just added to them");
                 if self.window.is_uneven(partitions, shared.layout().size) {
                     (self.direct, self.patience) = (0, PATIENCE);
                 }

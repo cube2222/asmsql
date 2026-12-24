@@ -40,7 +40,9 @@ pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
     kernel
 }
 
-/// The kernel for a decoder. The first caller generates it.
+/// The kernel for a decoder. The first caller generates it. This runs several times for each batch and column. If it's
+/// inlined, most of finding the number happens while compiling.
+#[inline(always)]
 pub fn decode(decoder: Decoder) -> DecodeFn {
     static DECODERS: [OnceLock<Kernel>; Decoder::COUNT] = [const { OnceLock::new() }; Decoder::COUNT];
     unsafe { DECODERS[decoder.number()].get_or_init(|| compile(|| decoder.generate())).function() }

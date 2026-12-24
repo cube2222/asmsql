@@ -259,6 +259,9 @@ instructions! { cpu;
 
     /// The same bytes in the opposite order.
     rev_x(n: X) -> (d: X) "rev x{d}, x{n}" [0xdac00c00 | n << 5 | d] { n.swap_bytes() }
+    /// How many of the low bits are 0 before the first one that isn't. 64 if there is none.
+    trailing_zeros_x(n: X) -> (d: X)
+        "rbit x{d}, x{n}\nclz x{d}, x{d}" [0xdac00000 | n << 5 | d, 0xdac01000 | d << 5 | d] { n.trailing_zeros() as u64 }
     /// Only looks at the low 6 bits of `by`.
     lsr_x_by(n: X, by: X) -> (d: X) "lsr x{d}, x{n}, x{by}" [0x9ac02400 | by << 16 | n << 5 | d] { n >> (by & 63) }
     /// Keeps the sign.
@@ -469,6 +472,12 @@ instructions! { cpu;
         "sub v{d}.16b, v{n}.16b, v{m}.16b" [0x6e208400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
     ushr_16b(n: B16, by: Right8) -> (d: B16)
         "ushr v{d}.16b, v{n}.16b, #{by}" [0x6f000400 | (16 - by) << 16 | n << 5 | d] { n.map(|n| (n as u32 >> by) as u8) }
+    /// The sums of neighboring lanes of `n`, then those of `m`.
+    addp_16b(n: B16, m: B16) -> (d: B16)
+        "addp v{d}.16b, v{n}.16b, v{m}.16b" [0x4e20bc00 | m << 16 | n << 5 | d]
+        { from_fn(|i| { let from = if i < 8 { n } else { m }; from[i % 8 * 2].wrapping_add(from[i % 8 * 2 + 1]) }) }
+    /// The sum of all lanes, which are unsigned.
+    uaddlv_16b(n: B16) -> (d: D) "uaddlv h{d}, v{n}.16b" [0x6e303800 | n << 5 | d] { n.iter().map(|&n| n as u64).sum() }
     add_4s(n: S4, m: S4) -> (d: S4)
         "add v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
     add_2d(n: D2, m: D2) -> (d: D2)
@@ -584,6 +593,8 @@ instructions! { cpu;
 
     cmeq_16b(n: B16, m: B16) -> (d: B16)
         "cmeq v{d}.16b, v{n}.16b, v{m}.16b" [0x6e208c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] == m[i] { 0xff } else { 0 }) }
+    cmgt_16b(n: B16, m: B16) -> (d: B16)
+        "cmgt v{d}.16b, v{n}.16b, v{m}.16b" [0x4e203400 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] as i8 > m[i] as i8 { 0xff } else { 0 }) }
     /// Whether the lanes have any set bits in common.
     cmtst_16b(n: B16, m: B16) -> (d: B16)
         "cmtst v{d}.16b, v{n}.16b, v{m}.16b" [0x4e208c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] & m[i] != 0 { 0xff } else { 0 }) }

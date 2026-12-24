@@ -577,7 +577,8 @@ S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
 
 - **Access:** Kuba connects with [Rex](https://www.superlogical.com/rex/docs/what-is-rex.md), whose server runs there. The repository is in `~/sql-asm-compiler`, with Claude Code, `jj`, all data and tools, and a GitHub token for only this repository.
 - **On the laptop:** `local/aws/remote.sh start` and `stop`, and `pair` for a new device. Nothing stops it automatically, and it's in the same inventory.
-- **On that machine,** there are no AWS credentials, no `local/aws`, and no M4. So a session there can't start the benchmark machine. Times from it can't be compared with the ones in the notes, but [comparing two versions](scripts/compare/compare.py) works.
+- **On that machine,** there are no AWS credentials, no `local/aws`, and no M4. So a session there can't start the benchmark machine, and can't read the bucket for S3 either. Times from it can't be compared with the ones in the notes, but [comparing two versions](scripts/compare/compare.py) works.
+- **Benchmarks with several agents there** run on that machine itself, one at a time: `flock ~/sql-asm-compiler/local/benchmark.lock scripts/compare/compare.py main`. The lock needs its full path, because every agent's workspace has its own `local/`. Other agents that compile at the same time still distort the numbers on 4 cores, so only compare two versions in turns. Full benchmarks wait for the 8-core machine or the M4. (Agreed with Kuba, 2026-12-24)
 
 The prototype has its own, to be run in `poc/`: `cargo test --release`, and `cargo run --release -- compare`.
 
@@ -586,8 +587,8 @@ The prototype has its own, to be run in `poc/`: `cargo test --release`, and `car
 While several agents work at once (Kuba, 2026-12-23):
 
 - **Agents use the same model as the main session,** Opus 5.6 with `xhigh` effort.
-- **Benchmarks only run on the Graviton machine, one at a time.** `local/aws/run.sh cargo bench -p cli -- tpch` waits for `local/benchmark.lock`, copies the workspace there, and runs the command. It also starts the machine if it's paused. After an hour without use, the machine stops by itself. The M4 is still the primary target, so it gets a full benchmark once the agents are done.
-- **Each agent has its own copy of the repository,** made with `local/add_workspace.sh <name>`. It's a `jj` workspace in `local/workspaces/`, with links to the shared data and tools.
+- **Benchmarks only run on the Graviton machine, one at a time.** This is for sessions on the laptop, and the [remote machine](#practical-notes) has its own way. `local/aws/run.sh cargo bench -p cli -- tpch` waits for `local/benchmark.lock`, copies the workspace there, and runs the command. It also starts the machine if it's paused. After an hour without use, the machine stops by itself. The M4 is still the primary target, so it gets a full benchmark once the agents are done.
+- **Each agent has its own copy of the repository,** made with `local/add_workspace.sh <name>`. It's a `jj` workspace in `local/workspaces/`, with links to the shared data and tools. This also works on the remote machine.
 - **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`. Changes can merge without a conflict and still not fit together: one track narrowed the bounds of values, and another one relied on the old ones. So after each merge, look for what one side assumes and the other one changes, and test both together.
 - **Tracks shouldn't change the same files.** Expressions and rows overlapped in 20 of them, and moving one on top of the other was a good part of the work. A smaller base with more of the shared parts would have helped.
 - **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.

@@ -8,7 +8,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, Kind, Layout, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, TextCondition, TextFunction, Type, Value};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, Kind, Layout, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, TextCondition, Type, Value};
 pub use output::MOST_WORDS_TO_MOVE;
 use std::collections::BTreeSet;
 use steps::Steps;
@@ -204,28 +204,33 @@ impl Table<'_> {
 
     fn input(&mut self, steps: &mut Steps, input: &Expr, bounds: Bounds) -> Value {
         let (column, rest) = match &input.kind {
-            ExprKind::Rest(text) => (self.column(text, None), true),
-            ExprKind::OfText { function, value } => (self.column(value, Some(function)), false),
+            ExprKind::Rest(text) => (self.column(text), true),
             ExprKind::Compare { op, left, right } => (self.comparison(*op, left, right), false),
-            _ => (self.column(input, None), false),
+            _ => (self.column(input), false),
         };
         steps.add_bounded(bounds, |out| Step::Column { out, column, rest })
     }
 
     /// The position of a column, or of a function of one.
-    fn column(&mut self, column: &Expr, function: Option<&TextFunction>) -> usize {
+    fn column(&mut self, column: &Expr) -> usize {
+        if let ExprKind::OfText { function, value } = &column.kind {
+            // Another function is calculated first, and has a position of its own.
+            let of = matches!(value.kind, ExprKind::OfText { .. }).then(|| self.column(value));
+            let number = of.map_or_else(|| value.column_number(), |of| self.columns[of].number);
+            let nullable = self.schema.columns[number].nullable;
+            return self.find_or_add(PipelineColumn { number, function: Some(function.clone()), of, comparison: None, ty: function.stored(), nullable });
+        }
         let number = column.column_number();
         let column = &self.schema.columns[number];
-        let ty = function.map_or(column.ty.stored(), |function| function.stored());
-        self.find_or_add(PipelineColumn { number, function: function.cloned(), comparison: None, ty, nullable: column.nullable })
+        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: None, ty: column.ty.stored(), nullable: column.nullable })
     }
 
     /// The same for comparing two columns with text.
     fn comparison(&mut self, op: Comparison, left: &Expr, right: &Expr) -> usize {
-        let sides = [left, right].map(|side| self.column(side, None));
+        let sides = [left, right].map(|side| self.column(side));
         let nullable = sides.iter().any(|side| self.columns[*side].nullable);
         let number = self.columns[sides[0]].number;
-        self.find_or_add(PipelineColumn { number, function: None, comparison: Some((op, sides)), ty: ColumnType::Int32, nullable })
+        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: Some((op, sides)), ty: ColumnType::Int32, nullable })
     }
 
     fn find_or_add(&mut self, column: PipelineColumn) -> usize {
@@ -247,8 +252,10 @@ impl Table<'_> {
         steps.assume(&|number| self.bounds[number]);
     }
 
+    /// Of the value that [`Self::expression`] calculates.
     fn bounds(&self, expr: &Expr) -> Bounds {
-        expr.bounds(&|number| self.bounds[number])
+        let known = |number: usize| self.bounds[number];
+        expr.simplified(&known).bounds(&known)
     }
 
     fn can_fail(&self, expr: &Expr) -> bool {

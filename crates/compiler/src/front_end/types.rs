@@ -364,6 +364,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         }
         (None, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Date | Type::Timestamp) => Ok(compared(op, left, number as i128)),
         (Some(_), None) if left.ty == right.ty => compare(op.swapped(), right, left),
+        _ if left.ty == Type::Text && right.ty == Type::Text => Ok(Expr::compare_texts(op, left, right, &against_text)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
     }
@@ -467,18 +468,51 @@ pub fn float(number: f64, ty: Type) -> Expr {
 }
 
 /// Compares text with a constant.
-pub fn against_text(op: Comparison, value: Expr, text: &str) -> Result<Expr> {
-    let is_same = |value| Expr::of_text(TextFunction::Equals(text.as_bytes().into()), value);
+fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
+    let is_same = |value| Expr::of_text(TextFunction::Equals(text.into()), value);
     match op {
-        Comparison::Eq => Ok(is_same(value)),
-        Comparison::Ne => Ok(is_same(value).negated()),
+        Comparison::Eq => is_same(value),
+        Comparison::Ne => is_same(value).negated(),
         Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {
-            let end = Some(End::new(text.as_bytes(), matches!(op, Comparison::Le | Comparison::Ge)));
+            let end = Some(End::new(text, matches!(op, Comparison::Le | Comparison::Ge)));
             let is_start = matches!(op, Comparison::Gt | Comparison::Ge);
             let range = if is_start { TextRange { from: end, to: None } } else { TextRange { from: None, to: end } };
-            Ok(Expr::of_text(TextFunction::Within(range), value))
+            Expr::of_text(TextFunction::Within(range), value)
         }
     }
+}
+
+/// The type of a value that can come from several places with these types. As in DuckDB.
+fn common(left: Type, right: Type) -> Result<Type> {
+    if left == right {
+        return Ok(left);
+    }
+    if let Some(float) = common_float(left, right) {
+        return Ok(float);
+    }
+    match (left, right) {
+        (Type::Date, Type::Timestamp) | (Type::Timestamp, Type::Date) => Ok(Type::Timestamp),
+        (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
+        _ => {
+            let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };
+            let scale = l.1.max(r.1);
+            Ok(Type::Decimal { digits: (scale + (l.0 - l.1).max(r.0 - r.1)).min(MAX_DIGITS), scale })
+        }
+    }
+}
+
+/// Gives all of these the same type. The ones that are missing become null.
+pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
+    let mut types = values.iter().flatten().map(|value| value.ty);
+    let Some(first) = types.next() else { return unsupported("choosing between several values that are all null") };
+    let ty = types.try_fold(first, common)?;
+    values.into_iter().map(|value| value.map_or(Ok(Expr::null(ty)), |value| cast(value, ty))).collect()
+}
+
+/// `coalesce`: the first one that isn't null. The others are only calculated if they are needed.
+pub fn first_present(values: Vec<Expr>) -> Expr {
+    let first = |rest: Expr, value: Expr| Expr::case(value.clone().is_null().negated(), value, rest);
+    values.into_iter().rev().reduce(first).expect("there is at least one")
 }
 
 /// Both conditions. If they are about the order of the same text, they become a single one.

@@ -156,7 +156,7 @@ fn files_that_differ() {
 fn columns_that_cannot_be_read() {
     let directory = Directory::new("parquet-test-unsupported");
     let file = directory.0.join("t.parquet");
-    let columns = "1::DECIMAL(19, 2) AS large, 'x' AS text, TIMESTAMP '2020-01-01' AS time, [1] AS list, 1::DECIMAL(18, 2) AS small";
+    let columns = "1::DECIMAL(19, 2) AS large, 'x' AS text, TIME '10:00:00' AS time, [1] AS list, 1::DECIMAL(18, 2) AS small";
     duckdb(&format!("COPY (SELECT {columns}) TO '{}' (FORMAT parquet);\n", file.display()));
     let mut engine = engine();
     engine.add("t", engine.open(&[&file]).unwrap());

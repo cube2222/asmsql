@@ -40,12 +40,12 @@ impl Packing {
         let mut keys: Vec<Key> = vec![];
         for &SortKey { ref expr, descending, nulls_first } in ending.sort {
             let expr = expr.simplified(bounds).ordered();
-            // A key that comes again makes no difference.
-            if keys.iter().any(|earlier| earlier.expr == expr) {
+            // A key that comes again makes no difference, and neither does a constant string.
+            if keys.iter().any(|earlier| earlier.expr == expr) || expr.ty == Type::Text && matches!(expr.kind, ExprKind::Text(_) | ExprKind::Null) {
                 continue;
             }
-            let number = if expr.ty == Type::Text { first_bytes(&expr, &mut bits, bounds) } else { expr.clone() };
-            let pieces = pieces(number.bounds(bounds), descending, nulls_first, &mut bits);
+            let (number, possible) = if expr.ty == Type::Text { first_bytes(&expr, &mut bits, bounds) } else { (expr.clone(), expr.bounds(bounds)) };
+            let pieces = pieces(possible, descending, nulls_first, &mut bits);
             let can_fail = expr.can_fail(bounds);
             keys.push(Key { expr, descending, number, pieces, can_fail });
         }
@@ -262,14 +262,17 @@ fn string(steps: &mut Steps, text: &Expr, column: &mut ColumnStep) -> [Value; 2]
 }
 
 /// The number for the first bytes of a key with text. They fill the rest of the word, together with null if there is
-/// one.
-fn first_bytes(text: &Expr, end: &mut usize, bounds: &dyn Fn(usize) -> Bounds) -> Expr {
+/// one, because the rest of the string comes before anything else that would be there. So the bounds don't depend on which
+/// strings are possible.
+fn first_bytes(text: &Expr, end: &mut usize, bounds: &dyn Fn(usize) -> Bounds) -> (Expr, Bounds) {
     if end.next_multiple_of(64) - *end < FEWEST_BITS {
         *end = end.next_multiple_of(64);
     }
     let room = 64 - *end % 64;
-    let bits = if text.bounds(bounds).nullable { room - 1 } else { room };
-    Expr::of_text(TextFunction::Prefix(bits as u32), text.clone())
+    let nullable = text.bounds(bounds).nullable;
+    let function = TextFunction::Prefix((room - nullable as usize) as u32);
+    let bounds = Bounds { nullable, ..function.bounds() };
+    (Expr::of_text(function, text.clone()), bounds)
 }
 
 fn pieces(bounds: Bounds, descending: bool, nulls_first: bool, end: &mut usize) -> Pieces {

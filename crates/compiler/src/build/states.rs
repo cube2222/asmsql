@@ -196,7 +196,7 @@ fn from(expr: &Expr, others: &[Expr]) -> Option<Expr> {
     if let Some(number) = others.iter().position(|other| other == expr) {
         return Some(Expr::column(number, expr.ty));
     }
-    if let ExprKind::Column(_) | ExprKind::OfText { .. } = expr.kind {
+    if let ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Rest(_) = expr.kind {
         return None;
     }
     let parts: Option<Vec<Expr>> = expr.parts().into_iter().map(|part| from(part, others)).collect();

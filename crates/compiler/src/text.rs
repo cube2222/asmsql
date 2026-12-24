@@ -3,11 +3,13 @@
 mod like;
 mod order;
 mod search;
+mod substring;
 
 use crate::{Bounds, ColumnType, Type, hash};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
+pub use substring::Substring;
 use like::is_continuation;
 use std::{array::from_fn, fmt, ops::Range, sync::Arc};
 
@@ -63,7 +65,39 @@ impl Text {
     }
 }
 
-/// Something about a single string that is a number.
+/// A string in a query. Generated code has the address of its bytes, which never move, and can also read what's after them.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ConstantText {
+    padded: Arc<[u8]>,
+}
+
+impl ConstantText {
+    pub fn new(text: &[u8]) -> ConstantText {
+        ConstantText { padded: [text, &[0; TEXT_SLACK]].concat().into() }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.padded[..self.padded.len() - TEXT_SLACK]
+    }
+
+    pub fn text(&self) -> Text {
+        Text::new(self.bytes())
+    }
+
+    /// Everything that can be read.
+    pub fn memory(&self) -> Range<usize> {
+        let range = self.padded.as_ptr_range();
+        range.start as usize..range.end as usize
+    }
+}
+
+impl fmt::Debug for ConstantText {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:?}", String::from_utf8_lossy(self.bytes()))
+    }
+}
+
+/// Something about a single string: a number, or another string.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum TextFunction {
     /// Whether it's the same string.
@@ -82,6 +116,8 @@ pub enum TextFunction {
     Hash,
     /// This many bits of the first 8 bytes, with zeros after the end, as a number that has the same order.
     Prefix(u32),
+    /// A part of it, which is a string again.
+    Substring(Substring),
 }
 
 /// Takes strings, how many there are, and where to write the results. Always returns 0. It must be possible to read
@@ -97,12 +133,17 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) => Type::Int64,
+            TextFunction::Substring(_) => Type::Text,
         }
     }
 
     /// How the results are stored.
     pub fn stored(&self) -> ColumnType {
-        if self.bounds().is_narrow() { ColumnType::Int32 } else { ColumnType::Int64 }
+        match self.ty() {
+            Type::Text => ColumnType::Text,
+            _ if self.bounds().is_narrow() => ColumnType::Int32,
+            _ => ColumnType::Int64,
+        }
     }
 
     pub fn bounds(&self) -> Bounds {
@@ -111,12 +152,12 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
-            TextFunction::Prefix(64) => Bounds::ANY,
+            TextFunction::Prefix(64) | TextFunction::Substring(_) => Bounds::ANY,
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
         }
     }
 
-    /// A simple version, for tests.
+    /// A simple version, for tests and constants. Only for functions whose result is a number.
     pub fn apply(&self, text: &[u8]) -> i64 {
         // Little-endian.
         let word = |from: usize| from_fn(|i| text.get(from + i).copied().unwrap_or(0));
@@ -130,6 +171,15 @@ impl TextFunction {
             TextFunction::Hash => hash::of_text(text) as i64,
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
+            TextFunction::Substring(_) => unreachable!("the result is a string"),
+        }
+    }
+
+    /// The same for the others.
+    pub fn apply_text(&self, text: &[u8]) -> Vec<u8> {
+        match self {
+            TextFunction::Substring(substring) => substring.apply(text).to_vec(),
+            _ => unreachable!("the result is a number"),
         }
     }
 
@@ -145,11 +195,13 @@ impl TextFunction {
         let start = f.place_here();
         let (first, rest) = f.ldp_x(input, 0);
         let (first, rest) = (f.variable(first), f.variable(rest));
-        let result = self.emit(&mut f, TextVars { first, rest, place: input });
-        match self.stored() {
-            ColumnType::Int32 => f.str_w(result, out, 0),
-            ColumnType::Int64 => f.str_x(result, out, 0),
-            ColumnType::Text => unreachable!("results are numbers"),
+        let text = TextVars { first, rest, place: input };
+        if self.ty() == Type::Text {
+            let [first, rest] = self.emit_text(&mut f, text);
+            f.stp_x(first, rest, out, 0);
+        } else {
+            let result = self.emit(&mut f, text);
+            if self.stored() == ColumnType::Int32 { f.str_w(result, out, 0) } else { f.str_x(result, out, 0) }
         }
         for (pointer, by) in [(input, size_of::<Text>()), (out, self.stored().width())] {
             let next = f.add_p_imm(pointer, by);
@@ -177,6 +229,15 @@ impl TextFunction {
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
+            TextFunction::Substring(_) => unreachable!("the result is a string"),
+        }
+    }
+
+    /// The same if the result is a string.
+    pub fn emit_text(&self, f: &mut Builder, text: TextVars) -> [Val<X>; 2] {
+        match self {
+            TextFunction::Substring(substring) => substring.emit(f, text),
+            _ => unreachable!("the result is a number"),
         }
     }
 
@@ -190,7 +251,7 @@ impl TextFunction {
                 let (prefix, is_all) = pattern.prefix();
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
-            TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) => None,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) | TextFunction::Substring(_) => None,
         }
     }
 
@@ -202,7 +263,9 @@ impl TextFunction {
             TextFunction::In(list) => list.memory().collect(),
             _ => vec![],
         };
-        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).collect()
+        let table = BITS.as_ptr_range();
+        let table = table.start as usize..table.end as usize;
+        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain([table]).collect()
     }
 }
 
@@ -234,6 +297,38 @@ pub fn length(f: &mut Builder, first: Var<X>) -> Val<X> {
 pub fn address(f: &mut Builder, rest: Var<X>) -> Val<P> {
     let zero = f.constant::<P>(0);
     f.add_p(zero, rest)
+}
+
+/// The bits of a short string with each length. The others have to be 0.
+static BITS: [[u64; 2]; SHORT_TEXT + 1] = {
+    let mut bits = [[u64::MAX; 2]; SHORT_TEXT + 1];
+    let mut len = 0;
+    while len < SHORT_TEXT {
+        let all = (1u128 << (32 + 8 * len)) - 1;
+        bits[len] = [all as u64, (all >> 64) as u64];
+        len += 1;
+    }
+    bits
+};
+
+/// The two numbers of the string with this length at an address. This reads at least the first 12 bytes there.
+pub fn text_at(f: &mut Builder, len: Val<X>, address: Val<P>) -> [Val<X>; 2] {
+    let (start, rest) = (f.ldr_x(address, 0), f.ldur_x(address, 4));
+    let first = f.add_x_lsl(len, start, 32);
+    numbers_at(f, len, first, rest, address)
+}
+
+/// The same, given the length together with the first 4 bytes, and the 8 bytes after them. There's no branch for short
+/// strings, because they are often mixed with others.
+pub fn numbers_at(f: &mut Builder, len: Val<X>, first: Val<X>, rest: Val<X>, address: Val<P>) -> [Val<X>; 2] {
+    let (bits, longest) = (f.constant::<P>(BITS.as_ptr() as u64), f.constant::<X>(SHORT_TEXT as u64));
+    let row = f.select_x(len, Cond::Above, longest, longest, len);
+    let bits = f.add_p_scaled(bits, row, 4);
+    let (first_bits, rest_bits) = f.ldp_x(bits, 0);
+    let (first, rest) = (f.and_x(first, first_bits), f.and_x(rest, rest_bits));
+    let zero = f.constant::<P>(0);
+    let address = f.distance(address, zero);
+    [first, f.select_x(len, Cond::Above, longest, address, rest)]
 }
 
 /// Emits the comparison of two strings, each given by its two numbers. The result is -1 if the left one comes first, 0 if
@@ -439,6 +534,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Characters => write!(f, "Characters"),
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
+            TextFunction::Substring(substring) => write!(f, "{substring:?}"),
         }
     }
 }

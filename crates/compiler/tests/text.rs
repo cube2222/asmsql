@@ -2,8 +2,9 @@
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
+    Substring,
     ColumnType, CompareFn, Comparison, End, Pattern, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
-    TextRange, compare_columns, compare_texts,
+    TextRange, Type, compare_columns, compare_texts,
 };
 use std::{ops::Range, ptr::null};
 
@@ -116,6 +117,29 @@ impl Views {
     }
 }
 
+#[test]
+fn substrings() {
+    let mut random = Random(11);
+    for round in 0..600 {
+        let strings = texts(&mut random);
+        let views = Views::new(&strings, &mut random);
+        let most = [3, 14, 40, 200][random.below(4)];
+        let start = random.below(2 * most) as i64 - most as i64;
+        let len = (random.below(3) > 0).then(|| random.below(most) as u64);
+        check(&TextFunction::Substring(Substring::new(start, len)), &strings, &views, round % 4 == 0, |_| true);
+    }
+    // As in DuckDB.
+    for (start, len, expected) in [
+        (2, Some(3), "öü€"), (0, Some(2), "ä"), (-3, Some(2), "€😀"), (-10, Some(8), "äöü€"), (2, None, "öü€😀x"), (10, Some(2), ""), (-2, None, "😀x"), (2, Some(0), ""), (-10, None, "äöü€😀x"),
+        (-10, Some(2), ""), (i64::MIN, Some(u64::MAX), "äöü€😀x"), (i64::MAX, None, ""), (3, Some(u64::MAX), "ü€😀x"),
+    ] {
+        let strings = ["äöü€😀x".as_bytes().to_vec()];
+        let function = TextFunction::Substring(Substring::new(start, len));
+        assert_eq!(function.apply_text(&strings[0]), expected.as_bytes(), "{start}, {len:?}");
+        check(&function, &strings, &Views::new(&strings, &mut random), true, |_| true);
+    }
+}
+
 /// Runs the kernel, and the interpreter as well if `interpreted`, and compares the results where `matters` is true.
 fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interpreted: bool, matters: impl Fn(&[u8]) -> bool) {
     let width = function.stored().width();
@@ -134,6 +158,17 @@ fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interprete
     all.push(("compiled", results));
     for (how, results) in all {
         for (text, result) in strings.iter().zip(results.chunks(width)).filter(|(text, _)| matters(text)) {
+            if function.ty() == Type::Text {
+                let expected = function.apply_text(text);
+                let number = |at: usize| u64::from_le_bytes(result[at..][..8].try_into().unwrap());
+                let result = Text { first: number(0), rest: number(8) };
+                let is_same = result.len() == expected.len() && unsafe { result.bytes() } == expected;
+                let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
+                assert!(is_same, "{function:?} of {:?} should be {:?}, {how}", show(text), show(&expected));
+                // Short ones have zeros after them.
+                assert!(result.has_address() || result == Text::new(&expected));
+                continue;
+            }
             let expected = function.apply(text);
             assert!(function.bounds().contains(expected as i128));
             assert_eq!(result, &expected.to_le_bytes()[..width], "{function:?} of {:?} should be {expected}, {how}", String::from_utf8_lossy(text));

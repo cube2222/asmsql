@@ -128,7 +128,7 @@ impl MemoryTable {
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let mut batch = MemoryBatch { table: self, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| vec![]).collect() };
+        let mut batch = MemoryBatch { table: self, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| vec![]).collect(), done: vec![None; columns.columns.len()] };
         let number = morsel.start / MORSEL;
         sink.start_morsel(number);
         for start in morsel.clone().step_by(BATCH) {
@@ -149,28 +149,41 @@ struct MemoryBatch<'a> {
     start: usize,
     rows: usize,
     functions: &'a TextKernels<'a>,
-    /// Results of functions, by column.
+    /// Results of functions, by column, and what they are about: a batch, and how many of its rows. Later calls are only for
+    /// fewer of them, so if there are as many, they are the same.
     results: Vec<Vec<u8>>,
+    done: Vec<Option<(usize, usize)>>,
 }
 
 impl MemoryBatch<'_> {
     fn stored(&self, column: usize) -> ColumnBatch {
         self.table.columns[self.functions.columns[column].number].from(self.start)
     }
+
+    /// Calculates a function of these strings, or of what another function makes of them.
+    fn calculate(&mut self, column: usize, texts: *const Text, count: usize) -> *const u8 {
+        let Some(function) = self.functions.get(column) else { return texts.cast() };
+        // Several functions can need the same one first.
+        if self.done[column] != Some((self.start, count)) {
+            let texts = self.functions.columns[column].of.map_or(texts, |of| self.calculate(of, texts, count).cast());
+            let results = &mut self.results[column];
+            results.resize((BATCH + ROWS_PER_STEP) * ColumnType::Text.width(), 0);
+            unsafe { function(texts, count, results.as_mut_ptr()) };
+            self.done[column] = Some((self.start, count));
+        }
+        self.results[column].as_ptr()
+    }
 }
 
 impl Columns for MemoryBatch<'_> {
     fn all(&mut self, column: usize) -> ColumnBatch {
         let stored = self.stored(column);
-        let Some(function) = self.functions.get(column) else { return stored };
-        let results = &mut self.results[column];
-        results.resize((BATCH + ROWS_PER_STEP) * ColumnType::Int64.width(), 0);
-        unsafe { function(stored.values.cast(), self.rows, results.as_mut_ptr()) };
-        ColumnBatch { values: results.as_ptr(), ..stored }
+        ColumnBatch { values: self.calculate(column, stored.values.cast(), self.rows), ..stored }
     }
 
     fn some(&mut self, column: usize, rows: &[u32], _: bool) -> Option<ColumnBatch> {
-        let (function, stored) = (self.functions.get(column)?, self.stored(column));
+        let stored = self.stored(column);
+        self.functions.columns[column].function.as_ref()?;
         if !stored.valid.is_null() {
             return None;
         }
@@ -178,9 +191,6 @@ impl Columns for MemoryBatch<'_> {
         let mut texts: Vec<Text> = rows.iter().map(|row| texts[*row as usize]).collect();
         // Functions can read some more.
         texts.reserve(TEXT_SLACK / size_of::<Text>());
-        let results = &mut self.results[column];
-        results.resize((BATCH + ROWS_PER_STEP) * ColumnType::Int64.width(), 0);
-        unsafe { function(texts.as_ptr(), rows.len(), results.as_mut_ptr()) };
-        Some(ColumnBatch { values: results.as_ptr(), valid: null() })
+        Some(ColumnBatch { values: self.calculate(column, texts.as_ptr(), rows.len()), valid: null() })
     }
 }

@@ -112,6 +112,30 @@ fn tpch_queries() {
     }
 }
 
+/// What Q7, Q8, Q9, Q12, Q14 and Q22 calculate, without their joins and subqueries.
+#[test]
+fn parts_of_tpch_queries() {
+    let volume = "l_extendedprice * (1 - l_discount)";
+    let queries = [
+        ("lineitem", format!("SELECT extract(year FROM l_shipdate) AS l_year, sum({volume}) FROM t WHERE l_shipdate BETWEEN DATE '1995-01-01' AND DATE '1996-12-31' GROUP BY l_year")),
+        ("lineitem", format!("SELECT extract(year FROM l_shipdate), sum(CASE WHEN l_shipmode = 'RAIL' THEN {volume} ELSE 0 END) / sum({volume}) AS share FROM t GROUP BY extract(year FROM l_shipdate)")),
+        ("lineitem", format!("SELECT 100.00 * sum(CASE WHEN l_shipmode LIKE 'REG%' THEN {volume} ELSE 0 END) / sum({volume}) FROM t WHERE l_shipdate >= DATE '1995-09-01' AND l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH")),
+        ("lineitem", "SELECT date_trunc('quarter', l_shipdate) AS q, l_shipmode, count(*) FROM t WHERE l_receiptdate < l_shipdate + INTERVAL '1' WEEK AND extract(year FROM l_commitdate) = 1995 GROUP BY q, l_shipmode".into()),
+        ("orders", "SELECT sum(CASE WHEN o_orderpriority = '1-URGENT' OR o_orderpriority = '2-HIGH' THEN 1 ELSE 0 END), sum(CASE WHEN o_orderpriority <> '1-URGENT' AND o_orderpriority <> '2-HIGH' THEN 1 ELSE 0 END) FROM t".into()),
+        ("orders", "SELECT substring(o_clerk FROM 14 FOR 2) AS code, count(*), sum(o_totalprice) FROM t WHERE substring(o_clerk FROM 14 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17') GROUP BY code".into()),
+        ("orders", "SELECT CASE extract(month FROM o_orderdate) WHEN 1 THEN substring(o_comment, 1, 20) WHEN 2 THEN 'February' END AS x, count(*) FROM t WHERE o_orderkey < 100000 GROUP BY x".into()),
+    ];
+    for writer in ["duckdb", "pyarrow"] {
+        for (table, query) in &queries {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../local/data/tpch/{table}_{writer}.parquet"));
+            let mut engine = engine();
+            engine.add("t", engine.open(&[&path]).unwrap());
+            let view = format!("CREATE VIEW t AS SELECT * FROM '{}';\n", path.display());
+            check(&format!("{query} -- {writer}"), engine.query(query), &expected(&view, std::slice::from_ref(query))[0]);
+        }
+    }
+}
+
 /// The queries of ClickBench that need nothing but what we support. Those with a limit don't say which of the rows with
 /// the same count they want.
 #[test]
@@ -128,6 +152,8 @@ fn clickbench_queries() {
         "SELECT UserID FROM hits WHERE UserID = 435090932899640449".into(),
         format!("SELECT {} FROM hits", widths.join(", ")),
     ];
+    let source = "CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END";
+    let minute = "date_trunc('minute', epoch_ms(EventTime * 1000))";
     let sorted_by = |outputs: usize, columns: &str, rest: String, key: &str, limit: Option<usize>, offset: usize| {
         let end = limit.map_or(String::new(), |limit| format!(" LIMIT {limit} OFFSET {offset}"));
         let keys = key.trim_end_matches(" DESC");
@@ -159,6 +185,9 @@ fn clickbench_queries() {
         sorted(3, "1, URL, COUNT(*) AS c", "GROUP BY 1, URL".into(), Some(10), 0),
         sorted(2, "Title, COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND DontCountHits = 0 AND Title <> '' GROUP BY Title"), Some(10), 0),
         sorted(2, "URL, COUNT(*) AS PageViews", format!("WHERE CounterID = 62 AND {days} AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL"), Some(10), 1000),
+        sorted(4, "UserID, extract(minute FROM epoch_ms(EventTime * 1000)) AS m, SearchPhrase, COUNT(*)", "GROUP BY UserID, extract(minute FROM epoch_ms(EventTime * 1000)), SearchPhrase".into(), Some(10), 0),
+        sorted(6, &format!("TraficSourceID, SearchEngineID, AdvEngineID, {source} AS Src, URL AS Dst, COUNT(*) AS PageViews"), format!("WHERE CounterID = 62 AND {days} GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, {source}, URL"), Some(10), 1000),
+        sorted_by(2, &format!("{minute} AS M, COUNT(*) AS PageViews"), format!("WHERE CounterID = 62 AND {} AND DontCountHits = 0 GROUP BY {minute}", days.replace("07-01", "07-14").replace("07-31", "07-15")), minute, Some(10), 1000),
         // Not from there, but all of the strings have to be sorted.
         sorted_by(2, "URL, UserID", "WHERE RegionID = 229".into(), "URL", None, 0),
         sorted_by(2, "Title, COUNT(*)", "GROUP BY Title".into(), "Title DESC", Some(5000), 100),

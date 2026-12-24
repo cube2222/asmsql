@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, DateFunction, Exact, Expr, ExprKind, Input, Loop, Step, Type, Value, conversion_can_fail, from_float_order};
+use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, Step, TextFunction, Type, Value, conversion_can_fail, from_float_order, plan::either_bounds};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -50,6 +50,10 @@ impl Steps {
         self.add_bounded(Bounds::constant(value), |out| Step::Constant { out, value, ty: ty.stored() })
     }
 
+    fn text(&mut self, text: &ConstantText, rest: bool) -> Value {
+        self.add(|out| Step::Text { out, text: text.clone(), rest })
+    }
+
     /// From here on, only the rows for which this is true are active.
     pub fn keep(&mut self, predicate: &Expr, column: &mut ColumnStep) {
         let passes = self.condition(predicate, column);
@@ -92,9 +96,24 @@ impl Steps {
 
     fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
         match &expr.kind {
+            ExprKind::Rest(text) if let ExprKind::Text(text) = &text.kind => self.text(text, true),
             ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } => column(self, expr),
             _ if expr.compares_texts() => column(self, expr),
             ExprKind::Constant(value) => self.constant(*value, expr.ty),
+            ExprKind::Text(text) => self.text(text, false),
+            ExprKind::Null => self.add_bounded(Bounds::NULL, |out| Step::Null { out }),
+            ExprKind::Case { condition, then, otherwise } => {
+                let condition = self.condition(condition, column);
+                let exprs = [&**then, otherwise];
+                let [then, otherwise] = [(then, false), (otherwise, true)].map(|(value, negated)| {
+                    self.when.push((condition, negated));
+                    let value = self.expression(value, column);
+                    self.when.pop();
+                    value
+                });
+                let bounds = either_bounds(exprs, [then, otherwise].map(|value| self.bounds(value)));
+                self.add_bounded(bounds, |out| Step::Select { out, condition, then, otherwise })
+            }
             ExprKind::Arithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
                 let sides = [self.bounds(left), self.bounds(right)];
@@ -174,12 +193,18 @@ impl Steps {
     /// Adds the step for a function or a comparison of text that isn't read like a column, because it's about a group. For
     /// anything else that the input has, this is up to `column`.
     pub fn of_group(&mut self, input: &Expr, column: &mut ColumnStep) -> Value {
-        let mut text = |steps: &mut Steps, text: &Expr| [text.clone(), text.clone().rest()].map(|part| steps.expression(&part, column));
+        // It can be the result of another function.
+        let mut text = |steps: &mut Steps, text: &Expr| {
+            [text.clone(), text.clone().rest()].map(|part| steps.expression(&part, &mut |steps, input| steps.of_group(input, column)))
+        };
         match &input.kind {
             ExprKind::OfText { function, value } => {
                 let text = text(self, value);
-                let bounds = Bounds { nullable: self.any_nullable(&text), ..function.bounds() };
-                self.add_bounded(bounds, |out| Step::OfText { out, function: function.clone(), text })
+                self.of_text(function, text, false)
+            }
+            ExprKind::Rest(of) if let ExprKind::OfText { function, value } = &of.kind => {
+                let text = text(self, value);
+                self.of_text(function, text, true)
             }
             ExprKind::Compare { op, left, right } => {
                 let [left, right] = [left, right].map(|side| text(self, side));
@@ -187,6 +212,11 @@ impl Steps {
             }
             _ => column(self, input),
         }
+    }
+
+    fn of_text(&mut self, function: &TextFunction, text: [Value; 2], rest: bool) -> Value {
+        let bounds = Bounds { nullable: self.any_nullable(&text), ..function.bounds() };
+        self.add_bounded(bounds, |out| Step::OfText { out, function: function.clone(), text, rest })
     }
 
     /// Of two floats of this type.
@@ -293,8 +323,8 @@ impl Steps {
     }
 }
 
-/// The dates within some bounds for which the function has a result that exists. If there are none, it's the last one before
-/// or the first one after them. A later date never has an earlier result.
+/// The dates within some bounds for which the function has a result that exists. If there are none, it's a date outside of
+/// them, so that all fail. A later date never has an earlier result.
 fn dates_with_result(function: DateFunction, Bounds { min, max, .. }: Bounds, limits: Bounds) -> Bounds {
     let first = |is_after: &dyn Fn(i64) -> bool| {
         let (mut low, mut high) = (min, max + 1);
@@ -305,7 +335,12 @@ fn dates_with_result(function: DateFunction, Bounds { min, max, .. }: Bounds, li
         low
     };
     let (start, end) = (first(&|result| result >= limits.min), first(&|result| result > limits.max));
-    Bounds::new(start, (end - 1).max(start))
+    match start < end {
+        true => Bounds::new(start, end - 1),
+        // All results are too large, or too small.
+        false if end == min => Bounds::constant(min - 1),
+        false => Bounds::constant(max + 1),
+    }
 }
 
 /// The two floats whose order is compared, and whether the second one can be NaN. Comparing them directly is faster than

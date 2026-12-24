@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{DAY, OutputColumn, Text, civil};
+use compiler::{ConstantText, DAY, OutputColumn, Text, civil};
 use std::{fmt, ops::Range};
 
 #[derive(Debug)]
@@ -26,6 +26,8 @@ pub struct Rows {
     pieces: Vec<Piece>,
     /// The strings that don't fit into a row.
     _texts: Vec<Vec<u8>>,
+    /// The same for those that are part of the query.
+    _constants: Vec<ConstantText>,
 }
 
 /// Rows that are next to each other in a part.
@@ -39,7 +41,7 @@ impl Rows {
     /// All rows of the parts.
     pub(crate) fn new(columns: Vec<OutputColumn>, width: usize, parts: Vec<Vec<i64>>, texts: Vec<Vec<u8>>) -> Self {
         let pieces = parts.iter().enumerate().map(|(part, numbers)| Piece { part, numbers: 0..numbers.len() }).collect();
-        Rows { columns, width, parts, pieces, _texts: texts }
+        Rows { columns, width, parts, pieces, _texts: texts, _constants: vec![] }
     }
 
     /// Some of these rows, by their position among them.
@@ -63,6 +65,11 @@ impl Rows {
         Rows { pieces, ..self }
     }
 
+    /// Keeps strings for as long as the rows, because these can have their addresses.
+    pub(crate) fn with_constants(self, constants: Vec<ConstantText>) -> Self {
+        Rows { _constants: constants, ..self }
+    }
+
     /// Makes sure that the strings of the rows stay. They are among those of so many groups, whose memory is `texts`.
     pub(crate) fn keep_texts(self, groups: usize, texts: Vec<Vec<u8>>, memory: &QueryMemory) -> Result<Self> {
         let is_text = |column: &&OutputColumn| column.ty == Type::Text;
@@ -70,13 +77,13 @@ impl Rows {
         if self.columns.iter().any(|column| is_text(&column)) && self.len() * 2 >= groups {
             return Ok(Rows { _texts: texts, ..self });
         }
-        let Rows { columns, width, mut parts, pieces, .. } = self;
+        let Rows { columns, width, mut parts, pieces, _constants, .. } = self;
         let mut copies = Texts::new(memory);
         for Piece { part, numbers } in &pieces {
             let rows = &mut parts[*part][numbers.clone()];
             columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(rows, width, column.value) })?;
         }
-        Ok(Rows { columns, width, parts, pieces, _texts: copies.into_chunks() })
+        Ok(Rows { columns, width, parts, pieces, _texts: copies.into_chunks(), _constants })
     }
 
     pub fn len(&self) -> usize {

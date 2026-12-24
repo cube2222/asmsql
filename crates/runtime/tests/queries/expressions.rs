@@ -529,7 +529,7 @@ impl Expressions<'_> {
                 let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.starts_with("b_any")) else { return column };
                 let sql = Sql::of(self.pattern(&["epoch_ms({})", "make_timestamp({})"]), &[&number], Type::Timestamp);
                 // Sums have 128 bits.
-                Sql { duckdb: sql.duckdb.replacen('(', "(CAST(", 1).replace(&format!("{})", number.duckdb), &format!("{} AS BIGINT))", number.duckdb)), ..sql }
+                Sql { duckdb: sql.duckdb.replacen('(', "(CAST(", 1).replace(&format!("{})", number.duckdb), &format!("{} AS BIGINT))", number.duckdb)), can_fail: true, ..sql }
             }
             _ => {
                 let unit = *self.random.pick(&["year", "quarter", "month", "week", "day", "hour", "minute", "second", "milliseconds"]);
@@ -715,7 +715,49 @@ impl Expressions<'_> {
         }
     }
 
+    /// One of two values, or null.
+    fn case(&mut self, depth: usize) -> Sql {
+        // DuckDB can calculate the parts of a condition in another order.
+        let condition = loop {
+            let condition = self.condition(1);
+            if !condition.can_fail {
+                break condition;
+            }
+        };
+        let kind = self.random.below(4);
+        let mut value = || match kind {
+            0 => self.day(depth),
+            1 => self.moment(depth),
+            2 => self.float(depth),
+            _ => self.number(depth),
+        };
+        let [then, otherwise] = [value(), value()];
+        let ty = match (then.ty, otherwise.ty) {
+            (a, b) if a == b => a,
+            (a, b) if a.is_float() && b.is_float() => Type::Float64,
+            (Type::Int32 | Type::Int64, Type::Int32 | Type::Int64) => Type::Int64,
+            _ => {
+                let ((a, scale), (b, other)) = (then.digits(), otherwise.digits());
+                let scale_of_both = scale.max(other);
+                Type::Decimal { digits: scale_of_both + (a - scale).max(b - other), scale: scale_of_both }
+            }
+        };
+        // Not more than 64 bits.
+        if then.huge || otherwise.huge || matches!(ty, Type::Decimal { digits: 19.., .. }) {
+            return then;
+        }
+        let sql = match self.random.below(4) {
+            0 => Sql::of("CASE WHEN {} THEN {} END", &[&condition, &then], then.ty),
+            1 => Sql::of("coalesce({}, {})", &[&then, &otherwise], ty),
+            _ => Sql::of("CASE WHEN {} THEN {} ELSE {} END", &[&condition, &then, &otherwise], ty),
+        };
+        Sql { columns: None, is_constant: false, ..sql }
+    }
+
     fn any(&mut self, depth: usize) -> Sql {
+        if depth > 0 && self.chance(15) {
+            return self.case(depth - 1);
+        }
         match self.random.below(10) {
             0 => self.condition_as_value(depth),
             1 => self.day(depth),

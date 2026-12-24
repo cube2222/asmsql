@@ -1,7 +1,7 @@
 //! Generates the kernels that find the strings of a Parquet page. Long ones stay where they are, unless they have to be
 //! put together first.
 
-use crate::text::{SHORT_TEXT, Text};
+use crate::text::{Text, numbers_at, text_at};
 use backend::{B16, Builder, Cond, Function, P, Q, Val, Var, X};
 use std::mem::offset_of;
 
@@ -174,35 +174,14 @@ static AFTER: [[u8; 16]; 17] = {
     table
 };
 
-/// The bits of a short string with each length. The others have to be 0.
-static BITS: [[u64; 2]; SHORT_TEXT + 1] = {
-    let mut bits = [[u64::MAX; 2]; SHORT_TEXT + 1];
-    let mut len = 0;
-    while len < SHORT_TEXT {
-        let all = (1u128 << (32 + 8 * len)) - 1;
-        bits[len] = [all as u64, (all >> 64) as u64];
-        len += 1;
-    }
-    bits
-};
-
 /// Writes the string at an address.
 fn write_from(f: &mut Builder, len: Val<X>, address: Val<P>, out: Var<P>) {
-    let (start, rest) = (f.ldr_x(address, 0), f.ldur_x(address, 4));
-    let first = f.add_x_lsl(len, start, 32);
-    write(f, len, first, rest, address, out);
+    let [first, rest] = text_at(f, len, address);
+    f.stp_x(first, rest, out, 0);
 }
 
-/// Writes a string, given its length together with its first 4 bytes, and the 8 bytes after them. There's no branch for
-/// short ones, because they are often mixed with others.
+/// Writes a string, given what [`numbers_at`] needs.
 fn write(f: &mut Builder, len: Val<X>, first: Val<X>, rest: Val<X>, address: Val<P>, out: Var<P>) {
-    let (bits, longest) = (f.constant::<P>(BITS.as_ptr() as u64), f.constant::<X>(SHORT_TEXT as u64));
-    let row = f.select_x(len, Cond::Above, longest, longest, len);
-    let bits = f.add_p_scaled(bits, row, 4);
-    let (first_bits, rest_bits) = f.ldp_x(bits, 0);
-    let (first, rest) = (f.and_x(first, first_bits), f.and_x(rest, rest_bits));
-    let zero = f.constant::<P>(0);
-    let address = f.distance(address, zero);
-    let rest = f.select_x(len, Cond::Above, longest, address, rest);
+    let [first, rest] = numbers_at(f, len, first, rest, address);
     f.stp_x(first, rest, out, 0);
 }

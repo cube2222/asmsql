@@ -328,6 +328,29 @@ impl Generator<'_> {
                     (out, self.column(*column, *rest).map(|group| Group { valid: group.valid.filter(|_| nullable), ..group }))
                 }
                 Step::Constant { out, value, .. } => (out, [Group { lanes: Lanes::Constant(*value), valid: None }; GROUPS]),
+                Step::Text { out, text, rest } => {
+                    let text = text.text();
+                    (out, [Group { lanes: Lanes::Constant(if *rest { text.rest } else { text.first } as i64), valid: None }; GROUPS])
+                }
+                Step::Null { out } => {
+                    let none = self.f.constant([0; 4]);
+                    (out, [Group { lanes: Lanes::Constant(0), valid: Some(none) }; GROUPS])
+                }
+                Step::Select { out, condition, then, otherwise } => {
+                    let is_narrow = self.bounds(*out).is_narrow();
+                    let groups = from_fn(|g| {
+                        let mask = self.calculator().mask(values[condition][g].lanes);
+                        let sides = [values[then][g], values[otherwise][g]];
+                        let lanes = self.calculator().select(mask, sides.map(|side| side.lanes), is_narrow);
+                        let valid = (sides.iter().any(|side| side.valid.is_some())).then(|| {
+                            let all = self.f.constant::<S4>([u32::MAX; 4]);
+                            let [then, otherwise] = sides.map(|side| side.valid.unwrap_or(all));
+                            self.f.select(mask, then, otherwise)
+                        });
+                        Group { lanes, valid }
+                    });
+                    (out, groups)
+                }
                 Step::Assume { out, value } => {
                     let nullable = self.bounds(*out).nullable;
                     (out, values[value].map(|group| Group { valid: group.valid.filter(|_| nullable), ..group }))

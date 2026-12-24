@@ -57,10 +57,14 @@ struct OutputBuffers {
 
 struct Output<'a> {
     function: Option<TextFn>,
+    /// If it's a function of another output, which one.
+    of: Option<usize>,
     ty: ColumnType,
     /// Whether the results for the dictionary are there, and how many values were calculated without them.
     has_entries: bool,
     calculated: usize,
+    /// The results for the values of the batch that were needed last, and how many these are.
+    done: Option<(*const u8, usize)>,
     buffers: &'a mut OutputBuffers,
 }
 
@@ -113,7 +117,8 @@ impl<'a> TextReader<'a> {
         output_buffers.resize_with(outputs.len(), Default::default);
         let mut pages = pages.into_iter().peekable();
         let output = |(&column, buffers): (&usize, &'a mut OutputBuffers)| {
-            Output { function: kernels.get(column), ty: kernels.columns[column].ty, has_entries: false, calculated: 0, buffers }
+            let of = kernels.columns[column].of.map(|of| outputs.iter().position(|column| *column == of).expect("it's about the same column"));
+            Output { function: kernels.get(column), of, ty: kernels.columns[column].ty, has_entries: false, calculated: 0, done: None, buffers }
         };
         TextReader {
             optional,
@@ -207,6 +212,7 @@ impl<'a> TextReader<'a> {
     fn start_batch(&mut self) {
         self.strings.start_batch();
         (self.present, self.has_codes) = (0, true);
+        self.outputs.iter_mut().for_each(|output| output.done = None);
     }
 
     /// Reads the next rows, or just some of them, if the query won't need others later (`are_last`). The strings are valid
@@ -270,65 +276,31 @@ impl<'a> TextReader<'a> {
     }
 
     /// Something that the query needs, at all rows of the batch or only at some of them. If only some were read, they have to
-    /// be the same.
+    /// be the same. If it's called again for the same batch, it can only be for fewer rows.
     pub fn output(&mut self, number: usize, rows: Option<&[u32]>) -> ColumnBatch {
         let rows = rows.filter(|_| self.has_all);
-        let Output { function, ty, has_entries, calculated, buffers } = &mut self.outputs[number];
-        let OutputBuffers { entries, positions, codes, texts, values, expanded, valid } = &mut **buffers;
         let has_nulls = self.present < self.rows;
+        let mut positions = std::mem::take(&mut self.outputs[number].buffers.positions);
+        let mut some_valid = std::mem::take(&mut self.outputs[number].buffers.valid);
         // The values that are needed, or `None` for all.
         let needed = match rows {
             None => None,
             Some(rows) if !has_nulls => Some(rows),
             Some(rows) => {
-                find_some(self.valid, rows, positions, valid);
+                find_some(self.valid, rows, &mut positions, &mut some_valid);
                 Some(&positions[..])
             }
         };
         let count = needed.map_or(self.present, |needed| needed.len());
-        values.resize(ROOM * ty.width(), 0);
+        let source = Source { dictionary: self.dictionary, codes: self.has_codes.then_some(&self.codes[..]), texts: self.texts, needed, count };
+        let out = source.calculate(&mut self.outputs, number);
 
-        let mut out = values.as_ptr();
-        if self.has_codes {
-            let codes = needed.map_or(&self.codes[..count], |needed| {
-                pick(ColumnType::Int32, self.codes, needed, codes);
-                &codes[..count]
-            });
-            // If the dictionary is large and few values are needed, it's not worth calculating all of it.
-            let is_entry = function.is_none() || *has_entries || {
-                *calculated += count;
-                *calculated >= self.dictionary.len()
-            };
-            match function {
-                Some(function) if !is_entry => {
-                    pick(ColumnType::Text, self.dictionary, codes, texts);
-                    unsafe { function(texts.as_ptr(), count, values.as_mut_ptr()) };
-                }
-                _ => {
-                    if let Some(function) = function
-                        && !std::mem::replace(has_entries, true)
-                    {
-                        entries.resize(self.dictionary.len() * ty.width(), 0);
-                        unsafe { function(self.dictionary.as_ptr(), self.dictionary.len(), entries.as_mut_ptr()) };
-                    }
-                    let from = if function.is_some() { entries.as_ptr() } else { self.dictionary.as_ptr().cast() };
-                    unsafe { gather(*ty, from, codes.as_ptr(), count, values.as_mut_ptr()) };
-                }
-            }
-        } else {
-            let texts = needed.map_or(&self.texts[..], |needed| {
-                pick(ColumnType::Text, self.texts, needed, texts);
-                &texts[..]
-            });
-            match function {
-                Some(function) => _ = unsafe { function(texts.as_ptr(), count, values.as_mut_ptr()) },
-                None => out = texts.as_ptr().cast(),
-            }
-        }
-
+        let Output { ty, buffers, .. } = &mut self.outputs[number];
+        (buffers.positions, buffers.valid) = (positions, some_valid);
         if !has_nulls {
             return ColumnBatch { values: out, valid: null() };
         }
+        let OutputBuffers { expanded, valid, .. } = &mut **buffers;
         let (rows, valid) = rows.map_or((self.rows, &mut *self.valid), |rows| (rows.len(), valid));
         expanded.resize(ROOM * ty.width(), 0);
         if count > 0 {
@@ -338,6 +310,85 @@ impl<'a> TextReader<'a> {
             expanded.fill(0);
         }
         ColumnBatch { values: expanded.as_ptr(), valid: valid.as_ptr() }
+    }
+}
+
+/// The values of a batch that aren't null.
+struct Source<'a> {
+    dictionary: &'a [Text],
+    /// If there are none, the values are in `texts`.
+    codes: Option<&'a [u32]>,
+    texts: &'a [Text],
+    /// The ones that are needed, or `None` for all, and how many that is.
+    needed: Option<&'a [u32]>,
+    count: usize,
+}
+
+impl Source<'_> {
+    /// The values of an output, without gaps for nulls.
+    fn calculate(&self, outputs: &mut [Output], number: usize) -> *const u8 {
+        if let Some((done, count)) = outputs[number].done
+            && count == self.count
+        {
+            // These are the same ones, because values are only ruled out.
+            return done;
+        }
+        let (count, of) = (self.count, outputs[number].of);
+        // If the dictionary is large and few values are needed, it's not worth calculating all of it.
+        let is_entry = self.codes.is_some() && {
+            let Output { function, has_entries, calculated, .. } = &mut outputs[number];
+            function.is_none() || *has_entries || {
+                *calculated += count;
+                *calculated >= self.dictionary.len()
+            }
+        };
+        let entries = is_entry.then(|| self.entries(outputs, number));
+        let texts = of.filter(|_| !is_entry).map(|of| self.calculate(outputs, of).cast::<Text>());
+        let Output { function, ty, done, buffers, .. } = &mut outputs[number];
+        let OutputBuffers { codes: some_codes, texts: some_texts, values, .. } = &mut **buffers;
+        values.resize(ROOM * ty.width(), 0);
+        let to = values.as_mut_ptr();
+        let mut out = to.cast_const();
+        let codes = self.codes.filter(|_| texts.is_none()).map(|codes| {
+            self.needed.map_or(&codes[..count], |needed| {
+                pick(ColumnType::Int32, codes, needed, some_codes);
+                &some_codes[..count]
+            })
+        });
+        if let (Some(entries), Some(codes)) = (entries, codes) {
+            unsafe { gather(*ty, entries, codes.as_ptr(), count, to) };
+        } else {
+            let texts = texts.unwrap_or_else(|| match (codes, self.needed) {
+                (Some(codes), _) => {
+                    pick(ColumnType::Text, self.dictionary, codes, some_texts);
+                    some_texts.as_ptr()
+                }
+                (None, Some(needed)) => {
+                    pick(ColumnType::Text, self.texts, needed, some_texts);
+                    some_texts.as_ptr()
+                }
+                (None, None) => self.texts.as_ptr(),
+            });
+            match function {
+                Some(function) => _ = unsafe { function(texts, count, to) },
+                None => out = texts.cast(),
+            }
+        }
+        *done = Some((out, count));
+        out
+    }
+
+    /// The results for all entries of the dictionary, which are only calculated once.
+    fn entries(&self, outputs: &mut [Output], number: usize) -> *const u8 {
+        let texts = outputs[number].of.map_or(self.dictionary.as_ptr(), |of| self.entries(outputs, of).cast());
+        let Output { function, ty, has_entries, buffers, .. } = &mut outputs[number];
+        let Some(function) = function else { return texts.cast() };
+        let entries = &mut buffers.entries;
+        if !std::mem::replace(has_entries, true) {
+            entries.resize(self.dictionary.len() * ty.width() + TEXT_SLACK, 0);
+            unsafe { function(texts, self.dictionary.len(), entries.as_mut_ptr()) };
+        }
+        entries.as_ptr()
     }
 }
 

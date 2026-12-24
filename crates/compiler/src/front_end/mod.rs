@@ -488,6 +488,17 @@ mod tests {
             ("cast(a > 1 as double)", Type::Float64),
             ("cast('nan' as float)", Type::Float32),
             ("price::int", Type::Int32),
+            ("case when a > 1 then a else 1.5 end", decimal(11, 1)),
+            ("case when a > 1 then price else a end", decimal(12, 2)),
+            ("case when a > 1 then v else tax end", decimal(23, 4)),
+            ("case a when 1 then small when 2 then a end", Type::Float32),
+            ("case when a > 1 then small else large end", Type::Float64),
+            ("case when a > 1 then d else t end", Type::Timestamp),
+            ("case when a > 1 then '1994-01-01' else d end", Type::Date),
+            ("case when a > 1 then 'x' else null end", Type::Text),
+            ("coalesce(a, null, v)", Type::Int64),
+            ("nullif(a, 1.5)", Type::Int32),
+            ("substring('text' from 2)", Type::Text),
             ("t + interval '1' day", Type::Timestamp),
             ("d - interval '1' month", Type::Date),
             // In DuckDB, both of these are timestamps.
@@ -510,8 +521,8 @@ mod tests {
 
     #[test]
     fn constants_are_calculated() {
-        let constant = |sql: &str| match parts(&format!("SELECT count(*) FROM ints GROUP BY a HAVING count(*) = 1 OR {sql} IS NULL")).having.unwrap().kind {
-            ExprKind::Or(_, is_null) => is_null.parts()[0].clone(),
+        let constant = |sql: &str| match parts(&format!("SELECT min({sql}) FROM ints")).aggregates.swap_remove(0) {
+            Aggregate::Min(value) => value,
             _ => panic!("{sql}"),
         };
         assert_eq!(constant("(0.06 - 0.01)"), Expr::constant(5, decimal(4, 2)));
@@ -529,6 +540,8 @@ mod tests {
         ] {
             assert_eq!(constant(&format!("date_part('{sql}', timestamp '1969-12-31 23:58:57.9')")), Expr::constant(expected, Type::Int64), "{sql}");
         }
+        assert_eq!(constant("substring('text', 2, 2)"), Expr::text(b"ex"));
+        assert_eq!(constant("length('täxt')"), Expr::constant(4, Type::Int64));
         assert_eq!(constant("(-(2) * 3 + 1)"), Expr::constant(-5, Type::Int32));
         assert_eq!(constant("1::decimal(5, 2)"), Expr::constant(100, decimal(5, 2)));
         assert_eq!(constant("0::decimal(38, 20)"), Expr::constant(0, decimal(38, 20)));
@@ -668,6 +681,12 @@ mod tests {
         same("s IN ('a')", "s = 'a'");
         same("NOT s < t", "s >= t");
         same("len(s) = 1", "Character_Length(s) = 1");
+        // Functions of a `CASE` are about each of its values.
+        same("CASE WHEN a > 1 THEN s ELSE 'b' END = 'a'", "CASE WHEN a > 1 THEN s = 'a' ELSE false END");
+        same("length(coalesce(s, t)) = 1", "CASE WHEN s IS NOT NULL THEN length(s) ELSE length(t) END = 1");
+        same("CASE WHEN a > 1 THEN s ELSE 'b' END < t", "CASE WHEN a > 1 THEN s < t ELSE t > 'b' END");
+        same("CASE a WHEN 1 THEN true WHEN 2 THEN false END", "CASE WHEN a = 1 THEN true ELSE CASE WHEN a = 2 THEN false END END");
+        same("substr(s, 2, 3) = 'a'", "substring(s FROM 2 FOR 3) = 'a'");
         for sql in [
             "a LIKE '1%'", "s LIKE t", "s LIKE 'a' ESCAPE 'bc'", "s LIKE 'ab' ESCAPE 'b'", "s < 5", "s < a", "s IN ('a', t)", "s IN (1)",
             "length(a) = 1", "length(s, t) = 1", "length(DISTINCT s) = 1", "upper(s) = 'A'", "s + 1 = 2",
@@ -780,7 +799,19 @@ mod tests {
             "select max(cast(a as smallint)) from ints",
             "select max(cast(a as decimal(39, 0))) from ints",
             "select max(try_cast(v as int)) from ints",
-            "select max('text') from ints",
+            "select max(a + 'text') from ints",
+            "select max(case when a > 1 then a else 'text' end) from ints",
+            "select max(case when a > 1 then a > 2 else 1 end) from ints",
+            "select max(case when a > 1 then d else 'yesterday' end) from ints",
+            "select max(case when a > 1 then null end) from ints",
+            "select max(case a when null then 1 end) from ints",
+            "select max(case when a then 1 end) from ints",
+            "select max(coalesce(null, null)) from ints",
+            "select max(coalesce(a, d)) from ints",
+            "select max(nullif(a)) from ints",
+            "select max(substring(a, 1, 2)) from ints",
+            "select max(substring('text', a)) from ints",
+            "select max(substring('text', 2, -1)) from ints",
             "select sum(a) from ints; select sum(a) from ints",
             "select sum(url) from ints",
         ] {

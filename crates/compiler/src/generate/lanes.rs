@@ -79,6 +79,28 @@ impl Calculator<'_> {
         }
     }
 
+    /// The first value where the mask is set, and the second one elsewhere.
+    pub fn select(&mut self, mask: Val<S4>, sides: [Lanes; 2], is_narrow: bool) -> Lanes {
+        match sides {
+            [Lanes::Mask(then), Lanes::Mask(otherwise)] => return Lanes::Mask(self.f.select(mask, then, otherwise)),
+            [value, Lanes::Constant(0)] if is_narrow => {
+                let value = self.narrow(value);
+                return Lanes::Narrow(self.f.and(value, mask));
+            }
+            [value, Lanes::Constant(0)] => {
+                let value = self.wide(value);
+                return Lanes::Wide(self.wide_or_zero(value, Some(mask)));
+            }
+            _ => {}
+        }
+        if is_narrow {
+            let [then, otherwise] = sides.map(|side| self.narrow(side));
+            return Lanes::Narrow(self.f.select(mask, then, otherwise));
+        }
+        let ([then, otherwise], masks) = (sides.map(|side| self.wide(side)), self.wide_mask(mask));
+        Lanes::Wide([0, 1].map(|i| self.f.select(masks[i], then[i], otherwise[i])))
+    }
+
     pub fn both(&mut self, a: Active, b: Active) -> Active {
         match (a, b) {
             (Some(a), Some(b)) if a == b => Some(a),

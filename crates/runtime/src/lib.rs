@@ -199,7 +199,7 @@ impl Engine {
         })?;
         let table = table.expect("the query has a table");
         let pipelines = Pipelines::new(&query.plan, self.options.groups.hash_mask)?;
-        let rows = self.run(&table, &pipelines, cancel)?;
+        let rows = self.run(&table, &pipelines, cancel)?.with_constants(query.plan.constant_texts());
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(table));
         Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before) })

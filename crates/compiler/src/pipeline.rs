@@ -31,7 +31,7 @@
 //!
 //! This is better if few rows are needed, because the other columns only have to be read for these.
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, DateFunction, TextCondition, TextFunction, Type, conversion_can_fail};
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, TextCondition, TextFunction, Type, conversion_can_fail};
 use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
@@ -272,6 +272,9 @@ pub struct PipelineColumn {
     pub number: usize,
     /// If it's text, this can be calculated while reading it, and takes the place of its values.
     pub function: Option<TextFunction>,
+    /// If it's a function of another function, the position of that one. It's one of the columns as well, whose values are
+    /// text.
+    pub of: Option<usize>,
     /// If it's set, this isn't read, but whether a column with text compares like this to another one. The positions of both.
     pub comparison: Option<(Comparison, [usize; 2])>,
     pub ty: ColumnType,
@@ -443,6 +446,13 @@ pub enum Step {
     /// Reads a column at the current rows. If it's text, `rest` says which of its two numbers.
     Column { out: Value, column: usize, rest: bool },
     Constant { out: Value, value: i64, ty: ColumnType },
+    /// One of the two numbers of a string.
+    Text { out: Value, text: ConstantText, rest: bool },
+    /// Null in all rows.
+    Null { out: Value },
+    /// One of two values, which depends on whether the condition is true. That's never null. The other value doesn't have to be
+    /// within its bounds.
+    Select { out: Value, condition: Value, then: Value, otherwise: Value },
     /// The same value, but with other bounds.
     Assume { out: Value, value: Value },
     /// Null if either side is. Without a check, the result certainly fits, or it wraps around on purpose.
@@ -506,8 +516,9 @@ pub enum Step {
 
     // ---- Only in loops over single rows ----
 
-    /// A function of a string, given its two numbers. While a table is read, functions are columns instead.
-    OfText { out: Value, function: TextFunction, text: [Value; 2] },
+    /// A function of a string, given its two numbers. If the result is one as well, `rest` says which of its numbers. While a
+    /// table is read, functions are columns instead.
+    OfText { out: Value, function: TextFunction, text: [Value; 2], rest: bool },
     /// The same for comparing two strings.
     CompareTexts { out: Value, op: Comparison, left: [Value; 2], right: [Value; 2] },
 
@@ -589,6 +600,7 @@ impl Step {
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
+            Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
             Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
@@ -608,6 +620,9 @@ impl Step {
         match self {
             Step::Column { out, .. }
             | Step::Constant { out, .. }
+            | Step::Text { out, .. }
+            | Step::Null { out }
+            | Step::Select { out, .. }
             | Step::Assume { out, .. }
             | Step::Arithmetic { out, .. }
             | Step::Limit { out, .. }
@@ -645,7 +660,8 @@ impl Step {
     pub fn uses(&self) -> Vec<Value> {
         match self {
             Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Field { .. } => vec![],
-            Step::OnlyGroup | Step::CopyText => vec![],
+            Step::OnlyGroup | Step::CopyText | Step::Text { .. } | Step::Null { .. } => vec![],
+            Step::Select { condition, then, otherwise, .. } => vec![*condition, *then, *otherwise],
             Step::Arithmetic { left, right, check, .. } => [*left, *right].into_iter().chain(check.and_then(|c| c.when)).collect(),
             Step::Limit { value, check, .. } => [*value].into_iter().chain(check.when).collect(),
             Step::FloatArithmetic { left, right, .. } | Step::CompareFloats { left, right, .. } => vec![*left, *right],
@@ -750,6 +766,10 @@ impl fmt::Display for Step {
             Step::Column { out, column, rest: false } => write!(f, "{out} = column {column}"),
             Step::Column { out, column, rest: true } => write!(f, "{out} = rest of column {column}"),
             Step::Constant { out, value, ty } => write!(f, "{out} = {value} as {ty:?}"),
+            Step::Text { out, text, rest: false } => write!(f, "{out} = {text:?}"),
+            Step::Text { out, text, rest: true } => write!(f, "{out} = rest of {text:?}"),
+            Step::Null { out } => write!(f, "{out} = null"),
+            Step::Select { out, condition, then, otherwise } => write!(f, "{out} = {then} if {condition}, else {otherwise}"),
             Step::Assume { out, value } => write!(f, "{out} = {value}, with other bounds"),
             Step::Arithmetic { out, op, left, right, check: None } => write!(f, "{out} = {left} {op:?} {right}"),
             Step::Arithmetic { out, op, left, right, check: Some(check) } => write!(f, "{out} = {left} {op:?} {right}{check}"),
@@ -813,7 +833,7 @@ impl fmt::Display for Step {
             Step::CopyText => write!(f, "copy text"),
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),
             Step::Output { cells } => write!(f, "output {}", list(cells)),
-            Step::OfText { out, function, text } => write!(f, "{out} = {function:?} of {}", list(text)),
+            Step::OfText { out, function, text, rest } => write!(f, "{out} = {}{function:?} of {}", if *rest { "rest of " } else { "" }, list(text)),
             Step::CompareTexts { out, op, left, right } => write!(f, "{out} = {} {op:?} {}", list(left), list(right)),
         }
     }

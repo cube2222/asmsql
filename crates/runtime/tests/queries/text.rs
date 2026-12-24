@@ -78,11 +78,31 @@ fn pattern(text: &str, random: &mut Random) -> String {
     pattern
 }
 
+/// One of the columns, or something that's made from them and is text again.
+fn derived(columns: &[TestColumn], depth: usize, random: &mut Random) -> String {
+    let texts: Vec<&TestColumn> = columns.iter().filter(|column| column.ty == Type::Text).collect();
+    let column = *random.pick(&texts);
+    let constant = |random: &mut Random| quoted(random.pick(&column.texts));
+    let mut value = |random: &mut Random| if random.below(4) == 0 { constant(random) } else { derived(columns, depth.saturating_sub(1), random) };
+    match random.below(if depth == 0 { 1 } else { 9 }) {
+        0 | 1 => column.name.clone(),
+        2 | 3 => {
+            let (start, len) = (random.below(40) as i64 - 20, random.below(30));
+            let text = derived(columns, depth - 1, random);
+            [format!("substring({text}, {start}, {len})"), format!("substring({text}, {start})"), format!("substring({text} FROM {start} FOR {len})")][random.below(3)].clone()
+        }
+        4 | 5 => format!("CASE WHEN {} THEN {} ELSE {} END", condition(columns, random), value(random), value(random)),
+        6 => format!("CASE WHEN {} THEN {} WHEN {} THEN {} END", condition(columns, random), value(random), condition(columns, random), value(random)),
+        7 => format!("coalesce({}, {})", derived(columns, depth - 1, random), value(random)),
+        _ => format!("nullif({}, {})", derived(columns, depth - 1, random), value(random)),
+    }
+}
+
 /// Something about one or two of the columns.
 fn condition(columns: &[TestColumn], random: &mut Random) -> String {
     let texts: Vec<&TestColumn> = columns.iter().filter(|column| column.ty == Type::Text).collect();
     let column = *random.pick(&texts);
-    let name = &column.name;
+    let name = &if random.below(6) == 0 { derived(columns, 1, random) } else { column.name.clone() };
     let sample = |random: &mut Random| {
         let text = random.pick(&column.texts);
         // Also some that aren't in the column.
@@ -104,7 +124,7 @@ fn condition(columns: &[TestColumn], random: &mut Random) -> String {
             let pattern = pattern(&text, random);
             format!("{name} {not}{} {} ESCAPE '\\'", random.pick(&["LIKE", "ILIKE"]), quoted(&pattern))
         }
-        8 => format!("{name} {op} {}", random.pick(&texts).name),
+        8 => format!("{name} {op} {}", if random.below(3) == 0 { derived(columns, 1, random) } else { random.pick(&texts).name.clone() }),
         9 => format!("{}({name}) {op} {}", random.pick(&["length", "strlen"]), random.below(60)),
         10 => format!("{name} IS {not}NULL"),
         _ => format!("{} {op} {}", random.pick(&["n", "m"]), random.below(100)),
@@ -118,9 +138,11 @@ fn queries(columns: &[TestColumn], count: usize, random: &mut Random) -> Vec<Str
             let not = random.pick(&["", "", "NOT "]);
             filter = format!("{not}({filter}) {} {}", random.pick(&["AND", "AND", "OR"]), condition(columns, random));
         }
-        let text = &columns[random.below(9)].name;
+        let text = &if random.below(2) == 0 { derived(columns, 2, random) } else { columns[random.below(9)].name.clone() };
         let other = condition(columns, random);
-        match random.below(6) {
+        match random.below(8) {
+            6 => format!("SELECT {text} AS x, count(*), min({}) FROM t WHERE {filter} GROUP BY x", derived(columns, 2, random)),
+            7 => format!("SELECT max({text}), min({}), substring(max({text}), 2, 15) FROM t WHERE {filter}", derived(columns, 1, random)),
             0 => format!("SELECT n, {text}, length({text}), {other} FROM t WHERE {filter}"),
             1 => format!("SELECT strlen({text}) AS s, count(*), sum(n) FROM t WHERE {filter} GROUP BY s"),
             2 => format!("SELECT {other} AS c, count({text}), max(length({text})) FROM t WHERE {filter} GROUP BY c"),
@@ -184,11 +206,39 @@ fn many_rows() {
     compare(20_000, 600);
 }
 
+/// Rows and groups that are sorted by strings that are made from others, often together with other keys.
+fn sorted_queries(columns: &[TestColumn], count: usize, random: &mut Random) -> Vec<RowQuery> {
+    let mut query = || {
+        let filter = condition(columns, random);
+        let mut keys: Vec<String> = (0..1 + random.below(2)).map(|_| derived(columns, 2, random)).collect();
+        let column = &columns[random.below(3)].name;
+        keys.insert(random.below(keys.len() + 1), random.pick(&["n", "m", "n % 3", column]).to_string());
+        let grouped = random.below(3) == 0;
+        let other = if grouped { "count(*)".into() } else { derived(columns, 2, random) };
+        let group_by = if grouped { format!(" GROUP BY {}", keys.join(", ")) } else { String::new() };
+        let outputs = [other, "'a constant that is longer'".into(), keys[random.below(keys.len())].clone()].join(", ");
+        let order: Vec<String> = keys.iter().map(|key| format!("{key}{}{}", random.pick(&["", " DESC"]), random.pick(&["", " NULLS FIRST"]))).collect();
+        let (from, order) = (format!("FROM t WHERE {filter}{group_by}"), order.join(", "));
+        let (limit, offset) = (*random.pick(&[None, Some(1), Some(10), Some(500)]), *random.pick(&[0, 0, 3]));
+        let end = limit.map_or(String::new(), |limit| format!(" LIMIT {limit}")) + &format!(" OFFSET {offset}");
+        RowQuery {
+            sql: format!("SELECT {outputs} {from} ORDER BY {order}{end}"),
+            all: format!("SELECT {outputs}, false, {} {from} ORDER BY {order}", keys.join(", ")),
+            outputs: 3,
+            sorts: true,
+            grouped,
+            offset,
+            limit,
+        }
+    };
+    (0..count).map(|_| query()).collect()
+}
+
 /// Sorts by strings, and rows with strings by something else.
 fn compare_rows(rows: usize, count: usize) {
     let random = &mut Random(rows as u64);
     let columns = text_columns(rows, random);
-    let queries = row_queries(&columns, "t", count, rows as u64);
+    let queries = [row_queries(&columns, "t", count, rows as u64), sorted_queries(&columns, count / 2, random)].concat();
     let directory = Directory::new(&format!("text-rows-test-{rows}"));
     let mut setup = create_table(&columns, &directory.0);
     let files = [("v1", 2048), ("v2", 2048), ("v2", 122_880)].map(|(version, size)| {

@@ -54,7 +54,8 @@ pub fn text_conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<
 /// The column that a function of text is about, for which strings it can be true, and whether it's true for all of them.
 fn text_range(expr: &Expr) -> Option<(usize, (TextRange, bool))> {
     let ExprKind::OfText { function, value } = &expr.kind else { return None };
-    Some((value.column_number(), function.range()?))
+    let ExprKind::Column(number) = value.kind else { return None };
+    Some((number, function.range()?))
 }
 
 /// Like [`ranges`], for text.

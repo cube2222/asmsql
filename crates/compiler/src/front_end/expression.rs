@@ -1,7 +1,7 @@
 //! Turns expressions in SQL into typed ones.
 
 use super::{Output, dates, types, unsupported};
-use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Result, Schema, TextFunction, Type};
+use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Result, Schema, Substring, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
     UnaryOperator,
@@ -158,6 +158,29 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             Ok(if *negated { not(matches) } else { matches })
         }
         ast::Expr::Extract { field, expr: value, .. } => types::part(&field.to_string(), expression(value, scope)?),
+        ast::Expr::Case { operand, conditions, else_result, .. } => {
+            let mut values: Vec<Option<&ast::Expr>> = conditions.iter().map(|case| Some(&case.result)).collect();
+            values.push(else_result.as_deref());
+            let mut values = alternatives(&values, scope)?;
+            let mut result = values.pop().expect("there is always one more");
+            for (case, value) in conditions.iter().zip(values).rev() {
+                let condition = match operand {
+                    Some(operand) => comparison(operand, Comparison::Eq, &case.condition, scope)?,
+                    None => predicate(&case.condition, scope)?,
+                };
+                result = Expr::case(condition, value, result);
+            }
+            Ok(result)
+        }
+        ast::Expr::Substring { expr: text, substring_from, substring_for, .. } => {
+            let whole = |number: &Option<Box<ast::Expr>>| number.as_ref().map(|number| integer(number).and_then(|number| i64::try_from(number).ok()));
+            let start = whole(substring_from).unwrap_or(Some(1));
+            // Neither of them can be calculated from a column so far. A negative length is most likely a mistake. DuckDB then
+            // returns what's before the start, and DataFusion fails.
+            let len = whole(substring_for).map_or(Some(None), |len| len.and_then(|len| u64::try_from(len).ok()).map(Some));
+            let (Some(start), Some(len)) = (start, len) else { return unsupported(expr) };
+            of_text(expr, TextFunction::Substring(Substring::new(start, len)), text, scope)
+        }
         ast::Expr::Function(function) => self::function(expr, function, scope),
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
@@ -244,11 +267,40 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("date_trunc" | "datetrunc", [part, value]) if let Some(ast::Value::SingleQuotedString(part)) = string(part) => {
             types::start_of(part, expression(value, scope)?)
         }
+        ("coalesce" | "ifnull", [_, ..]) => {
+            // Null makes no difference.
+            let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
+            Ok(types::first_present(alternatives(&values, scope)?))
+        }
+        ("nullif", [value, other]) => {
+            let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
+            Ok(Expr::case(condition, Expr::null(value.ty), value))
+        }
         (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
         ("epoch_ms", [count]) => from_units(expr, count, 1000, scope),
         ("make_timestamp", [count]) => from_units(expr, count, 1, scope),
         _ => unsupported(expr),
     }
+}
+
+/// Values of which one is picked. Strings between dates or timestamps are such as well.
+fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Result<Vec<Expr>> {
+    let mut results = vec![];
+    for value in values {
+        results.push(value.filter(|value| !is_null(value)).map(|value| expression(value, scope)).transpose()?);
+    }
+    if let Some(ty) = results.iter().flatten().map(|value| value.ty).find(|ty| is_day(*ty)) {
+        for (value, result) in values.iter().zip(&mut results) {
+            if let Some(value) = value && let Some(text) = string(value) {
+                *result = Some(day(value, text, ty)?);
+            }
+        }
+    }
+    types::alternatives(results)
+}
+
+fn is_null(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Null, .. }))
 }
 
 fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
@@ -301,10 +353,8 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
         (Side::Value(value), Side::Huge(number)) => types::against(op, value, number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), value, number, 0),
         (Side::Value(value), Side::String(expr, text)) if is_day(value.ty) => types::compare(op, value.clone(), day(expr, text, value.ty)?),
-        (Side::Value(value), Side::String(_, ast::Value::SingleQuotedString(text))) if value.ty == Type::Text => types::against_text(op, value, text),
-        (Side::String(_, ast::Value::SingleQuotedString(text)), Side::Value(value)) if value.ty == Type::Text => {
-            types::against_text(op.swapped(), value, text)
-        }
+        (Side::Value(value), Side::String(expr, text)) if value.ty == Type::Text => types::compare(op, value, literal(expr, text)?),
+        (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Text => types::compare(op, literal(expr, text)?, value),
         (Side::String(expr, text), Side::Value(value)) if is_day(value.ty) => types::compare(op, day(expr, text, value.ty)?, value),
         (Side::Value(value), Side::String(expr, text)) if value.ty.is_float() => types::compare(op, value.clone(), float(expr, text, value.ty)?),
         (Side::String(expr, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, float(expr, text, value.ty)?, value),
@@ -363,6 +413,7 @@ fn floats(value: &Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Opt
 fn literal(expr: &ast::Expr, value: &ast::Value) -> Result<Expr> {
     match value {
         ast::Value::Boolean(value) => Ok(Expr::constant(*value as i64, Type::Boolean)),
+        ast::Value::SingleQuotedString(text) => Ok(Expr::text(text.as_bytes())),
         ast::Value::Number(text, false) => number(text).map_or_else(|| unsupported(format!("`{expr}` as a number with 64 bits")), Ok),
         _ => unsupported(expr),
     }

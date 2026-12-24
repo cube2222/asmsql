@@ -60,6 +60,17 @@ static TEXTS: LazyLock<(Vec<u8>, Vec<Text>)> = LazyLock::new(|| {
     let others = [&b"\0\0"[..], b"a\0", b"abcdefg", b"abcdefgh", b"abcdefghi", b"https://example.com/a", b"https://example.com/b", b"https://example.com/a/and/more"];
     all.extend(others.map(<[u8]>::to_vec));
     all.extend([5, 8, 20].map(|len| vec![0xff; len]));
+    // Whatever functions make of these is also there.
+    let mut at = 0;
+    while at < all.len() {
+        for function in text_functions() {
+            let result = function.apply_text(&all[at]);
+            if !all.contains(&result) {
+                all.push(result);
+            }
+        }
+        at += 1;
+    }
     let bytes = [&all.concat()[..], &[0xcd; TEXT_SLACK]].concat();
     let mut at = 0;
     let texts = all.iter().map(|text| {
@@ -69,6 +80,11 @@ static TEXTS: LazyLock<(Vec<u8>, Vec<Text>)> = LazyLock::new(|| {
     let texts = texts.collect();
     (bytes, texts)
 });
+
+/// The functions of text whose results are text as well.
+fn text_functions() -> Vec<TextFunction> {
+    vec![TextFunction::Substring(Substring::new(1, Some(14))), TextFunction::Substring(Substring::new(-20, Some(13)))]
+}
 
 /// The two numbers of a text.
 fn numbers(text: Text) -> [i64; 2] {
@@ -125,6 +141,12 @@ fn schema(random: &mut Random) -> Schema {
         // With small numbers, sums and products certainly fit, and rows share groups.
         let ranges = [(-5, 5), (-5, 5), (0, 9), (-50_000, 50_000), (0, 3_000_000_000), (-1 << 40, 1 << 40), (i64::MIN, i64::MAX), (i32::MIN as i64 + 7, i32::MAX as i64 - 7)];
         let (min, max) = random.pick(&ranges);
+        // Other dates and timestamps can fail in conditions that run first.
+        let limits = match ty {
+            Type::Date => Bounds::new(-200_000 * 365, 200_000 * 365),
+            Type::Timestamp => Bounds::new(-200_000 * 365 * DAY, 200_000 * 365 * DAY),
+            _ => limits,
+        };
         let (min, max) = (min.clamp(limits.min, limits.max), max.clamp(limits.min, limits.max));
         Column { min, max, ..Column::new(format!("c{i}"), ty, random.chance(50)) }
     });
@@ -201,6 +223,12 @@ impl Expressions<'_> {
         if self.random.chance(15) {
             return self.number(depth - 1).cast(ty);
         }
+        if self.random.chance(10) {
+            let condition = self.condition(depth - 1);
+            let mut value = |ty| if self.random.chance(10) { Expr::null(ty) } else { self.number(depth - 1) };
+            // It isn't a condition, even if the first value is one.
+            return Expr { ty, ..Expr::case(condition, value(ty), value(ty)) };
+        }
         // Floats don't become timestamps.
         if !self.floats.is_empty() && ty != Type::Timestamp && self.random.chance(15) {
             return self.float(depth - 1).convert(ty);
@@ -250,6 +278,10 @@ impl Expressions<'_> {
             }
             4 if depth > 0 => self.float_of(other, depth - 1).convert(ty),
             5 if depth > 0 => self.number(depth - 1).convert(ty),
+            6 if depth > 0 => {
+                let [then, otherwise] = [self.float_of(ty, depth - 1), if self.random.chance(20) { Expr::null(ty) } else { self.float_of(ty, depth - 1) }];
+                Expr::case(self.condition(depth - 1), then, otherwise)
+            }
             _ if columns.is_empty() => self.random.pick(&self.columns).convert(ty),
             _ => self.random.pick(&columns),
         }
@@ -267,8 +299,29 @@ impl Expressions<'_> {
         if value.ty == Type::Float32 { value.convert(Type::Float64) } else { value }
     }
 
+    fn text(&mut self, depth: usize) -> Expr {
+        match self.random.below(8) {
+            0 => Expr::of_text(self.random.pick(&text_functions()), self.random.pick(&self.texts)),
+            1 if depth > 0 => Expr::of_text(self.random.pick(&text_functions()), self.text(depth - 1)),
+            2 if depth > 0 => {
+                let [then, otherwise] = [self.text(depth - 1), if self.random.chance(20) { Expr::null(Type::Text) } else { self.text(depth - 1) }];
+                Expr::case(self.condition(0), then, otherwise)
+            }
+            3 if depth > 0 => {
+                let text = self.random.pick(&TEXTS.1);
+                Expr::text(unsafe { text.bytes() })
+            }
+            _ => self.random.pick(&self.texts),
+        }
+    }
+
     fn condition(&mut self, depth: usize) -> Expr {
-        match self.random.below(if depth == 0 { 6 } else { 10 }) {
+        match self.random.below(if depth == 0 { 6 } else { 11 }) {
+            10 => {
+                let [condition, then] = [self.condition(depth - 1), self.condition(depth - 1)];
+                let otherwise = if self.random.chance(20) { Expr::null(Type::Boolean) } else { self.condition(depth - 1) };
+                Expr::case(condition, then, otherwise)
+            }
             _ if !self.floats.is_empty() && self.random.chance(20) => {
                 let left = self.float(1);
                 let mut right = if self.random.chance(60) { Expr::constant(random_float(self.random, left.ty), left.ty) } else { self.float_of(left.ty, 1) };
@@ -280,12 +333,16 @@ impl Expressions<'_> {
                 Expr::compare(self.random.pick(&OPS), left.float_order(), right)
             }
             _ if !self.texts.is_empty() && self.random.chance(20) => {
-                let text = self.random.pick(&self.texts);
+                let text = self.text(2);
                 if self.random.chance(30) {
                     return text.is_null();
                 }
                 if self.random.chance(30) {
-                    return Expr::compare(self.random.pick(&OPS), text, self.random.pick(&self.texts));
+                    let against = |op, value, text: &[u8]| {
+                        let is_same = Expr::of_text(TextFunction::Equals(text.into()), value);
+                        if op == Comparison::Ne { is_same.negated() } else { is_same }
+                    };
+                    return Expr::compare_texts(self.random.pick(&OPS), text, self.text(1), &against);
                 }
                 let like = TextFunction::Like(Pattern::new("a%", None, false).into());
                 let functions = [TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Characters, like, TextFunction::Hash];
@@ -335,13 +392,16 @@ impl Expressions<'_> {
 
     /// Something for the result, or to sort by.
     fn output(&mut self) -> Expr {
+        if !self.texts.is_empty() && self.random.chance(20) {
+            return self.text(2);
+        }
         let columns = [&self.columns[..], &self.floats, &self.texts].concat();
         if self.random.chance(60) { self.random.pick(&columns) } else { self.any(2) }
     }
 
     fn aggregate(&mut self) -> Aggregate {
         if !self.texts.is_empty() && self.random.chance(30) {
-            let text = self.random.pick(&self.texts);
+            let text = self.text(2);
             return self.random.pick(&[Aggregate::Min, Aggregate::Max, Aggregate::Count])(text);
         }
         match self.random.below(9) {
@@ -392,7 +452,7 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
     for _ in 0..if grouped { 1 + table.random.below(3) } else { 0 } {
         let columns = [&table.columns[..], &table.floats].concat();
         let key = match table.random.below(5) {
-            0 | 1 if !table.texts.is_empty() => table.random.pick(&table.texts),
+            0 | 1 if !table.texts.is_empty() => table.text(2),
             0..3 => table.random.pick(&columns),
             _ => table.any(2),
         };
@@ -471,6 +531,12 @@ impl Data {
     }
 }
 
+/// What the function of a column is about. That can be the result of another function, which is a column as well.
+fn argument(columns: &[PipelineColumn], texts: &[Vec<Text>], c: &PipelineColumn, row: usize) -> Vec<u8> {
+    let Some(of) = c.of else { return unsafe { texts[c.number][row].bytes() }.to_vec() };
+    columns[of].function.as_ref().unwrap().apply_text(&argument(columns, texts, &columns[of], row))
+}
+
 /// A batch of random rows for some columns.
 struct Batch {
     data: Vec<Data>,
@@ -492,10 +558,17 @@ impl Batch {
             let column = &schema.columns[c.number];
             let value = |row: usize, random: &mut Random| match (&c.function, column.ty) {
                 _ if let Some((op, sides)) = c.comparison => {
-                    let [left, right] = sides.map(|side| unsafe { texts[columns[side].number][row].bytes() });
-                    [op.holds(left.cmp(right) as i64, 0) as i64, 0]
+                    let [left, right] = sides.map(|side| {
+                        let (side, text) = (&columns[side], argument(columns, &texts, &columns[side], row));
+                        side.function.as_ref().map_or(text.clone(), |function| function.apply_text(&text))
+                    });
+                    [op.holds(left.cmp(&right) as i64, 0) as i64, 0]
                 }
-                (Some(function), _) => [function.apply(unsafe { texts[c.number][row].bytes() }), 0],
+                (Some(function), _) if function.ty() == Type::Text => {
+                    let result = function.apply_text(&argument(columns, &texts, c, row));
+                    numbers(*TEXTS.1.iter().find(|text| unsafe { text.bytes() } == result).unwrap())
+                }
+                (Some(function), _) => [function.apply(&argument(columns, &texts, c, row)), 0],
                 (_, Type::Text) => numbers(texts[c.number][row]),
                 (_, Type::Float32 | Type::Float64) if !column.name.starts_with(EXACT) => [random_float(random, column.ty), 0],
                 (_, Type::Float32 | Type::Float64) if (column.min, column.max) == Column::widest(column.ty) && random.chance(2) => {
@@ -588,6 +661,13 @@ fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: 
     let function = pipeline.generate(nulls, random.chance(50)).allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
     let status = if random.below(2) == 0 {
         memory.extend([range(state), constants()]);
+        for step in pipeline.loops.iter().flat_map(|l| &l.steps) {
+            match step {
+                Step::Text { text, .. } => memory.push(text.memory()),
+                Step::OfText { function, .. } => memory.extend(function.memory()),
+                _ => {}
+            }
+        }
         unsafe { function.interpret(&[input.as_ptr() as u64, rows as u64, state.as_mut_ptr() as u64], &memory) }
     } else {
         unsafe { Kernel::new(&function).function::<PipelineFn>()(input.as_ptr().cast(), rows, state.as_mut_ptr().cast()) }
@@ -606,7 +686,12 @@ fn same_nan(fields: &[Field], mut group: Vec<i64>) -> Vec<i64> {
 }
 
 fn same_nans(layout: &Layout, table: &BTreeMap<Vec<i64>, Vec<i64>>) -> BTreeMap<Vec<i64>, Vec<i64>> {
-    table.iter().map(|(key, state)| (key.clone(), same_nan(&layout.fields[layout.keys..], state.clone()))).collect()
+    let group = |(key, state): (&Vec<i64>, &Vec<i64>)| {
+        let mut group = same_nan(&layout.fields, with_found([&key[..], state].concat(), layout));
+        let state = group.split_off(layout.keys);
+        (group, state)
+    };
+    table.iter().map(group).collect()
 }
 
 #[test]
@@ -647,15 +732,16 @@ fn totals() {
             assert_eq!(actual, status, "{}", context());
             done &= status == DONE;
             let Some(texts) = texts.as_ref().filter(|_| done) else { continue };
-            batch.interpret(&texts.all, &mut expected);
+            let status = batch.interpret(&texts.all, &mut expected);
             let left;
             let (pipeline, batch) = if random.chance(50) { (&texts.all, &batch) } else {
                 left = batch.filtered(&pipelines, nulls, &[], &mut random).unwrap();
                 (&texts.left, &left)
             };
             let ranges = [batch.memory(), memory.ranges()].concat();
-            assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, &mut random), DONE, "{}", context());
+            assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, &mut random), status, "{}", context());
             memory.keep_texts();
+            done &= status == DONE;
         }
         if !done {
             failed += 1;
@@ -666,7 +752,8 @@ fn totals() {
         if texts.is_some() {
             let texts = with_found(read(&rows.layout, &memory.table).swap_remove(0), &rows.layout);
             let none = vec![0; texts.len()];
-            assert_eq!(texts, *expected.table.get(&vec![]).unwrap_or(&none), "{}", context());
+            let expected = with_found(expected.table.get(&vec![]).unwrap_or(&none).clone(), &rows.layout);
+            assert_eq!(texts, expected, "{}", context());
             state.iter_mut().zip(texts).for_each(|(number, text)| *number |= text);
         }
 
@@ -694,6 +781,8 @@ fn texts_in_groups() {
         TextFunction::Within(TextRange::starting_with(b"abcdefghijklm")),
         TextFunction::Equals(memory[7][..texts[7].len()].into()),
         TextFunction::Characters,
+        TextFunction::Substring(Substring::new(2, Some(20))),
+        TextFunction::Substring(Substring::new(-9, None)),
     ];
     let field = |i: usize, ty| Field { offset: i * 8, ty, merge: Merge::Same };
     let fields = vec![0, 1, 2, 3, 4].into_iter().map(|i| field(i, FieldType::Int64)).chain([field(5, FieldType::Unsigned32)]).collect();
@@ -703,14 +792,14 @@ fn texts_in_groups() {
         let mut steps: Vec<Step> = (0..6).map(|field| Step::Field { out: Value(field), field }).collect();
         steps.extend((0..4).map(|i| Step::Untag { out: Value(6 + i), value: Value(i), tag: Value(5), bit: 1 + i / 2 }));
         let [left, right] = [[Value(6), Value(7)], [Value(8), Value(9)]];
-        steps.push(Step::OfText { out: Value(10), function: function.clone(), text: left });
+        steps.push(Step::OfText { out: Value(10), function: function.clone(), text: left, rest: round % 3 == 0 });
         steps.push(Step::CompareTexts { out: Value(11), op, left, right });
         steps.push(Step::Or { out: Value(12), left: Value(10), right: Value(11) });
         // Only half of the rounds use everything that comes before.
         if round % 2 == 0 {
             steps.push(Step::Keep(Value(11)));
         }
-        steps.push(Step::OfText { out: Value(13), function: function.clone(), text: right });
+        steps.push(Step::OfText { out: Value(13), function: function.clone(), text: right, rest: round % 3 == 0 });
         let mut cells = vec![Value(4), Value(0)];
         for (i, value) in [10, 11, 13].into_iter().enumerate() {
             steps.push(Step::OrZero { out: Value(14 + 2 * i), value: Value(value) });
@@ -763,7 +852,7 @@ fn best_groups_with_texts() {
         let mut steps: Vec<Step> = (0..4).map(|field| Step::Field { out: Value(field), field }).collect();
         steps.extend((0..2).map(|i| Step::Untag { out: Value(4 + i), value: Value(i), tag: Value(2), bit: 1 }));
         steps.extend((0..2).map(|i| Step::OrZero { out: Value(6 + i), value: Value(4 + i) }));
-        steps.push(Step::OfText { out: Value(8), function: TextFunction::Prefix(31), text: [Value(4), Value(5)] });
+        steps.push(Step::OfText { out: Value(8), function: TextFunction::Prefix(31), text: [Value(4), Value(5)], rest: false });
         steps.push(Step::Pack { out: Value(9), word: 0, of: vec![(Value(3), count), (Value(8), first_bytes)] });
         steps.push(Step::KeepBest { words: vec![Value(9)], texts: vec![BestText { after: 1, text, descending }] });
         steps.push(Step::Output { cells: vec![Value(9), text[0], text[1]] });
@@ -1049,8 +1138,10 @@ fn plain_rows() {
             };
             let ranges = [batch.memory(), memory.ranges()].concat();
             assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), status, "{}", context());
-            memory.find_texts(output);
-            (status == DONE).then_some(expected.output)
+            find_texts(&mut memory.output, output);
+            let mut rows = expected.output;
+            rows.iter_mut().for_each(|row| find_texts(row, output));
+            (status == DONE).then_some(rows)
         });
         failed += !done as usize;
         wide += output.order.as_ref().is_some_and(|order| order.words > 2) as usize;
@@ -1062,6 +1153,18 @@ fn plain_rows() {
 }
 
 const PARTITIONS: usize = 64;
+
+/// Makes sure that the texts in rows of the output don't need the batch anymore.
+fn find_texts(rows: &mut [i64], output: &Output) {
+    let columns = output.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value);
+    let (width, texts) = output.order.as_ref().map_or_else(|| (output.width, columns.collect()), |order| (order.words, order.strings.clone()));
+    for row in rows.chunks_exact_mut(width) {
+        for &at in &texts {
+            let text = found(&row[at..]);
+            row[at..at + 2].copy_from_slice(&text);
+        }
+    }
+}
 
 /// Everything that a `GroupState` points to.
 struct Memory {
@@ -1157,19 +1260,6 @@ impl Memory {
     /// What was appended to the output.
     fn written(&self) -> &[i64] {
         &self.output[..(self.state[0].output as usize - self.output.as_ptr() as usize) / 8]
-    }
-
-    /// Makes sure that the texts in the output don't need the batch anymore.
-    fn find_texts(&mut self, output: &Output) {
-        let columns = output.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value);
-        let (width, texts) = output.order.as_ref().map_or_else(|| (output.width, columns.collect()), |order| (order.words, order.strings.clone()));
-        let rows = self.written().len() / width;
-        for row in self.output.chunks_exact_mut(width).take(rows) {
-            for &at in &texts {
-                let text = found(&row[at..]);
-                row[at..at + 2].copy_from_slice(&text);
-            }
-        }
     }
 
     fn ranges(&self) -> Vec<Range<usize>> {
@@ -1284,10 +1374,12 @@ fn groups() {
             }
         }
         let same_partitions = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| -> BTreeMap<usize, Vec<Vec<i64>>> {
-            partitions.into_iter().map(|(p, groups)| (p, groups.into_iter().map(|group| same_nan(&layout.fields, group)).collect())).collect()
+            partitions.into_iter().map(|(p, groups)| (p, groups.into_iter().map(|group| same_nan(&layout.fields, with_found(group, layout))).collect())).collect()
         };
-        assert_eq!(memory.groups(), same_nans(layout, &expected.table), "{}", context());
-        assert_eq!(memory.partitions(), same_partitions(expected.partitions.clone()), "{}", context());
+        // From here on, none of these texts are constants of a pipeline.
+        (expected.table, expected.partitions) = (same_nans(layout, &expected.table), same_partitions(expected.partitions));
+        assert_eq!(memory.groups(), expected.table, "{}", context());
+        assert_eq!(memory.partitions(), expected.partitions, "{}", context());
 
         // From the table to other partitions.
         let mut emptied = Memory::new(layout, output.width, 200, random);

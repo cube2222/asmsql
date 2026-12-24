@@ -290,6 +290,25 @@ impl Generator<'_> {
                 (out, self.known(out, value))
             }
             Step::Constant { out, value, .. } => (out, some(f.constant(*value as u64))),
+            Step::Text { out, text, rest } => {
+                let text = text.text();
+                (out, some(f.constant(if *rest { text.rest } else { text.first })))
+            }
+            Step::Null { out } => {
+                let zero = f.constant(0);
+                (out, Scalar { number: zero, present: Some(zero) })
+            }
+            Step::Select { out, condition, then, otherwise } => {
+                let (condition, sides) = (get(condition).number, [get(then), get(otherwise)]);
+                let zero = f.constant::<X>(0);
+                let number = f.select_x(condition, Cond::Ne, zero, sides[0].number, sides[1].number);
+                let present = sides.iter().any(|side| side.present.is_some()).then(|| {
+                    let one = f.constant::<X>(1);
+                    let [then, otherwise] = sides.map(|side| side.present.unwrap_or(one));
+                    f.select_x(condition, Cond::Ne, zero, then, otherwise)
+                });
+                (out, Scalar { number, present })
+            }
             Step::Assume { out, value } => {
                 let known = self.known(out, get(value));
                 if let Some(vector) = self.vectors.get(value).copied() {
@@ -507,16 +526,17 @@ impl Generator<'_> {
                 let end = f.add_bytes(end, self.layout.size);
                 return f.str_p_at(end, ends, partition);
             }
-            Step::OfText { out, function, text } => {
+            Step::OfText { out, function, text, rest } => {
                 let present = get(&text[0]).present;
-                let [first, rest] = self.text(*text);
+                let [first, second] = self.text(*text);
                 let f = &mut *self.f;
-                f.stp_x(first, rest, self.state, offset_of!(GroupState, text));
+                f.stp_x(first, second, self.state, offset_of!(GroupState, text));
                 let place = f.add_p_imm(self.state, offset_of!(GroupState, text));
                 let place = f.variable(place);
                 let present = present.map(|present| f.variable(present));
                 self.keep_values(&self.steps[number + 1..]);
-                let result = function.emit(self.f, TextVars { first, rest, place });
+                let text = TextVars { first, rest: second, place };
+                let result = if function.ty() == Type::Text { function.emit_text(self.f, text)[*rest as usize] } else { function.emit(self.f, text) };
                 (out, Scalar { number: result, present: present.map(|present| present.fixed()) })
             }
             Step::CompareTexts { out, op, left, right } => {

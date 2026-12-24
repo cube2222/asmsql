@@ -3,8 +3,8 @@
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
 use crate::{
-    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, Value, converted, float_order,
-    from_float_order, hash, plan::NO_RESULT,
+    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, Value, converted,
+    float_order, from_float_order, hash, plan::NO_RESULT,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
@@ -12,7 +12,7 @@ use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 #[derive(Clone, Copy)]
 pub enum Rows<'a> {
     /// Columns in the order of `Pipeline::columns`, and the number of rows. The second number of a value is only for
-    /// text. If two texts in groups are the same, they have to be in the same place.
+    /// text.
     Batch(&'a [&'a [Option<[i64; 2]>]], usize),
     /// The fields of each group, or of each row that was sorted.
     Groups(&'a [Vec<i64>]),
@@ -75,6 +75,18 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
+    /// The same key, but texts that another group has are in the same place.
+    fn with_known_texts(&self, mut key: Vec<i64>, table: &BTreeMap<Vec<i64>, Vec<i64>>) -> Vec<i64> {
+        for &at in self.layout.texts.iter().filter(|at| **at < self.layout.keys) {
+            let text = |key: &[i64]| Text { first: key[at] as u64, rest: key[at + 1] as u64 };
+            let same = table.keys().find(|known| text_bytes(&text(known)) == text_bytes(&text(&key)));
+            if let Some(same) = same {
+                key[at + 1] = same[at + 1];
+            }
+        }
+        key
+    }
+
     fn run(&mut self, l: &Loop, results: &mut Results) -> Result<()> {
         let mut values = HashMap::new();
         for step in &l.steps {
@@ -91,6 +103,9 @@ impl Row<'_> {
                 }
                 Step::BufferedHash(out) => (out, self.hash),
                 Step::Constant { out, value, .. } => (out, Some(*value)),
+                Step::Text { out, text, rest } => (out, Some(if *rest { text.text().rest } else { text.text().first } as i64)),
+                Step::Null { out } => (out, None),
+                Step::Select { out, condition, then, otherwise } => (out, get(if get(condition) == Some(1) { then } else { otherwise })),
                 Step::Assume { out, value } => (out, get(value)),
                 Step::Arithmetic { out, op, left, right, check } => {
                     let exact = get(left).zip(get(right)).map(|(left, right)| op.apply(left, right));
@@ -237,7 +252,7 @@ impl Row<'_> {
                     continue;
                 }
                 Step::FindGroup { keys, .. } => {
-                    let key: Vec<i64> = keys.iter().map(number).collect();
+                    let key = self.with_known_texts(keys.iter().map(number).collect(), &results.table);
                     results.table.entry(key.clone()).or_insert_with(|| vec![0; self.layout.fields.len() - self.layout.keys]);
                     self.group = Some(key);
                     continue;
@@ -278,7 +293,16 @@ impl Row<'_> {
                     results.partitions.entry(partition as usize).or_default().push(fields.iter().map(number).collect());
                     continue;
                 }
-                Step::OfText { out, function, text } => (out, text_of(text.map(|part| values[&part])).map(|text| function.apply(text_bytes(&text)))),
+                Step::OfText { out, function, text, rest } => {
+                    let result = text_of(text.map(|part| values[&part])).map(|text| match function {
+                        TextFunction::Substring(substring) => {
+                            let result = Text::new(substring.apply(text_bytes(&text)));
+                            if *rest { result.rest as i64 } else { result.first as i64 }
+                        }
+                        _ => function.apply(text_bytes(&text)),
+                    });
+                    (out, result)
+                }
                 Step::CompareTexts { out, op, left, right } => {
                     let [left, right] = [left, right].map(|text| text_of(text.map(|part| values[&part])));
                     let order = left.zip(right).map(|(left, right)| text_bytes(&left).cmp(text_bytes(&right)) as i64);

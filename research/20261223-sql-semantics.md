@@ -32,7 +32,7 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 | `sum(x + 5)` | Exact in some cases | 64 bits | Exact |
 | A date plus a `BIGINT`, or a date as a number | Not supported | Works | Works |
 | `sum` of true and false | Counts what's true | Not supported | Counts what's true |
-| Rows without `ORDER BY`, also with a filter or `LIMIT` | Always in the order of the file | Any, and different from run to run | Any. `LIMIT` alone returns the first ones |
+| Rows without `ORDER BY`, also with a filter or `LIMIT` | Always in the order of the file | Any, and different from run to run | Order of the file (planned) |
 | Comparing true or false with a number, `WHERE` with a number | Works | Not supported | Not supported |
 | `LIMIT 1.7`, `LIMIT '1'` | Works | Error | Error |
 | `ORDER BY ALL`, results with two columns of the same name | Works | Error | Works |
@@ -40,6 +40,7 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 Why we chose what we did, where it isn't obvious:
 
 - **Nulls last, in both directions.** `ORDER BY x DESC LIMIT 10` should return the ten largest values, and not ten nulls. `NULLS FIRST` is there for everything else. (Claude)
+- **Rows in the order of the file,** because people expect the first 10 lines from `LIMIT 10`, and because the same query should always return the same rows. Kuba agreed to this. So far, only `LIMIT` without a filter does that.
 - **Errors instead of wrong numbers.** Kuba agreed to this for sums and arithmetic.
 - **`avg` as a float,** also for decimals. An average usually has no exact decimal form, so both ways have to round, and a float keeps about 16 digits wherever the point is. Four more digits also wouldn't fit into our decimals, because a `DECIMAL(15, 2)` would then need 19. The downsides are that it looks less tidy, and that comparing it for equality is risky. The sum stays exact until the end. Kuba agreed to this, also after hearing that DataFusion returns a decimal.
 - **A date plus months stays a date,** because nothing in the result needs a time of day. (Claude)

@@ -74,7 +74,7 @@ Not included: compressed files, reading into nested values, and options such as 
 ## Goals
 
 - The same results as on Parquet, except for types that these formats don't have.
-- Faster than DuckDB and DataFusion on all queries, with few and with many columns.
+- Faster than DuckDB, DataFusion and OctoSQL on all queries, with few and with many columns. (Kuba suggested to include OctoSQL)
 - **Unused fields are measured for every change:** a query over one of the first fields takes at most a third of the time of one over all fields, for files like the two above.
 
 ## Choices

@@ -89,6 +89,14 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **Goals:** results match DuckDB's and DataFusion's up to the last digits, on data with all of the unusual values. It's faster than both, on columns in memory and in files.
 
+### Small: rows in the order of the file
+
+**After sorting by strings is merged,** because it changes the same code. Without `ORDER BY`, rows should come in the [order of the file](clarifications.md#order-of-rows), also with a filter or a `LIMIT`. (Kuba, 2026-12-24)
+
+- **Every morsel has a number,** and the rows that a thread finds are put in this order at the end. No rows have to be sorted for that.
+- **With `LIMIT`,** rows only count once all morsels before them are done. So a query with a filter may read a bit more before it stops.
+- **The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) get simpler:** with only a `LIMIT`, an error counts if its row comes before the last one that's needed.
+
 ### 3. Joins
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
@@ -570,6 +578,7 @@ Beyond what's in `clarifications.md`:
 - `local/data/strings`: strings of different lengths and encodings, with the scripts that measured them
 - `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.5 GB)
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
+- `local/tools/bin/octosql`: OctoSQL 0.13.0, for benchmarks on JSON and CSV. Set `OCTOSQL_NO_TELEMETRY=1`, or it sends usage data
 - DuckDB 2.0.1 comes from Homebrew
 
 **Commands:**

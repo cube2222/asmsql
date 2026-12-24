@@ -48,6 +48,10 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Generated code works directly on the raw Parquet value buffers, including the various types and encodings. We don't want a type-generic Rust Parquet reader that hands decoded arrays to generated code.
 - Byte columns that a file doesn't label as text are read as text anyway. Both DuckDB and DataFusion need an option for that. If somebody needs it for data that really is binary, an option can be added later.
 
+## Order of rows
+
+- Without `ORDER BY`, rows come in the order of the file or table, also with a filter or a `LIMIT`, as in DuckDB. So the same query always returns the same rows. This isn't built yet for queries with a filter.
+
 ## JSON and CSV
 
 - Column names and types come from a sample of the first rows while planning, 1,000 by default.

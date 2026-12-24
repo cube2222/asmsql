@@ -90,10 +90,6 @@ impl Statistics {
                 _ => r.skip(field.kind),
             }
         }
-        if matches!(ty, FLOAT | DOUBLE) {
-            // Some writers leave out NaN, which is larger than everything else.
-            statistics.max = None;
-        }
         statistics
     }
 }
@@ -362,6 +358,8 @@ impl RowGroup {
 
 impl RowGroup {
     /// Whether the condition can be true for any row, where `leaf` is its column. It never is for nulls.
+    ///
+    /// Some writers don't mention NaN, which is larger than everything else. DuckDB and DataFusion then skip it as well.
     pub fn can_match(&self, condition: &Condition, leaf: usize) -> bool {
         let Statistics { min, max, nulls } = self.chunks[leaf].statistics;
         nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
@@ -374,6 +372,8 @@ impl RowGroup {
         match (nulls, ty) {
             _ if nulls == Some(self.rows) => None,
             (_, Type::Text) => Some(widest),
+            // Others rely on these bounds, so they have to include a NaN that the writer didn't mention.
+            _ if ty.is_float() => Some((min.unwrap_or(widest.0), widest.1)),
             _ => Some((min.unwrap_or(widest.0), max.unwrap_or(widest.1))),
         }
     }

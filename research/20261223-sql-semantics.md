@@ -59,7 +59,7 @@ Why we chose what we did, where it isn't obvious:
 
 ## Floats and text
 
-**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude chose what we do here. So far, Kuba has only agreed to `\` in `LIKE`. Only comparing floats, their order, and equality of text are built.
+**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude chose what we do here. So far, Kuba has only agreed to `\` in `LIKE`, and to how `NaN` behaves. Only comparing floats, their order, and equality of text are built.
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
@@ -70,19 +70,24 @@ Why we chose what we did, where it isn't obvious:
 | `CAST(1e300 AS FLOAT)` | Error | Infinity | Error |
 | `7.5::DOUBLE // 2` | 3.75 | Not supported | Not supported |
 | `'a%b' LIKE 'a\%b'` | False | True | True |
-| `WHERE x > 100`, `NaN` in a file from PyArrow | Leaves it out | Leaves it out | Finds it |
+| `WHERE x > 100`, `NaN` in a file from PyArrow | Can miss it | Can miss it | Can miss it |
+| `WHERE x < 100`, the same file | Can return it | Never returns it | Never returns it |
+| `max(x)`, the same file | Can miss it | Misses it without a filter | Finds it |
+| `ORDER BY x DESC LIMIT n`, the same file | Can miss it | Can miss it | Finds it |
 
 - **`f = 0.1`:** no `FLOAT` is exactly 0.1, so DataFusion never finds any. In DuckDB, the constant becomes a `FLOAT` as well.
 - **Casts round to the closest number,** and to the even one in the middle, instead of cutting off the digits. (Claude)
 - **`//` is for whole numbers.** In DuckDB, it's the same as `/` for others.
 - **`\` in `LIKE`** makes the next character stand for itself, also without `ESCAPE`. Someone who writes `\%` most likely means that. (Claude, and Kuba agreed on 2026-12-24)
-- **`NaN` in files:** PyArrow leaves it out of the smallest and largest value in the footer. DuckDB and DataFusion then skip the row group, although both say that `NaN` is larger than 100, and find it in the same data written by DuckDB, which has no such values in the footer if there's a `NaN`. We never rely on the largest value of a float column for now. (Claude)
+- **`NaN` in files:** PyArrow leaves it out of the smallest and largest value in the footer. So filters can skip a row group although it has a `NaN` that should pass, such as with `x > 100`, `x <> 3` or `x = 'NaN'`. Both engines do that, and find the same `NaN` in files from DuckDB, which has no such values in the footer if there's a `NaN`. We do the same for now. (Kuba, 2026-12-24)
+  - **Only filters trust the largest value.** For everything else, we assume that there could be a `NaN`. Otherwise, sorting would return wrong numbers, because it only gives each value as many bits as its bounds need.
+  - **DuckDB also returns `NaN` for `x < 100`,** if the footer says that the whole row group is smaller. (The explanation is ours, we only saw the result.)
 
 They agree on these, so we do the same:
 
 - `FLOAT` with a whole number, a decimal or another `FLOAT` stays `FLOAT`, and `DOUBLE` with anything is `DOUBLE`. The one exception is the first row above.
 - `sum` and `avg` of both are `DOUBLE`, `min` and `max` keep the type.
-- `NaN` is equal to itself, and larger than everything else, also in `max`. So `x > 100` is true for it, and `x < 100` is false. 0 and -0 are equal.
+- `NaN` is equal to itself, and larger than everything else, also in `max`. (Kuba agreed to this on 2026-12-24.) So `x > 100` is true for it, and `x < 100` is false. 0 and -0 are equal.
   - **The exception is a `NaN` with a minus sign,** such as `-x` if `x` is `NaN`. In DataFusion, it's smaller than everything else, and forms a group of its own. In DuckDB, it's like any other `NaN`, and we do the same.
 - Calculations with floats that get too large return infinity, and so does `sum`. Casting `NaN` or a float that's too large to a whole number is an error.
 - `7.5 % 0` with floats is `NaN`, and `-7.5 % 2` is -1.5.

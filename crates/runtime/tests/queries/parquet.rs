@@ -140,3 +140,33 @@ fn statistics_of_all_row_groups() {
     assert_eq!(run("NULL", sum).unwrap(), [[Some(0), Some(2500), Some(5000)], [Some(1), Some(2500), Some(5000)]]);
     assert_eq!(run("NULL", "SELECT v, count(*) FROM t GROUP BY v").unwrap(), [[None, Some(5000)], [Some(1), Some(5000)]]);
 }
+
+/// PyArrow leaves NaN out of the largest value. Filters then skip row groups with it, as in DuckDB and DataFusion, but
+/// nothing else may rely on that value.
+#[test]
+fn nan_that_is_not_in_the_footer() {
+    let directory = Directory::new("parquet-test-nan");
+    let file = directory.0.join("t.parquet");
+    let script = "import sys, pyarrow as pa, pyarrow.parquet as pq\n\
+        x = [1.0, 2.0, 3.0, float('nan')] * 250 + [10.0, 50.0] * 500 + [150.0, 200.0] * 500 + [3.0] * 999 + [float('nan')]\n\
+        pq.write_table(pa.table({'x': pa.array(x, getattr(pa, sys.argv[2])())}), sys.argv[1], row_group_size=1000)";
+    for ty in ["float32", "float64"] {
+        let mut command = Command::new("uv");
+        command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-c", script]).arg(&file).arg(ty);
+        assert!(command.status().unwrap().success());
+        for mut engine in filtering_engines() {
+            engine.add("t", engine.open(&[&file]).unwrap());
+            let values = |sql: &str| -> Vec<String> {
+                engine.query(sql).unwrap().rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect()
+            };
+            let count = |filter: &str| values(&format!("SELECT count(*) FROM t WHERE {filter}"))[0].parse::<usize>().unwrap();
+            assert_eq!([count("x > 100"), count("x >= 100"), count("x <> 3"), count("x < 100")], [1000, 1000, 2750, 2749]);
+            // The row group with the largest number has no NaN, and those with NaN come first and last.
+            let sorted = [vec!["nan"; 251], vec!["200.0"; 349]].concat();
+            assert_eq!(values("SELECT x FROM t ORDER BY x DESC LIMIT 600"), sorted);
+            assert_eq!(values("SELECT x FROM t ORDER BY x DESC")[..600], sorted);
+            assert_eq!(values("SELECT max(x) FROM t"), ["nan"]);
+            assert_eq!(values("SELECT x FROM t GROUP BY x ORDER BY x"), ["1.0", "2.0", "3.0", "10.0", "50.0", "150.0", "200.0", "nan"]);
+        }
+    }
+}

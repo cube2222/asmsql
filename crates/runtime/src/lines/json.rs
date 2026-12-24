@@ -6,7 +6,7 @@
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     sample::Sample,
-    search::{find, find_far},
+    search::{count, find, find_far},
     split::{STATES, State},
 };
 use crate::{Result, Type, kernels};
@@ -54,7 +54,7 @@ enum Kind {
     Nothing,
     /// Numbers, or `true` and `false`.
     Plain(Type),
-    /// Strings. If all of them are dates, the column has dates, and otherwise what the strings stand for.
+    /// Strings. If all of them are dates or timestamps, that's what the column has, and otherwise what the strings stand for.
     Strings(Type),
     /// Objects, lists, or a mix of several kinds. The column has the text of each value exactly as it is in the file, so
     /// strings keep their quotes. This is meant to become a type of its own.
@@ -71,13 +71,15 @@ impl Kind {
             (_, b'"') => {
                 let mut memory = Unescaped::default();
                 memory.start(string_end(bytes, place + 1)?.0 - place);
-                let is_date = Guess::new(string(bytes, place, &mut memory)?) == Guess::Is(Type::Date);
-                Kind::Strings(if is_date { Type::Date } else { Type::Text })
+                match Guess::new(string(bytes, place, &mut memory)?) {
+                    Guess::Is(ty @ (Type::Date | Type::Timestamp)) => Kind::Strings(ty),
+                    _ => Kind::Strings(Type::Text),
+                }
             }
             _ => match raw(bytes, place)? {
                 b"null" => Kind::Nothing,
                 text => match Guess::new(text) {
-                    Guess::Is(ty) if ty != Type::Text && ty != Type::Date => Kind::Plain(ty),
+                    Guess::Is(ty @ (Type::Int64 | Type::Float64 | Type::Boolean)) => Kind::Plain(ty),
                     _ => return Err(Broken { at: place, what: "this isn't a value in JSON" }),
                 },
             },
@@ -90,7 +92,7 @@ impl Kind {
         match (self, other) {
             (Kind::Nothing, kind) | (kind, Kind::Nothing) => kind,
             (Kind::Plain(a), Kind::Plain(b)) if a != Type::Boolean && b != Type::Boolean => Kind::Plain(if a == b { a } else { Type::Float64 }),
-            (Kind::Strings(a), Kind::Strings(b)) => Kind::Strings(if a == b { a } else { Type::Text }),
+            (Kind::Strings(a), Kind::Strings(b)) => Kind::Strings(Guess::Is(a).or(Guess::Is(b)).ty()),
             _ if self == other => self,
             _ => Kind::Raw,
         }
@@ -230,7 +232,8 @@ impl Format for Json {
         let has_one = fields.iter().all(|(_, column)| column.keys.len() == 1);
         let keys: Vec<JsonKey> = fields.iter().map(|(number, column)| JsonKey { name: &column.keys[0], number: *number, is_long: self.is_long(column) }).collect();
         let search = if has_one { JsonSearch::new(&keys, &self.excerpt) } else { None };
-        Box::new(JsonFinder { search, fields: fields.into_iter().map(|(place, column)| (place, column.name.clone().into_bytes())).collect() })
+        let long = keys.iter().filter(|key| key.is_long).map(|key| key.number).collect();
+        Box::new(JsonFinder { search, long, fields: fields.into_iter().map(|(number, column)| (number, column.name.clone().into_bytes())).collect() })
     }
 
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]) {
@@ -311,7 +314,13 @@ struct JsonFinder {
     search: Option<JsonSearch>,
     /// The number of each field, and its name.
     fields: Vec<(usize, Vec<u8>)>,
+    /// The numbers of those with long strings, whose ends the kernel writes down.
+    long: Vec<usize>,
 }
+
+/// If there are fewer bytes than this, it's worth it to count the lines, so that not all places of a batch have to be cleared. Every
+/// piece of a file has a line that comes alone.
+const SHORT: usize = 32 << 10;
 
 /// The place of a field that a line doesn't have, which is the start of the first line. No value can be there, because lines start
 /// with a bracket.
@@ -319,6 +328,8 @@ const NOWHERE: u32 = 0;
 
 impl Finder for JsonFinder {
     fn next(&self, lines: Lines, mut at: usize, most: usize, found: &mut Found) -> Read<usize> {
+        let left = &lines.bytes[at..];
+        let most = if left.len() < SHORT { most.min(count(left, b'\n')) } else { most };
         self.clear(most, found);
         while at < lines.bytes.len() && found.starts.len() < most {
             if let Some(search) = &self.search {
@@ -339,8 +350,7 @@ impl Finder for JsonFinder {
     }
 
     fn find(&self, lines: Lines, mut rows: &[u32], found: &mut Found) -> Read<()> {
-        let count = found.starts.len();
-        self.clear(count, found);
+        self.clear(found.starts.len(), found);
         while !rows.is_empty() {
             if let Some(search) = &self.search {
                 rows = search_rows(search, lines, rows, found);
@@ -395,15 +405,14 @@ impl Pointers {
 impl JsonFinder {
     /// Forgets the places in the first rows.
     fn clear(&self, rows: usize, found: &mut Found) {
-        for (number, _) in &self.fields {
-            found.places[*number][..rows].fill(NOWHERE);
-            found.string_ends[*number][..rows].fill(0);
-        }
+        self.fields.iter().for_each(|(number, _)| found.places[*number][..rows].fill(NOWHERE));
+        self.long.iter().for_each(|number| found.string_ends[*number][..rows].fill(0));
     }
 
     /// Finds the fields in an object, and returns a place that's still in the same line.
     fn find_in(&self, mut object: Object, row: usize, Found { places, string_ends, .. }: &mut Found) -> Read<usize> {
-        self.fields.iter().for_each(|(number, _)| (places[*number][row], string_ends[*number][row]) = (NOWHERE, 0));
+        self.fields.iter().for_each(|(number, _)| places[*number][row] = NOWHERE);
+        self.long.iter().for_each(|number| string_ends[*number][row] = 0);
         let mut missing = self.fields.len();
         while missing > 0
             && let Some((key, place)) = object.next()?

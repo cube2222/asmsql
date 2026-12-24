@@ -1,7 +1,7 @@
 //! Compares the kernels that only JSON needs with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{ConvertFn, Converter, EscapedTexts, Fields, JsonFindFn, JsonKey, JsonLines, JsonSearch, LINES_SLACK, Text, UnescapeFn, ends, unescape, unescape_memory};
+use compiler::{ConvertFn, Converter, EscapedTexts, Fields, JsonFindFn, JsonKey, JsonLines, JsonSearch, LINES_SLACK, NullsFn, Text, UnescapeFn, ends, json_nulls, unescape, unescape_memory};
 use std::{collections::HashMap, ops::Range, ptr::null};
 
 /// SplitMix64.
@@ -507,4 +507,51 @@ fn values_without_an_end() {
     }
     println!("{found_some} values");
     assert!(found_some > 1000);
+}
+
+#[test]
+fn nulls_and_missing_fields() {
+    let random = &mut Random(8);
+    let kernels = [4, 8, 16].map(|width| (width, json_nulls(width)));
+    for round in 0..300 {
+        let (mut file, mut places, mut is_null) = (String::from("{"), vec![], vec![]);
+        let values = ["null", "null", "missing", "\"null\"", "5", "nullx", "nul", "{}", "[null]"];
+        for _ in 0..random.below(200) + 1 {
+            let value = random.pick(&values);
+            places.push(if value == "missing" { 0 } else { file.len() as u32 });
+            is_null.push(["null", "missing"].contains(&value));
+            file += &format!("{value}{}", random.pick(&["}\n", ",", " }\n", "\r\n", "\t,"]));
+        }
+        let (file, rows) = (with_slack((file + "\n").as_bytes(), random), places.len());
+        let (width, code) = &kernels[round % 3];
+        let left_out: Vec<u32> = (0..rows as u32).filter(|row| is_null[*row as usize] || random.below(2) == 0).collect();
+        if left_out.is_empty() {
+            continue;
+        }
+        let run = |run: &dyn Fn([u64; 4], Vec<Range<usize>>) -> u64| {
+            let (mut list, mut out, mut valid) = (left_out.clone(), vec![0x55u8; rows * width], vec![u64::MAX; rows.div_ceil(64)]);
+            let ends = ends(b"", false);
+            let fields = Fields {
+                start: file.as_ptr(), end: file[file.len() - LINES_SLACK..].as_ptr(), places: places.as_ptr(), ends: &ends, separators: null(), quotes: null(), string_ends: null(),
+                unusual: list.as_mut_ptr(),
+            };
+            let memory = vec![range(&file), range(&places), range(&list), range(&out), range(&valid), range(&ends), range(std::slice::from_ref(&fields))];
+            let left = run([&raw const fields as u64, left_out.len() as u64, out.as_mut_ptr() as u64, valid.as_mut_ptr() as u64], memory);
+            list.truncate(left as usize);
+            (list, out, valid)
+        };
+        let kernel = Kernel::new(&code.allocate(Pool::ALL));
+        let results = run(&|[fields, count, out, valid], _| unsafe { kernel.function::<NullsFn>()(fields as _, count as usize, out as _, valid as _) });
+        if round < 100 {
+            assert_eq!(results, run(&|arguments, memory| unsafe { code.interpret(&arguments, &memory) }));
+        }
+        let (list, out, valid) = results;
+        assert_eq!(list, left_out.iter().copied().filter(|row| !is_null[*row as usize]).collect::<Vec<_>>());
+        for row in 0..rows {
+            assert_eq!(valid[row / 64] >> (row % 64) & 1 == 0, is_null[row]);
+            if is_null[row] {
+                assert!(out[row * width..][..*width].iter().all(|byte| *byte == 0));
+            }
+        }
+    }
 }

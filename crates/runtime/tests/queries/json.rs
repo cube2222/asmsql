@@ -6,8 +6,8 @@ use runtime::{LineFormat, Type, Value};
 /// Writes a table in one or more files, with everything that the format allows.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<String> {
     let mut order: Vec<usize> = (0..columns.len()).collect();
-    // Usually, a key is always written in the same way.
-    let escapes = *random.pick(&[Escapes::Never, Escapes::Always, Escapes::Sometimes]);
+    // Usually, a key is always written in the same way. Small tables are split after every byte, so they shouldn't take many.
+    let escapes = *random.pick(if rows < 100 { &[Escapes::Never, Escapes::Sometimes] } else { &[Escapes::Never, Escapes::Always, Escapes::Sometimes][..] });
     let mut files = vec![String::new()];
     for row in 0..rows {
         if random.below(rows) < 2 {
@@ -23,7 +23,11 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<St
                 None if random.below(2) == 0 => continue,
                 None => "null".into(),
                 Some(Value::Text(text)) => string(str::from_utf8(text).unwrap(), random),
-                Some(date) if columns[column].ty == Type::Date => format!("\"{date}\""),
+                Some(date) if columns[column].ty == Type::Date => string(&date.to_string(), random),
+                Some(time) if columns[column].ty == Type::Timestamp => {
+                    let time = time.to_string().replace(' ', random.pick(&[" ", "T"])) + random.pick(&["", "", "Z"]);
+                    string(&time, random)
+                }
                 Some(Value::Float64(float)) if float.is_nan() => "NaN".into(),
                 Some(value) => value.to_string(),
             };
@@ -140,6 +144,10 @@ fn types() {
         (&["true", "false"], Type::Boolean, &["true", "false"]),
         (&["\"2020-01-31\"", "null"], Type::Date, &["2020-01-31", "NULL"]),
         (&["\"2020-01-31\"", "\"x\\n\""], Type::Text, &["2020-01-31", "x\n"]),
+        (&["\"2020-01-31T10:20:30.5Z\"", "null", "\"2020-01-31 10:20\""], Type::Timestamp, &["2020-01-31 10:20:30.5", "NULL", "2020-01-31 10:20:00"]),
+        (&["\"2020-01-31\"", "\"2020\\u002d01-31 01:20:30+02:00\""], Type::Timestamp, &["2020-01-31 00:00:00", "2020-01-30 23:20:30"]),
+        (&["\"2020-01-31 10:20:30\"", "\"10:20:30\""], Type::Text, &["2020-01-31 10:20:30", "10:20:30"]),
+        (&["\"2020-01-31 10:20:30\"", "5"], Type::Text, &["\"2020-01-31 10:20:30\"", "5"]),
         (&["\"1\"", "\"2\""], Type::Text, &["1", "2"]),
         // Values of several kinds stay as they are in the file.
         (&["1", "\"x \\\"y\\\"\"", "2.50", "null"], Type::Text, &["1", "\"x \\\"y\\\"\"", "2.50", "NULL"]),

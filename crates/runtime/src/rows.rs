@@ -355,7 +355,7 @@ mod tests {
             ColumnBatch { values: self.0.as_ptr().cast(), valid: std::ptr::null() }
         }
 
-        fn some(&mut self, _: usize, _: &[u32]) -> Option<ColumnBatch> {
+        fn some(&mut self, _: usize, _: &[u32], _: bool) -> Option<ColumnBatch> {
             None
         }
     }

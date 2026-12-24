@@ -12,7 +12,9 @@ pub enum TextDecoder {
     Plain,
     /// One comes right after the other, and their lengths are somewhere else.
     Lengths,
-    /// The same, but if a string starts like the one before, these bytes are left out. So all strings are put together in
+    /// Anywhere, and both their addresses and their lengths are known.
+    Addresses,
+    /// Like `Lengths`, but if a string starts like the one before, these bytes are left out. So all strings are put together in
     /// a buffer.
     Shared,
 }
@@ -21,7 +23,7 @@ pub enum TextDecoder {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct TextInput {
-    /// The next string, or its length if that comes first. Kernels move it past what they've read.
+    /// The next string, or its length if that comes first, or its address. Kernels move it past what they've read.
     pub next: *const u8,
     /// The lengths of the strings, without the bytes that are left out. [`TextDecoder::Plain`] doesn't need them, and the
     /// others here are only for [`TextDecoder::Shared`].
@@ -44,7 +46,7 @@ pub type TextDecodeFn = unsafe extern "C" fn(*mut TextInput, usize, *mut Text) -
 pub const TEXT_DECODE_SLACK: usize = 32;
 
 impl TextDecoder {
-    pub const ALL: [TextDecoder; 3] = [TextDecoder::Plain, TextDecoder::Lengths, TextDecoder::Shared];
+    pub const ALL: [TextDecoder; 4] = [TextDecoder::Plain, TextDecoder::Lengths, TextDecoder::Addresses, TextDecoder::Shared];
 
     pub fn generate(self) -> Function {
         let mut f = Builder::new();
@@ -73,6 +75,12 @@ impl TextDecoder {
                 write_from(&mut f, len, next.fixed(), out);
                 let after = f.add_p(next, len);
                 f.set(next, after);
+            }
+            TextDecoder::Addresses => {
+                let len = load_next(&mut f, lengths);
+                let address = f.ldr_p(next, 0);
+                write_from(&mut f, len, address, out);
+                advance(&mut f, next, 8);
             }
             TextDecoder::Shared => {
                 let [same, more] = [shared, lengths].map(|lengths| {

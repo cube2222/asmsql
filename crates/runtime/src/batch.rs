@@ -28,8 +28,9 @@ pub trait Columns {
     fn all(&mut self, column: usize) -> ColumnBatch;
 
     /// Only in some of its rows, which are next to each other in the result. `None` if it isn't faster than reading all of
-    /// them. After the numbers of the rows come 7 more that are 0.
-    fn some(&mut self, column: usize, rows: &[u32]) -> Option<ColumnBatch>;
+    /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
+    /// needed in more rows.
+    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Option<ColumnBatch>;
 }
 
 /// The functions of text that a query needs. Each one is only generated once.
@@ -63,13 +64,12 @@ pub enum Filtering {
     Together,
 }
 
-/// If at least one in this many rows is left, it's better to filter them together with everything else. A thread also
-/// does so at first, until batches have no rows left at all. Reading only some of the values isn't much faster, but not
-/// reading any is.
+/// If at least one in this many rows is left, it's better to filter them together with everything else. Otherwise, reading
+/// only some of the values is faster, unless none of the columns can do that.
 const MANY_LEFT: usize = 8;
 
-/// How many batches without any rows left it takes until filtering first pays off, because it needs more kernels.
-const ENOUGH_EMPTY: usize = 32;
+/// How many batches with fewer rows left it takes until filtering first pays off, because it needs more kernels.
+const ENOUGH: usize = 32;
 
 /// If fewer than one in this many rows pass a filter, the version of the code for that is better for the next batch. If
 /// one in 10 rows passes, it's slower.
@@ -85,8 +85,8 @@ pub struct Filters<'a> {
     order: Shared,
     comparisons: Vec<Option<TextComparison>>,
     filtering: Filtering,
-    /// How many batches had no rows left so far, on all threads.
-    empty: AtomicUsize,
+    /// How many batches had few rows left so far, on all threads.
+    few_left: AtomicUsize,
 }
 
 /// A column that is calculated from two others.
@@ -117,7 +117,7 @@ impl<'a> Filters<'a> {
             order,
             comparisons: query.columns.iter().map(comparison).collect(),
             filtering,
-            empty: Default::default(),
+            few_left: Default::default(),
         }
     }
 
@@ -210,6 +210,9 @@ pub struct Batch<'a> {
     is_new_order: bool,
     /// Whether to filter the next batch first.
     filter_first: bool,
+    /// Whether any column of this batch was read for only some of the rows, and whether that was so when it was last tried.
+    has_read_some: bool,
+    can_read_some: bool,
     /// For each filter, and for all of them together, whether few rows passed the last time.
     few_pass: Vec<bool>,
 
@@ -247,6 +250,8 @@ impl<'a> Batch<'a> {
             last: vec![],
             is_new_order: false,
             filter_first: false,
+            has_read_some: false,
+            can_read_some: true,
             few_pass: vec![false; filters.kernels.len() + 1],
             rows: 0,
             is_filtered: false,
@@ -284,6 +289,7 @@ impl<'a> Batch<'a> {
         self.is_loaded.fill(false);
         self.whole.fill(None);
         self.is_partial.fill(false);
+        self.has_read_some = false;
         self.is_filtered = match self.filters.filtering {
             Filtering::Adaptive => self.filter_first,
             Filtering::First | Filtering::AnyOrder => true,
@@ -314,11 +320,11 @@ impl<'a> Batch<'a> {
 
     /// Tells how many rows of the batch were needed in the end.
     pub fn end(&mut self, needed: usize) {
-        self.filter_first = if self.is_filtered {
-            needed * MANY_LEFT < self.rows
-        } else {
-            needed == 0 && self.filters.empty.fetch_add(1, Relaxed) >= ENOUGH_EMPTY
-        };
+        if self.is_filtered && needed > 0 {
+            self.can_read_some = self.has_read_some;
+        }
+        let few_left = needed == 0 || self.can_read_some && needed * MANY_LEFT < self.rows;
+        self.filter_first = few_left && (self.is_filtered || self.filters.few_left.fetch_add(1, Relaxed) >= ENOUGH);
         *self.few_pass.last_mut().unwrap() = needed * FEW_PASS < self.rows;
     }
 
@@ -367,8 +373,10 @@ impl<'a> Batch<'a> {
                 Some(rows) => {
                     // If a later filter leaves even fewer, these are picked from all values again.
                     let is_last = self.last[column] <= position;
-                    let some = if is_last && self.whole[column].is_none() { source.some(column, rows) } else { None };
+                    let are_last = position == self.order.len();
+                    let some = if is_last && self.whole[column].is_none() { source.some(column, rows, are_last) } else { None };
                     self.is_partial[column] = some.is_some();
+                    self.has_read_some |= some.is_some();
                     some.unwrap_or_else(|| {
                         let whole = *self.whole[column].get_or_insert_with(|| source.all(column));
                         self.picked[column].pick(whole, self.types[column], rows)

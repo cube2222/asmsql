@@ -291,22 +291,30 @@ impl RowGroupBatch<'_> {
         self.rows = rows;
     }
 
-    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> ColumnBatch {
+    /// `are_last` is whether nothing will need other rows of the batch, if there are some.
+    fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Option<ColumnBatch> {
         let (reader, output) = self.places[column];
         let Reader { kind, behind } = &mut self.readers[reader];
-        let behind = std::mem::replace(behind, UP_TO_DATE);
         match kind {
             ReaderKind::Numbers(reader) => {
-                assert!(behind != UP_TO_DATE, "nothing is read twice");
-                reader.skip(behind);
-                reader.read(self.rows)
+                assert!(*behind != UP_TO_DATE, "nothing is read twice");
+                reader.skip(std::mem::take(behind));
+                let batch = match rows {
+                    None => Some(reader.read(self.rows)),
+                    Some(rows) => reader.read_some(self.rows, rows),
+                };
+                if batch.is_some() {
+                    *behind = UP_TO_DATE;
+                }
+                batch
             }
             ReaderKind::Text(reader) => {
+                let behind = std::mem::replace(behind, UP_TO_DATE);
                 if behind != UP_TO_DATE {
                     reader.skip(behind);
-                    reader.load(self.rows);
+                    reader.load(self.rows, rows, are_last);
                 }
-                reader.output(output, rows)
+                Some(reader.output(output, rows))
             }
         }
     }
@@ -314,12 +322,11 @@ impl RowGroupBatch<'_> {
 
 impl Columns for RowGroupBatch<'_> {
     fn all(&mut self, column: usize) -> ColumnBatch {
-        self.read(column, None)
+        self.read(column, None, false).expect("all rows can always be read")
     }
 
-    fn some(&mut self, column: usize, rows: &[u32]) -> Option<ColumnBatch> {
-        let is_text = matches!(self.readers[self.places[column].0].kind, ReaderKind::Text(_));
-        is_text.then(|| self.read(column, Some(rows)))
+    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Option<ColumnBatch> {
+        self.read(column, Some(rows), are_last)
     }
 }
 

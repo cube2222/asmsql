@@ -167,7 +167,7 @@ impl Columns for MemoryBatch<'_> {
         ColumnBatch { values: results.as_ptr(), ..stored }
     }
 
-    fn some(&mut self, column: usize, rows: &[u32]) -> Option<ColumnBatch> {
+    fn some(&mut self, column: usize, rows: &[u32], _: bool) -> Option<ColumnBatch> {
         let (function, stored) = (self.functions.get(column)?, self.stored(column));
         if !stored.valid.is_null() {
             return None;

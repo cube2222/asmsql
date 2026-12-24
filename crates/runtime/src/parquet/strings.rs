@@ -1,46 +1,40 @@
 //! The strings of a page, however they are stored.
 
 use super::{
-    column::{Delta, Values},
+    column::{Delta, Values, gather},
     metadata::Encoding,
 };
 use crate::kernels::decode_text;
-use compiler::{ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecoder, TextInput};
+use compiler::{ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecoder, TextInput};
 use std::ptr::{null, null_mut};
 
-/// Memory for the strings of a batch. It's reused for the next one.
+/// Memory for the strings of a batch, which is reused for the next one, and for what it takes to find them.
 #[derive(Default)]
-pub struct BatchMemory {
+pub struct StringBuffers {
     used: Vec<Vec<u8>>,
     unused: Vec<Vec<u8>>,
+    lengths: Vec<u32>,
+    shared: Vec<u32>,
+    addresses: Vec<*const u8>,
+    texts: Vec<Text>,
 }
 
-impl BatchMemory {
+// Nobody follows the addresses after a call.
+unsafe impl Send for StringBuffers {}
+
+impl StringBuffers {
     pub fn start_batch(&mut self) {
         self.unused.append(&mut self.used);
     }
 
-    /// Keeps what's in a buffer, which can then be used for something else.
+    /// Keeps what's in a buffer until the next batch. The buffer can then be used for something else.
     pub fn keep(&mut self, buffer: &mut Vec<u8>) {
         self.used.push(std::mem::replace(buffer, self.unused.pop().unwrap_or_default()));
     }
-
-    fn take(&mut self, len: usize) -> *mut u8 {
-        let mut buffer = self.unused.pop().unwrap_or_default();
-        if buffer.len() < len {
-            buffer.resize(len, 0);
-        }
-        self.used.push(buffer);
-        self.used.last_mut().unwrap().as_mut_ptr()
-    }
 }
 
-/// Buffers for the numbers that come with strings.
-#[derive(Default)]
-pub struct LengthBuffers {
-    lengths: Vec<u32>,
-    shared: Vec<u32>,
-}
+/// If at most one in this many strings is needed, only these are read, and the lengths of the others are added up.
+const FEW: usize = 16;
 
 /// The strings that haven't been read yet.
 pub struct Strings<'a> {
@@ -85,8 +79,8 @@ impl<'a> Strings<'a> {
         Strings { next: rest.as_ptr(), stored }
     }
 
-    /// Finds the next strings. They are valid as long as the page is, and until the memory is used for the next batch.
-    pub fn read(&mut self, to: &mut [Text], buffers: &mut LengthBuffers, memory: &mut BatchMemory) {
+    /// Finds the next strings. They are valid as long as the page is, and until the buffers are used for the next batch.
+    pub fn read(&mut self, to: &mut [Text], buffers: &mut StringBuffers) {
         let count = to.len();
         if count == 0 {
             return;
@@ -103,7 +97,10 @@ impl<'a> Strings<'a> {
                 let lengths = read_numbers(&mut stored.lengths, count, &mut buffers.lengths);
                 let len: usize = shared.iter().chain(lengths).map(|len| *len as usize).sum();
                 (input.shared, input.lengths, input.before) = (shared.as_ptr(), lengths.as_ptr(), stored.before.as_ptr());
-                input.buffer = memory.take(len + TEXT_SLACK.max(TEXT_DECODE_SLACK));
+                let mut buffer = buffers.unused.pop().unwrap_or_default();
+                buffer.resize(buffer.len().max(len + TEXT_SLACK.max(TEXT_DECODE_SLACK)), 0);
+                input.buffer = buffer.as_mut_ptr();
+                buffers.used.push(buffer);
                 TextDecoder::Shared
             }
         };
@@ -115,6 +112,41 @@ impl<'a> Strings<'a> {
             stored.before.extend_from_slice(unsafe { to[count - 1].bytes() });
             stored.before.extend_from_slice(&[0; TEXT_DECODE_SLACK]);
         }
+    }
+}
+
+impl Strings<'_> {
+    /// Finds some of the next `count` strings, by position and in order, and moves on by all of them. After the positions come
+    /// 7 zeros, and `to` needs room for 7 more strings.
+    pub fn pick(&mut self, count: usize, positions: &[u32], to: &mut [Text], buffers: &mut StringBuffers) {
+        if let Stored::Lengths(lengths) = &mut self.stored
+            && positions.len() * FEW <= count
+        {
+            let StringBuffers { lengths: all, shared: picked, addresses, .. } = buffers;
+            let lengths = read_numbers(lengths, count, all);
+            let len = |lengths: &[u32]| lengths.iter().sum::<u32>() as usize;
+            let mut done = 0;
+            addresses.clear();
+            picked.clear();
+            for &position in positions {
+                self.next = self.next.wrapping_add(len(&lengths[done..position as usize]));
+                addresses.push(self.next);
+                picked.push(lengths[position as usize]);
+                done = position as usize;
+            }
+            self.next = self.next.wrapping_add(len(&lengths[done..]));
+            if !positions.is_empty() {
+                let mut input = TextInput { next: addresses.as_ptr().cast(), lengths: picked.as_ptr(), shared: null(), before: null(), buffer: null_mut() };
+                unsafe { decode_text(TextDecoder::Addresses)(&mut input, positions.len(), to.as_mut_ptr()) };
+            }
+            return;
+        }
+        let mut all = std::mem::take(&mut buffers.texts);
+        all.resize(all.len().max(count), Text::default());
+        self.read(&mut all[..count], buffers);
+        assert!(to.len() >= positions.len().next_multiple_of(ROWS_PER_STEP));
+        unsafe { gather(ColumnType::Text, all.as_ptr().cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
+        buffers.texts = all;
     }
 }
 

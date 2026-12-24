@@ -1,6 +1,7 @@
 //! The mix of runs and bit-packed groups that's used for dictionary codes and definition levels.
 
 use super::thrift::Reader;
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Run<'a> {
@@ -96,6 +97,27 @@ impl<'a> Levels<'a> {
             at += n;
         }
         set
+    }
+}
+
+/// Finds out which rows have a value, given the bits of all rows, and where these values are among those that come after the
+/// row `first`. The rows are in order. Sets their bits by their places in `rows`, but only looks at those in the range.
+pub fn find_present(valid: &[u8], first: usize, rows: &[u32], range: Range<usize>, positions: &mut Vec<u32>, bits: &mut [u8]) {
+    positions.clear();
+    let before = |row: usize| (valid[row / 8] & ((1 << (row % 8)) - 1)).count_ones();
+    // How many values there are before the current byte.
+    let (mut byte, mut count) = (first / 8, before(first).wrapping_neg());
+    for i in range {
+        let row = rows[i] as usize;
+        while byte < row / 8 {
+            count = count.wrapping_add(valid[byte].count_ones());
+            byte += 1;
+        }
+        let bit = valid[byte] >> (row % 8) & 1;
+        if bit == 1 {
+            positions.push(count.wrapping_add(before(row)));
+        }
+        bits[i / 8] |= bit << (i % 8);
     }
 }
 

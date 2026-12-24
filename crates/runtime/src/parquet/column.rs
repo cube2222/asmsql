@@ -3,8 +3,8 @@
 use super::{
     content::{Content, MOST, PADDING},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
-    runs::{Levels, bits_at},
-    strings::{BatchMemory, LengthBuffers, Strings},
+    runs::{Levels, bits_at, find_present},
+    strings::{StringBuffers, Strings},
     thrift::Reader,
 };
 use crate::{ColumnType, kernels::decode, sink::BATCH};
@@ -33,6 +33,10 @@ pub struct Buffers {
     /// The values of a batch at their rows.
     expanded: Vec<u8>,
     valid: Vec<u8>,
+    /// If only some of the rows are read: where their values are, the values themselves, and which rows have one.
+    positions: Vec<u32>,
+    picked: Vec<u8>,
+    picked_valid: Vec<u8>,
 }
 
 pub struct ColumnReader<'a> {
@@ -50,6 +54,9 @@ pub struct ColumnReader<'a> {
     values: &'a mut [u8],
     expanded: &'a mut [u8],
     valid: &'a mut [u8],
+    positions: &'a mut Vec<u32>,
+    picked: &'a mut [u8],
+    picked_valid: &'a mut Vec<u8>,
 }
 
 /// Part of a buffer that starts at a cache line, so that no vector is in two of them.
@@ -75,15 +82,33 @@ struct OpenPage<'a> {
 
 impl<'a> ColumnReader<'a> {
     pub fn new(ty: ColumnType, physical: Physical, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
-        let Buffers { dictionary_page, dictionary, levels, page, joined, stored, values, expanded, valid } = buffers;
+        let Buffers { dictionary_page, dictionary, levels, page, joined, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
         let values = aligned(values, (BATCH + 8) * 8 + PADDING);
         let expanded = aligned(expanded, BATCH * 8 + PADDING);
         let valid = aligned(valid, BATCH / 8 + 8);
+        let picked = aligned(picked, (BATCH + 8) * 8 + PADDING);
 
         let mut pages = pages.into_iter().peekable();
         let page_with_dictionary = pages.next_if(|page| matches!(page.kind, PageKind::Dictionary));
         let dictionary = page_with_dictionary.map_or(Dictionary::Values(&[]), |page| Dictionary::Page(page, dictionary_page, dictionary));
-        ColumnReader { ty, physical, optional, pages, open: None, dictionary, levels, page, joined, stored, values, expanded, valid }
+        ColumnReader {
+            ty,
+            physical,
+            optional,
+            pages,
+            open: None,
+            dictionary,
+            levels,
+            page,
+            joined,
+            stored,
+            values,
+            expanded,
+            valid,
+            positions,
+            picked,
+            picked_valid,
+        }
     }
 
     fn dictionary(&mut self) -> &'a [u8] {
@@ -199,6 +224,80 @@ impl<'a> ColumnReader<'a> {
         }
         ColumnBatch { values: self.expanded.as_ptr(), valid: self.valid.as_ptr() }
     }
+
+    /// Moves on by `rows` rows like `read`, but the result only has some of them, by number and in order. Doesn't do
+    /// anything if all values have to be decoded anyway.
+    pub fn read_some(&mut self, rows: usize, wanted: &[u32]) -> Option<ColumnBatch> {
+        if self.open.as_ref().is_none_or(|page| page.rows == 0) {
+            self.open = Some(self.next_page());
+        }
+        if self.open.as_ref().is_some_and(|page| matches!(page.values.encoded, Encoded::Delta(_))) {
+            return None;
+        }
+        let width = self.ty.width();
+        let (mut done, mut found, mut present) = (0, 0, 0);
+        self.picked_valid.clear();
+        while done < rows {
+            let page = match &mut self.open {
+                Some(page) if page.rows > 0 => page,
+                _ => {
+                    let page = self.next_page();
+                    self.open.insert(page)
+                }
+            };
+            let n = page.rows.min(rows - done);
+            let are_present = n == rows && page.levels.as_mut().is_none_or(|levels| levels.skip_present(n));
+            let (count, positions) = if are_present {
+                (n, wanted)
+            } else {
+                if done == 0 {
+                    self.valid.fill(0);
+                    self.picked_valid.resize(wanted.len().div_ceil(64) * 8, 0);
+                }
+                let here = found..found + wanted[found..].partition_point(|row| (*row as usize) < done + n);
+                found = here.end;
+                let count = match &mut page.levels {
+                    Some(levels) => {
+                        let count = levels.read(self.valid, done, n);
+                        find_present(self.valid, done, wanted, here, self.positions, self.picked_valid);
+                        count
+                    }
+                    None => {
+                        self.positions.clear();
+                        self.positions.extend(wanted[here].iter().map(|row| row - done as u32));
+                        n
+                    }
+                };
+                // Kernels need something there.
+                let len = self.positions.len();
+                self.positions.extend([0; ROWS_PER_STEP]);
+                self.positions.truncate(len);
+                (count, &self.positions[..])
+            };
+            page.values.pick(count, positions, &mut self.picked[present * width..], self.values, self.stored);
+            page.rows -= n;
+            done += n;
+            present += positions.len();
+        }
+        if present == wanted.len() {
+            return Some(ColumnBatch { values: self.picked.as_ptr(), valid: std::ptr::null() });
+        }
+        if present > 0 {
+            let expand = decode(Decoder::Expand { ty: self.ty });
+            unsafe { expand(self.picked.as_ptr(), wanted.len().div_ceil(8), self.picked_valid.as_mut_ptr(), self.expanded.as_mut_ptr()) };
+        }
+        Some(ColumnBatch { values: self.expanded.as_ptr(), valid: self.picked_valid.as_ptr() })
+    }
+}
+
+/// Picks the values at some positions.
+///
+/// # Safety
+/// After the positions come some more, up to a multiple of 8, which have to be valid as well. Their values are also written.
+pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: *const u32, count: usize, to: *mut u8) {
+    if count > 0 {
+        unsafe { decode(Decoder::Gather { ty })(from, count.div_ceil(ROWS_PER_STEP), positions.cast_mut().cast(), to) };
+    }
 }
 
 /// Puts the bytes of values together that a page has in different places. The first buffer is only used here.
@@ -232,8 +331,8 @@ fn make_plain<'a>(content: &mut Content, encoding: Encoding, physical: Physical,
     stored.resize(len + PADDING, 0);
     let bytes = &stored[..len];
     let mut values = vec![Text::default(); Delta::new(&mut Reader::new(bytes)).count];
-    let mut memory = BatchMemory::default();
-    Strings::new(encoding, bytes).read(&mut values, &mut LengthBuffers::default(), &mut memory);
+    let mut buffers = StringBuffers::default();
+    Strings::new(encoding, bytes).read(&mut values, &mut buffers);
     plain.clear();
     for value in &values {
         if physical == Physical::Bytes {
@@ -276,6 +375,9 @@ pub struct Codes<'a> {
     run: Run,
 }
 
+/// If at most one in this many values is needed, the others aren't decoded.
+const FEW: usize = 4;
+
 /// The rest of a run.
 #[derive(Clone, Copy)]
 enum Run {
@@ -298,36 +400,54 @@ impl<'a> Codes<'a> {
         }
     }
 
-    /// Moves on by up to `count` values, as many as there are in this piece and as it takes no decoding. Returns how many
-    /// that was.
-    fn skip(&mut self, reader: &mut Reader, count: usize) -> usize {
+    /// Moves on by up to `count` values, as many as there are in this piece, and stops before the last group if not all of it
+    /// is included. Writes only the codes at some positions, which are in order and count from `start`. Returns how many
+    /// values and how many positions that was.
+    fn pick(&mut self, reader: &mut Reader, start: usize, count: usize, positions: &[u32], out: *mut u32) -> (usize, usize) {
         let last = reader.data.len().saturating_sub(MOST);
-        let mut done = 0;
-        while done < count {
+        let mask = (1u64 << self.width) - 1;
+        let (mut at, mut picked) = (start, 0);
+        let end = start + count;
+        // Calls the function for each position before `end`.
+        let mut pick = |end: usize, code: &dyn Fn(usize) -> u32| {
+            while let Some(position) = positions.get(picked).filter(|position| (**position as usize) < end) {
+                unsafe { out.add(picked).write_unaligned(code(*position as usize)) };
+                picked += 1;
+            }
+        };
+        while at < end {
             match &mut self.run {
                 Run::Repeated { count: 0, .. } | Run::Packed { count: 0 } => self.run = Run::read(reader, self.width),
-                Run::Repeated { count: left, .. } => {
-                    let n = (count - done).min(*left);
+                Run::Repeated { value, count: left } => {
+                    let n = (end - at).min(*left);
                     *left -= n;
-                    done += n;
+                    at += n;
+                    pick(at, &|_| *value as u32);
                 }
                 Run::Packed { count: left } => {
                     // The last group of the data can be cut short.
                     let whole = (reader.data.len() - reader.pos).checked_div(self.width).unwrap_or(usize::MAX);
-                    let groups = ((count - done) / 8).min(*left / 8).min(whole);
+                    let groups = ((end - at) / 8).min(*left / 8).min(whole);
                     if groups == 0 {
                         break;
                     }
+                    let (packed, first) = (reader.data[reader.pos..].as_ptr(), at);
                     reader.pos += groups * self.width;
                     *left -= groups * 8;
-                    done += groups * 8;
+                    at += groups * 8;
+                    pick(at, &|position| {
+                        let bit = (position - first) * self.width;
+                        // There's always something after the last group.
+                        let word = unsafe { packed.add(bit / 8).cast::<u64>().read_unaligned() };
+                        (word >> (bit % 8) & mask) as u32
+                    });
                 }
             }
             if reader.pos > last {
                 break;
             }
         }
-        done
+        (at - start, picked)
     }
 
     /// Writes up to `count` values, as many as there are in this piece, and returns how many it was. `out`
@@ -454,8 +574,58 @@ impl<'a> Values<'a> {
         Some(start)
     }
 
+    /// Picks some of the next `count` values, by position and in order, and moves on by all of them. After the positions come
+    /// 7 zeros, and `out` needs room for 7 more values. The last two are only buffers, and the first one needs room for a
+    /// batch.
+    pub fn pick(&mut self, count: usize, positions: &[u32], out: &mut [u8], values: &mut [u8], stored: &mut Vec<u8>) {
+        if let Encoded::Dictionary(_) = self.encoded
+            && positions.len() * FEW <= count
+        {
+            return self.pick_codes(count, positions, out, values, stored);
+        }
+        let from = self.in_place(count).unwrap_or_else(|| {
+            self.read(count, values, stored);
+            values.as_ptr()
+        });
+        assert!(out.len() >= positions.len().next_multiple_of(8) * self.ty.width());
+        unsafe { gather(self.ty, from, positions.as_ptr(), positions.len(), out.as_mut_ptr()) };
+    }
+
+    /// The same for codes, without unpacking the others.
+    fn pick_codes(&mut self, count: usize, positions: &[u32], out: &mut [u8], codes: &mut [u8], stored: &mut Vec<u8>) {
+        let width = self.ty.width();
+        let (mut done, mut found) = (0, 0);
+        while done < count {
+            // What was decoded already.
+            let mut n = (self.extra_end - self.extra_start) / width;
+            if let Encoded::Dictionary(encoded) = &mut self.encoded
+                && n == 0
+            {
+                let left = &positions[found..];
+                let (moved, picked) = self.content.read(|reader| encoded.pick(reader, done, count - done, left, codes.as_mut_ptr().cast()));
+                codes[picked * 4..][..32].fill(0);
+                let out = &mut out[found * width..];
+                match encoded.dictionary {
+                    Some(dictionary) => unsafe { gather(self.ty, dictionary.as_ptr(), codes.as_ptr().cast(), picked, out.as_mut_ptr()) },
+                    None => out[..picked * 4].copy_from_slice(&codes[..picked * 4]),
+                }
+                (done, found) = (done + moved, found + picked);
+                // A group that's cut short, in two pieces, or needed again for the next values.
+                n = 8;
+            }
+            n = n.min(count - done);
+            let mut values = [0; (8 + 7) * 8];
+            self.read(n, &mut values, stored);
+            while let Some(position) = positions.get(found).map(|position| *position as usize).filter(|position| *position < done + n) {
+                out[found * width..][..width].copy_from_slice(&values[(position - done) * width..][..width]);
+                found += 1;
+            }
+            done += n;
+        }
+    }
+
     /// Moves on by `count` values. The other two are only buffers, and the first one needs room for a batch.
-    fn skip(&mut self, mut count: usize, values: &mut [u8], stored: &mut Vec<u8>) {
+    pub fn skip(&mut self, mut count: usize, values: &mut [u8], stored: &mut Vec<u8>) {
         let width = self.ty.width();
         let extra = count.min((self.extra_end - self.extra_start) / width);
         self.extra_start += extra * width;
@@ -464,16 +634,7 @@ impl<'a> Values<'a> {
             Encoded::Plain => width,
             Encoded::Converted(Physical::Int64) => 8,
             Encoded::Converted(Physical::FixedBytes(size)) => size,
-            Encoded::Dictionary(ref mut codes) => {
-                while count >= 8 {
-                    let skipped = self.content.read(|reader| codes.skip(reader, count));
-                    count -= skipped;
-                    if skipped == 0 {
-                        break;
-                    }
-                }
-                return self.read(count, values, stored);
-            }
+            Encoded::Dictionary(_) => return self.pick_codes(count, &[], &mut [], values, stored),
             _ => return self.read(count, values, stored),
         };
         let mut left = count * size;

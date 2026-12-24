@@ -208,12 +208,21 @@ fn check_table(seed: u64) {
         let (start, most) = (random.below(table.rows() + 1), *random.pick(&[1, 100, 3000]));
         let end = start + random.below(most);
         let list: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-        let query = format!("{sql} WHERE id IN ({}) OR id BETWEEN {start} AND {end}", list.join(", "));
+        let query = format!("{sql} WHERE (id IN ({}) OR id BETWEEN {start} AND {end})", list.join(", "));
         ids.extend(start..=end);
         ids.sort();
         ids.dedup();
-        let expected: Vec<Row> = ids.into_iter().filter_map(|id| rows.get(id).cloned()).collect();
-        check(&query, engine.query(&query), &expected);
+        ids.retain(|id| *id < table.rows());
+        let expected = |ids: &[usize]| -> Vec<Row> { ids.iter().map(|id| rows[*id].clone()).collect() };
+        check(&query, engine.query(&query), &expected(&ids));
+        // The same strings are then needed in different rows, first by the filter.
+        for column in columns.iter().filter(|column| column.ty == Type::Text) {
+            let text = random.pick(&column.texts);
+            let query = format!("{query} AND {} <> '{text}'", column.name);
+            let differs = |id: &usize| column.values[*id].is_some_and(|number| column.texts[number as usize] != *text);
+            let left: Vec<usize> = ids.iter().copied().filter(differs).collect();
+            check(&query, engine.query(&query), &expected(&left));
+        }
     }
 
     let (limit, offset) = (seed as usize % 7 * 300, seed as usize % 3 * 100);

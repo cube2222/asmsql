@@ -16,7 +16,7 @@ pub struct Sample {
     bytes: Arc<Vec<u8>>,
     /// Whether that's all of it.
     pub is_whole: bool,
-    /// How many lines to look at.
+    /// How many rows to look at.
     pub lines: usize,
 }
 
@@ -99,16 +99,16 @@ impl Density {
     }
 }
 
-/// Reads about this many lines, from the first file if it has enough, or else from several. Keeps what it has read.
+/// Reads about this many rows, from the first file if it has enough, or else from several. Keeps what it has read.
 pub async fn read(files: &mut [LineFile], lines: usize) -> Result<Vec<Sample>> {
-    // A header doesn't count.
-    let lines = lines.saturating_add(1);
-    let mut samples = vec![read_file(&files[0], lines).await?];
-    if samples[0].breaks() < lines {
+    // There can also be a header.
+    let with_header = lines.saturating_add(1);
+    let mut samples = vec![read_file(&files[0], with_header).await?];
+    if samples[0].breaks() < with_header {
         let mut reading = JoinSet::new();
         for (i, file) in files.iter().enumerate().take(MOST_FILES).skip(1) {
             let file = LineFile { storage: file.storage.clone(), size: file.size };
-            reading.spawn(async move { read_file(&file, lines).await.map(|sample| (i, sample)) });
+            reading.spawn(async move { read_file(&file, with_header).await.map(|sample| (i, sample)) });
         }
         let mut others = reading.join_all().await.into_iter().collect::<Result<Vec<_>>>()?;
         others.sort_by_key(|(i, _)| *i);

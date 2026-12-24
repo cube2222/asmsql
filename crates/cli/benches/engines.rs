@@ -1,4 +1,4 @@
-//! Compares the engine with DuckDB and DataFusion, on different kinds of data:
+//! Compares the engine with DuckDB and DataFusion, on different kinds of data. For JSON and CSV, also with OctoSQL:
 //!
 //! ```sh
 //! cargo bench -p cli            # a few queries of different kinds, takes about 20 seconds
@@ -7,7 +7,8 @@
 //! ```
 //!
 //! It needs the data and tools described in `poc/README.md`, and makes its own synthetic files the
-//! first time. All times are wall-clock milliseconds: the best and the median run. Files are opened
+//! first time. The queries over JSON and CSV files are left out if `local/data/reviews/books.json` or
+//! `local/data/csv/lineitem.csv` is missing. All times are wall-clock milliseconds: the best and the median run. Files are opened
 //! again for every run.
 //!
 //! The machine gets slower when it's hot, so there's a pause before each measurement, and the first
@@ -29,7 +30,7 @@ const RUNS: usize = 9;
 const WARMUP: f64 = 0.1;
 
 /// The queries that run by default.
-const QUICK: [&str; 16] = [
+const QUICK: [&str; 18] = [
     "ints, plain, 2 aggregates",
     "ints, delta, 5 aggregates",
     "skewed, duckdb_v1",
@@ -46,6 +47,8 @@ const QUICK: [&str; 16] = [
     "rows, some rows",
     "expressions, arithmetic, memory",
     "expressions, tpch q6, duckdb",
+    "json, a field after a long text",
+    "csv, 6th of 16 columns",
 ];
 
 struct Query {
@@ -242,6 +245,7 @@ fn queries() -> Vec<Query> {
     expression_queries(&mut queries);
     float_queries(&mut queries);
     function_queries(&mut queries);
+    line_queries(&mut queries);
     queries
 }
 
@@ -293,6 +297,38 @@ fn function_queries(queries: &mut Vec<Query>) {
         ("q43", format!("SELECT {start}, count(*) FROM {{}} {} AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 GROUP BY {start} ORDER BY {start} LIMIT 10 OFFSET 1000", one(15900, 15901))),
     ] {
         add(&format!("clickbench {name}"), &sql, &hits);
+    }
+}
+
+/// Files with text, where it matters how much of each line a query needs. The JSON file has 9 fields per line, and the 5th one
+/// is a long text.
+fn line_queries(queries: &mut Vec<Query>) {
+    let all_fields = r#"max("reviewerID"), max(asin), max("reviewerName"), max(length("reviewText")), avg(overall), max(summary), sum("unixReviewTime"), max("reviewTime")"#;
+    let numbers = "sum(l_orderkey), sum(l_partkey), sum(l_suppkey), sum(l_linenumber), sum(l_quantity), sum(l_extendedprice), sum(l_discount), sum(l_tax)";
+    let texts = "max(l_returnflag), max(l_linestatus), max(l_shipdate), max(l_commitdate), max(l_receiptdate), max(l_shipinstruct), max(l_shipmode), max(l_comment)";
+    let json = [
+        ("count", "SELECT count(*) FROM {}"),
+        ("the first field", r#"SELECT max(length("reviewerID")) FROM {}"#),
+        ("a field after a long text", "SELECT avg(overall) FROM {}"),
+        ("a long text", r#"SELECT max(length("reviewText")) FROM {}"#),
+        ("8 of 9 fields", &format!("SELECT {all_fields} FROM {{}}")),
+        ("few rows left", r#"SELECT count(*), avg(overall) FROM {} WHERE "reviewerName" = 'James'"#),
+        ("group by text", "SELECT asin, count(*) AS n, avg(overall) FROM {} GROUP BY asin ORDER BY n DESC, asin LIMIT 10"),
+        ("first rows", r#"SELECT asin, "reviewText" FROM {} LIMIT 10"#),
+    ];
+    let csv = [
+        ("count", "SELECT count(*) FROM {}"),
+        ("1st of 16 columns", "SELECT sum(l_orderkey) FROM {}"),
+        ("6th of 16 columns", "SELECT sum(l_extendedprice) FROM {}"),
+        ("last column", "SELECT max(length(l_comment)) FROM {}"),
+        ("all 16 columns", &format!("SELECT {numbers}, {texts} FROM {{}}")),
+        ("tpch q6", "SELECT sum(l_extendedprice * l_discount) FROM {} WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01' AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24"),
+        ("group by", "SELECT l_returnflag, l_linestatus, sum(l_quantity), count(*) FROM {} GROUP BY l_returnflag, l_linestatus"),
+    ];
+    for (kind, file, all) in [("json", "reviews/books.json", &json[..]), ("csv", "csv/lineitem.csv", &csv)] {
+        let file = data().join(file);
+        let query = |(name, sql): &(&str, &str)| Query { name: format!("{kind}, {name}"), sql: sql.to_string(), source: Source::Files(file.clone()) };
+        queries.extend(all.iter().filter(|_| file.exists()).map(query));
     }
 }
 
@@ -604,6 +640,27 @@ fn time_datafusion(query: &Query, warmups: usize) -> Times {
     Times::new(milliseconds(&output, "Elapsed "))
 }
 
+/// Only for JSON and CSV files, and `None` if it can't run the query. That's the time of the whole process, because it doesn't
+/// print any. It never has a file in memory, so it doesn't need to warm up.
+fn time_octosql(query: &Query) -> Option<f64> {
+    let Source::Files(path) = &query.source else { return None };
+    if path.extension()? == "parquet" {
+        return None;
+    }
+    // It has a different name for this function, no quotes for names, and no dates.
+    let sql = query.sql.replace("length(", "len(").replace('"', "").replace("DATE ", "").replace("< 24", "< 24.0");
+    let sql = sql.replace("l_discount BETWEEN 0.05 AND 0.07", "l_discount >= 0.05 AND l_discount <= 0.07");
+    let run = || {
+        let mut command = Command::new(data().join("../tools/bin/octosql"));
+        // Tables are files in the current directory. Without this, it sends statistics about its use.
+        command.args([&sql.replace("{}", path.file_name()?.to_str()?), "-o", "csv"]).current_dir(path.parent()?).env("OCTOSQL_NO_TELEMETRY", "1");
+        let start = Instant::now();
+        let output = command.output().ok()?;
+        output.status.success().then(|| start.elapsed().as_secs_f64() * 1000.0)
+    };
+    (0..3).map(|_| run()).collect::<Option<Vec<f64>>>()?.into_iter().reduce(f64::min)
+}
+
 /// Also returns how many runs were for warming up.
 fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let table = match &query.source {
@@ -719,7 +776,7 @@ fn main() {
         memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));
     }
     println!("Best (median) of {RUNS} runs, in ms.\n");
-    println!("| Query | DuckDB | DataFusion | Ours | Faster than the better one | Kernels |\n|---|---|---|---|---|---|");
+    println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
     for query in &queries {
         let pause = || std::thread::sleep(Duration::from_millis(300));
         pause();
@@ -728,7 +785,9 @@ fn main() {
         let duckdb = time_duckdb(query, warmups);
         pause();
         let datafusion = time_datafusion(query, warmups);
-        let faster = duckdb.best.min(datafusion.best) / ours.best;
-        println!("| {} | {duckdb} | {datafusion} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
+        let octosql = time_octosql(query);
+        let faster = duckdb.best.min(datafusion.best).min(octosql.unwrap_or(f64::MAX)) / ours.best;
+        let octosql = octosql.map_or("-".into(), |best| format!("{best:.0}"));
+        println!("| {} | {duckdb} | {datafusion} | {octosql} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
     }
 }

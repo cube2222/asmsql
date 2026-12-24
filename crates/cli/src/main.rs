@@ -1,4 +1,4 @@
-//! Runs a query over Parquet files:
+//! Runs a query over files:
 //!
 //! ```sh
 //! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
@@ -11,10 +11,12 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "usage: sqlasm [--timing] [--query-memory <megabytes>] <query>
+const USAGE: &str = "usage: sqlasm [--timing] [--query-memory <megabytes>] [--sample <rows>] <query>
 
-Tables are paths of Parquet files, such as 'hits.parquet', 'hits_*.parquet' or
-'s3://bucket/hits/*.parquet'. For S3, it uses the same settings as AWS's own tools.
+Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
+it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
+('.json', '.jsonl', '.ndjson'), and values with commas or tabs in between ('.csv', '.tsv'). The first 1000 rows
+of these say which columns there are, and what their types are, unless there's another number.
 Groups, sorting and the result may take half of the machine's memory, unless there's another limit.";
 
 fn main() -> ExitCode {
@@ -23,11 +25,11 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
     let mut options = Options::default();
-    if let Some(at) = args.iter().position(|a| a == "--query-memory")
-        && let Some(Ok(megabytes)) = args.get(at + 1).map(|a| a.parse::<usize>())
-    {
+    if let Some(megabytes) = take_number(&mut args, "--query-memory") {
         options.query_memory = megabytes << 20;
-        args.drain(at..at + 2);
+    }
+    if let Some(rows) = take_number(&mut args, "--sample") {
+        options.lines.sample = rows;
     }
     let [sql] = &args[..] else {
         eprintln!("{USAGE}");
@@ -51,6 +53,14 @@ fn main() -> ExitCode {
     }
     // Nobody has to wait for closing connections and files, or for freeing memory.
     std::process::exit(0)
+}
+
+/// Removes an option and the number after it.
+fn take_number(args: &mut Vec<String>, name: &str) -> Option<usize> {
+    let at = args.iter().position(|a| a == name)?;
+    let number = args.get(at + 1)?.parse().ok()?;
+    args.drain(at..at + 2);
+    Some(number)
 }
 
 fn print(result: &QueryResult) -> io::Result<()> {

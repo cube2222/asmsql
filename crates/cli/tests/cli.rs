@@ -73,3 +73,33 @@ fn more_files_than_allowed_by_default() {
     std::fs::remove_dir_all(directory).unwrap();
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "count(*)\n450000000\n");
 }
+
+#[test]
+fn files_with_lines() {
+    let directory = std::env::temp_dir().join(format!("cli-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(directory.join(name), text).unwrap();
+    write("a.json", "{\"x\": 1, \"y\": \"é\"}\n{\"x\": 2}\n");
+    write("a2.json", "{\"x\": 3}");
+    write("b.jsonl", "{\"x\": 3}");
+    write("c.ndjson", "{\"x\": [1, 2]}");
+    write("a.csv", "x,y\n1,\"a,b\"\n2,\n");
+    write("b.tsv", "x\ty\n1\ta,b\n");
+    write("later.csv", "x\n1\n2\nx\n");
+    for (table, expected) in [
+        ("a.json", "x\ty\n1\té\n2\tNULL\n"),
+        ("a*.json", "x\ty\n1\té\n2\tNULL\n3\tNULL\n"),
+        ("b.jsonl", "x\n3\n"),
+        ("c.ndjson", "x\n[1, 2]\n"),
+        ("a.csv", "x\ty\n1\ta,b\n2\tNULL\n"),
+        ("b.tsv", "x\ty\n1\ta,b\n"),
+    ] {
+        let output = sqlasm(&[&format!("SELECT * FROM '{}' ORDER BY 1", directory.join(table).display())]);
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{table}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let later = format!("SELECT * FROM '{}'", directory.join("later.csv").display());
+    assert_eq!(String::from_utf8(sqlasm(&[&later]).stdout).unwrap(), "x\n1\n2\nx\n");
+    let message = String::from_utf8(sqlasm(&["--sample", "2", &later]).stderr).unwrap();
+    assert!(message.ends_with("later.csv, at byte 6: column `x` only has whole numbers in the first rows, but this is `x`\n"), "{message}");
+    std::fs::remove_dir_all(directory).unwrap();
+}

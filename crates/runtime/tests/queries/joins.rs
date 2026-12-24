@@ -479,11 +479,13 @@ fn billions_of_rows() {
     let columns = vec![("k".into(), column(1)), ("v".into(), column(2_000_000_000)), ("w".into(), MemoryColumn::int64(&vec![large; ROWS]))];
     engine.add("a", MemoryTable::new(columns));
     engine.add("b", MemoryTable::new(vec![("k".into(), column(1))]));
-    let count = (ROWS * ROWS) as i128;
-    let result = engine.query("SELECT count(*), sum(v) FROM a JOIN b USING (k)").unwrap();
-    assert_eq!(rows(&result), [[Some(count), Some(count * 2_000_000_000)]]);
-    let average = engine.query("SELECT avg(w) FROM a JOIN b USING (k)").unwrap();
-    assert_eq!(average.rows.iter().next().unwrap().next().unwrap(), Some(runtime::Value::Float64(large as f64)));
+    let count = (ROWS * ROWS) as i64;
+    let result = engine.query("SELECT count(*), sum(v), avg(w) FROM a JOIN b USING (k)").unwrap();
+    let row: Vec<_> = result.rows.iter().next().unwrap().map(|value| value.unwrap()).collect();
+    assert_eq!(row, [runtime::Value::Integer(count), runtime::Value::Integer(count * 2_000_000_000), runtime::Value::Float64(large as f64)]);
+    // In groups, there's only room for the sums of fewer rows.
+    let error = engine.query("SELECT k, avg(w) FROM a JOIN b USING (k) GROUP BY k").unwrap_err().to_string();
+    assert_eq!(error, "not supported: this query if there are more than 4294967295 rows after joining");
 }
 
 /// Whatever can fail is only calculated for rows that have a match everywhere.

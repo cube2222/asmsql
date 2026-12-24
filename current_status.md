@@ -528,7 +528,7 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - having agents search for the best kernels offline
 - specializing code for a file's statistics, beyond what `GROUP BY` does with them
 - the "ticket" design for shared `GROUP BY` tables
-- optional debug logs that print whenever a query adapts while it runs, such as when it changes the order of filters (Kuba's idea, 2026-12-24)
+- optional debug logs that print whenever a query adapts while it runs: the order of filters, filtering first, the strategy for `GROUP BY`, and second requests to S3. Not the variant of Snappy, which is chosen for every page (Kuba's idea, 2026-12-24)
 - finding every `NaN` in Parquet files, [and still skipping row groups](research/20261223-sql-semantics.md#floats-and-text)
 - jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261223-graviton-results.md#what-each-setting-does) (Kuba's idea, the only one here that we measured already)
 

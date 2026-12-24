@@ -1,14 +1,15 @@
 //! Generates the code of pipelines: `batch.rs` for loops that use SIMD, and `rows.rs` for those that
-//! go row by row. `pack.rs` has the steps of both that are for sorting.
+//! go row by row. `pack.rs` has the steps of both that are for sorting, and `texts.rs` those for texts in groups.
 
 mod batch;
 mod lanes;
 mod pack;
 mod rows;
+mod texts;
 
 pub use batch::constants;
 
-use crate::{Input, Pipeline, PipelineColumn, TEXT_SLACK};
+use crate::{Input, Pipeline, PipelineColumn, TEXT_SLACK, Text};
 use backend::{Builder, Function, Label, P, Val, Var, X};
 use std::mem::offset_of;
 
@@ -61,6 +62,17 @@ pub struct GroupState {
     pub bound: *const u64,
     /// Room for the two numbers of a string that a function looks at, and for what it reads after them.
     pub text: [u64; 2 + TEXT_SLACK / 8],
+    /// Texts in groups that have an address, but aren't copied yet. There must be room for all texts that the input
+    /// could add. In the end, these are the ones for which there was no room.
+    pub new_texts: *mut *mut Text,
+    pub new_text_count: u64,
+    /// The same for the first two of the fields of a [`Merge::Text`](crate::Merge::Text) that have changed. Nothing copies
+    /// these, and some can be there several times.
+    pub better_texts: *mut *mut Text,
+    pub better_text_count: u64,
+    /// Where the next copy goes, and where the last one has to end. After that, there must be room for 32 more bytes.
+    pub copies: *mut u8,
+    pub copies_end: *mut u8,
 }
 
 /// Generated code for a pipeline. Takes its input, the number of rows or slots in there, and what it
@@ -103,6 +115,7 @@ impl Pipeline {
         for l in &self.loops {
             match l.input {
                 Input::Batch => batch::generate(&mut f, self, l, nulls, few_pass, parameters, failures),
+                Input::NewTexts => texts::copy_all(&mut f, parameters.state),
                 _ => rows::generate(&mut f, self, l, nulls, parameters, failures),
             }
         }

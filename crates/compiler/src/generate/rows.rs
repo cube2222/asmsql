@@ -2,9 +2,9 @@
 //!
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
-use super::{Failures, GroupState, Parameters, address, advance, column_pointers, pack};
+use super::{Failures, GroupState, Parameters, address, advance, column_pointers, pack, texts};
 use crate::{
-    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, TextVars, Value, compare_with, hash,
+    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, TextVars, Value, compare_texts, compare_with, hash,
 };
 use backend::{BitRange, Builder, Cond, Label, Mask, P, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -76,6 +76,9 @@ struct Generator<'a> {
     partitions: Option<Partitions>,
     /// The number of the partition that's merged, and how far to shift a hash to compare it.
     partition: Option<(Var<X>, Var<X>)>,
+    /// The ends of the lists with texts that have to be copied, if the input is only there for a while.
+    new_texts: Option<Var<P>>,
+    better_texts: Option<Var<P>>,
     output: Option<Var<P>>,
     bound: Vec<Var<X>>,
     /// The cells of the result that a value goes to. Once it's certain that the row stays, they are stored
@@ -110,7 +113,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             columns.insert(number, Column { ty: column.ty, values, valid });
         }
     }
-    let table = uses(|s| matches!(s, Step::FindGroup { .. })).then(|| Table {
+    let table = uses(|s| matches!(s, Step::FindGroup { .. } | Step::OnlyGroup)).then(|| Table {
         slots: pointer(f, offset_of!(GroupState, slots)),
         end: pointer(f, offset_of!(GroupState, slots_end)),
         shift: number(f, offset_of!(GroupState, shift)),
@@ -126,6 +129,10 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let partition = uses(|s| matches!(s, Step::KeepPartition { .. }))
         .then(|| (number(f, offset_of!(GroupState, partition)), number(f, offset_of!(GroupState, partition_shift))));
     let output = uses(|s| matches!(s, Step::Output { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
+    let is_batch = matches!(body.input, Input::Buffer { .. });
+    let adds_texts = is_batch && !pipeline.layout.texts.is_empty() && uses(|s| matches!(s, Step::FindGroup { .. } | Step::Push { .. }));
+    let new_texts = adds_texts.then(|| pointer(f, offset_of!(GroupState, new_texts)));
+    let better_texts = (is_batch && uses(|s| matches!(s, Step::RaiseText { .. }))).then(|| pointer(f, offset_of!(GroupState, better_texts)));
 
     let bound_words = steps.iter().find_map(|s| if let Step::KeepBest { words } = s { Some(words.len()) } else { None });
     let bound = bound_words.map_or(vec![], |words| {
@@ -143,7 +150,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
 
     let mut numbers = None;
     let position = match body.input {
-        Input::Batch => unreachable!("batches have their own kind of loop"),
+        Input::Batch | Input::NewTexts => unreachable!("these have their own kinds of loops"),
         Input::Buffer { filtered } => {
             let hashes = uses(|s| matches!(s, Step::BufferedHash(_))).then(|| pointer(f, offset_of!(GroupState, hashes)));
             let zero = f.mov_x_imm(0);
@@ -191,8 +198,10 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             values.iter().enumerate().for_each(|(cell, value)| cells.entry(*value).or_default().push(cell));
         }
     }
-    let mut g =
-        Generator { f, steps, bounds, layout, state, columns, position, table, search, partitions, partition, output, bound, cells, values, next, failures };
+    let mut g = Generator {
+        f, steps, bounds, layout, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, bound, cells, values,
+        next, failures,
+    };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
     for (i, step) in steps.iter().enumerate() {
         g.step(i);
@@ -402,6 +411,15 @@ impl Generator<'_> {
                 let after = f.select_x(value, Cond::Above, before, value, before);
                 return store(f, group, field, after);
             }
+            Step::RaiseText { field, value, largest } => {
+                let value = value.each_ref().map(|value| get(value).number);
+                return self.raise_text(*field, value, *largest, &self.steps[number + 1..]);
+            }
+            Step::OnlyGroup => {
+                let table = self.table.as_ref().unwrap();
+                let group = f.get(table.slots);
+                return f.set(table.group, group);
+            }
             Step::Push { hash, fields } => {
                 let &Partitions { ends, shift, mask } = self.partitions.as_ref().unwrap();
                 let partition = f.lsr_x_by(get(hash).number, shift);
@@ -409,6 +427,11 @@ impl Generator<'_> {
                 let end = f.ldr_p_at(ends, partition);
                 for (value, field) in fields.iter().zip(&self.layout.fields) {
                     store(f, end, *field, get(value).number);
+                }
+                for (list, &at) in self.new_texts.iter().flat_map(|list| self.layout.texts.iter().map(move |at| (*list, at))) {
+                    let text = f.add_bytes(end, self.layout.fields[at].offset);
+                    let has_address = texts::has_address(f, get(&fields[at]).number);
+                    texts::write_down(f, list, text, has_address);
                 }
                 let end = f.add_bytes(end, self.layout.size);
                 return f.str_p_at(end, ends, partition);
@@ -442,7 +465,8 @@ impl Generator<'_> {
             | Step::SumLow { .. }
             | Step::SumHigh { .. }
             | Step::Extreme { .. }
-            | Step::Buffer { .. } => unreachable!("`{step}` is only for batches"),
+            | Step::CopyText
+            | Step::Buffer { .. } => unreachable!("`{step}` is for other loops"),
         };
         self.values.insert(*out, value);
     }
@@ -601,10 +625,14 @@ impl Generator<'_> {
             f.madd_p(slots, slot, size)
         };
         f.set(group, address);
-        let keys: Vec<Var<X>> = keys.into_iter().map(|key| f.variable(key)).collect();
+        let mut keys: Vec<Var<X>> = keys.into_iter().map(|key| f.variable(key)).collect();
         self.keep_values(later);
 
         let f = &mut *self.f;
+        let layout = self.layout;
+        // The second numbers of texts are compared after everything else.
+        let rests: Vec<usize> = layout.texts.iter().map(|at| at + 1).filter(|at| *at < layout.keys).collect();
+        let is_rest = |at: &usize| rests.contains(at);
         let compare = f.place_here();
         let collision = f.label();
         let fields = &self.layout.fields;
@@ -612,9 +640,14 @@ impl Generator<'_> {
         if !often_new {
             let (empty, found) = (f.label(), f.label());
             f.branch_zero(marker, empty);
-            for (key, field) in keys.iter().zip(fields) {
-                let other = load(f, group, *field);
-                f.branch_x(other, Cond::Ne, *key, collision);
+            for at in (0..keys.len()).filter(|at| !is_rest(at)) {
+                let other = load(f, group, fields[at]);
+                f.branch_x(other, Cond::Ne, keys[at], collision);
+            }
+            for &at in &rests {
+                let other = load(f, group, fields[at]);
+                let other = f.variable(other);
+                texts::branch_if_different(f, keys[at - 1], [other, keys[at]], collision);
             }
             f.place(found);
             self.search = Some(Search { collision, compare, empty: Some(Empty { keys, empty, found }) });
@@ -623,20 +656,34 @@ impl Generator<'_> {
 
         // An empty slot and one with the same key are handled the same way, by always storing the key.
         let mut different = None;
-        for (key, field) in keys.iter().zip(fields) {
-            let other = load(f, group, *field);
-            let bits = f.eor_x(other, *key);
+        for at in (0..keys.len()).filter(|at| !is_rest(at)) {
+            let other = load(f, group, fields[at]);
+            let bits = f.eor_x(other, keys[at]);
             different = Some(different.map_or(bits, |different| f.orr_x(different, bits)));
         }
         let zero = f.constant::<X>(0);
         let different = f.select_x(marker, Cond::Eq, zero, zero, different.expect("there is at least one key"));
+        let marker = if rests.is_empty() { marker } else { f.variable(marker).fixed() };
         f.branch_not_zero(different, collision);
+        for &at in &rests {
+            // The group's own copy has to stay there. If the group is new, the text is compared with itself.
+            let other = load(f, group, fields[at]);
+            let kept = f.select_x(marker, Cond::Eq, zero, keys[at].fixed(), other);
+            let kept = f.variable(kept);
+            texts::branch_if_different(f, keys[at - 1], [kept, keys[at]], collision);
+            keys[at] = kept;
+        }
         let is_new = f.compare_x(marker, Cond::Eq, zero);
         self.store_key(&keys, is_new);
         self.search = Some(Search { collision, compare, empty: None });
     }
 
-    /// For code that continues in another block, where only variables still exist.
+    /// The two numbers of a string.
+    fn text(&mut self, text: [Value; 2]) -> [Var<X>; 2] {
+        text.map(|value| self.f.variable(self.values[&value].number))
+    }
+
+    /// Makes sure that the values that later steps need are still there after new blocks have started. Only variables are.
     fn keep_values(&mut self, later: &[Step]) {
         self.values.retain(|value, _| later.iter().any(|step| step.uses().contains(value)));
         for scalar in self.values.values_mut() {
@@ -645,9 +692,38 @@ impl Generator<'_> {
         }
     }
 
-    /// The two numbers of a string.
-    fn text(&mut self, text: [Value; 2]) -> [Var<X>; 2] {
-        text.map(|value| self.f.variable(self.values[&value].number))
+    /// Replaces the text of the current group if this one is better, or if there's none yet.
+    fn raise_text(&mut self, field: usize, value: [Val<X>; 3], largest: bool, later: &[Step]) {
+        let [first, rest, room] = value.map(|value| self.f.variable(value));
+        self.keep_values(later);
+        let (f, group) = (&mut *self.f, self.table.as_ref().unwrap().group);
+        let fields: [Field; 3] = self.layout.fields[field..][..3].try_into().unwrap();
+        let (better, done) = (f.label(), f.label());
+        f.branch_zero(room, done);
+        let before = fields.map(|field| {
+            let number = load(f, group, field);
+            f.variable(number)
+        });
+        f.branch_zero(before[2], better);
+        let order = compare_texts(f, [first, rest], [before[0], before[1]]);
+        let expected = f.constant::<X>(if largest { 1 } else { -1i64 as u64 });
+        f.branch_x(order, Cond::Ne, expected, done);
+        f.place(better);
+        let room = match self.better_texts {
+            // It's copied to the group's own room later.
+            Some(list) => {
+                let (zero, one) = (f.constant::<X>(0), f.constant::<X>(1));
+                let has_address = texts::has_address(f, first.fixed());
+                let text = f.add_bytes(group, fields[0].offset);
+                texts::write_down(f, list, text, has_address);
+                f.select_x(before[2], Cond::Eq, zero, one, before[2].fixed())
+            }
+            None => room.fixed(),
+        };
+        for (number, field) in [first.fixed(), rest.fixed(), room].into_iter().zip(fields) {
+            store(f, group, field, number);
+        }
+        f.place(done);
     }
 
     /// Stores the key of the current group, and counts it if it's new.
@@ -659,6 +735,13 @@ impl Generator<'_> {
         }
         let more = f.add_x(used, is_new);
         f.set(used, more);
+        let Some(list) = self.new_texts else { return };
+        for &at in self.layout.texts.iter().filter(|at| **at < self.layout.keys) {
+            let text = f.add_bytes(group, self.layout.fields[at].offset);
+            let has_address = texts::has_address(f, keys[at].fixed());
+            let is_needed = f.and_x(is_new, has_address);
+            texts::write_down(f, list, text, is_needed);
+        }
     }
 
     fn rest_of_search(&mut self) {
@@ -682,6 +765,14 @@ impl Generator<'_> {
     fn finish(&mut self) {
         if let Some(table) = &self.table {
             self.f.str_x(table.used, self.state, offset_of!(GroupState, used));
+        }
+        for (list, field, count) in [
+            (self.new_texts, offset_of!(GroupState, new_texts), offset_of!(GroupState, new_text_count)),
+            (self.better_texts, offset_of!(GroupState, better_texts), offset_of!(GroupState, better_text_count)),
+        ] {
+            if let Some(end) = list {
+                texts::store_count(self.f, self.state, end, field, count);
+            }
         }
         if let Some(output) = self.output {
             self.f.str_p(output, self.state, offset_of!(GroupState, output));

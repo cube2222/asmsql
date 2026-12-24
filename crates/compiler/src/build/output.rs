@@ -2,7 +2,7 @@
 //! sorted.
 
 use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, states::{Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
-use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, Input, Layout, Order, Output, OutputColumn, Pipeline, Select, Step, Type, Value};
+use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, ExprKind, Input, Layout, Order, Output, OutputColumn, Pipeline, Select, Step, Type, Value};
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
@@ -95,7 +95,7 @@ fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn
     let (mut cells, mut columns) = (vec![], vec![]);
     for expr in ending.outputs {
         let (first, mut present) = (cells.len(), None);
-        for number in numbers(expr, bounds) {
+        for number in numbers(expr.simplified(bounds)) {
             let value = steps.expression(&number, column);
             let nullable = steps.bounds(value).nullable;
             present = nullable.then_some(value);
@@ -132,8 +132,9 @@ struct Groups<'a> {
     query: &'a Query<'a>,
     table: &'a Table<'a>,
     stored: &'a Stored,
-    keys: Vec<Value>,
-    aggregates: Vec<Option<Value>>,
+    /// If they are text, these are both of its numbers.
+    keys: Vec<[Value; 2]>,
+    aggregates: Vec<Option<[Value; 2]>>,
 }
 
 impl<'a> Groups<'a> {
@@ -142,10 +143,13 @@ impl<'a> Groups<'a> {
     }
 
     fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
-        steps.of_group(input, &mut |steps, input| self.column(steps, input.column_number()))
+        steps.of_group(input, &mut |steps, input| match &input.kind {
+            ExprKind::Rest(text) => self.column(steps, text.column_number())[1],
+            _ => self.column(steps, input.column_number())[0],
+        })
     }
 
-    fn column(&mut self, steps: &mut Steps, number: usize) -> Value {
+    fn column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
         let Some(number) = number.checked_sub(self.keys.len()) else { return self.keys[number] };
         let Groups { query, table, stored, .. } = *self;
         *self.aggregates[number].get_or_insert_with(|| aggregated(steps, query, table, stored, &query.aggregates[number]))
@@ -153,28 +157,55 @@ impl<'a> Groups<'a> {
 }
 
 /// The values of the query's keys. All of them, because they may have to fail.
-fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<Value> {
+fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<[Value; 2]> {
     let mut nulls = 0;
     let mut values = vec![];
-    for (number, key) in stored.keys.iter().enumerate() {
-        let bounds = table.bounds(key);
-        let field = |out| Step::Field { out, field: stored.tagged as usize + number };
-        values.push(if bounds.nullable {
-            nulls += 1;
+    for key in &stored.keys {
+        let bounds = table.bounds(&key.expr);
+        nulls += bounds.nullable as usize;
+        let mut read = |field: usize| {
+            let field = |out| Step::Field { out, field };
+            if !bounds.nullable {
+                return steps.add_bounded(bounds, field);
+            }
             let value = steps.add(field);
-            let tag = steps.add(|out| Step::Field { out, field: 0 });
+            let tag = steps.add(|out| Step::Field { out, field: stored.tag.expect("some keys can be null") });
             steps.add_bounded(bounds, |out| Step::Untag { out, value, tag, bit: nulls })
-        } else {
-            steps.add_bounded(bounds, field)
-        });
+        };
+        let first = read(key.field);
+        values.push([first, if key.expr.ty == Type::Text { read(key.field + 1) } else { first }]);
     }
-    let bounds = |number: usize| table.bounds(&stored.keys[number]);
-    let keys = stored.derived.iter().map(|key| steps.expression(&key.simplified(&bounds), &mut |steps, input| steps.of_group(input, &mut |_, input| values[input.column_number()]))).collect();
+    let bounds = |number: usize| table.bounds(&stored.keys[number].expr);
+    let mut key = |key: &Expr| {
+        let mut input = |_: &mut Steps, input: &Expr| match &input.kind {
+            ExprKind::Rest(text) => values[text.column_number()][1],
+            _ => values[input.column_number()][0],
+        };
+        let numbers = numbers(key.simplified(&bounds));
+        let first = steps.expression(&numbers[0], &mut input);
+        [first, numbers.get(1).map_or(first, |rest| steps.expression(rest, &mut input))]
+    };
+    let keys = stored.derived.iter().map(&mut key).collect();
     steps.change_input();
     keys
 }
 
-fn aggregated(steps: &mut Steps, query: &Query, table: &Table, stored: &Stored, aggregate: &Aggregate) -> Value {
+/// The value of an aggregate, or both of its numbers if it's text.
+fn aggregated(steps: &mut Steps, query: &Query, table: &Table, stored: &Stored, aggregate: &Aggregate) -> [Value; 2] {
+    if let Aggregate::Min(value) | Aggregate::Max(value) = aggregate
+        && value.ty == Type::Text
+    {
+        let state = State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) };
+        let [first, rest, room] = stored.read_all(steps, &state, Bounds::ANY).try_into().expect("they have three fields");
+        if !query.can_be_empty(value, table) {
+            return [first, rest];
+        }
+        return [first, rest].map(|value| steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value, count: room }));
+    }
+    [aggregated_number(steps, query, table, stored, aggregate); 2]
+}
+
+fn aggregated_number(steps: &mut Steps, query: &Query, table: &Table, stored: &Stored, aggregate: &Aggregate) -> Value {
     let count = |steps: &mut Steps, expr: &Expr| stored.read(steps, &State::count(expr, table), table.count_bounds());
     let null_if_none = |steps: &mut Steps, value, count| {
         let bounds = Bounds { nullable: true, ..steps.bounds(value) };

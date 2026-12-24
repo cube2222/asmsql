@@ -596,6 +596,9 @@ instructions! { cpu;
         "cmeq v{d}.16b, v{n}.16b, v{m}.16b" [0x6e208c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] == m[i] { 0xff } else { 0 }) }
     cmgt_16b(n: B16, m: B16) -> (d: B16)
         "cmgt v{d}.16b, v{n}.16b, v{m}.16b" [0x4e203400 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] as i8 > m[i] as i8 { 0xff } else { 0 }) }
+    /// For unsigned lanes.
+    cmhi_16b(n: B16, m: B16) -> (d: B16)
+        "cmhi v{d}.16b, v{n}.16b, v{m}.16b" [0x6e203400 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] > m[i] { 0xff } else { 0 }) }
     /// Whether the lanes have any set bits in common.
     cmtst_16b(n: B16, m: B16) -> (d: B16)
         "cmtst v{d}.16b, v{n}.16b, v{m}.16b" [0x4e208c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] & m[i] != 0 { 0xff } else { 0 }) }

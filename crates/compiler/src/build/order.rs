@@ -39,7 +39,7 @@ impl Packing {
         // Threads only look for the best rows once they have twice as many as needed.
         let keeps_best = ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
         let mut packing = Packing { keys, key_bits, others: vec![], words: 0, keeps_best };
-        for number in ending.outputs.iter().flat_map(|output| numbers(output, bounds)) {
+        for number in ending.outputs.iter().flat_map(|output| numbers(output.simplified(bounds))) {
             for input in number.inputs() {
                 if packing.pieces(input).is_none() {
                     packing.others.push((input.clone(), pieces(input.bounds(bounds), false, false, &mut bits)));
@@ -134,7 +134,7 @@ impl Packing {
 
     pub fn layout(&self) -> Layout {
         let fields = (0..self.words).map(|word| Field { offset: word * 8, ty: FieldType::Int64, merge: Merge::Same }).collect();
-        Layout { fields, keys: 0, marker: 0, size: self.words * 8 }
+        Layout { fields, keys: 0, texts: vec![], marker: 0, size: self.words * 8 }
     }
 }
 

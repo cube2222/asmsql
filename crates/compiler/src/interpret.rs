@@ -3,13 +3,13 @@
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
 use crate::{Bounds, Check, Code, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, Value, hash, plan::float_order};
-use std::collections::{BTreeMap, HashMap};
+use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
 /// What a pipeline runs over.
 #[derive(Clone, Copy)]
 pub enum Rows<'a> {
     /// Columns in the order of `Pipeline::columns`, and the number of rows. The second number of a value is only for
-    /// text.
+    /// text. If two texts in groups are the same, they have to be in the same place.
     Batch(&'a [&'a [Option<[i64; 2]>]], usize),
     /// The fields of each group, or of each row that was sorted.
     Groups(&'a [Vec<i64>]),
@@ -46,6 +46,8 @@ impl Pipeline {
                 (Input::Batch | Input::Buffer { filtered: false }, Rows::Batch(_, rows)) => rows,
                 (Input::Buffer { filtered: true }, _) => results.buffer.len(),
                 (Input::Groups | Input::Rows | Input::RowPointers, Rows::Groups(groups)) => groups.len(),
+                // Here, texts can stay where they are.
+                (Input::NewTexts, _) => 0,
                 _ => unreachable!("pipelines get the input that they are made for"),
             };
             for i in 0..rows {
@@ -201,6 +203,11 @@ impl Row<'_> {
                     }
                     continue;
                 }
+                Step::OnlyGroup => {
+                    results.table.entry(vec![]).or_insert_with(|| vec![0; self.layout.fields.len()]);
+                    self.group = Some(vec![]);
+                    continue;
+                }
                 Step::FindGroup { keys, .. } => {
                     let key: Vec<i64> = keys.iter().map(number).collect();
                     results.table.entry(key.clone()).or_insert_with(|| vec![0; self.layout.fields.len() - self.layout.keys]);
@@ -217,6 +224,22 @@ impl Row<'_> {
                     *field = (*field as u64).max(number(value) as u64) as i64;
                     continue;
                 }
+                Step::RaiseText { field, value, largest } => {
+                    let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
+                    // The only group of a query without keys has none.
+                    let start = group.len() + field - self.layout.fields.len();
+                    let [before, text] = [&mut group[start..][..3], &mut value.each_ref().map(number)[..]];
+                    let is_better = || {
+                        let [before, text] = [&before, &text].map(|fields| Text { first: fields[0] as u64, rest: fields[1] as u64 });
+                        let order = unsafe { text.bytes().cmp(before.bytes()) };
+                        order == if *largest { Ordering::Greater } else { Ordering::Less }
+                    };
+                    if text[2] != 0 && (before[2] == 0 || is_better()) {
+                        before.copy_from_slice(text);
+                    }
+                    continue;
+                }
+                Step::CopyText => unreachable!("there's nothing to copy"),
                 Step::Push { hash, fields } => {
                     let partition = number(hash) as u64 >> results.partition_shift & results.partition_mask;
                     results.partitions.entry(partition as usize).or_default().push(fields.iter().map(number).collect());

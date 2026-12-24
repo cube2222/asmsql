@@ -1,7 +1,7 @@
 //! What is kept for each group while going through its rows.
 
 use super::{Query, Table};
-use crate::{Aggregate, Arithmetic, Bounds, Error, Exact, Expr, ExprKind, Field, FieldType, Layout, Merge, Result};
+use crate::{Aggregate, Arithmetic, Bounds, Error, Exact, Expr, ExprKind, Field, FieldType, Layout, Merge, Result, Type};
 use std::ops::Range;
 
 /// Something that is kept for each group. Most of these are a single number.
@@ -15,6 +15,8 @@ pub enum State {
     Halves(Expr),
     /// The largest or smallest value, as its distance from [`Extreme::start`]. For floats, that's about their order.
     Extreme { value: Expr, largest: bool },
+    /// The largest or smallest text, see [`Merge::Text`].
+    ExtremeText { value: Expr, largest: bool },
 }
 
 /// A state, and where it is.
@@ -23,6 +25,13 @@ pub struct Kept {
     pub state: State,
     /// The fields with its numbers.
     pub fields: Range<usize>,
+}
+
+/// A key that is stored, and its field. Text also has the next one.
+pub struct Key {
+    /// For floats, it's their order, so that all zeros are the same, and all NaNs.
+    pub expr: Expr,
+    pub field: usize,
 }
 
 /// How to get the sum of an expression from another one: `sum(value) * factor + count * offset`. This way,
@@ -55,10 +64,11 @@ impl Extreme {
 /// What is kept for each group, and where it is in memory.
 pub struct Stored {
     pub layout: Layout,
-    /// The first field, unless it's not needed. It says which keys are null, and is never 0.
-    pub tagged: bool,
-    /// The keys that are stored. For floats, it's their order, so that all zeros are the same, and all NaNs.
-    pub keys: Vec<Expr>,
+    /// The field with the hash of the whole key, if there's text in it.
+    pub hash: Option<usize>,
+    /// The field that says which keys are null, and is never 0, unless it's not needed.
+    pub tag: Option<usize>,
+    pub keys: Vec<Key>,
     /// How to calculate each key of the query from the stored ones, which are the columns here.
     pub derived: Vec<Expr>,
     /// What's in the fields after the keys.
@@ -77,8 +87,8 @@ impl Stored {
         let mut types = vec![(FieldType::Int64, Merge::Same)];
         let states = keep(states, table, &mut types);
         let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
-        let size = fields.len() * 8;
-        Stored { layout: Layout { fields, keys: 1, marker: 0, size }, tagged: true, keys: vec![], derived: vec![], states }
+        let (size, texts) = (fields.len() * 8, texts(&[], &states));
+        Stored { layout: Layout { fields, keys: 1, texts, marker: 0, size }, hash: None, tag: Some(0), keys: vec![], derived: vec![], states }
     }
 
     /// For queries with keys. Uses as little memory as the table's statistics allow.
@@ -94,18 +104,29 @@ impl Stored {
         if nullable > 31 {
             return Err(Error::Unsupported("grouping by more than 31 columns that can be null".into()));
         }
-        let tagged = nullable > 0 || !states.contains(&State::Rows);
         let mut types = vec![];
-        types.extend(tagged.then_some((FieldType::Unsigned32, Merge::Same)));
-        types.extend(keys.iter().map(|key| (FieldType::from(table.stored(key)), Merge::Same)));
+        let mut add = |is_needed: bool| is_needed.then(|| {
+            types.push((FieldType::Unsigned32, Merge::Same));
+            types.len() - 1
+        });
+        let hash = add(keys.iter().any(|key| key.ty == Type::Text));
+        let tag = add(nullable > 0 || !states.contains(&State::Rows));
+        let mut add = |expr: Expr| {
+            let field = types.len();
+            let ty = if expr.ty == Type::Text { &[FieldType::Int64; 2][..] } else { &[FieldType::from(table.stored(&expr))] };
+            types.extend(ty.iter().map(|ty| (*ty, Merge::Same)));
+            Key { expr, field }
+        };
+        let keys: Vec<Key> = keys.into_iter().map(&mut add).collect();
         let first = types.len();
         let states = keep(states, table, &mut types);
-        let marker = if tagged { 0 } else { states.iter().find(|kept| kept.state == State::Rows).unwrap().fields.start };
+        let marker = tag.unwrap_or_else(|| states.iter().find(|kept| kept.state == State::Rows).unwrap().fields.start);
         if types.len() > MAX_FIELDS {
             return Err(Error::Unsupported(format!("groups with more than {MAX_FIELDS} numbers")));
         }
         let (fields, size) = place(types);
-        Ok(Stored { layout: Layout { fields, keys: first, marker, size }, tagged, keys, derived, states })
+        let texts = texts(&keys, &states);
+        Ok(Stored { layout: Layout { fields, keys: first, texts, marker, size }, hash, tag, keys, derived, states })
     }
 
     /// The fields with a state, if it's kept.
@@ -122,6 +143,13 @@ fn keep(states: Vec<State>, table: &Table, types: &mut Vec<(FieldType, Merge)>) 
         Kept { state, fields: start..types.len() }
     };
     states.into_iter().map(add).collect()
+}
+
+/// Where the first field of each text is.
+fn texts(keys: &[Key], states: &[Kept]) -> Vec<usize> {
+    let keys = keys.iter().filter(|key| key.expr.ty == Type::Text).map(|key| key.field);
+    let states = states.iter().filter(|kept| matches!(kept.state, State::ExtremeText { .. })).map(|kept| kept.fields.start);
+    keys.chain(states).collect()
 }
 
 /// Whether 32 bits are enough to count them.
@@ -160,12 +188,13 @@ fn derive(keys: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
     (left, derived)
 }
 
-/// The expression with other ones as its input, if it doesn't need anything else.
+/// The expression with other ones as its input, if it doesn't need anything else. Functions of text are only calculated
+/// while reading a column.
 fn from(expr: &Expr, others: &[Expr]) -> Option<Expr> {
     if let Some(number) = others.iter().position(|other| other == expr) {
         return Some(Expr::column(number, expr.ty));
     }
-    if let ExprKind::Column(_) = expr.kind {
+    if let ExprKind::Column(_) | ExprKind::OfText { .. } = expr.kind {
         return None;
     }
     let parts: Option<Vec<Expr>> = expr.parts().into_iter().map(|part| from(part, others)).collect();
@@ -185,6 +214,7 @@ impl State {
                 let is_small = Extreme::new(table.bounds(value), *largest).distance <= u32::MAX as u64;
                 vec![(unsigned(is_small), Merge::Max)]
             }
+            State::ExtremeText { largest, .. } => [Merge::Text { largest: *largest }, Merge::Rest, Merge::Rest].map(|merge| (FieldType::Int64, merge)).to_vec(),
         }
     }
 
@@ -228,6 +258,9 @@ fn aggregate_states(query: &Query, table: &Table, aggregate: &Aggregate) -> Vec<
             states.extend(needs_count.then(|| State::count(expr, table)));
             states.extend(sum.state(table));
             states
+        }
+        Aggregate::Min(value) | Aggregate::Max(value) if value.ty == Type::Text => {
+            vec![State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) }]
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {
             let (value, largest) = (&value.clone().ordered(), matches!(aggregate, Aggregate::Max(_)));

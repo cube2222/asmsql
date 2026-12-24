@@ -218,9 +218,9 @@ impl Engine {
                 rows::finish(&shared, workers, &self.options, cancel)
             }
             Kind::Totals(totals) => {
-                let kernels: Vec<_> = totals.aggregates.iter().map(TableKernel::new).collect();
-                let filters = Filters::new(pipelines, &totals.aggregates, filtering);
-                let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernels, Batch::new(&filters, &pipelines.columns))))?;
+                let kernels = totals::Kernels::new(totals);
+                let filters = Filters::new(pipelines, totals.aggregates.iter().chain(&totals.texts), filtering);
+                let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernels, &memory, Batch::new(&filters, &pipelines.columns))))?;
                 totals::finish(totals, workers)
             }
             Kind::Groups(grouping) => {

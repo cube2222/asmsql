@@ -233,12 +233,13 @@ impl TextVars {
     }
 }
 
-fn length(f: &mut Builder, first: Var<X>) -> Val<X> {
+/// In bytes, from the first number of a text.
+pub fn length(f: &mut Builder, first: Var<X>) -> Val<X> {
     f.and_x_imm(first, Mask(BitRange { start: 0, len: 32 }))
 }
 
-/// The address of a string that has one.
-fn address(f: &mut Builder, rest: Var<X>) -> Val<P> {
+/// The address of a string that has one, from its second number.
+pub fn address(f: &mut Builder, rest: Var<X>) -> Val<P> {
     let zero = f.constant::<P>(0);
     f.add_p(zero, rest)
 }

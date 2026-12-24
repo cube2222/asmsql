@@ -90,9 +90,6 @@ impl Clauses {
         let mut grouped = vec![];
         for key in keys(&self.select)? {
             let key = expression(self.grouped_by(key, &table)?, &mut table)?;
-            if key.ty == Type::Text {
-                return unsupported(format!("grouping by {}", key.ty));
-            }
             if !grouped.contains(&key) {
                 grouped.push(key);
             }

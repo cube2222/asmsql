@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
 use super::{Ending, Query, Table, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Input, Layout, Step, Totals};
+use crate::{Input, Layout, OverTable, Step, Totals};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -11,7 +11,8 @@ const PER_LOOP: usize = 16;
 pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let stored = Stored::total(query, table);
     let (mut loops, mut room): (Vec<Vec<&Kept>>, usize) = (vec![], 0);
-    for kept in &stored.states {
+    let (texts, numbers): (Vec<&Kept>, Vec<&Kept>) = stored.states.iter().partition(|kept| matches!(kept.state, State::ExtremeText { .. }));
+    for kept in numbers {
         if room < kept.fields.len() {
             loops.push(vec![]);
             room = PER_LOOP;
@@ -20,10 +21,33 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
         loops.last_mut().unwrap().push(kept);
     }
     let aggregates = loops.iter().map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
+    let texts = (!texts.is_empty()).then(|| extreme_texts(table, &stored.layout, &texts));
     let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);
     let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
     let (rows, output) = output::of_groups(query, ending, table, &stored);
-    Totals { aggregates, passed, halves, rows, output }
+    Totals { aggregates, texts, passed, halves, rows, output }
+}
+
+/// Goes row by row, because text can't be compared in several rows at once.
+fn extreme_texts(table: &mut Table, layout: &Layout, states: &[&Kept]) -> OverTable {
+    table.over_table(layout, |table| {
+        let (mut loops, filtered) = (vec![], table.is_filtered());
+        if filtered {
+            let mut steps = Steps::default();
+            table.filter(&mut steps);
+            steps.push(Step::Buffer { hash: None });
+            loops.push(steps.build(Input::Batch));
+        }
+        let mut steps = Steps::default();
+        steps.push(Step::OnlyGroup);
+        for Kept { state, fields } in states {
+            let State::ExtremeText { value, largest } = state else { unreachable!("the others are numbers") };
+            let value = table.text_and_present(&mut steps, value);
+            steps.push(Step::RaiseText { field: fields.start, value, largest: *largest });
+        }
+        loops.push(steps.build(Input::Buffer { filtered }));
+        loops
+    })
 }
 
 /// The loop that calculates some of the states.
@@ -57,6 +81,7 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 let start = Extreme::new(table.bounds(expr), *largest).start;
                 steps.push(Step::Extreme { value, slot, start, largest: *largest });
             }
+            State::ExtremeText { .. } => unreachable!("text has a loop of its own"),
         }
     }
     steps.build(Input::Batch)

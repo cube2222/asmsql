@@ -48,6 +48,12 @@ impl Pipelines {
             input => (None, last_filter, input),
         };
         let Plan::Scan { schema } = input else { unreachable!("the front end starts with a table") };
+        if let Some(query) = &query {
+            let exprs = query.having.into_iter().chain(ending.sort.iter().map(|key| &key.expr)).chain(outputs);
+            if exprs.flat_map(|expr| expr.inputs()).any(|input| matches!(input.kind, ExprKind::OfText { .. })) {
+                return Err(Error::Unsupported("comparing text after grouping".into()));
+            }
+        }
 
         let mut table = Table::new(schema, filter);
         let kind = match query {
@@ -105,10 +111,9 @@ fn columns<'a>(exprs: impl IntoIterator<Item = &'a Expr>, bounds: &dyn Fn(usize)
     exprs.into_iter().flat_map(|expr| expr.simplified(bounds).column_numbers()).collect()
 }
 
-/// The numbers of a value in the result.
-fn numbers(output: &Expr, bounds: &dyn Fn(usize) -> Bounds) -> Vec<Expr> {
-    let first = output.simplified(bounds);
-    if output.ty == Type::Text { vec![first.clone(), first.rest()] } else { vec![first] }
+/// The number that stands for a value, or both of them if it's text.
+fn numbers(value: Expr) -> Vec<Expr> {
+    if value.ty == Type::Text { vec![value.clone(), value.rest()] } else { vec![value] }
 }
 
 impl Query<'_> {

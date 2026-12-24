@@ -9,6 +9,9 @@
 //!    partition has too many groups for the cache, it's split into smaller ones first.
 //!
 //! Generated code does all of the work on rows and groups. This makes sure that it has the memory.
+//!
+//! Groups have the addresses of their strings. When a thread adds a group, it copies its strings to memory that stays
+//! until the result is there. After that, only the addresses move around.
 
 use crate::{
     Error, Options, Result,
@@ -18,6 +21,7 @@ use crate::{
     rows::{Results, Writer, collect},
     schedule::{Cancel, Stop, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
+    text::GroupTexts,
 };
 use compiler::{FieldType, GroupState, Grouping, Layout};
 use std::{ops::Range, ptr::null_mut};
@@ -379,6 +383,7 @@ pub struct Worker<'a> {
     /// For passing rows from one loop to the next.
     hashes: Vec<u32>,
     numbers: Vec<u32>,
+    texts: GroupTexts<'a>,
 }
 
 impl<'a> Worker<'a> {
@@ -386,7 +391,8 @@ impl<'a> Worker<'a> {
         let table = shared.table(START_SLOTS)?;
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let buffer = || vec![0; BATCH + 8];
-        Ok(Worker { shared, batch, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, hashes: buffer(), numbers: buffer() })
+        let texts = GroupTexts::new(shared.layout(), shared.memory);
+        Ok(Worker { shared, batch, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, hashes: buffer(), numbers: buffer(), texts })
     }
 
     /// Makes room in the table, or decides not to use it for a while.
@@ -432,7 +438,11 @@ impl Sink for Worker<'_> {
             (kernel, table.state(Part::ALL))
         };
         (state.hashes, state.rows) = (self.hashes.as_mut_ptr(), self.numbers.as_mut_ptr());
-        unsafe { self.batch.run(columns, kernel, &raw mut state)? };
+        self.texts.start(&mut state);
+        unsafe {
+            self.batch.run(columns, kernel, &raw mut state)?;
+            self.texts.finish(&state)?;
+        }
         self.batch.end(state.buffered as usize);
         if direct {
             self.direct = self.direct.saturating_sub(state.buffered as usize);
@@ -574,8 +584,11 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
     let mut tables = vec![];
     let mut chunks: Vec<Vec<Chunk>> = (0..1 << PARTITION_BITS).map(|_| vec![]).collect();
     let mut partitioned = false;
+    // They have to stay until the end.
+    let mut texts = vec![];
     for worker in workers {
         tables.push(worker.table);
+        texts.push(worker.texts);
         if let Some(mut partitions) = worker.partitions {
             partitioned = true;
             chunks.iter_mut().zip(partitions.finish()).for_each(|(all, part)| all.append(part));

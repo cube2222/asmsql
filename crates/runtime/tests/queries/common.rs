@@ -214,7 +214,7 @@ impl TestColumn {
     fn aggregate(&self, random: &mut Random) -> (String, Type) {
         let name = &self.name;
         match random.below(10) {
-            0 | 1 if self.ty != Type::Text => (format!("{}({name})", random.pick(&["min", "max"])), self.ty),
+            0 | 1 => (format!("{}({name})", random.pick(&["min", "max"])), self.ty),
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
             2 => (format!("count({name})"), Type::Int64),
             _ if self.ty == Type::Date => (format!("max({name})"), self.ty),
@@ -259,17 +259,14 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
 pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
     let mut random = Random(seed);
     let mut queries = vec![];
-    let can_group = |c: &&TestColumn| c.ty != Type::Text;
-    let keys: Vec<&TestColumn> = columns.iter().filter(can_group).collect();
-    for first in &keys {
+    for first in columns {
         for _ in 0..per_column {
-            let columns = &keys;
             let mut keys = vec![(&first.name[..], first.ty)];
             keys.extend((0..random.below(4) / 2).map(|_| random.pick(columns)).map(|column| (&column.name[..], column.ty)));
             // `HAVING` hides groups, but they still fail if their sum doesn't fit. That has its own test.
             let having = random.below(3) == 0;
             let fits = |c: &&TestColumn| !having || c.ty.stored() == ColumnType::Int32 || !(c.name.starts_with("random") || c.name.starts_with("extreme"));
-            let values: Vec<&TestColumn> = columns.iter().copied().filter(fits).collect();
+            let values: Vec<&TestColumn> = columns.iter().filter(fits).collect();
             let mut aggregates = vec![];
             for _ in 0..if values.is_empty() { 0 } else { random.below(4) } {
                 aggregates.push(random.pick(&values).aggregate(&mut random));
@@ -285,7 +282,8 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
             let mut sql = format!("SELECT {} FROM {table}", outputs.join(", "));
             if random.below(2) == 0 {
                 let column = random.pick(columns);
-                sql += &format!(" WHERE {} {} {}", column.name, random.pick(&["<>", "<", ">="]), column.sample(&mut random));
+                let op = random.pick(if column.ty == Type::Text { &["<>"][..] } else { &["<>", "<", ">="] });
+                sql += &format!(" WHERE {} {op} {}", column.name, column.sample(&mut random));
             }
             sql += &format!(" GROUP BY {}", keys.iter().map(|k| k.0).collect::<Vec<_>>().join(", "));
             if having {
@@ -293,6 +291,8 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
                     let (what, ty) = random.pick(&aggregates);
                     (&what[..], *ty)
                 };
+                // Groups can't be compared by text yet.
+                let (what, ty) = if ty == Type::Text { ("count(*)", Type::Int64) } else { (what, ty) };
                 let small = random.below(20) as i64;
                 let constant = if ty.is_float() { small.to_string() } else { constant(small, ty) };
                 sql += &format!(" HAVING {what} {} {constant}", random.pick(&["=", "<>", "<", "<=", ">", ">="]));

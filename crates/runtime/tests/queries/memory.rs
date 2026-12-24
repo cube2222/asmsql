@@ -260,6 +260,48 @@ fn groups_need_memory() {
     assert_eq!(run(12, "SELECT count(*) FROM t WHERE k < 1000 GROUP BY k").unwrap().rows.len(), 1000);
 }
 
+/// The strings of groups count as well, but not those of all rows.
+#[test]
+fn texts_of_groups_need_memory() {
+    const ROWS: usize = 200_000;
+    let text = |i: usize| Some(format!("{i:0100}"));
+    let columns = || {
+        vec![
+            ("all", MemoryColumn::text(&(0..ROWS).map(text).collect::<Vec<_>>())),
+            ("few", MemoryColumn::text(&(0..ROWS).map(|i| text(i % 100)).collect::<Vec<_>>())),
+            ("k", MemoryColumn::int64(&(0..ROWS as i64).map(|i| i % 100).collect::<Vec<_>>())),
+        ]
+    };
+    let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, ..Default::default() }, sql);
+    let sql = "SELECT \"all\", count(*) FROM t GROUP BY \"all\" HAVING count(*) > 1";
+    assert_eq!(run(1000, sql).unwrap().rows.len(), 0);
+    assert_eq!(run(20, sql).unwrap_err().to_string(), "the query needs more than the limit of 20 MB of memory");
+    for sql in [
+        "SELECT few, count(*) FROM t GROUP BY few",
+        // Every row has the best text of its group so far.
+        "SELECT k, max(\"all\") FROM t GROUP BY k",
+        "SELECT few, max(\"all\"), min(\"all\") FROM t GROUP BY few",
+    ] {
+        assert_eq!(run(10, sql).unwrap().rows.len(), 100, "{sql}");
+    }
+    assert_eq!(run(1, "SELECT max(\"all\"), min(\"all\") FROM t").unwrap().rows.len(), 1);
+}
+
+#[test]
+fn unsupported_with_texts() {
+    let columns = || vec![("s", MemoryColumn::text(&[Some("a"), None])), ("k", MemoryColumn::int64(&[1, 2]))];
+    for sql in [
+        "SELECT s, count(*) FROM t GROUP BY s ORDER BY count(*)",
+        "SELECT k FROM t GROUP BY k ORDER BY min(s)",
+        "SELECT count(*) FROM t GROUP BY s HAVING s = 'a'",
+        "SELECT max(s) = 'a' FROM t",
+        "SELECT sum(s) FROM t",
+    ] {
+        let error = query(columns(), Options::default(), sql).unwrap_err();
+        assert!(matches!(error, Error::Compiler(compiler::Error::Unsupported(_))), "{sql}: {error}");
+    }
+}
+
 /// Rows count towards the same limit as groups, while they are sorted and as a result. With a limit, there are
 /// never many of them.
 #[test]

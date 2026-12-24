@@ -98,6 +98,8 @@ pub struct Select {
 pub struct Totals {
     /// Each one calculates some of the fields.
     pub aggregates: Vec<OverTable>,
+    /// Finds the largest and smallest texts, if there are any. It gets the state as the only slot of a table.
+    pub texts: Option<OverTable>,
     /// The field that counts how many rows pass the filter, if there is one.
     pub passed: Option<usize>,
     /// The fields with the low and the high halves of a sum. In the end, whatever doesn't fit in 32 bits
@@ -231,9 +233,13 @@ pub struct PipelineColumn {
 /// How a group is laid out in memory, in hash tables as well as in partitions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
-    /// First the ones that make up the key.
+    /// First the ones that make up the key. If there's text in it, the very first one is the hash of the whole key, so
+    /// that others don't have to be compared, and nobody has to calculate it again.
     pub fields: Vec<Field>,
     pub keys: usize,
+    /// The first field of each text, both in the key and in what's kept. The second one comes right after it, also in
+    /// memory.
+    pub texts: Vec<usize>,
     /// A field that is never 0. So a slot of only zeros is empty.
     pub marker: usize,
     /// In bytes, a multiple of the largest field.
@@ -256,6 +262,12 @@ pub enum Merge {
     Add,
     /// Takes the larger one, as unsigned numbers.
     Max,
+    /// The first of three fields, which stay together: the two numbers of a text, of which the largest or smallest one is
+    /// kept, and its room. That's 0 if there's no text yet, and otherwise 1, or the address of memory that belongs to
+    /// this group, for copies of its text.
+    Text { largest: bool },
+    /// The other two.
+    Rest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +317,8 @@ pub enum Input {
     Rows,
     /// The same, but the input has pairs of a number and a pointer to the row.
     RowPointers,
+    /// The texts of groups that earlier loops have written down, because they still point into the batch.
+    NewTexts,
 }
 
 impl Pipelines {
@@ -455,6 +469,12 @@ pub enum Step {
     Add { field: usize, value: Value },
     /// Makes such a field at least this large, as unsigned numbers.
     Raise { field: usize, value: Value },
+    /// The same for the three fields of a [`Merge::Text`].
+    RaiseText { field: usize, value: [Value; 3], largest: bool },
+    /// Without keys, there's only one group, in the first slot.
+    OnlyGroup,
+    /// Copies a text to where it can stay, if there's room.
+    CopyText,
     /// Appends a group with these fields to a partition.
     Push { hash: Value, fields: Vec<Value> },
     /// The value that was packed into a row, given all words of the row.
@@ -503,6 +523,7 @@ impl Step {
             Step::CountRows { .. } | Step::CountValues { .. } | Step::Extreme { .. } | Step::FindGroup { .. } => false,
             // Their totals are only put together at the end, in `Whole`.
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
+            Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
             Step::OfText { .. } | Step::CompareTexts { .. } => false,
         }
@@ -546,6 +567,7 @@ impl Step {
     pub fn uses(&self) -> Vec<Value> {
         match self {
             Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Field { .. } => vec![],
+            Step::OnlyGroup | Step::CopyText => vec![],
             Step::Arithmetic { left, right, check, .. } => [*left, *right].into_iter().chain(check.and_then(|c| c.when)).collect(),
             Step::Limit { value, check, .. } => [*value].into_iter().chain(check.when).collect(),
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
@@ -557,6 +579,7 @@ impl Step {
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } => vec![*value],
+            Step::RaiseText { value, .. } => value.to_vec(),
             Step::Buffer { hash } => hash.iter().copied().collect(),
             Step::KeepPartition { hash } => vec![*hash],
             Step::Pack { of, .. } => of.iter().map(|(value, _)| *value).collect(),
@@ -580,7 +603,10 @@ impl fmt::Display for Pipelines {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let (over_table, others, output): (Vec<_>, Vec<_>, _) = match &self.kind {
             Kind::Rows(select) => (vec![("rows", &select.rows)], vec![], &select.output),
-            Kind::Totals(t) => (t.aggregates.iter().map(|a| ("aggregate", a)).collect(), vec![("rows", &t.rows)], &t.output),
+            Kind::Totals(t) => {
+                let texts = t.texts.iter().map(|a| ("aggregate text", a));
+                (t.aggregates.iter().map(|a| ("aggregate", a)).chain(texts).collect(), vec![("rows", &t.rows)], &t.output)
+            }
             Kind::Groups(g) => (
                 vec![("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition rows", &g.partition_rows)],
                 vec![("partition groups", &g.partition_groups), ("merge", &g.merge), ("rows", &g.rows)],
@@ -608,6 +634,7 @@ impl fmt::Display for Pipeline {
                 Input::Buffer { filtered: false } => writeln!(f, "loop over rows")?,
                 Input::Groups => writeln!(f, "loop over groups")?,
                 Input::Rows | Input::RowPointers => writeln!(f, "loop over sorted rows")?,
+                Input::NewTexts => writeln!(f, "loop over new texts")?,
             }
             l.steps.iter().try_for_each(|step| writeln!(f, "  {step}"))?;
         }
@@ -688,6 +715,11 @@ impl fmt::Display for Step {
             }
             Step::Add { field, value } => write!(f, "group.{field} += {value}"),
             Step::Raise { field, value } => write!(f, "group.{field} = max(group.{field}, {value})"),
+            Step::RaiseText { field, value, largest } => {
+                write!(f, "group.{field} = {}(group.{field}, {}) as text", if *largest { "max" } else { "min" }, list(value))
+            }
+            Step::OnlyGroup => write!(f, "take the only group"),
+            Step::CopyText => write!(f, "copy text"),
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),
             Step::Output { cells } => write!(f, "output {}", list(cells)),
             Step::OfText { out, function, text } => write!(f, "{out} = {function:?} of {}", list(text)),

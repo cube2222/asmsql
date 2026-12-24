@@ -1,7 +1,7 @@
 //! Pipelines for queries with groups.
 
-use super::{Ending, Query, Table, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Arithmetic, Bounds, Expr, Grouping, Input, Loop, Merge, Pipeline, Result, Step, Type, Value};
+use super::{Ending, Query, Table, numbers, output, states::{Extreme, Kept, Key, State, Stored}, steps::Steps};
+use crate::{Arithmetic, Bounds, ColumnType, Expr, Grouping, Input, Loop, Merge, Pipeline, Result, Step, TextFunction, Type, Value};
 
 pub fn build(query: &Query, ending: &Ending, table: &mut Table, hash_mask: u32) -> Result<Grouping> {
     let stored = Stored::grouped(query, table)?;
@@ -10,7 +10,9 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table, hash_mask: u32) 
         table.over_table(&stored.layout, |table| {
             let input = Input::Buffer { filtered: table.is_filtered() };
             let mut builder = Builder { table, stored: &stored, hash_mask };
-            vec![builder.hashes(), steps(&mut builder).build(input)]
+            let mut loops = vec![builder.hashes(), steps(&mut builder).build(input)];
+            loops.extend((!stored.layout.texts.is_empty()).then(copy_texts));
+            loops
         })
     };
     let aggregate = over_rows(|builder| builder.aggregate(false));
@@ -20,6 +22,13 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table, hash_mask: u32) 
     let over_groups = |steps: Steps| Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(Input::Groups)], ..Pipeline::default() };
     let (partition_groups, merge) = (over_groups(builder.partition_groups()), over_groups(builder.merge()));
     Ok(Grouping { aggregate, aggregate_new, partition_rows, partition_groups, merge, rows, output })
+}
+
+/// The loop that copies the texts of new groups, before the batch goes away.
+fn copy_texts() -> Loop {
+    let mut steps = Steps::default();
+    steps.push(Step::CopyText);
+    steps.build(Input::NewTexts)
 }
 
 struct Builder<'a, 'b> {
@@ -34,23 +43,35 @@ impl Builder<'_, '_> {
     fn hashes(&mut self) -> Loop {
         let mut steps = Steps::default();
         self.table.filter(&mut steps);
-        let keys: Vec<Value> = self.stored.keys.iter().map(|key| self.table.expression(&mut steps, key)).collect();
-        let hash = self.hash(&mut steps, &keys);
+        let mut hashed = |key: &Key| {
+            // Text has a hash of its own.
+            let expr = if key.expr.ty == Type::Text { &Expr::of_text(TextFunction::Hash, key.expr.clone()) } else { &key.expr };
+            (self.table.expression(&mut steps, expr), self.table.stored(expr))
+        };
+        let of = self.stored.keys.iter().map(&mut hashed).collect();
+        let hash = self.hash(&mut steps, of);
         steps.push(Step::Buffer { hash: Some(hash) });
         steps.build(Input::Batch)
     }
 
-    fn hash(&self, steps: &mut Steps, keys: &[Value]) -> Value {
-        let types = self.stored.keys.iter().map(|key| self.table.stored(key));
-        let of = keys.iter().copied().zip(types).collect();
+    fn hash(&self, steps: &mut Steps, of: Vec<(Value, ColumnType)>) -> Value {
         steps.add(|out| Step::Hash { out, of, mask: self.hash_mask })
+    }
+
+    /// The hash of the current group, given its key fields.
+    fn hash_of_group(&self, steps: &mut Steps, key: &[Value]) -> Value {
+        if let Some(field) = self.stored.hash {
+            return key[field];
+        }
+        let of = self.stored.keys.iter().map(|Key { expr, field }| (key[*field], self.table.stored(expr))).collect();
+        self.hash(steps, of)
     }
 
     /// Finds the group of a buffered row, and adds the row to it.
     fn aggregate(&mut self, often_new: bool) -> Steps {
         let mut steps = Steps::default();
         let hash = steps.add(Step::BufferedHash);
-        let keys = self.key_of_row(&mut steps);
+        let keys = self.key_of_row(&mut steps, hash);
         steps.push(Step::FindGroup { hash, keys, often_new });
         for kept in &self.stored.states {
             let values = self.state_of_row(&mut steps, &kept.state);
@@ -61,9 +82,13 @@ impl Builder<'_, '_> {
 
     /// Merges the numbers of a state into those of the group that was found.
     fn merge_state(&self, steps: &mut Steps, kept: &Kept, values: Vec<Value>) {
+        if let Merge::Text { largest } = self.stored.layout.fields[kept.fields.start].merge {
+            let value = values.try_into().expect("they have three fields");
+            return steps.push(Step::RaiseText { field: kept.fields.start, value, largest });
+        }
         for (field, value) in kept.fields.clone().zip(values) {
             steps.push(match self.stored.layout.fields[field].merge {
-                Merge::Same => unreachable!("keys aren't merged"),
+                Merge::Same | Merge::Text { .. } | Merge::Rest => unreachable!("keys aren't merged, and text is handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
             });
@@ -73,7 +98,7 @@ impl Builder<'_, '_> {
     fn partition_rows(&mut self) -> Steps {
         let mut steps = Steps::default();
         let hash = steps.add(Step::BufferedHash);
-        let mut fields = self.key_of_row(&mut steps);
+        let mut fields = self.key_of_row(&mut steps, hash);
         for kept in &self.stored.states {
             fields.extend(self.state_of_row(&mut steps, &kept.state));
         }
@@ -84,7 +109,7 @@ impl Builder<'_, '_> {
     fn partition_groups(&self) -> Steps {
         let mut steps = Steps::default();
         let fields = fields(&mut steps, 0..self.stored.layout.fields.len());
-        let hash = self.hash(&mut steps, &fields[self.stored.tagged as usize..self.stored.layout.keys]);
+        let hash = self.hash_of_group(&mut steps, &fields);
         steps.push(Step::Push { hash, fields });
         steps
     }
@@ -92,7 +117,7 @@ impl Builder<'_, '_> {
     fn merge(&self) -> Steps {
         let mut steps = Steps::default();
         let key = fields(&mut steps, 0..self.stored.layout.keys);
-        let hash = self.hash(&mut steps, &key[self.stored.tagged as usize..]);
+        let hash = self.hash_of_group(&mut steps, &key);
         steps.push(Step::KeepPartition { hash });
         steps.push(Step::FindGroup { hash, keys: key, often_new: false });
         for kept in &self.stored.states {
@@ -103,16 +128,24 @@ impl Builder<'_, '_> {
     }
 
     /// The key fields of the group that a row of the table belongs to.
-    fn key_of_row(&mut self, steps: &mut Steps) -> Vec<Value> {
-        let keys: Vec<Value> = self.stored.keys.iter().map(|key| self.table.expression(steps, key)).collect();
-        let nullable: Vec<bool> = self.stored.keys.iter().map(|key| self.table.bounds(key).nullable).collect();
+    fn key_of_row(&mut self, steps: &mut Steps, hash: Value) -> Vec<Value> {
+        let keys: Vec<Vec<Value>> = self.stored.keys.iter().map(|key| self.numbers_of_row(steps, &key.expr)).collect();
+        let nullable: Vec<bool> = self.stored.keys.iter().map(|key| self.table.bounds(&key.expr).nullable).collect();
         let mut fields = vec![];
-        if self.stored.tagged {
-            let of = keys.iter().zip(&nullable).filter(|(_, nullable)| **nullable).map(|(key, _)| *key).collect();
+        fields.extend(self.stored.hash.map(|_| hash));
+        if self.stored.tag.is_some() {
+            let of = keys.iter().zip(&nullable).filter(|(_, nullable)| **nullable).map(|(key, _)| key[0]).collect();
             fields.push(steps.add(|out| Step::Tag { out, of }));
         }
-        fields.extend(keys.into_iter().zip(nullable).map(|(value, nullable)| or_zero(steps, value, nullable)));
+        for (values, nullable) in keys.into_iter().zip(nullable) {
+            fields.extend(values.into_iter().map(|value| or_zero(steps, value, nullable)));
+        }
         fields
+    }
+
+    /// The number of an expression in the current row, or both of them if it's text.
+    fn numbers_of_row(&mut self, steps: &mut Steps, expr: &Expr) -> Vec<Value> {
+        numbers(expr.clone()).iter().map(|number| self.table.expression(steps, number)).collect()
     }
 
     /// The state of a group that only has the current row of the table.
@@ -147,6 +180,7 @@ impl Builder<'_, '_> {
                 });
                 or_zero(steps, distance, bounds.nullable)
             }
+            State::ExtremeText { value: expr, .. } => return self.table.text_and_present(steps, expr).to_vec(),
         };
         vec![value]
     }
@@ -154,6 +188,17 @@ impl Builder<'_, '_> {
     fn value_or_zero(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
         let value = self.table.expression(steps, expr);
         or_zero(steps, value, self.table.bounds(expr).nullable)
+    }
+}
+
+impl Table<'_> {
+    /// The two numbers of a text in the current row, and 1. All of them are 0 if it's null.
+    pub fn text_and_present(&mut self, steps: &mut Steps, expr: &Expr) -> [Value; 3] {
+        let nullable = self.bounds(expr).nullable;
+        let first = self.expression(steps, expr);
+        let rest = self.expression(steps, &expr.clone().rest());
+        let present = steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value: first });
+        [or_zero(steps, first, nullable), or_zero(steps, rest, nullable), present]
     }
 }
 

@@ -702,6 +702,8 @@ mod tests {
             "select sum(a // 0.5) from ints",
             "select max(d / 2) from ints",
             "select max(d % 2) from ints",
+            "select max(date '1994-01-01' % interval '1' day) from ints",
+            "select max(date '1994-01-01' * interval '1' day) from ints",
             "select max(d + 1e0) from ints",
             "select max((a > 1) + large) from ints",
             "select max(cast(d as double)) from ints",

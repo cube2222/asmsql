@@ -666,6 +666,12 @@ instructions! { cpu;
     ldr_d(p: P, off: Offset8) -> (t: D) "ldr d{t}, [x{p}, #{off}]" [0xfd400000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
     str_d(t: D, p: P, off: Offset8) -> () "str d{t}, [x{p}, #{off}]" [0xfd000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
 
+    ldr_d_at(p: P, i: Index) -> (t: D)
+        "ldr d{t}, [x{p}, x{i}, lsl #3]" [0xfc607800 | i << 16 | p << 5 | t] { cpu.load(p + i * 8) }
+    /// Loads the first lane, and clears the others.
+    ldr_s_at(p: P, i: Index) -> (t: S4)
+        "ldr s{t}, [x{p}, x{i}, lsl #2]" [0xbc607800 | i << 16 | p << 5 | t] { [cpu.load(p + i * 4), 0, 0, 0] }
+
     // ---- Vectors of floats ----
 
     fadd_4s(n: S4, m: S4) -> (d: S4)
@@ -695,10 +701,12 @@ instructions! { cpu;
     ///
     /// This is a loop, but a single round is enough unless the quotient has more bits than a float. In that case, `n - q * m`
     /// is only smaller than `n`, and not yet smaller than `m`. As `n / m` can be rounded up, the rest can end up below 0.
+    /// Nothing is divided if `m` is larger than `n` in both lanes.
     remainder_2d(n: D2, m: D2) -> (d: D2)
-        "movi v29.2d, #0\nfsub v29.2d, v{m}.2d, v29.2d\nfabs v28.2d, v{n}.2d\nfdiv v30.2d, v28.2d, v29.2d\nfrintz v30.2d, v30.2d\nmov v31.16b, v28.16b\nfmls v31.2d, v30.2d, v29.2d\nfacgt v30.2d, v29.2d, v28.2d\nbif v28.16b, v31.16b, v30.16b\nfacge v30.2d, v28.2d, v29.2d\naddp d30, v30.2d\nfcmp d30, #0.0\nb.ne #-36\nfcmlt v30.2d, v28.2d, #0.0\nfabs v29.2d, v29.2d\nand v30.16b, v30.16b, v29.16b\nfadd v28.2d, v28.2d, v30.2d\nmovi v31.2d, #0\nfneg v31.2d, v31.2d\nbsl v31.16b, v{n}.16b, v28.16b\nmov v{d}.16b, v31.16b"
+        "movi v29.2d, #0\nfsub v29.2d, v{m}.2d, v29.2d\nmov v31.16b, v{n}.16b\nfacgt v30.2d, v29.2d, v{n}.2d\nmvn v30.16b, v30.16b\naddp d30, v30.2d\nfcmp d30, #0.0\nb.eq #76\nfabs v28.2d, v{n}.2d\nfdiv v30.2d, v28.2d, v29.2d\nfrintz v30.2d, v30.2d\nmov v31.16b, v28.16b\nfmls v31.2d, v30.2d, v29.2d\nfacgt v30.2d, v29.2d, v28.2d\nbif v28.16b, v31.16b, v30.16b\nfacge v30.2d, v28.2d, v29.2d\naddp d30, v30.2d\nfcmp d30, #0.0\nb.ne #-36\nfcmlt v30.2d, v28.2d, #0.0\nfabs v29.2d, v29.2d\nand v30.16b, v30.16b, v29.16b\nfadd v28.2d, v28.2d, v30.2d\nmovi v31.2d, #0\nfneg v31.2d, v31.2d\nbsl v31.16b, v{n}.16b, v28.16b\nmov v{d}.16b, v31.16b"
         // Subtracting 0 only changes which NaN is the result, so that it doesn't depend on the other lane.
-        [0x6f00e41d, 0x4efdd41d | m << 5, 0x4ee0f81c | n << 5,
+        [0x6f00e41d, 0x4efdd41d | m << 5, 0x4ea01c1f | n << 16 | n << 5, 0x6ee0efbe | n << 16, 0x6e205bde, 0x5ef1bbde, 0x1e6023c8, 0x54000000 | near(19),
+         0x4ee0f81c | n << 5,
          0x6e7dff9e, 0x4ee19bde, 0x4ebc1f9f, 0x4efdcfdf, 0x6efcefbe, 0x6efe1ffc, 0x6e7def9e, 0x5ef1bbde, 0x1e6023c8, 0x54000001 | near(9u32.wrapping_neg()),
          0x4ee0eb9e, 0x4ee0fbbd, 0x4e3d1fde, 0x4e7ed79c, 0x6f00e41f, 0x6ee0fbff, 0x6e7c1c1f | n << 5, 0x4ebf1fe0 | d]
         { from_fn(|i| if (float(n[i]) / float(m[i])).is_infinite() { floats::NAN | n[i] & 1 << 63 } else { floats::remainder(n[i], m[i]) }) }

@@ -87,7 +87,7 @@ struct Generator<'a> {
     /// right after calculating it, so that it doesn't have to be kept in a register.
     cells: HashMap<Value, Vec<usize>>,
     values: HashMap<Value, Scalar>,
-    /// Those that are also in the first lane of a vector, in the current block.
+    /// Floats that are also in the first lane of a vector, in the current block.
     vectors: HashMap<Value, Val<D2>>,
     /// Continues with the next row.
     next: Label,
@@ -274,10 +274,17 @@ impl Generator<'_> {
         let (out, value) = match step {
             Step::Column { out, column, rest } => {
                 let value = self.column(*column, *rest);
+                self.load_vector(*out, *column);
                 (out, self.known(out, value))
             }
             Step::Constant { out, value, .. } => (out, some(f.constant(*value as u64))),
-            Step::Assume { out, value } => (out, self.known(out, get(value))),
+            Step::Assume { out, value } => {
+                let known = self.known(out, get(value));
+                if let Some(vector) = self.vectors.get(value).copied() {
+                    self.vectors.insert(*out, vector);
+                }
+                (out, known)
+            }
             Step::Arithmetic { out, op, left, right, check } => {
                 let (left, right) = (get(left), get(right));
                 let present = both(f, left.present, right.present);
@@ -335,7 +342,13 @@ impl Generator<'_> {
             }
             Step::Field { out, field } => {
                 let (Position::Group(group) | Position::Pointer { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
-                (out, some(load(f, group, self.layout.fields[*field])))
+                let field = self.layout.fields[*field];
+                if field.ty == FieldType::Int64 {
+                    // The same as for columns.
+                    let (group, offset) = address(f, group, field.offset);
+                    self.vectors.insert(*out, f.ldr_d(group, offset).cast());
+                }
+                (out, some(load(f, group, field)))
             }
             Step::Present { out, value } => {
                 let present = get(value).present.unwrap_or_else(|| f.constant(1));
@@ -519,7 +532,20 @@ impl Generator<'_> {
         Scalar { present: value.present.filter(|_| self.bounds[out.0].nullable), ..value }
     }
 
-    /// The value in the first lane of a vector. The other ones can have anything.
+    /// Loads a column of the current row into a vector as well, in case it has floats. Then they don't have to be moved
+    /// there from a general purpose register. Only what's used of both stays in the code.
+    fn load_vector(&mut self, out: Value, column: usize) {
+        let Position::Batch { row, .. } = self.position else { unreachable!("groups have no columns") };
+        let Column { ty, values, .. } = self.columns[&column];
+        let vector = match ty {
+            ColumnType::Int32 => self.f.ldr_s_at(values, row).cast(),
+            ColumnType::Int64 => self.f.ldr_d_at(values, row).cast(),
+            ColumnType::Text => return,
+        };
+        self.vectors.insert(out, vector);
+    }
+
+    /// A float in the first lane of a vector. The other ones can have anything.
     fn vector(&mut self, value: Value) -> Val<D2> {
         let number = self.values[&value].number;
         *self.vectors.entry(value).or_insert_with(|| self.f.fmov_d_x(number).cast())
@@ -532,7 +558,7 @@ impl Generator<'_> {
     }
 
     fn convert(&mut self, out: Value, value: Value, from: Type, to: Type, when: Option<Value>, present: Option<Val<X>>) -> Val<X> {
-        let mut vector = self.vector(value);
+        let mut vector = if from.is_float() { self.vector(value) } else { self.f.fmov_d_x(self.values[&value].number).cast() };
         if !from.is_float() {
             vector = floats::from_numbers(self.f, vector, from.scale());
         } else if from == Type::Float32 {
@@ -555,7 +581,7 @@ impl Generator<'_> {
             let wrong = self.or_zero(Scalar { number, present });
             self.f.branch_not_zero(wrong, self.failures.range);
         }
-        self.from_vector(out, vector, to == Type::Float32)
+        if to.is_float() { self.from_vector(out, vector, to == Type::Float32) } else { self.f.fmov_x_d(vector.cast::<D>()) }
     }
 
     /// Whether the result matters is up to `present`, and to the condition of the check.

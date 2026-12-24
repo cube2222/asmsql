@@ -175,7 +175,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 
 fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let mut arithmetic = |op| match (left, right) {
-        (date, ast::Expr::Interval(interval)) => moved(expr, expression(date, scope)?, interval, op),
+        (date, ast::Expr::Interval(interval)) if matches!(op, Arithmetic::Add | Arithmetic::Subtract) => moved(expr, expression(date, scope)?, interval, op),
         (ast::Expr::Interval(interval), date) if op == Arithmetic::Add => moved(expr, expression(date, scope)?, interval, op),
         _ => types::arithmetic(op, expression(left, scope)?, expression(right, scope)?),
     };

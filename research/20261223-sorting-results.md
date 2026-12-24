@@ -38,7 +38,7 @@ The splitters and the parts for repeated keys are the idea of [samplesort](https
 
 ### The best rows
 
-With `ORDER BY` and `LIMIT`, each thread only keeps the best rows it has seen. Once it has twice as many as needed, it drops the worse half. The worst row that's left is the bound: generated code compares the keys of 8 rows at a time with it, and skips everything that isn't better. The other columns are decoded anyway, though. Threads share the first word of the best bound.
+With `ORDER BY` and `LIMIT`, each thread only keeps the best rows it has seen. Once it has twice as many as needed, it drops the worse half. The worst row that's left is the bound: generated code compares the keys of 8 rows at a time with it, and skips everything that isn't better. If no row of a batch is better, the other columns of the next batches are only decoded [if a row is left](20261224-strings-and-floats-plan.md#how-it-works). Threads share the first word of the best bound.
 
 This only happens if `LIMIT` and `OFFSET` add up to less than half of the table. Otherwise, no thread would ever have twice as many rows, and all of them are sorted.
 
@@ -121,7 +121,7 @@ TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 
 
 **Starting with the best row groups made the difference for the first four with `LIMIT 10`.** Before, they took 4.6, 4.6, 4.8 and 15.0 ms, and DataFusion was faster. It uses the worst row so far as a filter for the scan as well ([dynamic filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/)). Even random data gains, because the smallest values of row groups differ a bit. With only a few different keys, it can't help.
 
-**What DataFusion can do, and we can't yet,** is to leave out values of the other columns in the row groups that are left. When we still read all of them, `LIMIT 10` took 14.8 ms with 8 columns, and 3.3 with only the key.
+**What DataFusion can do, and we only do in part,** is to leave out values of the other columns in the row groups that are left. When we still read all of them, `LIMIT 10` took 14.8 ms with 8 columns, and 3.3 with only the key. Since 2026-12-24, batches without any good enough row skip the other columns, which took the query with 8 columns [from 4.9 to 3.9 ms](20261224-strings-and-floats-plan.md#how-fast-it-is). It isn't in the table above. If at least one row is good enough, all numbers of the batch are still decoded.
 
 ### On the M4
 

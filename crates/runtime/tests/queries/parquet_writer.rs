@@ -577,8 +577,8 @@ impl Writer<'_> {
             // Some values aren't in the dictionary.
             encoding = *self.random.pick(chunk.physical.encodings(self.exotic));
         }
-        // DuckDB can only read this for floats.
-        if encoding == PLAIN && self.exotic && !matches!(chunk.physical, Physical::Bytes { .. }) && self.chance(2) {
+        // All values need the same size. DuckDB can only read this for floats.
+        if encoding == PLAIN && self.exotic && chunk.physical.number() != BYTE_ARRAY && self.chance(2) {
             encoding = BYTE_STREAM_SPLIT;
         }
         let mut detail = String::new();

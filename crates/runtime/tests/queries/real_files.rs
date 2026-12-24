@@ -44,8 +44,11 @@ fn compare(files: &[&str], per_column: usize) {
         })
         .collect();
     let mut queries = queries(&columns, "t", per_column, 1);
-    // Fewer of these, because their results can be large.
-    queries.extend(grouping_queries(&columns, "t", 1, 1).into_iter().step_by(per_column));
+    // Fewer of these, and none with very large results, which would take several GB of memory here.
+    let grouped: Vec<String> = grouping_queries(&columns, "t", 1, 1).into_iter().step_by(per_column).collect();
+    let counts = expected(&view, &grouped.iter().map(|query| format!("SELECT count(*) FROM ({query})")).collect::<Vec<_>>());
+    let is_small = |count: &[Row]| matches!(count[0][0], Some(Cell::Number(..=1_000_000)));
+    queries.extend(grouped.into_iter().zip(&counts).filter(|(_, count)| is_small(count)).map(|(query, _)| query));
     let first = first_rows(&columns, "t", 15, 1);
     let expected_first = expected_in_order(&view, &first);
     engine.add("t", table);

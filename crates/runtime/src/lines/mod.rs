@@ -14,6 +14,7 @@
 mod batch;
 mod csv;
 mod json;
+mod marks;
 mod sample;
 mod search;
 mod split;
@@ -29,9 +30,13 @@ use crate::{
 use batch::Batch;
 pub use batch::Buffers;
 use compiler::{Converter, LINES_SLACK, Pipelines};
+use marks::Marks;
 use sample::Density;
-use split::{Joined, Piece, STATES, Shape, Split, State};
-use std::sync::{Arc, Mutex};
+use split::{Joined, Piece, STATES, Split, State};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
 
 /// How to read files with lines.
@@ -67,11 +72,13 @@ pub enum LineFormat {
 }
 
 /// Some whole lines. Each of them ends with a line break, and [`LINES_SLACK`] more bytes can be read after the last one.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Lines<'a> {
+    /// These can start before the first line.
     pub bytes: &'a [u8],
-    /// Whether there could be quotes, if the format cares about that.
-    pub has_quotes: bool,
+    pub start: usize,
+    /// What the format has found out about the bytes before.
+    pub marks: &'a Marks,
 }
 
 /// Where things are in the lines of a batch, as distances from the start of [`Lines::bytes`]. If a line doesn't have a field,
@@ -80,6 +87,8 @@ pub struct Lines<'a> {
 pub struct Found {
     /// Where each line starts. Lines that aren't rows are left out.
     pub starts: Vec<u32>,
+    /// The line breaks of the same lines, if the format needs them later.
+    pub ends: Vec<u32>,
     /// For each field that the query needs, where its value starts in each line. They have room for a whole batch.
     pub places: Vec<Vec<u32>>,
 }
@@ -95,16 +104,13 @@ type Read<T> = std::result::Result<T, Broken>;
 
 /// What a format has to provide. It's made from a sample, and knows the columns of the table.
 pub trait Format: Send + Sync {
-    /// Whether someone who starts to read in the middle of a file can't tell where lines end.
-    fn has_states(&self) -> bool;
+    /// Goes through a piece without knowing the state in which it starts, and returns the state after it for each of them. `None` if
+    /// a line break always ends a line, so that there are no states. `columns` has the numbers of those that the query needs. Anything
+    /// that's useful for finding them can be added to the marks, which may still have those of another piece.
+    fn explore(&self, piece: &[u8], columns: &[usize], marks: &mut Marks) -> Option<[State; STATES]>;
 
-    /// Finds the first and the last line that end in a piece.
-    fn shape(&self, piece: &[u8], state: State) -> Shape;
-
-    /// The same for every state in which the piece could start.
-    fn shapes(&self, piece: &[u8]) -> [Shape; STATES] {
-        std::array::from_fn(|state| self.shape(piece, State(state as u8)))
-    }
+    /// From the end of the first line to the end of the last one, after their line breaks. `None` if no line ends in the piece.
+    fn lines(&self, piece: &[u8], state: State, marks: &mut Marks) -> Option<Range<usize>>;
 
     /// What's left of the first line of a file: the end of it, or nothing if it only has the names of the columns.
     fn first_line<'a>(&self, line: &'a [u8]) -> Read<&'a [u8]>;
@@ -309,71 +315,89 @@ pub struct Scan<'a> {
     /// One for each file, and the number of its first morsel.
     splits: Vec<(Split, usize)>,
     /// Pieces that nobody works on yet, but that were in the queue already.
-    ready: Mutex<Vec<(Piece, Shape)>>,
+    ready: Mutex<Vec<(Piece, State)>>,
+    /// Memory for the marks of the next pieces.
+    spare: Mutex<Vec<Marks>>,
 }
 
 impl<'a> Scan<'a> {
     pub fn new(table: &'a LineTable, piece: usize, pipelines: &Pipelines, kernels: &'a TextKernels<'a>) -> Self {
         let splits = table.files.iter().map(|file| Split::new(file.pieces(piece))).zip(first_morsels(&table.files, piece)).collect();
-        Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), splits, ready: Mutex::default() }
+        Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), splits, ready: Mutex::default(), spare: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
     pub fn run(&self, Morsel { file, piece, start }: Morsel, data: Fetched, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let (split, _) = &self.splits[file];
-        let mut done = split.arrange(Piece { file, number: piece, start, data }, &*self.table.format).into_iter();
+        let piece = Piece { file, number: piece, start, data, marks: self.spare_marks() };
+        let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns).into_iter();
         let mut next = done.next();
         self.ready.lock().unwrap().extend(done.rev());
-        while let Some((piece, shape)) = next.take().or_else(|| self.ready.lock().unwrap().pop()) {
+        while let Some((mut piece, state)) = next.take().or_else(|| self.ready.lock().unwrap().pop()) {
             if stop.is_stopped() {
                 break;
             }
-            self.run_piece(&piece, &shape, buffers, sink, stop)?;
+            self.run_piece(&mut piece, state, buffers, sink, stop)?;
+            self.spare.lock().unwrap().push(piece.marks);
         }
         Ok(())
     }
 
-    fn run_piece(&self, piece: &Piece, shape: &Shape, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn spare_marks(&self) -> Marks {
+        self.spare.lock().unwrap().pop().unwrap_or_default()
+    }
+
+    fn run_piece(&self, piece: &mut Piece, state: State, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let (split, first) = &self.splits[piece.file];
         let number = first + 2 * piece.number;
         // Later lines need it even less.
         if !stop.needs(number) {
             return Ok(());
         }
-        let joined = split.join(piece, shape);
-        let mut run_joined = |joined: &Joined| {
-            let (lines, skipped) = self.joined_lines(piece.file, joined);
-            self.run_lines(first + 2 * joined.ends_in, piece.file, lines, joined.start + skipped, buffers, sink, stop)
-        };
-        joined.iter().try_for_each(&mut run_joined)?;
-        if shape.lines.is_none() {
+        let lines = self.table.format.lines(&piece.data.ranges[0], state, &mut piece.marks);
+        for joined in split.join(piece, &lines) {
+            self.run_joined(piece.file, &joined, buffers, sink, stop)?;
+        }
+        if lines.is_none() {
             // Everyone has to know that no line ends here.
             sink.start_morsel(number);
             sink.end_morsel();
         }
-        let range = shape.lines.clone().unwrap_or(0..0);
-        let (lines, start) = (Lines { bytes: &piece[range.clone()], has_quotes: shape.has_quotes }, piece.start + range.start as u64);
-        self.run_lines(number + 1, piece.file, Ok(lines), start, buffers, sink, stop)
+        let range = lines.unwrap_or(0..0);
+        let lines = Lines { bytes: &piece[..range.end], start: range.start, marks: &piece.marks };
+        self.run_lines(number + 1, piece.file, Ok(lines), piece.start, buffers, sink, stop)
     }
 
-    /// A joined line without the part that isn't a row, and how long that is.
-    fn joined_lines<'b>(&self, file: usize, joined: &'b Joined) -> (Result<Lines<'b>>, u64) {
-        let lines = joined.lines();
-        if lines.bytes.len() > u32::MAX as usize {
-            return (Err(self.error(file, joined.start, "this line has more than 4 GB")), 0);
-        }
-        if joined.start > 0 {
-            return (Ok(lines), 0);
-        }
-        match self.table.format.first_line(lines.bytes) {
-            Ok(rest) => (Ok(Lines { bytes: rest, ..lines }), (lines.bytes.len() - rest.len()) as u64),
-            Err(broken) => (Err(self.error(file, broken.at as u64, broken.what)), 0),
-        }
+    /// Processes a joined line, without the part that isn't a row.
+    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+        let format = &*self.table.format;
+        let mut marks = self.spare_marks();
+        let mut start = joined.start;
+        let mut find_row = || {
+            let mut bytes = joined.bytes();
+            if bytes.len() > u32::MAX as usize {
+                return Err(self.error(file, joined.start, "this line has more than 4 GB"));
+            }
+            if joined.start == 0 {
+                bytes = format.first_line(bytes).map_err(|broken| self.error(file, broken.at as u64, broken.what))?;
+                start = (joined.bytes().len() - bytes.len()) as u64;
+            }
+            if !bytes.is_empty() {
+                format.explore(bytes, &self.plan.columns, &mut marks);
+                format.lines(bytes, State::default(), &mut marks);
+            }
+            Ok(bytes)
+        };
+        let row = find_row().map(|bytes| Lines { bytes, start: 0, marks: &marks });
+        let (_, first) = &self.splits[file];
+        self.run_lines(first + 2 * joined.ends_in, file, row, start, buffers, sink, stop)?;
+        self.spare.lock().unwrap().push(marks);
+        Ok(())
     }
 
     /// Passes the rows in some lines to the sink, or the reason why there are none. `number` is the one of their morsel, and
-    /// `start` their place in the file.
+    /// `start` the place of their bytes in the file.
     fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         sink.start_morsel(number);
         let result = lines.and_then(|lines| {

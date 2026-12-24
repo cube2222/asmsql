@@ -16,6 +16,8 @@ const ROOM: usize = BATCH + ROWS_PER_STEP;
 /// What a query needs of each line.
 pub struct ScanPlan<'a> {
     kernels: &'a TextKernels<'a>,
+    /// The numbers of the table's columns that it needs.
+    pub columns: Vec<usize>,
     fields: Vec<Field>,
     /// Where each column of the query is: its field, and which of the outputs it is.
     outputs: Vec<(usize, usize)>,
@@ -53,7 +55,7 @@ impl<'a> ScanPlan<'a> {
         };
         let is_mixed = fields.iter().any(|field| field.is_first) && !fields.iter().all(|field| field.is_first);
         let separate = is_mixed.then(|| [finder(&|field| field.is_first), finder(&|field| !field.is_first)]);
-        ScanPlan { kernels, all: finder(&|_| true), separate, fields, outputs }
+        ScanPlan { kernels, all: finder(&|_| true), separate, columns: fields.iter().map(|field| field.column).collect(), fields, outputs }
     }
 }
 
@@ -131,7 +133,7 @@ fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuff
 struct Origin<'a> {
     scan: &'a Scan<'a>,
     file: usize,
-    /// Where they are in the file.
+    /// Where their bytes are in the file.
     start: u64,
 }
 
@@ -159,7 +161,7 @@ impl<'a, 'b> Batch<'a, 'b> {
         buffers.fields.resize_with(fields, Default::default);
         buffers.found.places.resize_with(fields, Default::default);
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
-        Batch { scan, origin: Origin { scan, file, start }, lines, begin: 0, at: 0, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers }
+        Batch { scan, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers }
     }
 
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
@@ -348,7 +350,11 @@ impl Columns for Batch<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Engine, LineFormat, Options, storage::InMemory};
+    use crate::{
+        Engine, LineFormat, Options,
+        lines::{Marks, State},
+        storage::InMemory,
+    };
     use compiler::LINES_SLACK;
     use std::sync::Arc;
 
@@ -368,9 +374,11 @@ mod tests {
             let kernels = TextKernels::new(&pipelines.columns);
             let scan = Scan::new(&table, 1 << 20, &pipelines, &kernels);
             let start = if format == LineFormat::Json { 0 } else { 4 };
-            let lines = Lines { bytes: &bytes[start..file.len()], has_quotes: true };
+            let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
+            table.format.explore(bytes, &scan.plan.columns, &mut marks);
+            table.format.lines(bytes, State::default(), &mut marks);
             let mut buffers = Buffers::default();
-            let mut batch = Batch::new(&scan, 0, lines, start as u64, &mut buffers);
+            let mut batch = Batch::new(&scan, 0, Lines { bytes, start, marks: &marks }, 0, &mut buffers);
             let mut row = 0;
             while let Some(rows) = batch.next().unwrap() {
                 let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());

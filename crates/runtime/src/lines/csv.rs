@@ -1,18 +1,30 @@
 //! CSV, and the same with tabs or something else between the values.
 //!
-//! This is a simple version, which looks at one value after the other. A quote only means something at the start of a value.
-//! After that, only the next quote that isn't followed by another one ends it. Everywhere else, quotes are just characters.
+//! A quote only means something at the start of a value. After that, only the next quote that isn't followed by another one ends
+//! it. Everywhere else, quotes are just characters.
+//!
+//! First, all delimiters and line breaks of a piece are marked, except for those in quotes (`marks.rs`). Then lines and columns are
+//! found by counting these marks. The simple code that looks at one value after the other is only for the sample, for headers, and
+//! for finding out what's wrong with a file.
 
 use super::{
-    Broken, Finder, Format, Found, Lines, Read, Unescaped, Value,
+    Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     json::without_mark,
     sample::Sample,
-    search::{find, find_far},
-    split::{STATES, Shape, State},
+    search::find,
+    split::{STATES, State},
 };
-use crate::{Result, Type};
-use compiler::{Converter, Guess, ends};
-use std::ops::Range;
+use crate::{
+    Result, Type,
+    kernels::{compile, lines},
+};
+use backend::Kernel;
+use compiler::{
+    Converter, Guess,
+    csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
+    ends,
+};
+use std::{ops::Range, sync::OnceLock};
 
 /// If there's only one column, an empty line is a row with a null.
 pub const SHORTEST_LINE: usize = 1;
@@ -76,13 +88,12 @@ impl Csv {
 
     /// All values of a row, and where the next one starts.
     fn row(&self, bytes: &[u8], mut at: usize) -> Read<(Vec<Option<Vec<u8>>>, usize)> {
-        let lines = Lines { bytes, has_quotes: true };
         let mut row = vec![];
         loop {
             let mut memory = Unescaped::default();
-            let end = self.value_end(bytes, at)?;
+            let end = value_end(bytes, at, self.delimiter)?;
             memory.start(end - at);
-            row.push(self.text(lines, at, &mut memory)?.map(|text| text.to_vec()));
+            row.push(self.text(bytes, at, &mut memory)?.map(|text| text.to_vec()));
             at = end + 1;
             if bytes[end] == b'\n' {
                 return Ok((row, at));
@@ -95,29 +106,15 @@ impl Csv {
         self.columns != 1 && (bytes[line] == b'\n' || bytes[line] == b'\r' && bytes[line + 1] == b'\n')
     }
 
-    /// The delimiter or line break after a value.
-    fn value_end(&self, bytes: &[u8], start: usize) -> Read<usize> {
-        let from = if bytes[start] == b'"' { quoted_end(bytes, start + 1)? + 1 } else { start };
-        find(bytes, from, [self.delimiter, b'\n']).ok_or(Broken { at: start, what: NO_END })
-    }
-
-    /// The line break after the row in which this value is.
-    fn row_end(&self, Lines { bytes, has_quotes }: Lines, start: usize) -> Read<usize> {
-        if !has_quotes {
-            return Ok(find_far(bytes, start, b'\n').expect("each line has an end"));
-        }
-        let mut at = start;
-        loop {
-            at = find(bytes, at, [b'"', b'\n']).ok_or(Broken { at: start, what: NO_END })?;
-            if bytes[at] == b'\n' {
-                return Ok(at);
-            }
-            at = if at == start || bytes[at - 1] == self.delimiter { quoted_end(bytes, at + 1)? + 1 } else { at + 1 };
-        }
-    }
 }
 
 const NO_END: &str = "this value starts with a quote, but there's no other one that ends it";
+
+/// The delimiter or line break after a value.
+fn value_end(bytes: &[u8], start: usize, delimiter: u8) -> Read<usize> {
+    let from = if bytes[start] == b'"' { quoted_end(bytes, start + 1)? + 1 } else { start };
+    find(bytes, from, [delimiter, b'\n']).ok_or(Broken { at: start, what: NO_END })
+}
 
 /// The place of the quote that ends a value, given where its text starts.
 fn quoted_end(bytes: &[u8], start: usize) -> Read<usize> {
@@ -150,32 +147,15 @@ fn column_names(header: &[String], columns: usize) -> Vec<String> {
     names
 }
 
-/// At the start of a value.
-const START: State = State(0);
-/// After that, or after a value in quotes.
-const INSIDE: State = State(1);
-const QUOTED: State = State(2);
-/// After a quote in a value that started with one. Either that's the end of it, or another quote comes next.
-const AFTER_QUOTE: State = State(3);
-
 impl Format for Csv {
-    fn has_states(&self) -> bool {
-        true
+    fn explore(&self, piece: &[u8], columns: &[usize], marks: &mut Marks) -> Option<[State; STATES]> {
+        let kind = Marker { delimiter: self.delimiter, separators: columns.iter().any(|column| *column > 0) };
+        Some(marks.mark(piece, kind, self.columns))
     }
 
-    fn shape(&self, piece: &[u8], state: State) -> Shape {
-        let has_quotes = find_far(piece, 0, b'"').is_some();
-        self.shape_with(piece, state, has_quotes)
-    }
-
-    fn shapes(&self, piece: &[u8]) -> [Shape; STATES] {
-        let has_quotes = find_far(piece, 0, b'"').is_some();
-        let shape = |state| self.shape_with(piece, state, has_quotes);
-        let start = shape(START);
-        if piece[0] == b'"' {
-            return [start, shape(INSIDE), shape(QUOTED), shape(AFTER_QUOTE)];
-        }
-        [start.clone(), start.clone(), shape(QUOTED), start]
+    fn lines(&self, _: &[u8], state: State, marks: &mut Marks) -> Option<Range<usize>> {
+        marks.start_in(state);
+        marks.lines()
     }
 
     fn first_line<'a>(&self, line: &'a [u8]) -> Read<&'a [u8]> {
@@ -191,8 +171,11 @@ impl Format for Csv {
     fn finder(&self, fields: &[(usize, usize)]) -> Box<dyn Finder> {
         let mut fields = fields.to_vec();
         fields.sort_by_key(|(_, column)| *column);
-        let csv = Csv { header: None, types: vec![], ..*self };
-        Box::new(CsvFinder { csv, fields })
+        let part = |fields: &[(usize, usize)]| {
+            let (numbers, columns) = fields.iter().copied().unzip();
+            Part { numbers, columns, kernels: Default::default() }
+        };
+        Box::new(CsvFinder { delimiter: self.delimiter, with_empty: self.columns == 1, parts: fields.chunks(MOST_COLUMNS).map(part).collect() })
     }
 
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]) {
@@ -201,13 +184,13 @@ impl Format for Csv {
     }
 
     fn value<'a>(&self, _: usize, lines: Lines<'a>, place: usize, memory: &'a mut Unescaped) -> Read<Value<'a>> {
-        Ok(self.text(lines, place, memory)?.map_or(Value::Null, Value::Text))
+        Ok(self.text(lines.bytes, place, memory)?.map_or(Value::Null, Value::Text))
     }
 }
 
 impl Csv {
     /// The text of a value, or `None` if it's empty.
-    fn text<'a>(&self, Lines { bytes, .. }: Lines<'a>, place: usize, memory: &'a mut Unescaped) -> Read<Option<&'a [u8]>> {
+    fn text<'a>(&self, bytes: &'a [u8], place: usize, memory: &'a mut Unescaped) -> Read<Option<&'a [u8]>> {
         let text = if bytes[place] == b'"' {
             let text = &bytes[place + 1..quoted_end(bytes, place + 1)?];
             if text.contains(&b'"') { unescape(text, memory) } else { text }
@@ -234,91 +217,72 @@ fn unescape<'a>(text: &[u8], memory: &'a mut Unescaped) -> &'a [u8] {
     })
 }
 
-impl Csv {
-    fn shape_with(&self, piece: &[u8], state: State, has_quotes: bool) -> Shape {
-        let is_start = |at: usize| if at == 0 { state == START } else { piece[at - 1] == self.delimiter || piece[at - 1] == b'\n' };
-        let mut lines: Option<Range<usize>> = None;
-        let shape = |end, lines| Shape { end, lines, has_quotes };
-        let (mut at, mut quoted) = match state {
-            QUOTED => (0, true),
-            AFTER_QUOTE if piece[0] == b'"' => (1, true),
-            _ => (0, false),
-        };
-        loop {
-            if quoted {
-                let end = if has_quotes { find(piece, at, [b'"']) } else { None };
-                let Some(end) = end else { return shape(QUOTED, lines) };
-                match piece.get(end + 1) {
-                    None => return shape(AFTER_QUOTE, lines),
-                    Some(b'"') => at = end + 2,
-                    Some(_) => (at, quoted) = (end + 1, false),
-                }
-                continue;
-            }
-            // Up to the next value that starts with a quote.
-            let mut next = at;
-            let quote = loop {
-                match if has_quotes { find(piece, next, [b'"']) } else { None } {
-                    Some(quote) if !is_start(quote) => next = quote + 1,
-                    quote => break quote,
-                }
-            };
-            let part = &piece[at..quote.unwrap_or(piece.len())];
-            if let Some(last) = part.iter().rposition(|byte| *byte == b'\n') {
-                let start = lines.map_or_else(|| at + find_far(part, 0, b'\n').unwrap() + 1, |lines| lines.start);
-                lines = Some(start..at + last + 1);
-            }
-            let Some(quote) = quote else { return shape(if is_start(piece.len()) { START } else { INSIDE }, lines) };
-            (at, quoted) = (quote + 1, true);
-        }
-    }
+struct CsvFinder {
+    delimiter: u8,
+    with_empty: bool,
+    parts: Vec<Part>,
 }
 
-struct CsvFinder {
-    csv: Csv,
-    /// The number of each field, and that of its column. Sorted by column.
-    fields: Vec<(usize, usize)>,
+/// Some columns, from left to right.
+struct Part {
+    /// The number of each field, and that of its column.
+    numbers: Vec<usize>,
+    columns: Vec<usize>,
+    /// These find the columns in all lines, and in some of them.
+    kernels: [OnceLock<Kernel>; 2],
 }
 
 impl Finder for CsvFinder {
-    fn next(&self, lines: Lines, mut at: usize, most: usize, found: &mut Found) -> Read<usize> {
-        while at < lines.bytes.len() && found.starts.len() < most {
-            if self.csv.is_blank(lines.bytes, at) {
-                at = self.csv.row_end(lines, at)? + 1;
-                continue;
-            }
-            let last = self.find_in(lines.bytes, at, found.starts.len(), &mut found.places)?;
-            let end = self.csv.row_end(lines, last)?;
-            found.starts.push(at as u32);
-            at = end + 1;
+    fn next(&self, from: Lines, at: usize, most: usize, found: &mut Found) -> Read<usize> {
+        let to = from.bytes.len() as u64;
+        for places in [&mut found.starts, &mut found.ends] {
+            places.clear();
+            places.reserve(most);
         }
-        Ok(at)
+        let (starts, ends) = (found.starts.as_mut_ptr(), found.ends.as_mut_ptr());
+        let mut search = LineSearch { bytes: from.bytes.as_ptr(), breaks: from.marks.breaks(), from: at as u64, to, starts, ends };
+        let count = unsafe { lines(self.with_empty)(&mut search, most) as usize };
+        for places in [&mut found.starts, &mut found.ends] {
+            unsafe { places.set_len(count) };
+        }
+        if count > 0 {
+            self.find_columns(from, None, found);
+        }
+        if count < most && search.from < to {
+            return Err(self.no_end(from.bytes, search.from as usize));
+        }
+        Ok(search.from as usize)
     }
 
     fn find(&self, lines: Lines, rows: &[u32], found: &mut Found) -> Read<()> {
-        for &row in rows {
-            self.find_in(lines.bytes, found.starts[row as usize] as usize, row as usize, &mut found.places)?;
+        if !rows.is_empty() {
+            self.find_columns(lines, Some(rows), found);
         }
         Ok(())
     }
 }
 
 impl CsvFinder {
-    /// Finds the fields of a row, and returns where the last value starts that it looked at.
-    fn find_in(&self, bytes: &[u8], line: usize, row: usize, places: &mut [Vec<u32>]) -> Read<usize> {
-        let (mut at, mut column) = (line, 0);
-        for (i, (number, wanted)) in self.fields.iter().enumerate() {
-            while column < *wanted {
-                let end = self.csv.value_end(bytes, at)?;
-                if bytes[end] == b'\n' {
-                    // The others are missing.
-                    self.fields[i..].iter().for_each(|(number, _)| places[*number][row] = end as u32);
-                    return Ok(end);
-                }
-                (at, column) = (end + 1, column + 1);
-            }
-            places[*number][row] = at as u32;
+    /// Sets the places of the columns in all rows that were found, or only in some of them.
+    fn find_columns(&self, lines: Lines, rows: Option<&[u32]>, found: &mut Found) {
+        let count = rows.map_or(found.starts.len(), |rows| rows.len());
+        for Part { numbers, columns, kernels } in &self.parts {
+            let places: Vec<*mut u32> = numbers.iter().map(|number| found.places[*number].as_mut_ptr()).collect();
+            let some = rows.is_some();
+            let kernel = kernels[some as usize].get_or_init(|| compile(|| ColumnFinder { columns: columns.clone(), some }.generate()));
+            let rows = rows.map_or(std::ptr::null(), |rows| rows.as_ptr());
+            let search = ColumnSearch { separators: lines.marks.separators(), starts: found.starts.as_ptr(), ends: found.ends.as_ptr(), rows, places: places.as_ptr() };
+            unsafe { kernel.function::<ColumnsFn>()(&search, count) };
         }
-        Ok(at)
+    }
+
+    /// Why a line has no end: one of its values starts with a quote, and nothing ends it.
+    fn no_end(&self, bytes: &[u8], mut at: usize) -> Broken {
+        loop {
+            match value_end(bytes, at, self.delimiter) {
+                Ok(end) => at = end + 1,
+                Err(broken) => return broken,
+            }
+        }
     }
 }

@@ -3,14 +3,14 @@
 //! This is a simple version, which looks at one key after the other.
 
 use super::{
-    Broken, Finder, Format, Found, Lines, Read, Unescaped, Value,
+    Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     sample::Sample,
     search::{find, find_far},
-    split::{STATES, Shape, State},
+    split::{STATES, State},
 };
 use crate::{Result, Type};
 use compiler::{Converter, Guess, ends};
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 /// `{}` and a line break.
 pub const SHORTEST_LINE: usize = 3;
@@ -131,18 +131,13 @@ pub fn without_mark(bytes: &[u8]) -> &[u8] {
 
 impl Format for Json {
     /// A line break in a string has to be escaped.
-    fn has_states(&self) -> bool {
-        false
+    fn explore(&self, _: &[u8], _: &[usize], _: &mut Marks) -> Option<[State; STATES]> {
+        None
     }
 
-    fn shape(&self, piece: &[u8], state: State) -> Shape {
-        let first = find_far(piece, 0, b'\n');
-        let lines = first.map(|first| first + 1..piece.iter().rposition(|byte| *byte == b'\n').unwrap() + 1);
-        Shape { end: state, lines, has_quotes: false }
-    }
-
-    fn shapes(&self, _: &[u8]) -> [Shape; STATES] {
-        unreachable!("there's only one state")
+    fn lines(&self, piece: &[u8], _: State, _: &mut Marks) -> Option<Range<usize>> {
+        let first = find_far(piece, 0, b'\n')?;
+        Some(first + 1..piece.iter().rposition(|byte| *byte == b'\n').unwrap() + 1)
     }
 
     fn first_line<'a>(&self, line: &'a [u8]) -> Read<&'a [u8]> {
@@ -272,7 +267,7 @@ impl<'a> Object<'a> {
     }
 
     /// Where the next key is, without its quotes, and where its value starts.
-    fn next(&mut self) -> Read<Option<(std::ops::Range<usize>, usize)>> {
+    fn next(&mut self) -> Read<Option<(Range<usize>, usize)>> {
         let bytes = self.bytes;
         let mut at = self.at;
         if !self.is_first {

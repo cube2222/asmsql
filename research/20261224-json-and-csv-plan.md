@@ -2,7 +2,7 @@
 
 For [step 5](../current_status.md#5-json-and-csv). Kuba asked for this plan on 2026-12-24.
 
-**Status:** Kuba agreed to it on 2026-12-24, and [the base](#the-base) was built on the same day. [CSV](#fast-csv) is done as well, and JSON is being built. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
+**Status:** Kuba agreed to it on 2026-12-24, and [the base](#the-base) was built on the same day. [CSV](#fast-csv) and [JSON](#fast-json) got their own kernels right after that, so all of it is done. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
 
 ## What matters most
 
@@ -35,7 +35,7 @@ So a field that's only needed in the result is only converted for the rows that 
 **Finding fields in JSON:**
 
 - **Keys usually come in the same order.** So the kernel first checks whether the next key is the expected one, with a single comparison, and only looks at others if it isn't.
-- **Values that aren't needed are skipped without looking at what's in them,** 16 or more bytes at a time: strings up to their closing quote, and nested objects up to their last bracket.
+- **Values that aren't needed are skipped without looking at what's in them,** 16 or more bytes at a time: strings up to their closing quote, and nested objects up to their last bracket. (What we [built](#fast-json) goes further, and doesn't look at other keys either.)
 - **If a field is missing,** the line has to be read to its end.
 
 **Finding columns in CSV:**
@@ -54,7 +54,7 @@ So a field that's only needed in the result is only converted for the rows that 
 ## Types
 
 - **Decided:** column names and types come from the first 1,000 rows, and the parser is generated for them. If a later value doesn't fit, a good error message or any safe result is fine. (Kuba)
-- **Types:** `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `VARCHAR`, as in DuckDB. In JSON, timestamps are still text.
+- **Types:** `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `VARCHAR`, as in DuckDB.
 - **Without statistics,** sums need 128 bits, and calculations need checks. The number of rows isn't known either, so there are two numbers for it:
   - **The most that there can be,** from the size of the file and the shortest possible line. Everything that would give wrong results if there were more rows goes by this, such as whether 32 bits are enough for a count.
   - **An estimate,** from the size of the file and the average length of the lines in the sample. (Kuba's idea, 2026-12-24) It's for choices that only affect speed: how many pieces a `LIMIT` reads first, and whether `ORDER BY` with `LIMIT` keeps only the best rows or sorts all of them. Later also for the order of joins.
@@ -84,11 +84,7 @@ So a field that's only needed in the result is only converted for the rows that 
 
 Source: `cargo bench -p cli -- json,` and the same with `csv,`
 
-**What's missing** is what the next two agents build:
-
-- **JSON:** a generated kernel that finds the fields and guesses the next key, and kernels for strings with escaped characters and for nested values. Today, that's Rust code, which looks at one key after the other.
-- **CSV:** [done](#fast-csv).
-- **Both:** errors don't say in which line they are, and invalid UTF-8 isn't noticed. Timestamps in JSON are read as text. Nothing was measured on S3 or on the M4.
+**What's still missing:** errors don't say in which line they are, and invalid UTF-8 isn't noticed. Nothing was measured on S3 or on the M4.
 
 ## Fast CSV
 
@@ -129,7 +125,55 @@ CPU time in ms for the file with 6M rows and 16 columns, and for synthetic ones 
 - Mapping the file's memory in larger steps.
 - Loading the marks again every few columns.
 
-Source: the agent's scripts, which weren't kept. `cargo bench -p cli -- csv,` has the queries on the large file
+Source: scripts in `local/experiments/csv`, which aren't checked in. `cargo bench -p cli -- csv,` has the queries on the large file
+
+## Fast JSON
+
+**Built** on 2026-12-24. It's faster than DuckDB, DataFusion and OctoSQL on all queries that were compared.
+
+### How it works
+
+- **It searches for all needed keys at once,** 64 bytes at a time, and never looks at other keys or values. That finds the right places, because the text `"size":` can't be inside of a string: quotes there have a backslash before them.
+- **It looks for a quote together with one or two more bytes,** which are chosen from the sample, so that few other places look the same.
+- **Nested objects have to be skipped,** because their keys could be the same. That's done in blocks of 64 bytes as well.
+- **Long strings** are searched for their end only once, if the sample has at least 100 bytes per string on average.
+- **Escaped characters** have two kernels, for few and for many of them. A few strings of each batch decide which one runs.
+- **Unusual lines** go to the simple version from the base, one by one. These are lines where a needed key is missing that could be written in another way, for example.
+
+### How fast it is
+
+Best times in ms, measured by the agent that built it, on a busy Graviton5 with 4 cores. The synthetic files have about 100 MB:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Book reviews, the 6th field, after the long text | 197 | 146 | 38.5 |
+| Book reviews, the long text | 238 | 166 | 63.6 |
+| Book reviews, 8 of 9 fields | 304 | 205 | 96.2 |
+| Logs with 128 bytes in a line, 1st field | 86 | 53 | 5.8 |
+| Logs, all 8 fields | 117 | 71 | 18.6 |
+| Logs with their keys in random order, all | 138 | 102 | 24.9 |
+| 50 fields, all | 249 | 101 | 18.6 |
+| 200 fields, all | 899 | 175 | 34.2 |
+| 20 fields, 30% of them missing, all | 157 | 159 | 46.2 |
+| Nested values, all | 578 | fails | 18.1 |
+| Text with `\n` and `\"`, all | 59 | 37 | 13.4 |
+| Cyrillic as `\uXXXX` | 94 | 130 | 24.4 |
+
+- **The first field takes 18 to 32% of the time of all fields,** as planned. The exception are files that are mostly text, with 41%, because most of the time goes to reading memory there.
+- **Slow, but right:** some key names can't be searched for, such as those with more than 94 bytes, or that start with a space. Queries with them are as slow as before.
+
+### What behaves differently since then
+
+- **Fewer broken lines are noticed.** A missing comma between two fields can go unnoticed, also before the last needed field. This goes a bit beyond the [first choice](#choices) below. A line that's cut off is still an error if a needed field is missing.
+- **The same key twice, in two spellings,** such as `"a"` and `"\u0061"`: the usual one counts, unless the sample had both.
+
+### What didn't help
+
+- Looking for any quote first, before comparing keys.
+- Learning the order of keys if it isn't the one from the sample. That would gain about 15% in files where all later lines are different.
+- Other sizes of pieces, from 256 KB to 2 MB.
+
+Source: scripts in `local/experiments/json`, which aren't checked in, and `cargo bench -p cli -- json,`
 
 ## Who builds what
 

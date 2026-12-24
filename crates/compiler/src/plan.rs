@@ -1,6 +1,6 @@
 //! What a query computes, with resolved columns and known types.
 
-use crate::TextFunction;
+use crate::{TextFunction, TextRange};
 use std::{collections::BTreeSet, fmt};
 
 /// How the values of a column are stored. That's all that generated code knows about them.
@@ -194,7 +194,7 @@ pub enum ExprKind {
     FloatOrder(Box<Expr>),
     /// The float with this order, without a sign if it's zero or NaN.
     FromFloatOrder(Box<Expr>),
-    /// Of numbers with the same scale. Null if either side is.
+    /// Of numbers with the same scale, or of two columns with text. Null if either side is.
     Compare { op: Comparison, left: Box<Expr>, right: Box<Expr> },
     /// Whether the value is one of these, which are sorted. Null if it's null.
     In { value: Box<Expr>, list: Vec<i64> },
@@ -390,9 +390,14 @@ impl Expr {
         self.find(|expr| matches!(expr.kind, ExprKind::Column(_)))
     }
 
-    /// What it needs from its input: columns, the rest of those with text, and functions of text. Each of them once.
+    /// What it needs from its input: columns, the rest of those with text, and functions and comparisons of text. Each of
+    /// them once.
     pub fn inputs(&self) -> Vec<&Expr> {
-        self.find(|expr| matches!(expr.kind, ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. }))
+        self.find(|expr| matches!(expr.kind, ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. }) || expr.compares_texts())
+    }
+
+    pub fn compares_texts(&self) -> bool {
+        matches!(&self.kind, ExprKind::Compare { left, .. } if left.ty == Type::Text)
     }
 
     /// The outermost parts of this kind, each of them once.
@@ -615,6 +620,24 @@ impl Condition {
             Comparison::Lt | Comparison::Le => self.op.holds(min, self.constant),
             Comparison::Gt | Comparison::Ge => self.op.holds(max, self.constant),
         }
+    }
+}
+
+/// The same for a column with text: whether its value is in a range, or that it isn't.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextCondition {
+    pub column: usize,
+    pub range: TextRange,
+    pub negated: bool,
+}
+
+impl TextCondition {
+    /// Whether it can be true for any value from `min` to `max`, if these are known.
+    pub fn can_hold(&self, min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
+        if self.negated {
+            return ![min, max].iter().all(|end| end.is_some_and(|end| self.range.contains(end)));
+        }
+        self.range.overlaps(min, max)
     }
 }
 

@@ -133,7 +133,11 @@ impl Expressions<'_> {
                 if self.random.chance(30) {
                     return text.is_null();
                 }
-                let function = self.random.pick(&[TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Hash]);
+                if self.random.chance(30) {
+                    return Expr::compare(self.random.pick(&OPS), text, self.random.pick(&self.texts));
+                }
+                let like = TextFunction::Like(Pattern::new("a%", None, false).into());
+                let function = self.random.pick(&[TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Characters, TextFunction::Hash, like]);
                 let constant = Expr::constant(self.random.below(2) as i64, function.ty());
                 Expr::compare(self.random.pick(&OPS), Expr::of_text(function, text), constant)
             }
@@ -294,6 +298,7 @@ impl Batch {
         let column = |c: &PipelineColumn| {
             let column = &schema.columns[c.number];
             let value = |random: &mut Random| match (&c.function, column.ty) {
+                _ if c.comparison.is_some() => random.below(2) as i64,
                 (Some(function), _) => {
                     let Bounds { min, max, .. } = function.bounds();
                     random.between(min, max)
@@ -301,7 +306,10 @@ impl Batch {
                 (_, Type::Float32 | Type::Float64) => random_float(random, column.ty),
                 _ => random.between(column.min, column.max),
             };
-            let rows = is_null[c.number].iter().map(|is_null| (!is_null).then(|| [value(random), if c.ty == ColumnType::Text { value(random) } else { 0 }]));
+            // Comparisons are null where one of the sides is.
+            let sides = c.comparison.map_or(vec![c.number], |(_, sides)| sides.map(|side| columns[side].number).to_vec());
+            let is_null = (0..rows).map(|row| sides.iter().any(|side| is_null[*side][row]));
+            let rows = is_null.map(|is_null| (!is_null).then(|| [value(random), if c.ty == ColumnType::Text { value(random) } else { 0 }]));
             Data::new(rows.collect(), c.ty, random)
         };
         Batch::of(columns.iter().map(column).collect(), rows)
@@ -321,7 +329,10 @@ impl Batch {
     /// Runs the filters on their own. Returns the rows that are left, or what went wrong.
     fn filtered(&self, pipelines: &Pipelines, nulls: bool, bound: &[u64], random: &mut Random) -> std::result::Result<Batch, u64> {
         let mut left = self.some(&(0..self.rows as u32).collect::<Vec<_>>(), &pipelines.columns, random);
-        for filter in &pipelines.filters {
+        // The first ones can run in any order.
+        let mut order: Vec<usize> = (0..pipelines.filters.len()).collect();
+        (1..pipelines.any_order).for_each(|i| order.swap(i, random.below(i + 1)));
+        for filter in order.into_iter().map(|number| &pipelines.filters[number]) {
             let mut memory = Memory::new(&Layout::default(), 1, 0, random);
             memory.bound = bound.to_vec();
             memory.state[0].bound = memory.bound.as_ptr();
@@ -423,6 +434,73 @@ fn totals() {
     }
     println!("{failed} queries failed, and {failed_later} at the end");
     assert!((400..2000).contains(&failed) && failed_later > 100);
+}
+
+/// Functions and comparisons of strings that are part of a group, in between other steps.
+#[test]
+fn texts_in_groups() {
+    let random = &mut Random(1);
+    let texts = ["", "a", "ab", "b", "abcdefghijkl", "abcdefghijklm", "abcdefghijklmn", "äöü and more characters", "a longer text that has a kiosk"];
+    // They have to be readable after their end.
+    let memory: Vec<Vec<u8>> = texts.iter().map(|text| [text.as_bytes(), &[0xab; TEXT_SLACK]].concat()).collect();
+    let functions = [
+        TextFunction::Like(Pattern::new("a%", None, false).into()),
+        TextFunction::Like(Pattern::new("%A_KIOSK", None, true).into()),
+        TextFunction::Like(Pattern::new("_b%k_m%", None, false).into()),
+        TextFunction::In(TextList::new(texts[..6].iter().map(|text| text.as_bytes().into()).collect()).into()),
+        TextFunction::Within(TextRange::starting_with(b"abcdefghijklm")),
+        TextFunction::Equals(memory[7][..texts[7].len()].into()),
+        TextFunction::Characters,
+    ];
+    let field = |i: usize, ty| Field { offset: i * 8, ty, merge: Merge::Same };
+    let fields = vec![0, 1, 2, 3, 4].into_iter().map(|i| field(i, FieldType::Int64)).chain([field(5, FieldType::Unsigned32)]).collect();
+    let layout = Layout { fields, keys: 6, marker: 5, size: 48 };
+    for round in 0..2000 {
+        let (function, op) = (random.pick(&functions), random.pick(&OPS));
+        let mut steps: Vec<Step> = (0..6).map(|field| Step::Field { out: Value(field), field }).collect();
+        steps.extend((0..4).map(|i| Step::Untag { out: Value(6 + i), value: Value(i), tag: Value(5), bit: 1 + i / 2 }));
+        let [left, right] = [[Value(6), Value(7)], [Value(8), Value(9)]];
+        steps.push(Step::OfText { out: Value(10), function: function.clone(), text: left });
+        steps.push(Step::CompareTexts { out: Value(11), op, left, right });
+        steps.push(Step::Or { out: Value(12), left: Value(10), right: Value(11) });
+        // Only half of the rounds use everything that comes before.
+        if round % 2 == 0 {
+            steps.push(Step::Keep(Value(11)));
+        }
+        steps.push(Step::OfText { out: Value(13), function: function.clone(), text: right });
+        let mut cells = vec![Value(4), Value(0)];
+        for (i, value) in [10, 11, 13].into_iter().enumerate() {
+            steps.push(Step::OrZero { out: Value(14 + 2 * i), value: Value(value) });
+            steps.push(Step::Present { out: Value(15 + 2 * i), value: Value(value) });
+            cells.extend([Value(14 + 2 * i), Value(15 + 2 * i)]);
+        }
+        steps.push(Step::Output { cells });
+        let bounds = (0..20).map(|i| Bounds { nullable: (6..14).contains(&i), ..Bounds::ANY }).collect();
+        // `Or` is only for conditions.
+        steps.retain(|step| !matches!(step, Step::Or { .. }) || function.ty() == Type::Boolean);
+        let pipeline = Pipeline { layout: layout.clone(), loops: vec![Loop { input: Input::Groups, steps, bounds }], ..Pipeline::default() };
+
+        let text = |random: &mut Random| {
+            let i = random.below(texts.len());
+            let Text { first, rest } = Text::new(&memory[i][..texts[i].len()]);
+            [first as i64, rest as i64]
+        };
+        let group = |random: &mut Random| {
+            let nulls = random.pick(&[0, 0, 0, 1, 2, 3]);
+            // In place of a null, there's an empty string.
+            let mut texts = |bit: i64| if nulls & bit != 0 { [0, 0] } else { text(random) };
+            let [a, b] = [texts(1), texts(2)];
+            [&a[..], &b, &[random.next() as i64, 1 + 2 * nulls]].concat()
+        };
+        let groups: Vec<Vec<i64>> = (0..random.below(9)).map(|_| group(random)).collect();
+        let bytes = write(&layout, &groups);
+        let mut output = Memory::new(&Layout::default(), 8, groups.len(), random);
+        let mut expected = Results::default();
+        pipeline.interpret(Rows::Groups(&groups), &mut expected).unwrap();
+        let ranges = [vec![range(&bytes)], output.ranges(), function.memory(), memory.iter().map(|text| range(text)).collect()].concat();
+        assert_eq!(run(&pipeline, false, &bytes, groups.len(), &mut output.state, ranges, random), DONE);
+        assert_eq!(output.written(), expected.output.concat(), "{pipeline}");
+    }
 }
 
 /// What's in place of a null can be any number, also one that isn't 0 or 1.
@@ -695,6 +773,7 @@ impl Memory {
             passed: 0,
             output: memory.output.as_mut_ptr(),
             bound: memory.bound.as_ptr(),
+            text: [0; _],
         });
         memory
     }

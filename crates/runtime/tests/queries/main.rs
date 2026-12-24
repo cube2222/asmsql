@@ -11,3 +11,4 @@ mod real_files;
 mod s3;
 mod s3_server;
 mod slow_storage;
+mod text;

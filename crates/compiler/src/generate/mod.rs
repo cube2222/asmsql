@@ -8,7 +8,7 @@ mod rows;
 
 pub use batch::constants;
 
-use crate::{Input, Pipeline, PipelineColumn};
+use crate::{Input, Pipeline, PipelineColumn, TEXT_SLACK};
 use backend::{Builder, Function, Label, P, Val, Var, X};
 use std::mem::offset_of;
 
@@ -59,6 +59,8 @@ pub struct GroupState {
     pub output: *mut i64,
     /// The largest row that's still good enough to be sorted. Has as many words as there are for keys.
     pub bound: *const u64,
+    /// Room for the two numbers of a string that a function looks at, and for what it reads after them.
+    pub text: [u64; 2 + TEXT_SLACK / 8],
 }
 
 /// Generated code for a pipeline. Takes its input, the number of rows or slots in there, and what it

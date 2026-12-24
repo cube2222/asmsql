@@ -1,7 +1,7 @@
 //! What follows from the filter: which parts of the table can be skipped, and what's known about the
 //! columns of the rows that pass.
 
-use crate::{Bounds, Comparison, Condition, Expr, ExprKind};
+use crate::{Bounds, Comparison, Condition, Expr, ExprKind, TextCondition, TextRange};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The conditions that all have to be true, first the simple ones that can't fail, whatever the data is, and then the
@@ -35,6 +35,45 @@ pub fn conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<Condi
         }
     }
     conditions
+}
+
+/// The same for columns with text.
+pub fn text_conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<TextCondition> {
+    let mut conditions = vec![];
+    for expr in filter.iter().take_while(|expr| !expr.can_fail(input)) {
+        if let ExprKind::Not(inner) = &expr.kind
+            && let Some((column, (range, true))) = text_range(inner)
+        {
+            conditions.push(TextCondition { column, range, negated: true });
+        }
+        conditions.extend(text_ranges(expr).into_iter().map(|(column, range)| TextCondition { column, range, negated: false }));
+    }
+    conditions
+}
+
+/// The column that a function of text is about, for which strings it can be true, and whether it's true for all of them.
+fn text_range(expr: &Expr) -> Option<(usize, (TextRange, bool))> {
+    let ExprKind::OfText { function, value } = &expr.kind else { return None };
+    Some((value.column_number(), function.range()?))
+}
+
+/// Like [`ranges`], for text.
+fn text_ranges(expr: &Expr) -> BTreeMap<usize, TextRange> {
+    match &expr.kind {
+        ExprKind::And(left, right) => {
+            let mut all = text_ranges(left);
+            for (column, range) in text_ranges(right) {
+                let other = all.remove(&column).unwrap_or_default();
+                all.insert(column, range.and(other));
+            }
+            all
+        }
+        ExprKind::Or(left, right) => {
+            let (left, mut right) = (text_ranges(left), text_ranges(right));
+            left.into_iter().filter_map(|(column, range)| Some((column, range.or(right.remove(&column)?)))).collect()
+        }
+        _ => text_range(expr).map(|(column, (range, _))| (column, range)).into_iter().collect(),
+    }
 }
 
 /// What's known about each column in the rows that pass.

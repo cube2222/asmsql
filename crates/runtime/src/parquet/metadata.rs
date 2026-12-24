@@ -2,13 +2,15 @@
 
 use super::thrift::{Field, Reader};
 use crate::{ColumnType, Error, Result, Type};
-use compiler::{Column, Condition, float_order};
+use compiler::{Column, Condition, TextCondition, float_order};
 use std::ops::Range;
 
 /// What the footer says about a file.
 pub struct Metadata {
     pub columns: Vec<FileColumn>,
     pub row_groups: Vec<RowGroup>,
+    /// All of it, for the bounds of texts.
+    footer: Vec<u8>,
 }
 
 pub struct FileColumn {
@@ -58,13 +60,17 @@ struct Statistics {
     min: Option<i64>,
     max: Option<i64>,
     nulls: Option<usize>,
+    /// The same bounds as bytes: where they start in the footer, and how many there are. Writers shorten long texts there,
+    /// and make up for it by choosing a larger one as the largest, so they are still bounds.
+    min_text: Option<(u32, u32)>,
+    max_text: Option<(u32, u32)>,
 }
 
 impl Statistics {
     /// `ty` is the number of the physical type.
     fn parse(r: &mut Reader, ty: i64) -> Self {
         // The largest and the smallest value.
-        let (mut older, mut newer, mut nulls) = ([None; 2], [None; 2], None);
+        let (mut older, mut newer, mut places, mut nulls) = ([None; 2], [None; 2], [None; 2], None);
         let mut field = Field::default();
         while r.next(&mut field) {
             let bound = match field.id {
@@ -80,6 +86,9 @@ impl Statistics {
                 }
             };
             let len = r.varint() as usize;
+            if field.id >= 5 {
+                places[field.id as usize - 5] = Some((r.pos as u32, len as u32));
+            }
             *bound = Some(r.bytes(len));
         }
         // A bound that is NaN doesn't say anything.
@@ -94,7 +103,8 @@ impl Statistics {
         // Older writers only have the older fields. For bytes, they didn't agree on the order.
         let older = if matches!(ty, INT32 | INT64) { older } else { [None; 2] };
         let [max, min] = [0, 1].map(|i| newer[i].or(older[i]).and_then(number));
-        Statistics { min, max, nulls }
+        let [max_text, min_text] = places;
+        Statistics { min, max, nulls, min_text, max_text }
     }
 }
 
@@ -137,7 +147,14 @@ impl Metadata {
             });
             leaf += skip_element(&elements, &mut at);
         }
-        Metadata { columns, row_groups }
+        Metadata { columns, row_groups, footer: footer.to_vec() }
+    }
+
+    /// Like [`RowGroup::can_match`], for a column with text.
+    pub fn can_match_text(&self, group: &RowGroup, condition: &TextCondition, leaf: usize) -> bool {
+        let Statistics { nulls, min_text, max_text, .. } = group.chunks[leaf].statistics;
+        let text = |place: Option<(u32, u32)>| place.map(|(start, len)| &self.footer[start as usize..][..len as usize]);
+        nulls != Some(group.rows) && condition.can_hold(text(min_text), text(max_text))
     }
 }
 
@@ -365,13 +382,13 @@ impl RowGroup {
     ///
     /// Some writers don't mention NaN, which is larger than everything else. DuckDB and DataFusion then skip it as well.
     pub fn can_match(&self, condition: &Condition, leaf: usize) -> bool {
-        let Statistics { min, max, nulls } = self.chunks[leaf].statistics;
+        let Statistics { min, max, nulls, .. } = self.chunks[leaf].statistics;
         nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
     }
 
     /// Bounds for the values of a column, or `None` if there are only nulls.
     pub fn values(&self, leaf: usize, ty: Type) -> Option<(i64, i64)> {
-        let Statistics { min, max, nulls } = self.chunks[leaf].statistics;
+        let Statistics { min, max, nulls, .. } = self.chunks[leaf].statistics;
         let widest = Column::widest(ty);
         match (nulls, ty) {
             _ if nulls == Some(self.rows) => None,

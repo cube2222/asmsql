@@ -26,7 +26,7 @@ pub use pipeline::{
     PipelineColumn, Pipelines, Select, Step, Totals, Value,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, Type, UnsupportedColumn, float_order,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn, float_order,
 };
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{SortFn, SortState, Sorter, logarithm};

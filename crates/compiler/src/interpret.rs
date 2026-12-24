@@ -2,7 +2,7 @@
 //!
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
-use crate::{Bounds, Check, Code, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Value, hash, plan::float_order};
+use crate::{Bounds, Check, Code, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, Value, hash, plan::float_order};
 use std::collections::{BTreeMap, HashMap};
 
 /// What a pipeline runs over.
@@ -222,6 +222,12 @@ impl Row<'_> {
                     results.partitions.entry(partition as usize).or_default().push(fields.iter().map(number).collect());
                     continue;
                 }
+                Step::OfText { out, function, text } => (out, text_of(text.map(|part| values[&part])).map(|text| function.apply(text_bytes(&text)))),
+                Step::CompareTexts { out, op, left, right } => {
+                    let [left, right] = [left, right].map(|text| text_of(text.map(|part| values[&part])));
+                    let order = left.zip(right).map(|(left, right)| text_bytes(&left).cmp(text_bytes(&right)) as i64);
+                    (out, order.map(|order| op.holds(order, 0) as i64))
+                }
                 Step::Output { cells } => {
                     results.output.push(cells.iter().map(number).collect());
                     continue;
@@ -233,6 +239,16 @@ impl Row<'_> {
         }
         Ok(())
     }
+}
+
+fn text_of(numbers: [Option<i64>; 2]) -> Option<Text> {
+    let [first, rest] = numbers;
+    Some(Text { first: first? as u64, rest: rest? as u64 })
+}
+
+/// Whoever made the numbers of the string has to keep its bytes.
+fn text_bytes(text: &Text) -> &[u8] {
+    unsafe { text.bytes() }
 }
 
 /// The result of a calculation, if it passes its check.

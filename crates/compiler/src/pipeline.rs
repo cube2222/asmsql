@@ -31,7 +31,7 @@
 //!
 //! This is better if few rows are needed, because the other columns only have to be read for these.
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, TextFunction, Type};
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, TextCondition, TextFunction, Type};
 use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
@@ -42,11 +42,15 @@ pub struct Pipelines {
     /// Rows only matter if all of these are true. The loops check that as well, but the scan can use
     /// them to skip parts of the table.
     pub conditions: Vec<Condition>,
+    pub text_conditions: Vec<TextCondition>,
     /// Whether rows of the table have to pass a filter.
     pub is_filtered: bool,
     /// Finds the rows that are needed. Each of these puts some of its rows into the buffer, and the next one only
     /// gets those. Empty if all rows are needed.
     pub filters: Vec<Pipeline>,
+    /// How many of the first filters can run in any order. The others rely on what these have ruled out, so they come after
+    /// them, in this order.
+    pub any_order: usize,
     /// If set, this many rows of the table are enough, no matter which ones.
     pub enough: Option<usize>,
     pub kind: Kind,
@@ -218,6 +222,8 @@ pub struct PipelineColumn {
     pub number: usize,
     /// If it's text, this can be calculated while reading it, and takes the place of its values.
     pub function: Option<TextFunction>,
+    /// If it's set, this isn't read, but whether a column with text compares like this to another one. The positions of both.
+    pub comparison: Option<(Comparison, [usize; 2])>,
     pub ty: ColumnType,
     pub nullable: bool,
 }
@@ -416,6 +422,11 @@ pub enum Step {
 
     // ---- Only in loops over single rows ----
 
+    /// A function of a string, given its two numbers. While a table is read, functions are columns instead.
+    OfText { out: Value, function: TextFunction, text: [Value; 2] },
+    /// The same for comparing two strings.
+    CompareTexts { out: Value, op: Comparison, left: [Value; 2], right: [Value; 2] },
+
     /// The hash in the buffer.
     BufferedHash(Value),
     /// A field of the current group in the input.
@@ -493,6 +504,7 @@ impl Step {
             // Their totals are only put together at the end, in `Whole`.
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
+            Step::OfText { .. } | Step::CompareTexts { .. } => false,
         }
     }
 
@@ -523,7 +535,9 @@ impl Step {
             | Step::FloatOrder { out, .. }
             | Step::FromFloatOrder { out, .. }
             | Step::Pack { out, .. }
-            | Step::Unpack { out, .. } => Some(*out),
+            | Step::Unpack { out, .. }
+            | Step::OfText { out, .. }
+            | Step::CompareTexts { out, .. } => Some(*out),
             _ => None,
         }
     }
@@ -554,6 +568,8 @@ impl Step {
             Step::Average { low, high, count, .. } => [*low, *count].into_iter().chain(*high).collect(),
             Step::FindGroup { hash, keys: values, .. } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
             Step::Output { cells } => cells.clone(),
+            Step::OfText { text, .. } => text.to_vec(),
+            Step::CompareTexts { left, right, .. } => [*left, *right].concat(),
         }
     }
 }
@@ -674,6 +690,8 @@ impl fmt::Display for Step {
             Step::Raise { field, value } => write!(f, "group.{field} = max(group.{field}, {value})"),
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),
             Step::Output { cells } => write!(f, "output {}", list(cells)),
+            Step::OfText { out, function, text } => write!(f, "{out} = {function:?} of {}", list(text)),
+            Step::CompareTexts { out, op, left, right } => write!(f, "{out} = {} {op:?} {}", list(left), list(right)),
         }
     }
 }

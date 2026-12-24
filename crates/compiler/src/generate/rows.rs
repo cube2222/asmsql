@@ -4,7 +4,7 @@
 
 use super::{Failures, GroupState, Parameters, address, advance, column_pointers, pack};
 use crate::{
-    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Value, hash,
+    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, TextVars, Value, compare_with, hash,
 };
 use backend::{BitRange, Builder, Cond, Label, Mask, P, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -413,6 +413,26 @@ impl Generator<'_> {
                 let end = f.add_bytes(end, self.layout.size);
                 return f.str_p_at(end, ends, partition);
             }
+            Step::OfText { out, function, text } => {
+                let present = get(&text[0]).present;
+                let [first, rest] = self.text(*text);
+                let f = &mut *self.f;
+                f.stp_x(first, rest, self.state, offset_of!(GroupState, text));
+                let place = f.add_p_imm(self.state, offset_of!(GroupState, text));
+                let place = f.variable(place);
+                let present = present.map(|present| f.variable(present));
+                self.keep_values(&self.steps[number + 1..]);
+                let result = function.emit(self.f, TextVars { first, rest, place });
+                (out, Scalar { number: result, present: present.map(|present| present.fixed()) })
+            }
+            Step::CompareTexts { out, op, left, right } => {
+                let present = both(f, get(&left[0]).present, get(&right[0]).present);
+                let present = present.map(|present| f.variable(present));
+                let [left, right] = [left, right].map(|text| self.text(*text));
+                self.keep_values(&self.steps[number + 1..]);
+                let result = compare_with(self.f, *op, left, right);
+                (out, Scalar { number: result, present: present.map(|present| present.fixed()) })
+            }
             Step::Output { cells } => {
                 return advance(f, self.output.unwrap(), cells.len() * 8);
             }
@@ -582,13 +602,9 @@ impl Generator<'_> {
         };
         f.set(group, address);
         let keys: Vec<Var<X>> = keys.into_iter().map(|key| f.variable(key)).collect();
-        // The code continues in another block, where only variables still exist.
-        self.values.retain(|value, _| later.iter().any(|step| step.uses().contains(value)));
-        for scalar in self.values.values_mut() {
-            scalar.number = f.variable(scalar.number).fixed();
-            scalar.present = scalar.present.map(|present| f.variable(present).fixed());
-        }
+        self.keep_values(later);
 
+        let f = &mut *self.f;
         let compare = f.place_here();
         let collision = f.label();
         let fields = &self.layout.fields;
@@ -618,6 +634,20 @@ impl Generator<'_> {
         let is_new = f.compare_x(marker, Cond::Eq, zero);
         self.store_key(&keys, is_new);
         self.search = Some(Search { collision, compare, empty: None });
+    }
+
+    /// For code that continues in another block, where only variables still exist.
+    fn keep_values(&mut self, later: &[Step]) {
+        self.values.retain(|value, _| later.iter().any(|step| step.uses().contains(value)));
+        for scalar in self.values.values_mut() {
+            scalar.number = self.f.variable(scalar.number).fixed();
+            scalar.present = scalar.present.map(|present| self.f.variable(present).fixed());
+        }
+    }
+
+    /// The two numbers of a string.
+    fn text(&mut self, text: [Value; 2]) -> [Var<X>; 2] {
+        text.map(|value| self.f.variable(self.values[&value].number))
     }
 
     /// Stores the key of the current group, and counts it if it's new.

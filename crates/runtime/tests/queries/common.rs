@@ -13,8 +13,8 @@ pub fn engine() -> Engine {
 }
 
 /// Engines that filter in different ways. Queries can take turns with them.
-pub fn filtering_engines() -> [Engine; 3] {
-    [Filtering::First, Filtering::Together, Filtering::Adaptive].map(|filtering| Engine::new(Options { threads: 3, filtering, ..Default::default() }))
+pub fn filtering_engines() -> [Engine; 4] {
+    [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder].map(|filtering| Engine::new(Options { threads: 3, filtering, ..Default::default() }))
 }
 
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.

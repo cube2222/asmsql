@@ -15,7 +15,7 @@ use crate::{
     storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, Condition, FirstKey, PipelineColumn, UnsupportedColumn};
+use compiler::{ColumnBatch, FirstKey, PipelineColumn, Pipelines, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{
@@ -159,7 +159,7 @@ impl ParquetTable {
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
     /// groups where no row can pass the filter, according to the footer, and the last ones if the others
     /// have enough rows.
-    pub(crate) fn morsels(&self, columns: &[PipelineColumn], conditions: &[Condition], enough: Option<usize>) -> Vec<(Morsel, Fetch)> {
+    pub(crate) fn morsels(&self, Pipelines { columns, conditions, text_conditions, enough, .. }: &Pipelines) -> Vec<(Morsel, Fetch)> {
         let (mut morsels, mut rows, stored) = (vec![], 0, stored_columns(columns));
         for (i, file) in self.files.iter().enumerate() {
             for (row_group, group) in file.metadata.row_groups.iter().enumerate() {
@@ -167,7 +167,9 @@ impl ParquetTable {
                     return morsels;
                 }
                 rows += group.rows;
-                if conditions.iter().all(|c| group.can_match(c, self.columns[c.column].files[i].leaf)) {
+                let leaf = |column: usize| self.columns[column].files[i].leaf;
+                let can_match = conditions.iter().all(|c| group.can_match(c, leaf(c.column)));
+                if can_match && text_conditions.iter().all(|c| file.metadata.can_match_text(group, c, leaf(c.column))) {
                     let ranges = stored.iter().map(|(number, _)| group.range(self.columns[*number].files[i].leaf)).collect();
                     let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING, least: 0 };
                     morsels.push((Morsel { file: i, row_group, least: 0 }, fetch));

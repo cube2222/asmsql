@@ -1,7 +1,7 @@
 //! Turns expressions in SQL into typed ones.
 
 use super::{Output, dates, types, unsupported};
-use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Result, Schema, Type};
+use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Result, Schema, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, UnaryOperator,
 };
@@ -60,7 +60,9 @@ pub struct GroupScope<'a> {
 
 impl Scope for GroupScope<'_> {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
-        if let ast::Expr::Function(function) = expr {
+        if let ast::Expr::Function(function) = expr
+            && is_aggregate(function)
+        {
             let aggregate = aggregate(expr, function, &mut self.table)?;
             let ty = aggregate.ty();
             let known = self.aggregates.iter().position(|a| *a == aggregate);
@@ -139,13 +141,22 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         },
         ast::Expr::BinaryOp { left, op, right } => binary(expr, left, op, right, scope),
         ast::Expr::Between { expr: value, negated, low, high } => {
-            let within = comparison(value, Comparison::Ge, low, scope)?.and(comparison(value, Comparison::Le, high, scope)?);
+            let within = types::and(comparison(value, Comparison::Ge, low, scope)?, comparison(value, Comparison::Le, high, scope)?);
             Ok(if *negated { not(within) } else { within })
         }
         ast::Expr::In { expr: value, target: InTarget::List(list), negated, global: false } => {
             let within = one_of(value, list, scope)?;
             Ok(if *negated { not(within) } else { within })
         }
+        ast::Expr::Like { negated, any: false, expr: value, pattern, escape_char } => {
+            let matches = like(expr, value, pattern, escape_char.as_deref(), false, scope)?;
+            Ok(if *negated { not(matches) } else { matches })
+        }
+        ast::Expr::ILike { negated, any: false, expr: value, pattern, escape_char } => {
+            let matches = like(expr, value, pattern, escape_char.as_deref(), true, scope)?;
+            Ok(if *negated { not(matches) } else { matches })
+        }
+        ast::Expr::Function(function) => text_function(expr, function, scope),
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
@@ -168,7 +179,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::Plus => return arithmetic(Arithmetic::Add),
         BinaryOperator::Minus => return arithmetic(Arithmetic::Subtract),
         BinaryOperator::Multiply => return arithmetic(Arithmetic::Multiply),
-        BinaryOperator::And => return Ok(predicate(left, scope)?.and(predicate(right, scope)?)),
+        BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::Or => return Ok(predicate(left, scope)?.or(predicate(right, scope)?)),
         BinaryOperator::Eq => Comparison::Eq,
         BinaryOperator::NotEq => Comparison::Ne,
@@ -176,9 +187,51 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::LtEq => Comparison::Le,
         BinaryOperator::Gt => Comparison::Gt,
         BinaryOperator::GtEq => Comparison::Ge,
+        BinaryOperator::PGLikeMatch => return like(expr, left, right, None, false, scope),
+        BinaryOperator::PGILikeMatch => return like(expr, left, right, None, true, scope),
+        BinaryOperator::PGNotLikeMatch => return like(expr, left, right, None, false, scope).map(not),
+        BinaryOperator::PGNotILikeMatch => return like(expr, left, right, None, true, scope).map(not),
         _ => return unsupported(expr),
     };
     comparison(left, op, right, scope)
+}
+
+fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option<&ast::Expr>, ignores_case: bool, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = expression(value, scope)?;
+    let Some(ast::Value::SingleQuotedString(pattern)) = string(pattern).filter(|_| value.ty == Type::Text) else { return unsupported(expr) };
+    let escape = match escape {
+        None => Some('\\'),
+        Some(escape) => {
+            let Some(ast::Value::SingleQuotedString(escape)) = string(escape) else { return unsupported(expr) };
+            let mut chars = escape.chars();
+            let first = chars.next();
+            let before = pattern.chars().rev().take_while(|char| Some(*char) == first).count();
+            // At the end of the pattern, there's nothing that it could be about.
+            if chars.next().is_some() || before % 2 == 1 {
+                return unsupported(expr);
+            }
+            first
+        }
+    };
+    Ok(types::like(value, &Pattern::new(pattern, escape, ignores_case)))
+}
+
+/// The number of characters in a text, or of bytes.
+fn text_function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Expr> {
+    let name = function.name.to_string();
+    let result = match &name.to_lowercase()[..] {
+        "length" | "len" | "char_length" | "character_length" => TextFunction::Characters,
+        "strlen" => TextFunction::Length,
+        _ => return unsupported(expr),
+    };
+    let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = &list.args[..] else { return unsupported(expr) };
+    let value = expression(argument, scope)?;
+    // Nothing else may be in there, as for aggregates.
+    if value.ty != Type::Text || expr.to_string() != format!("{name}({argument})") {
+        return unsupported(expr);
+    }
+    Ok(Expr::of_text(result, value))
 }
 
 /// An expression that is true or false.
@@ -231,7 +284,15 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
 
 fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
-    if value.ty.is_float() || value.ty == Type::Text {
+    if value.ty == Type::Text {
+        let text = |expr: &ast::Expr| match string(expr) {
+            Some(ast::Value::SingleQuotedString(text)) => Ok(text.as_bytes().into()),
+            _ => unsupported(format!("`{expr}` in a list for {}", value.ty)),
+        };
+        let texts = list.iter().map(text).collect::<Result<Vec<_>>>()?;
+        return Ok(types::one_of_texts(value, texts));
+    }
+    if value.ty.is_float() {
         return unsupported(format!("`IN` with {}", value.ty));
     }
     let constant = |expr: &ast::Expr| {
@@ -331,6 +392,10 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         },
         _ => unsupported(format!("the type {ty}")),
     }
+}
+
+fn is_aggregate(function: &ast::Function) -> bool {
+    ["count", "sum", "avg", "min", "max"].contains(&&function.name.to_string().to_lowercase()[..])
 }
 
 fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope) -> Result<Aggregate> {

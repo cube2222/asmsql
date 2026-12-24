@@ -332,6 +332,61 @@ fn row_groups_that_cannot_match_are_not_read() {
     }
 }
 
+/// The same for text, whose bounds are shortened in the footer.
+#[test]
+fn row_groups_with_other_texts_are_not_read() {
+    // 10 row groups with numbers from 000000 on, `n` is null in the first 5 and always the same in the others, and the start
+    // of `long` doesn't fit into the footer.
+    let rows = "SELECT printf('%06d', range) t, CASE WHEN range >= 5 * 2048 THEN 'same' END n,
+        repeat('x', 300) || printf('%06d', range) long, range::INTEGER i FROM range(20480)";
+    let rows = rows.replace('\n', " ");
+    let (engine, slow) = setup_with(&rows, Duration::ZERO, Fails::Never, 1 << 30);
+    let long = "x".repeat(300);
+    let cases = [
+        ("t = '005000'", 1),
+        ("t = '004095'", 1),
+        ("t = '004096'", 1),
+        ("t = '00409'", 1),
+        ("t = '004095x'", 0),
+        ("t < '004096'", 2),
+        ("t <= '004096'", 3),
+        ("t > '020479'", 0),
+        ("t >= '020479'", 1),
+        ("t BETWEEN '004000' AND '005'", 2),
+        ("t >= '004000' AND i >= 0 AND t < '0050'", 2),
+        ("NOT t < '018432'", 1),
+        ("t IN ('000001', '000002', '002049')", 2),
+        ("t IN ('a', 'b')", 0),
+        ("t LIKE '0040%'", 2),
+        ("t LIKE '0040%9'", 2),
+        ("t LIKE '%5'", 10),
+        ("t LIKE '1%'", 0),
+        ("t ILIKE '1%'", 0),
+        ("t LIKE '020479'", 1),
+        ("t = '000000' OR t = '002048'", 2),
+        ("t = '000000' OR i = 5000", 10),
+        ("t <> '005000'", 10),
+        ("n <> 'same'", 0),
+        ("n = 'same'", 5),
+        ("n NOT LIKE 'sa%'", 0),
+        ("n NOT LIKE 'sa%e'", 10),
+        ("n NOT IN ('same', 'other')", 10),
+        ("long > 'x'", 10),
+        ("long > 'y'", 0),
+        ("long < 'x'", 0),
+        // It may be in any of them, as far as the footer knows.
+        (&format!("long = '{long}005000'"), 10),
+    ];
+    let query = |filter: &str| format!("SELECT count(*), sum(i) FROM t WHERE {filter}");
+    let queries: Vec<String> = cases.iter().map(|(filter, _)| query(filter)).collect();
+    let expected = expected(&format!("CREATE VIEW t AS {rows};\n"), &queries);
+    for (((filter, row_groups), query), expected) in cases.iter().zip(&queries).zip(&expected) {
+        let before = slow.0.finished.load(SeqCst);
+        check(query, engine.query(query), expected);
+        assert_eq!(slow.0.finished.load(SeqCst) - before, row_groups * 2, "{filter}");
+    }
+}
+
 #[test]
 fn stays_within_the_memory_budget() {
     let (engine, slow) = setup(Duration::from_millis(5), Fails::Never, LITTLE_MEMORY);

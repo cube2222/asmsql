@@ -93,6 +93,7 @@ impl Steps {
     fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
         match &expr.kind {
             ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } => column(self, expr),
+            _ if expr.compares_texts() => column(self, expr),
             ExprKind::Constant(value) => self.constant(*value, expr.ty),
             ExprKind::Arithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
@@ -143,6 +144,24 @@ impl Steps {
                 let present = self.boolean(&[], |out| Step::Present { out, value });
                 self.boolean(&[], |out| Step::Not { out, value: present })
             }
+        }
+    }
+
+    /// Adds the step for a function or a comparison of text that isn't read like a column, because it's about a group. For
+    /// anything else that the input has, this is up to `column`.
+    pub fn of_group(&mut self, input: &Expr, column: &mut ColumnStep) -> Value {
+        let mut text = |steps: &mut Steps, text: &Expr| [text.clone(), text.clone().rest()].map(|part| steps.expression(&part, column));
+        match &input.kind {
+            ExprKind::OfText { function, value } => {
+                let text = text(self, value);
+                let bounds = Bounds { nullable: self.any_nullable(&text), ..function.bounds() };
+                self.add_bounded(bounds, |out| Step::OfText { out, function: function.clone(), text })
+            }
+            ExprKind::Compare { op, left, right } => {
+                let [left, right] = [left, right].map(|side| text(self, side));
+                self.boolean(&[left, right].concat(), |out| Step::CompareTexts { out, op: *op, left, right })
+            }
+            _ => column(self, input),
         }
     }
 

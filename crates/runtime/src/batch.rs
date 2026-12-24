@@ -4,16 +4,22 @@
 use crate::{
     Result,
     kernels::{compile, decode},
+    order::{Order, Shared},
     sink::{BATCH, BatchKernel},
 };
 use backend::Kernel;
-use compiler::{ColumnBatch, ColumnType, Decoder, GroupState, OverTable, PipelineColumn, Pipelines, ROWS_PER_STEP, TextFn};
+use compiler::{
+    ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, OverTable, PipelineColumn, Pipelines, ROWS_PER_STEP, Text, TextFn, TextFunction,
+    compare_columns,
+};
 use std::{
     ptr::null,
+    slice::from_raw_parts,
     sync::{
         OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
+    time::Instant,
 };
 
 /// Where a batch comes from. Columns are numbered as in [`Pipelines::columns`], and nothing is read twice.
@@ -51,6 +57,8 @@ pub enum Filtering {
     Adaptive,
     /// Always finds the rows that are left before it reads other columns.
     First,
+    /// The same, but each batch starts with another filter.
+    AnyOrder,
     /// Never does.
     Together,
 }
@@ -70,27 +78,69 @@ const FEW_PASS: usize = 64;
 /// The filters of a query, which all threads share.
 pub struct Filters<'a> {
     kernels: Vec<BatchKernel<'a>>,
-    /// For each column, the number of the last filter that reads it, or how many there are if something after them does.
-    last: Vec<usize>,
+    /// Which columns are needed after all filters.
+    needed_after: Vec<bool>,
+    /// How many of the first ones can run in any order, and what's known about them.
+    any_order: usize,
+    order: Shared,
+    comparisons: Vec<Option<TextComparison>>,
     filtering: Filtering,
     /// How many batches had no rows left so far, on all threads.
     empty: AtomicUsize,
 }
 
+/// A column that is calculated from two others.
+struct TextComparison {
+    op: Comparison,
+    columns: [usize; 2],
+    kernel: OnceLock<Kernel>,
+}
+
 impl<'a> Filters<'a> {
     /// `pipelines` are all that go through the table afterwards.
     pub fn new(query: &'a Pipelines, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering) -> Self {
-        let mut last = vec![0; query.columns.len()];
-        for (number, filter) in query.filters.iter().enumerate() {
-            filter.reads().into_iter().for_each(|column| last[column] = number);
-        }
-        for pipeline in pipelines {
-            pipeline.left.reads().into_iter().for_each(|column| last[column] = query.filters.len());
+        let mut needed_after = vec![false; query.columns.len()];
+        for column in pipelines.into_iter().flat_map(|pipeline| pipeline.left.reads()) {
+            needed_after[column] = true;
+            query.columns[column].comparison.iter().flat_map(|(_, columns)| columns).for_each(|column| needed_after[*column] = true);
         }
         // Text is so expensive to read that everything else hardly matters.
         let has_text = query.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
         let filtering = if has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
-        Filters { kernels: query.filters.iter().map(BatchKernel::new).collect(), last, filtering, empty: Default::default() }
+        let movable = &query.filters[..query.any_order];
+        let order = Shared::new(movable.iter().map(|filter| filter.reads().into_iter().map(|column| guess(&query.columns[column])).sum()));
+        let comparison = |column: &PipelineColumn| column.comparison.map(|(op, columns)| TextComparison { op, columns, kernel: OnceLock::new() });
+        Filters {
+            kernels: query.filters.iter().map(BatchKernel::new).collect(),
+            needed_after,
+            any_order: query.any_order,
+            order,
+            comparisons: query.columns.iter().map(comparison).collect(),
+            filtering,
+            empty: Default::default(),
+        }
+    }
+
+    /// For each column, the position of the last filter that reads it if they run in this order, or how many filters there
+    /// are if something after them does.
+    fn last(&self, order: &[usize]) -> Vec<usize> {
+        let mut last: Vec<usize> = self.needed_after.iter().map(|needed| if *needed { order.len() } else { 0 }).collect();
+        for (position, filter) in order.iter().enumerate() {
+            for &column in &self.kernels[*filter].reads {
+                last[column] = last[column].max(position);
+                self.comparisons[column].iter().flat_map(|comparison| comparison.columns).for_each(|column| last[column] = last[column].max(position));
+            }
+        }
+        last
+    }
+}
+
+/// Roughly how many nanoseconds a value takes, only for the first few batches.
+fn guess(column: &PipelineColumn) -> f64 {
+    match (&column.function, column.comparison) {
+        (Some(TextFunction::Like(_)), _) => 10.0,
+        (Some(_), _) | (_, Some(_)) => 4.0,
+        _ => 1.0,
     }
 }
 
@@ -118,12 +168,46 @@ impl Picked {
         }
         ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
     }
+
+    /// Compares two columns with text.
+    fn compare(&mut self, TextComparison { op, kernel, .. }: &TextComparison, sides: [ColumnBatch; 2], rows: usize) -> ColumnBatch {
+        const WIDTH: usize = size_of::<i32>();
+        self.values.resize((BATCH + ROWS_PER_STEP) * WIDTH, 0);
+        let kernel = kernel.get_or_init(|| compile(|| compare_columns(*op)));
+        let compare = unsafe { kernel.function::<CompareFn>() };
+        let texts = sides.map(|side| side.values.cast::<Text>());
+        if sides.iter().all(|side| side.valid.is_null()) {
+            unsafe { compare(texts[0], texts[1], rows, self.values.as_mut_ptr()) };
+            return ColumnBatch { values: self.values.as_ptr(), valid: null() };
+        }
+        // What's in place of a null can have an address without a string, so only the others are compared.
+        self.valid.clear();
+        self.valid.resize(rows.div_ceil(64) * 8, 0xff);
+        for side in sides.iter().filter(|side| !side.valid.is_null()) {
+            let valid = unsafe { from_raw_parts(side.valid, self.valid.len()) };
+            self.valid.iter_mut().zip(valid).for_each(|(all, valid)| *all &= valid);
+        }
+        let present: Vec<usize> = (0..rows).filter(|row| self.valid[row / 8] >> (row % 8) & 1 == 1).collect();
+        let texts = texts.map(|texts| present.iter().map(|row| unsafe { *texts.add(*row) }).collect::<Vec<Text>>());
+        let mut results = vec![[0; WIDTH]; present.len()];
+        unsafe { compare(texts[0].as_ptr(), texts[1].as_ptr(), present.len(), results.as_mut_ptr().cast()) };
+        let values = self.values.as_chunks_mut::<WIDTH>().0;
+        present.into_iter().zip(results).for_each(|(row, result)| values[row] = result);
+        ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
+    }
 }
 
 /// A thread's current batch.
 pub struct Batch<'a> {
     filters: &'a Filters<'a>,
     types: Vec<ColumnType>,
+    /// The filters in the order in which they run, how the first ones of them are chosen if there's a choice, and
+    /// [`Filters::last`] for that.
+    order: Vec<usize>,
+    choice: Option<Order<'a>>,
+    last: Vec<usize>,
+    /// Whether the next batch has another order.
+    is_new_order: bool,
     /// Whether to filter the next batch first.
     filter_first: bool,
     /// For each filter, and for all of them together, whether few rows passed the last time.
@@ -154,9 +238,13 @@ const SLACK: usize = ROWS_PER_STEP;
 
 impl<'a> Batch<'a> {
     pub fn new(filters: &'a Filters<'a>, columns: &[PipelineColumn]) -> Self {
-        Batch {
+        let mut batch = Batch {
             filters,
             types: columns.iter().map(|column| column.ty).collect(),
+            order: (0..filters.kernels.len()).collect(),
+            choice: (filters.any_order > 1 && filters.filtering != Filtering::AnyOrder).then(|| Order::new(&filters.order)),
+            last: vec![],
+            is_new_order: false,
             filter_first: false,
             few_pass: vec![false; filters.kernels.len() + 1],
             rows: 0,
@@ -168,7 +256,19 @@ impl<'a> Batch<'a> {
             picked: columns.iter().map(|_| Picked::default()).collect(),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
+        };
+        batch.reorder();
+        batch
+    }
+
+    fn reorder(&mut self) {
+        let any_order = &mut self.order[..self.filters.any_order];
+        match &self.choice {
+            Some(choice) => any_order.copy_from_slice(&choice.filters),
+            None if any_order.len() > 1 => any_order.rotate_left(1),
+            None => {}
         }
+        self.last = self.filters.last(&self.order);
     }
 
     /// Starts with the next rows. If it's better, this already filters them. `state` is what the filters get. Returns how
@@ -183,12 +283,20 @@ impl<'a> Batch<'a> {
         self.whole.fill(None);
         self.is_filtered = match self.filters.filtering {
             Filtering::Adaptive => self.filter_first,
-            Filtering::First => true,
+            Filtering::First | Filtering::AnyOrder => true,
             Filtering::Together => false,
         };
         if self.is_filtered {
-            for number in 0..self.filters.kernels.len() {
-                unsafe { self.filter(source, number, state)? };
+            if std::mem::take(&mut self.is_new_order) || self.filters.filtering == Filtering::AnyOrder {
+                self.reorder();
+            }
+            let start = self.choice.is_some().then(Instant::now);
+            for position in 0..self.order.len() {
+                unsafe { self.filter(source, position, state)? };
+                if position == 0 && let (Some(choice), Some(start)) = (&mut self.choice, start) {
+                    let passed = self.left.as_ref().map_or(rows, |left| left.len());
+                    self.is_new_order = choice.measure(rows, passed, start.elapsed());
+                }
                 if self.count() == 0 {
                     break;
                 }
@@ -211,9 +319,10 @@ impl<'a> Batch<'a> {
         *self.few_pass.last_mut().unwrap() = needed * FEW_PASS < self.rows;
     }
 
-    unsafe fn filter(&mut self, source: &mut dyn Columns, number: usize, state: &GroupState) -> Result<()> {
+    unsafe fn filter(&mut self, source: &mut dyn Columns, position: usize, state: &GroupState) -> Result<()> {
+        let number = self.order[position];
         let (kernel, before) = (&self.filters.kernels[number], self.count());
-        self.load(source, &kernel.reads, number);
+        self.load(source, &kernel.reads, position);
         let mut state = GroupState { rows: self.numbers.as_mut_ptr(), ..*state };
         unsafe { kernel.run(&mut self.columns, before, self.few_pass[number], &raw mut state)? };
         let (passed, kept) = (state.passed as usize, state.buffered as usize);
@@ -235,19 +344,25 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Makes sure that these columns are there for the rows that are left. `filter` is the number of the one that reads them,
-    /// or how many there are.
-    fn load(&mut self, source: &mut dyn Columns, columns: &[usize], filter: usize) {
+    /// Makes sure that these columns are there for the rows that are left. `position` is the one of the filter that reads
+    /// them, or how many there are.
+    fn load(&mut self, source: &mut dyn Columns, columns: &[usize], position: usize) {
         for &column in columns {
             if self.is_loaded[column] {
                 continue;
             }
             self.is_loaded[column] = true;
+            if let Some(comparison) = &self.filters.comparisons[column] {
+                self.load(source, &comparison.columns, position);
+                let (sides, rows) = (comparison.columns.map(|side| self.columns[side]), self.count());
+                self.columns[column] = self.picked[column].compare(comparison, sides, rows);
+                continue;
+            }
             self.columns[column] = match &self.left {
                 None => *self.whole[column].get_or_insert_with(|| source.all(column)),
                 Some(rows) => {
                     // If a later filter leaves even fewer, these are picked from all values again.
-                    let is_last = self.filters.last[column] <= filter;
+                    let is_last = self.last[column] <= position;
                     let some = if is_last && self.whole[column].is_none() { source.some(column, rows) } else { None };
                     some.unwrap_or_else(|| {
                         let whole = *self.whole[column].get_or_insert_with(|| source.all(column));

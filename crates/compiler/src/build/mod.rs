@@ -8,7 +8,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Condition, Error, Expr, ExprKind, Input, Kind, Layout, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, Type, Value};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, Kind, Layout, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Schema, SortKey, Step, TextCondition, TextFunction, Type, Value};
 pub use output::MOST_WORDS_TO_MOVE;
 use std::collections::BTreeSet;
 use steps::Steps;
@@ -63,8 +63,16 @@ impl Pipelines {
             Kind::Rows(_) if table.filter.is_empty() && output.order.is_none() && !output.can_fail => limit.map(|limit| limit.saturating_add(offset)),
             _ => None,
         };
-        let is_filtered = !table.filter.is_empty();
-        Ok(Pipelines { columns: table.columns, conditions: table.conditions, is_filtered, filters: table.filters, enough, kind })
+        Ok(Pipelines {
+            is_filtered: !table.filter.is_empty(),
+            columns: table.columns,
+            conditions: table.conditions,
+            text_conditions: table.text_conditions,
+            filters: table.filters,
+            any_order: table.any_order,
+            enough,
+            kind,
+        })
     }
 }
 
@@ -116,12 +124,14 @@ struct Table<'a> {
     /// All of these have to be true.
     filter: Vec<Expr>,
     conditions: Vec<Condition>,
+    text_conditions: Vec<TextCondition>,
     /// What's known about each column in the rows that pass the filter.
     bounds: Vec<Bounds>,
     /// The ones that were needed so far.
     columns: Vec<PipelineColumn>,
-    /// See [`Pipelines::filters`].
+    /// See [`Pipelines::filters`] and [`Pipelines::any_order`].
     filters: Vec<Pipeline>,
+    any_order: usize,
     /// Whether the loops that are made now only get the rows that are left after these.
     after_filters: bool,
 }
@@ -131,31 +141,36 @@ impl Table<'_> {
         let before = |number: usize| schema.columns[number].bounds();
         let [safe, others] = filter.map_or_else(Default::default, |filter| filter::conjuncts(filter, &before));
         let filter = [&safe[..], &others].concat();
-        let conditions = filter::conditions(&filter, &before);
+        let (conditions, text_conditions) = (filter::conditions(&filter, &before), filter::text_conditions(&filter, &before));
         let bounds = filter::narrow(&filter, schema.columns.iter().map(|column| column.bounds()).collect());
-        let mut table = Table { schema, filter, conditions, bounds, columns: vec![], filters: vec![], after_filters: false };
+        let mut table = Table { schema, filter, conditions, text_conditions, bounds, columns: vec![], filters: vec![], any_order: 0, after_filters: false };
         table.make_filters(safe, others);
         table
     }
 
-    /// Makes one pipeline for all conditions on numbers, one for each that needs a function of text, and a last one for
-    /// those that can fail, which are still protected by the others.
+    /// Makes one pipeline for all conditions on numbers, one for each that needs text, and a last one for those that can
+    /// fail. That one is protected by all others, which don't rely on each other, so that they can run in any order.
     fn make_filters(&mut self, safe: Vec<Expr>, others: Vec<Expr>) {
-        let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. }));
-        let (texts, numbers): (Vec<Expr>, Vec<Expr>) = safe.into_iter().partition(is_text);
-        let mut done: Vec<Expr> = vec![];
-        for predicates in [numbers].into_iter().chain(texts.into_iter().map(|expr| vec![expr])).chain([others]) {
-            if predicates.is_empty() {
-                continue;
-            }
-            let mut steps = Steps::default();
-            let known = filter::narrow(&done, self.schema.columns.iter().map(|column| column.bounds()).collect());
-            for predicate in &predicates {
-                steps.keep(predicate, &mut |steps, input| self.input(steps, input, input.bounds(&|number| known[number])));
-            }
-            self.add_filter(steps);
-            done.extend(predicates);
+        let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. }) || input.compares_texts());
+        let (texts, numbers): (Vec<Expr>, Vec<Expr>) = safe.iter().cloned().partition(is_text);
+        let schema = self.schema;
+        for predicates in [numbers].into_iter().chain(texts.into_iter().map(|expr| vec![expr])) {
+            self.make_filter(&predicates, &|number| schema.columns[number].bounds());
         }
+        self.any_order = self.filters.len();
+        let known = filter::narrow(&safe, schema.columns.iter().map(|column| column.bounds()).collect());
+        self.make_filter(&others, &|number| known[number]);
+    }
+
+    fn make_filter(&mut self, predicates: &[Expr], known: &dyn Fn(usize) -> Bounds) {
+        if predicates.is_empty() {
+            return;
+        }
+        let mut steps = Steps::default();
+        for predicate in predicates {
+            steps.keep(predicate, &mut |steps, input| self.input(steps, input, input.bounds(known)));
+        }
+        self.add_filter(steps);
     }
 
     /// Adds a filter with these steps.
@@ -192,19 +207,36 @@ impl Table<'_> {
     }
 
     fn input(&mut self, steps: &mut Steps, input: &Expr, bounds: Bounds) -> Value {
-        let (column, function, rest) = match &input.kind {
-            ExprKind::Rest(text) => (text, None, true),
-            ExprKind::OfText { function, value } => (value, Some(function), false),
-            _ => (&Box::new(input.clone()), None, false),
+        let (column, rest) = match &input.kind {
+            ExprKind::Rest(text) => (self.column(text, None), true),
+            ExprKind::OfText { function, value } => (self.column(value, Some(function)), false),
+            ExprKind::Compare { op, left, right } => (self.comparison(*op, left, right), false),
+            _ => (self.column(input, None), false),
         };
-        let number = column.column_number();
-        let column = self.columns.iter().position(|c| c.number == number && c.function.as_ref() == function).unwrap_or_else(|| {
-            let column = &self.schema.columns[number];
-            let ty = function.map_or(column.ty.stored(), |function| function.stored());
-            self.columns.push(PipelineColumn { number, function: function.cloned(), ty, nullable: column.nullable });
-            self.columns.len() - 1
-        });
         steps.add_bounded(bounds, |out| Step::Column { out, column, rest })
+    }
+
+    /// The position of a column, or of a function of one.
+    fn column(&mut self, column: &Expr, function: Option<&TextFunction>) -> usize {
+        let number = column.column_number();
+        let column = &self.schema.columns[number];
+        let ty = function.map_or(column.ty.stored(), |function| function.stored());
+        self.find_or_add(PipelineColumn { number, function: function.cloned(), comparison: None, ty, nullable: column.nullable })
+    }
+
+    /// The same for comparing two columns with text.
+    fn comparison(&mut self, op: Comparison, left: &Expr, right: &Expr) -> usize {
+        let sides = [left, right].map(|side| self.column(side, None));
+        let nullable = sides.iter().any(|side| self.columns[*side].nullable);
+        let number = self.columns[sides[0]].number;
+        self.find_or_add(PipelineColumn { number, function: None, comparison: Some((op, sides)), ty: ColumnType::Int32, nullable })
+    }
+
+    fn find_or_add(&mut self, column: PipelineColumn) -> usize {
+        self.columns.iter().position(|other| *other == column).unwrap_or_else(|| {
+            self.columns.push(column);
+            self.columns.len() - 1
+        })
     }
 
     /// Adds the steps that skip rows.

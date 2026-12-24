@@ -5,6 +5,7 @@ mod groups;
 mod kernels;
 mod limit;
 mod memory;
+mod order;
 mod parquet;
 mod process;
 mod result;
@@ -259,7 +260,7 @@ impl Engine {
         stop: &Stop,
         start: impl Fn() -> Result<S> + Sync,
     ) -> Result<Vec<S>> {
-        let Pipelines { columns, conditions, enough, .. } = pipelines;
+        let Pipelines { columns, enough, .. } = pipelines;
         let (sender, ready) = crossbeam_channel::unbounded();
         let mut fetching = None;
         match table {
@@ -268,7 +269,7 @@ impl Engine {
                 drop(sender);
             }
             Table::Parquet(table) => {
-                let (mut morsels, pool) = (table.morsels(columns, conditions, *enough), self.read_buffers.clone());
+                let (mut morsels, pool) = (table.morsels(pipelines), self.read_buffers.clone());
                 let best = pipelines.best_first().map(|(key, needed)| table.best_first(&mut morsels, key, needed));
                 if let Some(bound) = best.filter(|_| !pipelines.is_filtered) {
                     stop.tighten(bound);

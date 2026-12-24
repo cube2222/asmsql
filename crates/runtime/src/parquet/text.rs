@@ -170,6 +170,8 @@ impl<'a> TextReader<'a> {
         self.dictionary.clear();
         // Kernels also look up some codes that aren't real.
         self.dictionary.resize(page.values.max(1), Text::default());
+        // Functions of text can read some more.
+        self.dictionary.reserve(TEXT_SLACK / size_of::<Text>());
         let mut at = page.whole(buffer).as_ptr();
         unsafe { read_plain(&mut at, &mut self.dictionary[..page.values]) };
     }

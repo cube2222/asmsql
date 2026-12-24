@@ -2,7 +2,8 @@
 //! with less than 32 or more than 64 bits.
 
 use super::unsupported;
-use crate::{Arithmetic, Comparison, Expr, ExprKind, Result, TextFunction, Type};
+use crate::{Arithmetic, Comparison, End, Expr, ExprKind, Pattern, Result, TextFunction, TextList, TextRange, Type};
+use std::sync::Arc;
 
 pub const MAX_DIGITS: u8 = 38;
 
@@ -122,7 +123,6 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             Ok(Expr::compare(op, left, right))
         }
         _ if left.ty == right.ty && left.ty.is_float() => Ok(Expr::compare(op, left.float_order(), right.float_order())),
-        _ if left.ty == Type::Text => unsupported("comparing text with other columns"),
         (Some(_), None) if left.ty == right.ty => Ok(Expr::compare(op.swapped(), right, left)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
@@ -158,8 +158,42 @@ pub fn against_text(op: Comparison, value: Expr, text: &str) -> Result<Expr> {
     match op {
         Comparison::Eq => Ok(is_same(value)),
         Comparison::Ne => Ok(is_same(value).negated()),
-        _ => unsupported(format!("`{op:?}` with text")),
+        Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {
+            let end = Some(End::new(text.as_bytes(), matches!(op, Comparison::Le | Comparison::Ge)));
+            let is_start = matches!(op, Comparison::Gt | Comparison::Ge);
+            let range = if is_start { TextRange { from: end, to: None } } else { TextRange { from: None, to: end } };
+            Ok(Expr::of_text(TextFunction::Within(range), value))
+        }
     }
+}
+
+/// Both conditions. If they are about the order of the same text, they become a single one.
+pub fn and(left: Expr, right: Expr) -> Expr {
+    let range = |expr: &Expr| match &expr.kind {
+        ExprKind::OfText { function: TextFunction::Within(range), value } => Some((range.clone(), (**value).clone())),
+        _ => None,
+    };
+    match (range(&left), range(&right)) {
+        (Some((a, value)), Some((b, other))) if value == other => Expr::of_text(TextFunction::Within(a.and(b)), value),
+        _ => left.and(right),
+    }
+}
+
+pub fn like(value: Expr, pattern: &Pattern) -> Expr {
+    let function = match pattern.only() {
+        Some(text) => TextFunction::Equals(text.into()),
+        None => TextFunction::Like(Arc::new(pattern.clone())),
+    };
+    Expr::of_text(function, value)
+}
+
+/// Whether the value is one of several texts.
+pub fn one_of_texts(value: Expr, texts: Vec<Arc<[u8]>>) -> Expr {
+    let function = match &texts[..] {
+        [only] => TextFunction::Equals(only.clone()),
+        _ => TextFunction::In(Arc::new(TextList::new(texts))),
+    };
+    Expr::of_text(function, value)
 }
 
 /// The same comparison for numbers with another scale.

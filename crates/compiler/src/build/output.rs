@@ -142,7 +142,7 @@ impl<'a> Groups<'a> {
     }
 
     fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
-        self.column(steps, input.column_number())
+        steps.of_group(input, &mut |steps, input| self.column(steps, input.column_number()))
     }
 
     fn column(&mut self, steps: &mut Steps, number: usize) -> Value {
@@ -169,7 +169,7 @@ fn keys(steps: &mut Steps, table: &Table, stored: &Stored) -> Vec<Value> {
         });
     }
     let bounds = |number: usize| table.bounds(&stored.keys[number]);
-    let keys = stored.derived.iter().map(|key| steps.expression(&key.simplified(&bounds), &mut |_, input| values[input.column_number()])).collect();
+    let keys = stored.derived.iter().map(|key| steps.expression(&key.simplified(&bounds), &mut |steps, input| steps.of_group(input, &mut |_, input| values[input.column_number()]))).collect();
     steps.change_input();
     keys
 }

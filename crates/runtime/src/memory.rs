@@ -15,7 +15,7 @@ const MORSEL: usize = 128 * 1024;
 pub struct MemoryColumn {
     ty: Type,
     rows: usize,
-    /// With room to read up to the next multiple of `ROWS_PER_STEP`.
+    /// With room to read up to the next multiple of `ROWS_PER_STEP`, and [`TEXT_SLACK`] bytes after the last row.
     values: Vec<u8>,
     /// A bit for each row, set if it isn't null, or `None` if none are. Has whole groups of 64.
     valid: Option<Vec<u8>>,
@@ -28,9 +28,10 @@ pub struct MemoryColumn {
 
 impl MemoryColumn {
     fn new(ty: Type, rows: usize, bytes: impl Iterator<Item = u8>, present: impl Iterator<Item = i64>) -> Self {
-        let mut values = Vec::with_capacity(rows.next_multiple_of(ROWS_PER_STEP) * ty.stored().width());
+        let size = rows.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK;
+        let mut values = Vec::with_capacity(size);
         values.extend(bytes);
-        values.resize(rows.next_multiple_of(ROWS_PER_STEP) * ty.stored().width(), 0);
+        values.resize(size, 0);
         let range = |(min, max): (i64, i64), v: i64| (min.min(v), max.max(v));
         let present = present.map(|v| if ty.is_float() { float_order(v, ty.stored()) } else { v });
         let (min, max) = present.fold((i64::MAX, i64::MIN), range);
@@ -172,7 +173,9 @@ impl Columns for MemoryBatch<'_> {
             return None;
         }
         let texts = unsafe { from_raw_parts(stored.values.cast::<Text>(), self.rows) };
-        let texts: Vec<Text> = rows.iter().map(|row| texts[*row as usize]).collect();
+        let mut texts: Vec<Text> = rows.iter().map(|row| texts[*row as usize]).collect();
+        // Functions can read some more.
+        texts.reserve(TEXT_SLACK / size_of::<Text>());
         let results = &mut self.results[column];
         results.resize((BATCH + ROWS_PER_STEP) * ColumnType::Int64.width(), 0);
         unsafe { function(texts.as_ptr(), rows.len(), results.as_mut_ptr()) };

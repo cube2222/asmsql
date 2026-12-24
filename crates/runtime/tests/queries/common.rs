@@ -195,6 +195,21 @@ impl TestColumn {
         constant(number, self.ty)
     }
 
+    /// A condition on text that the smallest and largest one of a row group can rule out, or make certain.
+    fn range_of_texts(&self, random: &mut Random) -> String {
+        let mut start = || {
+            let len = random.below(12);
+            random.pick(&self.texts).chars().take(len).collect::<String>().replace('\'', "''")
+        };
+        let (start, other) = (start(), start());
+        let not = random.pick(&["", "NOT "]);
+        if random.below(2) == 0 {
+            return format!("{} {not}BETWEEN '{start}' AND '{other}'", self.name);
+        }
+        let start: String = start.chars().flat_map(|char| ['%', '_', '\\'].contains(&char).then_some('\\').into_iter().chain([char])).collect();
+        format!("{} {not}LIKE '{start}%' ESCAPE '\\'", self.name)
+    }
+
     /// Something to calculate with the column, and its type.
     fn aggregate(&self, random: &mut Random) -> (String, Type) {
         let name = &self.name;
@@ -220,7 +235,7 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
                 let other = random.pick(columns).aggregate(&mut random).0;
                 outputs.insert(random.below(outputs.len()), other);
             }
-            let op = random.pick(if column.ty == Type::Text { &["=", "<>"][..] } else { &["=", "<>", "<", "<=", ">", ">="] });
+            let op = random.pick(&["=", "<>", "<", "<=", ">", ">="]);
             let (min, max) = limits(column.ty);
             let constant = match random.below(6) {
                 _ if column.ty.is_float() || column.ty == Type::Text => column.sample(&mut random),
@@ -229,7 +244,11 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
                 1 => constant(*random.pick(&[min, max]), column.ty),
                 _ => column.sample(&mut random),
             };
-            let filter = if i == 0 { String::new() } else { format!(" WHERE {} {op} {constant}", column.name) };
+            let filter = match i {
+                0 => String::new(),
+                _ if column.ty == Type::Text && random.below(2) == 0 => format!(" WHERE {}", column.range_of_texts(&mut random)),
+                _ => format!(" WHERE {} {op} {constant}", column.name),
+            };
             queries.push(format!("SELECT {} FROM {table}{filter}", outputs.join(", ")));
         }
     }

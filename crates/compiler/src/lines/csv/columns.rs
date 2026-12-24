@@ -10,6 +10,7 @@ use std::{mem::offset_of, ops::Range};
 pub struct LineSearch {
     /// The file, or a part of it. All places are distances from here.
     pub bytes: *const u8,
+    /// The number after those of the last bytes must not be 0.
     pub breaks: *const u64,
     /// Where the first line starts, and the end of the last one. There has to be at least one byte. Afterwards, `from` is where the
     /// next line starts.
@@ -40,7 +41,9 @@ pub fn lines(with_empty: bool) -> Function {
     let count = f.variable(zero);
     // The marks of the current 64 bytes that are left, and where these start.
     let number = f.lsr_x(start, 6);
-    let marks = f.ldr_x_at(breaks, number);
+    let from = f.add_p_scaled(breaks, number, 3);
+    let marks = f.ldr_x(from, 0);
+    let from = f.variable(from);
     let ones = f.constant::<X>(u64::MAX);
     let later = f.lsl_x_by(ones, start);
     let marks = f.and_x(marks, later);
@@ -76,14 +79,15 @@ pub fn lines(with_empty: bool) -> Function {
     f.branch_not_zero(marks, next);
 
     f.place(more);
-    let after = f.add_x_imm(base, 64);
-    f.set(base, after);
-    f.branch_x(base, Cond::AboveEq, to, done);
-    let number = f.lsr_x(base, 6);
-    let loaded = f.ldr_x_at(breaks, number);
+    let after = f.add_p_imm(from, 8);
+    f.set(from, after);
+    let loaded = f.ldr_x(after, 0);
     f.set(marks, loaded);
     f.branch_zero(loaded, more);
-    f.jump(next);
+    let distance = f.distance(from, breaks);
+    let place = f.lsl_x(distance, 3);
+    f.set(base, place);
+    f.branch_x(base, Cond::Below, to, next);
 
     f.place(done);
     f.str_x(start, search, offset_of!(LineSearch, from));
@@ -172,8 +176,8 @@ impl ColumnFinder {
         let next = f.place_here();
         let row = if self.some { f.ldr_w_at(rows, number) } else { f.get(number) };
         let (start, end) = (f.ldr_w_at(starts, row), f.ldr_w_at(ends, row));
-        let (marks, left, sums) = (f.uninitialized(), f.uninitialized(), f.uninitialized());
-        let mut line = Line { separators, places, row: f.variable(row), end: f.variable(end), base: f.variable(start), marks, left, sums, f };
+        let (marks, left, sums, next_marks) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
+        let mut line = Line { separators, places, row: f.variable(row), end: f.variable(end), base: f.variable(start), marks, left, sums, next: next_marks, f };
         if self.columns[0] == 0 {
             line.write(0, start);
         }
@@ -225,6 +229,8 @@ struct Line {
     /// While counting: how many separators are still needed, and for each byte of the marks, how many there are up to the end of it.
     left: Var<X>,
     sums: Var<X>,
+    /// While skipping bytes without separators.
+    next: Var<P>,
 }
 
 /// The blocks for a column that's usually near.
@@ -319,7 +325,22 @@ impl Line {
         f.set(self.base, base);
         f.branch_x(base, Cond::Above, self.end, missing);
         self.load();
-        self.f.jump(again);
+        // Without any separator, this goes on with whole numbers until there is one. The end of the line is one as well.
+        let f = &mut self.f;
+        f.branch_not_zero(self.marks, again);
+        let number = f.lsr_x(self.base, 6);
+        let next = f.add_p_scaled(self.separators, number, 3);
+        f.set(self.next, next);
+        let skip = f.place_here();
+        let next = f.add_p_imm(self.next, 8);
+        f.set(self.next, next);
+        let marks = f.ldr_x(next, 0);
+        f.set(self.marks, marks);
+        f.branch_zero(marks, skip);
+        let distance = f.distance(self.next, self.separators);
+        let base = f.lsl_x(distance, 3);
+        f.set(self.base, base);
+        f.jump(again);
 
         // The same happens for all columns after this one.
         let f = &mut self.f;

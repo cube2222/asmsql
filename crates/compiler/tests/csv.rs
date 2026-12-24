@@ -213,7 +213,8 @@ fn finds_lines() {
         let mut file = file(random, len);
         file.push(b'\n');
         file.shrink_to_fit();
-        let breaks = bits(file.iter().map(|byte| *byte == b'\n'), 0);
+        let mut breaks = bits(file.iter().map(|byte| *byte == b'\n'), 1);
+        *breaks.last_mut().unwrap() = 1;
         let from = random.below(file.len());
         for (with_empty, kernels) in &kernels {
             let expected = simple_lines(&file, from, *with_empty);

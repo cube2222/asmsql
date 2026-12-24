@@ -62,6 +62,8 @@ impl Marks {
         let [separators, breaks, quotes] = [&mut self.separators, &mut self.breaks, &mut self.quotes].map(|marks| marks.as_mut_ptr());
         let marked = Marked { bytes: bytes.as_ptr(), separators, breaks, quotes };
         self.before_quotes = count.min(2 * unsafe { marker(kind)(&marked, steps) } as usize);
+        // The search for lines ends here.
+        self.breaks[count] = u64::MAX;
         // Whatever comes after the bytes doesn't count.
         let last = u64::MAX >> (count * 64 - bytes.len());
         for marks in [&mut self.separators, &mut self.breaks, &mut self.quotes] {

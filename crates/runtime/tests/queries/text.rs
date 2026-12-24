@@ -310,6 +310,8 @@ fn regular_expressions() {
     let random = &mut Random(setting("REGEX_SEED", 1) as u64);
     let words = ["a", "b", "aab", "k", "K", "é", "É", "€", " ", "\n", "_", "7", "42", "www.", "https://", "http://", "/", "example.com", "ab", "aaaaaaaaaaaaaaaaaaaa", "\u{212a}"];
     let mut texts: Vec<String> = (0..60).map(|i| (0..random.below([3, 8, 25][i % 3])).map(|_| *random.pick(&words)).collect()).collect();
+    // Some are long, with many places that match.
+    texts[..3].iter_mut().for_each(|text| *text = (0..400).map(|_| *random.pick(&["a", "b", "ab ", "aab", "k", "é"])).collect());
     texts.push(String::new());
     let rows = 300;
     let values = |random: &mut Random| (0..rows).map(|_| (random.below(20) > 0).then(|| random.below(61) as i64)).collect();

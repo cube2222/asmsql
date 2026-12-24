@@ -2,6 +2,9 @@
 """Compares our kernels for regular expressions with RE2, each on one core: compare.py [part of a pattern or of a file's name]
 
 Needs `build_re2.sh` once before, and DuckDB for the strings. Prints ns per string, GB/s, and how many times faster we are.
+
+With `compare.py --growth`, it replaces all matches in a single string that gets longer and longer, and prints how many ns that
+takes per byte. If that grows with the length, a pattern takes more than linear time.
 """
 import subprocess, sys
 from pathlib import Path
@@ -63,16 +66,67 @@ CASES = [
     ("reviews", "matches", r"([a-z]+ )+([a-z]+ )+zebra", ""),
     ("reviews", "extract", r"(\w+) (\w+) (\w+)\W*$", ""),
     ("comments", "matches", r"(a|e|i|o|u)+[a-z]*x", ""),
+    # Many matches in each string, and with a bitmap.
+    ("referers", "replace_all", r"([a-z]+[./])+", "x"),
+    ("comments", "replace_all", r"(e|s)+ ?", "x"),
+    ("comments", "replace_all", r"\w+?s", "x"),
+    ("logs", "replace_all", r"(\w+) (\w+)", r"\2 \1"),
+    ("reviews", "replace_all", r"(e|s)+ ?", "x"),
+    ("reviews", "replace_all", r"t.*?e", "x"),
+]
+LENGTHS = [9_000, 90_000, 300_000, 3_000_000]
+GROWING = [
+    ("ab ", r"(a+b)+"),
+    ("ab ", r"(a|b)+c?"),
+    ("ab ", r"\w+?b"),
+    ("ab ", r"a.*?b"),
+    ("ab ", r"(a*)*"),
+    ("ab ", r"((a|b)+ ?){1,3}"),
+    ("ab, ", r"(\w+,? ?){2}"),
+    # Each search has to look at everything after it.
+    ("ab ", r"a.*x|b"),
+    ("ab ", r"a([^x]*x|)"),
+    ("ab ", r"(a|b| )*x|a"),
+    # A single match, or none.
+    ("ab ", r"a.*b"),
+    ("ab ", r"(a+b ?)+x"),
+    # Without a bitmap.
+    ("ab ", r"[a-z]+"),
+    ("ab ", r"a[^a]*"),
 ]
 
 
-def main():
-    wanted = sys.argv[1] if len(sys.argv) > 1 else ""
-    cases = [case for case in CASES if wanted in case[0] or wanted in case[2]]
+def build():
+    """The program with our kernels."""
     subprocess.run(["cargo", "bench", "-p", "compiler", "--bench", "regex", "--no-run"], cwd=repo, check=True, capture_output=True)
     built = subprocess.run(["cargo", "bench", "-p", "compiler", "--bench", "regex", "--no-run", "--message-format=json"], cwd=repo, check=True, capture_output=True, text=True)
-    ours = next(line.split('"executable":"')[1].split('"')[0] for line in built.stdout.splitlines() if '"executable":"' in line)
+    return next(line.split('"executable":"')[1].split('"')[0] for line in built.stdout.splitlines() if '"executable":"' in line)
+
+
+def growth(ours):
+    print(f"{'ns per byte':24}{'':8}" + "".join(f"{length // 1000:>9} KB" for length in LENGTHS))
+    for piece, pattern in GROWING:
+        for engine, program in [("RE2", str(repo / "target/re2/bench")), ("ours", ours)]:
+            times, results = [], ""
+            for length in LENGTHS:
+                file = strings / "growing"
+                file.write_text(piece * (length // len(piece)) + "\n")
+                try:
+                    output = subprocess.run([program, "replace_all", pattern, "x", str(file)], check=True, capture_output=True, text=True, timeout=30).stdout.split()
+                    times.append(f"{float(output[0]) / length:12.2f}")
+                    results += f" {output[1]}"
+                except subprocess.TimeoutExpired:
+                    times.append(f"{'> 3 s':>12}")
+            print(f"{pattern:24}{engine:8}{''.join(times)}   results:{results}", flush=True)
+
+
+def main():
+    ours = build()
     strings.mkdir(parents=True, exist_ok=True)
+    wanted = sys.argv[1] if len(sys.argv) > 1 else ""
+    if wanted == "--growth":
+        return growth(ours)
+    cases = [case for case in CASES if wanted in case[0] or wanted in case[2]]
     sizes = {}
     for name in {case[0] for case in cases}:
         file = strings / name

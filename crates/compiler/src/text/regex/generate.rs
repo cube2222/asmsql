@@ -12,7 +12,8 @@
 //! Many choices don't need that, because the next byte already tells which option is right. For example, no `/` can be
 //! part of `[^/]+`, so if that's what comes next, the run has to end there.
 //!
-//! If the pattern has a bitmap, choices and runs first check whether they were in the same place before.
+//! If the pattern has a bitmap, choices and runs first check whether they were in the same place before. That also helps later
+//! searches in the same string, see [`Matcher::forget_start`].
 
 use super::{
     Goal, Part, Regex,
@@ -357,9 +358,15 @@ impl<'a> Matcher<'a> {
         self.f.set(position, next);
     }
 
-    /// Emits the search for the first match that starts at `from` or later. This is only possible once.
+    /// Emits the search for the first match. This is only possible once.
     fn search(&mut self, found: Label, none: Label) {
-        let (finder, least) = (Finder::new(self.regex), shortest(&self.regex.program));
+        let last = self.start_string(none);
+        self.search_from(found, none, last);
+    }
+
+    /// Emits what comes before all searches in the same string. Returns the last place where a match could start.
+    fn start_string(&mut self, none: Label) -> Var<X> {
+        let least = shortest(&self.regex.program);
         let least = self.f.constant::<X>(least as u64);
         self.f.branch_x(self.len, Cond::Below, least, none);
         // If the string ends with something else than all matches, there's no need to look at the rest. There's at least one byte,
@@ -372,9 +379,13 @@ impl<'a> Matcher<'a> {
         if self.regex.has_bitmap {
             self.clear_bitmap();
         }
-        // The last place where a match could start.
         let last = self.f.sub_x(self.len, least);
-        let last = self.f.variable(last);
+        self.f.variable(last)
+    }
+
+    /// Emits the search for the first match that starts at `from` or later, but not after `last`.
+    fn search_from(&mut self, found: Label, none: Label, last: Var<X>) {
+        let finder = Finder::new(self.regex);
         let candidate = self.f.get(self.from);
         let candidate = self.f.variable(candidate);
         let another = self.f.label();
@@ -510,6 +521,34 @@ impl<'a> Matcher<'a> {
         let fewer = f.sub_x_imm(left, 32);
         f.set(left, fewer);
         f.branch_x_imm(left, Cond::Gt, 0, next);
+    }
+
+    /// Clears what the bitmap says about `from`, before another search starts there.
+    ///
+    /// The rest can stay, so all searches in a string together take linear time. Whatever was tried after the end of the last
+    /// match has failed, together with everything that can follow from it, or the match would have ended there. So it would only
+    /// fail again. But right at the end, there's also what led to the match.
+    fn forget_start(&mut self) {
+        let f = &mut *self.f;
+        let place = f.lsr_x(self.from, 3);
+        let place = f.add_p(self.bitmap, place);
+        let place = f.variable(place);
+        let shift = f.and_x_imm(self.from, Mask(BitRange { start: 0, len: 3 }));
+        let (one, all) = (f.constant::<X>(1), f.constant::<X>(u64::MAX));
+        let bit = f.lsl_x_by(one, shift);
+        let others = f.eor_x(bit, all);
+        let others = f.variable(others);
+        let rows = f.constant::<X>(self.shape.row_count as u64);
+        let rows = f.variable(rows);
+        let next = f.place_here();
+        let known = f.ldr_x(place, 0);
+        let known = f.and_x(known, others);
+        f.str_x(known, place, 0);
+        let after = f.add_p(place, self.row_size);
+        f.set(place, after);
+        let fewer = f.sub_x_imm(rows, 1);
+        f.set(rows, fewer);
+        f.branch_not_zero(rows, next);
     }
 
     // ---- Going from one instruction to the next ----
@@ -1170,8 +1209,15 @@ impl<'a> Matcher<'a> {
         let done = self.f.variable(zero);
         let to = self.f.get(strings);
         let to = self.f.variable(to);
+        let last_start = self.start_string(none);
+        let first = self.f.label();
+        self.f.jump(first);
         let again = self.f.place_here();
-        self.search(found, none);
+        if self.regex.has_bitmap {
+            self.forget_start();
+        }
+        self.f.place(first);
+        self.search_from(found, none, last_start);
 
         self.f.place(found);
         let [start, stop] = [self.slots[0], self.slots[1]];

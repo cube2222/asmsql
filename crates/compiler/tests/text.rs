@@ -122,20 +122,30 @@ fn text(numbers: &[u8]) -> Text {
     Text { first: number(0), rest: number(8) }
 }
 
+/// A longer string with only a few different words, so that a pattern matches in many places.
+fn repetitive(random: &mut Random) -> Vec<u8> {
+    let words: Vec<&str> = (0..1 + random.below(3)).map(|_| ["a", "b", "ab ", "k", "é", "aab", " ", "€", "a%"][random.below(9)]).collect();
+    let mut text = String::new();
+    (0..random.below(300)).for_each(|_| text += words[random.below(words.len())]);
+    text.into_bytes()
+}
+
 /// Parts of patterns that often match the words in `texts`.
-fn regex(random: &mut Random, depth: usize) -> String {
-    const PARTS: [&str; 34] = [
-        "a", "b", "k", "K", "é", "рост", "€", "😀", " ", "%", ".", "[ab]", "[^a]", "[a-z]", "[A-Za-z]", "\\w", "\\W", "\\d", "\\s", "[é-ю]", "[^é😀]", "[aé]", "kiosk", "osk", "longer one", "32 characters", "^", "$", "\\b",
-        "\\B", "", "(?i:k)", "(?i:É)", "[a-k%]",
-    ];
+const PARTS: [&str; 34] = [
+    "a", "b", "k", "K", "é", "рост", "€", "😀", " ", "%", ".", "[ab]", "[^a]", "[a-z]", "[A-Za-z]", "\\w", "\\W", "\\d", "\\s", "[é-ю]", "[^é😀]", "[aé]", "kiosk", "osk", "longer one", "32 characters", "^", "$", "\\b",
+    "\\B", "", "(?i:k)", "(?i:É)", "[a-k%]",
+];
+
+/// A random pattern that's made of some parts.
+fn regex(random: &mut Random, depth: usize, parts: &[&str]) -> String {
     const REPEATED: [&str; 14] = ["*", "+", "?", "*?", "+?", "??", "{2}", "{2,}", "{1,3}", "{0,2}?", "{3,5}", "{2,3}?", "{0}", "{4}"];
     match random.below(if depth == 0 { 3 } else { 9 }) {
-        0..3 => PARTS[random.below(PARTS.len())].into(),
-        3 | 4 => (0..2 + random.below(3)).map(|_| regex(random, depth - 1)).collect(),
-        5 => (0..2 + random.below(2)).map(|_| regex(random, depth - 1)).collect::<Vec<_>>().join("|"),
-        6 => format!("({})", regex(random, depth - 1)),
+        0..3 => parts[random.below(parts.len())].into(),
+        3 | 4 => (0..2 + random.below(3)).map(|_| regex(random, depth - 1, parts)).collect(),
+        5 => (0..2 + random.below(2)).map(|_| regex(random, depth - 1, parts)).collect::<Vec<_>>().join("|"),
+        6 => format!("({})", regex(random, depth - 1, parts)),
         _ => {
-            let (part, repeated) = (regex(random, depth - 1), REPEATED[random.below(REPEATED.len())]);
+            let (part, repeated) = (regex(random, depth - 1, parts), REPEATED[random.below(REPEATED.len())]);
             format!("{}{part}){repeated}", ["(", "(?:"][random.below(2)])
         }
     }
@@ -147,9 +157,12 @@ fn regular_expressions() {
     let rounds = std::env::var("REGEX_ROUNDS").map_or(3000, |rounds| rounds.parse().unwrap());
     for seed in 0..rounds {
         let mut random = Random(seed);
-        let strings = texts(&mut random);
+        let mut strings = texts(&mut random);
+        if seed % 8 == 0 {
+            strings.extend((0..4).map(|_| repetitive(&mut random)));
+        }
         let views = Views::new(&strings, &mut random);
-        let mut pattern = regex(&mut random, 1 + seed as usize % 4);
+        let mut pattern = regex(&mut random, 1 + seed as usize % 4, &PARTS);
         if random.below(4) == 0 {
             pattern = format!("(?:{pattern})$");
         }
@@ -165,6 +178,54 @@ fn regular_expressions() {
     }
     println!("{tested} regular expressions, {with_bitmap} with a bitmap");
     assert!(with_bitmap * 10 > tested && with_bitmap * 10 < 9 * tested);
+}
+
+/// Replaces all matches where they are right next to each other, and some are empty. The bytes after a string could be part of a
+/// match as well.
+#[test]
+fn matches_next_to_each_other() {
+    let rounds = std::env::var("REGEX_ROUNDS").map_or(6000, |rounds| rounds.parse().unwrap());
+    let (mut with_bitmap, mut tested) = (0, 0);
+    for seed in 0..rounds {
+        let mut random = Random(seed);
+        let letters = |random: &mut Random, len: usize| (0..len).map(|_| b"aaabbc"[random.below(6)]).collect::<Vec<u8>>();
+        let strings: Vec<Vec<u8>> = (0..30).map(|i| { let len = random.below(8) + [0, 13][i % 2]; letters(&mut random, len) }).collect();
+        let mut views = Views::new(&strings, &mut random);
+        for (memory, text) in views.memory.iter_mut().zip(&strings) {
+            memory[text.len()..].copy_from_slice(&letters(&mut random, TEXT_SLACK));
+        }
+        let pattern = match seed {
+            // What's left from the search before the second match must not make it start at the wrong alternative.
+            0 => "(?:c|)(?:ab)*?|ab".into(),
+            _ => regex(&mut random, 2 + seed as usize % 3, &["a", "b", "c", "[ab]", "", "", "$", "ab"]),
+        };
+        let Ok(regex) = Regex::replace(&pattern, "<\\0>", "g") else { continue };
+        tested += 1;
+        with_bitmap += regex.has_bitmap() as usize;
+        check(&TextFunction::Regex(regex.into()), &strings, &views, seed % 10 == 0, |_| true);
+    }
+    println!("{tested} regular expressions, {with_bitmap} with a bitmap");
+    assert!(with_bitmap * 5 > tested);
+}
+
+/// These would take minutes if every search started from scratch, because there are a million matches.
+#[test]
+fn many_matches_in_a_long_string() {
+    const COUNT: usize = 1_000_000;
+    let mut random = Random(3);
+    let strings = ["ab ".repeat(COUNT).into_bytes()];
+    let views = Views::new(&strings, &mut random);
+    for (pattern, each) in [("(a+b)+", "x "), ("(a|b)+c?", "x "), ("\\w+?b", "x "), ("a.*?b", "x "), ("a([^x]*x|)", "xb "), ("a.*x|b", "ax "), ("(a|b| )*x|a", "xb "), ("(a|b)*?( |c)", "x")] {
+        let function = TextFunction::Regex(Regex::replace(pattern, "x", "g").unwrap().into());
+        let WorkSize { strings: new, stack, bitmap } = function.work_size([strings[0].len()].into_iter());
+        let mut memory = [new, stack, bitmap].map(Vec::<u8>::with_capacity);
+        let [new, stack, bitmap] = memory.each_mut().map(|memory| memory.as_mut_ptr());
+        let mut result = [0; 16];
+        let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
+        unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), 1, result.as_mut_ptr(), &TextWork { strings: new, stack, bitmap }) };
+        let result = text(&result);
+        assert!(unsafe { result.bytes() } == each.repeat(COUNT).as_bytes(), "{pattern}");
+    }
 }
 
 #[test]

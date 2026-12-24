@@ -34,6 +34,7 @@ use marks::Marks;
 use sample::Density;
 use split::{Joined, Piece, STATES, Split, State};
 use std::{
+    collections::HashMap,
     ops::Range,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -328,6 +329,8 @@ pub struct Scan<'a> {
     ready: Mutex<Vec<(Piece, Option<State>)>>,
     /// Memory for the marks of the next pieces.
     spare: Mutex<Vec<Marks>>,
+    /// For files that have their own format, by their first line. Others may have the same one.
+    adapted: Mutex<HashMap<Vec<u8>, Arc<Finders>>>,
 }
 
 struct FileScan {
@@ -336,14 +339,14 @@ struct FileScan {
     first: usize,
     /// If the file has its own format, what finds the fields there. This is set before anything else of the file is processed, but
     /// only if there are formats for single files.
-    finders: OnceLock<std::result::Result<Option<Finders>, (usize, String)>>,
+    finders: OnceLock<std::result::Result<Option<Arc<Finders>>, (usize, String)>>,
 }
 
 impl<'a> Scan<'a> {
     pub fn new(table: &'a LineTable, piece: usize, pipelines: &Pipelines, kernels: &'a TextKernels<'a>) -> Self {
         let first = first_morsels(&table.files, piece).into_iter();
         let files = table.files.iter().zip(first).map(|(file, first)| FileScan { split: Split::new(file.pieces(piece)), first, finders: OnceLock::new() }).collect();
-        Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), files, ready: Mutex::default(), spare: Mutex::default() }
+        Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), files, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
@@ -369,8 +372,15 @@ impl<'a> Scan<'a> {
     }
 
     fn see_first_line(&self, file: usize, line: &[u8]) {
-        let format = &self.table.format;
-        self.files[file].finders.get_or_init(|| Ok(format.adapt(line, &self.plan.columns)?.map(|format| self.plan.finders_for(&*format))));
+        self.files[file].finders.get_or_init(|| {
+            if let Some(finders) = self.adapted.lock().unwrap().get(line) {
+                return Ok(Some(finders.clone()));
+            }
+            let Some(format) = self.table.format.adapt(line, &self.plan.columns)? else { return Ok(None) };
+            let finders = Arc::new(self.plan.finders_for(&*format));
+            self.adapted.lock().unwrap().insert(line.to_vec(), finders.clone());
+            Ok(Some(finders))
+        });
     }
 
     fn finders(&self, file: usize) -> Result<&Finders> {

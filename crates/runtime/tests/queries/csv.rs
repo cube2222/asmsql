@@ -79,6 +79,10 @@ fn values() {
     }
     let message = error_of(query(10, COMMAS, "a,b\n1,x\n2,\"y\n3,z\n", "SELECT b FROM t"));
     assert_eq!(message, "file 000, at byte 10: this value starts with a quote, but there's no other one that ends it");
+    // The same if that's the first value of a file that's larger than the sample.
+    let engine = Engine::new(Options { lines: LineOptions { sample: 10, ..Default::default() }, ..Default::default() });
+    let file = "\"a,b\n".to_string() + &"1,x\n".repeat(100_000);
+    assert!(error_of(open(&engine, COMMAS, &[file], false).map(|_| ())).contains("at byte 0: this value starts with a quote"));
 }
 
 #[test]
@@ -111,6 +115,7 @@ fn headers() {
         // Numbers fit other numbers, and those that start with zeros as well, although they are text.
         ("1.5,1\n2,3\n", "column0 column1"),
         ("007,1\n5,3\n", "column0 column1"),
+        ("99999999999999999999,1\n5,3\n", "column0 column1"),
     ] {
         let (names, rows) = read(file);
         assert_eq!(names.join(" "), expected, "{file:?}");
@@ -150,6 +155,7 @@ fn delimiters() {
         ("a;b;c\n1;2;3\n4;5\n6;7;8\n", vec!["a", "b", "c"]),
         ("text\nhello; world\nbye\n", vec!["text"]),
         ("text\nhello\n", vec!["text"]),
+        ("a text; with more\nx\ny\nz\n", vec!["a text; with more"]),
         ("\u{feff}\n\na;b\n1;2\n", vec!["a", "b"]),
     ] {
         assert_eq!(columns(file), expected, "{file:?}");
@@ -159,6 +165,11 @@ fn delimiters() {
 /// Files of which the columns are in another order, or where some are missing.
 #[test]
 fn several_files() {
+    // Names that come more than once are in the same order in all files.
+    let mut engine = engine_with(10, Filtering::Adaptive);
+    engine.add("t", open(&engine, COMMAS, &["x,x,y\n1,2,3\n", "y,x,z,X\n6,4,0,5\n"], false).unwrap());
+    assert_eq!(texts(cells(&engine.query("SELECT x, x_1, y FROM t").unwrap())), [["1", "2", "3"], ["4", "5", "6"]].map(|row| row.map(|text| Some(text.to_string())).to_vec()));
+
     let first = "a,b,c\n1,x,1.5\n";
     for (other, expected) in [
         ("a,b,c\n2,y,2.5\n3,z,3.5\n", Ok(["2 y 2.5", "3 z 3.5"])),

@@ -174,3 +174,66 @@ impl Marks {
         self.breaks.as_ptr()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compiler::LINES_SLACK;
+
+    /// The state after a byte.
+    fn next(state: State, byte: u8) -> State {
+        match (state, byte) {
+            // Either the end of a string, or half of a quote in it.
+            (QUOTED, b'"') => START,
+            (QUOTED, _) | (START, b'"') => QUOTED,
+            (_, b',' | b'\n') => START,
+            _ => INSIDE,
+        }
+    }
+
+    /// Compares the marks for each state with those from looking at one byte after the other.
+    fn check(bytes: &[u8], marks: &mut Marks) {
+        let padded = [bytes, &[b'"'; LINES_SLACK]].concat();
+        for from in [EMPTY, START, INSIDE, QUOTED] {
+            let after = marks.mark(&padded[..bytes.len()], Marker { delimiter: b',', separators: true });
+            marks.start_in(from);
+            // What comes before the first line only matters if there's nothing else.
+            let (mut state, mut breaks) = (if from == EMPTY { START } else { from }, vec![]);
+            for (at, byte) in bytes.iter().enumerate() {
+                let is_set = |marks: &[u64]| marks[at / 64] >> (at % 64) & 1 == 1;
+                let expected = (state != QUOTED && matches!(byte, b',' | b'\n'), state != QUOTED && *byte == b'\n');
+                assert_eq!((is_set(&marks.separators), is_set(&marks.breaks)), expected, "{at} from {from:?} in {:?}", String::from_utf8_lossy(bytes));
+                breaks.extend(expected.1.then_some(at + 1));
+                state = next(state, *byte);
+            }
+            if from == EMPTY && bytes.iter().all(is_nothing) {
+                state = EMPTY;
+            }
+            assert_eq!(after[from.0 as usize], state, "from {from:?} in {:?}", String::from_utf8_lossy(bytes));
+            assert_eq!(marks.lines(0), breaks.first().map(|first| *first..*breaks.last().unwrap()));
+            assert!(marks.breaks[bytes.len().div_ceil(64)] != 0, "nothing else stops the search for lines");
+        }
+    }
+
+    #[test]
+    fn all_states() {
+        let mut marks = Marks::default();
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(0x5851f42d4c957f2d).wrapping_add(0x14057b7ef767814f);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..3000 {
+            // Mostly text, with quotes in places where the kernels go from one number to the next.
+            let mut bytes = vec![b'a'; 1 + below(700)];
+            for _ in 0..below(20) {
+                let at = if below(2) == 0 { below(bytes.len()) } else { (below(12) * 64 + below(3)).saturating_sub(1).min(bytes.len() - 1) };
+                bytes[at] = b"\"\"\",\n\r"[below(6)];
+            }
+            check(&bytes, &mut marks);
+        }
+        check(b"\n\r\n", &mut marks);
+        // After the first 256 bytes, all states are out of quotes. But only one of them can go on with another quote.
+        check(&[b"a\"\"", &[b'a'; 252][..], b"\"\"b,c\",d\n"].concat(), &mut marks);
+    }
+}

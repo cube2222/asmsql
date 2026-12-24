@@ -95,7 +95,7 @@ impl Csv {
     /// one. Passes on the number of each row and its values.
     fn each_row<'a>(&self, sample: &'a Sample, mut see: impl FnMut(usize, &Row<'a>) -> std::result::Result<(), String>) -> Result<()> {
         let bytes = content(sample.bytes());
-        let (mut at, mut count, mut row, mut has_one) = (0, 0, vec![], false);
+        let (mut at, mut count, mut row) = (0, 0, vec![]);
         while at < bytes.len() && count <= sample.lines {
             row.clear();
             let end = match self.read_row(bytes, at, &mut row) {
@@ -104,13 +104,9 @@ impl Csv {
                 Err(_) if !sample.is_whole && count > 0 => break,
                 Err(broken) => return Err(sample.error(broken.at + sample.bytes().len() - bytes.len(), broken.what)),
             };
-            // If there's only one column, a line with nothing in it is a row.
-            has_one |= count == 0 && row.len() == 1;
-            if has_one || !matches!(&bytes[at..end], b"\n" | b"\r\n") {
-                see(count, &row).map_err(|what| sample.error(0, what))?;
-                count += 1;
-            }
-            at = end;
+            // Empty lines don't say anything, so it doesn't matter whether they are rows.
+            see(count, &row).map_err(|what| sample.error(0, what))?;
+            (at, count) = (end, count + 1);
         }
         Ok(())
     }

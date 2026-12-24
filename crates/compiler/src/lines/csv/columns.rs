@@ -134,8 +134,8 @@ pub struct ColumnSearch {
 /// Takes how many lines there are, which is at least one. Always returns 0.
 pub type ColumnsFn = unsafe extern "C" fn(*const ColumnSearch, usize) -> u64;
 
-/// To get to a column that's at most this many separators away, their bits are removed one after the other. That's faster than
-/// counting them.
+/// To get to a column that's at most this many separators away, their bits are removed one after the other. Otherwise they are
+/// counted, which takes about as long for 5 to 12 of them.
 const NEAR: usize = 8;
 
 /// Where the first, second, and so on, bit of each byte is.

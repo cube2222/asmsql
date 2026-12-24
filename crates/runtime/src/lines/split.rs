@@ -100,10 +100,10 @@ impl Split {
 
     /// Finds out in which state a piece starts, and returns all pieces for which that's certain now. The first one should be
     /// processed right away, and others can be passed on. If the first line ends in one of them, `see_first_line` gets it before
-    /// anyone gets the piece.
-    pub fn arrange(&self, mut piece: Piece, format: &dyn Format, columns: &[usize], see_first_line: impl Fn(&[u8])) -> Vec<(Piece, State)> {
+    /// anyone gets the piece. Without states, that's not known, and nothing has to wait.
+    pub fn arrange(&self, mut piece: Piece, format: &dyn Format, columns: &[usize], see_first_line: impl Fn(&[u8])) -> Vec<(Piece, Option<State>)> {
         // This takes a while, and others can do the same for their pieces.
-        let Some(ends) = format.explore(&piece.data.ranges[0], columns, &mut piece.marks) else { return vec![(piece, State::default())] };
+        let Some(ends) = format.explore(&piece.data.ranges[0], columns, &mut piece.marks) else { return vec![(piece, None)] };
         let mut progress = self.0.lock().unwrap();
         progress.waiting.insert(piece.number, (piece, ends));
         let mut done = vec![];
@@ -119,7 +119,7 @@ impl Split {
                     progress.first_line = None;
                 }
             }
-            done.push((piece, state));
+            done.push((piece, Some(state)));
         }
         progress.next += done.len();
         done

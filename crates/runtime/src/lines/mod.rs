@@ -74,11 +74,10 @@ pub enum LineFormat {
 /// Some whole lines. Each of them ends with a line break, and [`LINES_SLACK`] more bytes can be read after the last one.
 #[derive(Clone, Copy)]
 pub struct Lines<'a> {
-    /// These can start before the first line.
     pub bytes: &'a [u8],
-    pub start: usize,
-    /// What the format has found out about the bytes before.
+    /// What the format has found out about the bytes before. If it has marks, there can be other bytes before the first line.
     pub marks: &'a Marks,
+    pub start: usize,
 }
 
 /// Where things are in the lines of a batch, as distances from the start of [`Lines::bytes`]. If a line doesn't have a field,
@@ -326,7 +325,7 @@ pub struct Scan<'a> {
     plan: batch::ScanPlan<'a>,
     files: Vec<FileScan>,
     /// Pieces that nobody works on yet, but that were in the queue already.
-    ready: Mutex<Vec<(Piece, State)>>,
+    ready: Mutex<Vec<(Piece, Option<State>)>>,
     /// Memory for the marks of the next pieces.
     spare: Mutex<Vec<Marks>>,
 }
@@ -382,14 +381,14 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn run_piece(&self, piece: &mut Piece, state: State, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn run_piece(&self, piece: &mut Piece, state: Option<State>, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let FileScan { split, first, .. } = &self.files[piece.file];
         let number = first + 2 * piece.number;
         // Later lines need it even less.
         if !stop.needs(number) {
             return Ok(());
         }
-        let lines = self.table.format.lines(&piece.data.ranges[0], state, &mut piece.marks);
+        let lines = self.table.format.lines(&piece.data.ranges[0], state.unwrap_or_default(), &mut piece.marks);
         for joined in split.join(piece, &lines) {
             self.run_joined(piece.file, &joined, buffers, sink, stop)?;
         }
@@ -399,8 +398,10 @@ impl<'a> Scan<'a> {
             sink.end_morsel();
         }
         let range = lines.unwrap_or(0..0);
-        let lines = Lines { bytes: &piece[..range.end], start: range.start, marks: &piece.marks };
-        self.run_lines(number + 1, piece.file, Ok(lines), piece.start, buffers, sink, stop)
+        // Marks count from the start of the piece. Without them, there's no need for what comes before the first line.
+        let from = if state.is_some() { 0 } else { range.start };
+        let lines = Lines { bytes: &piece[from..range.end], start: range.start - from, marks: &piece.marks };
+        self.run_lines(number + 1, piece.file, Ok(lines), piece.start + from as u64, buffers, sink, stop)
     }
 
     /// Processes a joined line, without the part that isn't a row.

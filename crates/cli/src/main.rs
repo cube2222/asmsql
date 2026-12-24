@@ -15,8 +15,8 @@ const USAGE: &str = "usage: sqlasm [--timing] [--query-memory <megabytes>] [--sa
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
 it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
-('.json', '.jsonl', '.ndjson'), and values with commas or tabs in between ('.csv', '.tsv'). The first 1000 rows
-of these say which columns there are, and what their types are, unless there's another number.
+('.json', '.jsonl', '.ndjson'), and values with commas, semicolons, bars or tabs in between ('.csv', '.tsv').
+The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.
 Groups, sorting and the result may take half of the machine's memory, unless there's another limit.";
 
 fn main() -> ExitCode {

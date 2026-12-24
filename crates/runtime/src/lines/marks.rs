@@ -71,35 +71,24 @@ impl Marks {
         }
 
         // In quotes, nothing changes until the first one.
-        let is_start = |end: usize| bytes[end - 1] == kind.delimiter || bytes[end - 1] == b'\n';
+        let ends_value = |at: usize| bytes[at] == kind.delimiter || bytes[at] == b'\n';
         if self.before_quotes == count {
-            let after = if is_start(bytes.len()) { START } else { INSIDE };
+            let after = if ends_value(bytes.len() - 1) { START } else { INSIDE };
             return [after, after, QUOTED];
         }
-        let is_start = |state: State| if self.before_quotes == 0 { state == START } else { is_start(self.before_quotes * 64) };
-        let mut before = [START, INSIDE, QUOTED].map(|state| Before { quoted: if state == QUOTED { u64::MAX } else { 0 }, ends: (is_start(state) as u64) << 63 });
+        let mut before = [START, INSIDE, QUOTED].map(|state| {
+            let is_start = if self.before_quotes == 0 { state == START } else { ends_value(self.before_quotes * 64 - 1) };
+            Before { quoted: if state == QUOTED { u64::MAX } else { 0 }, ends: (is_start as u64) << 63 }
+        });
         let mut at = self.before_quotes;
-        while at < count && before.iter().any(|other| (other.quoted, other.ends >> 63) != (before[0].quoted, before[0].ends >> 63)) {
+        let differ = |a: &Before, b: &Before| (a.quoted, a.ends >> 63) != (b.quoted, b.ends >> 63);
+        while at < count && before.iter().any(|other| differ(other, &before[0])) {
             let numbers = at..count.min(at + AT_ONCE);
-            for (state, before) in before.iter_mut().enumerate() {
-                let from = at - self.before_quotes;
-                self.firsts[state].iter_mut().for_each(|marks| marks.resize(from + numbers.len(), 0));
-                let [separators_left, breaks_left] = &mut self.firsts[state];
-                let unquoted = Unquoted {
-                    separators: self.separators[numbers.clone()].as_ptr(),
-                    breaks: self.breaks[numbers.clone()].as_ptr(),
-                    quotes: self.quotes[numbers.clone()].as_ptr(),
-                    separators_left: separators_left[from..].as_mut_ptr(),
-                    breaks_left: breaks_left[from..].as_mut_ptr(),
-                };
-                unsafe { unquote()(&unquoted, numbers.len(), before) };
-            }
+            before.iter_mut().enumerate().for_each(|(state, before)| self.unquote(numbers.clone(), Some(state), before));
             at = numbers.end;
         }
         if at < count {
-            let (separators_left, breaks_left) = (self.separators[at..].as_mut_ptr(), self.breaks[at..].as_mut_ptr());
-            let unquoted = Unquoted { separators: separators_left, breaks: breaks_left, quotes: self.quotes[at..].as_ptr(), separators_left, breaks_left };
-            unsafe { unquote()(&unquoted, count - at, &mut before[0]) };
+            self.unquote(at..count, None, &mut before[0]);
             before = [before[0]; STATES - 1];
         }
         before.map(|Before { quoted, ends }| match ends >> ((bytes.len() - 1) % 64) & 1 {
@@ -107,6 +96,20 @@ impl Marks {
             0 => INSIDE,
             _ => START,
         })
+    }
+
+    /// Removes the marks of everything in quotes. The others stay where they are, or are added to one of the `firsts`.
+    fn unquote(&mut self, numbers: Range<usize>, first: Option<usize>, before: &mut Before) {
+        let [separators, breaks] = [&mut self.separators, &mut self.breaks].map(|marks| marks[numbers.clone()].as_mut_ptr());
+        let [separators_left, breaks_left] = match first {
+            Some(state) => self.firsts[state].each_mut().map(|marks| {
+                marks.resize(marks.len() + numbers.len(), 0);
+                marks[numbers.start - self.before_quotes..].as_mut_ptr()
+            }),
+            None => [separators, breaks],
+        };
+        let unquoted = Unquoted { separators, breaks, quotes: self.quotes[numbers.clone()].as_ptr(), separators_left, breaks_left };
+        unsafe { unquote()(&unquoted, numbers.len(), before) };
     }
 
     /// Has to be called once it's known in which state the bytes start.

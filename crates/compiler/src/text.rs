@@ -124,12 +124,31 @@ pub enum TextFunction {
     Regex(Arc<Regex>),
 }
 
-/// Takes strings, how many there are, and where to write the results. Always returns 0. It must be possible to read
-/// [`TEXT_SLACK`] bytes after the last [`Text`].
+/// Takes strings, how many there are, and where to write the results. It must be possible to read [`TEXT_SLACK`] bytes after the
+/// last [`Text`]. Returns how many strings are left, which is more than 0 if it can't do the next one. See [`run_text`].
 ///
 /// The last one is only for functions that [need it](TextFunction::needs_work). The memory has to be as large as
-/// [`TextFunction::work_size`] says. New strings are somewhere in it.
-pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8, *const TextWork) -> u64;
+/// [`TextFunction::work_size`] says. New strings are somewhere in it, and this moves on to where more of them can go.
+pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8, *mut TextWork) -> usize;
+
+/// Calculates a function for some strings. `other` returns the kernel for those that the first one can't do.
+///
+/// # Safety
+/// See [`TextFn`].
+pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn() -> TextFn, texts: &[Text], results: *mut u8, work: &mut TextWork) {
+    let width = function.stored().width();
+    let mut run = |kernel: TextFn, start: usize, count: usize| unsafe { kernel(texts[start..].as_ptr(), count, results.add(start * width), work) };
+    let mut left = run(kernel, 0, texts.len());
+    // If one of them comes after the other, the first kernel would only try each one for nothing.
+    let mut most = 1;
+    while left > 0 {
+        let now = most.min(left);
+        run(other(), texts.len() - left, now);
+        let before = left - now;
+        left = if before > 0 { run(kernel, texts.len() - before, before) } else { 0 };
+        most = if left == before { most * 2 } else { 1 };
+    }
+}
 
 /// Memory that some functions of text work with.
 #[repr(C)]
@@ -203,6 +222,11 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.apply_text(text),
             _ => unreachable!("the result is a number"),
         }
+    }
+
+    /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
+    pub fn generate_other(&self) -> Option<Function> {
+        if let TextFunction::Regex(regex) = self { regex.generate_other() } else { None }
     }
 
     /// The kernel that calculates it for many strings.

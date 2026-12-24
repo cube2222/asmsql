@@ -12,14 +12,18 @@
 //! Many choices don't need that, because the next byte already tells which option is right. For example, no `/` can be
 //! part of `[^/]+`, so if that's what comes next, the run has to end there.
 //!
+//! The version for ASCII stops when it has to decide something by another byte, and the other version could decide it in another
+//! way. As long as that doesn't happen, both do the same. If a byte isn't in `[a-z]`, for example, that's right in both.
+//!
 //! If the pattern has a bitmap, choices and runs first check whether they were in the same place before. That also helps later
 //! searches in the same string, see [`Matcher::forget_start`].
 
 use super::{
-    Goal, Part, Regex,
+    Goal, Part, Regex, Version,
     check::{in_loops, is_open},
-    parse::{Place, Set},
-    program::{At, ByteRange, Inst, Program, bytes_of, last_bytes},
+    parse::{Place, Set, WORD},
+    program::{At, ByteRange, Inst, Program, bytes_of, chars_of, last_bytes},
+    table::Table,
 };
 use crate::{
     decode_text::copy,
@@ -60,7 +64,15 @@ struct Shape {
 impl Shape {
     fn new(program: &Program, has_bitmap: bool) -> Shape {
         let all = 0..program.insts.len();
-        let is_open: Vec<bool> = all.clone().map(|at| is_open(program, at)).collect();
+        let is_open = |at: At| match program.insts[at] {
+            // The code only looks at the next byte, which can be the same for both options, even if the characters aren't.
+            Inst::Choice { first, second } if !program.is_certain(first) => {
+                let [first, second] = [first, second].map(|at| program.first(at).bytes());
+                is_open(program, at) || first.iter().zip(&second).any(|(first, second)| *first && *second)
+            }
+            _ => is_open(program, at),
+        };
+        let is_open: Vec<bool> = all.clone().map(is_open).collect();
         let in_loop = in_loops(program);
         let mut row_count = 0;
         let rows = program.insts.iter().map(|inst| {
@@ -118,15 +130,15 @@ impl Needs {
     }
 }
 
-pub fn kernel(regex: &Regex) -> Function {
+/// The code for one of the versions. If it's the one for ASCII, it returns how many strings are left when it stops.
+pub fn kernel(regex: &Regex, version: &Version, is_ascii: bool) -> Function {
     let mut f = Builder::new();
     let (input, left, out, work) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
     let [strings, stack, bitmap] = [offset_of!(TextWork, strings), offset_of!(TextWork, stack), offset_of!(TextWork, bitmap)].map(|field| {
         let pointer = f.ldr_p(work, field);
         f.variable(pointer)
     });
-    let shape = Shape::new(&regex.program, regex.has_bitmap);
-    if shape.pushes > 0 {
+    if version.needs.pushes > 0 {
         // This is where an attempt fails.
         let nothing = f.constant::<X>(0);
         f.stp_x(nothing, nothing, stack, 0);
@@ -139,9 +151,34 @@ pub fn kernel(regex: &Regex) -> Function {
     let text = TextVars { first: f.variable(first), rest: f.variable(rest), place: input };
     let (start, len) = (text.start(&mut f), length(&mut f, text.first));
     let (start, len) = (f.variable(start), f.variable(len));
+    let stop = is_ascii.then(|| f.label());
+    one_string(&mut f, regex, version, stop, text, [start, stack, bitmap, strings, out], len);
+    let width = if regex.goal == Goal::Matches { 4 } else { size_of::<Text>() };
+    for (pointer, by) in [(input, size_of::<Text>()), (out, width)] {
+        let after = f.add_p_imm(pointer, by);
+        f.set(pointer, after);
+    }
+    let fewer = f.sub_x_imm(left, 1);
+    f.set(left, fewer);
+    f.branch_not_zero(left, next);
+    f.place(done);
+    if let Some(stop) = stop {
+        f.place(stop);
+    }
+    if let Goal::Replace { .. } = regex.goal {
+        f.str_p(strings, work, offset_of!(TextWork, strings));
+    }
+    f.ret(left);
+    f.finish()
+}
+
+/// Finds what the goal needs in a string, and writes the result. The pointers are the string's start, the stack, the bitmap, where
+/// the next new string goes, and where the result does.
+#[allow(clippy::too_many_arguments)]
+fn one_string(f: &mut Builder, regex: &Regex, version: &Version, stop: Option<Label>, text: TextVars, [start, stack, bitmap, strings, out]: [Var<P>; 5], len: Var<X>) {
     let zero = f.constant::<X>(0);
     let from = f.variable(zero);
-    let mut matcher = Matcher::new(&mut f, regex, shape, [start, stack, bitmap], len, from);
+    let mut matcher = Matcher::new(f, regex, version, stop, [start, stack, bitmap], len, from);
     match &regex.goal {
         Goal::Matches => {
             let result = matcher.f.variable(zero);
@@ -174,18 +211,6 @@ pub fn kernel(regex: &Regex) -> Function {
             matcher.f.stp_x(result[0], result[1], out, 0);
         }
     }
-    let width = if regex.goal == Goal::Matches { 4 } else { size_of::<Text>() };
-    for (pointer, by) in [(input, size_of::<Text>()), (out, width)] {
-        let after = f.add_p_imm(pointer, by);
-        f.set(pointer, after);
-    }
-    let fewer = f.sub_x_imm(left, 1);
-    f.set(left, fewer);
-    f.branch_not_zero(left, next);
-    f.place(done);
-    let ok = f.mov_x_imm(0);
-    f.ret(ok);
-    f.finish()
 }
 
 /// How to find the places where a match could start.
@@ -201,19 +226,21 @@ enum Finder {
 
 /// With more probes, it takes longer to look at all bytes than what's gained by finding fewer wrong ones.
 const RARE: f64 = 0.01;
+/// How many bytes at the start of a match can be probed.
+const PROBED: usize = 8;
 /// If it's more likely than this to be the right byte, looking for it doesn't gain anything.
 const COMMON: f64 = 0.5;
 
 impl Finder {
-    fn new(regex: &Regex) -> Finder {
-        let program = &regex.program;
-        if regex.is_anchored {
+    fn new(version: &Version) -> Finder {
+        let program = &version.program;
+        if version.is_anchored {
             return Finder::Anchored;
         }
-        if let Some(bytes) = &regex.starts_with_run {
-            return Finder::Probes { probes: vec![(0, **bytes)], is_run: true, has_others: false };
+        if let Some(set) = version.starts_with_run.as_ref().filter(|set| is_simple(set)) {
+            return Finder::Probes { probes: vec![(0, bytes_of(set))], is_run: true, has_others: false };
         }
-        let mut probes: Vec<(usize, Bytes)> = first_bytes(program, shortest(program).min(8)).into_iter().enumerate().collect();
+        let mut probes: Vec<(usize, Bytes)> = first_bytes(program, shortest(program).min(PROBED)).into_iter().enumerate().collect();
         let has_others = probes.first().is_some_and(|(_, bytes)| has_others(bytes));
         probes.sort_by(|a, b| share(&a.1).total_cmp(&share(&b.1)));
         match probes.first().map(|(_, bytes)| share(bytes)) {
@@ -227,9 +254,11 @@ impl Finder {
     }
 }
 
-/// How many bytes of a text are one of these, roughly.
+/// How many bytes of a text are one of these, roughly. Most texts only have a single script besides ASCII, so only the most common
+/// one of the other bytes counts.
 fn share(bytes: &Bytes) -> f64 {
-    (0..=255).filter(|byte| bytes[*byte as usize]).map(share_of_byte).sum::<u32>() as f64 / 1000.0
+    let shares = |range: std::ops::Range<usize>| range.filter(|byte| bytes[*byte]).map(|byte| share_of_byte(byte as u8));
+    (shares(0..0x80).sum::<u32>() + shares(0x80..0x100).max().unwrap_or(0)) as f64 / 1000.0
 }
 
 /// How many bytes a match has at least.
@@ -303,7 +332,9 @@ fn has_others(bytes: &Bytes) -> bool {
 
 struct Matcher<'a> {
     f: &'a mut Builder,
-    regex: &'a Regex,
+    version: &'a Version,
+    /// Where to go from a byte that isn't ASCII, if this version is only for that.
+    stop: Option<Label>,
     shape: Shape,
     /// Where the string is, and its length. All positions are a number of bytes after the start.
     start: Var<P>,
@@ -341,16 +372,64 @@ struct Retry {
 const KIND: Mask = Mask(BitRange { start: 0, len: KIND_BITS as u32 });
 
 impl<'a> Matcher<'a> {
-    fn new(f: &'a mut Builder, regex: &'a Regex, shape: Shape, [start, stack, bitmap]: [Var<P>; 3], len: Var<X>, from: Var<X>) -> Self {
+    fn new(f: &'a mut Builder, regex: &'a Regex, version: &'a Version, stop: Option<Label>, [start, stack, bitmap]: [Var<P>; 3], len: Var<X>, from: Var<X>) -> Self {
+        let shape = Shape::new(&version.program, version.has_bitmap);
         let slots = (0..regex.slot_count()).map(|_| f.uninitialized()).collect();
         let (at, top, row_size, fail) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.label());
-        let count = regex.program.insts.len();
+        let count = version.program.insts.len();
         let (targets, is_placed) = (vec![None; count], vec![false; count]);
-        Matcher { f, regex, shape, start, len, from, at, slots, stack, top, bitmap, row_size, targets, is_placed, left: vec![], retries: vec![], fail, found: None }
+        Matcher { f, version, stop, shape, start, len, from, at, slots, stack, top, bitmap, row_size, targets, is_placed, left: vec![], retries: vec![], fail, found: None }
     }
 
     fn labels<const N: usize>(&mut self) -> [Label; N] {
         from_fn(|_| self.f.label())
+    }
+
+    /// If the version for all characters has more of them in this set.
+    fn is_reduced(&self, set: &Set) -> bool {
+        self.stop.is_some() && self.version.reduced.contains(set)
+    }
+
+    /// How many of these bytes there are up to the last one that's from such a set.
+    fn count_reduced(&self, bytes: &[ByteRange]) -> usize {
+        if self.stop.is_none() {
+            return 0;
+        }
+        // There are no other characters in this version, so each byte is one.
+        bytes.iter().rposition(|byte| self.is_reduced(&chars_of(std::slice::from_ref(byte))[0])).map_or(0, |last| last + 1)
+    }
+
+    /// Whether everything that's possible from an instruction on stops if the next byte isn't ASCII. Only looks at this many
+    /// instructions.
+    fn stops_at_next(&self, at: At, most: usize) -> bool {
+        let program = &self.version.program;
+        most > 0 && match &program.insts[at] {
+            Inst::Bytes { bytes, .. } => self.count_reduced(bytes) > 0,
+            Inst::Set { set, .. } => self.is_reduced(set),
+            // If it takes as few as possible, what comes next is first.
+            Inst::Run { set, min: 1.., .. } | Inst::Run { set, greedy: true, .. } if self.is_reduced(set) => true,
+            Inst::Run { min: 1.., .. } => false,
+            Inst::Run { next, .. } => self.stops_at_next(*next, most - 1),
+            Inst::At { place: Place::WordEnd | Place::NotWordEnd, .. } => true,
+            Inst::Slot { next, .. } => self.stops_at_next(*next, most - 1),
+            Inst::Choice { first, second } => self.stops_at_next(*first, most - 1) && self.stops_at_next(*second, most - 1),
+            Inst::At { .. } | Inst::End => false,
+        }
+    }
+
+    /// Stops if it's not ASCII.
+    fn check_ascii(&mut self, byte: Var<X>) {
+        if let Some(stop) = self.stop {
+            self.f.branch_x_imm(byte, Cond::AboveEq, 0x80, stop);
+        }
+    }
+
+    /// Loads a byte and checks it.
+    fn byte_at(&mut self, position: Var<X>) -> Var<X> {
+        let byte = self.f.ldrb_at(self.start, position);
+        let byte = self.f.variable(byte);
+        self.check_ascii(byte);
+        byte
     }
 
     fn add(&mut self, position: Var<X>, by: usize) {
@@ -366,17 +445,18 @@ impl<'a> Matcher<'a> {
 
     /// Emits what comes before all searches in the same string. Returns the last place where a match could start.
     fn start_string(&mut self, none: Label) -> Var<X> {
-        let least = shortest(&self.regex.program);
+        let least = shortest(&self.version.program);
         let least = self.f.constant::<X>(least as u64);
         self.f.branch_x(self.len, Cond::Below, least, none);
         // If the string ends with something else than all matches, there's no need to look at the rest. There's at least one byte,
         // because a match can't be empty then.
-        if let Some(bytes) = last_bytes(&self.regex.program).filter(|bytes| share(bytes) < COMMON) {
+        if let Some(bytes) = last_bytes(&self.version.program).filter(|bytes| share(bytes) < COMMON) {
             let last = self.f.sub_x_imm(self.len, 1);
-            let byte = self.f.ldrb_at(self.start, last);
-            self.test(byte, &bytes, none);
+            let last = self.f.variable(last);
+            let byte = self.byte_at(last);
+            self.test(byte.fixed(), &bytes, none);
         }
-        if self.regex.has_bitmap {
+        if self.version.has_bitmap {
             self.clear_bitmap();
         }
         let last = self.f.sub_x(self.len, least);
@@ -385,11 +465,14 @@ impl<'a> Matcher<'a> {
 
     /// Emits the search for the first match that starts at `from` or later, but not after `last`.
     fn search_from(&mut self, found: Label, none: Label, last: Var<X>) {
-        let finder = Finder::new(self.regex);
+        let finder = Finder::new(self.version);
         let candidate = self.f.get(self.from);
         let candidate = self.f.variable(candidate);
-        let another = self.f.label();
-        let attempt = self.f.label();
+        let [another, attempt] = self.labels();
+        // After failing, the next place that's worth trying is after the run. For runs of ASCII, the finder does that by itself.
+        let run = self.version.starts_with_run.as_ref().and_then(|set| Some((set, self.version.table(set)?, self.f.label())));
+        // For going on at a later candidate.
+        let mut restart = None;
         match &finder {
             Finder::Anchored => self.f.branch_not_zero(self.from, none),
             Finder::Everywhere => {
@@ -399,8 +482,9 @@ impl<'a> Matcher<'a> {
             Finder::Probes { probes, is_run, has_others } => {
                 let mut wanted = probes.clone();
                 // Everything but bytes in the middle of a character.
-                wanted.extend(has_others.then_some((0, from_fn(|byte| !(0x80..0xc0).contains(&byte)))));
-                self.find(&wanted, *is_run, candidate, last, [another, none]);
+                let is_exact = wanted.iter().any(|(offset, bytes)| *offset == 0 && rows(bytes).is_some());
+                wanted.extend((*has_others && !is_exact).then_some((0, from_fn(|byte| !(0x80..0xc0).contains(&byte)))));
+                restart = Some(self.find(&wanted, *is_run, candidate, last, [another, none]));
             }
         }
 
@@ -409,7 +493,7 @@ impl<'a> Matcher<'a> {
             self.f.set(number, candidate);
         }
         let nowhere = self.f.constant::<X>(0);
-        let insts = || self.regex.program.insts.iter().zip(&self.shape.is_unstable);
+        let insts = || self.version.program.insts.iter().zip(&self.shape.is_unstable);
         let is_certain = |slot: usize| insts().any(|(inst, is_unstable)| matches!(inst, Inst::Slot { slot: other, .. } if *other == slot) && !is_unstable);
         for slot in (2..self.slots.len()).filter(|slot| !is_certain(*slot)) {
             self.f.set(self.slots[slot], nowhere);
@@ -419,14 +503,27 @@ impl<'a> Matcher<'a> {
             self.f.set(self.top, top);
         }
         self.found = Some(found);
-        self.go_to(self.regex.program.start);
+        self.go_to(self.version.program.start);
         while let Some(at) = self.left.pop() {
             self.emit_from(at);
         }
 
         self.f.place(self.fail);
         if !self.retries.is_empty() {
-            self.take_back(another);
+            self.take_back(run.map_or(another, |(_, _, skip)| skip));
+        }
+        if let Some((set, table, skip)) = run {
+            self.f.place(skip);
+            let position = self.f.get(candidate);
+            self.f.set(self.at, position);
+            self.scan_looking_up(None, set, table, another);
+            let (before, after) = (self.f.get(candidate), self.f.get(self.at));
+            let before = self.f.variable(before);
+            self.f.set(candidate, after);
+            // If it wasn't a run at all, this goes on after that character.
+            if let Some(restart) = restart {
+                self.f.branch_x(self.at, Cond::Above, before, restart);
+            }
         }
         match finder {
             Finder::Anchored => {
@@ -442,7 +539,7 @@ impl<'a> Matcher<'a> {
                 self.add(candidate, 1);
                 // The end isn't in the middle of a character, whatever comes after it.
                 self.f.branch_x(candidate, Cond::AboveEq, self.len, attempt);
-                let byte = self.f.ldrb_at(self.start, candidate);
+                let byte = self.byte_at(candidate);
                 let kind = self.f.and_x_imm(byte, Mask(BitRange { start: 6, len: 2 }));
                 self.f.branch_x_imm(kind, Cond::Ne, 0x80, attempt);
                 self.f.branch_x(candidate, Cond::Below, last, next);
@@ -457,8 +554,9 @@ impl<'a> Matcher<'a> {
     }
 
     /// Emits the search for places with the right bytes, 16 at a time. Sets `candidate` to the next one, and places `another` for
-    /// going on after that.
-    fn find(&mut self, probes: &[(usize, Bytes)], is_run: bool, candidate: Var<X>, last: Var<X>, [another, none]: [Label; 2]) {
+    /// going on after that. Returns where to start again from a later candidate.
+    fn find(&mut self, probes: &[(usize, Bytes)], is_run: bool, candidate: Var<X>, last: Var<X>, [another, none]: [Label; 2]) -> Label {
+        let restart = self.f.place_here();
         let block = self.f.get(candidate);
         let block = self.f.variable(block);
         let zero = self.f.constant::<X>(0);
@@ -466,16 +564,39 @@ impl<'a> Matcher<'a> {
         let hits = self.f.variable(zero);
         // Whether the byte before the block belongs to a run, also with four bits.
         let before = self.f.variable(zero);
+        // In the version for ASCII, another byte can be the reason why the search misses a place from which the last probe is at this
+        // byte or after it. So that's a hit for the first one of them. If there's only the first byte to look at, it's enough
+        // to know whether a match can start with another one.
+        let farthest = probes.iter().map(|(offset, _)| *offset).max().expect("there's at least one probe");
+        let stop = self.stop.filter(|_| farthest > 0 || self.version.starts_with_others);
+        if let Some(stop) = stop && farthest > 0 {
+            // For these bytes, the first such place would be before the start.
+            self.f.branch_x(block, Cond::Above, last, none);
+            let bytes = self.f.ldr_x_byte(self.start, block);
+            let others = self.f.constant::<X>(0x8080_8080_8080_8080 >> (64 - 8 * farthest));
+            let others = self.f.and_x(bytes, others);
+            self.f.branch_not_zero(others, stop);
+        }
         let scan = self.f.place_here();
         self.f.branch_x(block, Cond::Above, last, none);
         let from = self.f.add_p(self.start, block);
-        let mut all: Option<Val<B16>> = None;
+        let (mut all, mut others): (Option<Val<B16>>, _) = (None, None);
         for (offset, wanted) in probes {
             let bytes = self.f.ldur_q(from, *offset).cast();
-            let is_wanted = members(self.f, bytes, wanted);
+            let is_wanted = match stop {
+                Some(_) if probes.len() == 1 => members(self.f, bytes, &from_fn(|byte| wanted[byte] || byte >= 0x80)),
+                _ => members(self.f, bytes, wanted),
+            };
+            if stop.is_some() && probes.len() > 1 && *offset == farthest {
+                others = Some(negative(self.f, bytes));
+            }
             all = Some(all.map_or(is_wanted, |all| self.f.and(all, is_wanted)));
         }
-        let mut places = nibbles(self.f, all.expect("there's at least one probe"));
+        let mut all = all.expect("there's at least one probe");
+        if let Some(others) = others {
+            all = self.f.orr(all, others);
+        }
+        let mut places = nibbles(self.f, all);
         if is_run {
             let moved = self.f.lsl_x(places, 4);
             let is_inside = self.f.orr_x(moved, before);
@@ -500,6 +621,13 @@ impl<'a> Matcher<'a> {
         let fewer = self.f.and_x(hits, fewer);
         self.f.set(hits, fewer);
         self.f.branch_x(candidate, Cond::Above, last, none);
+        // An attempt looks at the first byte anyway.
+        if stop.is_some() && farthest > 0 {
+            let probed = self.f.add_x_imm(candidate, farthest);
+            let probed = self.f.variable(probed);
+            self.byte_at(probed);
+        }
+        restart
     }
 
     /// Each row has a bit for all positions, including the end, and some more that are written along with them.
@@ -588,7 +716,7 @@ impl<'a> Matcher<'a> {
 
     /// Emits a single instruction. Returns the one that has to come right after it.
     fn emit(&mut self, at: At) -> Option<At> {
-        let program = &self.regex.program;
+        let program = &self.version.program;
         match &program.insts[at] {
             Inst::End => {
                 let end = self.f.get(self.at);
@@ -625,13 +753,14 @@ impl<'a> Matcher<'a> {
                 }
                 // If the next byte is wrong for the first option, it's not worth trying.
                 let wanted = program.first(*first);
-                if wanted.bytes != [true; 256] || !wanted.end {
+                let bytes = wanted.bytes();
+                if bytes != [true; 256] || !wanted.end {
                     let other = self.target(*second);
-                    if self.shape.is_open[at] || !wanted.end || wanted.bytes != [false; 256] {
+                    if self.shape.is_open[at] || !wanted.end || bytes != [false; 256] {
                         let (ends, goes_on) = (self.f.label(), self.f.label());
                         self.f.branch_x(self.at, Cond::AboveEq, self.len, ends);
-                        let byte = self.f.ldrb_at(self.start, self.at);
-                        self.test(byte, &wanted.bytes, other);
+                        let byte = self.byte_at(self.at);
+                        self.test(byte.fixed(), &bytes, other);
                         self.f.jump(goes_on);
                         self.f.place(ends);
                         if !wanted.end {
@@ -690,7 +819,7 @@ impl<'a> Matcher<'a> {
         self.f.jump(over);
         for (i, Retry { at, label, step }) in retries.into_iter().enumerate() {
             self.f.place(label);
-            match &self.regex.program.insts[at] {
+            match &self.version.program.insts[at] {
                 Inst::Slot { slot, .. } => {
                     let before = self.f.get(position);
                     self.f.set(self.slots[*slot], before);
@@ -738,8 +867,8 @@ impl<'a> Matcher<'a> {
             self.f.branch_x(high, Cond::Above, low, same);
             self.f.place(is_start);
         }
-        let wanted = self.regex.program.first(next);
-        self.test(byte.fixed(), &wanted.bytes, again);
+        let wanted = self.version.program.first(next).bytes();
+        self.test(byte.fixed(), &wanted, again);
         let (kind, moved) = (self.f.constant::<X>(kind as u64), self.f.lsl_x(low, KIND_BITS));
         let first = self.f.orr_x(kind, moved);
         let position = self.f.get(high);
@@ -761,11 +890,11 @@ impl<'a> Matcher<'a> {
         } else {
             self.add(taken, 1);
         }
-        let wanted = self.regex.program.first(next);
+        let wanted = self.version.program.first(next).bytes();
         let ends = self.f.label();
         self.f.branch_x(self.at, Cond::AboveEq, self.len, ends);
-        let byte = self.f.ldrb_at(self.start, self.at);
-        self.test(byte, &wanted.bytes, again);
+        let byte = self.byte_at(self.at);
+        self.test(byte.fixed(), &wanted, again);
         self.f.place(ends);
         let (kind, moved) = (self.f.constant::<X>(kind as u64), self.f.lsl_x(taken, KIND_BITS));
         let first = self.f.orr_x(kind, moved);
@@ -823,10 +952,30 @@ impl<'a> Matcher<'a> {
                 limit = self.f.variable(end);
             }
             if has_row && max.is_none() { self.scan_unseen(at, &bytes, seen) } else { self.scan(&bytes, limit) }
+            // What comes next often checks the byte after the run anyway.
+            let next = self.version.program.insts[at].next()[0];
+            let is_reduced = self.is_reduced(set);
+            let is_checked = max.is_none() && self.stops_at_next(next, 10);
+            if is_reduced && !is_checked {
+                self.check_end(limit);
+            }
             if min > 0 {
                 let least = self.f.add_x_imm(entry, min);
                 self.f.set(low, least);
-                self.f.branch_x(self.at, Cond::Below, low, self.fail);
+                if is_reduced && is_checked {
+                    let has_enough = self.f.label();
+                    self.f.branch_x(self.at, Cond::AboveEq, low, has_enough);
+                    self.check_end(limit);
+                    self.f.jump(self.fail);
+                    self.f.place(has_enough);
+                } else {
+                    self.f.branch_x(self.at, Cond::Below, low, self.fail);
+                }
+            }
+        } else if let Some(table) = self.version.table(set).filter(|_| max.is_none() && min <= 1) {
+            self.scan_looking_up(Some(at), set, table, seen);
+            if min > 0 {
+                self.f.branch_x(self.at, Cond::BelowEq, entry, self.fail);
             }
         } else {
             let zero = self.f.constant::<X>(0);
@@ -915,6 +1064,14 @@ impl<'a> Matcher<'a> {
         self.not_beyond(limit);
     }
 
+    /// Checks the byte that ends a run, unless it's at the limit.
+    fn check_end(&mut self, limit: Var<X>) {
+        let done = self.f.label();
+        self.f.branch_x(self.at, Cond::AboveEq, limit, done);
+        self.byte_at(self.at);
+        self.f.place(done);
+    }
+
     fn not_beyond(&mut self, limit: Var<X>) {
         let position = self.f.select_x(self.at, Cond::Below, limit, self.at, limit);
         self.f.set(self.at, position);
@@ -964,6 +1121,36 @@ impl<'a> Matcher<'a> {
         self.not_beyond(self.len);
     }
 
+    /// Moves past all characters from the set. Those that aren't ASCII are looked up one by one. If it's about an instruction that
+    /// has a row in the bitmap, this also writes down the positions, and jumps if it comes to one that it knows.
+    fn scan_looking_up(&mut self, at: Option<At>, set: &Set, table: &Table, seen: Label) {
+        let at = at.filter(|at| self.shape.rows[*at].is_some());
+        let ascii: Bytes = from_fn(|byte| byte < 0x80 && set.contains(byte as u32));
+        let [others, more, end] = self.labels();
+        let next = self.f.place_here();
+        match at {
+            Some(at) => self.scan_unseen(at, &ascii, seen),
+            None => self.scan(&ascii, self.len),
+        }
+        self.f.branch_x(self.at, Cond::AboveEq, self.len, end);
+        let byte = self.f.ldrb_at(self.start, self.at);
+        let byte = self.f.variable(byte);
+        self.f.branch_x_imm(byte, Cond::Below, 0x80, end);
+
+        self.f.place(others);
+        self.look_up(table, byte, end);
+        self.f.branch_x(self.at, Cond::AboveEq, self.len, more);
+        let following = self.f.ldrb_at(self.start, self.at);
+        self.f.set(byte, following);
+        self.f.branch_x_imm(byte, Cond::Below, 0x80, next);
+        self.f.place(more);
+        if let Some(at) = at {
+            self.visit(at, seen);
+        }
+        self.f.branch_x(self.at, Cond::Below, self.len, others);
+        self.f.place(end);
+    }
+
     // ---- Single characters and places ----
 
     /// Moves past a character from this set, or jumps if it isn't one.
@@ -973,6 +1160,9 @@ impl<'a> Matcher<'a> {
         if is_simple(set) {
             let byte = self.f.ldrb_at(self.start, self.at);
             let byte = self.f.variable(byte);
+            if self.is_reduced(set) {
+                self.check_ascii(byte);
+            }
             self.test(byte.fixed(), &bytes, no);
             if !has_others(&bytes) {
                 return self.add(self.at, 1);
@@ -980,31 +1170,63 @@ impl<'a> Matcher<'a> {
             let size = self.size_of_char(byte.fixed());
             return self.skip(size);
         }
-        let f = &mut *self.f;
-        let place = f.add_p(self.start, self.at);
-        let [first, second, third, fourth] = from_fn(|i| f.ldrb(place, i));
-        let low = |f: &mut Builder, byte: Val<X>, bits: u32| f.and_x_imm(byte, Mask(BitRange { start: 0, len: bits }));
-        let [second, third, fourth] = [second, third, fourth].map(|byte| low(f, byte, 6));
-        // The same for each possible number of bytes.
-        let mut with = |bits: u32, others: &[Val<X>]| {
-            let first = low(f, first, bits);
-            others.iter().fold(first, |all, other| f.add_x_lsl(*other, all, 6))
-        };
-        let [two, three, four] = [with(5, &[second]), with(4, &[second, third]), with(3, &[second, third, fourth])];
-        let [is_ascii, has_two, has_three] = [0x80, 0xe0, 0xf0].map(|end| f.constant::<X>(end));
-        let char = f.select_x(first, Cond::Below, has_three, three, four);
-        let char = f.select_x(first, Cond::Below, has_two, two, char);
-        let char = f.select_x(first, Cond::Below, is_ascii, first, char);
-        let mut is_any = f.constant::<X>(0);
-        for (from, to) in &set.0 {
-            let [from, size] = [*from, to - from].map(|number| f.constant::<X>(number as u64));
-            let distance = f.sub_x(char, from);
-            let is_in = f.compare_x(distance, Cond::BelowEq, size);
-            is_any = f.orr_x(is_any, is_in);
-        }
-        f.branch_zero(is_any, no);
-        let size = self.size_of_char(first);
+        let table = self.version.table(set).expect("there is one for each of these sets");
+        let [other, done] = self.labels();
+        let byte = self.f.ldrb_at(self.start, self.at);
+        let byte = self.f.variable(byte);
+        self.f.branch_x_imm(byte, Cond::AboveEq, 0x80, other);
+        self.test(byte.fixed(), &from_fn(|byte| byte < 0x80 && bytes[byte]), no);
+        self.add(self.at, 1);
+        self.f.jump(done);
+        self.f.place(other);
+        self.look_up(table, byte, no);
+        self.f.place(done);
+    }
+
+    /// Moves past a character that isn't ASCII and starts with this byte, or jumps if it's not in the table.
+    fn look_up(&mut self, table: &Table, first: Var<X>, no: Label) {
+        let [longer, done] = self.labels();
+        self.f.branch_x_imm(first, Cond::AboveEq, 0xe0, longer);
+        let is_in = self.is_in(table, first, self.at, false);
+        self.f.branch_zero(is_in, no);
+        let two = self.f.constant::<X>(2);
+        self.skip(two);
+        self.f.jump(done);
+        self.f.place(longer);
+        let is_in = self.is_in(table, first, self.at, true);
+        self.f.branch_zero(is_in, no);
+        let size = self.size_of_char(first.fixed());
         self.skip(size);
+        self.f.place(done);
+    }
+
+    /// Whether the character at a position is in the table. It starts with this byte, and has two bytes, or more if it's `longer`.
+    fn is_in(&mut self, table: &Table, first: Var<X>, at: Var<X>, longer: bool) -> Val<X> {
+        let f = &mut *self.f;
+        let (place, words) = (f.add_p(self.start, at), f.constant::<P>(table.words()));
+        let low = |f: &mut Builder, byte: Val<X>, bits: u32| f.and_x_imm(byte, Mask(BitRange { start: 0, len: bits }));
+        let second = f.ldrb(place, 1);
+        let (word, last) = if longer {
+            let [third, fourth] = [2, 3].map(|i| f.ldrb(place, i));
+            let [second, third, fourth] = [second, third, fourth].map(|byte| low(f, byte, 6));
+            let mut with = |bits: u32, others: &[Val<X>]| {
+                let first = low(f, first.fixed(), bits);
+                others.iter().fold(first, |all, other| f.add_x_lsl(*other, all, 6))
+            };
+            let (three, four) = (with(4, &[second, third]), with(3, &[second, third, fourth]));
+            let has_four = f.constant::<X>(0xf0);
+            let char = f.select_x(first, Cond::Below, has_four, three, four);
+            let (index, block) = (f.constant::<P>(table.index()), f.lsr_x(char, 10));
+            let (start, word) = (f.ldrh_at(index, block), f.lsr_x(char, 6));
+            let word = low(f, word, 4);
+            (f.add_x(start, word), char)
+        } else {
+            (low(f, first.fixed(), 5), second)
+        };
+        // Only the last 6 bits of the distance matter.
+        let bits = f.ldr_x_at(words, word);
+        let bit = f.lsr_x_by(bits, last);
+        low(f, bit, 1)
     }
 
     /// Goes on by this many bytes, but not beyond the end, where text that isn't valid can be cut off.
@@ -1057,6 +1279,7 @@ impl<'a> Matcher<'a> {
 
     /// Moves past these bytes, or fails.
     fn compare(&mut self, bytes: &[ByteRange]) {
+        let all = bytes;
         let f = &mut *self.f;
         let end = f.add_x_imm(self.at, bytes.len());
         f.branch_x(end, Cond::Above, self.len, self.fail);
@@ -1064,9 +1287,11 @@ impl<'a> Matcher<'a> {
         if bytes.iter().all(|byte| byte.from == byte.to) {
             let (wanted, fold): (Vec<u8>, Vec<u8>) = bytes.iter().map(|byte| (byte.from, byte.fold)).unzip();
             let different = differs(f, place, &wanted, &fold);
-            f.branch_not_zero(different, self.fail);
+            self.fail_if(different, bytes);
         } else {
             for (i, bytes) in bytes.chunks(16).enumerate() {
+                let f = &mut *self.f;
+                let place = f.add_p(self.start, self.at);
                 let place = f.add_bytes(place, i * 16);
                 let mut found: Val<B16> = f.ldr_q(place, 0).cast();
                 // Bytes after the last one can be anything.
@@ -1079,10 +1304,28 @@ impl<'a> Matcher<'a> {
                 let distance = f.sub_16b(found, from);
                 let wrong = f.cmhi_16b(distance, size);
                 let any = nibbles(f, wrong);
-                f.branch_not_zero(any, self.fail);
+                self.fail_if(any, &all[..i * 16 + bytes.len()]);
             }
         }
         self.add(self.at, bytes.len());
+    }
+
+    /// Fails if some of the next bytes aren't these.
+    fn fail_if(&mut self, wrong: Val<X>, bytes: &[ByteRange]) {
+        let count = self.count_reduced(bytes);
+        let Some(stop) = self.stop.filter(|_| count > 0) else { return self.f.branch_not_zero(wrong, self.fail) };
+        let right = self.f.label();
+        self.f.branch_zero(wrong, right);
+        for start in (0..count).step_by(8) {
+            let place = self.f.add_p(self.start, self.at);
+            let place = self.f.add_bytes(place, start);
+            let bytes = self.f.ldr_x(place, 0);
+            let others = self.f.constant::<X>(0x8080_8080_8080_8080 >> (64 - 8 * (count - start).min(8)));
+            let others = self.f.and_x(bytes, others);
+            self.f.branch_not_zero(others, stop);
+        }
+        self.f.jump(self.fail);
+        self.f.place(right);
     }
 
     /// Fails if the position isn't such a place.
@@ -1105,22 +1348,79 @@ impl<'a> Matcher<'a> {
                 f.place(is_there);
             }
             Place::WordEnd | Place::NotWordEnd => {
-                let word: Bytes = from_fn(|byte| (byte as u8).is_ascii_alphanumeric() || byte as u8 == b'_');
-                let zero = f.constant::<X>(0);
-                let has_before = f.compare_x(at, Cond::Ne, zero);
-                // Without a byte before it, this looks at the first one, and it doesn't count.
-                let before = f.sub_x(at, has_before);
-                let before = f.ldrb_at(self.start, before);
-                let before = bit_of(f, before, &word);
-                let before = f.and_x(before, has_before);
-                let after = f.ldrb_at(self.start, at);
-                let after = bit_of(f, after, &word);
-                let has_after = f.compare_x(at, Cond::Below, len);
-                let after = f.and_x(after, has_after);
-                let is_word_end = f.eor_x(before, after);
-                if place == Place::WordEnd { f.branch_zero(is_word_end, fail) } else { f.branch_not_zero(is_word_end, fail) }
+                let is_word_end = match self.version.table(&WORD) {
+                    Some(table) => self.is_word_end(table),
+                    None => self.is_ascii_word_end(),
+                };
+                if place == Place::WordEnd { self.f.branch_zero(is_word_end, fail) } else { self.f.branch_not_zero(is_word_end, fail) }
             }
         }
+    }
+
+    /// Whether only one of the bytes before and after the position is part of a word.
+    fn is_ascii_word_end(&mut self) -> Val<X> {
+        let (f, at, len) = (&mut *self.f, self.at, self.len);
+        let zero = f.constant::<X>(0);
+        let has_before = f.compare_x(at, Cond::Ne, zero);
+        // Without a byte before it, this looks at the first one, and it doesn't count.
+        let before = f.sub_x(at, has_before);
+        let before = f.ldrb_at(self.start, before);
+        let after = f.ldrb_at(self.start, at);
+        // A 0 isn't part of a word.
+        let after = f.select_x(at, Cond::Below, len, after, zero);
+        let both = f.orr_x(before, after);
+        let [before, after, has_before, both] = [before, after, has_before, both].map(|number| f.variable(number));
+        self.check_ascii(both);
+        let [before, after] = [before, after].map(|byte| bit_of(self.f, byte.fixed(), &ascii_word()));
+        let before = self.f.and_x(before, has_before);
+        self.f.eor_x(before, after)
+    }
+
+    /// The same for characters.
+    fn is_word_end(&mut self, table: &Table) -> Val<X> {
+        let zero = self.f.constant::<X>(0);
+        let (is_before, is_after) = (self.f.variable(zero), self.f.variable(zero));
+        let [no_before, end] = self.labels();
+        self.f.branch_zero(self.at, no_before);
+        let position = self.f.get(self.at);
+        let position = self.f.variable(position);
+        let back = self.f.place_here();
+        let before = self.f.sub_x_imm(position, 1);
+        self.f.set(position, before);
+        let byte = self.f.ldrb_at(self.start, position);
+        let byte = self.f.variable(byte);
+        let kind = self.f.and_x_imm(byte, Mask(BitRange { start: 6, len: 2 }));
+        let found = self.f.label();
+        self.f.branch_x_imm(kind, Cond::Ne, 0x80, found);
+        self.f.branch_not_zero(position, back);
+        self.f.place(found);
+        self.is_word(table, byte, position, is_before);
+        self.f.place(no_before);
+        self.f.branch_x(self.at, Cond::AboveEq, self.len, end);
+        let after = self.f.ldrb_at(self.start, self.at);
+        self.f.set(byte, after);
+        self.is_word(table, byte, self.at, is_after);
+        self.f.place(end);
+        self.f.eor_x(is_before, is_after)
+    }
+
+    fn is_word(&mut self, table: &Table, first: Var<X>, at: Var<X>, result: Var<X>) {
+        let [other, longer, done] = self.labels();
+        self.f.branch_x_imm(first, Cond::AboveEq, 0x80, other);
+        let bit = bit_of(self.f, first.fixed(), &ascii_word());
+        self.f.set(result, bit);
+        self.f.jump(done);
+        self.f.place(other);
+        self.f.branch_x_imm(first, Cond::AboveEq, 0xe0, longer);
+        for is_longer in [false, true] {
+            if is_longer {
+                self.f.jump(done);
+                self.f.place(longer);
+            }
+            let bit = self.is_in(table, first, at, is_longer);
+            self.f.set(result, bit);
+        }
+        self.f.place(done);
     }
 
     // ---- What to do with a match ----
@@ -1202,7 +1502,7 @@ impl<'a> Matcher<'a> {
 
     fn replace_all(&mut self, with: &[Part], strings: Var<P>, result: [Var<X>; 2]) {
         let [found, none, end] = self.labels();
-        let program = &self.regex.program;
+        let program = &self.version.program;
         let nothing = self.f.constant::<X>(u64::MAX);
         // Where the last match ended, and up to where everything is copied.
         let last = self.f.variable(nothing);
@@ -1214,7 +1514,7 @@ impl<'a> Matcher<'a> {
         let first = self.f.label();
         self.f.jump(first);
         let again = self.f.place_here();
-        if self.regex.has_bitmap {
+        if self.version.has_bitmap {
             self.forget_start();
         }
         self.f.place(first);
@@ -1255,6 +1555,10 @@ impl<'a> Matcher<'a> {
     }
 }
 
+fn ascii_word() -> Bytes {
+    from_fn(|byte| (byte as u8).is_ascii_alphanumeric() || byte as u8 == b'_')
+}
+
 /// Four bits for each byte of a mask.
 fn nibbles(f: &mut Builder, mask: Val<B16>) -> Val<X> {
     let all = f.nibbles_16b(mask);
@@ -1278,18 +1582,76 @@ fn bit_of(f: &mut Builder, byte: Val<X>, wanted: &Bytes) -> Val<X> {
     f.and_x_imm(bit, Mask(BitRange { start: 0, len: 1 }))
 }
 
-/// All bits of a byte are set if it's one of these. If any that isn't ASCII is wanted, all of them count, unless it's exactly
-/// those that start a character.
+/// The bytes that aren't ASCII. As signed numbers, they are negative.
+fn negative(f: &mut Builder, bytes: Val<B16>) -> Val<B16> {
+    let zero = f.constant::<B16>([0; 16]);
+    f.cmgt_16b(zero, bytes)
+}
+
+/// Whether [`members`] finds these with only a few instructions.
+fn is_easy(wanted: &Bytes) -> bool {
+    let all: Vec<u8> = (0..0x80).filter(|byte| wanted[*byte as usize]).collect();
+    all.len() <= 2 || [0, 0x20].iter().any(|fold| fold_range(wanted, &all, *fold).is_some())
+}
+
+/// The first and last of these bytes if they are all those between them, once the bits in `fold` are set.
+fn fold_range(wanted: &Bytes, all: &[u8], fold: u8) -> Option<(u8, u8)> {
+    let (from, to) = (all[0] | fold, all[all.len() - 1] | fold);
+    (0..0x80u8).all(|byte| (from..=to).contains(&(byte | fold)) == wanted[byte as usize]).then_some((from, to))
+}
+
+/// For each high half of a byte, which low halves are wanted, as long as there are at most 8 different ones. Then a byte is wanted if
+/// the first number, by its low half, and the second one, by its high half, have a bit in common.
+///
+/// This is only for bytes that aren't all ASCII, and that don't have all others.
+fn rows(wanted: &Bytes) -> Option<[[u8; 16]; 2]> {
+    if !has_others(wanted) || !wanted[0x80..].contains(&false) {
+        return None;
+    }
+    let mut different: Vec<&[bool]> = vec![];
+    let (mut low, mut high) = ([0; 16], [0; 16]);
+    for (row, high) in wanted.chunks(16).zip(&mut high).filter(|(row, _)| row.contains(&true)) {
+        let number = different.iter().position(|other| *other == row).unwrap_or_else(|| {
+            different.push(row);
+            different.len() - 1
+        });
+        *high = 1u8.checked_shl(number as u32)?;
+        row.iter().zip(&mut low).filter(|(is_wanted, _)| **is_wanted).for_each(|(_, low)| *low |= *high);
+    }
+    Some([low, high])
+}
+
+fn look_up_halves(f: &mut Builder, bytes: Val<B16>, [of_low, of_high]: [[u8; 16]; 2]) -> Val<B16> {
+    let (of_low, of_high, half) = (f.constant::<B16>(of_low), f.constant::<B16>(of_high), f.constant::<B16>([0x0f; 16]));
+    let (low, high) = (f.and(bytes, half), f.ushr_16b(bytes, 4));
+    let (low, high) = (f.tbl_16b(of_low, low), f.tbl_16b(of_high, high));
+    f.cmtst_16b(low, high)
+}
+
+/// All bits of a byte are set if it's one of these. If any that isn't ASCII is wanted, all of them can count, unless [`rows`] can
+/// tell them apart.
 fn members(f: &mut Builder, bytes: Val<B16>, wanted: &Bytes) -> Val<B16> {
     if wanted[..0x80] == [true; 0x80] && wanted[0x80..0xc0] == [false; 0x40] && wanted[0xc0..] == [true; 0x40] {
         // As signed numbers, all others are up to this one.
         let last_other = f.constant::<B16>([0xbf; 16]);
         return f.cmgt_16b(bytes, last_other);
     }
+    if let Some(rows) = rows(wanted) {
+        return look_up_halves(f, bytes, rows);
+    }
+    let is_free = |high: usize| !wanted[high << 4..][..16].contains(&true);
+    let free = (0..8).find(|high| is_free(*high));
     if has_others(wanted) {
-        let others: Bytes = from_fn(|byte| byte < 0x80 && !wanted[byte]);
-        let others = members(f, bytes, &others);
-        return f.not_q(others).cast();
+        let ascii: Bytes = from_fn(|byte| byte < 0x80 && wanted[byte]);
+        let other: Bytes = from_fn(|byte| byte < 0x80 && !wanted[byte]);
+        if is_easy(&other) || !is_easy(&ascii) && free.is_none() {
+            let others = members(f, bytes, &other);
+            return f.not_q(others).cast();
+        }
+        if is_easy(&ascii) {
+            let (ascii, others) = (members(f, bytes, &ascii), negative(f, bytes));
+            return f.orr(ascii, others);
+        }
     }
     let all: Vec<u8> = (0..0x80).filter(|byte| wanted[*byte as usize]).collect();
     if let [] | [_] | [_, _] = all[..] {
@@ -1302,8 +1664,7 @@ fn members(f: &mut Builder, bytes: Val<B16>, wanted: &Bytes) -> Val<B16> {
     }
     // A single range, perhaps for letters in both cases.
     for fold in [0, 0x20] {
-        let (from, to) = (all[0] | fold, all[all.len() - 1] | fold);
-        if (0..=255u8).all(|byte| (from..=to).contains(&(byte | fold)) == wanted[byte as usize]) {
+        if !has_others(wanted) && let Some((from, to)) = fold_range(wanted, &all, fold) {
             let mut bytes = bytes;
             if fold != 0 {
                 let fold = f.constant::<B16>([fold; 16]);
@@ -1315,11 +1676,13 @@ fn members(f: &mut Builder, bytes: Val<B16>, wanted: &Bytes) -> Val<B16> {
         }
     }
     // The low half of a byte tells for which high halves it's a member.
-    let table = |f: &mut Builder, of: &dyn Fn(usize) -> u8| f.constant::<B16>(from_fn(of));
-    let of_low = table(f, &|low| (0..8).fold(0, |bits, high| bits | (wanted[high << 4 | low] as u8) << high));
-    let of_high = table(f, &|high| if high < 8 { 1 << high } else { 0 });
-    let half = f.constant::<B16>([0x0f; 16]);
-    let (low, high) = (f.and(bytes, half), f.ushr_16b(bytes, 4));
-    let (low, high) = (f.tbl_16b(of_low, low), f.tbl_16b(of_high, high));
-    f.cmtst_16b(low, high)
+    // All others share the bit of a high half that has no members.
+    let others = free.filter(|_| has_others(wanted)).map_or(0, |free| 1 << free);
+    let of_low = from_fn(|low| (0..8).fold(others, |bits, high| bits | (wanted[high << 4 | low] as u8) << high));
+    let of_high = from_fn(|high| match 1 << (high % 8) {
+        _ if high >= 8 => others,
+        bit if bit == others => 0,
+        bit => bit,
+    });
+    look_up_halves(f, bytes, [of_low, of_high])
 }

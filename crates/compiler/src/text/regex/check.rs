@@ -4,7 +4,7 @@
 //! bitmap remembers which ways have failed already, so that nothing is tried twice. If it isn't clear, it's better to
 //! have one, because it only costs some time, and a pattern such as `(a+)+$` would never end without it.
 
-use super::program::{At, Inst, Program, bytes_of, overlaps};
+use super::{parse::Set, program::{At, Inst, Program, chars_of}};
 
 /// If there are more ways to match the same string, their number may grow with each part of the pattern.
 const MOST_WAYS: usize = 32;
@@ -17,7 +17,7 @@ pub fn is_open(program: &Program, at: At) -> bool {
         Inst::Choice { first, second } => program.first(*first).overlaps(&program.first(*second)),
         Inst::Run { min, max, .. } if *max == Some(*min) => false,
         // If there was another character for it, what comes next can't start there.
-        Inst::Run { set, next, .. } => !program.is_certain(*next) && overlaps(&bytes_of(set), &program.first(*next).bytes),
+        Inst::Run { set, next, .. } => !program.is_certain(*next) && set.overlaps(&program.first(*next).chars),
         _ => false,
     }
 }
@@ -133,7 +133,7 @@ impl Checker<'_> {
     ///
     /// That's certain if something before each run can't be part of the run. If another attempt reaches the same run, it
     /// has that before the run as well, so the first run ended there.
-    fn is_spread(&self, at: At, before: &mut Vec<[bool; 256]>, starts_with_run: bool, left: &mut usize) -> bool {
+    fn is_spread(&self, at: At, before: &mut Vec<Set>, starts_with_run: bool, left: &mut usize) -> bool {
         if self.in_loop[at] || *left == 0 {
             return false;
         }
@@ -144,18 +144,17 @@ impl Checker<'_> {
         let result = match inst {
             Inst::End => true,
             Inst::Run { set, next, .. } if is_endless(inst) => {
-                let bytes = bytes_of(set);
-                (starts_with_run || before.iter().any(|before| !overlaps(before, &bytes))) && self.is_spread(*next, &mut after_run, false, left)
+                (starts_with_run || before.iter().any(|before| !before.overlaps(set))) && self.is_spread(*next, &mut after_run, false, left)
             }
             Inst::Choice { first, second } => self.is_spread(*first, before, false, left) && self.is_spread(*second, before, false, left),
             Inst::Slot { next, .. } => self.is_spread(*next, before, starts_with_run, left),
             Inst::At { next, .. } => self.is_spread(*next, before, false, left),
             Inst::Bytes { bytes, next } => {
-                before.extend(bytes.iter().map(|range| std::array::from_fn(|byte| range.contains(byte as u8))));
+                before.extend(chars_of(bytes));
                 self.is_spread(*next, before, false, left)
             }
             Inst::Set { set, next } | Inst::Run { set, min: 1.., next, .. } => {
-                before.push(bytes_of(set));
+                before.push(set.clone());
                 self.is_spread(*next, before, false, left)
             }
             Inst::Run { next, .. } => self.is_spread(*next, before, false, left),

@@ -84,7 +84,7 @@ fn derived(columns: &[TestColumn], depth: usize, random: &mut Random) -> String 
     let column = *random.pick(&texts);
     let constant = |random: &mut Random| quoted(random.pick(&column.texts));
     let value = |random: &mut Random| if random.below(4) == 0 { constant(random) } else { derived(columns, depth.saturating_sub(1), random) };
-    let simple = ["[a-z]+", "(\\w+) ?(\\w*)", "^(.*?)[ /]", "[^a-f]", ".$", "(a|b)*", "([^ ]+) (.*)"];
+    let simple = ["[a-z]+", "([\\pL\\pN_]+) ?([\\pL\\pN_]*)", "^(.*?)[ /]", "[^a-f]", ".$", "(a|b)*", "([^ ]+) (.*)"];
     match random.below(if depth == 0 { 1 } else { 11 }) {
         0 | 1 => column.name.clone(),
         9 => format!("regexp_replace({}, '{}', '{}', '{}')", derived(columns, depth - 1, random), random.pick(&simple), random.pick(&["", "<\\0>", "a longer replacement"]), random.pick(&["", "g"])),
@@ -285,9 +285,9 @@ fn many_sorted_rows() {
 
 /// A regular expression that often matches some of the texts below.
 fn regex(depth: usize, random: &mut Random) -> String {
-    const PARTS: [&str; 38] = [
+    const PARTS: [&str; 45] = [
         "a", "b", "aa", "ab", "k", "é", "€", " ", ".", "[ab]", "[^a]", "[a-z]", "[A-Z_]", "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "[é-€]", "[^é]", "[[:alpha:]]", "www\\.", "https?", "://", "/", "[^/]", "com", "^", "$", "\\b",
-        "\\B", "(?i:K)", "(?i)é", "(?s:.)", "(?m:^)", "(?m:$)", "\\x61",
+        "\\B", "(?i:K)", "(?i)é", "(?s:.)", "(?m:^)", "(?m:$)", "\\x61", "\\pL", "\\PL", "\\p{Lu}", "\\p{^Latin}", "[\\p{Greek}\\p{Nd}_]", "(?i:\\p{Ll})", "[^\\pL]",
     ];
     const REPEATED: [&str; 16] = ["*", "+", "?", "*", "+", "*?", "+?", "??", "{2}", "{2,}", "{1,3}", "{0,2}?", "{0,}?", "{2,3}?", "{0}", "{3}"];
     match random.below(if depth == 0 { 3 } else { 10 }) {
@@ -302,13 +302,13 @@ fn regex(depth: usize, random: &mut Random) -> String {
 /// All three functions with random patterns. They have to match the same part of a string as in DuckDB, which uses RE2, with
 /// the same groups.
 ///
-/// The exception is `\\B`, which RE2 also finds between the bytes of a character, and we don't. Then `regexp_replace` tears the
-/// character apart, and DuckDB stops working altogether. So it's only tested with ASCII.
+/// The exception is `\w` and everything like it, which is only about ASCII there, so it's only tested with that. RE2 also finds
+/// `\B` between the bytes of a character. Then `regexp_replace` tears the character apart, and DuckDB stops working altogether.
 #[test]
 fn regular_expressions() {
     let setting = |name: &str, default: usize| std::env::var(name).map_or(default, |value| value.parse().unwrap());
     let random = &mut Random(setting("REGEX_SEED", 1) as u64);
-    let words = ["a", "b", "aab", "k", "K", "é", "É", "€", " ", "\n", "_", "7", "42", "www.", "https://", "http://", "/", "example.com", "ab", "aaaaaaaaaaaaaaaaaaaa", "\u{212a}"];
+    let words = ["a", "b", "aab", "k", "K", "é", "É", "€", " ", "\n", "_", "7", "42", "www.", "https://", "http://", "/", "example.com", "ab", "aaaaaaaaaaaaaaaaaaaa", "\u{212a}", "λΣ", "Жж", "٣", "字", "×"];
     let mut texts: Vec<String> = (0..60).map(|i| (0..random.below([3, 8, 25][i % 3])).map(|_| *random.pick(&words)).collect()).collect();
     // Some are long, with many places that match.
     texts[..3].iter_mut().for_each(|text| *text = (0..400).map(|_| *random.pick(&["a", "b", "ab ", "aab", "k", "é"])).collect());
@@ -325,7 +325,8 @@ fn regular_expressions() {
     ].map(String::from).to_vec();
     patterns.extend((0..setting("REGEX_ROUNDS", 300)).map(|i| regex(1 + i % 4, random) + ["", "", "", "$"][random.below(4)]));
     let queries: Vec<String> = patterns.iter().map(|pattern| {
-        let [s, t] = if pattern.contains("\\B") { ["u"; 2] } else { ["s", "t"] };
+        let is_about_ascii = ["\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "\\b", "\\B"].iter().any(|class| pattern.contains(class));
+        let [s, t] = if is_about_ascii { ["u"; 2] } else { ["s", "t"] };
         // Now and then, there are fewer than needed.
         let groups = pattern.matches('(').count() - pattern.matches("(?").count() + (random.below(20) == 0) as usize;
         let (group, pattern) = (random.below(3).min(groups), quoted(pattern));

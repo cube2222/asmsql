@@ -5,8 +5,14 @@ edition.workspace = true
 
 [dependencies]
 backend = { path = "../backend" }
+# Only its lists of characters, such as those of `\w`. It has no dependencies.
+regex-syntax = { version = "0.8.12", default-features = false, features = ["std", "unicode-bool", "unicode-gencat", "unicode-perl", "unicode-script"] }
 sqlparser = "0.64.0"
 thiserror = "2.0.21"
+
+[dev-dependencies]
+# To compare with. The engine has its own.
+regex = "1.13"
 
 [[bench]]
 name = "regex"

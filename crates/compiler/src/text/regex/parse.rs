@@ -1,10 +1,12 @@
-//! Reads regular expressions, with the syntax and the meaning that they have in RE2, which DuckDB uses.
+//! Reads regular expressions, with the syntax and the meaning that they have in RE2, which DuckDB uses. Except that `\w`, `\d`,
+//! `\s` and `\b` are about all of Unicode, as in Rust's `regex`, which DataFusion uses.
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use regex_syntax::hir::{Class, HirKind};
+use std::{collections::BTreeMap, sync::{Arc, LazyLock}};
 
-/// Characters, as ranges of their numbers that are sorted, and with gaps between them.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Set(pub Vec<(u32, u32)>);
+/// Characters, as ranges of their numbers that are sorted, and with gaps between them. Some have hundreds of these.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Set(pub Arc<[(u32, u32)]>);
 
 const LAST: u32 = char::MAX as u32;
 
@@ -18,7 +20,11 @@ impl Set {
                 _ => all.push((from, to)),
             }
         }
-        Set(all)
+        Set(all.into())
+    }
+
+    pub fn all() -> Set {
+        Set::new(vec![(0, LAST)])
     }
 
     fn of(chars: impl IntoIterator<Item = char>) -> Set {
@@ -26,7 +32,21 @@ impl Set {
     }
 
     pub fn contains(&self, char: u32) -> bool {
-        self.0.iter().any(|(from, to)| (*from..=*to).contains(&char))
+        self.has_any(char, char)
+    }
+
+    /// Whether any of the characters between these two is in there.
+    pub fn has_any(&self, from: u32, to: u32) -> bool {
+        self.0.get(self.0.partition_point(|range| range.1 < from)).is_some_and(|range| range.0 <= to)
+    }
+
+    pub fn overlaps(&self, other: &Set) -> bool {
+        let (few, many) = if self.0.len() < other.0.len() { (self, other) } else { (other, self) };
+        few.0.iter().any(|(from, to)| many.has_any(*from, *to))
+    }
+
+    pub fn ascii(&self) -> Set {
+        Set(self.0.iter().filter(|(from, _)| *from < 0x80).map(|(from, to)| (*from, (*to).min(0x7f))).collect())
     }
 
     fn negated(&self) -> Set {
@@ -37,7 +57,7 @@ impl Set {
 
     /// Adds the characters that only differ in their case.
     fn with_cases(self) -> Set {
-        let mut all = self.0.clone();
+        let mut all = self.0.to_vec();
         let mut add = |char: char, others: &[char]| {
             if self.contains(char as u32) {
                 all.extend(others.iter().map(|other| (*other as u32, *other as u32)));
@@ -89,6 +109,19 @@ static CASES: LazyLock<BTreeMap<char, Vec<char>>> = LazyLock::new(|| {
     let others = |char: char, group: &Vec<char>| group.iter().copied().filter(|other| *other != char).collect();
     groups.values().flat_map(|group| group.iter().map(|char| (*char, others(*char, group)))).collect()
 });
+
+/// What `\w` stands for, and what `\b` is about.
+pub static WORD: LazyLock<Set> = LazyLock::new(|| unicode(r"\w").expect("it exists"));
+
+/// The characters of a class in Unicode 16.0. `None` if there's no class with this name.
+fn unicode(class: &str) -> Option<Set> {
+    match regex_syntax::parse(class).ok()?.into_kind() {
+        HirKind::Class(Class::Unicode(class)) => Some(Set::new(class.iter().map(|range| (range.start() as u32, range.end() as u32)).collect())),
+        // There's only one of them.
+        HirKind::Literal(char) => Some(Set::of(std::str::from_utf8(&char.0).ok()?.chars())),
+        _ => None,
+    }
+}
 
 /// What a part of a pattern matches.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -215,7 +248,7 @@ impl Parser<'_> {
                 None => return Ok(None),
             },
             '[' => Node::Set(self.class()?),
-            '.' if self.flags.dot_is_any => Node::Set(Set(vec![(0, LAST)])),
+            '.' if self.flags.dot_is_any => Node::Set(Set::all()),
             '.' => Node::Set(Set::of(['\n']).negated()),
             '^' => Node::At(if self.flags.lines { Place::LineStart } else { Place::Start }),
             '$' => Node::At(if self.flags.lines { Place::LineEnd } else { Place::End }),
@@ -303,26 +336,45 @@ impl Parser<'_> {
                 return Ok(Node::At(place));
             }
         }
-        if let Some(set) = self.kind() {
+        if let Some(set) = self.kind()? {
             return Ok(Node::Set(set));
         }
         self.escaped_char().map(|char| self.single(char))
     }
 
-    /// `\d` and so on.
-    fn kind(&mut self) -> Option<Set> {
-        let kind = self.rest.chars().next()?;
-        let set = match kind.to_ascii_lowercase() {
-            'd' => named("digit")?,
-            'w' => named("word")?,
-            's' => Set::of("\t\n\u{c}\r ".chars()),
-            _ => return None,
-        };
-        self.next();
-        Some(self.group_of(set, kind.is_ascii_uppercase()))
+    /// `\d`, `\p{Greek}` and so on. `None` if it's something else.
+    fn kind(&mut self) -> Result<Option<Set>, String> {
+        let before = self.rest;
+        let Some(kind) = self.next() else { return Ok(None) };
+        let is_other = kind.is_ascii_uppercase();
+        Ok(Some(match kind.to_ascii_lowercase() {
+            'w' if is_other => WORD.negated(),
+            'w' => WORD.clone(),
+            'd' | 's' => unicode(&format!(r"\{kind}")).expect("it exists"),
+            'p' => {
+                let name = match self.rest.strip_prefix('{') {
+                    Some(rest) => rest.split_once('}'),
+                    None => self.rest.chars().next().map(|char| self.rest.split_at(char.len_utf8())),
+                };
+                let Some((name, rest)) = name else { return Err(r"`\p` needs the name of a class".into()) };
+                self.rest = rest;
+                let (positive, is_not) = name.strip_prefix('^').map_or((name, false), |name| (name, true));
+                let set = match positive {
+                    // Half of a character in UTF-16. There are none in valid text.
+                    "Cs" => Some(Set::new(vec![])),
+                    _ => unicode(&format!(r"\p{{{positive}}}")),
+                };
+                let Some(set) = set else { return Err(format!("there are no characters called `{name}`")) };
+                self.group_of(set, is_other != is_not)
+            }
+            _ => {
+                self.rest = before;
+                return Ok(None);
+            }
+        }))
     }
 
-    /// All characters of a kind, or all others. If their case doesn't matter, `\w` also stands for a few that aren't ASCII.
+    /// All characters of a class, or all others.
     fn group_of(&self, set: Set, is_other: bool) -> Set {
         let set = if self.flags.ignores_case { set.with_cases() } else { set };
         if is_other { set.negated() } else { set }
@@ -375,14 +427,14 @@ impl Parser<'_> {
             if let Some((name, rest)) = self.rest.strip_prefix("[:").and_then(|rest| rest.split_once(":]")) {
                 let (name, is_other) = name.strip_prefix('^').map_or((name, false), |name| (name, true));
                 let Some(set) = named(name) else { return Err(format!("there are no characters called `{name}`")) };
-                ranges.extend(self.group_of(set, is_other).0);
+                ranges.extend_from_slice(&self.group_of(set, is_other).0);
                 self.rest = rest;
                 continue;
             }
             if let Some(rest) = self.rest.strip_prefix('\\') {
                 let before = std::mem::replace(&mut self.rest, rest);
-                if let Some(set) = self.kind() {
-                    ranges.extend(set.0);
+                if let Some(set) = self.kind()? {
+                    ranges.extend_from_slice(&set.0);
                     continue;
                 }
                 self.rest = before;
@@ -391,8 +443,8 @@ impl Parser<'_> {
             let is_range = self.rest.starts_with('-') && !self.rest.starts_with("-]") && self.rest.len() > 1;
             let to = if is_range { self.next().and_then(|_| self.class_char().ok()) } else { Some(from) };
             let Some(to) = to.filter(|to| from <= *to) else { return Err("a range of characters isn't valid".into()) };
-            let range = Set(vec![(from as u32, to as u32)]);
-            ranges.extend(if self.flags.ignores_case { range.with_cases() } else { range }.0);
+            let range = Set::new(vec![(from as u32, to as u32)]);
+            ranges.extend_from_slice(&if self.flags.ignores_case { range.with_cases() } else { range }.0);
         }
         let set = Set::new(ranges);
         Ok(if negated { set.negated() } else { set })
@@ -407,7 +459,7 @@ impl Parser<'_> {
     }
 }
 
-/// `[:alpha:]` and so on. All of them only have ASCII.
+/// `[:alpha:]` and so on. All of them only have ASCII, also `[:word:]`.
 fn named(name: &str) -> Option<Set> {
     let is_in: fn(&char) -> bool = match name {
         "alnum" => char::is_ascii_alphanumeric,
@@ -436,20 +488,21 @@ mod tests {
     #[test]
     fn sets() {
         let set = |pattern: &str| match parse(pattern, Flags::default()) {
-            Ok((Node::Set(set), 0)) => set.0,
+            Ok((Node::Set(set), 0)) => set.0.to_vec(),
             other => panic!("{pattern}: {other:?}"),
         };
         let range = |from: char, to: char| (from as u32, to as u32);
         assert_eq!(set("[b-da-c\\-]"), [range('-', '-'), range('a', 'd')]);
         assert_eq!(set("[]^-]"), [range('-', '-'), range(']', '^')]);
-        assert_eq!(set("[^\\D]"), [range('0', '9')]);
+        assert_eq!(set("[^\\D]"), set("\\d"));
+        assert_eq!(set("[^[:^digit:]]"), [range('0', '9')]);
         assert_eq!(set("[[:digit:]_\\x{e9}]"), [range('0', '9'), range('_', '_'), range('é', 'é')]);
         assert_eq!(set("(?i:[jk])"), [range('J', 'K'), range('j', 'k'), range('\u{212a}', '\u{212a}')]);
         for (from, to) in [('a', 'z'), ('A', 'K'), ('S', 'S'), ('_', '_')] {
-            let all = Set(vec![range(from, to)]);
+            let all = Set::new(vec![range(from, to)]);
             // This one takes the way for all other characters.
             let with_other = Set::new(vec![range(from, to), range('\u{4e00}', '\u{4e00}')]).with_cases();
-            assert_eq!(all.with_cases().0, with_other.0[..with_other.0.len() - 1]);
+            assert_eq!(all.with_cases().0[..], with_other.0[..with_other.0.len() - 1]);
         }
         assert_eq!(set("(?i)ς"), [range('Σ', 'Σ'), range('ς', 'σ')]);
         assert_eq!(set("(?i:ı)"), [range('ı', 'ı')]);
@@ -457,12 +510,42 @@ mod tests {
         assert_eq!(set("(?s:.)"), [(0, LAST)]);
         assert_eq!(set("\\101"), [range('A', 'A')]);
         assert_eq!(set("[^\\x00-\\x{10ffff}]"), []);
+        let has = |pattern: &str, char: char| Set::new(set(pattern)).contains(char as u32);
+        for (pattern, yes, no) in [
+            ("\\w", "aZ_0éßжλ字か한٣ंª", " -.×÷«€😀"),
+            ("\\W", " -.×÷€😀", "a_0éж"),
+            ("\\d", "09٣४", "a²½"),
+            ("\\s", " \t\n\u{b}\u{85}\u{a0}\u{2003}\u{3000}", "a\u{200b}"),
+            ("[[:word:]]", "aZ_0", "éж٣"),
+            ("[[:space:]]", " \u{b}", "\u{a0}"),
+            ("[^\\w]", " €", "é"),
+            ("[\\w-]", "é-", " "),
+            ("\\pL", "aéжλ字", "0_ ٣"),
+            ("\\PL", "0_ ٣", "aéж"),
+            ("\\p{L}", "aéж", "0"),
+            ("\\p{^L}", "0", "aéж"),
+            ("\\P{^L}", "aéж", "0"),
+            ("\\p{Greek}", "λΩ", "aж"),
+            ("[\\p{Greek}\\p{Nd}x]", "λ7x", "aж"),
+            ("\\p{Lu}", "AÉЖ", "aéж"),
+            ("(?i:\\p{Lu})", "AÉЖaéж", "0字"),
+            ("(?i:\\P{Lu})", "0字", "AÉЖaéж"),
+            ("\\p{Zl}", "\u{2028}", " "),
+            ("\\p{Any}", "a€", ""),
+            ("\\p{Alphabetic}", "aж", "0"),
+            // Also what isn't assigned, as the standard says. That's different in RE2.
+            ("\\p{C}", "\0\u{e000}\u{378}", "a"),
+        ] {
+            yes.chars().for_each(|char| assert!(has(pattern, char), "{pattern} {char:?}"));
+            no.chars().for_each(|char| assert!(!has(pattern, char), "{pattern} {char:?}"));
+        }
+        assert_eq!(set("\\p{Cs}"), []);
     }
 
     #[test]
     fn errors() {
         for pattern in [
-            "(", ")", "a)", "[a", "[", "[]", "*", "a**", "a+*", "a{2}{3}", "(|*)", "a{1001}", "a{3,2}", "\\", "\\1", "(a)\\1", "\\pL", "\\C", "\\Z", "\\é", "\\y", "(?=a)", "(?<!a)", "(?P<>a)", "(?P<a", "(?i", "[b-a]", "[[:foo:]]",
+            "(", ")", "a)", "[a", "[", "[]", "*", "a**", "a+*", "a{2}{3}", "(|*)", "a{1001}", "a{3,2}", "\\", "\\1", "(a)\\1", "\\p", "\\p{", "\\p{Foo}", "\\p{}", "\\pX", "[\\p{Foo}]", "\\p{^}", "\\C", "\\Z", "\\é", "\\y", "(?=a)", "(?<!a)", "(?P<>a)", "(?P<a", "(?i", "[b-a]", "[[:foo:]]",
             "\\x", "\\x{110000}", "\\xg",
         ] {
             assert!(parse(pattern, Flags::default()).is_err(), "{pattern}");

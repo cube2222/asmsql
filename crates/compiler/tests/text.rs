@@ -1,10 +1,9 @@
 //! Compares the kernels for functions of strings with simple versions.
 
-use backend::{Builder, Kernel, P, Pool};
+use backend::{Builder, Function, Kernel, P, Pool};
 use compiler::{
-    Regex, Substring, TextWork, WorkSize,
-    ColumnType, CompareFn, Comparison, End, Pattern, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
-    TextRange, Type, compare_columns, compare_texts,
+    ColumnType, CompareFn, Comparison, End, Pattern, Regex, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
+    TextRange, TextWork, Type, WorkSize, compare_columns, compare_texts, run_text,
 };
 use std::{ops::Range, ptr::null};
 
@@ -131,9 +130,9 @@ fn repetitive(random: &mut Random) -> Vec<u8> {
 }
 
 /// Parts of patterns that often match the words in `texts`.
-const PARTS: [&str; 34] = [
+const PARTS: [&str; 46] = [
     "a", "b", "k", "K", "é", "рост", "€", "😀", " ", "%", ".", "[ab]", "[^a]", "[a-z]", "[A-Za-z]", "\\w", "\\W", "\\d", "\\s", "[é-ю]", "[^é😀]", "[aé]", "kiosk", "osk", "longer one", "32 characters", "^", "$", "\\b",
-    "\\B", "", "(?i:k)", "(?i:É)", "[a-k%]",
+    "\\B", "", "(?i:k)", "(?i:É)", "[a-k%]", "\\D", "\\S", "\\pL", "\\PL", "\\p{Lu}", "\\p{Cyrillic}", "[^\\p{Latin} ]", "[\\w%]", "[^\\w%]", "[[:word:]]", "\\p{So}", "(?i:\\p{Lu})",
 ];
 
 /// A random pattern that's made of some parts.
@@ -180,6 +179,60 @@ fn regular_expressions() {
     assert!(with_bitmap * 10 > tested && with_bitmap * 10 < 9 * tested);
 }
 
+/// Characters of all kinds: from many scripts, letters, digits, marks, symbols and spaces, also some that look like others.
+const CHARS: [&str; 44] = [
+    "a", "Z", "k", "7", "_", " ", "-", ".", "\t", "\n", "\u{b}", "é", "ß", "Ł", "ı", "×", "ª", "²", "Ж", "я", "λ", "Ω", "א", "ع", "٣", "ं", "क", "४", "ไ", "か", "ン", "字", "한", "Ⅷ", "€", "—", "«", "\u{a0}", "\u{2003}", "\u{200d}", "\u{301}", "😀",
+    "𝒳", "𐐷",
+];
+
+/// The classes are the same as in Rust's `regex`. This only has patterns where it doesn't matter how a match is found.
+#[test]
+fn classes_of_characters() {
+    const CLASSES: [&str; 30] = [
+        "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "[\\w-]", "[^\\w ]", "[\\d.]", "[^\\s.]", "[\\W\\d]", "[[:alpha:]]", "[[:^word:]]", "[[:space:]]", "\\pL", "\\PL", "\\p{Lu}", "\\p{Greek}", "\\P{Greek}", "[\\p{Han}\\p{Hiragana}]", "\\pN",
+        "\\p{Mn}", "\\p{Sc}", "\\p{Pd}", "(?i:\\p{Lu})", "(?i:\\p{Cyrillic})", "(?i:[\\p{Lu}k])", "[é-ю]", "[^é-ю]", ".",
+    ];
+    let mut random = Random(17);
+    for round in 0..1500 {
+        // Some strings only have ASCII, and in some, a single character isn't.
+        let strings = (0..40).map(|i| {
+            let most = [CHARS.len(), 11, 7, CHARS.len()][i % 4];
+            let mut chars: Vec<&str> = (0..random.below([4, 20, 100][i % 3])).map(|_| CHARS[random.below(most)]).collect();
+            if i % 4 == 2 {
+                chars.insert(random.below(chars.len() + 1), CHARS[random.below(CHARS.len())]);
+            }
+            chars.concat().into_bytes()
+        });
+        let strings = strings.collect::<Vec<_>>();
+        let views = Views::new(&strings, &mut random);
+        let mut class = || CLASSES[random.below(CLASSES.len())];
+        let (a, b, c) = (class(), class(), class());
+        let pattern = match round % 12 {
+            0 => format!("{a}+"),
+            1 => format!("\\b{a}+\\b"),
+            2 => format!("{a}{b}"),
+            3 => format!("{a}+{b}"),
+            4 => format!("{a}*?{b}{c}"),
+            5 => format!("{a}{{2,4}}{b}"),
+            6 => format!("^{a}+{b}*"),
+            7 => format!("{a}+$"),
+            8 => format!("\\B{a}\\B"),
+            9 => format!("({a}+{b})+{c}"),
+            10 => format!("{a}{{3}}"),
+            _ => format!("{a}+?{b}+{c}"),
+        };
+        // `.` doesn't stand for the end of a line in either.
+        let theirs = regex::Regex::new(&pattern).unwrap();
+        let ours = Regex::replace(&pattern, "<\\0>", "g").unwrap();
+        for text in &strings {
+            let text = std::str::from_utf8(text).unwrap();
+            let expected = theirs.replace_all(text, "<$0>");
+            assert_eq!(String::from_utf8(ours.apply_text(text.as_bytes())).unwrap(), expected, "{pattern} in {text:?}");
+        }
+        check(&TextFunction::Regex(ours.into()), &strings, &views, round % 10 == 0, |_| true);
+    }
+}
+
 /// Replaces all matches where they are right next to each other, and some are empty. The bytes after a string could be part of a
 /// match as well.
 #[test]
@@ -221,23 +274,77 @@ fn runs_give_back_whole_characters() {
     }
 }
 
-/// These would take minutes if every search started from scratch, because there are a million matches.
+/// The first kernel has to stop whenever a character that isn't ASCII could make a difference, wherever it is.
 #[test]
-fn many_matches_in_a_long_string() {
+fn few_characters_that_are_not_ascii() {
+    const PARTS: [&str; 24] = [
+        "\\w", "\\d", "\\s", "\\w", "\\W", "\\S", "\\D", "a", "b", "1", " ", "ab", "b1 a", "[ab]", "[aé]", "[^b]", ".", "é", "", "$", "\\b", "\\B", "(?i:k)", "[[:word:]]",
+    ];
+    let rounds = std::env::var("REGEX_ROUNDS").map_or(6000, |rounds| rounds.parse().unwrap());
+    let mut has_other = 0;
+    for seed in 0..rounds {
+        let mut random = Random(seed);
+        let strings = (0..30).map(|i| {
+            let len = random.below(9) + [0, 12, 25][i % 3];
+            let mut chars: Vec<char> = (0..len).map(|_| ['a', 'b', '1', ' ', 'k'][random.below(5)]).collect();
+            for _ in 0..random.below(3) {
+                chars.insert(random.below(chars.len() + 1), ['é', '٣', '\u{a0}', '\u{212a}', '€'][random.below(5)]);
+            }
+            chars.into_iter().collect::<String>().into_bytes()
+        });
+        let strings: Vec<_> = strings.collect();
+        let views = Views::new(&strings, &mut random);
+        let pattern: String = (0..1 + random.below(3)).map(|_| regex(&mut random, seed as usize % 3, &PARTS)).collect();
+        for regex in [Regex::matches(&pattern, ""), Regex::extract(&pattern, 0, ""), Regex::replace(&pattern, "<\\0>", "g")] {
+            let function = TextFunction::Regex(regex.unwrap().into());
+            has_other += function.generate_other().is_some() as u64;
+            check(&function, &strings, &views, seed % 20 == 0, |_| true);
+        }
+    }
+    assert!(has_other > rounds * 2);
+}
+
+/// Text that isn't valid can give any result, but the kernels still have to end, and stay within their memory. The interpreter checks
+/// that, and that it's the same result as in the compiled version.
+#[test]
+fn text_that_is_not_valid() {
+    let rounds = std::env::var("REGEX_ROUNDS").map_or(600, |rounds| rounds.parse().unwrap());
+    for seed in 0..rounds {
+        let mut random = Random(seed);
+        let byte = |random: &mut Random| [b'a', b' ', b'1', 0x80, 0xbf, 0xc3, 0xd0, 0xe2, 0xf0, 0xff, random.next() as u8][random.below(11)];
+        let strings: Vec<Vec<u8>> = (0..30).map(|_| (0..random.below(40)).map(|_| byte(&mut random)).collect()).collect();
+        let views = Views::new(&strings, &mut random);
+        let pattern = regex(&mut random, 1 + seed as usize % 3, &PARTS);
+        for regex in [Regex::matches(&pattern, ""), Regex::extract(&pattern, 0, ""), Regex::replace(&pattern, "<\\0>", "g")] {
+            check(&TextFunction::Regex(regex.unwrap().into()), &strings, &views, true, |_| false);
+        }
+    }
+}
+
+/// These would take minutes if every search started from scratch, because there are a million matches. Or if every character of a
+/// run was tried as its start.
+#[test]
+fn long_strings_take_linear_time() {
     const COUNT: usize = 1_000_000;
     let mut random = Random(3);
-    let strings = ["ab ".repeat(COUNT).into_bytes()];
-    let views = Views::new(&strings, &mut random);
-    for (pattern, each) in [("(a+b)+", "x "), ("(a|b)+c?", "x "), ("\\w+?b", "x "), ("a.*?b", "x "), ("a([^x]*x|)", "xb "), ("a.*x|b", "ax "), ("(a|b| )*x|a", "xb "), ("(a|b)*?( |c)", "x")] {
+    let matches = [("(a+b)+", "x "), ("(a|b)+c?", "x "), ("\\w+?b", "x "), ("a.*?b", "x "), ("a([^x]*x|)", "xb "), ("a.*x|b", "ax "), ("(a|b| )*x|a", "xb "), ("(a|b)*?( |c)", "x")];
+    let others = [("\\w+x", "éж字"), ("\\pL+?x", "éж字"), ("(\\w+) (\\w+) (\\w+)", "éж字"), ("\\w+$", "")];
+    let cases = matches.map(|(pattern, each)| ("ab ", pattern, each)).into_iter().chain(others.map(|(pattern, each)| ("éж字", pattern, each)));
+    for (piece, pattern, each) in cases {
+        let strings = [piece.repeat(COUNT).into_bytes()];
+        let views = Views::new(&strings, &mut random);
         let function = TextFunction::Regex(Regex::replace(pattern, "x", "g").unwrap().into());
         let WorkSize { strings: new, stack, bitmap } = function.work_size([strings[0].len()].into_iter());
         let mut memory = [new, stack, bitmap].map(Vec::<u8>::with_capacity);
         let [new, stack, bitmap] = memory.each_mut().map(|memory| memory.as_mut_ptr());
         let mut result = [0; 16];
         let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
-        unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), 1, result.as_mut_ptr(), &TextWork { strings: new, stack, bitmap }) };
+        let other = function.generate_other().map(|other| Kernel::new(&other.allocate(Pool::ALL)));
+        let other = || unsafe { other.as_ref().expect("the first one stopped").function::<TextFn>() };
+        unsafe { run_text(&function, kernel.function(), other, &views.views[..1], result.as_mut_ptr(), &mut TextWork { strings: new, stack, bitmap }) };
         let result = text(&result);
-        assert!(unsafe { result.bytes() } == each.repeat(COUNT).as_bytes(), "{pattern}");
+        let expected = if each.is_empty() { "x".into() } else { each.repeat(COUNT) };
+        assert!(unsafe { result.bytes() } == expected.as_bytes(), "{pattern}");
     }
 }
 
@@ -267,22 +374,32 @@ fn substrings() {
 /// Runs the kernel, and the interpreter as well if `interpreted`, and compares the results where `matters` is true.
 fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interpreted: bool, matters: impl Fn(&[u8]) -> bool) {
     let width = function.stored().width();
-    let code = function.generate();
+    let (code, other) = (function.generate(), function.generate_other());
     let mut all = vec![];
     let mut results = vec![0x55; strings.len() * width];
     // Exactly as much as it says, with something in there from before.
     let WorkSize { strings: new, stack, bitmap } = function.work_size(strings.iter().map(Vec::len));
     let mut memory = [new, stack, bitmap].map(|size| vec![0xa5u8; size]);
     let [new, stack, bitmap] = memory.each_mut().map(|memory| memory.as_mut_ptr());
-    let work = [TextWork { strings: new, stack, bitmap }];
-    let mut arguments = vec![views.views.as_ptr() as u64, strings.len() as u64, results.as_mut_ptr() as u64];
-    arguments.extend(function.needs_work().then_some(work.as_ptr() as u64));
+    let empty = [TextWork { strings: new, stack, bitmap }];
+    let mut work = empty;
     let mut copies = vec![];
     if interpreted {
-        let work = work.as_ptr_range();
+        let work = work.as_mut_ptr_range();
         let of_work = [work.start as usize..work.end as usize].into_iter().chain(memory.iter().map(|memory| range(memory)));
         let ranges = [views.ranges(), function.memory(), vec![range(&results)], of_work.collect()].concat();
-        unsafe { code.interpret(&arguments, &ranges) };
+        let mut run = |code: &Function, start: usize, count: usize| {
+            let mut arguments = vec![views.views[start..].as_ptr() as u64, count as u64, results[start * width..].as_mut_ptr() as u64];
+            arguments.extend(function.needs_work().then_some(work.start as u64));
+            unsafe { code.interpret(&arguments, &ranges) as usize }
+        };
+        // The first kernel does all that it can, and then the other one does a single string.
+        let mut left = run(&code, 0, strings.len());
+        while left > 0 {
+            let start = strings.len() - left;
+            assert_eq!(run(other.as_ref().expect("the first one stopped"), start, 1), 0);
+            left = run(&code, start + 1, left - 1);
+        }
         if function.ty() == Type::Text {
             // The next one writes to the same place.
             copies = results.chunks(width).map(|result| unsafe { text(result).bytes().to_vec() }).collect();
@@ -291,33 +408,46 @@ fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interprete
         results.fill(0x55);
     }
     let kernel = Kernel::new(&code.allocate(Pool::ALL));
-    unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), strings.len(), results.as_mut_ptr(), work.as_ptr()) };
+    let other = other.map(|other| Kernel::new(&other.allocate(Pool::ALL)));
+    work = empty;
+    let texts = &views.views[..strings.len()];
+    let other = || unsafe { other.as_ref().expect("the first one stopped").function::<TextFn>() };
+    unsafe { run_text(function, kernel.function(), other, texts, results.as_mut_ptr(), &mut work[0]) };
     for (i, (string, copy)) in strings.iter().zip(&copies).enumerate() {
         let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
         let result = text(&results[i * width..][..width]);
         let same = unsafe { result.bytes() } == copy;
         assert!(same, "{function:?} of {:?} is {:?} if interpreted", show(string), show(copy));
     }
-    all.push(("compiled", results));
+    all.push(("compiled", results.clone()));
     // What's interpreted was compared with that already.
     all.drain(..if function.ty() == Type::Text { all.len() - 1 } else { 0 });
-    for (how, results) in all {
-        for (text, result) in strings.iter().zip(results.chunks(width)).filter(|(text, _)| matters(text)) {
-            if function.ty() == Type::Text {
-                let expected = function.apply_text(text);
-                let result = self::text(result);
-                let is_same = result.len() == expected.len() && unsafe { result.bytes() } == expected;
-                let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
-                let actual = || format!("{} bytes with {:?}", result.len(), result);
-                assert!(is_same, "{function:?} of {:?} should be {:?}, but it's {}, {how}", show(text), show(&expected), actual());
-                // Short ones have zeros after them.
-                assert!(result.has_address() || result == Text::new(&expected));
-                continue;
-            }
-            let expected = function.apply(text);
-            assert!(function.bounds().contains(expected as i128));
-            assert_eq!(result, &expected.to_le_bytes()[..width], "{function:?} of {:?} should be {expected}, {how}", String::from_utf8_lossy(text));
+    all.iter().for_each(|(how, results)| check_results(function, strings, results, how, &matters));
+    // The other kernel has to work for all strings.
+    if function.generate_other().is_some() {
+        work = empty;
+        assert_eq!(unsafe { other()(texts.as_ptr(), texts.len(), results.as_mut_ptr(), &mut work[0]) }, 0);
+        check_results(function, strings, &results, "with the other kernel", &matters);
+    }
+}
+
+fn check_results(function: &TextFunction, strings: &[Vec<u8>], results: &[u8], how: &str, matters: &impl Fn(&[u8]) -> bool) {
+    let width = function.stored().width();
+    for (text, result) in strings.iter().zip(results.chunks(width)).filter(|(text, _)| matters(text)) {
+        if function.ty() == Type::Text {
+            let expected = function.apply_text(text);
+            let result = self::text(result);
+            let is_same = result.len() == expected.len() && unsafe { result.bytes() } == expected;
+            let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
+            let actual = || format!("{} bytes with {:?}", result.len(), result);
+            assert!(is_same, "{function:?} of {:?} should be {:?}, but it's {}, {how}", show(text), show(&expected), actual());
+            // Short ones have zeros after them.
+            assert!(result.has_address() || result == Text::new(&expected));
+            continue;
         }
+        let expected = function.apply(text);
+        assert!(function.bounds().contains(expected as i128));
+        assert_eq!(result, &expected.to_le_bytes()[..width], "{function:?} of {:?} should be {expected}, {how}", String::from_utf8_lossy(text));
     }
 }
 

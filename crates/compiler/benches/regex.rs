@@ -8,8 +8,8 @@
 //! whether there's a bitmap.
 
 use backend::{Kernel, Pool};
-use compiler::{Regex, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, WorkSize};
-use std::time::Instant;
+use compiler::{Regex, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, WorkSize, run_text};
+use std::{sync::LazyLock, time::Instant};
 
 /// As many as in the engine's batches.
 const BATCH: usize = 2048;
@@ -36,6 +36,7 @@ fn main() {
     let function = TextFunction::Regex(regex.into());
     let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
     let kernel = unsafe { kernel.function::<TextFn>() };
+    let other = LazyLock::new(|| Kernel::new(&function.generate_other().unwrap().allocate(Pool::ALL)));
     let mut memory = [vec![], vec![], vec![]];
     let mut results = vec![0u8; (BATCH + 8) * size_of::<Text>()];
     let (mut best, mut result) = (f64::INFINITY, 0);
@@ -47,7 +48,7 @@ fn main() {
             let WorkSize { strings, stack, bitmap } = function.work_size(batch.iter().map(Text::len));
             memory.iter_mut().zip([strings, stack, bitmap]).for_each(|(memory, size): (&mut Vec<u8>, usize)| memory.reserve(size));
             let [strings, stack, bitmap] = memory.each_mut().map(|memory| memory.as_mut_ptr());
-            unsafe { kernel(batch.as_ptr(), batch.len(), results.as_mut_ptr(), &TextWork { strings, stack, bitmap }) };
+            unsafe { run_text(&function, kernel, || other.function(), batch, results.as_mut_ptr(), &mut TextWork { strings, stack, bitmap }) };
             result += if is_condition {
                 results.as_chunks::<4>().0[..batch.len()].iter().map(|number| i32::from_le_bytes(*number) as usize).sum::<usize>()
             } else {

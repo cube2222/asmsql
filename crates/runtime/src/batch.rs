@@ -10,7 +10,7 @@ use crate::{
 use backend::Kernel;
 use compiler::{
     ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, OverTable, PipelineColumn, Pipelines, ROWS_PER_STEP, Text, TextFn, TextFunction,
-    TextWork,
+    TextWork, run_text,
     compare_columns,
 };
 use std::{
@@ -51,18 +51,21 @@ pub fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
 pub struct TextKernels<'a> {
     pub columns: &'a [PipelineColumn],
     kernels: Vec<OnceLock<Kernel>>,
+    /// For strings that those can't do.
+    others: Vec<OnceLock<Kernel>>,
 }
 
 impl<'a> TextKernels<'a> {
     pub fn new(columns: &'a [PipelineColumn]) -> Self {
-        TextKernels { columns, kernels: columns.iter().map(|_| OnceLock::new()).collect() }
+        let kernels = || columns.iter().map(|_| OnceLock::new()).collect();
+        TextKernels { columns, kernels: kernels(), others: kernels() }
     }
 
     /// The function that takes the place of a column, if there is one.
-    pub fn get(&self, column: usize) -> Option<TextKernel<'a>> {
+    pub fn get(&'a self, column: usize) -> Option<TextKernel<'a>> {
         let function = self.columns[column].function.as_ref()?;
         let kernel = unsafe { self.kernels[column].get_or_init(|| compile(|| function.generate())).function() };
-        Some(TextKernel { function, kernel })
+        Some(TextKernel { function, kernel, other: &self.others[column] })
     }
 }
 
@@ -71,6 +74,7 @@ impl<'a> TextKernels<'a> {
 pub struct TextKernel<'a> {
     function: &'a TextFunction,
     kernel: TextFn,
+    other: &'a OnceLock<Kernel>,
 }
 
 /// Memory for functions that need some, see [`TextWork`]. New strings stay there until it's used again.
@@ -128,8 +132,10 @@ impl TextKernel<'_> {
                 buffer.reserve(size);
             }
         }
-        let work = TextWork { strings: strings.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: bitmap.as_mut_ptr() };
-        unsafe { (self.kernel)(texts, count, results, &work) };
+        let mut work = TextWork { strings: strings.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: bitmap.as_mut_ptr() };
+        let generate = || self.function.generate_other().expect("otherwise, the first one does all of them");
+        let other = || unsafe { self.other.get_or_init(|| compile(generate)).function() };
+        unsafe { run_text(self.function, self.kernel, other, from_raw_parts(texts, count), results, &mut work) };
     }
 }
 

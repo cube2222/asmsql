@@ -5,8 +5,10 @@ Needs `build_re2.sh` once before, and DuckDB for the strings. Prints ns per stri
 
 With `compare.py --growth`, it replaces all matches in a single string that gets longer and longer, and prints how many ns that
 takes per byte. If that grows with the length, a pattern takes more than linear time.
+
+With `compare.py --languages`, it uses words from different languages, and prints ns per string.
 """
-import subprocess, sys
+import random, subprocess, sys
 from pathlib import Path
 
 repo = Path(__file__).resolve().parents[2]
@@ -73,6 +75,14 @@ CASES = [
     ("logs", "replace_all", r"(\w+) (\w+)", r"\2 \1"),
     ("reviews", "replace_all", r"(e|s)+ ?", "x"),
     ("reviews", "replace_all", r"t.*?e", "x"),
+    # Classes that are more than ASCII for us, but not for RE2.
+    ("logs", "matches", r"\d{4}-\d{2}", ""),
+    ("logs", "extract", r"^(\w+)", ""),
+    ("logs", "replace_all", r"\d+", "N"),
+    ("reviews", "extract", r"^(\w+)", ""),
+    ("reviews", "replace_all", r"\w+", "x"),
+    ("reviews", "matches", r"\bunput\w*\b", ""),
+    ("comments", "matches", r"\bfox\b", ""),
 ]
 LENGTHS = [9_000, 90_000, 300_000, 3_000_000]
 GROWING = [
@@ -93,6 +103,34 @@ GROWING = [
     # Without a bitmap.
     ("ab ", r"[a-z]+"),
     ("ab ", r"a[^a]*"),
+]
+
+
+# Common words, so that they have the usual lengths and characters.
+LANGUAGES = {
+    "English": "the quick house and water people with their mountain every morning because language between something another through",
+    "German": "der schöne Häuser und Wasser für Menschen mit größer Straße jeden Morgen weil Sprache zwischen etwas über können Mädchen",
+    "French": "le château était très beau élève français où être déjà après garçon les montagnes chaque matin parce que même entre",
+    "Polish": "szybki dom i woda ludzie których góra każdego ranka ponieważ język między coś jeszcze przez żółty źródło święto będzie",
+    "Greek": "το σπίτι και νερό άνθρωποι με βουνό κάθε πρωί επειδή γλώσσα μεταξύ κάτι άλλο μέσα όμορφο θάλασσα ήλιος",
+    "Russian": "быстрый дом и вода люди которые гора каждое утро потому что язык между что-то ещё через красивый море",
+    "Arabic": "البيت الجميل والماء الناس مع الجبل كل صباح لأن اللغة بين شيء آخر من خلال مدينة كتاب",
+    "Hindi": "घर और पानी लोग साथ पहाड़ हर सुबह क्योंकि भाषा बीच कुछ दूसरा सुंदर किताब हिन्दी शहर",
+    "Chinese": "房子 和水 人们 每天早上 因为 语言 之间 东西 另一个 美丽的 城市 图书馆 今天天气 很好 我们",
+    "Japanese": "きれいな 家と 水 人々 カタカナ 毎朝 言葉の 間に もう一つ 東京 コーヒー 図書館 です 今日は",
+    "Korean": "아름다운 집과 물 사람들 산 매일 아침 때문에 언어 사이에 다른 도시 도서관 오늘 날씨가",
+    "Emoji": "great 😀 food 🍕🍕 love ❤ it 100% 👍 best place ever 🎉 will come back 😍 soon ok",
+}
+# With what RE2 needs for the same, or as good as the same. It has no `\\b` for all of Unicode.
+WORD = r"[\pL\pM\p{Nd}\p{Pc}]"
+CLASSES = [
+    ("replace_all", r"\w+", "x", WORD + "+"),
+    ("replace_all", r"\pL+", "x", r"\pL+"),
+    ("matches", r"\w+@\w+", "", f"{WORD}+@{WORD}+"),
+    ("extract", r"^(\w+)", "", f"^({WORD}+)"),
+    ("replace_all", r"\b", "|", None),
+    ("matches", r"\bzebra\b", "", None),
+    ("matches", r"\d{4}", "", r"\p{Nd}{4}"),
 ]
 
 
@@ -120,12 +158,39 @@ def growth(ours):
             print(f"{pattern:24}{engine:8}{''.join(times)}   results:{results}", flush=True)
 
 
+def run(program, *arguments):
+    output = subprocess.run([program, *map(str, arguments)], check=True, capture_output=True, text=True).stdout.split()
+    return float(output[0]), output[1]
+
+
+def languages(ours):
+    """All of them have 60 to 80 characters, some more bytes."""
+    print(f"{'ns per string':10}{'bytes':>6}" + "".join(f"{pattern:>17}" for _, pattern, _, _ in CLASSES) + "   (RE2, ours)")
+    for language, words in LANGUAGES.items():
+        numbers, words, lines = random.Random(1), words.split(), []
+        for _ in range(20_000):
+            line = ""
+            while len(line) < 60:
+                line += numbers.choice(words) + numbers.choice([" ", " ", " ", ", ", ". "])
+            lines.append(line)
+        file = strings / language
+        file.write_text("\n".join(lines) + "\n")
+        cells = []
+        for function, pattern, replacement, in_re2 in CLASSES:
+            time, result = run(ours, function, pattern, replacement, file)
+            re2, same = run(repo / "target/re2/bench", function, in_re2, replacement, file) if in_re2 else (0, result)
+            cells.append(f"{f'{re2:.0f}' if re2 else '-':>9}{time:7.1f}{' ' if same == result else '!'}")
+        print(f"{language:10}{sum(len(line.encode()) for line in lines) // len(lines):6}{''.join(cells)}", flush=True)
+
+
 def main():
     ours = build()
     strings.mkdir(parents=True, exist_ok=True)
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
     if wanted == "--growth":
         return growth(ours)
+    if wanted == "--languages":
+        return languages(ours)
     cases = [case for case in CASES if wanted in case[0] or wanted in case[2]]
     sizes = {}
     for name in {case[0] for case in cases}:

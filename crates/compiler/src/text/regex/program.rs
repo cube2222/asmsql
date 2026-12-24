@@ -194,41 +194,53 @@ impl Program {
         }
     }
 
-    /// The bytes that can come next. It can also be more than that, but never fewer.
+    /// The characters that can come next. It can also be more than that, but never fewer.
     pub fn first(&self, at: At) -> First {
-        let mut first = First::NONE;
+        let (mut chars, mut end) = (vec![], false);
         let (mut seen, mut left) = (vec![false; self.insts.len()], vec![at]);
         while let Some(at) = left.pop() {
             if std::mem::replace(&mut seen[at], true) {
                 continue;
             }
             match &self.insts[at] {
-                Inst::Bytes { bytes, .. } => (0..=255).filter(|byte| bytes[0].contains(*byte)).for_each(|byte| first.bytes[byte as usize] = true),
-                Inst::Set { set, .. } => first.add(&bytes_of(set)),
+                Inst::Bytes { bytes, .. } => chars.extend_from_slice(&chars_of(bytes)[0].0),
+                Inst::Set { set, .. } => chars.extend_from_slice(&set.0),
                 Inst::Run { set, min, next, .. } => {
-                    first.add(&bytes_of(set));
+                    chars.extend_from_slice(&set.0);
                     left.extend((*min == 0).then_some(*next));
                 }
-                Inst::At { place: Place::End, .. } => first.end = true,
+                Inst::At { place: Place::End, .. } => end = true,
                 Inst::At { place: Place::LineEnd, .. } => {
-                    first.end = true;
-                    first.bytes[b'\n' as usize] = true;
+                    end = true;
+                    chars.push((b'\n' as u32, b'\n' as u32));
                 }
-                Inst::End => return First { bytes: [true; 256], end: true },
+                Inst::End => return First { chars: Set::all(), end: true },
                 inst => left.extend(inst.next()),
             }
         }
-        first
+        First { chars: Set::new(chars), end }
     }
 }
 
 /// What the last byte of the string can be if there's a match. `None` if a match can end before the string does, or be empty.
 /// It can also be more bytes than that, but never fewer.
 pub fn last_bytes(program: &Program) -> Option<[bool; 256]> {
-    // The last byte before each instruction, on all ways to it. Here, `end` stands for those that had no byte so far. And whether
-    // there's a way that hasn't checked for the end of the string since then.
-    let mut before = vec![(First::NONE, false); program.insts.len()];
-    before[program.start] = (First { end: true, ..First::NONE }, true);
+    #[derive(Clone, Copy, PartialEq)]
+    struct Last {
+        bytes: [bool; 256],
+        /// Whether there wasn't any byte so far.
+        start: bool,
+    }
+    impl Default for Last {
+        fn default() -> Self {
+            Last { bytes: [false; 256], start: false }
+        }
+    }
+    let add = |last: &mut Last, bytes: &[bool; 256]| last.bytes.iter_mut().zip(bytes).for_each(|(all, byte)| *all |= byte);
+    // The last byte before each instruction, on all ways to it. And whether there's a way that hasn't checked for the end of the
+    // string since then.
+    let mut before = vec![(Last::default(), false); program.insts.len()];
+    before[program.start] = (Last { start: true, ..Last::default() }, true);
     let mut left = vec![program.start];
     while let Some(at) = left.pop() {
         let (mut last, mut is_unclear) = before[at];
@@ -236,13 +248,13 @@ pub fn last_bytes(program: &Program) -> Option<[bool; 256]> {
         match inst {
             Inst::Bytes { bytes, .. } => {
                 let range = bytes.last()?;
-                (last, is_unclear) = (First { bytes: std::array::from_fn(|byte| range.contains(byte as u8)), end: false }, true);
+                (last, is_unclear) = (Last { bytes: std::array::from_fn(|byte| range.contains(byte as u8)), start: false }, true);
             }
             Inst::Set { set, .. } | Inst::Run { set, .. } => {
                 if !matches!(inst, Inst::Run { min: 0, .. }) {
-                    last = First::NONE;
+                    last = Last::default();
                 }
-                last.add(&bytes_of(set));
+                add(&mut last, &bytes_of(set));
                 // Characters that aren't ASCII end with another byte than they start with.
                 if last.bytes[0x80..].contains(&true) {
                     last.bytes[0x80..].fill(true);
@@ -254,8 +266,8 @@ pub fn last_bytes(program: &Program) -> Option<[bool; 256]> {
         }
         for next in inst.next() {
             let (mut all, was_unclear) = before[next];
-            all.add(&last.bytes);
-            all.end |= last.end;
+            add(&mut all, &last.bytes);
+            all.start |= last.start;
             let new = (all, was_unclear || is_unclear);
             if new != before[next] {
                 before[next] = new;
@@ -265,7 +277,7 @@ pub fn last_bytes(program: &Program) -> Option<[bool; 256]> {
     }
     let end = program.insts.iter().position(|inst| *inst == Inst::End)?;
     let (last, is_unclear) = before[end];
-    (!is_unclear && !last.end).then_some(last.bytes)
+    (!is_unclear && !last.start).then_some(last.bytes)
 }
 
 impl Inst {
@@ -283,27 +295,42 @@ impl Inst {
     }
 }
 
-/// Which bytes can be the next one, and whether the string can also be over.
-#[derive(Clone, Copy, PartialEq)]
+/// Which characters can be the next one, and whether the string can also be over.
+#[derive(Clone, PartialEq)]
 pub struct First {
-    pub bytes: [bool; 256],
+    pub chars: Set,
     pub end: bool,
 }
 
 impl First {
-    const NONE: First = First { bytes: [false; 256], end: false };
-
-    fn add(&mut self, bytes: &[bool; 256]) {
-        self.bytes.iter_mut().zip(bytes).for_each(|(all, byte)| *all |= byte);
+    pub fn bytes(&self) -> [bool; 256] {
+        bytes_of(&self.chars)
     }
 
     pub fn overlaps(&self, other: &First) -> bool {
-        self.end && other.end || overlaps(&self.bytes, &other.bytes)
+        self.end && other.end || self.chars.overlaps(&other.chars)
     }
 }
 
-pub fn overlaps(a: &[bool; 256], b: &[bool; 256]) -> bool {
-    a.iter().zip(b).any(|(a, b)| *a && *b)
+/// What each character of these bytes can be.
+pub fn chars_of(bytes: &[ByteRange]) -> Vec<Set> {
+    let (mut chars, mut at) = (vec![], 0);
+    while at < bytes.len() {
+        let len = match bytes[at].from {
+            0..0x80 => 1,
+            0xf0.. => 4,
+            0xe0.. => 3,
+            _ => 2,
+        };
+        chars.push(if len == 1 {
+            Set::new((0..0x80).filter(|byte| bytes[at].contains(*byte)).map(|byte| (byte as u32, byte as u32)).collect())
+        } else {
+            let text: Vec<u8> = bytes[at..at + len].iter().map(|byte| byte.from).collect();
+            Set::new(std::str::from_utf8(&text).expect("it's from a pattern").chars().map(|char| (char as u32, char as u32)).collect())
+        });
+        at += len;
+    }
+    chars
 }
 
 /// The first bytes of the characters in a set.
@@ -313,7 +340,7 @@ pub fn bytes_of(set: &Set) -> [bool; 256] {
     for (from, to, step) in [(0, 0x7f, 1), (0x80, 0x7ff, 1 << 6), (0x800, 0xffff, 1 << 12), (0x10000, 0x10ffff, 1 << 18)] {
         for start in (from / step * step..=to).step_by(step as usize) {
             let (first, last) = (start.max(from), (start + step - 1).min(to));
-            if set.0.iter().any(|(from, to)| *from <= last && first <= *to) {
+            if set.has_any(first, last) {
                 let byte = match step {
                     1 => start,
                     64 => 0xc0 | start >> 6,

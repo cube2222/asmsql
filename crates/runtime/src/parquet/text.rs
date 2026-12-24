@@ -111,7 +111,7 @@ enum PageValues<'a> {
 
 impl<'a> TextReader<'a> {
     /// The outputs are columns of the query, by number.
-    pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, kernels: &TextKernels<'a>, outputs: &[usize]) -> Self {
+    pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, kernels: &'a TextKernels<'a>, outputs: &[usize]) -> Self {
         let TextBuffers { dictionary_page, dictionary, page, strings, levels, codes, texts, valid, positions, some_valid, all_codes, outputs: output_buffers } = buffers;
         codes.resize(ROOM, 0);
         texts.resize(ROOM, Text::default());

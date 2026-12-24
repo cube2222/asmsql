@@ -4,6 +4,9 @@
 //! pattern → parse.rs → Node (a tree) → program.rs → Program (a list of instructions) → generate.rs → code
 //! ```
 //!
+//! If the pattern has classes such as `\w`, there are two versions. In the first one, all classes only have ASCII, which is faster.
+//! If it comes to a byte that isn't, it stops, and the other version does that string.
+//!
 //! The code tries one way to match after the other, in the order that the pattern gives, and goes back if one fails. For
 //! patterns where that could take too long, it also remembers what has failed before. `check.rs` finds these.
 
@@ -11,26 +14,72 @@ mod check;
 mod generate;
 mod parse;
 mod program;
+mod table;
 
 use super::ConstantText;
 use backend::Function;
 use check::needs_bitmap;
-use parse::{Flags, Node, Place};
+use parse::{Flags, Node, Place, Set, WORD};
 use program::{At, Inst, Program};
 use std::{collections::HashSet, fmt, mem::replace, ops::Range};
+use table::Table;
 
 /// A pattern, and what to do with its matches.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Regex {
     pattern: String,
-    program: Program,
     goal: Goal,
+    all: Version,
+    /// For strings where it only looks at ASCII, if that makes a difference.
+    ascii: Option<Version>,
+}
+
+/// A program, and what's special about it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Version {
+    program: Program,
     /// Whether a match can only be at the start of a string.
     is_anchored: bool,
-    /// If every match starts with a run of these bytes: a match is only possible where such a run starts.
-    starts_with_run: Option<Box<[bool; 256]>>,
+    /// If every match starts with a run of these characters: a match is only possible where such a run starts.
+    starts_with_run: Option<Set>,
     has_bitmap: bool,
     needs: generate::Needs,
+    /// For the sets where it takes more than the first byte to tell whether a character is in there.
+    tables: Vec<(Set, Table)>,
+    /// In the version for ASCII, those that have more characters in the other one, and whether a match can start with such.
+    reduced: Vec<Set>,
+    starts_with_others: bool,
+}
+
+impl Version {
+    /// `None` if it's too large. `has_words` is whether words have more than ASCII.
+    fn new(node: &Node, groups: &[usize], has_words: bool) -> Option<Version> {
+        let program = Program::new(node, groups)?;
+        let start = first_step(&program, program.start);
+        let is_anchored = matches!(program.insts[start], Inst::At { place: Place::Start, .. });
+        let starts_with_run = match &program.insts[start] {
+            Inst::Run { set, min: 1, max: None, .. } => Some(set.clone()),
+            _ => None,
+        };
+        let has_bitmap = needs_bitmap(&program, is_anchored, starts_with_run.is_some());
+        let needs = generate::Needs::new(&program, has_bitmap);
+        let sets = program.insts.iter().filter_map(|inst| match inst {
+            Inst::Set { set, .. } | Inst::Run { set, .. } => Some(set),
+            Inst::At { place: Place::WordEnd | Place::NotWordEnd, .. } if has_words => Some(&*WORD),
+            _ => None,
+        });
+        let mut tables: Vec<(Set, Table)> = vec![];
+        for set in sets.filter(|set| !generate::is_simple(set)) {
+            if tables.iter().all(|(other, _)| other != set) {
+                tables.push((set.clone(), Table::new(set)));
+            }
+        }
+        Some(Version { program, is_anchored, starts_with_run, has_bitmap, needs, tables, reduced: vec![], starts_with_others: false })
+    }
+
+    fn table(&self, set: &Set) -> Option<&Table> {
+        self.tables.iter().find(|(other, _)| other == set).map(|(_, table)| table)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -108,16 +157,16 @@ impl Regex {
     }
 
     fn new(pattern: &str, node: &Node, goal: Goal) -> Result<Regex, String> {
-        let program = Program::new(node, &goal.groups()).ok_or("it's too large")?;
-        let start = first_step(&program, program.start);
-        let is_anchored = matches!(program.insts[start], Inst::At { place: Place::Start, .. });
-        let starts_with_run = match &program.insts[start] {
-            Inst::Run { set, min: 1, max: None, .. } if generate::is_simple(set) => Some(Box::new(program::bytes_of(set))),
-            _ => None,
-        };
-        let has_bitmap = needs_bitmap(&program, is_anchored, starts_with_run.is_some());
-        let needs = generate::Needs::new(&program, has_bitmap);
-        Ok(Regex { pattern: pattern.into(), program, goal, is_anchored, starts_with_run, has_bitmap, needs })
+        let groups = goal.groups();
+        let all = Version::new(node, &groups, true).ok_or("it's too large")?;
+        let mut ascii = None;
+        if !all.tables.is_empty() {
+            let mut reduced = vec![];
+            let node = only_ascii(node, &mut reduced);
+            let starts_with_others = all.program.first(all.program.start).chars.has_any(0x80, char::MAX as u32);
+            ascii = Version::new(&node, &groups, false).map(|version| Version { reduced, starts_with_others, ..version });
+        }
+        Ok(Regex { pattern: pattern.into(), goal, all, ascii })
     }
 
     /// Two for each group up to the last one that's needed.
@@ -131,11 +180,15 @@ impl Regex {
 
     /// Whether trying everything could take too long, so that the kernel remembers what has failed.
     pub fn has_bitmap(&self) -> bool {
-        self.has_bitmap
+        [Some(&self.all), self.ascii.as_ref()].into_iter().flatten().any(|version| version.has_bitmap)
     }
 
     pub fn generate(&self) -> Function {
-        generate::kernel(self)
+        generate::kernel(self, self.ascii.as_ref().unwrap_or(&self.all), self.ascii.is_some())
+    }
+
+    pub fn generate_other(&self) -> Option<Function> {
+        self.ascii.as_ref().map(|_| generate::kernel(self, &self.all, false))
     }
 
     /// How much memory the kernel needs for strings with these lengths.
@@ -151,13 +204,15 @@ impl Regex {
                 _ => 0,
             };
         }
-        let (stack, bitmap) = self.needs.memory(longest);
+        let [all, ascii] = [&self.all, self.ascii.as_ref().unwrap_or(&self.all)].map(|version| version.needs.memory(longest));
+        let (stack, bitmap) = (all.0.max(ascii.0), all.1.max(ascii.1));
         WorkSize { strings: strings + generate::COPY_SLACK, stack, bitmap }
     }
 
     pub fn memory(&self) -> Vec<Range<usize>> {
-        let Goal::Replace { with, .. } = &self.goal else { return vec![] };
-        with.iter().filter_map(|part| if let Part::Text(text) = part { Some(text.memory()) } else { None }).collect()
+        let parts = if let Goal::Replace { with, .. } = &self.goal { &with[..] } else { &[] };
+        let texts = parts.iter().filter_map(|part| if let Part::Text(text) = part { Some(text.memory()) } else { None });
+        texts.chain(self.all.tables.iter().map(|(_, table)| table.memory())).collect()
     }
 
     // ---- A simple version, for tests and constants ----
@@ -219,12 +274,12 @@ impl Regex {
     fn find_at(&self, text: &[u8], start: usize, failed: &mut HashSet<(At, usize, usize)>) -> Option<Slots> {
         let mut slots = vec![None; self.slot_count()];
         slots[0] = Some(start);
-        let mut left = vec![(self.program.start, start, 0, slots)];
+        let mut left = vec![(self.all.program.start, start, 0, slots)];
         while let Some((at, pos, count, mut slots)) = left.pop() {
             if !failed.insert((at, pos, count)) {
                 continue;
             }
-            match &self.program.insts[at] {
+            match &self.all.program.insts[at] {
                 Inst::End => {
                     slots[1] = Some(pos);
                     return Some(slots);
@@ -254,8 +309,10 @@ impl Regex {
                     left.push((*next, pos, 0, slots));
                 }
                 Inst::At { place, next } => {
-                    let is_word = |at: usize| text.get(at).is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
-                    let is_word_end = (pos > 0 && is_word(pos - 1)) != is_word(pos);
+                    let is_word = |at: usize| at < text.len() && WORD.contains(char_at(text, at).0);
+                    // Where the character before it starts.
+                    let before = (0..pos).rev().find(|at| text[*at] & 0xc0 != 0x80);
+                    let is_word_end = before.is_some_and(is_word) != is_word(pos);
                     let is_there = match place {
                         Place::Start => pos == 0,
                         Place::End => pos == text.len(),
@@ -326,6 +383,24 @@ fn without_ends(node: Node) -> Node {
     if nodes.len() < count { without_ends(Node::All(nodes)) } else { Node::All(nodes) }
 }
 
+/// The same without any other characters. `reduced` gets the sets that had such, as they are now.
+fn only_ascii(node: &Node, reduced: &mut Vec<Set>) -> Node {
+    match node {
+        Node::Set(set) => {
+            let ascii = set.ascii();
+            if ascii != *set {
+                reduced.push(ascii.clone());
+            }
+            Node::Set(ascii)
+        }
+        Node::All(nodes) => Node::All(nodes.iter().map(|node| only_ascii(node, reduced)).collect()),
+        Node::Any(nodes) => Node::Any(nodes.iter().map(|node| only_ascii(node, reduced)).collect()),
+        Node::Repeat { node, min, max, greedy } => Node::Repeat { node: Box::new(only_ascii(node, reduced)), min: *min, max: *max, greedy: *greedy },
+        Node::Group { number, node } => Node::Group { number: *number, node: Box::new(only_ascii(node, reduced)) },
+        Node::At(place) => Node::At(*place),
+    }
+}
+
 /// The first instruction that doesn't only write down where it is.
 fn first_step(program: &Program, at: At) -> At {
     if let Inst::Slot { next, .. } = program.insts[at] { first_step(program, next) } else { at }
@@ -369,7 +444,7 @@ mod tests {
 
     #[test]
     fn bitmaps() {
-        let has_bitmap = |pattern: &str| Regex::replace(pattern, "", "").unwrap().has_bitmap;
+        let has_bitmap = |pattern: &str| Regex::replace(pattern, "", "").unwrap().has_bitmap();
         let fast = [
             "^https?://(?:www\\.)?([^/]+)/.*$", "foo|bar|baz", "[0-9]{4}-[0-9]{2}", "[?&]text=([^&]*)", "\\s+", "^([^ ]+) ", "([a-z]+)@", "(?i)word", "x*", "^(?:ab)+$", "^([0-9]{3},)+x",
         ];
@@ -383,7 +458,7 @@ mod tests {
     #[test]
     fn last_bytes() {
         let last = |pattern: &str| {
-            let bytes = program::last_bytes(&Regex::extract(pattern, 0, "").unwrap().program)?;
+            let bytes = program::last_bytes(&Regex::extract(pattern, 0, "").unwrap().all.program)?;
             Some((0..=255u8).filter(|byte| bytes[*byte as usize]).map(|byte| if byte < 0x80 { byte as char } else { '€' }).collect::<HashSet<_>>())
         };
         for (pattern, expected) in [

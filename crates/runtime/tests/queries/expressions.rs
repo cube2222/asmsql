@@ -297,6 +297,9 @@ impl Expressions<'_> {
             }
             4 => {
                 let value = self.float(depth - 1);
+                if value.is_constant {
+                    return self.number(depth - 1);
+                }
                 let types = [("INTEGER", Type::Int32), ("BIGINT", Type::Int64), ("DECIMAL(9, 2)", Type::Decimal { digits: 9, scale: 2 }), ("DECIMAL(18, 0)", Type::Decimal { digits: 18, scale: 0 })];
                 let (name, ty) = *self.random.pick(&types);
                 Sql { can_fail: true, ..Sql::of(&format!("CAST({{}} AS {name})"), &[&value], ty) }
@@ -315,6 +318,10 @@ impl Expressions<'_> {
         let is_integer = |sql: &Sql| matches!(sql.ty, Type::Int32 | Type::Int64);
         // DuckDB calculates constants before it looks at any rows.
         if left.is_constant || right.ours == "0" || left.ours == right.ours || op == "//" && !(is_integer(&left) && is_integer(&right)) {
+            return left;
+        }
+        // Together, they may have too many digits for its decimals, so it calculates with floats.
+        if (left.huge || right.huge) && left.scale() != right.scale() {
             return left;
         }
         [left, right] = Self::with_same_scale([left, right]);
@@ -830,7 +837,7 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
         group.retain(|key| !key.is_constant);
         group = independent(group).into_iter().map(Sql::without_sign_of_zero).collect();
         if group.is_empty() {
-            group.extend(input.column(|_| true));
+            group.extend(input.column(|_| true).map(Sql::without_sign_of_zero));
         }
         let aggregates = (0..1 + input.random.below(3)).map(|_| input.sortable_aggregate());
         let all: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();
@@ -1279,6 +1286,95 @@ fn many_sorted_columns() {
             for (row, k) in result.rows.iter().zip(0..) {
                 let row: Vec<i64> = row.map(|value| if let Some(Value::Integer(value)) = value { value } else { panic!() }).collect();
                 assert!(row[0] == k && row[1..].iter().zip(0..).all(|(value, i)| *value == (k << 40) + k * i), "{sql}");
+            }
+        }
+    }
+}
+
+/// Only whole numbers and decimals fail, and only in rows that matter.
+#[test]
+fn division_by_zero() {
+    let floats = [0.0, 2.0, f64::NAN].map(|float| float.to_bits() as i64);
+    let columns = [
+        ("k", MemoryColumn::typed(Type::Int32, &[1, 2, 3])),
+        ("zero", MemoryColumn::typed(Type::Int32, &[0, 5, 5])),
+        ("wide", MemoryColumn::nullable(Type::Int64, &[Some(i64::MIN), None, Some(1 << 60)])),
+        ("minus", MemoryColumn::int64(&[-1, 0, 3])),
+        ("price", MemoryColumn::typed(Type::Decimal { digits: 9, scale: 2 }, &[0, 150, 7])),
+        ("x", MemoryColumn::typed(Type::Float64, &floats)),
+    ];
+    let run = |sql: &str| row(&columns, sql);
+    for sql in [
+        "SELECT max(k // zero) FROM t",
+        "SELECT max(k % zero) FROM t",
+        "SELECT max(k // 0) FROM t",
+        "SELECT max(price % price) FROM t",
+        "SELECT count(*) FROM t WHERE k % zero < 9",
+        "SELECT count(*) FROM t WHERE k > 1 OR k // zero < 9",
+        "SELECT k, max(k) // max(zero) FROM t GROUP BY k",
+        "SELECT k FROM t ORDER BY k % zero LIMIT 1",
+        "SELECT max(wide // zero) FROM t",
+    ] {
+        let error = run(sql).unwrap_err();
+        assert!(matches!(error, Compiler(DivisionByZero)), "{sql}: {error}");
+    }
+    let error = run("SELECT max(wide // minus) FROM t").unwrap_err();
+    assert!(matches!(error, Compiler(OutOfRange)), "{error}");
+    for (sql, expected) in [
+        ("SELECT max(k // zero) FROM t WHERE k > 1", "0"),
+        ("SELECT count(*) FROM t WHERE k // zero < 9 AND zero <> 0", "2"),
+        ("SELECT count(*) FROM t WHERE zero = 0 OR k // zero < 9", "3"),
+        ("SELECT count(k // zero) FROM t", "3"),
+        // Null divided by 0 is null.
+        ("SELECT max(wide // minus) FROM t WHERE k > 1", "384307168202282325"),
+        ("SELECT max(wide % minus) FROM t WHERE k <> 2", "1"),
+        ("SELECT max(-7 // k) FROM t", "-2"),
+        ("SELECT min(-7 % k) FROM t", "-1"),
+        ("SELECT max(k / zero) FROM t", "inf"),
+        ("SELECT min(-price / zero) FROM t WHERE k < 2", "nan"),
+        ("SELECT min((price - 1) / zero) FROM t WHERE k < 2", "-inf"),
+        ("SELECT max(k / x) FROM t WHERE k < 3", "inf"),
+        ("SELECT max(k % x) FROM t WHERE k < 2", "nan"),
+        ("SELECT max(5 / 2) FROM t", "2.5"),
+    ] {
+        assert_eq!(run(sql).unwrap(), [expected], "{sql}");
+    }
+}
+
+/// DuckDB fails in the same cases, apart from rows that a condition rules out.
+#[test]
+fn casting_floats() {
+    let floats = [2.5, 3.5, -2.5, 1e300, f64::NAN, 3.4028235677973366e38, 9223372036854774784.0, 9223372036854775808.0, 2147483647.4999998, 2147483647.5];
+    let numbers: Vec<i64> = (0..floats.len() as i64).collect();
+    let columns = [("k", MemoryColumn::typed(Type::Int32, &numbers)), ("x", MemoryColumn::typed(Type::Float64, &floats.map(|float| float.to_bits() as i64)))];
+    for (k, ty, expected) in [
+        (0, "INTEGER", Some("2")),
+        (1, "INTEGER", Some("4")),
+        (2, "BIGINT", Some("-2")),
+        (0, "DECIMAL(3, 0)", Some("3")),
+        (2, "DECIMAL(3, 0)", Some("-3")),
+        (0, "DECIMAL(2, 2)", None),
+        (3, "FLOAT", None),
+        (3, "BIGINT", None),
+        (3, "BOOLEAN", Some("true")),
+        (4, "INTEGER", None),
+        (4, "DECIMAL(18, 2)", None),
+        (4, "FLOAT", Some("nan")),
+        (4, "BOOLEAN", Some("true")),
+        // Halfway between the largest float and infinity.
+        (5, "FLOAT", None),
+        (6, "BIGINT", Some("9223372036854774784")),
+        (7, "BIGINT", None),
+        (8, "INTEGER", Some("2147483647")),
+        (9, "INTEGER", None),
+    ] {
+        // In loops over batches, and over groups.
+        for value in [format!("max(CAST(x AS {ty}))"), format!("CAST(max(x) AS {ty})")] {
+            let sql = format!("SELECT {value} FROM t WHERE k = {k}");
+            match (row(&columns, &sql), expected) {
+                (Ok(row), Some(expected)) => assert_eq!(row, [expected], "{sql} of {}", floats[k]),
+                (Err(Compiler(OutOfRange)), None) => {}
+                (result, _) => panic!("{sql} of {}: {result:?}", floats[k]),
             }
         }
     }

@@ -215,6 +215,8 @@ impl TestColumn {
         let name = &self.name;
         match random.below(10) {
             0 | 1 => (format!("{}({name})", random.pick(&["min", "max"])), self.ty),
+            // Sums of the others depend too much on the order.
+            2..6 if self.ty.is_float() && !name.starts_with("extreme") => (format!("{}({name})", random.pick(&["sum", "avg"])), Type::Float64),
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
             2 => (format!("count({name})"), Type::Int64),
             _ if self.ty == Type::Date => (format!("max({name})"), self.ty),

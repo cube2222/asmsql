@@ -86,16 +86,20 @@ fn groups_of_texts() {
         column("many_nulls", (0..100_000).map(text).collect(), 20),
         column("short", (0..100_000).map(|i| i.to_string()).collect(), 0),
     ];
-    // Here, the best text of each group changes all the time.
+    // Here, the largest text of each group changes all the time, and it often gets longer by one byte.
     let sorted = (0..ROWS).map(|i| format!("{i:0width$}", width = 8 + i / 1000)).collect();
     columns.push(TestColumn { texts: sorted, ..TestColumn::new("sorted", Type::Text, (0..ROWS as i64).map(Some).collect(), false) });
     columns.push(TestColumn::new("k", Type::Int32, (0..ROWS as i64).map(|i| Some(i * 7919 % 1000)).collect(), false));
 
-    let queries = grouping_queries(&columns, "t", 4, 1);
+    let mut queries = grouping_queries(&columns, "t", 4, 1);
+    queries.push("SELECT k, max(sorted), min(sorted), max(many) FROM t GROUP BY k".into());
+    // Each thread has some of the rows, and any of them can have the right ones.
+    queries.extend(["many", "many_nulls", "sorted", "short"].map(|name| format!("SELECT max({name}), min({name}), count(*) FROM t")));
+    queries.push("SELECT min(sorted), max(many) FROM t WHERE k > 990 AND few <> ''".into());
     let directory = Directory::new("parquet-test-texts");
     let setup = create_table(&columns, &directory.0);
     let files = ["v1", "v2"].map(|version| directory.0.join(format!("{version}.parquet")));
-    let copy = |(file, version): (&PathBuf, &str)| format!("COPY t TO '{}' (FORMAT parquet, PARQUET_VERSION {version}, ROW_GROUP_SIZE 20480);\n", file.display());
+    let copy = |(file, version): (&PathBuf, &str)| format!("COPY t TO '{}' (FORMAT parquet, PARQUET_VERSION {version}, ROW_GROUP_SIZE 4096);\n", file.display());
     duckdb(&(setup.clone() + &files.iter().zip(["v1", "v2"]).map(copy).collect::<String>()));
     let expected = expected(&setup, &queries);
     std::thread::scope(|scope| {

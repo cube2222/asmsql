@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table};
 use compiler::DAY;
-use runtime::{Engine, Filtering, Finished, JoinOptions, JoinRule, Joins, MemoryColumn, MemoryTable, Options, Stage, Type};
+use runtime::{Cancel, Engine, Error, Filtering, Finished, JoinOptions, JoinRule, Joins, MemoryColumn, MemoryTable, Options, Stage, Type};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
 
 // ---- Orders ----
@@ -486,6 +487,24 @@ fn billions_of_rows() {
     // In groups, there's only room for the sums of fewer rows.
     let error = engine.query("SELECT k, avg(w) FROM a JOIN b USING (k) GROUP BY k").unwrap_err().to_string();
     assert_eq!(error, "not supported: this query if there are more than 4294967295 rows after joining");
+}
+
+/// A single batch has two billion rows, which would take several seconds.
+#[test]
+fn copying_matches_can_stop() {
+    let mut engine = Engine::new(Options { threads: 3, joins: JoinOptions { rule: with_last(0), ..Default::default() }, ..Default::default() });
+    engine.add("a", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 2000]))]));
+    engine.add("b", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 1_000_000])), ("v".into(), MemoryColumn::int32(&[5; 1_000_000]))]));
+    let start = Instant::now();
+    assert_eq!(rows(&engine.query("SELECT v FROM a JOIN b USING (k) LIMIT 3").unwrap()), [[Some(5)]; 3]);
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        let query = scope.spawn(|| engine.query_with("SELECT max(v + a.k) FROM a JOIN b USING (k)", &cancel));
+        std::thread::sleep(Duration::from_millis(300));
+        cancel.cancel();
+        assert!(matches!(query.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert!(start.elapsed() < Duration::from_secs(2), "it took {:?}", start.elapsed());
 }
 
 /// Whatever can fail is only calculated for rows that have a match everywhere.

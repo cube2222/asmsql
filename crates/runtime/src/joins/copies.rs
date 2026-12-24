@@ -172,9 +172,6 @@ impl<'a, S: Sink> Worker<'a, S> {
     /// Copies the matches of a branch and of all after it. If there are many, this happens in several parts, so that each step never
     /// has more than a batch.
     fn copy(&mut self, source: &mut dyn Columns, number: usize) -> Result<()> {
-        if self.stop.is_stopped() || !self.stop.needs(self.morsel) {
-            return Ok(());
-        }
         let Some(Branch { table, first }) = self.shared.branches.get(number) else { return self.pass_on(source) };
         self.find_first(source, number, *first)?;
         if table.is_unique() {
@@ -185,7 +182,7 @@ impl<'a, S: Sink> Worker<'a, S> {
         }
         let mut numbers: Vec<u32> = Vec::with_capacity(BATCH);
         let (mut at, mut row) = (0, self.firsts[number][0]);
-        while at < self.steps[number].count {
+        while at < self.steps[number].count && !self.is_done() {
             let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
             numbers.clear();
             let rows = &mut after.rows[number];
@@ -207,6 +204,11 @@ impl<'a, S: Sink> Worker<'a, S> {
             self.copy(source, number + 1)?;
         }
         Ok(())
+    }
+
+    /// Whether no more rows of the morsel are needed.
+    fn is_done(&self) -> bool {
+        self.stop.is_stopped() || !self.stop.needs(self.morsel)
     }
 
     fn find_first(&mut self, source: &mut dyn Columns, number: usize, first: First) -> Result<()> {

@@ -227,7 +227,11 @@ impl TestColumn {
     /// Something to calculate with the column, and its type.
     fn aggregate(&self, random: &mut Random) -> (String, Type) {
         let name = &self.name;
-        match random.below(10) {
+        let can_add = !(self.ty.is_float() && name.starts_with("extreme") || matches!(self.ty, Type::Text | Type::Date | Type::Timestamp | Type::TimestampNs));
+        match random.below(14) {
+            10 if can_add && self.ty != Type::Boolean => (format!("avg(DISTINCT {name})"), Type::Float64),
+            11 if can_add => (format!("sum(DISTINCT {name})"), self.sum_type()),
+            10.. => (format!("count(DISTINCT {name})"), Type::Int64),
             0 | 1 => (format!("{}({name})", random.pick(&["min", "max"])), self.ty),
             // Sums of the others depend too much on the order.
             2..6 if self.ty.is_float() && !name.starts_with("extreme") => (format!("{}({name})", random.pick(&["sum", "avg"])), Type::Float64),
@@ -235,7 +239,15 @@ impl TestColumn {
             2 => (format!("count({name})"), Type::Int64),
             _ if matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) => (format!("max({name})"), self.ty),
             3 if self.ty != Type::Boolean => (format!("avg({name})"), Type::Float64),
-            _ => (format!("sum({name})"), if let Type::Decimal { .. } = self.ty { self.ty } else { Type::Int64 }),
+            _ => (format!("sum({name})"), self.sum_type()),
+        }
+    }
+
+    fn sum_type(&self) -> Type {
+        match self.ty {
+            Type::Decimal { .. } => self.ty,
+            Type::Float32 | Type::Float64 => Type::Float64,
+            _ => Type::Int64,
         }
     }
 }
@@ -271,7 +283,8 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
     queries
 }
 
-/// Queries with one to three keys. Each column is the first key of `per_column` of them.
+/// Queries with one to three keys, some of which only return distinct rows. Each column is the first key of `per_column` of
+/// them.
 pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
     let mut random = Random(seed);
     let mut queries = vec![];
@@ -296,11 +309,19 @@ pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, 
             if outputs.is_empty() {
                 outputs.push(keys[0].0);
             }
-            let mut sql = format!("SELECT {} FROM {table}", outputs.join(", "));
+            // Averages can have other last digits, and are different from each other then.
+            let distinct = if random.below(5) == 0 && outputs.iter().all(|output| !output.starts_with("avg(")) { "DISTINCT " } else { "" };
+            let mut sql = format!("SELECT {distinct}{} FROM {table}", outputs.join(", "));
             if random.below(2) == 0 {
                 let column = random.pick(columns);
                 let op = random.pick(&["<>", "<", ">="]);
                 sql += &format!(" WHERE {} {op} {}", column.name, column.sample(&mut random));
+            }
+            if random.below(8) == 0 {
+                // The same groups as for these keys.
+                let keys: Vec<&str> = keys.iter().map(|key| key.0).collect();
+                queries.push(sql.replacen(&format!("SELECT {distinct}{}", outputs.join(", ")), &format!("SELECT DISTINCT {}", keys.join(", ")), 1));
+                continue;
             }
             sql += &format!(" GROUP BY {}", keys.iter().map(|k| k.0).collect::<Vec<_>>().join(", "));
             if having {
@@ -334,6 +355,7 @@ pub struct RowQuery {
     pub all: String,
     pub outputs: usize,
     pub sorts: bool,
+    /// Whether the rows are about groups, or distinct.
     pub grouped: bool,
     pub offset: usize,
     pub limit: Option<usize>,
@@ -380,7 +402,9 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
         rest += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
     }
     // DuckDB keeps the sign of zero, so rows with floats can't be compared as text.
-    let grouped = random.below(3) == 0 && columns.iter().all(|c| !c.ty.is_float());
+    let can_group = columns.iter().all(|c| !c.ty.is_float());
+    let grouped = random.below(3) == 0 && can_group;
+    let distinct = random.below(4) == 0 && can_group;
     if grouped {
         // Sums of these always fit.
         let small: Vec<&TestColumn> = columns.iter().copied().filter(|c| c.ty == Type::Int32).collect();
@@ -388,6 +412,9 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
         rest += &format!(" GROUP BY {}", keys.join(", "));
         let sum = if small.is_empty() { "count(*)".into() } else { format!("sum({})", random.pick(&small).name) };
         available = [keys, vec!["count(*)".into(), sum]].concat();
+        if random.below(4) == 0 {
+            available.push(format!("count(DISTINCT {})", random.pick(columns).name));
+        }
         let texts: Vec<&TestColumn> = columns.iter().copied().filter(|c| c.ty == Type::Text).collect();
         if random.below(3) == 0 && !texts.is_empty() {
             available.push(format!("{}({})", random.pick(&["min", "max"]), random.pick(&texts).name));
@@ -398,6 +425,10 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
     }
 
     let outputs: Vec<String> = (0..1 + random.below(5)).map(|_| random.pick(&available).clone()).collect();
+    if distinct {
+        // Nothing else can be used for sorting then.
+        available = outputs.clone();
+    }
     let is_number = |name: &&String| name.starts_with("count(") || name.starts_with("sum(") || integers.iter().any(|c| c.name == **name);
     let numbers: Vec<&String> = available.iter().filter(is_number).collect();
     let (mut keys, mut texts) = (vec![], vec![]);
@@ -412,7 +443,8 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
                 (compared.clone(), compared)
             }
             _ => {
-                let key = if i == 0 { &available[available.iter().position(|a| a == first).unwrap()] } else { random.pick(&available) };
+                let first = available.iter().find(|a| *a == first).filter(|_| i == 0);
+                let key = first.unwrap_or_else(|| random.pick(&available));
                 (key.clone(), key.clone())
             }
         };
@@ -426,16 +458,17 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
     let offset = if random.below(3) == 0 { Some(*random.pick(&sizes)) } else { None };
     let named: Vec<String> = outputs.iter().enumerate().map(|(i, output)| format!("{output} AS x{i}")).collect();
     let list = |items: Vec<String>| items.join(", ");
-    let mut sql = format!("SELECT {} FROM {table}{rest}", list(named.clone()));
+    let select = if distinct { "SELECT DISTINCT" } else { "SELECT" };
+    let mut sql = format!("{select} {} FROM {table}{rest}", list(named.clone()));
     let with_keys = [named, vec!["false".into()], keys.iter().map(|(key, _)| key.clone()).collect()].concat();
-    let mut all = format!("SELECT {} FROM {table}{rest}", list(with_keys));
+    let mut all = format!("{select} {} FROM {table}{rest}", list(with_keys));
     if sorts {
         sql += &format!(" ORDER BY {}", list(texts));
         all += &format!(" ORDER BY {}", list(keys.iter().map(|(key, options)| format!("{key}{options}")).collect()));
     }
     sql += &limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"));
     sql += &offset.map_or(String::new(), |offset| format!(" OFFSET {offset}"));
-    RowQuery { sql, all, outputs: outputs.len(), sorts, grouped, offset: offset.unwrap_or(0), limit }
+    RowQuery { sql, all, outputs: outputs.len(), sorts, grouped: grouped || distinct, offset: offset.unwrap_or(0), limit }
 }
 
 /// Queries for a few of the first rows of a large table. They sort by all columns of the result, so there's only

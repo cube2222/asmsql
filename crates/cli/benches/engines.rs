@@ -57,8 +57,8 @@ struct Query {
 
 #[derive(Clone)]
 enum Source {
-    /// A table in each engine's own format in memory: `ints`, `keys` with keys to group by, or `lineitem` from
-    /// TPC-H.
+    /// A table in each engine's own format in memory: `ints`, `keys` with keys to group by, `floats`, or `lineitem`
+    /// from TPC-H.
     Memory(&'static str),
     Files(PathBuf),
 }
@@ -124,6 +124,35 @@ fn spreads() -> PathBuf {
     output
 }
 
+/// Columns with floats, and some others to go with them. `x` has random digits, `price` two digits after the point, and
+/// `f` is like what a sensor would measure.
+const FLOATS: [(&str, Type, &str); 10] = [
+    ("a", Type::Int32, "(hash(i, 3) % 1000000)::INTEGER"),
+    ("b", Type::Int32, "(hash(i, 5) % 100 + 1)::INTEGER"),
+    ("wide", Type::Int64, "(hash(i, 6) >> 1)::BIGINT"),
+    ("few", Type::Int32, "(hash(i, 7) % 100)::INTEGER"),
+    ("many", Type::Int32, "(hash(i, 8) % 1000000)::INTEGER"),
+    ("x", Type::Float64, "(hash(i, 1) >> 11) / 9007199254740992"),
+    ("y", Type::Float64, "(hash(i, 2) >> 11) / 9007199254740992"),
+    ("price", Type::Float64, "(hash(i, 4) % 1000000) / 100"),
+    ("f", Type::Float32, "(20 + 10 * sin(i / 100000) + (hash(i, 9) % 100) / 50)::FLOAT"),
+    ("some_nulls", Type::Float64, "CASE WHEN hash(i, 10) % 10 > 0 THEN (hash(i) >> 11) / 9007199254740992 END"),
+];
+
+const FLOAT_ROWS: usize = 10_000_000;
+
+/// Writes these columns to a file, unless it exists.
+fn floats(writer: &str) -> PathBuf {
+    let output = data().join(format!("bench/floats_{writer}.parquet"));
+    if !output.exists() {
+        let columns: Vec<String> = FLOATS.iter().map(|(name, _, sql)| format!("{sql} AS {name}")).collect();
+        let version = writer.strip_prefix("duckdb_").unwrap();
+        let options = format!("FORMAT parquet, PARQUET_VERSION {version}");
+        duckdb(None, &format!("COPY (SELECT {} FROM range({FLOAT_ROWS}) t(i)) TO '{}' ({options});\n", columns.join(", "), output.display()));
+    }
+    output
+}
+
 fn queries() -> Vec<Query> {
     let query = |name: String, sql: &str, source| Query { name, sql: sql.into(), source };
     let filter = "SELECT sum(v), count(*) FROM {} WHERE a < 500000";
@@ -171,7 +200,46 @@ fn queries() -> Vec<Query> {
     grouping_queries(&mut queries);
     sorting_queries(&mut queries);
     expression_queries(&mut queries);
+    float_queries(&mut queries);
     queries
+}
+
+/// Calculations with floats, and dividing whole numbers.
+fn float_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source| queries.push(Query { name: format!("floats, {name}"), sql: sql.into(), source });
+    let sums = "SELECT sum(x), avg(price), sum(f) FROM {}";
+    let half = "SELECT sum(price), count(*) FROM {} WHERE x < 0.5";
+    let arithmetic = "SELECT sum(price * (1 - x) * 1.1), avg(f * 2 + 1) FROM {} WHERE a < 500000";
+    for (place, source) in [("memory", Source::Memory("floats")), ("duckdb_v1", Source::Files(floats("duckdb_v1"))), ("duckdb_v2", Source::Files(floats("duckdb_v2")))] {
+        for (name, sql) in [
+            ("sums", sums),
+            ("50% pass", half),
+            ("1% pass", "SELECT sum(price), count(*) FROM {} WHERE x < 0.01"),
+            ("arithmetic", arithmetic),
+            ("nulls", "SELECT sum(some_nulls), avg(some_nulls * x), count(some_nulls) FROM {}"),
+            ("group, few", "SELECT few, sum(x), avg(price), max(f) FROM {} GROUP BY few"),
+            ("group, many", "SELECT many, sum(x), avg(price) FROM {} GROUP BY many HAVING sum(x) > 15"),
+        ] {
+            add(&format!("{place}, {name}"), sql, source.clone());
+        }
+    }
+    for (name, sql) in [
+        ("two conditions", "SELECT count(*) FROM {} WHERE x > 0.25 AND price <= 7500"),
+        ("two columns", "SELECT count(*) FROM {} WHERE x < y"),
+        ("ratio", "SELECT sum(price / b), avg(a / b) FROM {}"),
+        ("remainder", "SELECT sum(price % 7.5), sum(x % 0.1) FROM {}"),
+        ("casts", "SELECT sum(CAST(price AS INTEGER)), sum(CAST(a AS DOUBLE)) FROM {}"),
+        ("min max", "SELECT min(x), max(x), min(f), max(f) FROM {}"),
+        ("divide by constant", "SELECT sum(a // 60), sum(a % 1000), sum(wide % 100) FROM {}"),
+        ("divide", "SELECT sum(a // b), sum(a % b), sum(wide % a) FROM {} WHERE a > 0"),
+        ("group by quotient", "SELECT a // 1000, count(*), sum(x) FROM {} GROUP BY a // 1000"),
+        ("group by float", "SELECT price, count(*) FROM {} GROUP BY price HAVING count(*) > 28"),
+        ("rows", "SELECT a / b, price * 1.5 FROM {} WHERE x < 0.1"),
+        ("top", "SELECT a, x FROM {} ORDER BY price * x DESC LIMIT 10"),
+        ("sort", "SELECT x, a FROM {} ORDER BY x"),
+    ] {
+        add(&format!("memory, {name}"), sql, Source::Memory("floats"));
+    }
 }
 
 /// Sorts all rows, or finds the first ones. The results of the former are large, but none of the engines prints
@@ -385,6 +453,7 @@ fn create_lineitem() -> String {
 fn time_duckdb(query: &Query, warmups: usize) -> Times {
     let (database, table, setup) = match &query.source {
         Source::Memory("lineitem") => (None, "lineitem".to_string(), create_lineitem()),
+        Source::Memory("floats") => (None, "floats".to_string(), format!("CREATE TABLE floats AS SELECT * FROM '{}';\n", floats("duckdb_v1").display())),
         Source::Memory(table) => (Some(data().join("ints.db")), table.to_string(), String::new()),
         Source::Files(path) => (None, format!("'{}'", path.display()), String::new()),
     };
@@ -398,12 +467,17 @@ fn time_datafusion(query: &Query, warmups: usize) -> Times {
     let (setup, table) = match &query.source {
         Source::Memory("lineitem") => (create_lineitem(), "lineitem".to_string()),
         Source::Memory(table) => {
-            let file = if *table == "ints" { "ints_plain" } else { "keys" };
+            let file = match *table {
+                "ints" => "ints_plain",
+                "floats" => "bench/floats_duckdb_v1",
+                _ => "keys",
+            };
             (format!("CREATE TABLE {table} AS SELECT * FROM '{}/{file}.parquet';\n", data().display()), table.to_string())
         }
         Source::Files(path) => (String::new(), format!("'{}'", path.display())),
     };
-    let queries = format!("{};\n", query.sql.replace("{}", &table)).repeat(warmups + RUNS);
+    // It has no `//`, but its `/` does the same for whole numbers.
+    let queries = format!("{};\n", query.sql.replace("//", "/").replace("{}", &table)).repeat(warmups + RUNS);
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
     // It leaves its history in the current directory. This format only prints how many rows there are.
     command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());
@@ -463,6 +537,25 @@ fn lineitem() -> MemoryTable {
     MemoryTable::new(LINEITEM.iter().zip(columns).map(column).collect())
 }
 
+fn floats_in_memory() -> MemoryTable {
+    let output = duckdb(None, &format!(".mode csv\n.headers off\n.nullvalue NULL\nSELECT * FROM '{}';\n", floats("duckdb_v1").display()));
+    let mut columns = FLOATS.map(|_| Vec::with_capacity(FLOAT_ROWS));
+    for line in output.lines() {
+        for ((column, (_, ty, _)), cell) in columns.iter_mut().zip(FLOATS).zip(line.split(',')) {
+            column.push((cell != "NULL").then(|| match ty {
+                Type::Float32 => cell.parse::<f32>().unwrap().to_bits() as i32 as i64,
+                Type::Float64 => cell.parse::<f64>().unwrap().to_bits() as i64,
+                _ => cell.parse().unwrap(),
+            }));
+        }
+    }
+    let column = |((name, ty, _), values): (&(&str, Type, &str), Vec<Option<i64>>)| {
+        let present: Vec<i64> = values.iter().flatten().copied().collect();
+        (name.to_string(), if present.len() < values.len() { MemoryColumn::nullable(*ty, &values) } else { MemoryColumn::typed(*ty, &present) })
+    };
+    MemoryTable::new(FLOATS.iter().zip(columns).map(column).collect())
+}
+
 /// The tables `ints` and `keys` as arrays.
 fn memory_tables() -> [(&'static str, MemoryTable); 2] {
     let output = duckdb(Some(&data().join("ints.db")), ".mode csv\n.headers off\nSELECT a, b, v, k FROM ints;\n");
@@ -499,6 +592,9 @@ fn main() {
     let mut engine = Engine::new(Options::default());
     if queries.iter().any(|q| matches!(q.source, Source::Memory("lineitem"))) {
         engine.add("lineitem", lineitem());
+    }
+    if queries.iter().any(|q| matches!(q.source, Source::Memory("floats"))) {
+        engine.add("floats", floats_in_memory());
     }
     if queries.iter().any(|q| matches!(q.source, Source::Memory("ints" | "keys"))) {
         memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));

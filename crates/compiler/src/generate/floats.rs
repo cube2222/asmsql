@@ -31,16 +31,18 @@ pub fn arithmetic(f: &mut Builder, op: Arithmetic, ty: ColumnType, left: Val<Q>,
             narrowed(f, rest).cast()
         }
         (Arithmetic::Remainder, false) => {
-            let mut rest = left;
-            if divisor.is_none_or(|divisor| divisor.abs() < 1.0) {
-                // The quotient could be too large for a float. Multiples of the right side make the left one smaller first,
-                // without changing what's left in the end. If they are infinite, they don't do anything.
-                let factor = all(f, 2f64.powi(700));
-                let large = f.fmul_2d(right, factor);
-                let huge = f.fmul_2d(large, factor);
-                rest = f.remainder_2d(rest, huge);
-                rest = f.remainder_2d(rest, large);
-            }
+            // The quotient could be too large for a float. Multiples of the right side make the left one smaller first,
+            // without changing what's left in the end. If they are infinite, they don't do anything.
+            let multiples = match divisor.map(f64::abs) {
+                Some(1.0..) => vec![],
+                Some(divisor @ 1e-150..) => vec![all(f, divisor * 2f64.powi(500))],
+                _ => {
+                    let factor = all(f, 2f64.powi(700));
+                    let large = f.fmul_2d(right, factor);
+                    vec![f.fmul_2d(large, factor), large]
+                }
+            };
+            let rest = multiples.into_iter().fold(left, |rest, multiple| f.remainder_2d(rest, multiple));
             f.remainder_2d(rest, right).cast()
         }
     }

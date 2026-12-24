@@ -806,7 +806,8 @@ impl<'a> Matcher<'a> {
         if has_row && max.is_some() {
             self.visit(at, self.fail);
         }
-        if has_row && max.is_none() && min == 1 {
+        // The first character stays in any case, and it can have several bytes.
+        if max.is_none() && min == 1 && (has_row || is_open && has_others(&bytes)) {
             self.take_one(set, self.fail);
             min = 0;
         }

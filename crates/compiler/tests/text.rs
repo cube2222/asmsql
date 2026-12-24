@@ -208,6 +208,19 @@ fn matches_next_to_each_other() {
     assert!(with_bitmap * 5 > tested);
 }
 
+/// A run that gives back all it can still has to end between two characters.
+#[test]
+fn runs_give_back_whole_characters() {
+    let mut random = Random(4);
+    let strings = ["éb", "€€b", "b€", "éé", "😀b", "aéb", "é", "longer than 12 bytes, éb"].map(|text| text.as_bytes().to_vec());
+    let views = Views::new(&strings, &mut random);
+    for pattern in ["[^a]+\\B", "[^a]+(\\B|x)", "[^a]*\\B", "[^a]+?\\B", "[^a]{1,3}\\B", "[^a]+\\Bb", "([^a]+\\B)+"] {
+        for regex in [Regex::extract(pattern, 0, ""), Regex::replace(pattern, "<\\0>", "g")] {
+            check(&TextFunction::Regex(regex.unwrap().into()), &strings, &views, true, |_| true);
+        }
+    }
+}
+
 /// These would take minutes if every search started from scratch, because there are a million matches.
 #[test]
 fn many_matches_in_a_long_string() {

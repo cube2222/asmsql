@@ -97,7 +97,7 @@ impl Engine {
             let workers = self.scan(table, &plan.scan, &stop, || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory)))?;
             workers.into_iter().map(|worker| worker.rows).collect()
         };
-        let table = StoredTable::new(rows, &plan.key, self.options.joins.hash_mask, memory)?;
+        let table = StoredTable::new(rows, &plan.key, self.options.joins.hash_mask, memory, cancel)?;
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
         let known = Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, columns };
         Ok((table, known))

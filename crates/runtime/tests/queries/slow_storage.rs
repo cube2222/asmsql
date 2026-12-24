@@ -116,6 +116,12 @@ fn setup(delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
 }
 
 fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
+    let mut engine = Engine::new(Options { threads: 3, memory, ..Default::default() });
+    let slow = add_file(&mut engine, "t", rows, delay, fails);
+    (engine, slow)
+}
+
+fn add_file(engine: &mut Engine, name: &str, rows: &str, delay: Duration, fails: Fails) -> Shared {
     let slow = Shared(Arc::new(SlowFile {
         bytes: file(rows),
         delay,
@@ -126,10 +132,9 @@ fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engi
         in_progress: Default::default(),
         most: Default::default(),
     }));
-    let mut engine = Engine::new(Options { threads: 3, memory, ..Default::default() });
     let table = engine.open_storage(vec![Arc::new(slow.clone())]).unwrap();
-    engine.add("t", table);
-    (engine, slow)
+    engine.add(name, table);
+    slow
 }
 
 const QUERY: &str = "SELECT count(*), sum(v) FROM t WHERE a < 500";
@@ -517,4 +522,75 @@ fn a_failed_read_fails_the_query() {
 fn a_panic_while_reading_is_not_ignored() {
     let (engine, _) = setup(Duration::from_millis(1), Fails::Panics(30), 1 << 30);
     let _ = engine.query(QUERY);
+}
+
+/// The usual table, and a smaller one with two row groups, which has a row for each `a` and nine others.
+fn setup_joins(delay: Duration, fails: Fails) -> (Engine, [Shared; 2]) {
+    let (mut engine, large) = setup(delay, fails, 1 << 30);
+    let rows = "SELECT range::INTEGER a, (range % 10)::INTEGER n, 'text ' || range s FROM range(4096)";
+    let small = add_file(&mut engine, "small", rows, delay, fails);
+    (engine, [large, small])
+}
+
+#[test]
+fn joins_only_read_what_they_need() {
+    let (engine, files) = setup_joins(Duration::ZERO, Fails::Never);
+    let read = |sql: &str| {
+        let finished = || files.each_ref().map(|file| file.0.finished.load(SeqCst));
+        let before = finished();
+        engine.query(sql).unwrap();
+        let after = finished();
+        [after[0] - before[0], after[1] - before[1]]
+    };
+    let all = ROWS.div_ceil(2048);
+    // The keys are all that's needed to find out which rows match.
+    assert_eq!(read("SELECT count(*) FROM t, small WHERE t.a = small.a"), [all, 2]);
+    assert_eq!(read("SELECT sum(v) FROM t JOIN small USING (a)"), [2 * all, 2]);
+    assert_eq!(read("SELECT s, count(*) FROM t JOIN small USING (a) GROUP BY s"), [all, 4]);
+    assert_eq!(read("SELECT count(*) FROM t JOIN small USING (a) WHERE n = 5"), [all, 4]);
+    // Only one row group can have such rows.
+    assert_eq!(read("SELECT count(*) FROM t JOIN small ON t.a = small.a WHERE small.a < 10"), [all, 1]);
+    // Without a row on one side, nothing has to be read of the other one.
+    assert_eq!(read("SELECT count(*), max(v) FROM t JOIN small USING (a) WHERE s = 'text 5x'"), [0, 2]);
+    assert_eq!(read("SELECT a, v FROM t JOIN small USING (a) WHERE small.a < 0"), [0, 0]);
+    assert_eq!(read("SELECT a, v FROM t JOIN small USING (a) LIMIT 0"), [0, 0]);
+    assert_eq!(read("SELECT v, max(s) FROM t JOIN small USING (a) WHERE s LIKE '%none' GROUP BY v ORDER BY v LIMIT 5"), [0, 4]);
+}
+
+#[test]
+fn a_limit_stops_reading_joined_tables() {
+    let (engine, [large, small]) = setup_joins(Duration::from_millis(5), Fails::Never);
+    for sql in ["SELECT v, s FROM t JOIN small USING (a) LIMIT 10", "SELECT v, s FROM t JOIN small USING (a) WHERE n = 5 LIMIT 100"] {
+        let before = large.0.started.load(SeqCst);
+        let rows = engine.query(sql).unwrap().rows.len();
+        wait_until("dropping the reads", || large.0.reads.load(SeqCst) == 0);
+        let reads = large.0.started.load(SeqCst) - before;
+        assert!(rows <= 100 && rows % 10 == 0 && rows > 0 && reads <= 2 * 9, "{reads} reads for {rows} rows of {sql}");
+    }
+    assert_eq!(small.0.reads.load(SeqCst), 0);
+}
+
+/// Whichever table is being read.
+#[test]
+fn joins_can_be_cancelled_and_fail() {
+    const SQL: &str = "SELECT s, sum(v) FROM t JOIN small USING (a) GROUP BY s";
+    // The small table has two reads for its footer and four for its columns.
+    for (file, reads) in [(1, 3), (0, 10)] {
+        let (engine, files) = setup_joins(Duration::from_millis(50), Fails::Never);
+        let cancel = Cancel::new();
+        let result = std::thread::scope(|scope| {
+            let query = scope.spawn(|| engine.query_with(SQL, &cancel));
+            wait_until("reading a bit", || files[file].0.started.load(SeqCst) >= reads);
+            cancel.cancel();
+            query.join().unwrap()
+        });
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        wait_until("dropping the reads", || files.iter().all(|file| file.0.reads.load(SeqCst) == 0));
+        assert_eq!(engine.query(SQL).unwrap().rows.len(), 1000);
+    }
+    // The first one of these is in the small table, and the second one in the large one.
+    for read in [4, 30] {
+        let (engine, _) = setup_joins(Duration::from_millis(1), Fails::Read(read));
+        assert_eq!(engine.query(SQL).unwrap_err().to_string(), "slow: connection lost");
+    }
 }

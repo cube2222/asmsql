@@ -640,6 +640,14 @@ impl Expr {
             _ => vec![self],
         }
     }
+
+    /// The same for `OR`.
+    pub fn disjuncts(&self) -> Vec<&Expr> {
+        match &self.kind {
+            ExprKind::Or(left, right) => [left.disjuncts(), right.disjuncts()].concat(),
+            _ => vec![self],
+        }
+    }
 }
 
 /// The bounds of one of two values, given those of both. If one is always null, no number needs room for it.

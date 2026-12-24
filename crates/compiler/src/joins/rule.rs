@@ -1,7 +1,7 @@
 //! Decides in which order tables are read, and which ones look up rows in others.
 
 use super::{Finished, Joins, Stage};
-use std::collections::BTreeSet;
+use std::{cmp::Reverse, collections::BTreeSet};
 
 impl Joins {
     /// Goes by about how many rows the tables have, from the smallest to the largest. `last` is a table that has to be the last
@@ -44,7 +44,8 @@ impl Joins {
         }
         // The others have to stay connected without it.
         let table = candidates().find(|table| self.are_connected(&others(*table).collect::<Vec<_>>())).expect("there are always two of these");
-        let keys = others(table).map(|other| self.shared(table, [other])).max_by_key(|shared| shared.len());
+        // The more keys, the fewer rows match. With the same number, the smallest one gets even smaller.
+        let keys = others(table).map(|other| self.shared(table, [other])).min_by_key(|shared| Reverse(shared.len()));
         (table, keys.expect("there are others"))
     }
 }

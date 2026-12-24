@@ -111,3 +111,115 @@ impl Joins {
         reads_all && all.iter().enumerate().all(is_looked_up)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Column, ColumnSource, Error, Type};
+
+    /// Tables with these names and numbers of rows. They have the whole numbers `x`, `y` and `z`, and `x` can be null.
+    fn joins(from: &str, rows: &[(&str, usize)]) -> Joins {
+        let schema = |name: &str| {
+            let columns = ["x", "y", "z"].map(|column| Column { nullable: column == "x", min: 0, max: 1000, ..Column::new(column, Type::Int32, true) });
+            let rows = rows.iter().find(|(other, _)| *other == name).unwrap().1;
+            Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns: columns.to_vec(), unsupported: vec![] })
+        };
+        let query = crate::parse(&format!("SELECT count(*) FROM {from}"), schema).unwrap();
+        Joins::new(&query.plan, u32::MAX).unwrap().unwrap()
+    }
+
+    fn stages(joins: &Joins, last: Option<usize>) -> Vec<(usize, Vec<usize>, Vec<usize>)> {
+        let stages = joins.smallest_first(&[], last);
+        assert!(joins.is_valid(&[], &stages), "{stages:?}");
+        stages.into_iter().map(|stage| (stage.table, stage.lookups, stage.keys.into_iter().collect())).collect()
+    }
+
+    fn finished(stage: Stage, most_matches: usize) -> Finished {
+        Finished { stage, rows: 10, most_matches, columns: BTreeMap::new() }
+    }
+
+    #[test]
+    fn conditions_are_split() {
+        let conditions = "a.x = b.x AND b.x = c.x AND b.y = c.y AND a.y = 5 AND a.y < c.z AND a.z + 1 > a.x AND c.x = c.z AND c.y = b.z AND 1 = 1";
+        let joins = joins(&format!("a, b, c WHERE {conditions}"), &[("a", 10), ("b", 10), ("c", 10)]);
+        let keys: Vec<Vec<(usize, usize)>> = joins.keys.iter().map(|key| key.of.iter().map(|(table, expr)| (*table, expr.column_number())).collect()).collect();
+        // `b` has two columns in the second one, so that these also have to be the same.
+        assert_eq!(keys, [vec![(0, 0), (1, 0), (2, 0)], vec![(1, 1), (2, 1)]]);
+        assert_eq!(joins.tables.iter().map(|table| table.filter.len()).collect::<Vec<_>>(), [2, 2, 2]);
+        // One of them is about two tables, and the other one can fail.
+        assert_eq!(joins.others.len(), 2);
+        assert_eq!(joins.needed, BTreeSet::from([0, 1, 2, 8]));
+    }
+
+    #[test]
+    fn what_all_sides_of_an_or_have_in_common() {
+        let count = |condition: &str| {
+            let joins = joins(&format!("a, b WHERE {condition}"), &[("a", 10), ("b", 10)]);
+            (joins.keys.len(), joins.tables[0].filter.len(), joins.others.len())
+        };
+        assert_eq!(count("(a.x = b.x AND a.y = 1 AND b.y = 2) OR (a.y = 2 AND b.x > 3 AND a.x = b.x)"), (1, 0, 1));
+        assert_eq!(count("(a.x = b.x AND a.y = 1) OR (a.y = 2 AND a.x = b.x)"), (1, 1, 0));
+        assert_eq!(count("(a.x = b.x AND a.y = 1) OR a.x = b.x"), (1, 0, 0));
+    }
+
+    #[test]
+    fn the_smallest_tables_come_first() {
+        // Both small tables filter the one in the middle, before the largest one looks it up.
+        let chain = joins("a JOIN b ON a.x = b.x JOIN c ON b.y = c.y JOIN d ON b.z = d.z", &[("a", 1000), ("b", 100), ("c", 10), ("d", 5)]);
+        assert_eq!(stages(&chain, None), [(3, vec![], vec![2]), (2, vec![], vec![1]), (1, vec![3, 2], vec![0]), (0, vec![1], vec![])]);
+        assert_eq!(stages(&chain, Some(3)).last(), Some(&(3, vec![1], vec![])));
+        // Tables with the same key form a chain.
+        let same = joins("a, b, c WHERE a.x = b.x AND a.x = c.x", &[("a", 30), ("b", 20), ("c", 10)]);
+        assert_eq!(stages(&same, None), [(2, vec![], vec![0]), (1, vec![2], vec![0]), (0, vec![1], vec![])]);
+        // The smallest one is in the middle, so it has to wait.
+        let middle = joins("a, b, c WHERE a.x = b.x AND b.y = c.y", &[("a", 30), ("b", 1), ("c", 20)]);
+        assert_eq!(stages(&middle, None), [(2, vec![], vec![1]), (1, vec![2], vec![0]), (0, vec![1], vec![])]);
+    }
+
+    /// One of the keys is left out, and becomes a filter.
+    #[test]
+    fn cycles() {
+        let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y AND c.z = a.z", &[("a", 30), ("b", 20), ("c", 10)]);
+        let stages = joins.smallest_first(&[], None);
+        assert_eq!(stages.iter().map(|stage| (stage.table, stage.keys.len())).collect::<Vec<_>>(), [(2, 1), (1, 1), (0, 0)]);
+        let first = joins.stored_stage(&stages[0], &[]);
+        let done = [finished(stages[0].clone(), 1), finished(stages[1].clone(), 1)];
+        // Its column is still needed at the end, and nothing else is.
+        assert_eq!(first.columns.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [2]);
+        assert_eq!(joins.stored_stage(&stages[1], &done[..1]).columns, []);
+        let last = joins.last_stage(&stages[2], &done, u32::MAX).unwrap();
+        assert_eq!((last.scan.lookups.len(), last.pipelines.scan.filters.len()), (1, 1));
+    }
+
+    #[test]
+    fn rows_can_match_several_times() {
+        let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y AND c.z < 7", &[("a", 100), ("b", 20), ("c", 10)]);
+        let stages = joins.smallest_first(&[], None);
+        let done = [finished(stages[0].clone(), 3), finished(stages[1].clone(), 5)];
+        assert_eq!(joins.most_rows(&stages[2], &done), 100 * 3 * 5);
+        let last = joins.last_stage(&stages[2], &done, u32::MAX).unwrap();
+        // Counting them needs no columns, and nothing is left to filter.
+        assert_eq!((&last.sources[..], last.pipelines.scan.filters.len()), (&[] as &[ColumnSource], 0));
+        assert!(last.scan.is_filtered && last.scan.enough.is_none());
+    }
+
+    #[test]
+    fn impossible_stages() {
+        let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y", &[("a", 30), ("b", 20), ("c", 10)]);
+        let stage = |table, lookups: &[usize], keys: &[usize]| Stage { table, lookups: lookups.to_vec(), keys: keys.iter().copied().collect() };
+        assert!(joins.is_valid(&[], &[stage(0, &[], &[0]), stage(1, &[0], &[1]), stage(2, &[1], &[])]));
+        for stages in [
+            // Without `c`, twice the same one, nobody looks up `a`, or two do.
+            vec![stage(0, &[], &[0]), stage(1, &[0], &[])],
+            vec![stage(0, &[], &[0]), stage(0, &[], &[0]), stage(1, &[0], &[])],
+            vec![stage(0, &[], &[0]), stage(1, &[], &[1]), stage(2, &[1], &[])],
+            vec![stage(0, &[], &[0]), stage(1, &[0], &[1]), stage(2, &[0, 1], &[])],
+            // `c` doesn't have the key of `a`, it isn't stored yet, or there's no key.
+            vec![stage(0, &[], &[0]), stage(1, &[], &[1]), stage(2, &[0, 1], &[])],
+            vec![stage(1, &[0], &[1]), stage(0, &[], &[0]), stage(2, &[1], &[])],
+            vec![stage(0, &[], &[]), stage(1, &[0], &[1]), stage(2, &[1], &[])],
+        ] {
+            assert!(!joins.is_valid(&[], &stages), "{stages:?}");
+        }
+    }
+}

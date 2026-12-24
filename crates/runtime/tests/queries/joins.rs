@@ -2,9 +2,10 @@
 
 use crate::{common::*, memory::table};
 use compiler::DAY;
-use runtime::{Engine, Filtering, Finished, JoinOptions, JoinRule, Joins, Options, Stage, Type};
+use runtime::{Engine, Filtering, Finished, JoinOptions, JoinRule, Joins, MemoryColumn, MemoryTable, Options, Stage, Type};
 use std::{
     collections::BTreeSet,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -363,4 +364,242 @@ fn random_joins() {
         check_all(&engines, &asked, &expected);
     }
     println!("{rows} rows, and {empty} queries without any");
+}
+
+/// Tables in memory, and in files of all kinds, together in a query.
+#[test]
+fn joins_over_all_sources() {
+    let mut random = Random(1);
+    let directory = Directory::new("joined-files-test");
+    let size = |rows| Size { rows, different: 300, is_skewed: false };
+    let tables: Vec<Vec<TestColumn>> = [3000, 900, 300].map(|rows| {
+        let mut columns = random_table(size(rows), &mut random);
+        // CSV and JSON don't have other types than these.
+        columns.retain(|column| ["l", "m", "s", "t", "f", "day", "time", "n"].contains(&&column.name[..]));
+        columns.extend([TestColumn::new("i", Type::Int64, columns[0].values.clone(), true), TestColumn::new("v", Type::Int64, (0..rows as i64).map(Some).collect(), false)]);
+        // What isn't a number doesn't exist in JSON.
+        let not_finite = [f64::NAN, f64::INFINITY].map(|float| Some(float.to_bits() as i64));
+        let floats = columns.iter_mut().find(|column| column.name == "f").unwrap();
+        floats.nullable = true;
+        floats.values.iter_mut().filter(|value| not_finite.contains(value)).for_each(|value| *value = None);
+        columns
+    }).into();
+    let mut setup: String = ["a", "b", "c"].iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let path = |name: &str, ending: &str| directory.0.join(format!("{name}.{ending}")).display().to_string();
+    for name in ["a", "b", "c"] {
+        setup += &format!("COPY {name} TO '{}' (ROW_GROUP_SIZE 2048);\n", path(name, "parquet"));
+        setup += &format!("COPY {name} TO '{}';\nCOPY {name} TO '{}';\n", path(name, "csv"), path(name, "json"));
+    }
+    let sizes = [size(3000), size(900), size(300)];
+    let asked: Vec<(JoinQuery, u64)> = (0..60).map(|_| (join_query(&sizes, &mut random), random.next())).collect();
+    // The other types aren't in all of the files.
+    let is_possible = |sql: &str| ![".g", ".money", ".price"].iter().any(|column| sql.contains(column));
+    let asked: Vec<Asked> = asked.iter().map(|(query, seed)| ask(query, &mut Random(*seed))).filter(|asked| is_possible(asked.all())).collect();
+    assert!(asked.len() > 10, "only {} queries", asked.len());
+    let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
+    let expected: Vec<Vec<Row>> = results.into_iter().map(|rows| rows.unwrap()).collect();
+    for round in 0..6 {
+        let mut engines = joining_engines(round);
+        for (_, engine) in &mut engines {
+            for (name, columns) in ["a", "b", "c"].iter().zip(&tables) {
+                let ending = *random.pick(&["memory", "parquet", "csv", "json"]);
+                let file = || runtime::LocalFile::open(Path::new(&path(name, ending))).map(|file| Arc::new(file) as Arc<dyn runtime::Storage>).unwrap();
+                match ending {
+                    "memory" => engine.add(*name, table(columns)),
+                    "parquet" => engine.add(*name, engine.open(&[path(name, ending)]).unwrap()),
+                    "csv" => engine.add(*name, engine.open_lines(runtime::LineFormat::Csv { delimiter: Some(b',') }, vec![file()]).unwrap()),
+                    _ => engine.add(*name, engine.open_lines(runtime::LineFormat::Json, vec![file()]).unwrap()),
+                }
+            }
+        }
+        check_all(&engines, &asked, &expected);
+    }
+}
+
+// ---- Special cases ----
+
+/// The result of a query in all orders, which has to be the same. Rows are sorted.
+fn run(tables: &[(&str, Vec<(&str, MemoryColumn)>)], sql: &str) -> Result<Vec<Vec<Option<i128>>>, String> {
+    let results = joining_engines(1).into_iter().map(|(name, mut engine)| {
+        for (name, columns) in tables {
+            engine.add(*name, MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
+        }
+        (name, engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string()))
+    });
+    let results: Vec<_> = results.collect();
+    results.iter().for_each(|(name, result)| assert_eq!(*result, results[0].1, "{sql} -- {name}"));
+    results[0].1.clone()
+}
+
+/// The statistics of a single table say that these fit, but rows can be there several times after a join.
+#[test]
+fn copies_count_for_sums() {
+    let large = 1 << 60;
+    let keys = |count: usize| MemoryColumn::int64(&vec![7; count]);
+    let run = |a: usize, b: usize, sql: &str| run(&[("a", vec![("k", keys(a)), ("v", MemoryColumn::int64(&vec![large; a]))]), ("b", vec![("k", keys(b))])], sql);
+    for sql in ["SELECT sum(v) FROM a JOIN b USING (k)", "SELECT sum(v) FROM a JOIN b USING (k) GROUP BY k", "SELECT max(v), sum(v + 1) - 6 FROM a JOIN b USING (k) GROUP BY b.k HAVING count(*) > 0"] {
+        assert_eq!(run(2, 3, sql).unwrap().last().unwrap().last(), Some(&Some(6 * large as i128)), "{sql}");
+        assert_eq!(run(2, 4, sql).unwrap_err(), "the result of a sum doesn't fit in 64 bits", "{sql}");
+        assert_eq!(run(4, 2, sql).unwrap_err(), "the result of a sum doesn't fit in 64 bits", "{sql}");
+    }
+}
+
+/// More rows than 32 bits can count, all of them from one morsel.
+#[test]
+fn billions_of_rows() {
+    const ROWS: usize = 66_000;
+    let column = |value| MemoryColumn::int32(&[value; ROWS]);
+    let mut engine = Engine::new(Options { threads: 4, ..Default::default() });
+    engine.add("a", MemoryTable::new(vec![("k".into(), column(1)), ("v".into(), column(2_000_000_000))]));
+    engine.add("b", MemoryTable::new(vec![("k".into(), column(1))]));
+    let count = (ROWS * ROWS) as i128;
+    let result = engine.query("SELECT count(*), sum(v) FROM a JOIN b USING (k)").unwrap();
+    assert_eq!(rows(&result), [[Some(count), Some(count * 2_000_000_000)]]);
+}
+
+/// Whatever can fail is only calculated for rows that have a match everywhere.
+#[test]
+fn rows_without_a_match_never_fail() {
+    let ints = |values: &[i32]| MemoryColumn::int32(values);
+    // The last row of `a` fails in all of these. It has a match in `b`, but not in `c`.
+    let tables = |c: &[i32]| [
+        ("a", vec![("k", ints(&[1, 2, 3])), ("x", ints(&[5, 6, i32::MAX]))]),
+        ("b", vec![("k", ints(&[1, 2, 3, 3])), ("j", ints(&[10, 20, 30, 30])), ("y", ints(&[1, 1, 0, 0]))]),
+        ("c", vec![("j", ints(c))]),
+    ];
+    let from = "FROM a, b, c WHERE a.k = b.k AND b.j = c.j";
+    for (sql, expected) in [
+        (format!("SELECT x + 1 {from}"), vec![6, 7]),
+        (format!("SELECT x {from} AND x + a.k > 5"), vec![5, 6]),
+        (format!("SELECT x {from} AND x * 2 > y"), vec![5, 6]),
+        (format!("SELECT x // y {from}"), vec![5, 6]),
+        (format!("SELECT max(x + a.k * 2) {from} GROUP BY x"), vec![7, 10]),
+        (format!("SELECT x {from} AND 100 // y > a.k + c.j ORDER BY x * 3"), vec![5, 6]),
+    ] {
+        let expected: Vec<Vec<Option<i128>>> = expected.into_iter().map(|number| vec![Some(number)]).collect();
+        assert_eq!(run(&tables(&[10, 20]), &sql).unwrap(), expected, "{sql}");
+        assert!(run(&tables(&[10, 20, 30]), &sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn null_nan_and_zero_as_keys() {
+    let floats = |values: &[Option<f64>]| MemoryColumn::nullable(Type::Float64, &values.iter().map(|value| value.map(|value| value.to_bits() as i64)).collect::<Vec<_>>());
+    let small = |values: &[f32]| MemoryColumn::typed(Type::Float32, &values.iter().map(|value| value.to_bits() as i32 as i64).collect::<Vec<_>>());
+    let numbers = |count: i64| MemoryColumn::int64(&(0..count).collect::<Vec<_>>());
+    let tables = [
+        ("a", vec![("k", floats(&[None, Some(f64::NAN), Some(0.0), Some(-0.0), Some(1.5)])), ("n", numbers(5))]),
+        ("b", vec![("k", floats(&[Some(-f64::NAN), None, Some(-0.0), Some(2.5)])), ("n", numbers(4))]),
+        ("c", vec![("k", small(&[f32::NAN, 0.0, 2.5])), ("n", numbers(3))]),
+    ];
+    let pairs = |pairs: &[[i128; 2]]| pairs.iter().map(|pair| pair.map(Some).to_vec()).collect::<Vec<_>>();
+    assert_eq!(run(&tables, "SELECT a.n, b.n FROM a JOIN b USING (k)").unwrap(), pairs(&[[1, 0], [2, 2], [3, 2]]));
+    assert_eq!(run(&tables, "SELECT b.n, c.n FROM b JOIN c ON b.k = c.k").unwrap(), pairs(&[[0, 0], [2, 1], [3, 2]]));
+    assert_eq!(run(&tables, "SELECT a.n, c.n FROM a, b, c WHERE a.k = b.k AND b.k = c.k").unwrap(), pairs(&[[1, 0], [2, 1], [3, 1]]));
+}
+
+#[test]
+fn unsupported_joins() {
+    let tables = || [
+        ("a", vec![("i", MemoryColumn::int64(&[1])), ("s", MemoryColumn::text(&[Some("1")])), ("m", MemoryColumn::typed(Type::Decimal { digits: 15, scale: 2 }, &[100]))]),
+        ("b", vec![("i", MemoryColumn::int64(&[1])), ("s", MemoryColumn::text(&[Some("1")]))]),
+    ];
+    let equality = "joining tables without a condition that something in one of them equals something in another one";
+    for (sql, expected) in [
+        ("SELECT a.i FROM a, b", equality),
+        ("SELECT a.i FROM a JOIN b ON a.i < b.i", equality),
+        ("SELECT a.i FROM a, b WHERE a.i = 1 AND b.i = 1", equality),
+        ("SELECT a.i FROM a, b WHERE a.i = b.i OR a.s = b.s", equality),
+        ("SELECT a.i FROM a, b, b AS c WHERE a.i = b.i", equality),
+        ("SELECT a.i FROM a JOIN b ON a.m = b.i", "joining DECIMAL(15, 2) with BIGINT, or something that is calculated from them"),
+        ("SELECT a.i FROM a JOIN b ON a.s = b.i", "comparing VARCHAR with BIGINT"),
+        ("SELECT a.i FROM a LEFT JOIN b ON a.i = b.i", "LEFT JOIN b ON a.i = b.i"),
+    ] {
+        assert_eq!(run(&tables(), sql).unwrap_err(), format!("not supported: {expected}"), "{sql}");
+    }
+}
+
+#[test]
+fn stored_tables_need_memory() {
+    const ROWS: usize = 300_000;
+    let numbers: Vec<i64> = (0..ROWS as i64).collect();
+    let texts: Vec<Option<String>> = numbers.iter().map(|i| Some(format!("{i:050}"))).collect();
+    let run = |megabytes: usize, sql: &str| {
+        let mut engine = Engine::new(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
+        for name in ["a", "b"] {
+            engine.add(name, MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&numbers)), ("s".into(), MemoryColumn::text(&texts))]));
+        }
+        engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string())
+    };
+    for (sql, too_little) in [("SELECT count(*) FROM a JOIN b USING (k)", 5), ("SELECT count(*) FROM a JOIN b USING (s)", 20), ("SELECT count(*) FROM a JOIN b USING (k) WHERE a.s = b.s", 20)] {
+        assert_eq!(run(200, sql).unwrap(), [[Some(ROWS as i128)]], "{sql}");
+        assert_eq!(run(too_little, sql).unwrap_err(), format!("the query needs more than the limit of {too_little} MB of memory"), "{sql}");
+    }
+    // Only a few rows are stored.
+    assert_eq!(run(5, "SELECT count(*) FROM a JOIN b USING (s) WHERE a.k < 100 AND b.k < 1000").unwrap(), [[Some(100)]]);
+}
+
+// ---- Real data ----
+
+fn data() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap()
+}
+
+/// Runs queries with every table as the last one and in some random orders, or only in the usual one.
+fn compare_real(queries: &[(String, String)], in_all_orders: bool) {
+    let sql: Vec<String> = queries.iter().map(|(_, sql)| sql.clone()).collect();
+    let expected = expected("", &sql);
+    let engines: Vec<(String, Engine)> = joining_engines(1).into_iter().filter(|(name, _)| if in_all_orders { !name.starts_with("bad") } else { name == "default" }).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while let i = next.fetch_add(1, Relaxed)
+                    && i < queries.len()
+                {
+                    for (order, engine) in &engines {
+                        check(&format!("{} -- {order}", queries[i].0), engine.query(&queries[i].1), &expected[i]);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The benchmark uses the same files.
+#[test]
+fn tpch_joins() {
+    let folder = data().join("tpch/tables");
+    let query = |number: usize| {
+        let mut sql = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../cli/benches/tpch/q{number:02}.sql"))).unwrap();
+        for table in ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"] {
+            sql = sql.replace(&format!("{{{table}}}"), &format!("'{}/{table}.parquet'", folder.display()));
+        }
+        (format!("Q{number}"), sql)
+    };
+    compare_real(&[3, 5, 7, 8, 9, 10, 12, 14, 19].map(query), true);
+}
+
+/// Up to 17 tables, with columns that depend on each other.
+#[test]
+fn join_order_benchmark() {
+    let folder = data().join("job");
+    let query = |name: &str| {
+        let sql = std::fs::read_to_string(folder.join(format!("queries/{name}.sql"))).unwrap();
+        // This name is reserved in DuckDB.
+        let sql = sql.replace("AS at,", "AS akat,").replace("AS at\n", "AS akat\n").replace(" at.", " akat.").replace("(at.", "(akat.");
+        // Each table comes as `name AS alias`.
+        let mut words: Vec<String> = sql.trim().trim_end_matches(';').split(' ').map(String::from).collect();
+        for i in 1..words.len() {
+            let table = words[i - 1].rsplit('\n').next().unwrap();
+            let file = folder.join(format!("{table}.parquet"));
+            if words[i] == "AS" && !table.is_empty() && file.exists() {
+                let before = words[i - 1].len() - table.len();
+                words[i - 1] = format!("{}'{}'", &words[i - 1][..before], file.display());
+            }
+        }
+        (name.to_string(), words.join(" "))
+    };
+    compare_real(&["1a", "1d", "4c"].map(query), true);
+    compare_real(&["2b", "3c", "6d", "8c", "11a", "12c", "13d", "15d", "18a", "21c", "22d", "24a", "27c", "28c", "29a", "30c", "32b", "33c"].map(query), false);
 }

@@ -5,8 +5,9 @@
 
 use super::{store::{Kept, Rows, Values}, too_many_rows};
 use crate::{
-    Result, Type,
+    Error, Result, Type,
     limit::{QueryMemory, Reservation},
+    schedule::Cancel,
 };
 use compiler::{Bounds, Column, ColumnBatch, ColumnType, KeyRows, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
 use std::{arch::asm, ptr::null};
@@ -104,9 +105,13 @@ fn tag(hash: u64) -> u64 {
     hash << 32 | 1 << 32
 }
 
+fn stop_if(cancel: &Cancel) -> Result<()> {
+    if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
+}
+
 impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
-    pub fn new(parts: Vec<Rows<'a>>, key: &KeyRows, hash_mask: u64, memory: &'a QueryMemory) -> Result<Self> {
+    pub fn new(parts: Vec<Rows<'a>>, key: &KeyRows, hash_mask: u64, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
         let rows = parts.iter().map(|part| part.count).sum::<usize>();
         if rows > u32::MAX as usize {
             return Err(too_many_rows());
@@ -133,8 +138,9 @@ impl<'a> StoredTable<'a> {
             _strings: vec![],
             _reservations: vec![],
         };
-        let places = table.add_keys(memory, &mut reservations)?;
+        let places = table.add_keys(memory, &mut reservations, cancel)?;
         for column in 0..parts.first().map_or(0, |part| part.columns.len()) {
+            stop_if(cancel)?;
             let values: Vec<&Values> = parts.iter().map(|part| &part.columns[column]).collect();
             let kept = values[0].kept;
             let size = size_of_values(rows, kept.stored()) + rows.div_ceil(64) * 8;
@@ -160,12 +166,15 @@ impl<'a> StoredTable<'a> {
 
     /// Fills the hash table. If some keys are the same, the rows get new places, which this returns for each of them. Keys stay in
     /// the order in which they come first.
-    fn add_keys(&mut self, memory: &'a QueryMemory, reservations: &mut Vec<Reservation<'a>>) -> Result<Option<Vec<u32>>> {
+    fn add_keys(&mut self, memory: &'a QueryMemory, reservations: &mut Vec<Reservation<'a>>, cancel: &Cancel) -> Result<Option<Vec<u32>>> {
         let hashes: Vec<u64> = (0..self.rows).map(|row| unsafe { hash(self.key(row), &self.texts) } & self.hash_mask).collect();
         // First, slots have the number of the key instead of its first row.
         let (mut firsts, mut counts, mut of): (Vec<u32>, Vec<u32>, Vec<u32>) = (vec![], vec![], Vec::with_capacity(self.rows));
         const AHEAD: usize = 16;
         for (row, hash) in hashes.iter().enumerate() {
+            if row % (1 << 16) == 0 {
+                stop_if(cancel)?;
+            }
             if let Some(next) = hashes.get(row + AHEAD) {
                 prefetch(&self.slots[self.first_slot(*next)]);
             }

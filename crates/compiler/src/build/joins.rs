@@ -138,6 +138,11 @@ impl Joins {
         copies.fold(1, usize::saturating_mul)
     }
 
+    /// The most rows that there can be after the last stage.
+    pub(crate) fn most_rows(&self, last: &Stage, finished: &[Finished]) -> usize {
+        self.tables[last.table].schema.most_rows.saturating_mul(self.most_copies(last, finished)).min(MOST_ROWS)
+    }
+
     /// The columns of all tables, with what's known about them in rows that have a match everywhere.
     fn joined_schema(&self, last: &Stage, finished: &[Finished], table: &Table) -> Schema {
         let mut schema = self.schema();
@@ -149,9 +154,8 @@ impl Joins {
         for other in finished {
             other.columns.iter().for_each(|(number, bounds)| set(other.stage.table, *number, *bounds));
         }
-        let rows = &self.tables[last.table].schema;
-        let most_rows = rows.most_rows.saturating_mul(self.most_copies(last, finished)).min(MOST_ROWS);
-        Schema { most_rows, estimated_rows: rows.estimated_rows.min(most_rows), ..schema }
+        let most_rows = self.most_rows(last, finished);
+        Schema { most_rows, estimated_rows: self.tables[last.table].schema.estimated_rows.min(most_rows), ..schema }
     }
 }
 

@@ -20,9 +20,9 @@ impl Joins {
         let mut split = Split { tables: tables.iter().map(table).collect(), same: vec![], others: vec![] };
         let mut rest = plan.clone();
         let predicate = take_filter(&mut rest);
-        let predicate = predicate.as_ref().map_or(vec![], |predicate| predicate.conjuncts());
-        predicate.iter().for_each(|condition| split.add(condition));
-        split.finish(&predicate, rest, hash_mask).map(Some)
+        let conditions: Vec<Expr> = predicate.iter().flat_map(|predicate| predicate.conjuncts()).flat_map(without_common).collect();
+        conditions.iter().for_each(|condition| split.add(condition));
+        split.finish(&conditions, rest, hash_mask).map(Some)
     }
 
     /// The table that has a column, given its number among those of all tables.
@@ -94,6 +94,21 @@ fn take_filter(plan: &mut Plan) -> Option<Expr> {
     }
 }
 
+/// Takes what all sides of an `OR` have in common out of it. Without that, `a.x = b.x AND a.y > 5 OR a.x = b.x AND b.y > 7` would only
+/// be known after the join.
+fn without_common(condition: &Expr) -> Vec<Expr> {
+    let sides: Vec<Vec<&Expr>> = condition.disjuncts().into_iter().map(|side| side.conjuncts()).collect();
+    let is_common = |expr: &&&Expr| !expr.is_fallible() && sides[1..].iter().all(|side| side.contains(*expr));
+    let common: Vec<&Expr> = sides[0].iter().filter(is_common).copied().collect();
+    if sides.len() == 1 || common.is_empty() {
+        return vec![condition.clone()];
+    }
+    // If nothing is left of one of them, it's true wherever the others are.
+    let rest = |side: &Vec<&Expr>| side.iter().filter(|expr| !common.contains(expr)).map(|expr| (*expr).clone()).reduce(Expr::and);
+    let rest = sides.iter().map(rest).collect::<Option<Vec<Expr>>>().and_then(|sides| sides.into_iter().reduce(Expr::or));
+    common.into_iter().cloned().chain(rest).collect()
+}
+
 /// What was found so far.
 struct Split {
     tables: Vec<JoinTable>,
@@ -140,7 +155,7 @@ impl Split {
         Some([side(left)?, side(right)?])
     }
 
-    fn finish(mut self, conditions: &[&Expr], rest: Plan, hash_mask: u32) -> Result<Joins> {
+    fn finish(mut self, conditions: &[Expr], rest: Plan, hash_mask: u32) -> Result<Joins> {
         let mut keys = vec![];
         for all in std::mem::take(&mut self.same) {
             let mut of = BTreeMap::<usize, Expr>::new();
@@ -162,9 +177,9 @@ impl Split {
         Ok(Joins { tables: self.tables, keys, others: self.others, rest, without_rows, needed })
     }
 
-    fn not_connected(&self, conditions: &[&Expr]) -> Error {
+    fn not_connected(&self, conditions: &[Expr]) -> Error {
         // Converting one of the sides can fail, for example if it's a large number that needs more digits after the point.
-        let types = |condition: &&Expr| {
+        let types = |condition: &Expr| {
             let ExprKind::Compare { op: Comparison::Eq, left, right } = &condition.kind else { return None };
             let [left, right] = [left, right].map(|side| side.columns().first().map(|column| column.ty));
             (self.tables_of(condition).len() == 2 && condition.is_fallible()).then_some((left?, right?))

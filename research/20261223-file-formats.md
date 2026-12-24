@@ -60,9 +60,11 @@ Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodi
 
 ### Floats in the footer
 
-**PyArrow 27 leaves out `NaN`** when it finds the smallest and largest value of a column. So a file with 1, 2, 3 and `NaN` says that the largest value is 3. DuckDB 2.0.1 writes neither of the two if there's a `NaN`. DuckDB and DataFusion [skip rows](20261223-sql-semantics.md#floats-and-text) because of this.
+**PyArrow 27 leaves out `NaN`** when it finds the smallest and largest value of a column. So a file with 1, 2, 3 and `NaN` says that the largest value is 3. DuckDB 2.0.1 writes neither of the two if there's a `NaN`. DuckDB and DataFusion [skip rows](20261223-sql-semantics.md#floats-and-text) because of this, and so do we.
 
-Source: small files on 2026-12-24, read with `pyarrow.parquet.read_metadata` and DuckDB's `parquet_metadata`. The script wasn't kept.
+**The format has a field for the number of `NaN`s,** `nan_count`. If it's missing, readers must assume that there could be some, and they shouldn't use the smallest and largest value when looking for `NaN`. DuckDB 2.0.1 writes it, also if it's 0, and PyArrow 27 doesn't. We don't read it yet.
+
+Sources: [metadata definition](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift) (`Statistics` and `ColumnOrder`), and small files on 2026-12-24, whose footers we read with `pyarrow.parquet.read_metadata`, DuckDB's `parquet_metadata`, and a small parser. The scripts weren't kept.
 
 ### What writers and readers get wrong
 

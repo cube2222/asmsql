@@ -528,6 +528,7 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - having agents search for the best kernels offline
 - specializing code for a file's statistics, beyond what `GROUP BY` does with them
 - the "ticket" design for shared `GROUP BY` tables
+- finding every `NaN` in Parquet files, [and still skipping row groups](research/20261223-sql-semantics.md#floats-and-text)
 - jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261223-graviton-results.md#what-each-setting-does) (Kuba's idea, the only one here that we measured already)
 
 ## What Kuba has said

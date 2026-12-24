@@ -87,7 +87,6 @@ Each one gets an agent and a workspace of its own. The [rules](../current_status
 - **`sum` and `avg`,** also in groups. The state is a float, so merging needs its own kind of addition.
 - **Faster comparisons.** With a constant that isn't `NaN`, a single float instruction gives the right result, without calculating the order first.
 - **A kernel for `BYTE_STREAM_SPLIT`,** which is a slow loop in Rust now (`join` in `parquet/column.rs`).
-- **Using the largest value of a float column for more than filters,** if a writer is known to leave it out when there's a `NaN`. So far, [only filters](20261223-sql-semantics.md#floats-and-text) use it, and `ORDER BY x DESC` with a `LIMIT` can't skip row groups.
 
 What floats should do in detail, and why, is in the [note on semantics](20261223-sql-semantics.md#floats-and-text).
 

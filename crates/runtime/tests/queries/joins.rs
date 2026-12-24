@@ -264,14 +264,20 @@ fn ask(JoinQuery { from, columns, numbers, all }: &JoinQuery, random: &mut Rando
     let some = |from: &[String], random: &mut Random| (0..1 + random.below(4)).map(|_| random.pick(from).clone()).collect::<Vec<_>>();
     let mut aggregates = vec!["count(*)".to_string()];
     for _ in 0..random.below(4) {
-        aggregates.push(match random.below(4) {
+        aggregates.push(match random.below(6) {
             0 => format!("{}({})", random.pick(&["min", "max"]), if random.below(2) == 0 { random.pick(all) } else { random.pick(columns) }),
             1 => format!("count({})", random.pick(all)),
             2 => format!("avg({})", random.pick(numbers)),
+            3 => {
+                let of = if random.below(2) == 0 { all } else { columns };
+                format!("count(DISTINCT {})", random.pick(of))
+            }
+            4 => format!("{}(DISTINCT {})", random.pick(&["sum", "avg"]), random.pick(numbers)),
             _ => format!("sum({})", random.pick(numbers)),
         });
     }
     let aggregates = aggregates.join(", ");
+    let distinct = random.pick(&["", "", "DISTINCT "]);
     match random.below(6) {
         0 => Asked::AnyOrder(format!("SELECT {aggregates} FROM {from}")),
         1 | 2 => {
@@ -279,7 +285,7 @@ fn ask(JoinQuery { from, columns, numbers, all }: &JoinQuery, random: &mut Rando
             let having = random.pick(&["", "", " HAVING count(*) > 1"]);
             Asked::AnyOrder(format!("SELECT {keys}, {aggregates} FROM {from} GROUP BY {keys}{having}"))
         }
-        3 => Asked::AnyOrder(format!("SELECT {} FROM {from}", some(all, random).join(", "))),
+        3 => Asked::AnyOrder(format!("SELECT {distinct}{} FROM {from}", some(all, random).join(", "))),
         4 => {
             let outputs = some(columns, random);
             let list = outputs.join(", ");
@@ -292,7 +298,7 @@ fn ask(JoinQuery { from, columns, numbers, all }: &JoinQuery, random: &mut Rando
         }
         _ => {
             let (limit, offset) = (*random.pick(&[0, 1, 10, 3000]), *random.pick(&[0, 0, 5]));
-            let all = format!("SELECT {} FROM {from}", some(columns, random).join(", "));
+            let all = format!("SELECT {distinct}{} FROM {from}", some(columns, random).join(", "));
             Asked::Some { sql: format!("{all} LIMIT {limit} OFFSET {offset}"), all, limit, offset }
         }
     }

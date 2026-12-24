@@ -32,8 +32,8 @@ pub use interpret::{Results, Rows};
 pub use joins::{Finished, JoinKey, JoinRule, JoinTable, Joins, Stage};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
-    PipelineColumn, Pipelines, Scan, Select, Step, Totals, Value,
+    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouped, Grouping, Input, KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable,
+    Packed, Pipeline, PipelineColumn, Pipelines, Scan, Select, Step, Totals, Value, Ways,
 };
 pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,

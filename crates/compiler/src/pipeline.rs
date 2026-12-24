@@ -17,6 +17,16 @@
 //!       └─────────────────────→ partitions ────────────┘
 //! ```
 //!
+//! Some queries group the groups again. For example, `COUNT(DISTINCT x)` first groups by the keys and `x`, and then only by
+//! the keys. So once a partition of the first grouping is merged, its groups go into the second one like rows of a table:
+//!
+//! ```text
+//!                                aggregate
+//! table of a partition ─────────────────────────────────→ a thread's table of the next grouping
+//!                      └────────────────────────────────→ its partitions
+//!                              partition_rows
+//! ```
+//!
 //! Plain queries only have the last one, straight from the batches of the table. If the result is sorted,
 //! that pipeline makes rows to sort instead, and another one turns them into rows of the result.
 //!
@@ -96,7 +106,24 @@ pub struct KeyRows {
 pub enum Kind {
     Rows(Box<Select>),
     Totals(Box<Totals>),
-    Groups(Box<Grouping>),
+    Groups(Box<Grouped>),
+}
+
+impl<P> Ways<P> {
+    /// Something for each of them.
+    pub fn each<'a, T>(&'a self, make: impl Fn(&'a P) -> T) -> Ways<T> {
+        Ways { aggregate: make(&self.aggregate), aggregate_new: make(&self.aggregate_new), partition_rows: make(&self.partition_rows) }
+    }
+
+    fn named(&self) -> [(&'static str, &P); 3] {
+        [("aggregate", &self.aggregate), ("aggregate, new", &self.aggregate_new), ("partition rows", &self.partition_rows)]
+    }
+}
+
+impl Next {
+    fn named(&self) -> Vec<(&'static str, &Pipeline)> {
+        if let Next::Rows(ways) = self { ways.named().to_vec() } else { vec![] }
+    }
 }
 
 impl Kind {
@@ -104,7 +131,19 @@ impl Kind {
         match self {
             Kind::Rows(select) => &select.output,
             Kind::Totals(totals) => &totals.output,
-            Kind::Groups(grouping) => &grouping.output,
+            Kind::Groups(grouped) => &grouped.output,
+        }
+    }
+
+    /// The pipelines that calculate something from complete groups.
+    pub fn over_groups(&self) -> Vec<&Pipeline> {
+        match self {
+            Kind::Rows(_) => vec![],
+            Kind::Totals(totals) => vec![&totals.rows],
+            Kind::Groups(grouped) => {
+                let next = grouped.stages.iter().flatten().flat_map(|grouping| &grouping.next);
+                next.flat_map(Next::named).map(|(_, pipeline)| pipeline).chain([&grouped.rows]).collect()
+            }
         }
     }
 }
@@ -148,21 +187,51 @@ pub struct Totals {
 
 /// A query with groups.
 #[derive(Debug)]
+pub struct Grouped {
+    /// From batches of the table to each grouping of the first stage.
+    pub scan: Vec<Ways<OverTable>>,
+    /// Each stage gets its rows from the one before. Its groupings all get the same rows, and those of a single stage can work
+    /// at the same time. The last one only has one.
+    pub stages: Vec<Vec<Grouping>>,
+    /// If set, any groups are right as long as there are this many, so the query doesn't need all of the table.
+    pub enough: Option<usize>,
+    /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
+    pub rows: Pipeline,
+    pub output: Output,
+}
+
+/// Puts together the parts of each group that all threads have.
+#[derive(Debug)]
 pub struct Grouping {
-    /// To a hash table.
-    pub aggregate: OverTable,
-    /// The same, but faster if many rows start a new group.
-    pub aggregate_new: OverTable,
-    /// Straight to partitions, as one group per row.
-    pub partition_rows: OverTable,
     /// From a hash table or a partition to other partitions.
     pub partition_groups: Pipeline,
     /// From hash tables and partitions to another hash table. Only takes the groups of a single
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
-    /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
-    pub rows: Pipeline,
-    pub output: Output,
+    /// From groups that are complete to each grouping of the next stage.
+    pub next: Vec<Next>,
+    /// Whether there's always a group, also without any rows, because there are no keys.
+    pub is_total: bool,
+}
+
+/// How complete groups are added to a grouping of the next stage.
+#[derive(Debug)]
+pub enum Next {
+    /// Each of them is a row.
+    Rows(Ways<Pipeline>),
+    /// There's only a single group, and all that it needs is how many they are. This is the field for that.
+    Count { field: usize },
+}
+
+/// How rows are added to a grouping.
+#[derive(Debug)]
+pub struct Ways<P> {
+    /// To a hash table.
+    pub aggregate: P,
+    /// The same, but faster if many rows start a new group.
+    pub aggregate_new: P,
+    /// Straight to partitions, as one group per row.
+    pub partition_rows: P,
 }
 
 /// What the result looks like.
@@ -299,6 +368,8 @@ pub struct Pipeline {
     pub columns: Vec<PipelineColumn>,
     /// How groups are stored. Empty if there are none.
     pub layout: Layout,
+    /// The same for those that it makes, if they are other ones than those in its input.
+    pub next: Option<Layout>,
     pub loops: Vec<Loop>,
 }
 
@@ -402,6 +473,9 @@ pub enum Input {
     /// Groups, one at a time: slots of a hash table, where empty ones are skipped, or groups in a
     /// partition, where there are none.
     Groups,
+    /// Slots of a hash table, of which a good part is empty. The others are found first, so that the CPU doesn't have to guess
+    /// which ones these are. Also counts them.
+    Slots,
     /// Rows that another pipeline made, one at a time. The layout says where their numbers are.
     Rows,
     /// The same, but the input has pairs of a number and a pointer to the row.
@@ -413,7 +487,11 @@ pub enum Input {
 impl Kind {
     /// See [`Scan::can_end_early`].
     pub fn can_end_early(&self) -> bool {
-        matches!(self, Kind::Rows(select) if select.output.order.is_none() && select.output.limit.is_some())
+        match self {
+            Kind::Rows(select) => select.output.order.is_none() && select.output.limit.is_some(),
+            Kind::Groups(grouped) => grouped.enough.is_some(),
+            Kind::Totals(_) => false,
+        }
     }
 
     /// See [`Scan::best_first`].
@@ -614,6 +692,11 @@ impl Packed {
 }
 
 impl Pipeline {
+    /// How the groups that it makes are stored.
+    pub fn made(&self) -> &Layout {
+        self.next.as_ref().unwrap_or(&self.layout)
+    }
+
     /// Whether it can end with an error, which depends on the data.
     pub fn can_fail(&self) -> bool {
         self.loops.iter().flat_map(|l| &l.steps).any(|step| step.can_fail())
@@ -740,11 +823,13 @@ impl fmt::Display for Pipelines {
                 let texts = t.texts.iter().map(|a| ("aggregate text", a));
                 (t.aggregates.iter().map(|a| ("aggregate", a)).chain(texts).collect(), vec![("rows", &t.rows)], &t.output)
             }
-            Kind::Groups(g) => (
-                vec![("aggregate", &g.aggregate), ("aggregate, new", &g.aggregate_new), ("partition rows", &g.partition_rows)],
-                vec![("partition groups", &g.partition_groups), ("merge", &g.merge), ("rows", &g.rows)],
-                &g.output,
-            ),
+            Kind::Groups(g) => {
+                let groupings = g.stages.iter().flatten().flat_map(|grouping| {
+                    let own = [("partition groups", &grouping.partition_groups), ("merge", &grouping.merge)];
+                    own.into_iter().chain(grouping.next.iter().flat_map(Next::named))
+                });
+                (g.scan.iter().flat_map(Ways::named).collect(), groupings.chain([("rows", &g.rows)]).collect(), &g.output)
+            }
         };
         self.scan.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;
         for (name, OverTable { all, left }) in over_table {
@@ -765,7 +850,7 @@ impl fmt::Display for Pipeline {
                 Input::Batch => writeln!(f, "loop over batch")?,
                 Input::Buffer { filtered: true } => writeln!(f, "loop over buffered rows")?,
                 Input::Buffer { filtered: false } => writeln!(f, "loop over rows")?,
-                Input::Groups => writeln!(f, "loop over groups")?,
+                Input::Groups | Input::Slots => writeln!(f, "loop over groups")?,
                 Input::Rows | Input::RowPointers => writeln!(f, "loop over sorted rows")?,
                 Input::NewTexts => writeln!(f, "loop over new texts")?,
             }

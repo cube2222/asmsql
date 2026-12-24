@@ -285,7 +285,8 @@ impl TextFunction {
             TextFunction::Like(pattern) => search::matches(f, text, pattern),
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
-            TextFunction::Hash | TextFunction::Regex(_) => unreachable!("it has a kernel of its own"),
+            TextFunction::Hash => hash::emit_text(f, first, rest),
+            TextFunction::Regex(_) => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Substring(_) => unreachable!("the result is a string"),
         }

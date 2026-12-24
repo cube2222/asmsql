@@ -168,6 +168,17 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0, partly by the agent that built it
 
 We tried DuckDB, DataFusion, Python, and Go through OctoSQL. The others are from their documentation: [RE2](https://github.com/google/re2/blob/main/doc/syntax.txt), [ClickHouse](https://clickhouse.com/docs/sql-reference/functions/string-search-functions), [Go](https://github.com/golang/go/blob/master/src/regexp/syntax/doc.go), [Rust](https://docs.rs/regex/latest/regex/), and [PostgreSQL](https://www.postgresql.org/docs/current/functions-matching.html).
 
+### `DISTINCT`
+
+Tried on 2026-12-24, while building [distinct counts](20261224-distinct-plan.md):
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| `SELECT DISTINCT a ... ORDER BY b` | Picks one of the possible rows | Error | Error |
+| `SELECT DISTINCT a + 1 ... ORDER BY a + 1` | Works | Error | Works |
+| `COUNT(DISTINCT x)` with only nulls | 0 | 0 | 0 |
+| `SELECT DISTINCT x` with several nulls | One null | One null | One null |
+
 ### Joins
 
 Tried on 2026-12-24, while building the base for [joins](20261224-joins-plan.md#the-base). Claude chose what we do:

@@ -867,7 +867,11 @@ impl Expressions<'_> {
             Type::Decimal { scale, .. } => Type::Decimal { digits: 38, scale },
             _ => Type::Int64,
         };
-        match self.random.below(10) {
+        match self.random.below(13) {
+            10 => Sql::of("count(DISTINCT {})", &[&value], Type::Int64),
+            11 if self.chance(30) => Sql { rounded: true, ..Sql::of("avg(DISTINCT {})", &[&number], Type::Float64) },
+            11 => Sql { huge: true, ..Sql::of("sum(DISTINCT {})", &[&number], sum_type(number.ty)) }.fits(number.scale()),
+            12 => Sql::of(self.pattern(&["min(DISTINCT {})", "max(DISTINCT {})"]), &[&value], value.ty).without_sign_of_zero(),
             2 if let Some(is_null) = value.is_null() => {
                 Sql { duckdb: format!("count(CASE WHEN {is_null} THEN NULL ELSE 1 END)"), can_fail: false, ..Sql::of("count({})", &[&value], Type::Int64) }
             }
@@ -891,7 +895,7 @@ impl Expressions<'_> {
 impl Expressions<'_> {
     /// The sum or average of floats.
     fn float_sum(&mut self) -> Sql {
-        let function = self.pattern(&["sum({})", "avg({})"]);
+        let function = self.pattern(&["sum({})", "avg({})", "sum(DISTINCT {})", "avg(DISTINCT {})"]);
         let few: Vec<Sql> = self.columns.iter().filter(|column| column.ours.contains("_few")).cloned().collect();
         if few.is_empty() {
             return Sql::new("count(*)", Type::Int64);
@@ -921,7 +925,9 @@ impl Expressions<'_> {
         }
         loop {
             let aggregate = self.aggregate();
-            if !aggregate.rounded {
+            // DuckDB calculates the values of these even if nothing uses the aggregate.
+            let always_fails = aggregate.ours.contains("DISTINCT") && !aggregate.fallible_parts.is_empty();
+            if !aggregate.rounded && !always_fails {
                 return aggregate;
             }
         }
@@ -955,6 +961,9 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     let columns = columns.iter().map(|c| Sql::column(&c.name, c.ty)).collect();
     let mut table = Expressions { random, columns, earlier: vec![] };
     let filter = table.filter();
+    if keys == 0 && table.chance(15) {
+        return distinct_rows(&mut table, filter.as_ref());
+    }
     let mut group = vec![];
     for _ in 0..keys {
         let key = if table.chance(50) { table.column(|_| true).unwrap() } else { table.any(2) };
@@ -982,14 +991,39 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     let having = having.filter(|having| filter.is_none() || !having.can_fail);
     let extra = if groups.chance(70) { groups.any(1) } else { groups.any_float(1) };
     outputs.push(extra);
+    let is_distinct = groups.chance(20) && outputs.iter().all(|output| !output.rounded);
+    let select = if is_distinct { "SELECT DISTINCT" } else { "SELECT" };
+    if is_distinct {
+        // Otherwise, DuckDB returns any of the zeros.
+        outputs = outputs.into_iter().map(Sql::without_sign_of_zero).collect();
+    }
     let text = |text: fn(&Sql) -> &str| {
         let list = |all: &[Sql]| all.iter().map(text).collect::<Vec<_>>().join(", ");
-        let mut sql = format!("SELECT {} FROM t", list(&outputs));
+        let mut sql = format!("{select} {} FROM t", list(&outputs));
         sql += &filter.as_ref().map_or(String::new(), |filter| format!(" WHERE {}", text(filter)));
         if !group.is_empty() {
             sql += &format!(" GROUP BY {}", list(&group));
         }
         sql + &having.as_ref().map_or(String::new(), |having| format!(" HAVING {}", text(having)))
+    };
+    Query { ours: text(|sql| &sql.ours), duckdb: text(|sql| &sql.duckdb) }
+}
+
+/// The distinct ones of all rows that pass the filter.
+fn distinct_rows(table: &mut Expressions, filter: Option<&Sql>) -> Query {
+    let mut outputs: Vec<Sql> = vec![];
+    for _ in 0..1 + table.random.below(3) {
+        let output = if table.chance(50) { table.column(|_| true).unwrap() } else { table.any(2) };
+        if !output.rounded {
+            outputs.push(output.without_sign_of_zero());
+        }
+    }
+    if outputs.is_empty() {
+        outputs.push(Sql::constant("5", Type::Int32));
+    }
+    let text = |text: fn(&Sql) -> &str| {
+        let filter = filter.map_or(String::new(), |filter| format!(" WHERE {}", text(filter)));
+        format!("SELECT DISTINCT {} FROM t{filter}", outputs.iter().map(text).collect::<Vec<_>>().join(", "))
     };
     Query { ours: text(|sql| &sql.ours), duckdb: text(|sql| &sql.duckdb) }
 }
@@ -1118,11 +1152,14 @@ fn compare_in_memory(rows: usize, count: usize, grouped: bool) {
         let keys = if grouped { 1 + random.below(3) } else { 0 };
         query(&mut random, &columns, keys)
     }).collect();
-    let mut engines = if grouped { grouping_engines() } else { vec![("default", engine())] };
+    let mut engines = grouping_engines();
     engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
     let directory = Directory::new(&format!("expressions-test-{rows}-{grouped}"));
-    let failed = compare(&queries, &create_table(&columns, &directory.0), &engines);
-    println!("{count} queries over {rows} rows, {failed} of them failed");
+    let setup = create_table(&columns, &directory.0);
+    // The engines only differ in how they group rows.
+    let (with_groups, others): (Vec<Query>, Vec<Query>) = queries.into_iter().partition(|query| grouped || query.ours.contains("DISTINCT"));
+    let failed = compare(&with_groups, &setup, &engines) + compare(&others, &setup, &engines[..1]);
+    println!("{count} queries over {rows} rows, {} of them with groups, {failed} of them failed", with_groups.len());
 }
 
 /// Rows or groups, sorted by up to three expressions, or limited, or both.

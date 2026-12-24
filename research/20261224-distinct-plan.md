@@ -2,7 +2,7 @@
 
 For a part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries). Kuba asked for this plan on 2026-12-24.
 
-**Status:** Kuba agreed to it on the same day, including the [choices](#choices) at the end. One agent builds it since then.
+**Status:** Kuba agreed to it on the same day, including the [choices](#choices) at the end, and it was built on the same evening. So all 43 ClickBench queries run.
 
 **What it's for:** 8 of ClickBench's 43 queries need `COUNT(DISTINCT x)`, and they are the last ones that don't run. TPC-H's Q16 needs it as well, next to other things.
 
@@ -45,6 +45,52 @@ SELECT region, count(user) FROM (SELECT region, user FROM t GROUP BY region, use
 **Several distinct counts** in one query, such as `COUNT(DISTINCT a), COUNT(DISTINCT b)`, get a first grouping each, which all read the same batches. They meet in the second one. The other aggregates only go through one of them.
 
 **Statistics:** if the footer or the bounds show that a value can't repeat within a group, nothing changes for now. That could be used later.
+
+## Results
+
+Measured by the agent that built it, on a busy Graviton5 with 4 cores, so these are rough. "CPU" compares the CPU time with the better of the two, which other programs disturb less.
+
+**ClickBench,** in ms:
+
+| | DuckDB | DataFusion | Ours | Speedup | CPU |
+|---|---|---|---|---|---|
+| Q5 | 46 | 57 | 21.9 | 2.1x | 2.4x |
+| Q6 | 86 | 78 | 35.0 | 2.2x | 2.1x |
+| Q9 | 57 | 78 | 29.9 | 1.9x | 2.6x |
+| Q10 | 91 | 101 | 36.9 | 2.5x | 2.6x |
+| Q11 | 23 | 25 | 8.6 | 2.7x | 2.5x |
+| Q12 | 25 | 26 | 8.9 | 2.8x | 2.6x |
+| Q14 | 112 | 113 | 40.3 | 2.8x | 2.9x |
+| Q23 | 279 | 350 | 111.5 | 2.5x | 3.0x |
+
+**Synthetic data,** with 20M rows, or 5M for text. All 22 queries are faster than in both, by 1.2 to 4.2x, and by 1.6 to 5.4x in CPU time:
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| All values, few different ones | 66 | 55 | 34.3 | 1.6x |
+| All values are different | 194 | 245 | 54.3 | 3.6x |
+| Few keys, many values | 216 | 361 | 92.5 | 2.3x |
+| Many keys, few values | 304 | 442 | 128 | 2.4x |
+| One key has most of the rows | 232 | 482 | 152 | 1.5x |
+| Two distinct counts | 478 | 719 | 164 | 2.9x |
+| `SELECT DISTINCT`, many rows | 173 | 260 | 57.6 | 3.0x |
+| Text, few keys | 77 | 98 | 62.0 | 1.2x |
+| Text, all pairs different | 295 | 278 | 116 | 2.4x |
+
+Source: `cargo bench -p cli -- "distinct, "`
+
+**What's different from the plan:**
+
+- **Without a key, there's sometimes still a second grouping:** if other aggregates are calculated as well, or if the value can be null. If all aggregates are about the same value, its nulls are filtered out before, so that this isn't needed.
+- **`SELECT DISTINCT ... LIMIT 10` stops reading** once it has enough groups, and so does `GROUP BY` without aggregates. It doesn't if a row could fail.
+- **Finding out which slots of a table are used,** without a branch for each, made all kinds of `GROUP BY` faster. With only different keys, it took 56 instead of 73 ms of CPU time.
+
+**What didn't help:**
+
+- The same for merging and partitioning, where there are no empty slots.
+- A separate grouping for the other aggregates. It saved 7 to 15% with few keys and many values, and cost up to 60% more otherwise.
+
+**What's left:** strings of a key are copied once for every pair, which is probably why text has the smallest lead.
 
 ## Another way that we don't plan
 

@@ -144,7 +144,10 @@ fn queries(columns: &[TestColumn], count: usize, random: &mut Random) -> Vec<Str
         }
         let text = &if random.below(2) == 0 { derived(columns, 2, random) } else { columns[random.below(9)].name.clone() };
         let other = condition(columns, random);
-        match random.below(8) {
+        match random.below(11) {
+            8 => format!("SELECT {text} AS x, count(DISTINCT {}), count(DISTINCT n), min({}) FROM t WHERE {filter} GROUP BY x", derived(columns, 2, random), derived(columns, 1, random)),
+            9 => format!("SELECT count(DISTINCT {text}), max({}), count(DISTINCT ({other})) FROM t WHERE {filter}", derived(columns, 1, random)),
+            10 => format!("SELECT DISTINCT {text}, {other} FROM t WHERE {filter}"),
             6 => format!("SELECT {text} AS x, count(*), min({}) FROM t WHERE {filter} GROUP BY x", derived(columns, 2, random)),
             7 => format!("SELECT max({text}), min({}), substring(max({text}), 2, 15) FROM t WHERE {filter}", derived(columns, 1, random)),
             0 => format!("SELECT n, {text}, length({text}), {other} FROM t WHERE {filter}"),
@@ -220,17 +223,21 @@ fn sorted_queries(columns: &[TestColumn], count: usize, random: &mut Random) -> 
         let grouped = random.below(3) == 0;
         let other = if grouped { "count(*)".into() } else { derived(columns, 2, random) };
         let group_by = if grouped { format!(" GROUP BY {}", keys.join(", ")) } else { String::new() };
-        let outputs = [other, "'a constant that is longer'".into(), keys[random.below(keys.len())].clone()].join(", ");
+        // Then the result has all of the keys, because it can't be sorted by anything else.
+        let distinct = random.below(3) == 0;
+        let select = if distinct { "SELECT DISTINCT" } else { "SELECT" };
+        let used = if distinct { keys.join(", ") } else { keys[random.below(keys.len())].clone() };
+        let outputs = [other, "'a constant that is longer'".into(), used].join(", ");
         let order: Vec<String> = keys.iter().map(|key| format!("{key}{}{}", random.pick(&["", " DESC"]), random.pick(&["", " NULLS FIRST"]))).collect();
         let (from, order) = (format!("FROM t WHERE {filter}{group_by}"), order.join(", "));
         let (limit, offset) = (*random.pick(&[None, Some(1), Some(10), Some(500)]), *random.pick(&[0, 0, 3]));
         let end = limit.map_or(String::new(), |limit| format!(" LIMIT {limit}")) + &format!(" OFFSET {offset}");
         RowQuery {
-            sql: format!("SELECT {outputs} {from} ORDER BY {order}{end}"),
-            all: format!("SELECT {outputs}, false, {} {from} ORDER BY {order}", keys.join(", ")),
-            outputs: 3,
+            sql: format!("{select} {outputs} {from} ORDER BY {order}{end}"),
+            all: format!("{select} {outputs}, false, {} {from} ORDER BY {order}", keys.join(", ")),
+            outputs: if distinct { 2 + keys.len() } else { 3 },
             sorts: true,
-            grouped,
+            grouped: grouped || distinct,
             offset,
             limit,
         }

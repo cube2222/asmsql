@@ -257,19 +257,21 @@ impl Engine {
         let hash_mask = self.options.groups.hash_mask;
         let rows = match Joins::new(&query.plan, hash_mask)? {
             Some(joins) => self.run_joins(&tables, &joins, cancel)?,
-            None => {
-                let pipelines = Pipelines::new(&query.plan, hash_mask)?;
-                // Finding and converting fields is so expensive that everything else hardly matters.
-                let is_expensive = matches!(*tables[0], Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
-                let filtering = if is_expensive { Filtering::First } else { self.options.filtering };
-                let input = WholeTable { engine: self, table: &tables[0], scan: &pipelines.scan };
-                self.run(&input, &pipelines, filtering, &QueryMemory::new(self.options.query_memory), cancel)?
-            }
+            None => self.run_table(&tables[0], &Pipelines::new(&query.plan, hash_mask)?, cancel)?,
         };
         let rows = rows.with_constants(query.plan.constant_texts());
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before) })
+    }
+
+    /// Runs a query over a single table.
+    fn run_table(&self, table: &Table, pipelines: &Pipelines, cancel: &Cancel) -> Result<Rows> {
+        // Finding and converting fields is so expensive that everything else hardly matters.
+        let is_expensive = matches!(table, Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
+        let filtering = if is_expensive { Filtering::First } else { self.options.filtering };
+        let input = WholeTable { engine: self, table, scan: &pipelines.scan };
+        self.run(&input, pipelines, filtering, &QueryMemory::new(self.options.query_memory), cancel)
     }
 
     /// Runs the pipelines of a query over all rows of the input.
@@ -292,9 +294,9 @@ impl Engine {
                 let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &kernels, memory, Batch::new(&filters, &scan.columns))))?;
                 totals::finish(totals, workers)
             }
-            Kind::Groups(grouping) => {
-                let filters = Filters::new(scan, [&grouping.aggregate, &grouping.partition_rows], filtering);
-                let shared = groups::Groups::new(grouping, &self.options, memory);
+            Kind::Groups(grouped) => {
+                let filters = Filters::new(scan, grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]), filtering);
+                let shared = groups::Groups::new(grouped, &self.options, memory, &stop);
                 let workers = input.read(&stop, || groups::Worker::new(&shared, Batch::new(&filters, &scan.columns)))?;
                 groups::finish(&shared, workers, cancel)
             }

@@ -38,9 +38,10 @@ This is about how many benchmark queries can run after each step, from a rough c
 |---|---|---|
 | After the third slice | 13 | 1 |
 | After strings and floats | 31 | 2 |
-| Today, after the [functions](research/20261224-functions-plan.md) | 35 | 2 |
-| After joins | 35 | 11 |
-| After distinct counts and subqueries | 43 | 22 |
+| After the [functions](research/20261224-functions-plan.md) | 35 | 2 |
+| Today, with [distinct counts](research/20261224-distinct-plan.md) and simple joins | 43 | 8 |
+| After the rest of [joins](research/20261224-joins-plan.md) | 43 | 11 |
+| After subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
 
@@ -126,7 +127,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **The functions are [done](research/20261224-functions-plan.md)** on 2026-12-24. Kuba agreed to build them before joins.
 
-- **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. There's a [detailed plan](research/20261224-distinct-plan.md), and Kuba agreed to it on 2026-12-24. **Running now:** one agent.
+- **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. **[Done](research/20261224-distinct-plan.md#results)** on 2026-12-24, together with `SELECT DISTINCT`, and `sum` and `avg` with `DISTINCT`.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
 - **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle the last kind is [still open](research/20261223-operators-architecture.md#subqueries-and-lateral-joins), and the paper on it needs to be read properly first.
 
@@ -208,7 +209,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
 | How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
-| Detailed plans for joins and for distinct counts | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
+| Detailed plans for joins, and for distinct counts with their results | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
@@ -250,7 +251,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
   src/build/steps.rs            the steps of a loop, from expressions
   src/build/states.rs           what is kept for each group, and how it's laid out in memory
-  src/build/totals.rs, groups.rs  pipelines for queries without and with groups
+  src/build/totals.rs, groups.rs  pipelines for queries without and with groups, also for groups of groups. `facts.rs` is what's known about the rows that are grouped
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
   src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys

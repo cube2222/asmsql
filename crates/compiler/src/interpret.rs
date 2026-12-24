@@ -44,11 +44,11 @@ impl Pipeline {
     pub fn interpret(&self, input: Rows, results: &mut Results) -> Result<()> {
         results.buffer.clear();
         for l in &self.loops {
-            let mut row = Row { layout: &self.layout, input, row: 0, hash: None, group: None };
+            let mut row = Row { layout: self.made(), input, row: 0, hash: None, group: None };
             let rows = match (l.input, input) {
                 (Input::Batch | Input::Buffer { filtered: false }, Rows::Batch(_, rows)) => rows,
                 (Input::Buffer { filtered: true }, _) => results.buffer.len(),
-                (Input::Groups | Input::Rows | Input::RowPointers, Rows::Groups(groups)) => groups.len(),
+                (Input::Groups | Input::Slots | Input::Rows | Input::RowPointers, Rows::Groups(groups)) => groups.len(),
                 // Here, texts can stay where they are.
                 (Input::NewTexts, _) => 0,
                 _ => unreachable!("pipelines get the input that they are made for"),
@@ -66,6 +66,7 @@ impl Pipeline {
 
 /// The current row of a loop.
 struct Row<'a> {
+    /// Of the groups that it makes.
     layout: &'a Layout,
     input: Rows<'a>,
     row: usize,

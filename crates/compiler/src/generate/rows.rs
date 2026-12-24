@@ -35,6 +35,8 @@ enum Position {
     Group(Var<P>),
     /// Where the pair with the pointer to the row is, and the row itself.
     Pointer { next: Var<P>, row: Var<P> },
+    /// Where the offset of the group is, and the group itself.
+    Slot { next: Var<P>, row: Var<P> },
 }
 
 struct Table {
@@ -72,7 +74,9 @@ struct Generator<'a> {
     f: &'a mut Builder,
     steps: &'a [Step],
     bounds: &'a [Bounds],
+    /// Of the groups that it reads, and of those that it makes.
     layout: &'a Layout,
+    made: &'a Layout,
     state: Var<P>,
     /// The ones that this loop reads, by number.
     columns: BTreeMap<usize, Column>,
@@ -141,7 +145,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         .then(|| (number(f, offset_of!(GroupState, partition)), number(f, offset_of!(GroupState, partition_shift))));
     let output = uses(|s| matches!(s, Step::Output { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
     let is_batch = matches!(body.input, Input::Buffer { .. });
-    let adds_texts = is_batch && !pipeline.layout.texts.is_empty() && uses(|s| matches!(s, Step::FindGroup { .. } | Step::Push { .. }));
+    let adds_texts = is_batch && !pipeline.made().texts.is_empty() && uses(|s| matches!(s, Step::FindGroup { .. } | Step::Push { .. }));
     let new_texts = adds_texts.then(|| NewTexts {
         end: pointer(f, offset_of!(GroupState, new_texts)),
         rooms: pointer(f, offset_of!(GroupState, text_rooms)),
@@ -163,6 +167,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let (done, next) = (f.label(), f.label());
     let left = match body.input {
         Input::Buffer { filtered: true } => f.ldr_x(state, offset_of!(GroupState, buffered)),
+        Input::Slots => find_groups(f, &pipeline.layout, parameters),
         _ => f.get(rows),
     };
     let left = f.variable(left);
@@ -187,6 +192,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             let first = f.get(input);
             Position::Pointer { next: f.variable(first), row: f.uninitialized() }
         }
+        Input::Slots => Position::Slot { next: pointer(f, offset_of!(GroupState, rows)), row: f.uninitialized() },
     };
     let start = f.place_here();
     match position {
@@ -206,10 +212,15 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             let pointer = f.ldr_p(next, 8);
             f.set(row, pointer);
         }
+        Position::Slot { next, row } => {
+            let offset = f.ldr_w(next, 0);
+            let pointer = f.add_p(input, offset);
+            f.set(row, pointer);
+        }
     }
 
     let values = HashMap::new();
-    let layout = &pipeline.layout;
+    let (layout, made) = (&pipeline.layout, pipeline.made());
     let search = None;
     let bounds = &body.bounds;
     let mut cells: HashMap<Value, Vec<usize>> = HashMap::new();
@@ -219,7 +230,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, buffer, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, buffer, bound, cells, values,
         vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -243,12 +254,40 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
         Position::Group(group) => advance(f, *group, layout.size),
         Position::Pointer { next, .. } => advance(f, *next, 16),
+        Position::Slot { next, .. } => advance(f, *next, 4),
     }
     f.branch_not_zero(left, start);
     f.jump(done);
     g.rest_of_search();
     g.f.place(done);
     g.finish();
+}
+
+/// Writes down the offsets of all slots that aren't empty, and returns how many there are.
+fn find_groups(f: &mut Builder, layout: &Layout, Parameters { input, rows, state }: Parameters) -> Val<X> {
+    let found = f.ldr_p(state, offset_of!(GroupState, rows));
+    let found = f.variable(found);
+    let zero = f.constant::<X>(0);
+    let [count, offset, left] = [zero, zero, f.get(rows)].map(|start| f.variable(start));
+    let done = f.label();
+    f.branch_zero(left, done);
+    let next = f.place_here();
+    let group = f.add_p(input, offset);
+    let group = f.variable(group);
+    let marker = load(f, group, layout.fields[layout.marker]);
+    f.str_w_at(offset.fixed(), found, count);
+    let is_taken = f.compare_x(marker, Cond::Ne, zero);
+    let more = f.add_x(count, is_taken);
+    f.set(count, more);
+    let size = f.constant::<X>(layout.size as u64);
+    let after = f.add_x(offset, size);
+    f.set(offset, after);
+    let fewer = f.sub_x_imm(left, 1);
+    f.set(left, fewer);
+    f.branch_not_zero(left, next);
+    f.place(done);
+    f.str_x(count, state, offset_of!(GroupState, buffered));
+    count.fixed()
 }
 
 fn load(f: &mut Builder, group: Var<P>, field: Field) -> Val<X> {
@@ -379,7 +418,7 @@ impl Generator<'_> {
                 (out, some(f.ldr_w_at(hashes, index)))
             }
             Step::Field { out, field } => {
-                let (Position::Group(group) | Position::Pointer { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
+                let (Position::Group(group) | Position::Pointer { row: group, .. } | Position::Slot { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
                 let field = self.layout.fields[*field];
                 if field.ty == FieldType::Int64 {
                     // The same as for columns.
@@ -482,13 +521,13 @@ impl Generator<'_> {
                 return self.find_group(get(hash).number, keys, *often_new, &self.steps[number + 1..]);
             }
             Step::Add { field, value } => {
-                let (group, field) = (self.table.as_ref().unwrap().group, self.layout.fields[*field]);
+                let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);
                 let before = load(f, group, field);
                 let after = f.add_x(before, get(value).number);
                 return store(f, group, field, after);
             }
             Step::AddFloat { field, value } => {
-                let (group, field) = (self.table.as_ref().unwrap().group, self.layout.fields[*field]);
+                let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);
                 let value: Val<D> = self.vector(*value).cast();
                 let (group, offset) = address(self.f, group, field.offset);
                 let before = self.f.ldr_d(group, offset);
@@ -496,7 +535,7 @@ impl Generator<'_> {
                 return self.f.str_d(after, group, offset);
             }
             Step::Raise { field, value } => {
-                let (group, field) = (self.table.as_ref().unwrap().group, self.layout.fields[*field]);
+                let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);
                 let (before, value) = (load(f, group, field), get(value).number);
                 let after = f.select_x(value, Cond::Above, before, value, before);
                 return store(f, group, field, after);
@@ -515,15 +554,15 @@ impl Generator<'_> {
                 let partition = f.lsr_x_by(get(hash).number, shift);
                 let partition = f.and_x(partition, mask);
                 let end = f.ldr_p_at(ends, partition);
-                for (value, field) in fields.iter().zip(&self.layout.fields) {
+                for (value, field) in fields.iter().zip(&self.made.fields) {
                     store(f, end, *field, get(value).number);
                 }
-                for (list, &at) in self.new_texts.iter().flat_map(|list| self.layout.texts.iter().map(move |at| (*list, at))) {
-                    let text = f.add_bytes(end, self.layout.fields[at].offset);
+                for (list, &at) in self.new_texts.iter().flat_map(|list| self.made.texts.iter().map(move |at| (*list, at))) {
+                    let text = f.add_bytes(end, self.made.fields[at].offset);
                     let has_address = texts::has_address(f, get(&fields[at]).number);
                     list.write_down(f, text, get(hash).number, has_address);
                 }
-                let end = f.add_bytes(end, self.layout.size);
+                let end = f.add_bytes(end, self.made.size);
                 return f.str_p_at(end, ends, partition);
             }
             Step::OfText { out, function, text, rest } => {
@@ -805,7 +844,7 @@ impl Generator<'_> {
         let &Table { slots, shift, mask, group, .. } = self.table.as_ref().unwrap();
         let slot = f.lsr_x_by(hash, shift);
         let slot = f.and_x(slot, mask);
-        let size = self.layout.size;
+        let size = self.made.size;
         let address = if size.is_power_of_two() && size <= 16 {
             f.add_p_scaled(slots, slot, size.ilog2() as usize)
         } else {
@@ -817,14 +856,14 @@ impl Generator<'_> {
         self.keep_values(later);
 
         let f = &mut *self.f;
-        let layout = self.layout;
+        let layout = self.made;
         // The second numbers of texts are compared after everything else.
         let rests: Vec<usize> = layout.texts.iter().map(|at| at + 1).filter(|at| *at < layout.keys).collect();
         let is_rest = |at: &usize| rests.contains(at);
         let compare = f.place_here();
         let collision = f.label();
-        let fields = &self.layout.fields;
-        let marker = load(f, group, fields[self.layout.marker]);
+        let fields = &self.made.fields;
+        let marker = load(f, group, fields[self.made.marker]);
         if !often_new {
             let (empty, found) = (f.label(), f.label());
             f.branch_zero(marker, empty);
@@ -886,7 +925,7 @@ impl Generator<'_> {
         let [first, rest, room] = value.map(|value| self.f.variable(value));
         self.keep_values(later);
         let (f, group) = (&mut *self.f, self.table.as_ref().unwrap().group);
-        let fields: [Field; 3] = self.layout.fields[field..][..3].try_into().unwrap();
+        let fields: [Field; 3] = self.made.fields[field..][..3].try_into().unwrap();
         let (better, done) = (f.label(), f.label());
         f.branch_zero(room, done);
         let before = fields.map(|field| {
@@ -921,14 +960,14 @@ impl Generator<'_> {
     fn store_key(&mut self, keys: &[Var<X>], is_new: Val<X>) {
         let f = &mut *self.f;
         let &Table { used, group, .. } = self.table.as_ref().unwrap();
-        for (key, field) in keys.iter().zip(&self.layout.fields) {
+        for (key, field) in keys.iter().zip(&self.made.fields) {
             store(f, group, *field, key.fixed());
         }
         let more = f.add_x(used, is_new);
         f.set(used, more);
         let Some(list) = self.new_texts else { return };
-        for &at in self.layout.texts.iter().filter(|at| **at < self.layout.keys) {
-            let text = f.add_bytes(group, self.layout.fields[at].offset);
+        for &at in self.made.texts.iter().filter(|at| **at < self.made.keys) {
+            let text = f.add_bytes(group, self.made.fields[at].offset);
             let has_address = texts::has_address(f, keys[at].fixed());
             let is_needed = f.and_x(is_new, has_address);
             // With text in the key, its hash comes first.
@@ -941,7 +980,7 @@ impl Generator<'_> {
         let f = &mut *self.f;
         let &Table { slots, end, group, .. } = self.table.as_ref().unwrap();
         f.place(collision);
-        let next = f.add_bytes(group, self.layout.size);
+        let next = f.add_bytes(group, self.made.size);
         let next = f.select_same_p(next, end, slots, next);
         f.set(group, next);
         f.jump(compare);

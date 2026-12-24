@@ -194,6 +194,22 @@ fn write_date(f: &mut fmt::Formatter, days: i64) -> fmt::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Engine, MemoryColumn, MemoryTable, Options};
+
+    /// Queries need the strings of all groups for a while, but they can be far more than those of the result.
+    #[test]
+    fn other_strings_do_not_stay() {
+        let text = |i: usize| Some(format!("a string with more than 12 bytes: {i}"));
+        let mut engine = Engine::new(Options::default());
+        let columns = [("k", 10), ("s", 50_000)].map(|(name, different)| (name.into(), MemoryColumn::text(&(0..50_000).map(|i| text(i % different)).collect::<Vec<_>>())));
+        engine.add("t", MemoryTable::new(columns.into()));
+        for sql in ["SELECT k, count(DISTINCT s) FROM t GROUP BY k", "SELECT s FROM t GROUP BY s ORDER BY s LIMIT 10", "SELECT DISTINCT k FROM t"] {
+            let rows = engine.query(sql).unwrap().rows;
+            assert_eq!(rows.len(), 10);
+            let bytes: usize = rows._texts.iter().map(|chunk| chunk.capacity()).sum();
+            assert!(bytes < 200_000, "{sql}: {bytes} bytes for 10 strings");
+        }
+    }
 
     #[test]
     fn values_are_printed_like_in_duckdb() {

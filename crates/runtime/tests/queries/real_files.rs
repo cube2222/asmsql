@@ -136,8 +136,7 @@ fn parts_of_tpch_queries() {
     }
 }
 
-/// The queries of ClickBench that need nothing but what we support. Those with a limit don't say which of the rows with
-/// the same count they want.
+/// The queries of ClickBench. Those with a limit don't say which of the rows with the same count they want.
 #[test]
 fn clickbench_queries() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap();
@@ -148,6 +147,8 @@ fn clickbench_queries() {
         "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0".into(),
         "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits".into(),
         "SELECT AVG(UserID) FROM hits".into(),
+        "SELECT COUNT(DISTINCT UserID) FROM hits".into(),
+        "SELECT COUNT(DISTINCT SearchPhrase) FROM hits".into(),
         "SELECT MIN(CAST(EventDate AS DATE)), MAX(CAST(EventDate AS DATE)) FROM hits".into(),
         "SELECT UserID FROM hits WHERE UserID = 435090932899640449".into(),
         format!("SELECT {} FROM hits", widths.join(", ")),
@@ -155,6 +156,7 @@ fn clickbench_queries() {
     let host = "regexp_replace(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')";
     let source = "CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END";
     let minute = "date_trunc('minute', epoch_ms(EventTime * 1000))";
+    let users = "COUNT(DISTINCT UserID) DESC";
     let sorted_by = |outputs: usize, columns: &str, rest: String, key: &str, limit: Option<usize>, offset: usize| {
         let end = limit.map_or(String::new(), |limit| format!(" LIMIT {limit} OFFSET {offset}"));
         let keys = key.trim_end_matches(" DESC");
@@ -190,6 +192,12 @@ fn clickbench_queries() {
         sorted(6, &format!("TraficSourceID, SearchEngineID, AdvEngineID, {source} AS Src, URL AS Dst, COUNT(*) AS PageViews"), format!("WHERE CounterID = 62 AND {days} GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, {source}, URL"), Some(10), 1000),
         sorted_by(2, &format!("{minute} AS M, COUNT(*) AS PageViews"), format!("WHERE CounterID = 62 AND {} AND DontCountHits = 0 GROUP BY {minute}", days.replace("07-01", "07-14").replace("07-31", "07-15")), minute, Some(10), 1000),
         sorted_by(4, &format!("{host} AS k, AVG(strlen(Referer)) AS l, COUNT(*) AS c, MIN(Referer)"), format!("WHERE Referer <> '' GROUP BY {host} HAVING COUNT(*) > 1000"), "AVG(strlen(Referer)) DESC", Some(25), 0),
+        sorted_by(2, "RegionID, COUNT(DISTINCT UserID) AS u", "GROUP BY RegionID".into(), users, Some(10), 0),
+        sorted(5, "RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID)", "GROUP BY RegionID".into(), Some(10), 0),
+        sorted_by(2, "MobilePhoneModel, COUNT(DISTINCT UserID) AS u", "WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel".into(), users, Some(10), 0),
+        sorted_by(3, "MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u", "WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel".into(), users, Some(10), 0),
+        sorted_by(2, "SearchPhrase, COUNT(DISTINCT UserID) AS u", "WHERE SearchPhrase <> '' GROUP BY SearchPhrase".into(), users, Some(10), 0),
+        sorted(5, "SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID)", "WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase".into(), Some(10), 0),
         // Not from there, but all of the strings have to be sorted.
         sorted_by(2, "URL, UserID", "WHERE RegionID = 229".into(), "URL", None, 0),
         sorted_by(2, "Title, COUNT(*)", "GROUP BY Title".into(), "Title DESC", Some(5000), 100),

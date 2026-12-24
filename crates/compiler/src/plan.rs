@@ -206,9 +206,16 @@ impl Plan {
 
     /// The strings in the query that can be part of its result.
     pub fn constant_texts(&self) -> Vec<ConstantText> {
-        let Plan::Project { columns, .. } = self else { return vec![] };
-        let texts = columns.iter().flat_map(|column| column.find(|expr| matches!(expr.kind, ExprKind::Text(_))));
-        texts.filter_map(|text| if let ExprKind::Text(text) = &text.kind { Some(text.clone()) } else { None }).collect()
+        let (input, exprs) = match self {
+            Plan::Project { input, columns } => (input, &columns[..]),
+            // Keys that are the same in all groups aren't copied.
+            Plan::Aggregate { input, keys, .. } => (input, &keys[..]),
+            Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => (input, &[][..]),
+            Plan::Scan { .. } | Plan::Join { .. } => return vec![],
+        };
+        let texts = exprs.iter().flat_map(|expr| expr.find(|part| matches!(part.kind, ExprKind::Text(_))));
+        let texts = texts.filter_map(|text| if let ExprKind::Text(text) = &text.kind { Some(text.clone()) } else { None });
+        texts.chain(input.constant_texts()).collect()
     }
 }
 
@@ -588,7 +595,7 @@ impl Expr {
     }
 
     /// The outermost parts of this kind, each of them once.
-    fn find(&self, is_wanted: fn(&Expr) -> bool) -> Vec<&Expr> {
+    pub fn find(&self, is_wanted: fn(&Expr) -> bool) -> Vec<&Expr> {
         if is_wanted(self) {
             return vec![self];
         }
@@ -631,6 +638,19 @@ impl Expr {
     /// The condition that it isn't null.
     pub fn is_present(self) -> Expr {
         self.is_null().negated()
+    }
+
+    /// The same expression with other ones as the columns of its input. `None` if it needs anything else.
+    pub fn in_terms_of(&self, others: &[Expr]) -> Option<Expr> {
+        if let Some(number) = others.iter().position(|other| other == self) {
+            return Some(Expr::column(number, self.ty));
+        }
+        if let ExprKind::Column(_) = self.kind {
+            return None;
+        }
+        let parts: Option<Vec<Expr>> = self.parts().into_iter().map(|part| part.in_terms_of(others)).collect();
+        let mut parts = parts?.into_iter();
+        Some(self.map_parts(|_| parts.next().unwrap()))
     }
 
     /// Splits it at every `AND` that isn't inside of something else.
@@ -966,16 +986,28 @@ pub enum Aggregate {
     Average(Expr),
     Min(Expr),
     Max(Expr),
+    /// A count, a sum or an average where each value only counts once.
+    Distinct(Box<Aggregate>),
 }
 
 impl Aggregate {
     pub fn ty(&self) -> Type {
         match self {
+            Aggregate::Distinct(of) => of.ty(),
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) => value.ty,
+        }
+    }
+
+    /// The value of which each one only counts once.
+    pub fn distinct_value(&self) -> Option<&Expr> {
+        let Aggregate::Distinct(of) = self else { return None };
+        match &**of {
+            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) => Some(value),
+            _ => unreachable!("it makes no difference for the others"),
         }
     }
 }

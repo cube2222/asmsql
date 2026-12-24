@@ -1,5 +1,6 @@
 //! Makes pipelines from a plan.
 
+mod facts;
 mod filter;
 mod groups;
 mod joins;
@@ -11,6 +12,7 @@ mod steps;
 mod totals;
 
 use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Type, Value};
+use facts::Facts;
 pub use joins::{ColumnSource, LastStage, StoredStage};
 pub use output::MOST_WORDS_TO_MOVE;
 use std::collections::BTreeSet;
@@ -38,31 +40,28 @@ impl Pipelines {
             return Err(Error::Unsupported(format!("sorting by more than {MOST_SORT_KEYS} keys")));
         }
         let ending = Ending { sort, offset, limit, outputs };
-        // Of the groups, if there are any, or else of the table.
-        let (last_filter, input) = below_filter(input);
-        let (query, filter, input) = match input {
-            Plan::Aggregate { input, keys, aggregates } => {
-                let (filter, input) = below_filter(input);
-                (Some(Query { keys, aggregates, having: last_filter }), filter, input)
-            }
-            input => (None, last_filter, input),
-        };
+        // Below that, there are groupings, each with a filter for its groups, and the filter of the table.
+        let (mut last_filter, mut input) = below_filter(input);
+        let mut queries = vec![];
+        while let Plan::Aggregate { input: rows, keys, aggregates } = input {
+            queries.push(Query { keys: keys.clone(), aggregates: aggregates.clone(), having: last_filter.cloned() });
+            (last_filter, input) = below_filter(rows);
+        }
+        queries.reverse();
         let Plan::Scan { schema } = input else { unreachable!("the front end starts with a table") };
 
-        let mut table = Table::new(schema, filter);
-        let kind = match query {
-            None => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
-            Some(query) if query.keys.is_empty() => Kind::Totals(Box::new(totals::build(&query, &ending, &mut table))),
-            Some(query) => Kind::Groups(Box::new(groups::build(&query, &ending, &mut table, hash_mask)?)),
+        // If only the different values of the whole table matter, rows without one don't.
+        let present = queries.first().and_then(Query::only_value).map(|value| value.clone().is_null().negated());
+        let filter = last_filter.cloned().into_iter().chain(present).reduce(Expr::and);
+        let mut table = Table::new(schema, filter.as_ref());
+        let kind = match &queries[..] {
+            [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
+            [query] if query.keys.is_empty() && !query.has_distinct() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
+            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask)?)),
         };
         // Their kernels need memory whose size depends on the strings, and that's only there while reading a column.
-        let over_groups = match &kind {
-            Kind::Rows(_) => None,
-            Kind::Totals(totals) => Some(&totals.rows),
-            Kind::Groups(grouping) => Some(&grouping.rows),
-        };
         let has_kernel = |step: &Step| matches!(step, Step::OfText { function, .. } if function.needs_work());
-        if over_groups.is_some_and(|rows| rows.loops.iter().flat_map(|l| &l.steps).any(has_kernel)) {
+        if kind.over_groups().iter().flat_map(|pipeline| &pipeline.loops).flat_map(|l| &l.steps).any(has_kernel) {
             return Err(Error::Unsupported("regular expressions that are calculated from the keys or aggregates of a group".into()));
         }
         let output = kind.output();
@@ -84,13 +83,13 @@ fn below_filter(plan: &Plan) -> (Option<&Expr>, &Plan) {
     }
 }
 
-/// The part of a query that's about groups. Without keys, all rows are one group.
-struct Query<'a> {
-    /// Of the table, like the inputs of the aggregates.
-    keys: &'a [Expr],
-    aggregates: &'a [Aggregate],
+/// A part of a query that's about groups. Without keys, all rows are one group.
+struct Query {
+    /// Of the table or the groups before, like the inputs of the aggregates.
+    keys: Vec<Expr>,
+    aggregates: Vec<Aggregate>,
     /// Of the keys and aggregates, which are numbered in this order.
-    having: Option<&'a Expr>,
+    having: Option<Expr>,
 }
 
 /// What happens to the rows or groups that pass all filters.
@@ -111,10 +110,21 @@ fn numbers(value: Expr) -> Vec<Expr> {
     if value.ty == Type::Text { vec![value.clone(), value.rest()] } else { vec![value] }
 }
 
-impl Query<'_> {
+impl Query {
     /// Whether a group can have no values at all.
-    fn can_be_empty(&self, expr: &Expr, table: &Table) -> bool {
-        self.keys.is_empty() || table.bounds(expr).nullable
+    fn can_be_empty(&self, expr: &Expr, facts: &Facts) -> bool {
+        self.keys.is_empty() || facts.bounds(expr).nullable
+    }
+
+    fn has_distinct(&self) -> bool {
+        self.aggregates.iter().any(|aggregate| aggregate.distinct_value().is_some())
+    }
+
+    /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys.
+    fn only_value(&self) -> Option<&Expr> {
+        let value = self.aggregates.first()?.distinct_value()?;
+        let is_only = self.keys.is_empty() && self.aggregates.iter().all(|aggregate| aggregate.distinct_value() == Some(value));
+        is_only.then_some(value)
     }
 }
 
@@ -197,7 +207,7 @@ impl Table<'_> {
         let mut pipeline = |after_filters| {
             self.after_filters = after_filters;
             let loops = loops(self);
-            Pipeline { columns: self.columns.clone(), layout: layout.clone(), loops }
+            Pipeline { columns: self.columns.clone(), layout: layout.clone(), loops, ..Pipeline::default() }
         };
         let (left, all) = (pipeline(true), pipeline(false));
         OverTable { all, left }
@@ -270,12 +280,7 @@ impl Table<'_> {
         expr.simplified(&known).bounds(&known)
     }
 
-    fn can_fail(&self, expr: &Expr) -> bool {
-        expr.can_fail(&|number| self.bounds[number])
-    }
-
-    /// How values are stored for each group.
-    fn stored(&self, expr: &Expr) -> ColumnType {
-        if self.bounds(expr).is_narrow() { ColumnType::Int32 } else { ColumnType::Int64 }
+    fn facts(&self) -> Facts {
+        Facts { bounds: self.bounds.clone(), most_rows: self.schema.most_rows, estimated_rows: self.schema.estimated_rows }
     }
 }

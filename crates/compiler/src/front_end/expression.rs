@@ -555,14 +555,14 @@ fn is_aggregate(function: &ast::Function) -> bool {
 fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope) -> Result<Aggregate> {
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
-    let name = function.name.to_string();
-    // This also rules out `DISTINCT`, `FILTER`, `OVER` and so on.
-    if expr.to_string() != format!("{name}({argument})") {
+    let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
+    // This also rules out `FILTER`, `OVER` and so on.
+    if expr.to_string() != format!("{name}({}{argument})", if is_distinct { "DISTINCT " } else { "" }) {
         return unsupported(expr);
     }
     let name = name.to_lowercase();
     let value = match argument {
-        FunctionArgExpr::Wildcard if name == "count" => return Ok(Aggregate::CountRows),
+        FunctionArgExpr::Wildcard if name == "count" && !is_distinct => return Ok(Aggregate::CountRows),
         FunctionArgExpr::Expr(value) => expression(value, table),
         _ => return unsupported(expr),
     };
@@ -573,12 +573,14 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
             types::cast(value, Type::Float64).map(aggregate)
         } else if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
     };
-    match &name[..] {
-        "count" => Ok(Aggregate::Count(value?)),
-        "sum" => of_numbers(Aggregate::Sum, value?, &[Type::Boolean]),
-        "avg" => of_numbers(Aggregate::Average, value?, &[]),
-        "min" => Ok(Aggregate::Min(value?)),
-        "max" => Ok(Aggregate::Max(value?)),
-        _ => unsupported(expr),
-    }
+    let aggregate = match &name[..] {
+        "count" => Aggregate::Count(value?),
+        "sum" => of_numbers(Aggregate::Sum, value?, &[Type::Boolean])?,
+        "avg" => of_numbers(Aggregate::Average, value?, &[])?,
+        // Which values come more than once doesn't matter for these.
+        "min" => return Ok(Aggregate::Min(value?)),
+        "max" => return Ok(Aggregate::Max(value?)),
+        _ => return unsupported(expr),
+    };
+    Ok(if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate })
 }

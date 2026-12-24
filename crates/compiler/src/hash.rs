@@ -6,7 +6,7 @@
 //!
 //! Texts have another one, whose results then go into this one like any other number.
 
-use crate::{SHORT_TEXT, Text, generate::first_bytes};
+use crate::{SHORT_TEXT, Text, generate::first_bytes, text::{address, length}};
 use backend::{B16, Builder, Cond, D2, Function, P, Q, Val, Var, X, aes_round};
 use std::array::from_fn;
 
@@ -69,9 +69,8 @@ pub fn of_text(text: &[u8]) -> i32 {
 pub fn of_texts() -> Function {
     let mut f = Builder::new();
     let (input, left, out) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
-    let (long, last, finish, done) = (f.label(), f.label(), f.label(), f.label());
-    let state: Var<B16> = f.uninitialized();
-    let keys = KEYS.map(|key| f.constant::<D2>(key).cast::<B16>());
+    let (long, finish, done) = (f.label(), f.label(), f.label());
+    let hash = TextHash::new(&mut f);
     f.branch_zero(left, done);
 
     let next = f.place_here();
@@ -80,14 +79,11 @@ pub fn of_texts() -> Function {
     let len = f.ldr_w(input, 0);
     let len = f.variable(len);
     f.branch_x_imm(len, Cond::Above, SHORT_TEXT, long);
-    let mixed = f.aes_16b(text, keys[0]);
-    f.set(state, mixed);
+    hash.start_short(&mut f, text.fixed());
 
     f.place(finish);
-    let mixed = f.aes_16b(state, keys[1]);
-    let mixed = f.aes_16b(mixed, keys[2]);
-    let hash = f.fmov_x_d(mixed.cast());
-    f.str_w(hash, out, 0);
+    let result = hash.finish(&mut f);
+    f.str_w(result, out, 0);
     for (pointer, by) in [(input, size_of::<Text>()), (out, 4)] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
@@ -101,40 +97,95 @@ pub fn of_texts() -> Function {
     let at = f.ldr_p(input, 8);
     let at = f.variable(at);
     let first = f.dup_lane_2d(text.fixed().cast(), 0);
-    f.set(state, first.cast());
-    let mix = |f: &mut Builder, mask: Option<[Val<Q>; REGISTERS]>| {
-        let [(a, b), (c, d)] = [0, 32].map(|offset| f.ldp_q(at, offset));
-        let mut registers = [a, b, c, d];
-        if let Some(mask) = mask {
-            registers = from_fn(|i| f.and::<Q>(registers[i], mask[i]));
-        }
-        let [a, b, c, d]: [Val<B16>; REGISTERS] = from_fn(|i| {
-            let mixed = f.aes_16b(registers[i].cast::<B16>(), keys[i]);
-            f.aes_16b(mixed, keys[0])
-        });
-        let halves: [Val<B16>; 2] = [f.eor(a, b), f.eor(c, d)];
-        let mixed: Val<B16> = f.eor(halves[0], halves[1]);
-        let mixed = f.aes_16b(state, mixed);
-        f.set(state, mixed);
-    };
-    f.branch_x_imm(len, Cond::BelowEq, BLOCK, last);
-    let again = f.place_here();
-    mix(&mut f, None);
-    let after = f.add_p_imm(at, BLOCK);
-    f.set(at, after);
-    let fewer = f.sub_x_imm(len, BLOCK);
-    f.set(len, fewer);
-    f.branch_x_imm(len, Cond::Above, BLOCK, again);
-
-    f.place(last);
-    let mask = first_bytes(&mut f, len);
-    mix(&mut f, Some(mask));
+    hash.start_long(&mut f, first, at, len);
     f.jump(finish);
 
     f.place(done);
     let ok = f.mov_x_imm(0);
     f.ret(ok);
     f.finish()
+}
+
+/// Emits the hash of a single text, given its two numbers.
+pub fn emit_text(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
+    let hash = TextHash::new(f);
+    let (long, finish) = (f.label(), f.label());
+    let len = length(f, first);
+    let len = f.variable(len);
+    f.branch_x_imm(len, Cond::Above, SHORT_TEXT, long);
+    let low = f.fmov_d_x(first);
+    let text = f.ins_high(low.cast::<D2>(), rest);
+    hash.start_short(f, text.cast());
+    f.jump(finish);
+
+    f.place(long);
+    let at = address(f, rest);
+    let at = f.variable(at);
+    let first = f.dup_2d(first);
+    hash.start_long(f, first, at, len);
+
+    f.place(finish);
+    hash.finish(f)
+}
+
+/// The hash of a text in generated code. It's either a short one, or one with an address.
+struct TextHash {
+    keys: [Val<B16>; REGISTERS],
+    state: Var<B16>,
+}
+
+impl TextHash {
+    fn new(f: &mut Builder) -> Self {
+        TextHash { keys: KEYS.map(|key| f.constant::<D2>(key).cast::<B16>()), state: f.uninitialized() }
+    }
+
+    /// Takes both of its numbers.
+    fn start_short(&self, f: &mut Builder, text: Val<B16>) {
+        let mixed = f.aes_16b(text, self.keys[0]);
+        f.set(self.state, mixed);
+    }
+
+    /// Takes the first of its numbers, twice. Changes the variables with the address and the length.
+    fn start_long(&self, f: &mut Builder, first: Val<D2>, at: Var<P>, len: Var<X>) {
+        let last = f.label();
+        f.set(self.state, first.cast());
+        f.branch_x_imm(len, Cond::BelowEq, BLOCK, last);
+        let again = f.place_here();
+        self.mix(f, at, None);
+        let after = f.add_p_imm(at, BLOCK);
+        f.set(at, after);
+        let fewer = f.sub_x_imm(len, BLOCK);
+        f.set(len, fewer);
+        f.branch_x_imm(len, Cond::Above, BLOCK, again);
+
+        f.place(last);
+        let mask = first_bytes(f, len);
+        self.mix(f, at, Some(mask));
+    }
+
+    /// Adds a block of the text, or only some of its bytes.
+    fn mix(&self, f: &mut Builder, at: Var<P>, mask: Option<[Val<Q>; REGISTERS]>) {
+        let [(a, b), (c, d)] = [0, 32].map(|offset| f.ldp_q(at, offset));
+        let mut registers = [a, b, c, d];
+        if let Some(mask) = mask {
+            registers = from_fn(|i| f.and::<Q>(registers[i], mask[i]));
+        }
+        let [a, b, c, d]: [Val<B16>; REGISTERS] = from_fn(|i| {
+            let mixed = f.aes_16b(registers[i].cast::<B16>(), self.keys[i]);
+            f.aes_16b(mixed, self.keys[0])
+        });
+        let halves: [Val<B16>; 2] = [f.eor(a, b), f.eor(c, d)];
+        let mixed: Val<B16> = f.eor(halves[0], halves[1]);
+        let mixed = f.aes_16b(self.state, mixed);
+        f.set(self.state, mixed);
+    }
+
+    /// The hash, with its sign.
+    fn finish(&self, f: &mut Builder) -> Val<X> {
+        let mixed = f.aes_16b(self.state, self.keys[1]);
+        let mixed = f.aes_16b(mixed, self.keys[2]);
+        f.smov_x_s(mixed.cast())
+    }
 }
 
 #[cfg(test)]

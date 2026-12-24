@@ -329,6 +329,7 @@ fn queries() -> Vec<Query> {
         queries.push(query(format!("clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet"))));
     }
     grouping_queries(&mut queries);
+    distinct_queries(&mut queries);
     sorting_queries(&mut queries);
     expression_queries(&mut queries);
     float_queries(&mut queries);
@@ -588,7 +589,7 @@ fn expression_queries(queries: &mut Vec<Query>) {
     }
 }
 
-/// All queries of ClickBench that work, with their numbers from there. Dates stay the numbers that are in the files.
+/// The queries of ClickBench, with their numbers from there. Dates stay the numbers that are in the files.
 fn clickbench_queries(queries: &mut Vec<Query>) {
     let widths: Vec<String> = (0..90).map(|i| format!("sum(\"ResolutionWidth\" + {i})")).collect();
     let mut all = vec![
@@ -596,9 +597,16 @@ fn clickbench_queries(queries: &mut Vec<Query>) {
         (2, "SELECT count(*) FROM {} WHERE \"AdvEngineID\" <> 0"),
         (3, "SELECT sum(\"AdvEngineID\"), count(*), avg(\"ResolutionWidth\") FROM {}"),
         (4, "SELECT avg(\"UserID\") FROM {}"),
+        (5, "SELECT count(DISTINCT \"UserID\") FROM {}"),
+        (6, "SELECT count(DISTINCT \"SearchPhrase\") FROM {}"),
         (7, "SELECT min(\"EventDate\"), max(\"EventDate\") FROM {}"),
         (8, "SELECT \"AdvEngineID\", count(*) FROM {} WHERE \"AdvEngineID\" <> 0 GROUP BY \"AdvEngineID\" ORDER BY count(*) DESC"),
+        (9, "SELECT \"RegionID\", count(DISTINCT \"UserID\") AS u FROM {} GROUP BY \"RegionID\" ORDER BY u DESC LIMIT 10"),
+        (10, "SELECT \"RegionID\", sum(\"AdvEngineID\"), count(*) AS c, avg(\"ResolutionWidth\"), count(DISTINCT \"UserID\") FROM {} GROUP BY \"RegionID\" ORDER BY c DESC LIMIT 10"),
+        (11, "SELECT \"MobilePhoneModel\", count(DISTINCT \"UserID\") AS u FROM {} WHERE \"MobilePhoneModel\" <> '' GROUP BY \"MobilePhoneModel\" ORDER BY u DESC LIMIT 10"),
+        (12, "SELECT \"MobilePhone\", \"MobilePhoneModel\", count(DISTINCT \"UserID\") AS u FROM {} WHERE \"MobilePhoneModel\" <> '' GROUP BY \"MobilePhone\", \"MobilePhoneModel\" ORDER BY u DESC LIMIT 10"),
         (13, "SELECT \"SearchPhrase\", count(*) FROM {} WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
+        (14, "SELECT \"SearchPhrase\", count(DISTINCT \"UserID\") AS u FROM {} WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY u DESC LIMIT 10"),
         (15, "SELECT \"SearchEngineID\", \"SearchPhrase\", count(*) FROM {} WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchEngineID\", \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
         (16, "SELECT \"UserID\", count(*) FROM {} GROUP BY \"UserID\" ORDER BY count(*) DESC LIMIT 10"),
         (17, "SELECT \"UserID\", \"SearchPhrase\", count(*) FROM {} GROUP BY \"UserID\", \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
@@ -607,6 +615,7 @@ fn clickbench_queries(queries: &mut Vec<Query>) {
         (20, "SELECT \"UserID\" FROM {} WHERE \"UserID\" = 435090932899640449"),
         (21, "SELECT count(*) FROM {} WHERE \"URL\" LIKE '%google%'"),
         (22, "SELECT \"SearchPhrase\", min(\"URL\"), count(*) FROM {} WHERE \"URL\" LIKE '%google%' AND \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
+        (23, "SELECT \"SearchPhrase\", min(\"URL\"), min(\"Title\"), count(*) AS c, count(DISTINCT \"UserID\") FROM {} WHERE \"Title\" LIKE '%Google%' AND \"URL\" NOT LIKE '%.google.%' AND \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY c DESC LIMIT 10"),
         (24, "SELECT * FROM {} WHERE \"URL\" LIKE '%google%' ORDER BY \"EventTime\" LIMIT 10"),
         (25, "SELECT \"SearchPhrase\" FROM {} WHERE \"SearchPhrase\" <> '' ORDER BY \"EventTime\" LIMIT 10"),
         (26, "SELECT \"SearchPhrase\" FROM {} WHERE \"SearchPhrase\" <> '' ORDER BY \"SearchPhrase\" LIMIT 10"),
@@ -675,6 +684,42 @@ fn grouping_queries(queries: &mut Vec<Query>) {
         ("WatchID, ClientIP", "SELECT \"WatchID\", \"ClientIP\", count(*), sum(\"IsRefresh\") FROM {} GROUP BY \"WatchID\", \"ClientIP\" HAVING count(*) > 1"),
     ] {
         add(&format!("clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet")));
+    }
+}
+
+/// Distinct values, in total and for each key, and distinct rows. Only few groups are left at the end, as in the other
+/// queries with groups.
+fn distinct_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source| queries.push(Query { name: format!("distinct, {name}"), sql: sql.into(), source });
+    for (name, sql) in [
+        ("total, few values", "SELECT count(DISTINCT skewed) FROM {}"),
+        ("total, many values", "SELECT count(DISTINCT random) FROM {}"),
+        ("total, all different", "SELECT count(DISTINCT wide) FROM {}"),
+        ("total, nulls", "SELECT count(DISTINCT some_nulls), count(*) FROM {}"),
+        ("few keys, few values", "SELECT repeated, count(DISTINCT a % 1000) AS n FROM {} GROUP BY repeated ORDER BY n DESC, repeated LIMIT 10"),
+        ("few keys, many values", "SELECT repeated, count(DISTINCT a) AS n FROM {} GROUP BY repeated ORDER BY n DESC, repeated LIMIT 10"),
+        ("many keys, few values", "SELECT a, count(DISTINCT repeated % 10) AS n FROM {} GROUP BY a ORDER BY n DESC, a LIMIT 10"),
+        ("many keys, many values", "SELECT a, count(DISTINCT skewed) AS n FROM {} GROUP BY a ORDER BY n DESC, a LIMIT 10"),
+        ("all pairs different", "SELECT a, count(DISTINCT wide) AS n FROM {} GROUP BY a ORDER BY n DESC, a LIMIT 10"),
+        ("one large key", "SELECT CASE WHEN a < 980000 THEN 0 ELSE a END AS k, count(DISTINCT random) AS n FROM {} GROUP BY k ORDER BY n DESC, k LIMIT 10"),
+        ("one frequent value", "SELECT repeated, count(DISTINCT CASE WHEN a < 980000 THEN 0 ELSE random END) AS n FROM {} GROUP BY repeated ORDER BY n DESC, repeated LIMIT 10"),
+        ("with other aggregates", "SELECT repeated, count(DISTINCT a) AS n, sum(wide), avg(sorted), count(*) FROM {} GROUP BY repeated ORDER BY n DESC, repeated LIMIT 10"),
+        ("two counts", "SELECT repeated, count(DISTINCT a) AS n, count(DISTINCT skewed) FROM {} GROUP BY repeated ORDER BY n DESC, repeated LIMIT 10"),
+        ("sums", "SELECT repeated, sum(DISTINCT a) AS n, avg(DISTINCT skewed) FROM {} GROUP BY repeated ORDER BY n DESC, repeated LIMIT 10"),
+        ("rows, few", "SELECT DISTINCT repeated, a % 100 FROM {}"),
+        ("rows, many", "SELECT DISTINCT skewed, repeated FROM {} ORDER BY repeated, skewed LIMIT 10"),
+        ("rows, groups", "SELECT DISTINCT count(*), min(repeated) FROM {} GROUP BY a"),
+    ] {
+        add(name, sql, Source::Files(synthetic("duckdb_v2")));
+    }
+    for (name, sql) in [
+        ("text, total", "SELECT count(DISTINCT urls) FROM {}"),
+        ("text, few keys", "SELECT few, count(DISTINCT repeated_urls) AS n FROM {} GROUP BY few ORDER BY n DESC, few LIMIT 10"),
+        ("text, many keys", "SELECT repeated_urls, count(DISTINCT few) AS n FROM {} GROUP BY repeated_urls ORDER BY n DESC, repeated_urls LIMIT 10"),
+        ("text, all pairs different", "SELECT repeated_urls, count(DISTINCT hex) AS n FROM {} GROUP BY repeated_urls ORDER BY n DESC, repeated_urls LIMIT 10"),
+        ("text, rows", "SELECT DISTINCT repeated_urls, few FROM {} ORDER BY repeated_urls, few LIMIT 10"),
+    ] {
+        add(name, sql, Source::Files(texts()));
     }
 }
 

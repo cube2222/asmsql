@@ -98,9 +98,10 @@ impl Clauses {
             Some(ast::OrderByKind::All(options)) => format!(" ORDER BY ALL{options}"),
             None => String::new(),
         };
+        let distinct = if let Some(ast::Distinct::Distinct) = select.distinct { "DISTINCT " } else { "" };
         let first = limit.as_ref().map_or(String::new(), |limit| format!(" LIMIT {limit}"));
         let skip = offset.as_ref().map_or(String::new(), |offset| format!(" OFFSET {offset}"));
-        if text != format!("SELECT {items} FROM {from}{filter}{group_by}{having}{order}{first}{skip}") {
+        if text != format!("SELECT {distinct}{items} FROM {from}{filter}{group_by}{having}{order}{first}{skip}") {
             return unsupported(format!("a clause in `{text}`"));
         }
         Ok(Clauses { select: *select, order_by, limit, offset })
@@ -138,6 +139,7 @@ impl Clauses {
                 (Plan::Aggregate { input, keys, aggregates }.filtered(having), result)
             }
         };
+        let (input, outputs, sort) = if self.select.distinct.is_some() { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
         let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort } };
         let input = self.limited(input)?;
         let (columns, names) = outputs.into_iter().map(|output| (output.expr, output.name)).unzip();
@@ -193,6 +195,29 @@ impl Clauses {
         let rows = |expr: &Option<ast::Expr>| expr.as_ref().map_or(Ok(None), number_of_rows);
         Ok(Plan::Limit { input: Box::new(input), offset: rows(&self.offset)?.unwrap_or(0), rows: rows(&self.limit)? })
     }
+}
+
+/// Only keeps different rows of the result, which are the groups if all of its columns are keys.
+fn distinct(input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Plan, Vec<Output>, Vec<SortKey>)> {
+    let mut keys: Vec<Expr> = vec![];
+    for output in &outputs {
+        if !keys.contains(&output.expr) {
+            keys.push(output.expr.clone());
+        }
+    }
+    let of_keys = |expr: Expr| expr.in_terms_of(&keys);
+    let sort = sort.into_iter().map(|key| match of_keys(key.expr) {
+        Some(expr) => Ok(SortKey { expr, ..key }),
+        // Several rows with other values can become the same one.
+        None => unsupported("`SELECT DISTINCT` that is sorted by something that isn't in the result"),
+    });
+    let sort = sort.collect::<Result<_>>()?;
+    let is_single_row = |plan: &Plan| matches!(plan, Plan::Aggregate { keys, .. } if keys.is_empty());
+    if is_single_row(&input) || matches!(&input, Plan::Filter { input, .. } if is_single_row(input)) {
+        return Ok((input, outputs, vec![]));
+    }
+    let outputs = outputs.into_iter().map(|output| Output { expr: of_keys(output.expr).expect("it's one of the keys"), ..output }).collect();
+    Ok((Plan::Aggregate { input: Box::new(input), keys, aggregates: vec![] }, outputs, sort))
 }
 
 /// The value of an expression in `LIMIT` or `OFFSET`. Null means that there's no limit.
@@ -257,7 +282,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Vec<Output>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Type, UnsupportedColumn, float_order};
+    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, TextFunction, Type, UnsupportedColumn, float_order};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
@@ -410,6 +435,42 @@ mod tests {
         }
         // Other positions are only possible for constants.
         assert_eq!(query("select 7, count(*) from ints group by 1 having count(*) > 5").0, [Expr::constant(7, Type::Int32)]);
+    }
+
+    #[test]
+    fn distinct_values() {
+        let distinct = |aggregate| Aggregate::Distinct(Box::new(aggregate));
+        let query = "select count(DISTINCT a), sum(distinct a), count(a), avg(distinct v), count(distinct a), min(distinct a), max(a) from ints";
+        assert_eq!(plan(query).unwrap().names[0], "count(DISTINCT a)");
+        let expected = [
+            distinct(Aggregate::Count(int(0))), distinct(Aggregate::Sum(int(0))), Aggregate::Count(int(0)), distinct(Aggregate::Average(long(1))),
+            Aggregate::Min(int(0)), Aggregate::Max(int(0)),
+        ];
+        let all = parts(query);
+        assert_eq!(all.aggregates, expected);
+        assert_eq!(all.columns[4], long(0));
+
+        // The rows of the result are groups.
+        let all = parts("select distinct v, a + 1 as x, v from ints where a < 5");
+        let sum = Expr::arithmetic(Arithmetic::Add, int(0), Expr::constant(1, Type::Int32), Type::Int32);
+        assert_eq!((all.keys, all.aggregates, all.having), (vec![long(1), sum], vec![], None));
+        assert_eq!((all.filter, all.columns), (compare(Comparison::Lt, int(0), 5), vec![long(0), int(1), long(0)]));
+        // They can be sorted by whatever follows from the result.
+        let (keys, _) = sorted("select distinct a + 1 as x, name from ints order by x * 2 desc, a + 1, length(name)");
+        let keys: Vec<Expr> = keys.into_iter().map(|key| key.0).collect();
+        let name = Expr::column(1, Type::Text);
+        assert_eq!(keys, [Expr::arithmetic(Arithmetic::Multiply, int(0), Expr::constant(2, Type::Int32), Type::Int32), int(0), Expr::of_text(TextFunction::Characters, name)]);
+
+        // Groups can be grouped again, but a single row is always different.
+        let all = plan("select distinct count(*) from ints group by a having a > 1 limit 5").unwrap().plan;
+        let Plan::Project { input, columns } = all else { panic!() };
+        assert_eq!(columns, [long(0)]);
+        let Plan::Limit { input, .. } = *input else { panic!("{input:?}") };
+        let Plan::Aggregate { input, keys, .. } = *input else { panic!("{input:?}") };
+        assert_eq!(keys, [long(1)]);
+        assert!(matches!(*input, Plan::Filter { input, .. } if matches!(&*input, Plan::Aggregate { keys, .. } if *keys == [int(0)])));
+        let once = |sql: &str| plan(sql).unwrap().plan;
+        assert_eq!(once("select distinct count(*) as n, sum(a) from ints having count(*) > 1 order by n"), once("select count(*) as n, sum(a) from ints having count(*) > 1"));
     }
 
     #[test]
@@ -774,8 +835,18 @@ mod tests {
             "select *, a from ints",
             "select * exclude (url) from ints",
             "select ints.* from ints",
-            "select distinct sum(a) from ints",
-            "select sum(distinct a) from ints",
+            "select distinct on (a) a, v from ints",
+            "select distinct a from ints order by v",
+            "select distinct a + 1 from ints order by a",
+            "select distinct count(*) from ints order by sum(a)",
+            "select distinct count(*) from ints group by a order by a",
+            "select all a from ints",
+            "select count(distinct *) from ints",
+            "select count(distinct a, v) from ints",
+            "select count(distinct a) filter (where a > 1) from ints",
+            "select count(distinct a order by a) from ints",
+            "select sum(distinct d) from ints",
+            "select length(distinct name) from ints",
             "select sum(a) filter (where a > 1) from ints",
             "select sum(a) over () from ints",
             "select sum(a, v) from ints",

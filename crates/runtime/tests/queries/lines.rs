@@ -3,7 +3,15 @@
 
 use crate::{common::*, csv, json};
 use runtime::{BoxFuture, End, Engine, Error, Filtering, LineFormat, LineOptions, LineTable, Options, Storage, Type};
-use std::{io, ops::Range, sync::Arc, time::Duration};
+use std::{
+    io,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 /// A file in memory. What comes after a range is whatever was in the buffer before.
 struct File {
@@ -11,6 +19,8 @@ struct File {
     bytes: Vec<u8>,
     /// Whether reads take a while, and finish out of order.
     is_slow: bool,
+    /// How many bytes were read so far.
+    read: Arc<AtomicUsize>,
 }
 
 impl Storage for File {
@@ -31,6 +41,7 @@ impl Storage for File {
     fn read(&self, mut ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
         let delay = ranges.first().filter(|_| self.is_slow).map_or(0, |(range, _)| Random(range.start).below(3000));
         for (range, buffer) in &mut ranges {
+            self.read.fetch_add((range.end - range.start) as usize, Relaxed);
             let bytes = &self.bytes[range.start as usize..range.end as usize];
             buffer[..bytes.len()].copy_from_slice(bytes);
             // A closing quote or bracket for a value that doesn't have one, or more digits.
@@ -52,7 +63,7 @@ pub fn engine_with(piece: usize, filtering: Filtering) -> Engine {
 }
 
 pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<LineTable> {
-    let file = |(i, bytes): (usize, _)| -> Arc<dyn Storage> { Arc::new(File { name: format!("file {i:03}"), bytes: AsRef::<[u8]>::as_ref(bytes).to_vec(), is_slow }) };
+    let file = |(i, bytes): (usize, _)| -> Arc<dyn Storage> { Arc::new(File { name: format!("file {i:03}"), bytes: AsRef::<[u8]>::as_ref(bytes).to_vec(), is_slow, read: Arc::default() }) };
     engine.open_lines(format, files.iter().enumerate().map(file).collect())
 }
 
@@ -234,6 +245,27 @@ fn first_rows() {
                 ("SELECT i FROM t WHERE i > 9000", 9001..10_000),
             ] {
                 assert_eq!(rows(&engine.query(sql).unwrap()), expected.map(|i| vec![Some(i)]).collect::<Vec<_>>(), "{sql} from {format:?}");
+            }
+        }
+    }
+}
+
+/// Also if lines are longer than a piece, so that some have no line that ends in them.
+#[test]
+fn a_limit_stops_reading() {
+    for (format, is_json) in [(LineFormat::Json, true), (LineFormat::Csv { delimiter: b',' }, false)] {
+        let line = |i: usize| if is_json { format!("{{\"i\": {i}, \"x\": \"{}\"}}\n", "x".repeat(1000)) } else { format!("{i},{}\n", "x".repeat(1000)) };
+        let bytes = (if is_json { "" } else { "i,x\n" }.to_string() + &(0..20_000).map(line).collect::<String>()).into_bytes();
+        for piece in [300, 100_000] {
+            let (size, read) = (bytes.len(), Arc::new(AtomicUsize::new(0)));
+            let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 10, piece, remote_piece: piece }, ..Default::default() });
+            let file = File { name: "file".into(), bytes: bytes.clone(), is_slow: false, read: read.clone() };
+            engine.add("t", engine.open_lines(format, vec![Arc::new(file)]).unwrap());
+            for (sql, first, count) in [("LIMIT 10", 0, 10), ("LIMIT 100 OFFSET 300", 300, 100), ("WHERE i >= 400 LIMIT 5", 400, 5)] {
+                read.store(0, Relaxed);
+                let result = engine.query(&format!("SELECT i FROM t {sql}")).unwrap();
+                assert_eq!(rows(&result), (first..first + count).map(|i| vec![Some(i)]).collect::<Vec<_>>());
+                assert!(read.load(Relaxed) < size / 4, "{sql} reads {} of {size} bytes, in pieces of {piece}", read.load(Relaxed));
             }
         }
     }

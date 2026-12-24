@@ -31,9 +31,9 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> (LineF
             *file += line_break;
         }
     }
-    if random.below(2) == 0 {
-        let last = files.last_mut().unwrap();
-        last.truncate(last.trim_end_matches(['\r', '\n']).len());
+    // The last line doesn't need a line break.
+    for file in files.iter_mut().filter(|_| random.below(2) == 0) {
+        file.truncate(file.trim_end_matches(['\r', '\n']).len());
     }
     (LineFormat::Csv { delimiter: delimiter as u8 }, files)
 }

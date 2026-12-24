@@ -39,9 +39,9 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<St
         let end = random.pick(&["\n", "\n", "\n", "\r\n", " \n", "\n\n", "\n \t\r\n"]);
         *files.last_mut().unwrap() += &format!("{}{{{}{line}{}}}{end}", space(random), space(random), space(random));
     }
-    if random.below(2) == 0 {
-        let last = files.last_mut().unwrap();
-        last.truncate(last.trim_end().len());
+    // The last line doesn't need a line break.
+    for file in files.iter_mut().filter(|_| random.below(2) == 0) {
+        file.truncate(file.trim_end().len());
     }
     if random.below(2) == 0 {
         files[0].insert(0, '\u{feff}');

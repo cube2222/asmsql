@@ -124,6 +124,11 @@ impl Marks {
         self.separators.as_ptr()
     }
 
+    /// Where strings start and end. If there's no quote at all, this can have anything.
+    pub fn quotes(&self) -> *const u64 {
+        self.quotes.as_ptr()
+    }
+
     pub fn breaks(&self) -> *const u64 {
         self.breaks.as_ptr()
     }

@@ -2,7 +2,7 @@
 
 use backend::{Kernel, Pool};
 use compiler::{ConvertFn, Converter, Fields, LINES_SLACK, Text, Type, ends, parse_value};
-use std::ops::Range;
+use std::{ops::Range, ptr::null};
 
 /// SplitMix64.
 struct Random(u64);
@@ -66,7 +66,7 @@ fn run(converter: Converter, lines: &Lines, interpreted: bool) -> (Vec<u8>, Vec<
         let (mut values, mut unusual) = (vec![0x55u8; count * width], vec![0x5555_5555u32; count + 1]);
         let start = lines.bytes.as_ptr();
         let end = unsafe { start.add(lines.len) };
-        let fields = Fields { start, end, places: lines.places.as_ptr(), ends: &ENDS, unusual: unusual.as_mut_ptr() };
+        let fields = Fields { start, end, places: lines.places.as_ptr(), ends: &ENDS, separators: null(), quotes: null(), unusual: unusual.as_mut_ptr() };
         let mut memory = Converter::memory();
         memory.extend([range(&lines.bytes), range(&lines.places), range(&ENDS), range(&values), range(&unusual), range(std::slice::from_ref(&fields))]);
         let left = run(&fields, values.as_mut_ptr(), memory) as usize;
@@ -224,51 +224,40 @@ fn anything_else() {
             let fields: Vec<_> = fields.iter().map(|(field, after)| (field[..field.iter().position(ends).unwrap_or(field.len())].to_vec(), *after)).collect();
             check(converter, &fields, random, round < 60);
         }
-        for converter in [Converter::JsonText, Converter::CsvText { delimiter: b',' }] {
-            run(converter, &Lines::new(&fields, random), true);
-        }
+        run(Converter::JsonText, &Lines::new(&fields, random), true);
     }
 }
 
-/// What a string in JSON or a field in CSV stands for, if it's usual.
-fn usual_text(converter: Converter, field: &[u8]) -> Option<&[u8]> {
-    let quoted = field.strip_prefix(b"\"").map(|rest| rest.strip_suffix(b"\"").unwrap());
-    match converter {
-        Converter::JsonText => quoted.filter(|text| !text.contains(&b'\\')),
-        _ => Some(quoted.unwrap_or(field)).filter(|text| !text.is_empty() && !text.contains(&b'"')),
-    }
+/// What a string in JSON stands for, if it's usual.
+fn usual_text(field: &[u8]) -> Option<&[u8]> {
+    field.strip_prefix(b"\"").map(|rest| rest.strip_suffix(b"\"").unwrap()).filter(|text| !text.contains(&b'\\'))
 }
 
 #[test]
 fn texts() {
     let random = &mut Random(6);
     for round in 0..300 {
-        for (converter, escaped_quote) in [(Converter::JsonText, "\\\""), (Converter::CsvText { delimiter: b',' }, "\"\""), (Converter::CsvText { delimiter: b'\t' }, "\"\"")] {
-            let is_json = converter == Converter::JsonText;
-            let fields = (0..60).map(|_| {
-                let most = random.pick(&[4, 14, 40, 300]);
-                let mut text: String = (0..random.below(most)).map(|_| random.pick(&["a", "b", "ß", " ", "1", "]", "}"])).collect();
-                let quoted = random.below(3) > 0;
-                if quoted {
-                    // Everything can be in quotes, if quotes are escaped.
-                    let unusual = [",", "\t", if is_json { "'" } else { "\n" }, escaped_quote];
-                    (0..random.below(4)).filter(|i| *i != 1).for_each(|_| text += random.pick(&unusual[..if text.len() % 2 == 0 { 3 } else { 4 }]));
-                    text = format!("\"{text}\"");
-                }
-                let after: &[u8] = if let Converter::CsvText { delimiter: b'\t' } = converter { b"\t" } else { b"," };
-                (text.into_bytes(), random.pick(&[after, b"\n", b"\r\n"]))
-            });
-            let fields: Vec<_> = fields.collect();
-            let lines = Lines::new(&fields, random);
-            let (values, unusual) = run(converter, &lines, round < 40);
-            for (row, (field, _)) in fields.iter().enumerate() {
-                let expected = usual_text(converter, field);
-                assert_eq!(expected.is_none(), unusual.contains(&(row as u32)), "{converter:?} of {:?}", String::from_utf8_lossy(field));
-                if let Some(expected) = expected {
-                    let text = unsafe { *values.as_ptr().cast::<Text>().add(row) };
-                    assert_eq!(unsafe { text.bytes() }, expected, "{converter:?} of {:?}", String::from_utf8_lossy(field));
-                    assert_eq!(text.has_address() || text == Text::new(expected), true, "zeros have to come after short strings");
-                }
+        let fields = (0..60).map(|_| {
+            let most = random.pick(&[4, 14, 40, 300]);
+            let mut text: String = (0..random.below(most)).map(|_| random.pick(&["a", "b", "ß", " ", "1", "]", "}"])).collect();
+            if random.below(3) > 0 {
+                // Everything can be in quotes, if quotes are escaped.
+                let unusual = [",", "\t", "'", "\\\""];
+                (0..random.below(4)).filter(|i| *i != 1).for_each(|_| text += random.pick(&unusual[..if text.len() % 2 == 0 { 3 } else { 4 }]));
+                text = format!("\"{text}\"");
+            }
+            (text.into_bytes(), random.pick(&[&b","[..], b"\n", b"\r\n"]))
+        });
+        let fields: Vec<_> = fields.collect();
+        let lines = Lines::new(&fields, random);
+        let (values, unusual) = run(Converter::JsonText, &lines, round < 40);
+        for (row, (field, _)) in fields.iter().enumerate() {
+            let expected = usual_text(field);
+            assert_eq!(expected.is_none(), unusual.contains(&(row as u32)), "{:?}", String::from_utf8_lossy(field));
+            if let Some(expected) = expected {
+                let text = unsafe { *values.as_ptr().cast::<Text>().add(row) };
+                assert_eq!(unsafe { text.bytes() }, expected, "{:?}", String::from_utf8_lossy(field));
+                assert!(text.has_address() || text == Text::new(expected), "zeros have to come after short strings");
             }
         }
     }
@@ -280,9 +269,7 @@ fn strings_without_an_end() {
     let random = &mut Random(7);
     for len in 0..200 {
         let line = [b"\"", &vec![b'a'; len][..]].concat();
-        for converter in [Converter::JsonText, Converter::CsvText { delimiter: b',' }] {
-            assert_eq!(run(converter, &Lines::new(&[(line.clone(), b"")], random), true).1, [0], "{converter:?}, {len} bytes");
-        }
+        assert_eq!(run(Converter::JsonText, &Lines::new(&[(line, b"")], random), true).1, [0], "{len} bytes");
     }
     assert_eq!(Converter::new(Type::Int32), None);
 }

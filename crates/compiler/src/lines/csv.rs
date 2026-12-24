@@ -2,40 +2,42 @@
 
 mod columns;
 mod marks;
+mod values;
 
 pub use columns::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, LinesFn, MOST_COLUMNS, lines, numbers_after_end};
 pub use marks::{Before, MARKED_AT_ONCE, MarkFn, Marked, Marker, UnquoteFn, Unquoted, unquote};
+pub use values::{NullsFn, nulls, texts};
 
-use super::{Rows, Search};
-use backend::{B16, Cond, Function};
+use backend::{Builder, P, Val, Var, X};
 
-/// See [`Converter::CsvText`](super::Converter::CsvText).
-pub fn texts(delimiter: u8) -> Function {
-    let (mut rows, at) = Rows::new();
-    let f = &mut rows.f;
-    let (unusual, quoted, write) = (f.label(), f.label(), f.label());
-    let (from, to) = (f.variable(at), f.variable(at));
-    let ends = [delimiter, b'\n', b'\r'].map(|byte| f.constant::<B16>([byte; 16]));
-    let quote = f.constant::<B16>([b'"'; 16]);
+/// The marks of the 64 bytes that start at this place.
+fn marks_from(f: &mut Builder, marks: Var<P>, place: Var<X>) -> Val<X> {
+    let number = f.lsr_x(place, 6);
+    let from = f.add_p_scaled(marks, number, 3);
+    let (low, high) = f.ldp_x(from, 0);
+    // Shifts by 64 minus the place in the first number. As that can be 64, it's done in two steps.
+    let low = f.lsr_x_by(low, place);
+    let high = f.lsl_x(high, 1);
+    let ones = f.constant::<X>(u64::MAX);
+    let rest = f.eor_x(place, ones);
+    let high = f.lsl_x_by(high, rest);
+    f.orr_x(low, high)
+}
 
-    let first = f.ldrb(at, 0);
-    f.branch_x_imm(first, Cond::Eq, b'"' as usize, quoted);
-    Search { wanted: &ends, end: rows.end, none: unusual }.run(f, to);
-    let len = f.distance(to, from);
-    f.branch_zero(len, unusual);
-    f.jump(write);
-
-    f.place(quoted);
-    let start = f.add_p_imm(from, 1);
-    f.set(from, start);
-    f.set(to, start);
-    Search { wanted: &[quote], end: rows.end, none: unusual }.run(f, to);
-    // Two of them are one in the text.
-    let after = f.ldrb(to, 1);
-    f.branch_x_imm(after, Cond::Eq, b'"' as usize, unusual);
-    let len = f.distance(to, from);
-    f.branch_zero(len, unusual);
-
-    f.place(write);
-    rows.finish_text(from..to, unusual)
+/// How far the next mark is from this place, which can be the place itself. There has to be one. This starts new blocks.
+fn mark_after(f: &mut Builder, marks: Var<P>, place: Var<X>) -> Val<X> {
+    let (from, found) = (f.variable(place.fixed()), f.label());
+    let bits = marks_from(f, marks, from);
+    let bits = f.variable(bits);
+    f.branch_not_zero(bits, found);
+    let more = f.place_here();
+    let after = f.add_x_imm(from, 64);
+    f.set(from, after);
+    let next = marks_from(f, marks, from);
+    f.set(bits, next);
+    f.branch_zero(next, more);
+    f.place(found);
+    let distance = f.trailing_zeros_x(bits);
+    let distance = f.add_x(from, distance);
+    f.sub_x(distance, place)
 }

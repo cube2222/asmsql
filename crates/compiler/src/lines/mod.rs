@@ -33,9 +33,9 @@ pub enum Converter {
     Date,
     /// A string in JSON, without its quotes. Anything that isn't a string is unusual, and so are escaped characters.
     JsonText,
-    /// Any field in a CSV file. If it's in quotes, they aren't part of the value. Empty ones are unusual, and so are
-    /// those with quotes inside of quotes.
-    CsvText { delimiter: u8 },
+    /// Any field in a CSV file, whose end is marked. If it's in quotes, they aren't part of the value. Empty ones are unusual, and
+    /// so are those with quotes inside of quotes.
+    CsvText,
 }
 
 /// Some lines, and where one of their fields is.
@@ -50,6 +50,9 @@ pub struct Fields {
     pub places: *const u32,
     /// What can come after a value, see [`ends`].
     pub ends: *const [u8; 256],
+    /// Marks for the ends of values, and for quotes, see [`csv::Marked`]. Only for text in CSV files.
+    pub separators: *const u64,
+    pub quotes: *const u64,
     /// Gets the numbers of the rows that the kernel couldn't convert. Needs room for one more than there are rows.
     pub unusual: *mut u32,
 }
@@ -100,7 +103,7 @@ impl Converter {
             Converter::Float => Type::Float64,
             Converter::Boolean => Type::Boolean,
             Converter::Date => Type::Date,
-            Converter::JsonText | Converter::CsvText { .. } => Type::Text,
+            Converter::JsonText | Converter::CsvText => Type::Text,
         }
     }
 
@@ -111,7 +114,7 @@ impl Converter {
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),
             Converter::JsonText => json::texts(),
-            Converter::CsvText { delimiter } => csv::texts(delimiter),
+            Converter::CsvText => csv::texts(),
         }
     }
 

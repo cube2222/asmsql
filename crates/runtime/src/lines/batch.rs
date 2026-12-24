@@ -272,8 +272,9 @@ impl<'a, 'b> Batch<'a, 'b> {
         unusual.resize(ROOM, 0);
         let bytes = self.lines.bytes.as_ptr_range();
         let (kind, ends) = format.converter(column);
-        let fields = Fields { start: bytes.start, end: bytes.end, places: places.as_ptr(), ends, unusual: unusual.as_mut_ptr() };
-        let left = match kind {
+        let marks = self.lines.marks;
+        let fields = Fields { start: bytes.start, end: bytes.end, places: places.as_ptr(), ends, separators: marks.separators(), quotes: marks.quotes(), unusual: unusual.as_mut_ptr() };
+        let mut left = match kind {
             Some(kind) if count > 0 => unsafe { converter(kind)(&fields, count, values.as_mut_ptr()) as usize },
             _ => {
                 unusual.iter_mut().zip(0..count as u32).for_each(|(unusual, row)| *unusual = row);
@@ -282,6 +283,16 @@ impl<'a, 'b> Batch<'a, 'b> {
         };
 
         let mut has_nulls = false;
+        let all_valid = |valid: &mut Vec<u8>| {
+            valid.clear();
+            valid.resize(count.div_ceil(64) * 8, 0xff);
+        };
+        if let Some(nulls) = format.nulls(width).filter(|_| left > 0) {
+            all_valid(valid);
+            let others = unsafe { nulls(&fields, left, values.as_mut_ptr(), valid.as_mut_ptr()) as usize };
+            has_nulls = others < left;
+            left = others;
+        }
         unescaped.start(self.lines.bytes.len());
         for &row in &unusual[..left] {
             let (row, place) = (row as usize, places[row as usize] as usize);
@@ -291,8 +302,7 @@ impl<'a, 'b> Batch<'a, 'b> {
                 Ok(Value::Misfit(value)) => return Err(origin.misfit(column, place, value)),
                 Ok(Value::Null) => {
                     if !std::mem::replace(&mut has_nulls, true) {
-                        valid.clear();
-                        valid.resize(count.div_ceil(64) * 8, 0xff);
+                        all_valid(valid);
                     }
                     valid[row / 8] &= !(1 << (row % 8));
                     // Others may look at it, so it must not have an address that nothing is at.

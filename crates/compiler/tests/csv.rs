@@ -1,7 +1,7 @@
 //! Compares the kernels that find lines and columns in CSV files with a simple version, which looks at one byte after the other.
 
 use backend::{Function, Kernel, Pool};
-use compiler::csv::*;
+use compiler::{Fields, LINES_SLACK, Text, csv::*, ends};
 use std::ops::Range;
 
 /// SplitMix64.
@@ -283,6 +283,98 @@ fn finds_columns() {
                         let expected = if some && row % 3 > 0 { 7 } else { starts.get(*column).copied().unwrap_or(*end) };
                         assert_eq!(places[row], expected, "column {column} of {line:?}, when looking for {needed:?}");
                     }
+                }
+            }
+        }
+    }
+}
+
+/// A value as it is in the file, and what it stands for if a kernel can say that. `Some(None)` is a null.
+fn value(random: &mut Random) -> (String, Option<Option<String>>) {
+    let most = random.pick(&[1, 5, 14, 70, 300]);
+    let text: String = (0..random.below(most + 1)).map(|_| random.pick(&["a", "b", "ß", " ", "1", "}"])).collect();
+    let filled = |text: String| Some(Some(text).filter(|text| !text.is_empty()));
+    match random.below(8) {
+        0..4 => (text.clone(), filled(text)),
+        4..6 => {
+            let text = format!("{text}{}", random.pick(&["", ",", "\n", ", \r\n,"]));
+            (format!("\"{text}\""), filled(text))
+        }
+        // Quotes in quotes, and more after them.
+        6 => (format!("\"{text}\"\"\"{}", random.pick(&["", "x"])), None),
+        // Quotes that don't mean anything.
+        _ => (format!("a\"{text}\""), filled(format!("a\"{text}\""))),
+    }
+}
+
+#[test]
+fn texts_and_nulls() {
+    let random = &mut Random(4);
+    let kernels = Runner::both(texts);
+    let null_kernels = Runner::both(|| nulls(size_of::<Text>()));
+    let other_null_kernels = [4, 8].map(|width| (width, Runner::both(|| nulls(width))));
+    const ENDS: [u8; 256] = ends(b",\r\n", true);
+    for round in 0..500 {
+        let (mut file, mut places, mut values) = (vec![], vec![], vec![]);
+        for _ in 0..1 + random.below(200) {
+            let (text, value) = value(random);
+            places.push(file.len() as u32);
+            file.extend([text.as_bytes(), random.pick(&[b",", b",", b"\n", b"\r\n"])].concat());
+            values.push(value);
+        }
+        let len = file.len();
+        let (separators, _, _) = simple_marks(&file, State::Start);
+        let (separators, quotes) = (bits(separators.into_iter(), 3), bits(file.iter().map(|byte| *byte == b'"').chain([false; 128]), 0));
+        file.extend((0..LINES_SLACK).map(|_| random.pick(b"\",\na")));
+        file.shrink_to_fit();
+        for i in 0..if round < 50 { 2 } else { 1 } {
+            let (mut texts, mut unusual) = (vec![Text::UNKNOWN; places.len()], vec![u32::MAX; places.len()]);
+            let fields = Fields {
+                start: file.as_ptr(),
+                end: file[len..].as_ptr(),
+                places: places.as_ptr(),
+                ends: &ENDS,
+                separators: separators.as_ptr(),
+                quotes: quotes.as_ptr(),
+                unusual: unusual.as_mut_ptr(),
+            };
+            let mut memory = compiler::Converter::memory();
+            memory.extend([range(&file), range(&places), range(&separators), range(&quotes), range(&texts), range(&unusual), range(&ENDS), one(&fields)]);
+            let out = texts.as_mut_ptr().cast::<u8>();
+            let arguments = [&raw const fields as u64, places.len() as u64, out as u64];
+            let left = kernels[i].run::<compiler::ConvertFn>(|texts| unsafe { texts(&fields, places.len(), out) }, &arguments, &memory) as usize;
+            let expected: Vec<u32> = (0..places.len()).filter(|row| !matches!(values[*row], Some(Some(_)))).map(|row| row as u32).collect();
+            assert_eq!(unusual[..left], expected, "{:?}", String::from_utf8_lossy(&file[..len]));
+
+            // The same list for other types.
+            if left == 0 {
+                continue;
+            }
+            let expected_left: Vec<u32> = expected.iter().copied().filter(|row| values[*row as usize].is_none()).collect();
+            let mut find_nulls = |width: usize, kernel: &Runner, out: *mut u8, values: Range<usize>| {
+                unusual[..left].copy_from_slice(&expected);
+                let mut valid = vec![u64::MAX; places.len().div_ceil(64)];
+                let to = valid.as_mut_ptr().cast::<u8>();
+                let memory = [range(&file), range(&places), range(&unusual), range(&ENDS), range(&valid), one(&fields), values.clone()];
+                let arguments = [&raw const fields as u64, left as u64, out as u64, to as u64];
+                let left = kernel.run::<NullsFn>(|nulls| unsafe { nulls(&fields, left, out, to) }, &arguments, &memory) as usize;
+                assert_eq!(unusual[..left], expected_left, "{:?}", String::from_utf8_lossy(&file[..len]));
+                for row in 0..places.len() {
+                    let is_null = expected.contains(&(row as u32)) && !expected_left.contains(&(row as u32));
+                    assert_eq!(is_set(&valid, row), !is_null);
+                    let bytes = unsafe { std::slice::from_raw_parts((values.start as *const u8).add(row * width), width) };
+                    assert!(!is_null || bytes.iter().all(|byte| *byte == 0));
+                }
+            };
+            find_nulls(size_of::<Text>(), &null_kernels[i], out, range(&texts));
+            for (width, kernels) in &other_null_kernels {
+                let mut numbers = vec![7u64; places.len()];
+                find_nulls(*width, &kernels[i], numbers.as_mut_ptr().cast(), range(&numbers));
+            }
+            for (row, value) in values.iter().enumerate() {
+                if let Some(Some(value)) = value {
+                    assert_eq!(unsafe { texts[row].bytes() }, value.as_bytes());
+                    assert!(texts[row].has_address() || texts[row] == Text::new(value.as_bytes()), "zeros have to come after short strings");
                 }
             }
         }

@@ -16,12 +16,12 @@ use super::{
 };
 use crate::{
     Result, Type,
-    kernels::{compile, lines},
+    kernels::{compile, lines, nulls},
 };
 use backend::Kernel;
 use compiler::{
     Converter, Guess,
-    csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
+    csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker, NullsFn},
     ends,
 };
 use std::{ops::Range, sync::OnceLock};
@@ -149,7 +149,7 @@ fn column_names(header: &[String], columns: usize) -> Vec<String> {
 
 impl Format for Csv {
     fn explore(&self, piece: &[u8], columns: &[usize], marks: &mut Marks) -> Option<[State; STATES]> {
-        let kind = Marker { delimiter: self.delimiter, separators: columns.iter().any(|column| *column > 0) };
+        let kind = Marker { delimiter: self.delimiter, separators: columns.iter().any(|column| *column > 0 || self.types[*column] == Type::Text) };
         Some(marks.mark(piece, kind, self.columns))
     }
 
@@ -179,8 +179,11 @@ impl Format for Csv {
     }
 
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]) {
-        let text = Converter::CsvText { delimiter: self.delimiter };
-        (Some(Converter::new(self.types[column]).unwrap_or(text)), &self.ends)
+        (Some(Converter::new(self.types[column]).unwrap_or(Converter::CsvText)), &self.ends)
+    }
+
+    fn nulls(&self, width: usize) -> Option<NullsFn> {
+        Some(nulls(width))
     }
 
     fn value<'a>(&self, _: usize, lines: Lines<'a>, place: usize, memory: &'a mut Unescaped) -> Read<Value<'a>> {

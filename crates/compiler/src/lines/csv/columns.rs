@@ -1,5 +1,6 @@
 //! Kernels that find lines and columns in a CSV file by their [marks](super::marks), without looking at the file itself.
 
+use super::marks_from;
 use backend::{BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
@@ -47,10 +48,10 @@ pub fn lines(with_empty: bool) -> Function {
     let base = f.lsl_x(number, 6);
     let base = f.variable(base);
     let line = f.uninitialized::<X>();
-    let (more, short, counted, done) = (f.label(), f.label(), f.label(), f.label());
+    let (more, check, short, counted, done) = (f.label(), f.label(), f.label(), f.label(), f.label());
+    f.branch_zero(marks, more);
 
     let next = f.place_here();
-    f.branch_zero(marks, more);
     let end = f.trailing_zeros_x(marks);
     let end = f.add_x(base, end);
     let others = f.sub_x_imm(marks, 1);
@@ -68,11 +69,11 @@ pub fn lines(with_empty: bool) -> Function {
     f.place(counted);
     let after = f.add_x_imm(count, 1);
     f.set(count, after);
-    f.branch_x(count, Cond::Ne, most, next);
-
-    f.place(done);
-    f.str_x(start, search, offset_of!(LineSearch, from));
-    f.ret(count.fixed());
+    f.branch_x(count, Cond::Eq, most, done);
+    // Whether there's another line in the same bytes and how many bytes there are without one are two separate things for the CPU
+    // to guess.
+    f.place(check);
+    f.branch_not_zero(marks, next);
 
     f.place(more);
     let after = f.add_x_imm(base, 64);
@@ -81,13 +82,18 @@ pub fn lines(with_empty: bool) -> Function {
     let number = f.lsr_x(base, 6);
     let loaded = f.ldr_x_at(breaks, number);
     f.set(marks, loaded);
+    f.branch_zero(loaded, more);
     f.jump(next);
+
+    f.place(done);
+    f.str_x(start, search, offset_of!(LineSearch, from));
+    f.ret(count.fixed());
 
     // This line has at most one byte before its line break. If that's nothing, the first byte is the line break.
     f.place(short);
     let first = f.ldrb_at(bytes, line);
-    f.branch_x_imm(first, Cond::Eq, b'\r' as usize, next);
-    f.branch_x_imm(first, Cond::Eq, b'\n' as usize, next);
+    f.branch_x_imm(first, Cond::Eq, b'\r' as usize, check);
+    f.branch_x_imm(first, Cond::Eq, b'\n' as usize, check);
     f.jump(counted);
     f.finish()
 }
@@ -233,18 +239,8 @@ struct Near {
 impl Line {
     /// Loads the marks of the 64 bytes from `base` on.
     fn load(&mut self) {
-        let f = &mut self.f;
-        let number = f.lsr_x(self.base, 6);
-        let from = f.add_p_scaled(self.separators, number, 3);
-        let (low, high) = f.ldp_x(from, 0);
-        let ones = f.constant::<X>(u64::MAX);
-        let low = f.lsr_x_by(low, self.base);
-        // Shifts by 64 minus the place, which can be 64.
-        let high = f.lsl_x(high, 1);
-        let rest = f.eor_x(self.base, ones);
-        let high = f.lsl_x_by(high, rest);
-        let marks = f.orr_x(low, high);
-        f.set(self.marks, marks);
+        let marks = marks_from(&mut self.f, self.separators, self.base);
+        self.f.set(self.marks, marks);
     }
 
     /// Finds the separator before the next column.

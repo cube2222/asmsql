@@ -61,7 +61,7 @@ pub fn converter(converter: Converter) -> ConvertFn {
     unsafe { shared(&KERNELS, converter, Converter::generate) }
 }
 
-/// The kernel that marks values, lines and quotes in CSV files. The first caller generates it, as for the next two.
+/// The kernel that marks values, lines and quotes in CSV files. The first caller generates it, as for all of these.
 pub fn marker(marker: csv::Marker) -> csv::MarkFn {
     static KERNELS: Shared<csv::Marker> = LazyLock::new(Default::default);
     unsafe { shared(&KERNELS, marker, csv::Marker::generate) }
@@ -77,6 +77,12 @@ pub fn unquote() -> csv::UnquoteFn {
 pub fn lines(with_empty: bool) -> csv::LinesFn {
     static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
     unsafe { KERNELS[with_empty as usize].get_or_init(|| compile(|| csv::lines(with_empty))).function() }
+}
+
+/// The kernel that finds the nulls among the values that couldn't be converted, given how many bytes each one takes.
+pub fn nulls(width: usize) -> csv::NullsFn {
+    static KERNELS: Shared<usize> = LazyLock::new(Default::default);
+    unsafe { shared(&KERNELS, width, csv::nulls) }
 }
 
 /// The kernel for a Snappy decompressor. The first caller generates it.

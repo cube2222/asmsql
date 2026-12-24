@@ -29,7 +29,7 @@ use crate::{
 };
 use batch::Batch;
 pub use batch::Buffers;
-use compiler::{Converter, LINES_SLACK, Pipelines};
+use compiler::{Converter, LINES_SLACK, Pipelines, csv::NullsFn};
 use marks::Marks;
 use sample::Density;
 use split::{Joined, Piece, STATES, Split, State};
@@ -121,6 +121,12 @@ pub trait Format: Send + Sync {
     /// The kernel for a column, and what can come after its values, see [`Fields::ends`](compiler::Fields::ends). Without a
     /// kernel, [`Format::value`] gets all of them.
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]);
+
+    /// A kernel that finds the nulls among the values that others leave out. They have this many bytes. If there are often nulls, that's
+    /// much faster than [`Format::value`].
+    fn nulls(&self, _width: usize) -> Option<NullsFn> {
+        None
+    }
 
     /// The value of a column at a place. This is for those that kernels leave out. There must be [`TEXT_SLACK`] readable bytes
     /// after the text, which is the case for both the lines and the memory.

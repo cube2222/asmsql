@@ -57,7 +57,7 @@ impl Pipelines {
             return Err(Error::Unsupported(format!("results with rows of more than {LARGEST_ROW} numbers")));
         }
         let enough = match &kind {
-            Kind::Rows(_) if table.filter.is_empty() && output.order.is_none() && !output.can_fail => limit.map(|limit| limit.saturating_add(offset)),
+            Kind::Rows(_) if table.filter.is_empty() && output.order.is_none() => limit.map(|limit| limit.saturating_add(offset)),
             _ => None,
         };
         Ok(Pipelines {

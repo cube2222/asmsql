@@ -129,9 +129,11 @@ impl MemoryTable {
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let mut batch = MemoryBatch { table: self, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| vec![]).collect() };
+        let number = morsel.start / MORSEL;
+        sink.start_morsel(number);
         for start in morsel.clone().step_by(BATCH) {
-            if stop.is_stopped() {
-                return Ok(());
+            if stop.is_stopped() || !stop.needs(number) {
+                break;
             }
             let rows = BATCH.min(morsel.end - start);
             (batch.start, batch.rows) = (start, rows);

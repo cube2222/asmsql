@@ -1,8 +1,9 @@
 //! Makes the rows of a result, from batches of the table or from groups.
 //!
-//! Each thread has a writer. If the result isn't sorted, the writers fill parts of it, and a `LIMIT` ends the
-//! work as soon as they have enough rows together. Otherwise, they collect rows to sort. With a `LIMIT`, a
-//! writer then only keeps the best ones, and generated code skips all that can't be among them anymore.
+//! Each thread has a writer. If the result isn't sorted, the writers fill parts of it and remember which morsel each row is
+//! from, so that the result can have the order of the table. A `LIMIT` ends the work as soon as they have the first rows
+//! together, or for groups, any rows. Otherwise, they collect rows to sort. With a `LIMIT`, a writer then only keeps the best
+//! ones, and generated code skips all that can't be among them anymore.
 //!
 //! The strings of a batch are only valid until it's done, so writers copy those of the rows that they keep. Those of groups
 //! stay for longer.
@@ -11,8 +12,9 @@ use crate::{
     Error, Options, Result,
     batch::{Batch, Columns, TableKernel},
     bound::{Bound, TextBound},
+    first::FirstRows,
     limit::{QueryMemory, Reservation},
-    result::Rows,
+    result::{Piece, Rows},
     schedule::{Cancel, Stop},
     sink::{BATCH, NO_STATE, Sink},
     sort,
@@ -33,7 +35,9 @@ pub struct Results<'a> {
     stop: &'a Stop,
     /// How many rows are needed, including those that are skipped.
     needed: usize,
-    /// How many there are, if they aren't sorted, or if there's no bound for the best ones yet.
+    /// If these are the first ones of a table.
+    first: Option<FirstRows<'a>>,
+    /// How many there are, if any groups are enough, or if there's no bound for the best rows yet.
     made: AtomicUsize,
     /// The largest first word of these, if they are sorted, or the largest start if that's text.
     largest: AtomicU64,
@@ -41,7 +45,7 @@ pub struct Results<'a> {
     /// Whether nothing else has to be looked at once there are enough rows. An error in a group or in a sort
     /// key fails the query even if the limit would remove that row, so if there can be one, it goes on.
     can_stop: bool,
-    /// The error of rows that weren't needed so far.
+    /// The error of groups that weren't needed so far.
     failed: Mutex<Option<Error>>,
     /// Whether strings stay until there's a result, so that writers don't have to copy them.
     strings_stay: bool,
@@ -50,25 +54,27 @@ pub struct Results<'a> {
 impl<'a> Results<'a> {
     /// For rows of a table.
     pub fn new(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
-        // Errors only matter if there aren't enough other rows.
-        Results::with(query, memory, stop, query.order.is_none(), false)
+        let is_first = query.order.is_none() && query.limit.is_some();
+        let results = Results::with(query, memory, stop, false);
+        Results { first: is_first.then(|| FirstRows::new(results.needed, stop)), ..results }
     }
 
     /// For groups, whose strings have to stay until there's a result.
     pub fn of_groups(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
-        Results::with(query, memory, stop, false, true)
+        Results::with(query, memory, stop, true)
     }
 
-    fn with(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, any_rows: bool, strings_stay: bool) -> Self {
+    fn with(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, strings_stay: bool) -> Self {
         Results {
             query,
             memory,
             stop,
             needed: query.limit.map_or(usize::MAX, |limit| limit.saturating_add(query.offset)),
+            first: None,
             made: AtomicUsize::new(0),
             largest: AtomicU64::new(0),
             largest_text: Mutex::new(None),
-            can_stop: any_rows || !query.can_fail,
+            can_stop: !query.can_fail,
             failed: Mutex::new(None),
             strings_stay,
         }
@@ -109,9 +115,9 @@ impl<'a> Results<'a> {
         }
     }
 
-    /// Whether any rows are right, as long as there are enough.
+    /// Whether any groups are right, as long as there are enough.
     fn takes_any(&self) -> bool {
-        self.query.order.is_none() && self.query.limit.is_some()
+        self.query.order.is_none() && self.query.limit.is_some() && self.first.is_none()
     }
 }
 
@@ -165,6 +171,9 @@ pub struct Writer<'a> {
     chunks: Vec<Chunk<'a>>,
     /// How many numbers were added since the last piece started.
     in_piece: usize,
+    /// The number of the current morsel and, if rows aren't sorted, where those of each morsel are.
+    morsel: usize,
+    pieces: Vec<(usize, Piece)>,
     /// See [`GroupState::bound`].
     bound: Vec<u64>,
     /// The strings of the rows and of the bound, and where they start in a row.
@@ -181,6 +190,8 @@ impl<'a> Writer<'a> {
             width: order.map_or(shared.query.width, |order| order.words),
             chunks: vec![],
             in_piece: 0,
+            morsel: 0,
+            pieces: vec![],
             // For strings, that means that they aren't known.
             bound: vec![u64::MAX; order.map_or(0, |order| order.key_bits.div_ceil(64) + 2 * order.texts.len())],
             texts: Texts::new(shared.memory),
@@ -208,17 +219,21 @@ impl<'a> Writer<'a> {
     /// Adds the rows that were written with this state. Copies their strings, so they aren't needed anymore afterwards.
     pub fn add(&mut self, state: &GroupState) -> Result<()> {
         let numbers = &mut self.chunks.last_mut().unwrap().numbers;
-        let new = unsafe { state.output.offset_from(numbers.as_ptr()) as usize } - numbers.len();
-        unsafe { numbers.set_len(numbers.len() + new) };
+        let start = numbers.len();
+        let new = unsafe { state.output.offset_from(numbers.as_ptr()) as usize } - start;
+        unsafe { numbers.set_len(start + new) };
         self.in_piece += new;
-        if self.shared.takes_any() {
-            let Results { needed, made, .. } = self.shared;
+        if self.shared.query.order.is_none() {
+            let Results { needed, made, first, .. } = self.shared;
             let new = new / self.width;
-            let before = made.fetch_add(new, Relaxed);
+            let before = if self.shared.takes_any() { made.fetch_add(new, Relaxed) } else { 0 };
             let kept = new.min(needed.saturating_sub(before));
-            numbers.truncate(numbers.len() - (new - kept) * self.width);
+            numbers.truncate(start + kept * self.width);
+            self.add_piece(start);
             self.keep_texts(kept * self.width)?;
-            if before + new >= *needed {
+            if let Some(first) = first {
+                first.add(self.morsel, kept);
+            } else if before + new >= *needed {
                 self.enough();
             }
         } else if let Some(order) = self.shared.best() {
@@ -236,6 +251,15 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// Remembers which morsel the rows from here on are from.
+    fn add_piece(&mut self, start: usize) {
+        let (part, end) = (self.chunks.len() - 1, self.chunks.last().unwrap().numbers.len());
+        match self.pieces.last_mut() {
+            Some((morsel, piece)) if *morsel == self.morsel && piece.part == part => piece.numbers.end = end,
+            _ => self.pieces.push((self.morsel, Piece { part, numbers: start..end })),
+        }
+    }
+
     /// Replaces the strings of the last rows by copies that stay.
     fn keep_texts(&mut self, numbers: usize) -> Result<()> {
         if self.shared.strings_stay {
@@ -248,6 +272,9 @@ impl<'a> Writer<'a> {
 
     /// The next rows are from somewhere else.
     fn end_morsel(&mut self) {
+        if let Some(first) = &self.shared.first {
+            first.end_morsel(self.morsel);
+        }
         if let Some(chunk) = self.chunks.last_mut()
             && self.shared.best().is_none()
             && self.in_piece >= SMALL_PIECE
@@ -257,7 +284,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// For rows that can't be calculated. If others are just as good, that only matters if there aren't enough.
+    /// For groups that can't be calculated. If others are just as good, that only matters if there aren't enough.
     pub fn leave_out(&self, error: Error) -> Result<()> {
         if !self.shared.takes_any() {
             return Err(error);
@@ -344,6 +371,7 @@ pub struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     pub fn new(shared: &'a Results<'a>, kernel: &'a TableKernel<'a>, batch: Batch<'a>) -> Self {
+        let batch = if shared.first.is_some() { batch.ending_at_errors() } else { batch };
         Worker { kernel, batch, writer: Writer::new(shared), numbers: vec![0; BATCH + 8] }
     }
 }
@@ -358,18 +386,23 @@ impl Sink for Worker<'_> {
             if left == 0 {
                 return Ok(());
             }
+            let (state, numbers) = (self.writer.state(left)?, self.numbers.as_mut_ptr());
             // If nothing is filtered, generated code doesn't count the rows.
-            let mut state = GroupState { rows: self.numbers.as_mut_ptr(), buffered: left as u64, ..self.writer.state(left)? };
-            unsafe { self.batch.run(columns, self.kernel, &raw mut state)? };
+            let state = |rows| GroupState { rows: numbers, buffered: rows as u64, ..state };
+            let state = unsafe { self.batch.run_rows(columns, self.kernel, state)? };
             needed = state.buffered as usize;
             self.writer.add(&state)
         };
         let result = run();
         self.batch.end(needed);
-        match result {
-            Err(error @ Error::Compiler(_)) => self.writer.leave_out(error),
-            result => result,
+        if let (Some(first), Some(error)) = (&self.writer.shared.first, self.batch.take_error()) {
+            first.fail(self.writer.morsel, error);
         }
+        result
+    }
+
+    fn start_morsel(&mut self, number: usize) {
+        self.writer.morsel = number;
     }
 
     fn end_morsel(&mut self) {
@@ -389,30 +422,29 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
     {
         return Err(error);
     }
+    if let Some(error) = shared.first.as_ref().and_then(FirstRows::error) {
+        return Err(error);
+    }
+    let (mut chunks, mut pieces, mut texts) = (vec![], vec![], vec![]);
+    for writer in writers {
+        let before = chunks.len();
+        pieces.extend(writer.pieces.into_iter().map(|(morsel, piece)| (morsel, Piece { part: before + piece.part, ..piece })));
+        chunks.extend(writer.chunks);
+        texts.push(writer.texts);
+    }
     let Output { order, columns, width, offset, .. } = shared.query;
-    let (chunks, texts): (Vec<Vec<Chunk>>, Vec<Texts>) = writers.into_iter().map(|writer| (writer.chunks, writer.texts)).unzip();
-    let chunks: Vec<Chunk> = chunks.into_iter().flatten().collect();
     let parts = match order {
         Some(order) => sort::sort(shared, order, &options.sort, chunks, options.threads, cancel)?,
-        None => skip(chunks.into_iter().map(|chunk| chunk.numbers).collect(), offset.saturating_mul(*width)),
+        None => chunks.into_iter().map(|chunk| chunk.numbers).collect(),
     };
     // They must not move, because the rows have their addresses.
-    Ok(Rows::new(columns.clone(), *width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect()))
-}
-
-/// Removes this many numbers.
-fn skip(mut parts: Vec<Vec<i64>>, mut numbers: usize) -> Vec<Vec<i64>> {
-    while let Some(part) = parts.last_mut()
-        && numbers > 0
-    {
-        let removed = part.len().min(numbers);
-        part.truncate(part.len() - removed);
-        numbers -= removed;
-        if part.is_empty() {
-            parts.pop();
-        }
+    let rows = Rows::new(columns.clone(), *width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect());
+    if order.is_some() {
+        return Ok(rows);
     }
-    parts
+    // All rows of a morsel are from the same thread, which has them in order.
+    pieces.sort_by_key(|(morsel, _)| *morsel);
+    Ok(rows.in_order(pieces.into_iter().map(|(_, piece)| piece).collect()).slice(*offset..shared.needed))
 }
 
 #[cfg(test)]
@@ -445,24 +477,26 @@ mod tests {
         let shared = Results::new(&select.output, &memory, &stop);
         let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(&pipelines, [&select.rows], Filtering::Adaptive));
         let mut worker = Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.columns));
-        for value in batches {
+        for (number, value) in batches.iter().enumerate() {
+            worker.start_morsel(number);
             unsafe { worker.batch(&mut Repeated([*value; 8]), 8)? };
+            worker.end_morsel();
         }
         finish(&shared, vec![worker], &Options::default(), &cancel).map(|rows| rows.len())
     }
 
     #[test]
-    fn errors_only_count_if_rows_are_missing() {
+    fn errors_only_count_if_their_row_is_needed() {
         const BAD: i64 = 1 << 40;
         assert!(run("", &[1, 2, BAD]).is_err());
         assert!(run("OFFSET 5", &[1, 2, BAD]).is_err());
-        // There are 16 rows without an error.
-        for batches in [[1, 2, BAD], [BAD, 1, 2], [1, BAD, 2]] {
-            assert_eq!(run("LIMIT 16", &batches).unwrap(), 16);
-            assert_eq!(run("LIMIT 6 OFFSET 10", &batches).unwrap(), 6);
-            assert!(run("LIMIT 17", &batches).is_err());
-            assert!(run("LIMIT 6 OFFSET 11", &batches).is_err());
-        }
+        assert_eq!(run("LIMIT 16", &[1, 2, BAD]).unwrap(), 16);
+        assert_eq!(run("LIMIT 6 OFFSET 10", &[1, 2, BAD]).unwrap(), 6);
+        assert!(run("LIMIT 17", &[1, 2, BAD]).is_err());
+        assert!(run("LIMIT 6 OFFSET 11", &[1, 2, BAD]).is_err());
+        assert_eq!(run("LIMIT 8", &[1, BAD, 2]).unwrap(), 8);
+        assert!(run("LIMIT 9", &[1, BAD, 2]).is_err());
+        assert!(run("LIMIT 1", &[BAD, 1, 2]).is_err());
         assert_eq!(run("LIMIT 17", &[1, 2]).unwrap(), 16);
     }
 }

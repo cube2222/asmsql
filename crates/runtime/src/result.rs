@@ -2,12 +2,12 @@
 
 use crate::{Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
 use compiler::{OutputColumn, Text};
-use std::fmt;
+use std::{fmt, ops::Range};
 
 #[derive(Debug)]
 pub struct QueryResult {
     pub names: Vec<String>,
-    /// In any order, unless the query says how to sort them.
+    /// In the order of the table, unless the query sorts them. Groups can come in any order.
     pub rows: Rows,
     /// The kernels that had to be generated. If several queries run at once, it can include some of
     /// the others'.
@@ -20,15 +20,47 @@ pub struct Rows {
     columns: Vec<OutputColumn>,
     /// The size of a row, in numbers.
     width: usize,
-    /// Each of these has some whole rows.
+    /// Each of these has some whole rows. Not all of them have to be part of the result.
     parts: Vec<Vec<i64>>,
+    /// Where the rows of the result are, in order.
+    pieces: Vec<Piece>,
     /// The strings that don't fit into a row.
     _texts: Vec<Vec<u8>>,
 }
 
+/// Rows that are next to each other in a part.
+#[derive(Clone, Debug)]
+pub(crate) struct Piece {
+    pub part: usize,
+    pub numbers: Range<usize>,
+}
+
 impl Rows {
+    /// All rows of the parts.
     pub(crate) fn new(columns: Vec<OutputColumn>, width: usize, parts: Vec<Vec<i64>>, texts: Vec<Vec<u8>>) -> Self {
-        Rows { columns, width, parts, _texts: texts }
+        let pieces = parts.iter().enumerate().map(|(part, numbers)| Piece { part, numbers: 0..numbers.len() }).collect();
+        Rows { columns, width, parts, pieces, _texts: texts }
+    }
+
+    /// Some of these rows, by their position among them.
+    pub(crate) fn slice(mut self, rows: Range<usize>) -> Self {
+        let (wanted, mut end) = (rows.start.saturating_mul(self.width)..rows.end.saturating_mul(self.width), 0);
+        for Piece { numbers, .. } in &mut self.pieces {
+            let start = end;
+            end += numbers.len();
+            let [from, to] = [wanted.start, wanted.end].map(|at| numbers.start + at.clamp(start, end) - start);
+            *numbers = from..to;
+        }
+        self.pieces.retain(|piece| !piece.numbers.is_empty());
+        // Nobody needs the memory of the others.
+        let mut parts = vec![vec![]; self.parts.len()];
+        self.pieces.iter().for_each(|piece| if parts[piece.part].is_empty() { parts[piece.part] = std::mem::take(&mut self.parts[piece.part]) });
+        Rows { parts, ..self }
+    }
+
+    /// The same rows in another order.
+    pub(crate) fn in_order(self, pieces: Vec<Piece>) -> Self {
+        Rows { pieces, ..self }
     }
 
     /// Makes sure that the strings of the rows stay. They are among those of so many groups, whose memory is `texts`.
@@ -38,16 +70,17 @@ impl Rows {
         if self.columns.iter().any(|column| is_text(&column)) && self.len() * 2 >= groups {
             return Ok(Rows { _texts: texts, ..self });
         }
-        let Rows { columns, width, mut parts, .. } = self;
+        let Rows { columns, width, mut parts, pieces, .. } = self;
         let mut copies = Texts::new(memory);
-        for part in &mut parts {
-            columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(part, width, column.value) })?;
+        for Piece { part, numbers } in &pieces {
+            let rows = &mut parts[*part][numbers.clone()];
+            columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(rows, width, column.value) })?;
         }
-        Ok(Rows { columns, width, parts, _texts: copies.into_chunks() })
+        Ok(Rows { columns, width, parts, pieces, _texts: copies.into_chunks() })
     }
 
     pub fn len(&self) -> usize {
-        self.parts.iter().map(|part| part.len() / self.width).sum()
+        self.pieces.iter().map(|piece| piece.numbers.len() / self.width).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -56,7 +89,7 @@ impl Rows {
 
     /// The values of each row, or `None` for null.
     pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = Option<Value<'_>>>> {
-        self.parts.iter().flat_map(|part| part.chunks_exact(self.width)).map(|row| {
+        self.pieces.iter().flat_map(|piece| self.parts[piece.part][piece.numbers.clone()].chunks_exact(self.width)).map(|row| {
             let is_present = |column: &OutputColumn| column.present.is_none_or(|p| row[p] == 1);
             let value = |column: &OutputColumn| match column.ty {
                 Type::Text => Value::Text(unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() }),

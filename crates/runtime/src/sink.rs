@@ -11,6 +11,9 @@ pub const BATCH: usize = 2048;
 
 /// A thread's end of a scan.
 pub trait Sink {
+    /// Called before the first batch of a morsel, with its number in the order of the table.
+    fn start_morsel(&mut self, _number: usize) {}
+
     /// Takes the next rows. Columns without nulls have a null pointer as their bitmap.
     ///
     /// # Safety

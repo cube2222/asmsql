@@ -64,9 +64,15 @@ Built on 2026-12-24, and only [measured roughly](20261224-strings-and-floats-pla
 
 ### Only `LIMIT`
 
-Threads add their rows to a shared counter after each batch, and drop those that are too many. Once there are enough, nothing more is read. Without a filter, the footers say how many row groups that takes. With one, the query starts with a single row group per thread. So `LIMIT 10` on a file with 98 row groups reads one of them, or three with three threads and a filter.
+**The result has the first rows of the table,** since 2026-12-24. Before that, it had whichever ones were found first.
 
-Source: `crates/compiler/src/build/order.rs`, `crates/compiler/src/sort.rs`, `crates/runtime/src/sort/`, `crates/runtime/src/rows.rs`, and `slow_storage.rs` for what is read
+- **After each batch, a thread says how many rows its morsel has so far.** Rows are only certain to be in the result once all morsels before their own are done, and then nothing more is read.
+- **Long before that, some morsels aren't needed anymore,** because those before them have enough rows already. Threads stop working on them.
+- **If a row can't be calculated,** the batch runs again with fewer rows, to find out which row it was. Everything before that still counts.
+
+Without a filter, the footers say how many row groups that takes. With one, the query starts with a single row group per thread. So `LIMIT 10` on a file with 98 row groups reads one of them, or three with three threads and a filter.
+
+Source: `crates/compiler/src/build/order.rs`, `crates/compiler/src/sort.rs`, `crates/runtime/src/sort/`, `crates/runtime/src/rows.rs` and `first.rs`, and `slow_storage.rs` for what is read
 
 ## Against DuckDB and DataFusion
 
@@ -184,7 +190,8 @@ Whether a query fails never depends on which thread is faster:
 
 - **A row that isn't in the result can't fail because of the `SELECT`.** Its expressions are only calculated after sorting and limiting.
 - **An error in a sort key or a filter always counts,** also for rows that the limit removes. The same goes for the sums of groups.
-- **With only a `LIMIT`,** other rows are just as good as one with an error. So it only counts if there aren't enough others.
+- **With only a `LIMIT`,** an error counts if its row comes before the last one that's needed. That includes rows that `OFFSET` skips.
+- **For groups with only a `LIMIT`,** other groups are just as good as one with an error. So it only counts if there aren't enough others.
 
 ## Limits
 

@@ -70,6 +70,8 @@ struct ParquetFile {
 
 /// A row group.
 pub struct Morsel {
+    /// See [`Fetch::number`].
+    number: usize,
     file: usize,
     row_group: usize,
     /// See [`Fetch::least`].
@@ -101,14 +103,17 @@ impl ParquetFile {
 
 impl ParquetTable {
     /// Opens files while others are still being searched for. Small files may take the given number of
-    /// bytes in memory.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, memory: usize) -> Result<Self> {
+    /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names.
+    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, memory: usize) -> Result<Self> {
         let left = Arc::new(AtomicUsize::new(memory));
         // Dropping this stops opening the others, if one fails.
         let mut opening = JoinSet::new();
-        let mut files: Vec<ParquetFile> = vec![];
+        let mut files: Vec<(usize, ParquetFile)> = vec![];
+        let mut count = 0;
         while let Some(file) = found.recv().await {
-            opening.spawn(ParquetFile::open(file, left.clone()));
+            let (number, left) = (count, left.clone());
+            opening.spawn(async move { ParquetFile::open(file, left).await.map(|file| (number, file)) });
+            count += 1;
             while let Some(file) = opening.try_join_next() {
                 files.push(file.expect("opening doesn't panic")?);
             }
@@ -119,7 +124,12 @@ impl ParquetTable {
         if files.is_empty() {
             return Err(Error::NoFiles);
         }
-        files.sort_by_cached_key(|file| file.storage.name());
+        if by_name {
+            files.sort_by_cached_key(|(_, file)| file.storage.name());
+        } else {
+            files.sort_unstable_by_key(|(number, _)| *number);
+        }
+        let files: Vec<ParquetFile> = files.into_iter().map(|(_, file)| file).collect();
         let (mut columns, mut unsupported) = (vec![], vec![]);
         for column in &files[0].metadata.columns {
             let in_file = |file: &ParquetFile| {
@@ -174,8 +184,9 @@ impl ParquetTable {
                 let can_match = conditions.iter().all(|c| group.can_match(c, leaf(c.column)));
                 if can_match && text_conditions.iter().all(|c| file.metadata.can_match_text(group, c, leaf(c.column))) {
                     let ranges = stored.iter().map(|(number, _)| group.range(self.columns[*number].files[i].leaf)).collect();
-                    let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING, least: Start::default() };
-                    morsels.push((Morsel { file: i, row_group, least: Start::default() }, fetch));
+                    let number = morsels.len();
+                    let fetch = Fetch { number, file: file.storage.clone(), ranges, padding: PADDING, least: Start::default() };
+                    morsels.push((Morsel { number, file: i, row_group, least: Start::default() }, fetch));
                 }
             }
         }
@@ -225,7 +236,7 @@ impl ParquetTable {
         sink: &mut impl Sink,
         stop: &Stop,
     ) -> Result<()> {
-        let is_done = || stop.is_stopped() || !stop.is_needed(&morsel.least);
+        let is_done = || stop.is_stopped() || !stop.needs(morsel.number) || !stop.is_needed(&morsel.least);
         if is_done() {
             return Ok(());
         }
@@ -248,6 +259,7 @@ impl ParquetTable {
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
         let places = (0..columns.columns.len()).map(|column| find(column).expect("all columns are read")).collect();
         let mut batch = RowGroupBatch { readers, places, rows: 0 };
+        sink.start_morsel(morsel.number);
         for start in (0..row_group.rows).step_by(BATCH) {
             if is_done() {
                 break;

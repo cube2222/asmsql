@@ -51,7 +51,7 @@ pub struct Pipelines {
     /// How many of the first filters can run in any order. The others rely on what these have ruled out, so they come after
     /// them, in this order.
     pub any_order: usize,
-    /// If set, this many rows of the table are enough, no matter which ones.
+    /// If set, only this many of the first rows of the table matter, also for errors.
     pub enough: Option<usize>,
     pub kind: Kind,
 }

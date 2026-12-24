@@ -37,6 +37,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Generated code is synchronous and never waits. Rust handles scheduling and IO around it.
 - Tokio does the IO, and separate threads of our own do the CPU work.
 - The optimizer starts out rule-based. E-graphs are deferred.
+- What's known about the number of rows are two separate things: the most that there can be, for everything that would give wrong results otherwise, and an estimate, which is only for speed.
 - Scans only read the fields that a query uses. The eventual optimizer has to make sure of that for all queries, not only simple ones.
 - Anything that has to wait mid-query, such as a lookup in an external database, splits the pipeline.
 - `GROUP BY` first groups in a small table per thread, then merges partitions, and switches to partitioning rows directly if few of them share a group. Groups have to fit in memory for now, or the query fails. By default, they may take half of the machine's memory.
@@ -50,7 +51,9 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 ## Order of rows
 
-- Without `ORDER BY`, rows come in the order of the file or table, also with a filter or a `LIMIT`, as in DuckDB. So the same query always returns the same rows. This isn't built yet for queries with a filter.
+- Without `ORDER BY`, rows come in the order of the file or table, also with a filter or a `LIMIT`, as in DuckDB. So the same query on a file always returns the same rows.
+- Across the files of a pattern, or the objects of a bucket, no order is promised. They happen to be sorted by name today, but that can go if it costs speed.
+- With only a `LIMIT`, an error counts if its row comes before the last one that's needed.
 
 ## JSON and CSV
 

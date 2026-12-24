@@ -2,7 +2,7 @@
 //! filtering, only for these.
 
 use crate::{
-    Result,
+    Error, Result,
     kernels::{compile, decode},
     order::{Order, Shared},
     sink::{BATCH, BatchKernel},
@@ -215,6 +215,9 @@ pub struct Batch<'a> {
     can_read_some: bool,
     /// For each filter, and for all of them together, whether few rows passed the last time.
     few_pass: Vec<bool>,
+    /// Whether a row that fails only means that there are no more rows after it, and its error, if there was one.
+    ends_at_errors: bool,
+    failed: Option<Error>,
 
     rows: usize,
     is_filtered: bool,
@@ -253,6 +256,8 @@ impl<'a> Batch<'a> {
             has_read_some: false,
             can_read_some: true,
             few_pass: vec![false; filters.kernels.len() + 1],
+            ends_at_errors: false,
+            failed: None,
             rows: 0,
             is_filtered: false,
             left: None,
@@ -266,6 +271,16 @@ impl<'a> Batch<'a> {
         };
         batch.reorder();
         batch
+    }
+
+    /// From now on, batches end before the first row that fails.
+    pub fn ending_at_errors(self) -> Self {
+        Batch { ends_at_errors: true, ..self }
+    }
+
+    /// Why the last batch ended before its last row, if it did.
+    pub fn take_error(&mut self) -> Option<Error> {
+        self.failed.take()
     }
 
     fn reorder(&mut self) {
@@ -330,13 +345,13 @@ impl<'a> Batch<'a> {
 
     unsafe fn filter(&mut self, source: &mut dyn Columns, position: usize, state: &GroupState) -> Result<()> {
         let number = self.order[position];
-        let (kernel, before) = (&self.filters.kernels[number], self.count());
+        let kernel = &self.filters.kernels[number];
         self.load(source, &kernel.reads, position);
-        let mut state = GroupState { rows: self.numbers.as_mut_ptr(), ..*state };
-        unsafe { kernel.run(&mut self.columns, before, self.few_pass[number], &raw mut state)? };
+        let numbers = self.numbers.as_mut_ptr();
+        let (before, state) = unsafe { self.run_kernel(kernel, self.few_pass[number], |_| GroupState { rows: numbers, ..*state })? };
         let (passed, kept) = (state.passed as usize, state.buffered as usize);
         self.few_pass[number] = passed * FEW_PASS < before;
-        if kept == before {
+        if kept == self.count() {
             return Ok(());
         }
         let mut left = std::mem::take(&mut self.unused);
@@ -396,6 +411,49 @@ impl<'a> Batch<'a> {
         self.load(source, &kernel.reads, all);
         unsafe { kernel.run(&mut self.columns, rows, few_pass, state) }
     }
+
+    /// The same for rows of the result, which can end at an error. Takes the state for a number of rows.
+    ///
+    /// # Safety
+    /// See [`Batch::run`].
+    pub unsafe fn run_rows(&mut self, source: &mut dyn Columns, kernel: &TableKernel, state: impl Fn(usize) -> GroupState) -> Result<GroupState> {
+        let all = self.filters.kernels.len();
+        let (kernel, few_pass) = if self.is_filtered { (&kernel.left, false) } else { (&kernel.all, self.few_pass[all]) };
+        self.load(source, &kernel.reads, all);
+        Ok(unsafe { self.run_kernel(kernel, few_pass, state)? }.1)
+    }
+
+    /// Runs a kernel over the rows that are left, or those before the first error. Returns how many rows these are.
+    unsafe fn run_kernel(&mut self, kernel: &BatchKernel, few_pass: bool, state: impl Fn(usize) -> GroupState) -> Result<(usize, GroupState)> {
+        let (rows, columns) = (self.count(), &mut self.columns);
+        let mut run = |rows: usize| {
+            let mut state = state(rows);
+            if rows > 0 {
+                unsafe { kernel.run(columns, rows, few_pass, &raw mut state)? };
+            }
+            Ok(state)
+        };
+        if self.ends_at_errors { run_until_error(rows, &mut self.failed, run) } else { Ok((rows, run(rows)?)) }
+    }
+}
+
+/// Takes something that works with some of the first rows, or fails if there's a row among them that does. Runs it for all
+/// rows before the first one of these, and returns how many they are.
+fn run_until_error<T>(rows: usize, failed: &mut Option<Error>, mut run: impl FnMut(usize) -> Result<T>) -> Result<(usize, T)> {
+    match run(rows) {
+        Err(error @ Error::Compiler(_)) => *failed = Some(error),
+        result => return Ok((rows, result?)),
+    }
+    // It always works without any rows.
+    let (mut works, mut fails) = (0, rows);
+    while fails - works > 1 {
+        let middle = (works + fails) / 2;
+        match run(middle) {
+            Ok(_) => works = middle,
+            Err(error) => (fails, *failed) = (middle, Some(error)),
+        }
+    }
+    Ok((works, run(works)?))
 }
 
 /// The code of a pipeline over a table.

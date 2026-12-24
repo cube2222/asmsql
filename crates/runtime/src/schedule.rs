@@ -59,11 +59,12 @@ pub struct Stop {
     cancel: Cancel,
     enough: Cancel,
     bound: Arc<SharedBound>,
+    end: Arc<AtomicUsize>,
 }
 
 impl Stop {
     pub fn new(cancel: &Cancel) -> Self {
-        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(SharedBound::new()) }
+        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(SharedBound::new()), end: Arc::new(AtomicUsize::new(usize::MAX)) }
     }
 
     /// Rows after this aren't good enough anymore.
@@ -79,6 +80,16 @@ impl Stop {
     /// Whether some rows may still be good enough, given the smallest start that they can have.
     pub fn is_needed(&self, least: &Start) -> bool {
         self.bound.admits(least)
+    }
+
+    /// From the morsel with this number on, no more rows are needed.
+    pub fn end_at(&self, morsel: usize) {
+        self.end.fetch_min(morsel, Relaxed);
+    }
+
+    /// Whether more rows of a morsel may be needed, going by its number.
+    pub fn needs(&self, morsel: usize) -> bool {
+        morsel < self.end.load(Relaxed)
     }
 
     pub fn enough(&self) {
@@ -164,6 +175,8 @@ impl BufferPool {
 
 /// The byte ranges that a morsel needs, all from one file.
 pub struct Fetch {
+    /// The number of the morsel, in the order of the table.
+    pub number: usize,
     pub file: Arc<dyn Storage>,
     pub ranges: Vec<Range<u64>>,
     /// Readable bytes after each range.
@@ -202,8 +215,8 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     let all = async {
         for (morsel, fetch) in morsels {
             let reservation = budget.reserve(fetch.bytes()).await;
-            // The best ones come first, so the others aren't needed either.
-            if !stop.is_needed(&fetch.least) {
+            // They come in the order of the table, or with the best ones first, so the others aren't needed either.
+            if !stop.needs(fetch.number) || !stop.is_needed(&fetch.least) {
                 break;
             }
             let (ready, pool) = (ready.clone(), pool.clone());

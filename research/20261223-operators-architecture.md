@@ -255,7 +255,7 @@ Neither helps when ordering by an aggregate such as `COUNT(*)`, because its valu
 
 Kuba raised the question of how a `LIMIT` stops the nodes underneath it.
 
-**Plan, built.** A `LIMIT` has a shared row counter and a "done" flag, next to the general [cancel signal](20261223-execution-and-io.md#plan). Workers add their rows to the counter once per batch, after filtering, and check the flag between batches, so the hot loop pays nothing and each worker overshoots by at most a batch. When it's set, no more morsels are handed out and pending IO is dropped.
+**Plan, built.** A `LIMIT` has a "done" flag, next to the general [cancel signal](20261223-execution-and-io.md#plan). Workers say how many rows they found once per batch, after filtering, and check the flag between batches, so the hot loop pays nothing. When it's set, no more morsels are handed out and pending IO is dropped. For rows of a table, it's set once the first rows are known, and for groups, once there are enough of any.
 
 It also starts small. Without a filter, the footers say how many row groups are needed, and with one, reading starts with one row group per thread. ([Results](20261223-sorting-results.md#only-limit))
 

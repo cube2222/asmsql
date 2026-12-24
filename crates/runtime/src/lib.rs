@@ -2,6 +2,7 @@
 
 mod batch;
 mod bound;
+mod first;
 mod groups;
 mod kernels;
 mod limit;
@@ -155,7 +156,7 @@ impl Engine {
         self.tables.insert(name.into(), Arc::new(table.into()));
     }
 
-    /// Opens local Parquet files as a single table.
+    /// Opens local Parquet files as a single table, with their rows in this order.
     pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<ParquetTable> {
         self.open_storage(parquet::local_files(paths)?)
     }
@@ -164,13 +165,13 @@ impl Engine {
         let (sender, found) = unbounded_channel();
         files.into_iter().for_each(|file| sender.send(file).expect("the channel is open"));
         drop(sender);
-        self.io.block_on(ParquetTable::open(found, self.memory_for_files()))
+        self.io.block_on(ParquetTable::open(found, false, self.memory_for_files()))
     }
 
     /// Opens all Parquet files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
     pub fn open_s3(&self, url: &str, cancel: &Cancel) -> Result<ParquetTable> {
         let (sender, found) = unbounded_channel();
-        let open = async { tokio::try_join!(self.s3.find(url, sender), ParquetTable::open(found, self.memory_for_files())) };
+        let open = async { tokio::try_join!(self.s3.find(url, sender), ParquetTable::open(found, true, self.memory_for_files())) };
         self.io.block_on(async {
             tokio::select! {
                 opened = open => opened.map(|((), table)| table),

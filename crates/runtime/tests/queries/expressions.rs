@@ -4,7 +4,7 @@
 
 use crate::{common::*, memory::table};
 use compiler::Error::{DivisionByZero, OutOfRange, SumOverflow};
-use runtime::{Error::Compiler, MemoryColumn, MemoryTable, Type, Value};
+use runtime::{Engine, Error::Compiler, Filtering, MemoryColumn, MemoryTable, Options, Type, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const UNUSUAL: [f64; 16] = [
@@ -1108,14 +1108,17 @@ fn failures_with_limits() {
         ("SELECT k FROM t WHERE i + i > 0 ORDER BY k LIMIT 1", None),
         ("SELECT k FROM t WHERE i + i > 0 ORDER BY k >= 0 LIMIT 1", None),
         ("SELECT k FROM t GROUP BY k HAVING max(i) + max(i) > 0 ORDER BY k >= 0 LIMIT 1", None),
-        // Rows only fail together with the rest of their batch.
+        // Only the last row fails.
         ("SELECT i + 1 FROM t LIMIT 1", Some(1)),
+        ("SELECT i + 1 FROM t LIMIT 4999", Some(4999)),
+        ("SELECT i + 1 FROM t LIMIT 1 OFFSET 4998", Some(1)),
+        ("SELECT i + 1 FROM t LIMIT 1 OFFSET 4999", None),
         ("SELECT i + 1 FROM t LIMIT 5000", None),
-        // Here, the first row that could be used is one of those.
-        ("SELECT reversed + 1 FROM t LIMIT 1", Some(1)),
-        ("SELECT CAST(reversed AS INTEGER) FROM t LIMIT 1", Some(1)),
+        // Here, it's the first one.
+        ("SELECT reversed + 1 FROM t LIMIT 1", None),
+        ("SELECT CAST(reversed AS INTEGER) FROM t LIMIT 1", None),
         ("SELECT i + 1 FROM t", None),
-        ("SELECT k FROM t WHERE i + i > 0 LIMIT 1", Some(1)),
+        ("SELECT k FROM t WHERE i + i > 0 LIMIT 4999", Some(4999)),
         ("SELECT k FROM t WHERE i + i > 0 LIMIT 5000", None),
         ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 4999", Some(4999)),
         ("SELECT k, max(i) + 1 FROM t GROUP BY k LIMIT 1 OFFSET 4999", None),
@@ -1140,6 +1143,57 @@ fn failures_with_limits() {
                 (Ok(result), Some(rows)) => assert_eq!(result.rows.len(), rows, "{sql} -- {name}"),
                 (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero)), None) => {}
                 (result, _) => panic!("{sql} -- {name}: {:?}", result.map(|result| result.rows.len())),
+            }
+        }
+    }
+}
+
+/// Without an order, an error in a filter or a result counts if its row comes before the last one that's needed.
+#[test]
+fn failures_after_the_first_rows() {
+    const ROWS: i64 = 20_000;
+    let directory = Directory::new("expressions-test-first-rows");
+    let path = directory.0.join("t.parquet");
+    let mut random = Random(11);
+    for round in 0..12 {
+        // These rows fail, unless another condition rules them out.
+        let bad: Vec<i64> = (0..1 + round % 4).map(|_| random.below(ROWS as usize) as i64).collect();
+        let list = bad.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
+        let select = format!("SELECT range::INTEGER AS k, (range IN ({list}))::INTEGER AS bad, 'row number ' || range % 7 AS s FROM range({ROWS})");
+        duckdb(&format!("COPY ({select}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE {});\n", path.display(), 2048 * (1 + round)));
+        let mut engines = vec![("default", engine())];
+        for (name, filtering) in [("filters first", Filtering::First), ("in any order", Filtering::AnyOrder), ("together", Filtering::Together)] {
+            engines.push((name, Engine::new(Options { threads: 1 + round % 4, filtering, ..Default::default() })));
+        }
+        engines.iter_mut().for_each(|(_, engine)| engine.add("t", engine.open(&[&path]).unwrap()));
+        for (filter, passes) in [
+            ("TRUE", (|_| true) as fn(i64) -> bool),
+            ("k % 3 = 0", |k| k % 3 == 0),
+            ("s LIKE '%5'", |k| k % 7 == 5),
+            ("s LIKE '%5' AND k % 100 < 50 AND s <> 'x'", |k| k % 7 == 5 && k % 100 < 50),
+        ] {
+            let needed: Vec<i64> = (0..ROWS).filter(|k| passes(*k)).collect();
+            let before = needed.iter().position(|k| bad.contains(k)).unwrap_or(usize::MAX);
+            for needed_rows in [1, before.saturating_sub(1), before, before.saturating_add(1), needed.len()] {
+                let end = needed_rows.min(needed.len());
+                let offset = random.below(end + 1);
+                let limits = format!("LIMIT {} OFFSET {offset}", end - offset);
+                // The error is in the filter, or in the result.
+                for sql in [format!("SELECT k FROM t WHERE {filter} AND 5 // (1 - bad) = 5 {limits}"), format!("SELECT k * (5 // (1 - bad)) FROM t WHERE {filter} {limits}")] {
+                    for (name, engine) in &engines {
+                        let context = format!("{sql} -- {name}, {bad:?} are bad");
+                        match engine.query(&sql) {
+                            Ok(result) => {
+                                assert!(end <= before || end == offset, "{context}: it should fail");
+                                let factor = if sql.starts_with("SELECT k *") { 5 } else { 1 };
+                                let expected: Vec<_> = needed[offset..end].iter().map(|k| [Some(Cell::Number((k * factor) as i128))]).collect();
+                                assert_eq!(cells(&result), expected, "{context}");
+                            }
+                            Err(Compiler(DivisionByZero)) => assert!(end > before, "{context}: it should not fail"),
+                            Err(error) => panic!("{context}: {error}"),
+                        }
+                    }
+                }
             }
         }
     }

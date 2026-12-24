@@ -94,11 +94,12 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### Small: rows in the order of the file
 
-**This is next.** It waited for sorting by strings, which changed the same code. Without `ORDER BY`, rows should come in the [order of the file](clarifications.md#order-of-rows), also with a filter or a `LIMIT`. (Kuba, 2026-12-24)
+**Done** on 2026-12-24. Without `ORDER BY`, rows come in the [order of the file](clarifications.md#order-of-rows), also with a filter or a `LIMIT`. (Kuba)
 
 - **Every morsel has a number,** and the rows that a thread finds are put in this order at the end. No rows have to be sorted for that.
 - **With `LIMIT`,** rows only count once all morsels before them are done. So a query with a filter may read a bit more before it stops.
-- **The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) get simpler:** with only a `LIMIT`, an error counts if its row comes before the last one that's needed.
+- **The [rules for errors](research/20261223-sorting-results.md#rules-for-errors) got simpler:** with only a `LIMIT`, an error counts if its row comes before the last one that's needed.
+- **Groups without `ORDER BY`** still come in any order, and so do rows whose sort keys are the same.
 
 ### 3. Joins
 
@@ -262,6 +263,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
+  src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
   src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings
   src/text.rs                 copies of strings that outlive the pages they are from

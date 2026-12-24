@@ -470,3 +470,20 @@ fn types_and_outputs() {
         check(query, engine.query(query), expected);
     }
 }
+
+/// Several threads each take a part of the table.
+#[test]
+fn rows_come_in_the_order_of_the_table() {
+    const ROWS: i64 = 1_000_000;
+    let mut engine = Engine::new(Options { threads: 4, ..Default::default() });
+    engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&(0..ROWS).collect::<Vec<_>>()))]));
+    for (filter, step) in [("", 1), ("WHERE k % 7 = 0", 7), ("WHERE k % 100000 = 0", 100_000)] {
+        for (limit, offset) in [(ROWS, 0), (1, 0), (10, 5), (5000, 0), (3, 140_000), (100_000, 100)] {
+            let rows = engine.query(&format!("SELECT k FROM t {filter} LIMIT {limit} OFFSET {offset}")).unwrap().rows;
+            let expected = (0..ROWS).step_by(step).skip(offset).take(limit as usize).map(runtime::Value::Integer);
+            assert!(rows.iter().map(|mut row| row.next().unwrap().unwrap()).eq(expected), "{filter} LIMIT {limit} OFFSET {offset}");
+        }
+        let rows = engine.query(&format!("SELECT k FROM t {filter}")).unwrap().rows;
+        assert!(rows.iter().map(|mut row| row.next().unwrap().unwrap()).eq((0..ROWS).step_by(step).map(runtime::Value::Integer)), "{filter}");
+    }
+}

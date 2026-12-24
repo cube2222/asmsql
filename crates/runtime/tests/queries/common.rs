@@ -448,7 +448,8 @@ pub fn expected_in_order(setup: &str, queries: &[RowQuery]) -> Vec<Result<Vec<Ro
 }
 
 /// Checks that the rows have the right keys, and that each of them exists, or whether it's right that the query fails.
-/// Rows with the same keys can come in any order, and with a limit, any of them can be left out.
+/// Rows with the same keys can come in any order, and with a limit, any of them can be left out. Rows of a table that aren't
+/// sorted have to come in its order.
 pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::QueryResult>, all: &Result<Vec<Row>, String>) {
     let context = || format!("{}\n-- in DuckDB: {}\n-- {name}", query.sql, query.all);
     let takes_any = !query.sorts && query.limit.is_some();
@@ -464,13 +465,23 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
     let (rows, ours) = match (all, ours) {
         // Nothing has to be calculated.
         (_, Some(ours)) if query.limit == Some(0) => return assert!(ours.is_empty(), "{}", context()),
-        // The filter, a sum or a key fails, which always counts, unless other rows are just as good.
+        // The filter, a sum or a key fails. That always counts, unless other groups are just as good, or there are enough rows
+        // before that one.
         (Err(_), None) => return,
         (Err(error), Some(ours)) => return assert!(takes_any && ours.len() == query.limit.unwrap(), "{}: {error}", context()),
         (Ok(rows), ours) => (rows.iter().map(|row| printed_again(row, &are_floats)).collect::<Vec<_>>(), ours),
     };
     let fails = |row: &&Row| row[query.outputs] == Some(Cell::Text("true".into()));
     let range = query.offset.min(rows.len())..query.limit.map_or(rows.len(), |limit| (query.offset + limit).min(rows.len()));
+    if !query.sorts && !query.grouped {
+        // Those that `OFFSET` skips count as well.
+        assert_eq!(ours.is_none(), rows[..range.end].iter().any(|row| fails(&row)), "{}: whether it fails", context());
+        let expected: Vec<_> = rows[range].iter().map(|row| &row[..query.outputs]).collect();
+        let Some(ours) = &ours else { return };
+        let differs = ours.iter().zip(&expected).position(|(ours, theirs)| ours != theirs);
+        assert!(ours.len() == expected.len() && differs.is_none(), "{}: {} rows instead of {}, and the first other one is {differs:?}", context(), ours.len(), expected.len());
+        return;
+    }
     // Then it's up to chance which rows are skipped, so all of them can count.
     let skips_any = rows.windows(2).all(|pair| pair[0][query.outputs + 1..] == pair[1][query.outputs + 1..]);
     let (mut start, mut must_fail, mut can_fail) = (0, false, false);

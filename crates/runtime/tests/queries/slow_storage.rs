@@ -200,6 +200,24 @@ fn a_limit_stops_reading() {
     assert_eq!(run("SELECT a, count(*) FROM t GROUP BY a LIMIT 7"), (7, ROWS.div_ceil(2048)));
 }
 
+/// Row groups arrive in any order, and three threads take them.
+#[test]
+fn rows_come_in_the_order_of_the_file() {
+    let (engine, _) = setup(Duration::from_millis(5), Fails::Never, 1 << 30);
+    for filter in ["", "WHERE a < 500", "WHERE a = 7"] {
+        let sql = format!("SELECT v, a FROM t {filter}");
+        let all = results(&format!("CREATE VIEW t AS {};\n", table()), std::slice::from_ref(&sql)).remove(0).unwrap();
+        assert!(cells(&engine.query(&sql).unwrap()) == all, "{sql}");
+        for (limit, offset) in [(1, 0), (10, 0), (10, 100), (3000, 0), (5000, 20_000), (100_000, 50_000)] {
+            let expected = &all[offset.min(all.len())..(offset + limit).min(all.len())];
+            for _ in 0..3 {
+                let ours = cells(&engine.query(&format!("{sql} LIMIT {limit} OFFSET {offset}")).unwrap());
+                assert!(ours == expected, "{sql} LIMIT {limit} OFFSET {offset}: {} rows instead of {}", ours.len(), expected.len());
+            }
+        }
+    }
+}
+
 /// Nothing comes before the smallest value, so once there are enough rows with it, the rest doesn't matter.
 #[test]
 fn the_best_possible_rows_stop_reading() {

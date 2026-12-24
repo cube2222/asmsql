@@ -59,7 +59,7 @@ Why we chose what we did, where it isn't obvious:
 
 ## Floats and text
 
-**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude suggested what we do here, and Kuba agreed to all of it on 2026-12-24. Only comparing floats, their order, and equality of text are built.
+**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude suggested what we do here, and Kuba agreed to it on 2026-12-24. The rows about `ILIKE` and `ESCAPE` came later that day, and Kuba hasn't commented on them yet. Everything about text is built. Of floats, only comparing them and their order are, so far.
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
@@ -70,6 +70,10 @@ Why we chose what we did, where it isn't obvious:
 | `CAST(1e300 AS FLOAT)` | Error | Infinity | Error |
 | `7.5::DOUBLE // 2` | 3.75 | Not supported | Not supported |
 | `'a%b' LIKE 'a\%b'` | False | True | True |
+| A pattern that ends with its `ESCAPE` character | Error | Only supports `\` | Error |
+| `ESCAPE ''` | Nothing is escaped | Error | Nothing is escaped |
+| `'İ' ILIKE 'i'` | True | False | True |
+| `'ς' ILIKE 'Σ'`, `'ſ' ILIKE 's'` | False | True | False |
 | `WHERE x > 100`, `NaN` in a file from PyArrow | Can miss it | Can miss it | Can miss it |
 | `WHERE x < 100`, the same file | Can return it | Never returns it | Never returns it |
 | `max(x)`, the same file | Can miss it | Misses it without a filter | Finds it |
@@ -79,6 +83,8 @@ Why we chose what we did, where it isn't obvious:
 - **Casts round to the closest number,** and to the even one in the middle, instead of cutting off the digits.
 - **`//` is for whole numbers.** In DuckDB, it's the same as `/` for others.
 - **`\` in `LIKE`** makes the next character stand for itself, also without `ESCAPE`. Someone who writes `\%` most likely means that.
+- **`ILIKE`** works as in DuckDB: two characters match if they have the same lowercase. So ς, which is only used at the end of words, doesn't match Σ, whose lowercase is σ. (Claude)
+- **Text that isn't valid UTF-8** can give any result in `LIKE` and `length`, as long as it's safe. (Claude)
 - **`NaN` in files:** PyArrow leaves it out of the smallest and largest value in the footer. So filters can skip a row group although it has a `NaN` that should pass, such as with `x > 100`, `x <> 3` or `x = 'NaN'`. Both engines do that, and find the same `NaN` in files from DuckDB, which has no such values in the footer if there's a `NaN`. We do the same for now. (Kuba, 2026-12-24)
   - **Only filters trust the largest value.** For everything else, we assume that there could be a `NaN`. Otherwise, sorting would return wrong numbers, because it only gives each value as many bits as its bounds need.
   - **DuckDB also returns `NaN` for `x < 100`,** if the footer says that the whole row group is smaller. (The explanation is ours, we only saw the result.)
@@ -94,6 +100,8 @@ They agree on these, so we do the same:
 - `7.5 % 0` with floats is `NaN`, and `-7.5 % 2` is -1.5.
 - Text is ordered by its bytes, so `é` comes after `z`. An empty string isn't null.
 - `length` counts characters, and `_` in `LIKE` stands for one, not for a byte.
+- A `\` at the end of a pattern stands for itself, if there's no `ESCAPE`.
+- `é` and `É` are the same for `ILIKE`, and so are `k` and the sign for Kelvin.
 
 The scripts for this weren't kept.
 

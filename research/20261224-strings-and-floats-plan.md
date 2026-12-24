@@ -2,7 +2,7 @@
 
 The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it is. It builds on the [design for strings](20261223-operators-architecture.md#strings), which Kuba agreed to on 2026-12-23.
 
-**Status on 2026-12-24:** the base is built and tested, and what was open is done. Tracks 1, 2, 3 and 5 are being built at the same time. Track 4 follows after track 2, because it needs the order of strings. (Kuba agreed)
+**Status on 2026-12-24:** the base is built and tested, and what was open is done. Track 2 is merged. Tracks 1, 3, 4 and 5 are being built at the same time. (Kuba agreed)
 
 **Everything here is a plan.** Kuba gave the go-ahead for the base and the parallel tracks on 2026-12-24, before the details were written down. So the details are from Claude, and Kuba hasn't commented on them yet.
 
@@ -90,6 +90,8 @@ Each one gets an agent and a workspace of its own. The [rules](../current_status
 - **Strings in the random Parquet files** of the tests, which don't have any yet.
 
 ### 2. String functions
+
+**Done,** apart from functions of keys that are text, which need track 3. Careful measurements are still missing. A rough one on a busy machine had 24 of 25 queries 1.5 to 3.7x faster than the better of DuckDB and DataFusion. The exception compares two columns of short strings in the same table, where DuckDB takes 1 ms and we take 15. (Measured by the agent for this track)
 
 - **`LIKE`, `ILIKE`, `<`, `IN`, `BETWEEN`, comparing two columns, `length` and `strlen`,** as generated code with SIMD.
 - **Functions of a string after grouping,** such as `HAVING k LIKE 'a%'`. There, no column is read, so the code has to go into the loop over groups. `TextFunction::emit` is made for that.

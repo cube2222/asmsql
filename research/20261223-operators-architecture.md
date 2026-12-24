@@ -125,7 +125,12 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 - **Where to switch** has to be measured on synthetic data, with different survival rates, lengths, and with and without dictionaries. It shouldn't come from one benchmark query.
 - **With a large dictionary and few rows left,** once per entry can be more work than once per row. That has to be part of the decision.
 
-**The order of filters** changes between morsels, based on the time that each one takes and the rows that it removes. Filters that can fail keep their place.
+**The order of filters** changes while a query runs, based on the time that each one takes and the rows that it removes. Filters that can fail keep their place.
+
+**Built** on 2026-12-24, in `crates/runtime/src/order.rs`. The code doesn't depend on types, but it only matters for text so far, because all conditions on numbers count as a single filter.
+
+- **The best filter to start with** takes the least time per row that it removes. That's only known for a filter that gets all rows, so threads sometimes try another one first, for up to 3% of the time.
+- **All threads share what they measured,** and sort the filters again after every 8 batches. Only the last 200,000 rows count, so that the order can follow the data.
 
 **Loose ideas.** For plain strings, which are most of the bytes in ClickBench:
 

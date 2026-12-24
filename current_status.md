@@ -53,10 +53,11 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **Where we are:** everything is in the [detailed plan](research/20261224-strings-and-floats-plan.md), with what the base does and what each track has to do.
 
-- **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Strings can be compared with `=` and `<>`, and floats with constants. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
+- **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Floats can be compared with constants. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
+- **String functions work:** `LIKE`, `ILIKE`, comparisons, `IN`, and the length. Filters on strings change their order while a query runs, and row groups are skipped by their smallest and largest string.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
-- **Running now:** four tracks with an agent each, on the [remote machine](#practical-notes): reading strings, string functions, grouping, and floats. Sorting follows once string functions are merged. Kuba agreed to that on 2026-12-24.
+- **Running now:** four tracks with an agent each, on the [remote machine](#practical-notes): reading strings, grouping, sorting, and floats. String functions are merged since 2026-12-24. Kuba agreed to that on the same day.
 
 #### Strings
 
@@ -207,7 +208,8 @@ crates/compiler/            SQL → functions for the backend
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
-  src/text.rs                 what strings look like, and functions of them, such as `= 'x'`, with their kernels
+  src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
+  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
   src/generate/batch.rs         loops over batches, with SIMD
@@ -229,6 +231,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
   src/kernels.rs              compiles kernels, and keeps the shared ones
   src/batch.rs                reads the columns of a batch when they're needed, and filters first if few rows are left
+  src/order.rs                chooses the order of filters while a query runs
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
@@ -239,6 +242,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/result.rs               the rows of a result, and their values with types
   src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
+  tests/queries/text.rs       random conditions on strings, and filters in any order
   tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
@@ -606,6 +610,7 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Things that cost time before:**
 
+- On the remote machine, `/tmp` is in memory, with a quota of 7.7 GB for everything together. Several Cargo build folders in there filled it, and tests failed. Put them under `target/` instead.
 - `scripts/compare/compare.py` can't show differences below about 3%, because each process is a bit faster or slower than others. For less, start at least 10 processes per version, compare their medians, and include the old version twice to see the noise. A single thread (`taskset -c 2`) shows extra work best, but hides waiting.
 - Short queries need a warm-up of about 0.1 s before measuring, and the same one for all engines. Without it, the CPU isn't at full speed yet, and a query of 1.4 ms looked like 2.7 ms.
 - On Linux, how a file got into the page cache matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory. Dropping the file from the cache (`posix_fadvise` with `DONTNEED`) and reading it again from start to end fixed it. Do this for all files before a full benchmark. Other queries got up to 17% slower after that, with the same code, so always compare versions in turns, and never with older numbers.

@@ -11,11 +11,13 @@
 //!    (`lookup.rs`). That happens in [`Batch`](crate::batch::Batch), where a lookup is one of the filters. It only writes down the
 //!    first matching row, and nothing is copied yet.
 //! 2. These rows are stored, together with the numbers of the matching ones in other tables, and get a hash table.
-//! 3. For the last table, `copies.rs` makes all combinations of a row and its matches, and gets the columns of the stored tables.
+//! 3. What to read next is decided after every table, by a rule that can ask for estimates (`estimates.rs`).
+//! 4. For the last table, `copies.rs` makes all combinations of a row and its matches, and gets the columns of the stored tables.
 //!    Every row that arrives there has a match everywhere, so none of this work is thrown away. Unless there's a condition that no
 //!    lookup can check.
 
 mod copies;
+mod estimates;
 mod lookup;
 mod store;
 mod table;
@@ -23,7 +25,7 @@ mod table;
 pub use lookup::{Lookup, LookupBuffers};
 
 use crate::{
-    Engine, Error, Input, Result, Rows, Table,
+    Engine, Error, Input, Part, Result, Rows, Table,
     batch::{Batch, Filtering, Filters, TextKernels},
     limit::QueryMemory,
     schedule::{Cancel, Stop},
@@ -31,6 +33,7 @@ use crate::{
 };
 use compiler::{Finished, JoinRule, Joins, LastStage, Scan, Stage};
 use copies::Copies;
+use estimates::{Asked, Samples};
 use std::sync::Arc;
 use table::StoredTable;
 
@@ -39,13 +42,16 @@ use table::StoredTable;
 pub struct JoinOptions {
     /// Decides in which order the tables are read.
     pub rule: JoinRule,
+    /// How many rows can be stored in the time that it takes to look at some rows of a table. It's only worth it if a wrong choice
+    /// could store more than that.
+    pub sample_price: usize,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
 
 impl Default for JoinOptions {
     fn default() -> Self {
-        JoinOptions { rule: Arc::new(|joins, finished| joins.smallest_first(finished, None)), hash_mask: u64::MAX }
+        JoinOptions { rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)), sample_price: 20_000, hash_mask: u64::MAX }
     }
 }
 
@@ -65,8 +71,9 @@ impl Engine {
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
         }
+        let samples = Samples::default();
         loop {
-            let stages = (self.options.joins.rule)(joins, &run.finished);
+            let stages = (self.options.joins.rule)(joins, &run.finished, &Asked { run: &run, samples: &samples });
             debug_assert!(joins.is_valid(&run.finished, &stages), "{stages:?} after {:?}", run.finished);
             let stage = &stages[0];
             if stages.len() == 1 {
@@ -101,12 +108,19 @@ impl Run<'_> {
         let shared = store::Shared::new(&plan, &joins.tables[stage.table], stage, &self.stored);
         let filters = self.filters(&plan.scan, shared.reads());
         let start = || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory));
-        let workers = engine.scan(&self.tables[stage.table], &plan.scan, &Stop::new(cancel), start)?;
+        let workers = engine.scan(&self.tables[stage.table], &plan.scan, Part::All, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
 
         let table = StoredTable::new(rows, &plan.key, engine.options.joins.hash_mask, memory, cancel)?;
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
-        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, columns });
+        // Strings take two numbers.
+        let places = stage.keys.iter().scan(0, |next, key| {
+            let (at, is_text) = (*next, plan.key.texts.contains(next));
+            *next += 1 + is_text as usize;
+            Some((*key, (!is_text).then_some(at)))
+        });
+        let key_ranges = places.filter_map(|(key, at)| Some((key, table.key_range(at?)?))).collect();
+        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, key_ranges, columns });
         self.stored.push((stage.table, table));
         Ok(self.finished.last().expect("it was just added").rows)
     }
@@ -133,7 +147,7 @@ impl Input for LastTable<'_> {
         let copies = Copies::new(self.last, self.stage, &functions, &run.stored, run.memory)?;
         let filters = run.filters(scan, copies.reads());
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));
-        Ok(run.engine.scan(&run.tables[self.stage.table], scan, stop, start)?.into_iter().map(|worker| worker.inner).collect())
+        Ok(run.engine.scan(&run.tables[self.stage.table], scan, Part::All, stop, start)?.into_iter().map(|worker| worker.inner).collect())
     }
 }
 

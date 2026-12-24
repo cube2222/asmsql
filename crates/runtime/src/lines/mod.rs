@@ -226,7 +226,7 @@ impl LineFile {
 /// One or more files with the same columns.
 pub struct LineTable {
     files: Vec<LineFile>,
-    format: Box<dyn Format>,
+    format: Arc<dyn Format>,
     columns: Vec<Column>,
     /// See [`Schema::most_rows`].
     most_rows: usize,
@@ -278,14 +278,14 @@ impl LineTable {
         let mut files: Vec<LineFile> = files.into_iter().map(|(_, file)| file).collect();
         let is_remote = files.iter().any(|file| file.storage.is_remote());
         let sample = sample::read(&mut files, options.sample).await?;
-        let (format, columns, shortest): (Box<dyn Format>, _, _) = match format {
+        let (format, columns, shortest): (Arc<dyn Format>, _, _) = match format {
             LineFormat::Json => {
                 let (json, columns) = json::Json::new(&sample)?;
-                (Box::new(json), columns, json::SHORTEST_LINE)
+                (Arc::new(json), columns, json::SHORTEST_LINE)
             }
             LineFormat::Csv { delimiter } => {
                 let (csv, columns) = csv::Csv::new(&sample, files.len(), delimiter)?;
-                (Box::new(csv), columns, csv::SHORTEST_LINE)
+                (Arc::new(csv), columns, csv::SHORTEST_LINE)
             }
         };
         // The last line doesn't need a line break.
@@ -309,6 +309,12 @@ impl LineTable {
         let size = self.files.iter().map(|file| file.size as usize).sum();
         let estimated_rows = self.density.rows(size).min(self.most_rows);
         Schema { most_rows: self.most_rows, estimated_rows, columns: self.columns.clone(), unsupported: vec![] }
+    }
+
+    /// A small table with some lines from many places of this one.
+    pub(crate) async fn sample(&self) -> Result<LineTable> {
+        let files = sample::lines(&self.files, self.density, &self.format).await?;
+        Ok(LineTable { files, format: self.format.clone(), columns: self.columns.clone(), most_rows: self.most_rows, density: self.density, piece: self.piece, in_memory: 0 })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.

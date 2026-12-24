@@ -3,6 +3,7 @@
 use crate::{
     Column, Result, Schema, Type,
     batch::{Columns, Results, TextKernels},
+    sample,
     schedule::Stop,
     sink::{BATCH, Sink},
 };
@@ -125,6 +126,13 @@ impl MemoryTable {
     pub(crate) fn morsels(&self, enough: Option<usize>) -> impl Iterator<Item = Range<usize>> {
         let rows = self.rows.min(enough.unwrap_or(usize::MAX));
         (0..rows).step_by(MORSEL).map(move |start| start..rows.min(start + MORSEL))
+    }
+
+    /// Some rows from many places.
+    pub(crate) fn sample(&self) -> impl Iterator<Item = Range<usize>> {
+        let distance = (self.rows / sample::PLACES).max(sample::ROWS);
+        // Batches have to start at whole words of a bitmap.
+        (0..self.rows).step_by(distance / 64 * 64).take(sample::PLACES).map(|start| start..self.rows.min(start + sample::ROWS))
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {

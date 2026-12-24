@@ -262,6 +262,14 @@ impl<'a> StoredTable<'a> {
         }
     }
 
+    /// The smallest and largest number at a place in the keys, which mustn't be a part of a string.
+    pub fn key_range(&self, at: usize) -> Option<(i64, i64)> {
+        self.keys.iter().skip(at).step_by(self.width).fold(None, |range, number| {
+            let (min, max) = range.unwrap_or((*number, *number));
+            Some((min.min(*number), max.max(*number)))
+        })
+    }
+
     pub fn is_unique(&self) -> bool {
         self.ends.is_empty()
     }

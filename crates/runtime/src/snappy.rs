@@ -15,18 +15,21 @@ const IN_PLACE: usize = 4 << 10;
 /// of uses those.
 const HISTORY: usize = 64 << 10;
 
+/// About how much to decompress at a time, as long as nobody knows that all of the page is needed. Smaller steps make it slower.
+const STEP: usize = 128 << 10;
+
 /// Decompresses a whole page.
 ///
 /// # Safety
 /// The same as for [`Pieces::new`].
 pub unsafe fn decompress(data: &[u8], out: *mut u8) {
     let mut state = start(data, out);
-    unsafe { run(&mut state, out, |_| false) };
+    unsafe { run(&mut state, out, usize::MAX, |_| false) };
     assert_eq!(state.output, state.output_end, "corrupt Snappy data");
 }
 
 /// The output of a page, in pieces. Long literals don't have to be copied, and data that can't be
-/// compressed consists of nothing else.
+/// compressed consists of nothing else. If only the start of a page is needed, the rest is never decompressed.
 pub struct Pieces<'a> {
     page: &'a [u8],
     /// Where the next piece starts in the page.
@@ -78,7 +81,7 @@ impl<'a> Iterator for Pieces<'a> {
                 (self.state.input, self.state.output) = (self.state.input_end, self.state.output_end);
             } else {
                 self.catch_up();
-                run(&mut self.state, self.out, |rest| long_literal(rest).is_some() || has_long_offset(rest));
+                run(&mut self.state, self.out, STEP, |rest| long_literal(rest).is_some() || has_long_offset(rest));
             }
             let piece = from_raw_parts(from, self.state.output.offset_from_unsigned(from));
             self.next = offset(self.page, &self.state);
@@ -121,9 +124,11 @@ fn offset(page: &[u8], state: &SnappyState) -> usize {
     state.input as usize - page.as_ptr() as usize
 }
 
-/// Decompresses until the end, or an element where `stop` returns true for the rest of the page. It's
-/// only asked about those that kernels don't handle.
-unsafe fn run(state: &mut SnappyState, out: *mut u8, stop: impl Fn(&[u8]) -> bool) {
+/// Decompresses until the end, until there's a bit more than `most` bytes of new output, or until an element where `stop`
+/// returns true for the rest of the page. It's only asked about those that kernels don't handle.
+unsafe fn run(state: &mut SnappyState, out: *mut u8, most: usize, stop: impl Fn(&[u8]) -> bool) {
+    let end = state.output_end;
+    let until = if most < end as usize - state.output as usize { state.output.wrapping_add(most) } else { end };
     let rest = |state: &SnappyState| unsafe { from_raw_parts(state.input, state.input_end.offset_from_unsigned(state.input)) };
     let kernel = kernels::snappy(choose(rest(state)));
     let mut tables = MaybeUninit::uninit();
@@ -131,9 +136,12 @@ unsafe fn run(state: &mut SnappyState, out: *mut u8, stop: impl Fn(&[u8]) -> boo
         loop {
             // Kernels need some output to start with.
             if state.output >= out.add(16) {
+                // They stop once they are past the end.
+                state.output_end = until;
                 kernel(state, tables.as_mut_ptr());
+                state.output_end = end;
             }
-            if rest(state).is_empty() || stop(rest(state)) {
+            if rest(state).is_empty() || stop(rest(state)) || state.output > until {
                 return;
             }
             element(state, out);

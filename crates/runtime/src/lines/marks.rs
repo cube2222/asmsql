@@ -15,7 +15,7 @@ use std::ops::Range;
 pub const EMPTY: State = State(0);
 /// Where a value can start. After a quote in a value that started with one, it's the same: either that was the end of it, or
 /// another quote continues it.
-const START: State = State(1);
+pub const START: State = State(1);
 /// In a value, or after one in quotes.
 const INSIDE: State = State(2);
 const QUOTED: State = State(3);

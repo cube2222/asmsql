@@ -8,16 +8,18 @@
 //!                          └────── what's known once it's finished ───────┘
 //! ```
 //!
-//! - `split.rs` finds out which conditions are about a single table, and what has to be the same in several of them. `either.rs` helps
-//!   with those that have an `OR`.
-//! - `rule.rs` decides which table is read when, and which ones look up rows in it. Anything else can decide that as well,
-//!   because every list of stages that [`Joins::is_valid`] accepts gives the same rows.
+//! - `split.rs` finds out which conditions are about a single table, and what has to be the same in several of them. `implied.rs`
+//!   finds what else follows from these for single tables.
+//! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
+//!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows.
 //! - `build/joins.rs` makes the pipelines. After the last stage, it's an ordinary query over a single table that has the columns
 //!   of all others as well. So nothing that comes later knows about joins.
 
-mod either;
+mod implied;
 mod rule;
 mod split;
+
+pub use rule::Estimates;
 
 use crate::{Bounds, Expr, Pipelines, Plan, Schema};
 use std::{
@@ -64,6 +66,9 @@ pub struct Stage {
     pub table: usize,
     /// The tables that it looks up rows in. They have been stored by earlier stages, and no other stage does the same.
     pub lookups: Vec<usize>,
+    /// Other tables that are stored already, and by a key that this one has as well. Another stage looks up their rows, but it only
+    /// needs those that have a match here too. So they can filter this table, which is only for speed.
+    pub filters: Vec<usize>,
     /// The keys by which a later stage looks up the rows of this one. That has to be a table with all of them. If there are none,
     /// this is the last stage, whose rows aren't stored.
     pub keys: BTreeSet<usize>,
@@ -76,13 +81,15 @@ pub struct Finished {
     pub rows: usize,
     /// The most rows that have the same key.
     pub most_matches: usize,
+    /// The smallest and largest number of each of its keys, if they are numbers. See [`Stage::keys`].
+    pub key_ranges: BTreeMap<usize, (i64, i64)>,
     /// About the columns that it still has, by their number in the table.
     pub columns: BTreeMap<usize, Bounds>,
 }
 
 /// Decides about all stages that are left, given those that are finished. It's asked again after each of them, and only the next
 /// stage is certain to happen.
-pub type JoinRule = Arc<dyn Fn(&Joins, &[Finished]) -> Vec<Stage> + Send + Sync>;
+pub type JoinRule = Arc<dyn Fn(&Joins, &[Finished], &dyn Estimates) -> Vec<Stage> + Send + Sync>;
 
 impl Joins {
     /// The numbers of the keys that a table has.
@@ -97,7 +104,7 @@ impl Joins {
     }
 
     /// Whether these stages can follow after the finished ones. Then all of them together read every table once, and every table
-    /// but the last one is looked up by exactly one later stage, which has the keys for that.
+    /// but the last one is looked up by exactly one later stage, which has the keys for that. Filters have them as well.
     pub fn is_valid(&self, finished: &[Finished], stages: &[Stage]) -> bool {
         let all: Vec<&Stage> = finished.iter().map(|finished| &finished.stage).chain(stages).collect();
         let reads_all = all.iter().map(|stage| stage.table).collect::<BTreeSet<_>>().len() == self.tables.len() && all.len() == self.tables.len();
@@ -110,7 +117,15 @@ impl Joins {
                 _ => false,
             }
         };
-        reads_all && all.iter().enumerate().all(is_looked_up)
+        let can_filter = |stage: &Stage, before: &[&Stage], table: usize| {
+            let filter = before.iter().find(|before| before.table == table);
+            !stage.lookups.contains(&table) && filter.is_some_and(|filter| filter.keys.is_subset(&self.keys_of(stage.table)))
+        };
+        let are_possible = |(i, stage): (usize, &&Stage)| {
+            let is_new = |at: usize| !stage.filters[..at].contains(&stage.filters[at]);
+            stage.filters.iter().enumerate().all(|(at, table)| is_new(at) && can_filter(stage, &all[..i], *table))
+        };
+        reads_all && all.iter().enumerate().all(is_looked_up) && all.iter().enumerate().all(are_possible)
     }
 }
 
@@ -130,14 +145,35 @@ mod tests {
         Joins::new(&query.plan, u32::MAX).unwrap().unwrap()
     }
 
+    /// Nothing but the sizes of the tables, so that nothing has to be read.
+    struct Sizes<'a>(&'a Joins);
+
+    impl Estimates for Sizes<'_> {
+        fn most_rows(&self, table: usize, _: &[usize]) -> usize {
+            self.0.tables[table].schema.estimated_rows
+        }
+
+        fn rows_left(&self, _: &[(usize, Vec<usize>)]) -> Vec<f64> {
+            unreachable!("it's too expensive")
+        }
+
+        fn rows_per_key(&self, _: usize, _: &BTreeSet<usize>) -> f64 {
+            1.0
+        }
+
+        fn price(&self, _: &[usize]) -> usize {
+            usize::MAX
+        }
+    }
+
     fn stages(joins: &Joins, last: Option<usize>) -> Vec<(usize, Vec<usize>, Vec<usize>)> {
-        let stages = joins.smallest_first(&[], last);
+        let stages = joins.smallest_first(&[], last, &Sizes(joins));
         assert!(joins.is_valid(&[], &stages), "{stages:?}");
         stages.into_iter().map(|stage| (stage.table, stage.lookups, stage.keys.into_iter().collect())).collect()
     }
 
     fn finished(stage: Stage, most_matches: usize) -> Finished {
-        Finished { stage, rows: 10, most_matches, columns: BTreeMap::new() }
+        Finished { stage, rows: 10, most_matches, key_ranges: BTreeMap::new(), columns: BTreeMap::new() }
     }
 
     #[test]
@@ -159,7 +195,8 @@ mod tests {
             let joins = joins(&format!("a, b WHERE {condition}"), &[("a", 10), ("b", 10)]);
             (joins.keys.len(), joins.tables[0].filter.len(), joins.others.len())
         };
-        assert_eq!(count("(a.x = b.x AND a.y = 1 AND b.y = 2) OR (a.y = 2 AND b.x > 3 AND a.x = b.x)"), (1, 0, 1));
+        // What's left also says something about each of them.
+        assert_eq!(count("(a.x = b.x AND a.y = 1 AND b.y = 2) OR (a.y = 2 AND b.x > 3 AND a.x = b.x)"), (1, 1, 1));
         assert_eq!(count("(a.x = b.x AND a.y = 1) OR (a.y = 2 AND a.x = b.x)"), (1, 1, 0));
         assert_eq!(count("(a.x = b.x AND a.y = 1) OR a.x = b.x"), (1, 0, 0));
     }
@@ -182,7 +219,7 @@ mod tests {
     #[test]
     fn cycles() {
         let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y AND c.z = a.z", &[("a", 30), ("b", 20), ("c", 10)]);
-        let stages = joins.smallest_first(&[], None);
+        let stages = joins.smallest_first(&[], None, &Sizes(&joins));
         assert_eq!(stages.iter().map(|stage| (stage.table, stage.keys.len())).collect::<Vec<_>>(), [(2, 1), (1, 1), (0, 0)]);
         let first = joins.stored_stage(&stages[0], &[]);
         let done = [finished(stages[0].clone(), 1), finished(stages[1].clone(), 1)];
@@ -196,7 +233,7 @@ mod tests {
     #[test]
     fn rows_can_match_several_times() {
         let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y AND c.z < 7", &[("a", 100), ("b", 20), ("c", 10)]);
-        let stages = joins.smallest_first(&[], None);
+        let stages = joins.smallest_first(&[], None, &Sizes(&joins));
         let done = [finished(stages[0].clone(), 3), finished(stages[1].clone(), 5)];
         assert_eq!(joins.most_rows(&stages[2], &done), 100 * 3 * 5);
         let last = joins.last_stage(&stages[2], &done, u32::MAX).unwrap();
@@ -208,7 +245,7 @@ mod tests {
     #[test]
     fn impossible_stages() {
         let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y", &[("a", 30), ("b", 20), ("c", 10)]);
-        let stage = |table, lookups: &[usize], keys: &[usize]| Stage { table, lookups: lookups.to_vec(), keys: keys.iter().copied().collect() };
+        let stage = |table, lookups: &[usize], keys: &[usize]| Stage { table, lookups: lookups.to_vec(), filters: vec![], keys: keys.iter().copied().collect() };
         assert!(joins.is_valid(&[], &[stage(0, &[], &[0]), stage(1, &[0], &[1]), stage(2, &[1], &[])]));
         for stages in [
             // Without `c`, twice the same one, nobody looks up `a`, or two do.

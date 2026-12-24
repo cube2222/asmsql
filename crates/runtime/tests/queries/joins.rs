@@ -16,13 +16,13 @@ use std::{
 // ---- Orders ----
 
 fn with_last(last: usize) -> JoinRule {
-    Arc::new(move |joins, finished| joins.smallest_first(finished, Some(last % joins.tables.len())))
+    Arc::new(move |joins, finished, estimates| joins.smallest_first(finished, Some(last % joins.tables.len()), estimates))
 }
 
 /// Any stages that are possible, and other ones each time that it's asked.
 fn random_rule(seed: u64) -> JoinRule {
     let random = Mutex::new(Random(seed));
-    Arc::new(move |joins, finished| random_stages(joins, finished, &mut random.lock().unwrap()))
+    Arc::new(move |joins, finished, _| random_stages(joins, finished, &mut random.lock().unwrap()))
 }
 
 fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Random) -> Vec<Stage> {
@@ -30,8 +30,14 @@ fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Random) -> V
     let is_looked_up = |table: usize| finished.iter().any(|finished| finished.stage.lookups.contains(&table));
     let waiting = finished.iter().map(|finished| &finished.stage).filter(|stage| !is_looked_up(stage.table));
     let mut waiting: Vec<(usize, BTreeSet<usize>)> = waiting.map(|stage| (stage.table, stage.keys.clone())).collect();
-    let mut stages = vec![];
+    let mut stages: Vec<Stage> = vec![];
     let shared = |a: usize, b: usize| &joins.keys_of(a) & &joins.keys_of(b);
+    // Any of the tables that can be used for that.
+    let filters = |table: usize, lookups: &[usize], stages: &[Stage], random: &mut Random| {
+        let before = finished.iter().map(|finished| &finished.stage).chain(stages);
+        let can_filter = |stage: &&Stage| !lookups.contains(&stage.table) && stage.keys.is_subset(&joins.keys_of(table));
+        before.filter(can_filter).map(|stage| stage.table).filter(|_| random.below(2) == 0).collect::<Vec<usize>>()
+    };
     let are_connected = |tables: &[usize]| {
         let mut reached = vec![tables[0]];
         while let Some(next) = tables.iter().find(|table| !reached.contains(table) && reached.iter().any(|other| !shared(**table, *other).is_empty())) {
@@ -54,12 +60,15 @@ fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Random) -> V
             let has_others = others.iter().any(|other| keys.is_subset(&joins.keys_of(*other)));
             keys.is_subset(&joins.keys_of(table)) && (!has_others || random.below(2) == 0)
         });
-        let lookups = lookups.map(|(table, _)| table).collect();
-        stages.push(Stage { table, lookups, keys: keys.clone() });
+        let lookups: Vec<usize> = lookups.map(|(table, _)| table).collect();
+        let filters = filters(table, &lookups, &stages, random);
+        stages.push(Stage { table, lookups, filters, keys: keys.clone() });
         waiting.push((table, keys));
         left = others;
     }
-    stages.push(Stage { table: left[0], lookups: waiting.into_iter().map(|(table, _)| table).collect(), keys: BTreeSet::new() });
+    let lookups: Vec<usize> = waiting.into_iter().map(|(table, _)| table).collect();
+    let filters = filters(left[0], &lookups, &stages, random);
+    stages.push(Stage { table: left[0], lookups, filters, keys: BTreeSet::new() });
     stages
 }
 

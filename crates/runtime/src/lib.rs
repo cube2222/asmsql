@@ -15,6 +15,7 @@ mod process;
 mod result;
 mod rows;
 mod s3;
+mod sample;
 mod schedule;
 mod sink;
 mod snappy;
@@ -24,7 +25,7 @@ mod text;
 mod totals;
 
 pub use batch::Filtering;
-pub use compiler::{Column, ColumnType, Finished, JoinRule, Joins, Schema, Stage, Type};
+pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Schema, Stage, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use joins::JoinOptions;
 pub use kernels::Compiled;
@@ -100,6 +101,15 @@ impl Table {
             Table::Lines(table) => table.schema(),
         }
     }
+
+    /// Whether every read takes a while to start.
+    fn is_remote(&self) -> bool {
+        match self {
+            Table::Memory(_) => false,
+            Table::Parquet(table) => table.is_remote(),
+            Table::Lines(table) => table.is_remote(),
+        }
+    }
 }
 
 /// A piece of a table that a worker processes at once.
@@ -107,6 +117,15 @@ enum Morsel {
     Memory(Range<usize>),
     Parquet(parquet::Morsel, Fetched),
     Lines(lines::Morsel, Fetched),
+}
+
+/// Which rows of a table a scan reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// All that it needs.
+    All,
+    /// A few of these, from many places. Not for files with lines, see [`LineTable::sample`].
+    Sample,
 }
 
 /// How the rows of a table are stored in its files.
@@ -323,11 +342,12 @@ impl Engine {
         }))
     }
 
-    /// Reads a whole table with several threads, and returns the sinks that they filled.
+    /// Reads a table with several threads, and returns the sinks that they filled.
     fn scan<S: Sink + Send>(
         &self,
         table: &Table,
         scan: &Scan,
+        part: Part,
         stop: &Stop,
         start: impl Fn() -> Result<S> + Sync,
     ) -> Result<Vec<S>> {
@@ -338,12 +358,16 @@ impl Engine {
         let (mut lines, mut threads) = (None, self.options.threads);
         match table {
             Table::Memory(table) => {
-                table.morsels(*enough).for_each(|m| sender.send(Ok(Morsel::Memory(m))).expect("the queue is open"));
+                let mut add = |morsel| sender.send(Ok(Morsel::Memory(morsel))).expect("the queue is open");
+                if part == Part::Sample { table.sample().for_each(&mut add) } else { table.morsels(*enough).for_each(&mut add) }
                 threads = threads.min(sender.len().max(1));
                 drop(sender);
             }
             Table::Parquet(table) => {
                 let (mut morsels, pool) = (table.morsels(scan), self.read_buffers.clone());
+                if part == Part::Sample {
+                    table.sample(&mut morsels);
+                }
                 let best = scan.best_first.as_ref().map(|(key, needed)| table.best_first(&mut morsels, key, *needed));
                 if let Some(bound) = best.clone().filter(|_| !scan.is_filtered) {
                     stop.tighten(bound);
@@ -420,7 +444,7 @@ struct WholeTable<'a> {
 
 impl Input for WholeTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        self.engine.scan(self.table, self.scan, stop, start)
+        self.engine.scan(self.table, self.scan, Part::All, stop, start)
     }
 }
 

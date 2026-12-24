@@ -1,6 +1,6 @@
 //! Splits the conditions of a query with joins.
 
-use super::{JoinKey, JoinTable, Joins, either::without_common};
+use super::{JoinKey, JoinTable, Joins, implied::{for_some_tables, for_the_same, without_common}};
 use crate::{Column, Comparison, Error, Expr, ExprKind, Pipelines, Plan, Result, Schema};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,7 +128,15 @@ impl Split {
             }
             _ => match self.equality(condition) {
                 Some(sides) => merge(&mut self.same, sides),
-                None => self.others.push(condition.clone()),
+                None => {
+                    for table in self.tables_of(condition) {
+                        if let Some(implied) = for_some_tables(condition, &|part| self.tables_of(part) == [table]) {
+                            let implied = self.within(table, &implied);
+                            self.tables[table].filter.push(implied);
+                        }
+                    }
+                    self.others.push(condition.clone());
+                }
             },
         }
     }
@@ -153,6 +161,7 @@ impl Split {
             }
             keys.push(JoinKey { of });
         }
+        self.share_filters(&keys);
         if !are_connected(&keys, &(0..self.tables.len()).collect::<Vec<_>>()) {
             return Err(self.not_connected(conditions));
         }
@@ -160,6 +169,23 @@ impl Split {
         let without_rows = Pipelines::new(&plan_over(&rest, schema(&self.tables), self.others.iter().cloned()), hash_mask)?;
         let needed = without_rows.scan.columns.iter().map(|column| column.number).collect();
         Ok(Joins { tables: self.tables, keys, others: self.others, rest, without_rows, needed })
+    }
+
+    /// If a key has to be in some range or list in one table, it does in the others as well.
+    fn share_filters(&mut self, keys: &[JoinKey]) {
+        let known: Vec<Vec<Expr>> = self.tables.iter().map(|table| table.filter.clone()).collect();
+        for JoinKey { of } in keys {
+            for (from, value) in of {
+                for (to, other) in of.iter().filter(|(to, _)| *to != from) {
+                    let shared = known[*from].iter().filter_map(|condition| for_the_same(condition, value, other));
+                    for condition in shared.collect::<Vec<_>>() {
+                        if !self.tables[*to].filter.contains(&condition) {
+                            self.tables[*to].filter.push(condition);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn not_connected(&self, conditions: &[Expr]) -> Error {

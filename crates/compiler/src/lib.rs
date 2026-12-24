@@ -20,7 +20,7 @@ mod snappy;
 mod sort;
 mod text;
 
-pub use build::{ColumnSource, LastStage, MOST_WORDS_TO_MOVE, StoredStage};
+pub use build::{ColumnSource, LastStage, MOST_WORDS_TO_MOVE, SampledTable, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
@@ -29,7 +29,7 @@ pub use generate::{
     ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{Results, Rows};
-pub use joins::{Finished, JoinKey, JoinRule, JoinTable, Joins, Stage};
+pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, Stage};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
     BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,

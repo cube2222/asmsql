@@ -12,6 +12,7 @@ use crate::{
     Column, Error, Result, Schema, Type,
     batch::{Columns, TextKernels, stored_columns},
     bound::{Bound, Start, TextBound},
+    sample,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
     storage::{End, InMemory, Storage, USUAL_FOOTER},
@@ -19,9 +20,10 @@ use crate::{
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{ColumnBatch, FirstKey, Scan, TimeUnit, UnsupportedColumn};
 use content::PADDING;
-use metadata::{Metadata, Physical, TAIL, footer_len};
+use metadata::{Metadata, Physical, RowGroup, TAIL, footer_len};
 use std::{
     cmp::Reverse,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -73,6 +75,8 @@ pub struct Morsel {
     number: usize,
     file: usize,
     row_group: usize,
+    /// If it's part of a sample, only these rows are read.
+    places: Option<Vec<Range<usize>>>,
     /// See [`Fetch::least`].
     least: Start,
 }
@@ -172,25 +176,49 @@ impl ParquetTable {
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
     /// groups where no row can pass the filter, according to the footer, and the last ones if the others
     /// have enough rows.
-    pub(crate) fn morsels(&self, Scan { columns, conditions, text_conditions, enough, .. }: &Scan) -> Vec<(Morsel, Fetch)> {
-        let (mut morsels, mut rows, stored) = (vec![], 0, stored_columns(columns));
-        for (i, file) in self.files.iter().enumerate() {
-            for (row_group, group) in file.metadata.row_groups.iter().enumerate() {
-                if enough.is_some_and(|enough| rows >= enough) {
-                    return morsels;
-                }
-                rows += group.rows;
-                let leaf = |column: usize| self.columns[column].files[i].leaf;
-                let can_match = conditions.iter().all(|c| group.can_match(c, leaf(c.column)));
-                if can_match && text_conditions.iter().all(|c| file.metadata.can_match_text(group, c, leaf(c.column))) {
-                    let ranges = stored.iter().map(|(number, _)| group.range(self.columns[*number].files[i].leaf)).collect();
-                    let number = morsels.len();
-                    let fetch = Fetch { number, file: file.storage.clone(), ranges, padding: PADDING, least: Start::default() };
-                    morsels.push((Morsel { number, file: i, row_group, least: Start::default() }, fetch));
-                }
-            }
+    pub(crate) fn morsels(&self, scan: &Scan) -> Vec<(Morsel, Fetch)> {
+        let (mut morsels, stored) = (vec![], stored_columns(&scan.columns));
+        for (file, row_group) in self.needed(scan) {
+            let ParquetFile { storage, metadata } = &self.files[file];
+            let ranges = stored.iter().map(|(number, _)| metadata.row_groups[row_group].range(self.columns[*number].files[file].leaf)).collect();
+            let number = morsels.len();
+            let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: Start::default() };
+            morsels.push((Morsel { number, file, row_group, places: None, least: Start::default() }, fetch));
         }
         morsels
+    }
+
+    /// The row groups for that, each with the number of its file.
+    fn needed(&self, Scan { conditions, text_conditions, enough, .. }: &Scan) -> impl Iterator<Item = (usize, usize)> {
+        let groups = self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().enumerate().map(move |(number, group)| (i, number, group)));
+        let mut rows = 0;
+        let has_enough = move |group: &RowGroup| {
+            let has_enough = enough.is_some_and(|enough| rows >= enough);
+            rows += group.rows;
+            has_enough
+        };
+        let can_match = |file: usize, group: &RowGroup| {
+            let leaf = |column: usize| self.columns[column].files[file].leaf;
+            conditions.iter().all(|c| group.can_match(c, leaf(c.column))) && text_conditions.iter().all(|c| self.files[file].metadata.can_match_text(group, c, leaf(c.column)))
+        };
+        let mut has_enough = has_enough;
+        groups.take_while(move |(_, _, group)| !has_enough(group)).filter(move |(file, _, group)| can_match(*file, group)).map(|(file, number, _)| (file, number))
+    }
+
+    /// How many rows there are in the row groups that a scan can't leave out.
+    pub(crate) fn needed_rows(&self, scan: &Scan) -> usize {
+        self.needed(scan).map(|(file, group)| self.files[file].metadata.row_groups[group].rows).sum()
+    }
+
+    /// Only keeps some of the rows, from many places.
+    pub(crate) fn sample(&self, morsels: &mut Vec<(Morsel, Fetch)>) {
+        let all = std::mem::take(morsels);
+        let mut wanted = sample::parts(all.len()).peekable();
+        morsels.extend(all.into_iter().enumerate().filter(|(i, _)| wanted.next_if_eq(i).is_some()).map(|(_, morsel)| morsel));
+        let parts = morsels.len();
+        for (morsel, _) in morsels {
+            morsel.places = Some(sample::places(self.files[morsel.file].metadata.row_groups[morsel.row_group].rows, parts));
+        }
     }
 
     /// Puts the morsels first that can have the best rows, according to the footer. Returns a bound for the best rows, if
@@ -255,18 +283,26 @@ impl ParquetTable {
                 let InFile { physical, unit, optional, .. } = *in_file;
                 ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, unit, optional, pages, &mut buffers.numbers)))
             };
-            readers.push(Reader { kind, behind: 0 });
+            readers.push(Reader { kind, next: 0 });
         }
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
         let places = (0..columns.columns.len()).map(|column| find(column).expect("all columns are read")).collect();
-        let mut batch = RowGroupBatch { readers, places, rows: 0 };
+        let mut batch = RowGroupBatch { readers, places, start: 0, rows: 0 };
         sink.start_morsel(morsel.number);
-        for start in (0..row_group.rows).step_by(BATCH) {
-            if is_done() {
-                break;
+        let mut run = |place: Range<usize>| -> Result<()> {
+            for start in place.clone().step_by(BATCH) {
+                if is_done() {
+                    break;
+                }
+                let rows = BATCH.min(place.end - start);
+                batch.start(start, rows);
+                unsafe { sink.batch(&mut batch, rows)? };
             }
-            batch.start(BATCH.min(row_group.rows - start));
-            unsafe { sink.batch(&mut batch, BATCH.min(row_group.rows - start))? };
+            Ok(())
+        };
+        match &morsel.places {
+            None => run(0..row_group.rows)?,
+            Some(places) => places.iter().cloned().try_for_each(run)?,
         }
         sink.end_morsel();
         Ok(())
@@ -275,8 +311,8 @@ impl ParquetTable {
 
 struct Reader<'a> {
     kind: ReaderKind<'a>,
-    /// How many rows before the current batch it hasn't looked at. More than all rows of the batch if it has read that.
-    behind: usize,
+    /// The first row that it hasn't looked at.
+    next: usize,
 }
 
 enum ReaderKind<'a> {
@@ -289,41 +325,39 @@ struct RowGroupBatch<'a> {
     readers: Vec<Reader<'a>>,
     /// Where each column of the query is: its reader, and which of its outputs it is.
     places: Vec<(usize, usize)>,
+    /// Its first row in the row group, and how many it has.
+    start: usize,
     rows: usize,
 }
 
-/// The reader has read the current batch.
-const UP_TO_DATE: usize = usize::MAX;
-
 impl RowGroupBatch<'_> {
-    fn start(&mut self, rows: usize) {
-        for reader in &mut self.readers {
-            reader.behind = if reader.behind == UP_TO_DATE { 0 } else { reader.behind + self.rows };
-        }
-        self.rows = rows;
+    /// Moves on to other rows, after all that it had before.
+    fn start(&mut self, start: usize, rows: usize) {
+        (self.start, self.rows) = (start, rows);
     }
 
     /// `are_last` is whether nothing will need other rows of the batch, if there are some.
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Option<ColumnBatch> {
         let (reader, output) = self.places[column];
-        let Reader { kind, behind } = &mut self.readers[reader];
+        let Reader { kind, next } = &mut self.readers[reader];
+        let end = self.start + self.rows;
         match kind {
             ReaderKind::Numbers(reader) => {
-                assert!(*behind != UP_TO_DATE, "nothing is read twice");
-                reader.skip(std::mem::take(behind));
+                assert!(*next <= self.start, "nothing is read twice");
+                reader.skip(self.start - std::mem::replace(next, self.start));
                 let batch = match rows {
                     None => Some(reader.read(self.rows)),
                     Some(rows) => reader.read_some(self.rows, rows),
                 };
                 if batch.is_some() {
-                    *behind = UP_TO_DATE;
+                    *next = end;
                 }
                 batch
             }
             ReaderKind::Text(reader) => {
-                let behind = std::mem::replace(behind, UP_TO_DATE);
-                if behind != UP_TO_DATE {
-                    reader.skip(behind);
+                let before = std::mem::replace(next, end);
+                if before < end {
+                    reader.skip(self.start - before);
                     reader.load(self.rows, rows, are_last);
                 }
                 Some(reader.output(output, rows))

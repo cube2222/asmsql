@@ -10,7 +10,7 @@ use super::{
     split::{STATES, State},
 };
 use crate::{Result, Type, kernels};
-use compiler::{Converter, EscapedTexts, Guess, JsonLines, JsonSearch, NullsFn, Text, ends};
+use compiler::{Converter, EscapedTexts, Fields, Guess, JsonLines, JsonSearch, NullsFn, Text, ends};
 use std::{collections::HashMap, ops::Range, ptr::null};
 
 /// `{}` and a line break.
@@ -419,38 +419,20 @@ fn skip_spaces(bytes: &[u8], mut at: usize) -> usize {
 
 /// The place of the closing quote of a string, and whether something in it is escaped.
 fn string_end(bytes: &[u8], start: usize) -> Read<(usize, bool)> {
-    let (mut at, mut escapes) = (start, false);
-    loop {
-        at = find(bytes, at, [b'"', b'\\', b'\n']).unwrap_or(bytes.len() - 1);
-        match bytes[at] {
-            b'"' => return Ok((at, escapes)),
-            // The one after it can also be a quote.
-            b'\\' if bytes[at + 1] != b'\n' => (at, escapes) = (at + 2, true),
-            _ => return Err(Broken { at: start - 1, what: "this string has no end in the same line" }),
-        }
-    }
+    let at = find(bytes, start, [b'"', b'\\', b'\n']).expect("the last line has an end");
+    let end = match bytes[at] {
+        b'"' => Some((at, false)),
+        b'\\' => long_value_end(bytes, start - 1).map(|end| (end - 1, true)),
+        _ => None,
+    };
+    end.ok_or(Broken { at: start - 1, what: "this string has no end in the same line" })
 }
 
 /// Where a value ends.
 fn value_end(bytes: &[u8], start: usize) -> Read<usize> {
     match bytes[start] {
         b'"' => string_end(bytes, start + 1).map(|(end, _)| end + 1),
-        b'{' | b'[' => {
-            let (mut at, mut depth) = (start, 0);
-            loop {
-                at = find(bytes, at, *b"\"{[}]\n").expect("the last line has an end");
-                match bytes[at] {
-                    b'"' => at = string_end(bytes, at + 1)?.0,
-                    b'{' | b'[' => depth += 1,
-                    b'\n' => return Err(Broken { at: start, what: "this has no closing bracket in the same line" }),
-                    _ => depth -= 1,
-                }
-                at += 1;
-                if depth == 0 {
-                    return Ok(at);
-                }
-            }
-        }
+        b'{' | b'[' => long_value_end(bytes, start).ok_or(Broken { at: start, what: "this has no closing bracket in the same line" }),
         _ => {
             let len = bytes[start..].iter().position(|byte| ENDS[*byte as usize] & 1 == 1).expect("the last line has an end");
             match bytes[start] {
@@ -460,6 +442,15 @@ fn value_end(bytes: &[u8], start: usize) -> Read<usize> {
             }
         }
     }
+}
+
+/// The same for a nested value or a string with escaped characters. `None` if it has no end in the same line.
+fn long_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let (Range { start: first, end }, place) = (bytes.as_ptr_range(), start as u32);
+    let (mut text, mut unusual) = (Text::default(), [0; 2]);
+    let fields = Fields { start: first, end, places: &place, ends: &ENDS, separators: null(), quotes: null(), unusual: unusual.as_mut_ptr() };
+    let left = unsafe { kernels::converter(Converter::JsonRaw)(&fields, 1, (&raw mut text).cast()) };
+    (left == 0).then(|| start + text.len())
 }
 
 /// The name that a key stands for.

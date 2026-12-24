@@ -7,22 +7,37 @@ mod nested;
 pub use escapes::{EscapedTexts, UnescapeFn, memory as unescape_memory, unescape};
 pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch};
 
-use super::{Rows, Search, nibbles};
+use super::{Rows, nibbles};
 use backend::{B16, Cond, Function, X};
-use nested::{skip_nested, skip_string};
+use nested::{BLOCK, bits, is, load, skip_nested, skip_string};
 
 /// See [`Converter::JsonText`](super::Converter::JsonText).
 pub fn texts() -> Function {
     let (mut rows, at) = Rows::new();
     let f = &mut rows.f;
     let unusual = f.label();
-    let wanted = [b'"', b'\\', b'\n'].map(|byte| f.constant::<B16>([byte; 16]));
     let first = f.ldrb(at, 0);
     let from = f.add_p_imm(at, 1);
     let (from, to) = (f.variable(from), f.variable(from));
     f.branch_x_imm(first, Cond::Ne, b'"' as usize, unusual);
-    Search { wanted: &wanted, end: rows.end, none: unusual }.run(f, to);
-    let last = f.ldrb(to, 0);
+    let found = f.label();
+    let places = f.uninitialized::<X>();
+    let next = f.place_here();
+    let bytes = load(f, to.fixed());
+    // The line ends at a line break at the latest.
+    let hits = [b'"', b'\\', b'\n'].map(|byte| is(f, bytes, byte));
+    let hits = hits.into_iter().reduce(|a, b| std::array::from_fn(|i| f.orr(a[i], b[i]))).unwrap();
+    let hits = bits(f, hits);
+    f.set(places, hits);
+    f.branch_not_zero(hits, found);
+    let after = f.add_p_imm(to, BLOCK);
+    f.set(to, after);
+    f.jump(next);
+    f.place(found);
+    let first = f.trailing_zeros_x(places);
+    let end = f.add_p(to, first);
+    f.set(to, end);
+    let last = f.ldrb(end, 0);
     f.branch_x_imm(last, Cond::Ne, b'"' as usize, unusual);
     rows.finish_text(from..to, unusual)
 }
@@ -33,9 +48,12 @@ pub fn raw_values() -> Function {
     let f = &mut rows.f;
     let (unusual, nested, string, plain, plain_end, write) = (f.label(), f.label(), f.label(), f.label(), f.label(), f.label());
     let (from, to) = (f.variable(at), f.variable(at));
-    // At the start of the lines, there's only the bracket of the first one.
+    // If a line doesn't have the field, the place is the bracket at the start of the first line.
     let place = f.distance(at, rows.start);
     f.branch_zero(place, unusual);
+    let before = f.sub_p_imm(at, 1);
+    let before = f.ldrb(before, 0);
+    f.branch_x_imm(before, Cond::Eq, b'\n' as usize, unusual);
     let first = f.ldrb(at, 0);
     f.branch_x_imm(first, Cond::Eq, b'"' as usize, string);
     let bit = f.constant::<X>((b'[' ^ b'{') as u64);

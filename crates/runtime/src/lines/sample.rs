@@ -1,6 +1,6 @@
 //! Reads the first rows of a table, to find out its columns.
 
-use super::LineFile;
+use super::{LineFile, search::count};
 use crate::{
     Error, Result,
     storage::{BoxFuture, Bytes, End, Storage},
@@ -26,7 +26,7 @@ impl Sample {
     }
 
     fn breaks(&self) -> usize {
-        self.bytes().iter().filter(|byte| **byte == b'\n').count()
+        count(self.bytes(), b'\n')
     }
 
     pub fn error(&self, at: usize, what: impl std::fmt::Display) -> Error {
@@ -133,7 +133,7 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize) -> Resul
         let end = (*size).min(start.saturating_add(next));
         let more = storage.read(vec![(start..end, vec![0; (end - start) as usize])]).await;
         let more = more.map_err(|source| Error::Io { name: storage.name(), source })?.swap_remove(0);
-        found += more.iter().filter(|byte| **byte == b'\n').count();
+        found += count(&more, b'\n');
         if bytes.is_empty() { bytes = more } else { bytes.extend(more) }
         // A bit more than what's needed if the other lines are as long as these.
         next = if found == 0 { next * 4 } else { (bytes.len() / found * 5 / 4).saturating_mul(lines.saturating_sub(found)) as u64 }.max(START);

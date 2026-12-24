@@ -386,10 +386,11 @@ fn values_as_they_are() {
         for value in &values {
             file += "{\"x\":";
             places.push(file.len() as u32);
+            // Values can look like the start of a line as well, but don't come after a line break.
             file += &format!("{value}{}\n", random.pick(&["}", "}", ",\"y\": [\"]}\"]}", " }", "\t,\"y\": 5}"]));
         }
-        // A field that's missing.
-        places.push(0);
+        // A field that's missing has the place of a bracket at the start of a line.
+        places.push(random.pick(&file.match_indices("{\"x\":").map(|(at, _)| at as u32).collect::<Vec<_>>()));
         let found = raw_values(&with_slack(file.as_bytes(), random), &places, round < 100);
         for (value, found) in values.iter().zip(&found) {
             let expected = (value != "null").then_some(value.as_str());

@@ -29,6 +29,13 @@ pub fn find_far(bytes: &[u8], mut from: usize, wanted: u8) -> Option<usize> {
     find(bytes, from, [wanted])
 }
 
+/// How often a byte occurs.
+pub fn count(bytes: &[u8], wanted: u8) -> usize {
+    // The compiler does this with SIMD, because the sums of short parts fit into single bytes.
+    let part = |part: &[u8]| part.iter().map(|byte| (*byte == wanted) as u8).sum::<u8>() as usize;
+    bytes.chunks(u8::MAX as usize).map(part).sum()
+}
+
 #[inline(always)]
 fn hits<const N: usize>(block: &[u8; 16], wanted: [u8; N]) -> uint8x16_t {
     let bytes = unsafe { vld1q_u8(block.as_ptr()) };
@@ -66,5 +73,13 @@ mod tests {
             }
         }
         assert_eq!(find(&[], 5, [0]), None);
+    }
+
+    #[test]
+    fn counts() {
+        for len in [0, 1, 254, 255, 256, 1000] {
+            let bytes: Vec<u8> = (0..len).map(|i| if i % 3 == 0 { b'x' } else { b'a' }).collect();
+            assert_eq!((count(&bytes, b'x'), count(&vec![b'x'; len], b'x')), (len.div_ceil(3), len));
+        }
     }
 }

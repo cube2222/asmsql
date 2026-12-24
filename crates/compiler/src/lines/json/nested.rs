@@ -10,7 +10,6 @@
 //!       1         1    brackets that open something, or close it
 //! ```
 
-use super::super::nibbles;
 use backend::{B16, Builder, Cond, Label, P, Val, Var, X};
 use std::array::from_fn;
 
@@ -84,11 +83,22 @@ pub fn escapes(f: &mut Builder, slashes: Val<X>) -> Val<X> {
     f.orr_x(escapes, others)
 }
 
+/// Leaves out the quotes that are escaped. `carry` is 1 if the last byte of the block before escapes the next one.
+fn without_escaped(f: &mut Builder, quotes: Val<X>, slashes: Val<X>, carry: Var<X>) -> Val<X> {
+    let slashes = f.bic_x(slashes, carry);
+    let escapes = escapes(f, slashes);
+    let escaped = f.lsl_x(escapes, 1);
+    let escaped = f.orr_x(escaped, carry);
+    let next = f.lsr_x(escapes, 63);
+    f.set(carry, next);
+    f.bic_x(quotes, escaped)
+}
+
 /// Moves a pointer from behind the first bracket of a nested value to behind the last one. If the line ends before that, it jumps
 /// to `broken`. This starts new blocks.
 pub fn skip_nested(f: &mut Builder, at: Var<P>, broken: Label) {
     let (one, zero) = (f.mov_x_imm(1), f.mov_x_imm(0));
-    // All bits of `in_string` are set if the last block ended in a string. `carry` is 1 if its last byte escapes the next one.
+    // All bits of `in_string` are set if the last block ended in a string.
     let (depth, in_string, carry) = (f.variable(one), f.variable(zero), f.variable(zero));
     let [quotes, opening, closing, breaks]: [Var<X>; 4] = from_fn(|_| f.uninitialized());
     let (plain, go_on, last, close, found) = (f.label(), f.label(), f.label(), f.label(), f.label());
@@ -109,13 +119,7 @@ pub fn skip_nested(f: &mut Builder, at: Var<P>, broken: Label) {
     let any_slash = f.orr_x(any_slash, carry);
     f.branch_zero(any_slash, plain);
     let slashes = bits(f, slashes);
-    let slashes = f.bic_x(slashes, carry);
-    let escapes = escapes(f, slashes);
-    let escaped = f.lsl_x(escapes, 1);
-    let escaped = f.orr_x(escaped, carry);
-    let next = f.lsr_x(escapes, 63);
-    f.set(carry, next);
-    let real = f.bic_x(quotes, escaped);
+    let real = without_escaped(f, quotes.fixed(), slashes, carry);
     f.set(quotes, real);
 
     f.place(plain);
@@ -175,35 +179,27 @@ pub fn skip_nested(f: &mut Builder, at: Var<P>, broken: Label) {
 
 /// Moves a pointer from behind the first quote of a string to behind the last one, or jumps to `broken`. This starts new blocks.
 pub fn skip_string(f: &mut Builder, at: Var<P>, broken: Label) {
-    let (found, done) = (f.label(), f.label());
-    let places: Var<X> = f.uninitialized();
-    let next = f.place_here();
-    let bytes: Val<B16> = f.ldr_q(at, 0).cast();
-    let hits = [b'"', b'\\', b'\n'].map(|byte| {
-        let byte = f.constant::<B16>([byte; 16]);
-        f.cmeq_16b(bytes, byte)
+    let zero = f.mov_x_imm(0);
+    let (carry, ends, found) = (f.variable(zero), f.uninitialized::<X>(), f.label());
+    let block = f.place_here();
+    let bytes = load(f, at.fixed());
+    let [quotes, breaks, slashes] = [b'"', b'\n', b'\\'].map(|byte| {
+        let hits = is(f, bytes, byte);
+        bits(f, hits)
     });
-    let hits = hits.into_iter().reduce(|a, b| f.orr(a, b)).unwrap();
-    let hits = nibbles(f, hits);
-    f.set(places, hits);
-    f.branch_not_zero(places, found);
-    let after = f.add_p_imm(at, 16);
-    f.set(at, after);
-    f.jump(next);
+    let quotes = without_escaped(f, quotes, slashes, carry);
+    let next = f.orr_x(quotes, breaks);
+    f.set(ends, next);
+    f.branch_not_zero(next, found);
+    let next = f.add_p_imm(at, BLOCK);
+    f.set(at, next);
+    f.jump(block);
 
     f.place(found);
-    let place = f.trailing_zeros_x(places);
-    let place = f.lsr_x(place, 2);
+    let place = f.trailing_zeros_x(ends);
     let place = f.add_p(at, place);
-    let (byte, escaped) = (f.ldrb(place, 0), f.ldrb(place, 1));
+    let byte = f.ldrb(place, 0);
     let after = f.add_p_imm(place, 1);
     f.set(at, after);
-    f.branch_x_imm(byte, Cond::Eq, b'"' as usize, done);
-    f.branch_x_imm(byte, Cond::Eq, b'\n' as usize, broken);
-    // The one after it can also be a quote.
-    f.branch_x_imm(escaped, Cond::Eq, b'\n' as usize, broken);
-    let after = f.add_p_imm(place, 2);
-    f.set(at, after);
-    f.jump(next);
-    f.place(done);
+    f.branch_x_imm(byte, Cond::Ne, b'"' as usize, broken);
 }

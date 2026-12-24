@@ -45,8 +45,8 @@ pub enum Sorter {
     /// Returns how many rows there are before the first one that has the same bits from the shift on as the next.
     CountDifferent { words: usize },
     /// Finds the part that each row belongs to, and counts the rows of each, if some keys are strings. This goes through a
-    /// tree of [`SplitNode`]s.
-    AssignTexts { words: usize },
+    /// tree of [`SplitNode`]s. `first` is where a string starts that most rows need, if there is one.
+    AssignTexts { words: usize, first: Option<usize> },
     /// Takes pairs of a word and a pointer to a row, whose strings have the same first `depth` bytes. Finds out how many
     /// bytes are the same in all of them, replaces the words with the [`string_word`] after that, and returns how many
     /// bytes that was.
@@ -180,7 +180,7 @@ impl Sorter {
             Sorter::AssignDirectly { words, splitters, logarithmic } => assign_directly(words, splitters, logarithmic),
             Sorter::CountSame { words } => count_same(words),
             Sorter::CountDifferent { words } => count_different(words),
-            Sorter::AssignTexts { words } => assign_texts(words),
+            Sorter::AssignTexts { words, first } => assign_texts(words, first),
             Sorter::LoadTexts => load_texts(),
             Sorter::InsertTexts { descending } => insert_texts(descending),
             Sorter::CopyTexts { words } => copy_texts(words),

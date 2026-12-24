@@ -270,9 +270,18 @@ fn only_the_best_row_groups_are_read() {
         ("SELECT w, a FROM t WHERE a = 9 ORDER BY w LIMIT 120", all),
         ("SELECT s, a FROM t WHERE a < 0 ORDER BY s LIMIT 10", all),
     ];
-    let (sql, most): (Vec<String>, Vec<usize>) = queries.map(|(sql, most)| (sql.to_string(), most)).into_iter().unzip();
+    check_best_row_groups(&engine, &slow, &rows, &queries);
+    // Only fails for the largest number, which is in the middle of the file. It has to, although the first row group has
+    // enough rows.
+    let error = engine.query("SELECT s FROM t WHERE w + s <> 5 ORDER BY s LIMIT 10").unwrap_err().to_string();
+    assert!(error.contains("out of range"), "{error}");
+}
+
+/// Runs queries that can read at most so many row groups. If that's certain, they have to be exactly as many.
+fn check_best_row_groups(engine: &Engine, slow: &Shared, rows: &str, queries: &[(&str, usize)]) {
+    let sql: Vec<String> = queries.iter().map(|(sql, _)| sql.to_string()).collect();
     let expected = expected(&format!("CREATE TABLE t AS {rows};\n"), &sql);
-    for ((sql, most), expected) in sql.iter().zip(most).zip(expected) {
+    for ((sql, most), expected) in queries.iter().zip(expected) {
         let before = slow.0.started.load(SeqCst);
         let result = engine.query(sql);
         wait_until("dropping the reads", || slow.0.reads.load(SeqCst) == 0);
@@ -280,13 +289,44 @@ fn only_the_best_row_groups_are_read() {
         let read = (slow.0.started.load(SeqCst) - before).div_ceil(columns);
         check(sql, result, &expected);
         // The others can be skipped while the query runs, which depends on how fast the reads are.
-        let is_known = !sql.contains("WHERE") && most < 11;
-        assert!(if is_known { read == most } else { read <= most }, "{sql}: {read} instead of {most} row groups");
+        let is_known = !sql.contains("WHERE") && *most < 11;
+        assert!(if is_known { read == *most } else { read <= *most }, "{sql}: {read} instead of {most} row groups");
     }
-    // Only fails for the largest number, which is in the middle of the file. It has to, although the first row group has
-    // enough rows.
-    let error = engine.query("SELECT s FROM t WHERE w + s <> 5 ORDER BY s LIMIT 10").unwrap_err().to_string();
-    assert!(error.contains("out of range"), "{error}");
+}
+
+/// The same for text. Most of the first bytes are the same everywhere.
+#[test]
+fn only_the_row_groups_with_the_best_texts_are_read() {
+    // `s` and `n` are sorted, and `n` is null in the last 10 of the 98 row groups. `long` has more in common than fits into the
+    // footer, and `same` only has a single value.
+    let rows = format!(
+        "SELECT 'https://example.com/' || printf('%06d', i) s, (hash(i) % 1000)::INTEGER a, 'the same' same,
+            CASE WHEN i < {} THEN printf('%06d', i) END n, repeat('x', 300) || printf('%06d', i) long FROM range({ROWS}) t(i)",
+        88 * 2048,
+    );
+    let (engine, slow) = setup_with(&rows, Duration::from_millis(5), Fails::Never, 1 << 30);
+    let all = ROWS.div_ceil(2048);
+    let queries = [
+        ("SELECT s, a FROM t ORDER BY s LIMIT 10", 1),
+        ("SELECT s, a FROM t ORDER BY s DESC LIMIT 10", 1),
+        ("SELECT s, a FROM t ORDER BY s DESC LIMIT 10 OFFSET 1334", 1),
+        ("SELECT s, a FROM t ORDER BY s DESC LIMIT 10 OFFSET 1335", 2),
+        ("SELECT s, a FROM t ORDER BY s, a LIMIT 5000", 3),
+        ("SELECT n, a FROM t ORDER BY n LIMIT 10", 1),
+        ("SELECT n, a FROM t ORDER BY n DESC, a LIMIT 10", 1),
+        // Any of the 10 with only nulls would do, and nothing is better than null.
+        ("SELECT n, n FROM t ORDER BY n NULLS FIRST LIMIT 10", 11),
+        ("SELECT n, a FROM t ORDER BY n, a LIMIT 10 OFFSET 180219", all),
+        ("SELECT s, a FROM t WHERE a < 500 ORDER BY s DESC LIMIT 10", 9),
+        ("SELECT s, a FROM t WHERE a < 5 ORDER BY s LIMIT 100", 40),
+        ("SELECT s, a FROM t WHERE s > 'https://example.com/003' ORDER BY s LIMIT 10", 6),
+        // Some threads don't see until later that nothing is better than what others have.
+        ("SELECT same FROM t ORDER BY same LIMIT 10", all / 2),
+        ("SELECT long, a FROM t ORDER BY long LIMIT 10", all),
+        ("SELECT long, a FROM t ORDER BY long DESC LIMIT 10", all),
+        ("SELECT a, s FROM t ORDER BY a, s LIMIT 10", all),
+    ];
+    check_best_row_groups(&engine, &slow, &rows, &queries);
 }
 
 #[test]

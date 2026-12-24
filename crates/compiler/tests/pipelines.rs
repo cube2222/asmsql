@@ -722,6 +722,75 @@ fn texts_in_groups() {
     }
 }
 
+/// Groups whose key is text, turned into rows to sort. The best ones have the largest count, and then the first string.
+#[test]
+fn best_groups_with_texts() {
+    let random = &mut Random(1);
+    let field = |i: usize, ty| Field { offset: i * 8, ty, merge: Merge::Same };
+    let fields = vec![field(0, FieldType::Int64), field(1, FieldType::Int64), field(2, FieldType::Unsigned32), field(3, FieldType::Unsigned32)];
+    let layout = Layout { fields, keys: 3, marker: 2, size: 32, ..Layout::default() };
+    let mut kept = 0;
+    for round in 0..2000 {
+        let descending = random.chance(50);
+        let count = Packed { code: Code::Distance { from: u32::MAX as i64, descending: true, null: None }, start: 0, bits: 32 };
+        let from = if descending { i32::MAX as i64 } else { 0 };
+        let first_bytes = Packed { code: Code::Distance { from, descending, null: Some(1 << 31) }, start: 32, bits: 32 };
+        let text = [Value(6), Value(7)];
+        let mut steps: Vec<Step> = (0..4).map(|field| Step::Field { out: Value(field), field }).collect();
+        steps.extend((0..2).map(|i| Step::Untag { out: Value(4 + i), value: Value(i), tag: Value(2), bit: 1 }));
+        steps.extend((0..2).map(|i| Step::OrZero { out: Value(6 + i), value: Value(4 + i) }));
+        steps.push(Step::OfText { out: Value(8), function: TextFunction::Prefix(31), text: [Value(4), Value(5)] });
+        steps.push(Step::Pack { out: Value(9), word: 0, of: vec![(Value(3), count), (Value(8), first_bytes)] });
+        steps.push(Step::KeepBest { words: vec![Value(9)], texts: vec![BestText { after: 1, text, descending }] });
+        steps.push(Step::Output { cells: vec![Value(9), text[0], text[1]] });
+        let mut bounds = vec![Bounds::ANY; 10];
+        bounds[3] = Bounds::new(0, u32::MAX as i64);
+        (4..6).for_each(|i| bounds[i].nullable = true);
+        bounds[8] = Bounds { nullable: true, ..TextFunction::Prefix(31).bounds() };
+        let pipeline = Pipeline { layout: layout.clone(), loops: vec![Loop { input: Input::Groups, steps, bounds }], ..Pipeline::default() };
+
+        let few = random.pick(&[3, TEXTS.1.len()]);
+        let group = |random: &mut Random| {
+            let (is_null, [first, rest]) = (random.chance(20), numbers(random.pick(&TEXTS.1[..few])));
+            // An empty slot has no tag.
+            let tag = if random.chance(10) { 0 } else { 1 + 2 * is_null as i64 };
+            vec![first, rest, tag, random.below(3) as i64]
+        };
+        let slots: Vec<Vec<i64>> = (0..random.below(20)).map(|_| group(random)).collect();
+        let groups: Vec<Vec<i64>> = slots.iter().filter(|slot| slot[2] != 0).cloned().collect();
+        let slots = write(&layout, &slots);
+        let order = Order {
+            words: 3,
+            key_bits: 64,
+            texts: vec![KeyText { after: 1, at: 1, descending }],
+            strings: vec![1],
+            keeps_best: true,
+            first: None,
+            output: Pipeline::default(),
+        };
+        let mut run = |bound: Option<&Vec<i64>>| {
+            let mut memory = Memory::new(&Layout::default(), 3, 20, random);
+            if let Some(bound) = bound {
+                memory.bound[..3].copy_from_slice(&[bound[0] as u64, bound[1] as u64, bound[2] as u64]);
+            }
+            let mut expected = memory.results();
+            pipeline.interpret(Rows::Groups(&groups), &mut expected).unwrap();
+            let ranges = [vec![range(&slots), range(&TEXTS.0)], memory.ranges()].concat();
+            assert_eq!(self::run(&pipeline, false, &slots, slots.len() / layout.size, &mut memory.state, ranges, random), DONE);
+            assert_eq!(memory.written(), expected.output.concat(), "{round}: {pipeline}");
+            expected.output
+        };
+        let all = run(None);
+        assert_eq!(all.len(), groups.len());
+        if let Some(bound) = all.first() {
+            let best = run(Some(bound));
+            assert!(best.iter().eq(all.iter().filter(|row| compare(&order, row, bound).is_lt())), "{round}: {pipeline}");
+            kept += best.len();
+        }
+    }
+    assert!(kept > 3000);
+}
+
 /// What's in place of a null can be any number, also one that isn't 0 or 1.
 #[test]
 fn conditions_with_nulls() {

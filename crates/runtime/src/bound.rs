@@ -56,7 +56,7 @@ impl Bound {
     }
 
     /// Whether it rules out more rows than another one.
-    fn is_stricter(&self, other: &Bound) -> bool {
+    pub fn is_stricter(&self, other: &Bound) -> bool {
         match (&self.text, &other.text) {
             _ if self.word != other.word => self.word < other.word,
             (Some(text), Some(other)) => other.compare(&text.text).then(text.included.cmp(&other.included)).is_lt(),

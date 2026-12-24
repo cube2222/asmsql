@@ -4,7 +4,7 @@
 
 use super::{Known, NO_SORT_STATE, SOME_ROWS, in_parallel, part::Sorting};
 use crate::{Result, kernels::sorter, schedule::Cancel};
-use compiler::{Order, Place, SortState, Sorter};
+use compiler::{Order, Place, SortFn, SortState, Sorter};
 use std::{cmp::Ordering, ops::Range};
 
 /// Pairs with the same key so far, that have to be sorted from this place on.
@@ -13,25 +13,39 @@ struct Group {
     place: Place,
 }
 
+#[derive(Clone, Copy)]
+pub struct TextKernels {
+    load: SortFn,
+    /// For both directions.
+    insert: [SortFn; 2],
+}
+
+impl TextKernels {
+    pub fn new() -> Self {
+        TextKernels { load: sorter(Sorter::LoadTexts), insert: [false, true].map(|descending| sorter(Sorter::InsertTexts { descending })) }
+    }
+}
+
 /// Up to this many strings are compared as a whole, instead of looking at a few more bytes of all of them.
 const FEW_TEXTS: usize = 12;
 
 impl Sorting<'_> {
-    /// Sorts pairs of the first word and a pointer to the row.
-    pub fn sort_texts(&mut self, pairs: &mut [i64], other: &mut [i64]) {
+    /// Sorts pairs of the first word and a pointer to the row. All rows are the same before a place.
+    pub fn sort_texts(&mut self, pairs: &mut [i64], other: &mut [i64], place: Place) {
         // Not recursive, because strings can have a bit more in common again and again.
-        let mut groups = vec![];
-        self.sort_group(pairs, other, Group { pairs: 0..pairs.len(), place: Place::Word(0) }, &mut groups);
+        let mut groups = vec![Group { pairs: 0..pairs.len(), place }];
         while let Some(mut group) = groups.pop() {
-            self.load(&mut pairs[group.pairs.clone()], &mut group.place);
+            if group.place != Place::START {
+                self.load(&mut pairs[group.pairs.clone()], &mut group.place);
+            }
             self.sort_group(pairs, other, group, &mut groups);
         }
     }
 
     /// The same rows in order.
-    pub fn sorted<'r>(&mut self, rows: &[&'r [i64]]) -> Vec<&'r [i64]> {
+    pub fn sorted<'r>(&mut self, rows: &[&'r [i64]], place: Place) -> Vec<&'r [i64]> {
         let mut pairs: Vec<i64> = rows.iter().flat_map(|row| [row[0], row.as_ptr() as i64]).collect();
-        self.sort_texts(&mut pairs, &mut vec![0; 2 * rows.len()]);
+        self.sort_texts(&mut pairs, &mut vec![0; 2 * rows.len()], place);
         pairs.chunks_exact(2).map(|pair| unsafe { std::slice::from_raw_parts(pair[1] as *const i64, self.order.words) }).collect()
     }
 
@@ -42,9 +56,13 @@ impl Sorting<'_> {
             Place::Word(word) => pairs.chunks_exact_mut(2).for_each(|pair| pair[0] = unsafe { *(pair[1] as *const i64).add(*word) }),
             Place::Text { number, depth } => {
                 let mut state = self.text_state(*number, *depth);
-                *depth = self.call(sorter(Sorter::LoadTexts), pairs, &mut state) as usize;
+                *depth = self.call(self.text_kernels().load, pairs, &mut state) as usize;
             }
         }
+    }
+
+    fn text_kernels(&self) -> TextKernels {
+        self.texts.expect("some keys are strings")
     }
 
     fn text_state(&self, number: usize, depth: usize) -> SortState {
@@ -63,17 +81,16 @@ impl Sorting<'_> {
             pairs.copy_from_slice(other);
         }
 
-        let [count_different, count_same] = [Sorter::CountDifferent { words: 2 }, Sorter::CountSame { words: 2 }].map(sorter);
         let mut first = 0;
         while first < pairs.len() {
             let mut state = SortState { shifts: [ignored as u64, 0], output: pairs[first..].as_mut_ptr().cast(), ..NO_SORT_STATE };
-            first += 2 * self.call(count_different, &pairs[first..], &mut state) as usize;
+            first += 2 * self.call(self.kernels.count_different, &pairs[first..], &mut state) as usize;
             if first == pairs.len() {
                 break;
             }
             state.output = pairs[first..].as_mut_ptr().cast();
-            let end = first + 2 * self.call(count_same, &pairs[first..], &mut state) as usize;
-            if let Some(place) = self.next(place, pairs[first] as u64)
+            let end = first + 2 * self.call(self.kernels.count_same, &pairs[first..], &mut state) as usize;
+            if let Some(place) = self.order.after_word(place, pairs[first] as u64)
                 && !self.sort_few(&mut pairs[first..end], place)
             {
                 groups.push(Group { pairs: start + first..start + end, place });
@@ -82,27 +99,15 @@ impl Sorting<'_> {
         }
     }
 
-    /// Where to go on with rows that have this word at a place.
-    fn next(&self, place: Place, word: u64) -> Option<Place> {
-        if let Place::Text { number, depth } = place {
-            let is_reversed = self.order.texts[number].descending;
-            // See `string_word`.
-            if if is_reversed { !word } else { word } & 0xff == 8 {
-                return Some(Place::Text { number, depth: depth + 7 });
-            }
-        }
-        self.order.after(place)
-    }
-
     /// Sorts pairs by the rest of the key if that's only a string, and if there are just a few of them.
     fn sort_few(&self, pairs: &mut [i64], place: Place) -> bool {
         let Place::Text { number, depth } = place else { return false };
         if pairs.len() > 2 * FEW_TEXTS || self.order.after(place).is_some() {
             return false;
         }
-        let descending = self.order.texts[number].descending;
+        let insert = self.text_kernels().insert[self.order.texts[number].descending as usize];
         let mut state = SortState { output: pairs.as_mut_ptr().cast(), ..self.text_state(number, depth) };
-        self.call(sorter(Sorter::InsertTexts { descending }), pairs, &mut state);
+        self.call(insert, pairs, &mut state);
         true
     }
 }
@@ -110,7 +115,7 @@ impl Sorting<'_> {
 /// If all keys of a piece come before those of the next one, so that they can be sorted on their own, this is what's known
 /// about each of them.
 pub fn if_apart(pieces: &[&mut [i64]], order: &Order, threads: usize, cancel: &Cancel) -> Result<Option<Vec<Known>>> {
-    let compare = |a: &[i64], b: &[i64]| unsafe { order.compare(a, b) };
+    let compare = |a: &[i64], b: &[i64]| unsafe { order.compare(Place::START, a, b) };
     let are_apart = |ranges: &[(&[i64], &[i64])]| ranges.windows(2).all(|pair| compare(pair[0].1, pair[1].0).is_le());
     // For most tables, some of the rows are enough to see that they overlap.
     let some_rows = pieces.iter().map(|piece| {
@@ -143,7 +148,7 @@ pub fn if_apart(pieces: &[&mut [i64]], order: &Order, threads: usize, cancel: &C
 fn ends<'r>(order: &Order, mut rows: impl Iterator<Item = &'r [i64]>) -> (&'r [i64], &'r [i64]) {
     let first = rows.next().expect("pieces aren't empty");
     rows.fold((first, first), |(least, largest), row| {
-        let [is_smaller, is_larger] = [(row, least), (largest, row)].map(|(a, b)| unsafe { order.compare(a, b) }.is_lt());
+        let [is_smaller, is_larger] = [(row, least), (largest, row)].map(|(a, b)| unsafe { order.compare(Place::START, a, b) }.is_lt());
         (if is_smaller { row } else { least }, if is_larger { row } else { largest })
     })
 }

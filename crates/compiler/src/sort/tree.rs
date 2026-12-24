@@ -2,7 +2,7 @@
 //! tree: each place in it compares one word of a row, or the next bytes of a string. Whatever all splitters below
 //! that have in common is only compared once.
 
-use super::{Loop, Place, SortState, add_one, number, pointer, string_word, texts::{StringVars, find_difference}};
+use super::{Loop, Place, SortState, add_one, number, pointer, string_word, texts::{StringVars, ahead, find_difference}};
 use crate::{KeyText, Order, Text};
 use backend::{Cond, Function, P, X};
 use std::{mem::offset_of, ops::Range, ptr::null};
@@ -39,11 +39,12 @@ pub const MOST_PARTS: u64 = 1 << 16;
 /// Splitters between parts, in a form for [`Sorter::AssignTexts`](super::Sorter::AssignTexts).
 pub struct SplitTree {
     /// They have the addresses of each other, and of the slices.
-    _nodes: Vec<Box<SplitNode>>,
-    _slices: Vec<Box<[u64]>>,
+    nodes: Vec<Box<SplitNode>>,
+    slices: Vec<Box<[u64]>>,
     root: *const SplitNode,
-    /// For each part, whether all of its rows have the same key.
-    pub constant: Vec<bool>,
+    /// For each part, from where on its rows have to be compared, because everything before that is the same. `None` if all of
+    /// them have the same key.
+    pub parts: Vec<Option<Place>>,
 }
 
 // Nothing in there changes.
@@ -51,21 +52,21 @@ unsafe impl Send for SplitTree {}
 unsafe impl Sync for SplitTree {}
 
 impl SplitTree {
-    /// Takes rows in order. If one comes several times, those with the same key get a part of their own.
+    /// Takes rows in order. All of them, and those that will be compared with them, are the same before this place.
+    ///
+    /// Between two splitters, there's a part for the rows in between. The rows around a splitter also have a part, as soon as
+    /// they can be told apart from other splitters. If the same key comes several times, there are probably many rows with it,
+    /// and only these are in that part.
     ///
     /// # Safety
     /// The strings of these rows have to exist for as long as the tree is used.
-    pub unsafe fn new(order: &Order, splitters: &[&[i64]]) -> SplitTree {
-        let mut constant = vec![false];
-        let mut rows = vec![];
-        for same in splitters.chunk_by(|a, b| unsafe { order.compare(a, b) }.is_eq()) {
-            let before = constant.len() - 1;
-            constant.extend(if same.len() > 1 { &[true, false][..] } else { &[false] });
-            rows.push(Splitter { row: same[0], before, same: before + 1, after: constant.len() - 1 });
-        }
-        let mut builder = TreeBuilder { order, parts: constant.len(), nodes: vec![], slices: vec![] };
-        let root = builder.child(&rows, Some(Place::Word(0))) as *const SplitNode;
-        SplitTree { _nodes: builder.nodes, _slices: builder.slices, root, constant }
+    pub unsafe fn new(order: &Order, place: Place, splitters: &[&[i64]]) -> SplitTree {
+        let same = splitters.chunk_by(|a, b| unsafe { order.compare(place, a, b) }.is_eq());
+        let splitters: Vec<Splitter> = same.enumerate().map(|(i, same)| Splitter { row: same[0], part: 2 * i + 1, is_frequent: same.len() > 1 }).collect();
+        let mut builder = TreeBuilder { order, parts: vec![Some(place); 2 * splitters.len() + 1], nodes: vec![], slices: vec![] };
+        let root = builder.node(&splitters, place);
+        let TreeBuilder { nodes, slices, parts, .. } = builder;
+        SplitTree { nodes, slices, root, parts }
     }
 
     /// See [`SortState::root`].
@@ -75,30 +76,30 @@ impl SplitTree {
 
     /// The memory of the tree itself.
     pub fn memory(&self) -> Vec<Range<usize>> {
-        let nodes = self._nodes.iter().map(|node| (&raw const **node as usize, size_of::<SplitNode>()));
-        let slices = self._slices.iter().map(|slice| (slice.as_ptr() as usize, size_of_val(&**slice)));
+        let nodes = self.nodes.iter().map(|node| (&raw const **node as usize, size_of::<SplitNode>()));
+        let slices = self.slices.iter().map(|slice| (slice.as_ptr() as usize, size_of_val(&**slice)));
         nodes.chain(slices).map(|(start, len)| start..start + len).collect()
     }
 }
 
 struct Splitter<'a> {
     row: &'a [i64],
-    /// The parts of rows with a smaller key, with the same one, and with a larger one, up to the next splitter.
-    before: usize,
-    same: usize,
-    after: usize,
+    /// The part around it. The ones for smaller and larger rows are next to that.
+    part: usize,
+    is_frequent: bool,
 }
 
 struct TreeBuilder<'a> {
     order: &'a Order,
-    parts: usize,
+    parts: Vec<Option<Place>>,
     nodes: Vec<Box<SplitNode>>,
     slices: Vec<Box<[u64]>>,
 }
 
 impl TreeBuilder<'_> {
+    /// See [`SplitNode::children`].
     fn part(&self, number: usize) -> u64 {
-        (self.parts + number) as u64
+        (self.parts.len() + number) as u64
     }
 
     fn slice(&mut self, numbers: Vec<u64>) -> *const u64 {
@@ -106,27 +107,25 @@ impl TreeBuilder<'_> {
         self.slices.last().unwrap().as_ptr()
     }
 
-    /// Where rows go that have the same key as all of these splitters, up to this place.
+    /// Where rows go that are the same as all of these splitters up to this place.
     fn child(&mut self, splitters: &[Splitter], place: Option<Place>) -> u64 {
-        let Some(place) = place else {
-            let [only] = splitters else { unreachable!("all splitters are different") };
-            return self.part(only.same);
-        };
+        match (splitters, place) {
+            (_, Some(place)) if splitters.len() > 1 || splitters[0].is_frequent => self.node(splitters, place) as u64,
+            ([only], _) => {
+                self.parts[only.part] = place;
+                self.part(only.part)
+            }
+            _ => unreachable!("all splitters are different"),
+        }
+    }
+
+    fn node(&mut self, splitters: &[Splitter], place: Place) -> *const SplitNode {
         let (first, last) = (&splitters[0], &splitters[splitters.len() - 1]);
-        let mut node = SplitNode {
-            at: 0,
-            is_text: 0,
-            from: 0,
-            to: 0,
-            same: null(),
-            smaller: self.part(first.before),
-            larger: self.part(last.after),
-            flip: 0,
-            mask: 0,
-            words: null(),
-            count: 0,
-            children: null(),
-        };
+        let [smaller, larger] = [first.part - 1, last.part + 1].map(|part| self.part(part));
+        let mut node =
+            SplitNode { at: 0, is_text: 0, from: 0, to: 0, same: null(), smaller, larger, flip: 0, mask: 0, words: null(), count: 0, children: null() };
+        // From where on rows between two of the splitters have to be compared.
+        let mut between = place;
         let word_of: Box<dyn Fn(&Splitter) -> u64> = match place {
             Place::Word(word) => {
                 (node.at, node.mask) = (word as u64 * 8, self.order.mask(word));
@@ -139,6 +138,7 @@ impl TreeBuilder<'_> {
                 let ends = [string(first), string(last)];
                 let [a, b] = ends.each_ref().map(|text| unsafe { text.bytes() });
                 let to = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+                between = Place::Text { number, depth: to };
                 let flip = if descending { u64::MAX } else { 0 };
                 if descending {
                     std::mem::swap(&mut node.smaller, &mut node.larger);
@@ -152,32 +152,38 @@ impl TreeBuilder<'_> {
                 })
             }
         };
-        let (mut words, mut children) = (vec![], vec![self.part(first.before)]);
+        let (mut words, mut children) = (vec![], vec![self.part(first.part - 1)]);
         for same in splitters.chunk_by(|a, b| word_of(a) == word_of(b)) {
-            let word = word_of(&same[0]);
-            let next = match place {
-                Place::Text { number, .. } if (word ^ node.flip) & 0xff == 8 => Some(Place::Text { number, depth: node.to as usize + 7 }),
-                _ => self.order.after(place),
-            };
+            let (word, last) = (word_of(&same[0]), &same[same.len() - 1]);
+            if !words.is_empty() {
+                self.parts[same[0].part - 1] = Some(between);
+            }
             words.push(word);
-            children.push(self.child(same, next));
-            children.push(self.part(same[same.len() - 1].after));
+            children.push(self.child(same, self.order.after_word(between, word)));
+            children.push(self.part(last.part + 1));
         }
         node.count = words.len() as u64;
         // A row that's larger than all of them is also compared with what comes after that, which must not be its word.
         words.push(words[words.len() - 1]);
         (node.words, node.children) = (self.slice(words), self.slice(children));
         self.nodes.push(node.into());
-        &raw const **self.nodes.last().unwrap() as u64
+        &raw const **self.nodes.last().unwrap()
     }
 }
 
-pub fn assign_texts(words: usize) -> Function {
+pub fn assign_texts(words: usize, first: Option<usize>) -> Function {
     let (mut l, (root, parts, counts)) = Loop::new(|f, state| {
         let root = pointer(f, state, offset_of!(SortState, root));
         (root, pointer(f, state, offset_of!(SortState, parts)), pointer(f, state, offset_of!(SortState, counts)))
     });
     let f = &mut l.f;
+    if let Some(at) = first {
+        let row = ahead(f, l.row, l.left, words * 8);
+        let place = f.add_bytes(row, at * 8);
+        let string = f.ldr_p(place, 8);
+        f.prefetch(string, 0);
+        f.prefetch(string, 64);
+    }
     let node = f.get(root);
     let node = f.variable(node);
     let (word, child) = (f.uninitialized::<X>(), f.uninitialized::<X>());

@@ -493,6 +493,8 @@ instructions! { cpu;
         "str w{t}, [x{p}, x{i}, lsl #2]" [0xb8207800 | i << 16 | p << 5 | t] { cpu.store(p + i * 4, t as u32) }
     /// Stores the low 16 bits.
     strh(t: X, p: P, off: Offset2) -> () "strh w{t}, [x{p}, #{off}]" [0x79000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t as u16) }
+    /// Gets a cache line that's needed soon. It can have any address.
+    prefetch(p: P, off: Offset8) -> () "prfm pldl1keep, [x{p}, #{off}]" [0xf9800000 | off << 10 | p << 5] {}
     ldp_x(p: P, off: PairOffset8) -> (t: X, u: X)
         "ldp x{t}, x{u}, [x{p}, #{off}]" [0xa9400000 | off << 15 | u << 10 | p << 5 | t] { cpu.load::<[u64; 2]>(p + off).into() }
     stp_x(t: X, u: X, p: P, off: PairOffset8) -> ()

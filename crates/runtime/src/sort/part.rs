@@ -1,6 +1,6 @@
 //! Sorts the rows of a part, which fit in the cache, by the first digits of their keys that differ.
 
-use super::{Known, NO_SORT_STATE, SortOptions, Task, overlap, parts::split, run, tasks};
+use super::{Known, NO_SORT_STATE, SortOptions, Task, texts::TextKernels, overlap, parts::split, run, tasks};
 use crate::{Result, kernels::sorter, limit::QueryMemory, rows::Chunk, schedule::Cancel};
 use compiler::{MOST_WORDS_TO_MOVE, Order, SortFn, SortState, Sorter};
 use std::{ops::Range, ptr::null_mut};
@@ -17,6 +17,7 @@ pub struct Sorting<'a> {
     /// The size of what is moved: a row, or a pair.
     words: usize,
     pub kernels: Kernels,
+    pub texts: Option<TextKernels>,
     counts: Vec<u32>,
     ends: Vec<*mut u64>,
     /// As large as the largest part so far.
@@ -29,6 +30,7 @@ pub struct Kernels {
     scatter: SortFn,
     insert: SortFn,
     pub count_same: SortFn,
+    pub count_different: SortFn,
 }
 
 // The pointers are only used during a call of a kernel.
@@ -67,15 +69,17 @@ impl<'a> Sorting<'a> {
             scatter: sorter(Sorter::Scatter { words }),
             insert: sorter(Sorter::Insert { words, compared }),
             count_same: sorter(Sorter::CountSame { words }),
+            count_different: sorter(Sorter::CountDifferent { words }),
         };
         let digits = 1 << options.digit_bits;
         let (counts, ends) = (vec![0; 2 * digits], vec![null_mut(); digits]);
-        Sorting { order, key_bits: order.key_bits, options, memory, pairs, words, kernels, counts, ends, scratch: None }
+        let texts = (!order.texts.is_empty()).then(TextKernels::new);
+        Sorting { order, texts, key_bits: order.key_bits, options, memory, pairs, words, kernels, counts, ends, scratch: None }
     }
 
     /// Sorts the rows of a task, and passes on all that are wanted, in one or more pieces.
     pub fn run(&mut self, task: Task, wanted: &Range<usize>, done: &mut dyn FnMut(usize, Sorted) -> Result<()>) -> Result<()> {
-        let Task { start, rows, known } = task;
+        let Task { start, rows, known, place } = task;
         let words = self.order.words;
         if !overlap(wanted, start, rows.len() / words) {
             return Ok(());
@@ -84,9 +88,9 @@ impl<'a> Sorting<'a> {
             return done(start, Sorted::Rows(rows));
         }
         if known == Known::Nothing && rows.len() > TOO_LARGE * self.options.part_size {
-            let (mut all, parts) = split(&[rows], self.order, self.options, self.memory, 1, &Cancel::new())?;
+            let (mut all, parts) = split(&[rows], self.order, place, self.options, self.memory, 1, &Cancel::new())?;
             // Unless they can't be told apart by the words that splitters look at.
-            if parts.iter().all(|(size, _)| *size < rows.len()) {
+            if parts.iter().all(|part| part.size < rows.len()) {
                 return tasks(start, &mut all.numbers, words, parts).try_for_each(|task| self.run(task, wanted, done));
             }
         }
@@ -110,7 +114,7 @@ impl<'a> Sorting<'a> {
                 }
                 Known::Nothing if self.order.texts.is_empty() => self.sort(pairs, other, 0),
                 Known::Nothing => {
-                    self.sort_texts(pairs, other);
+                    self.sort_texts(pairs, other, place);
                     pairs
                 }
             })
@@ -165,7 +169,9 @@ impl<'a> Sorting<'a> {
         // Starts with the first two digits of the bits that differ. That's often enough to tell most rows apart.
         let base = least << lowest;
         let end = lowest + 64 - (largest - least).leading_zeros() as usize;
-        let digit_bits = (count.ilog2() as usize / 2 + 2).min(self.options.digit_bits);
+        // The bytes of text have fewer different values than they could have.
+        let extra = if self.order.texts.is_empty() { 0 } else { 2 };
+        let digit_bits = (count.ilog2() as usize / 2 + 2 + extra).min(self.options.digit_bits);
         let start = lowest.max(end.saturating_sub(2 * digit_bits));
         let (rows, other) = self.scatter(rows, other, at, base, start..end, digit_bits);
         if is_last && start == lowest {

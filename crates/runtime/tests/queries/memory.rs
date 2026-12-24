@@ -180,6 +180,51 @@ fn large_sorts() {
     }
 }
 
+/// The same for strings.
+#[test]
+fn large_sorts_of_strings() {
+    const ROWS: usize = 40_000;
+    let mut random = Random(1);
+    let mut values = |value: fn(usize, &mut Random) -> String| (0..ROWS).map(|i| value(i, &mut random)).collect::<Vec<String>>();
+    let kinds = [
+        ("random", values(|_, random| format!("{:x}", random.next() >> random.below(64)))),
+        ("sorted", values(|i, _| format!("https://example.com/{i:08}"))),
+        ("reversed", values(|i, _| format!("{:08}", ROWS - i))),
+        ("few", values(|_, random| ["", "a", "b", "the same start 1", "the same start 2", "the same start 22"][random.below(6)].into())),
+        ("same", values(|_, _| "always the same string".into())),
+        ("nested", values(|_, random| "ab".repeat(random.below(400)))),
+        ("urls", values(|_, random| format!("https://{}.com/{}?id={}", ["a", "example", "example1"][random.below(3)], random.below(9), random.below(20_000)))),
+    ];
+    let numbers: Vec<i64> = (0..ROWS as i64).map(|i| i * 7919 % ROWS as i64).collect();
+    // The second one often splits parts again, and the third one never does.
+    let options = [SortOptions::default(), SortOptions { part_size: 64, ..Default::default() }, SortOptions { part_size: 1 << 30, ..Default::default() }];
+    let engines = options.map(|sort| {
+        let text = |values: &Vec<String>| MemoryColumn::text(&values.iter().map(Some).collect::<Vec<_>>());
+        let mut columns: Vec<(String, MemoryColumn)> = kinds.iter().map(|(name, values)| (name.to_string(), text(values))).collect();
+        columns.push(("n".into(), MemoryColumn::int64(&numbers)));
+        let mut engine = Engine::new(Options { threads: 3, sort, ..Default::default() });
+        engine.add("t", MemoryTable::new(columns));
+        engine
+    });
+    let check = |sql: String, order: &dyn Fn(usize, usize) -> std::cmp::Ordering| {
+        let mut expected: Vec<usize> = (0..ROWS).collect();
+        expected.sort_by(|a, b| order(*a, *b).then(numbers[*a].cmp(&numbers[*b])));
+        for engine in &engines {
+            let result = engine.query(&sql).unwrap();
+            let ours = result.rows.iter().map(|mut row| row.next().unwrap().unwrap());
+            assert!(ours.eq(expected.iter().map(|row| runtime::Value::Integer(numbers[*row]))), "{sql}");
+        }
+    };
+    for (first, a) in &kinds {
+        check(format!("SELECT n FROM t ORDER BY {first}, n"), &|i, j| a[i].cmp(&a[j]));
+        for (second, b) in kinds.iter().filter(|(name, _)| ["few", "nested", "urls"].contains(name)) {
+            check(format!("SELECT n FROM t ORDER BY {first} DESC, {second}, n"), &|i, j| a[j].cmp(&a[i]).then_with(|| b[i].cmp(&b[j])));
+        }
+    }
+    let few = &kinds[3].1;
+    check("SELECT n FROM t ORDER BY n < 100, few DESC, n".into(), &|i, j| (numbers[i] < 100).cmp(&(numbers[j] < 100)).then_with(|| few[j].cmp(&few[i])));
+}
+
 /// Threads tell each other the first word of the best key that they still need. A thread that gets a better one
 /// doesn't know anything about the other words.
 #[test]
@@ -312,6 +357,23 @@ fn rows_need_memory() {
     }
     assert_eq!(run(5, "SELECT k FROM t ORDER BY k DESC LIMIT 1000").unwrap().rows.len(), 1000);
     assert_eq!(run(5, "SELECT k FROM t WHERE k > 5 LIMIT 1000").unwrap().rows.len(), 1000);
+}
+
+/// So do the copies of strings, but not those of rows that aren't among the best ones anymore.
+#[test]
+fn strings_need_memory() {
+    const ROWS: usize = 200_000;
+    // Every row is better than all before it.
+    let texts: Vec<Option<String>> = (0..ROWS).map(|i| Some(format!("{:08}{}", ROWS - i, "x".repeat(200)))).collect();
+    let columns = || vec![("s", MemoryColumn::text(&texts)), ("k", MemoryColumn::int64(&(0..ROWS as i64).rev().collect::<Vec<_>>()))];
+    let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, threads: 2, ..Default::default() }, sql);
+    for sql in ["SELECT s FROM t ORDER BY s", "SELECT s, k FROM t ORDER BY k", "SELECT s FROM t"] {
+        assert_eq!(run(1000, sql).unwrap().rows.len(), ROWS);
+        assert_eq!(run(30, sql).unwrap_err().to_string(), "the query needs more than the limit of 30 MB of memory");
+    }
+    for sql in ["SELECT s FROM t ORDER BY s LIMIT 1000", "SELECT s, k FROM t ORDER BY k LIMIT 1000", "SELECT s FROM t LIMIT 1000"] {
+        assert_eq!(run(10, sql).unwrap().rows.len(), 1000, "{sql}");
+    }
 }
 
 #[test]

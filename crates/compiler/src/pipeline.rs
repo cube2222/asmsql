@@ -210,8 +210,6 @@ pub struct FirstKey {
 pub struct FirstText {
     pub bits: u32,
     pub descending: bool,
-    /// Whether there are no other keys, so that rows with the same string are just as good.
-    pub is_only: bool,
 }
 
 impl FirstKey {
@@ -226,7 +224,7 @@ impl FirstKey {
     /// The same for text: the first word of the smallest and of the largest row, and the string if it's known. Takes the
     /// smallest and largest string of some rows, as far as these are known, or `None` if there are only nulls.
     pub fn first_texts<'t>(&self, values: Option<[Option<&'t [u8]>; 2]>, nullable: bool) -> [(u64, Option<&'t [u8]>); 2] {
-        let FirstText { bits, descending, .. } = self.text.expect("it's text");
+        let FirstText { bits, descending } = self.text.expect("it's text");
         let null = (nullable && self.bounds.nullable).then(|| (self.words_of(None).0, None));
         let Some([min, max]) = values else { return [null.unwrap_or((u64::MAX, None)); 2] };
         let start = |text: &'t [u8]| (self.words_of(Some(TextFunction::Prefix(bits).apply(text))).0, Some(text));

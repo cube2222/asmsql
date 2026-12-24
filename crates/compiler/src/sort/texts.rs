@@ -9,6 +9,7 @@ use std::{cmp::Ordering, mem::offset_of};
 /// A part of the key of a row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
+    /// It starts at [`Place::START`].
     Word(usize),
     /// A string, by its position in [`Order::texts`], from this byte on.
     Text { number: usize, depth: usize },
@@ -22,13 +23,17 @@ pub fn string_word(text: &[u8], from: usize) -> u64 {
     (0..7).fold(0, |word, i| word << 8 | byte(i)) << 8 | left.min(8) as u64
 }
 
+impl Place {
+    pub const START: Place = Place::Word(0);
+}
+
 impl Order {
-    /// Compares the keys of two rows, without any generated code.
+    /// Compares the keys of two rows that are the same before this place, without any generated code.
     ///
     /// # Safety
     /// Their strings have to exist.
-    pub unsafe fn compare(&self, a: &[i64], b: &[i64]) -> Ordering {
-        let mut place = Some(Place::Word(0));
+    pub unsafe fn compare(&self, from: Place, a: &[i64], b: &[i64]) -> Ordering {
+        let mut place = Some(from);
         while let Some(at) = place {
             let order = match at {
                 Place::Word(word) => {
@@ -66,6 +71,17 @@ impl Order {
             return Some(Place::Text { number, depth: 0 });
         }
         (word < self.key_words()).then_some(Place::Word(word))
+    }
+
+    /// The same for rows that also have this word at a place. If that's in a string, it's a [`string_word`], or the opposite.
+    pub fn after_word(&self, place: Place, word: u64) -> Option<Place> {
+        if let Place::Text { number, depth } = place {
+            let word = if self.texts[number].descending { !word } else { word };
+            if word & 0xff == 8 {
+                return Some(Place::Text { number, depth: depth + 7 });
+            }
+        }
+        self.after(place)
     }
 
     /// The bits of a word that belong to the key.
@@ -158,6 +174,14 @@ fn branch_on_order(f: &mut Builder, [a, b]: [StringVars; 2], at: Var<X>, smaller
     f.branch_x(a.len, Cond::Above, b.len, larger);
 }
 
+/// The row or pair whose string should be prefetched, because it's needed soon. Strings are all over the place, so it takes a
+/// while to get them. Near the end, it's the current one.
+pub fn ahead(f: &mut Builder, row: Var<P>, left: Var<X>, size: usize) -> Val<P> {
+    const ROWS: usize = 12;
+    let (rows, later) = (f.constant::<X>(ROWS as u64), f.add_bytes(row, ROWS * size));
+    f.select_p(left, Cond::Above, rows, later, row)
+}
+
 pub fn load_texts() -> Function {
     const PAIR: usize = 16;
     let mut f = Builder::new();
@@ -177,6 +201,12 @@ pub fn load_texts() -> Function {
     let left = f.variable(left);
     let (next, found) = (f.label(), f.label());
     let start = f.place_here();
+    let later = ahead(&mut f, pair, left, PAIR);
+    let row = f.ldr_p(later, 8);
+    let place = f.add_p(row, text);
+    let string = f.ldr_p(place, 8);
+    let string = f.add_p(string, depth);
+    f.prefetch(string, 0);
     let row = f.ldr_p(pair, 8);
     let string = StringVars::load(&mut f, row, text);
     let shorter = f.select_x(string.len, Cond::Below, same, string.len, same);

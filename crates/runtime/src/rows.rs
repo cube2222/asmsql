@@ -35,8 +35,9 @@ pub struct Results<'a> {
     needed: usize,
     /// How many there are, if they aren't sorted, or if there's no bound for the best ones yet.
     made: AtomicUsize,
-    /// The largest first word of these, if they are sorted.
+    /// The largest first word of these, if they are sorted, or the largest start if that's text.
     largest: AtomicU64,
+    largest_text: Mutex<Option<Bound>>,
     /// Whether nothing else has to be looked at once there are enough rows. An error in a group or in a sort
     /// key fails the query even if the limit would remove that row, so if there can be one, it goes on.
     can_stop: bool,
@@ -66,6 +67,7 @@ impl<'a> Results<'a> {
             needed: query.limit.map_or(usize::MAX, |limit| limit.saturating_add(query.offset)),
             made: AtomicUsize::new(0),
             largest: AtomicU64::new(0),
+            largest_text: Mutex::new(None),
             can_stop: any_rows || !query.can_fail,
             failed: Mutex::new(None),
             strings_stay,
@@ -79,13 +81,31 @@ impl<'a> Results<'a> {
 
     /// Once all threads together have enough rows, others can only be better than the worst of these. That's known
     /// long before a single thread has enough to find a better bound.
-    fn first_bound(&self, rows: &[i64], width: usize) {
-        let Some(largest) = rows.iter().step_by(width).map(|word| *word as u64).max() else { return };
-        self.largest.fetch_max(largest, Relaxed);
-        // Whoever sees this number also sees the largest word from before.
-        let rows = rows.len() / width;
-        if self.made.fetch_add(rows, AcqRel) + rows >= self.needed {
-            self.stop.tighten(Bound { word: self.largest.load(Relaxed), text: None });
+    fn first_bound(&self, order: &Order, rows: &[i64]) {
+        let count = rows.len() / order.words;
+        // Whoever sees this number also sees the largest row from before.
+        let is_enough = || self.made.fetch_add(count, AcqRel) + count >= self.needed;
+        let Some(key) = order.first_text() else {
+            let Some(largest) = rows.iter().step_by(order.words).map(|word| *word as u64).max() else { return };
+            self.largest.fetch_max(largest, Relaxed);
+            if is_enough() {
+                self.stop.tighten(Bound { word: self.largest.load(Relaxed), text: None });
+            }
+            return;
+        };
+        let start = |row: &[i64]| (row[0] as u64, string(row, key.at));
+        let compare = |(a_word, a): &(u64, Text), (b_word, b): &(u64, Text)| {
+            let order = unsafe { a.bytes().cmp(b.bytes()) };
+            a_word.cmp(b_word).then(if key.descending { order.reverse() } else { order })
+        };
+        let Some((word, text)) = rows.chunks_exact(order.words).map(start).max_by(compare) else { return };
+        let new = Bound { word, text: Some(TextBound { text: unsafe { text.bytes() }.into(), descending: key.descending, included: true }) };
+        let mut largest = self.largest_text.lock().unwrap();
+        if largest.as_ref().is_none_or(|largest| largest.is_stricter(&new)) {
+            *largest = Some(new);
+        }
+        if is_enough() {
+            self.stop.tighten(largest.clone().expect("there are some rows"));
         }
     }
 
@@ -203,7 +223,7 @@ impl<'a> Writer<'a> {
             }
         } else if let Some(order) = self.shared.best() {
             if self.shared.stop.bound() == u64::MAX {
-                self.shared.first_bound(&numbers[numbers.len() - new..], self.width);
+                self.shared.first_bound(order, &numbers[numbers.len() - new..]);
             }
             if numbers.len() / self.width >= self.shared.needed.saturating_mul(2) {
                 self.tighten(order)?;
@@ -286,7 +306,7 @@ impl<'a> Writer<'a> {
         let mut bound = sort::key(worst, order.key_bits);
         let mut text = None;
         let has_better = if order.texts.is_empty() { sort::decrement(&mut bound) } else {
-            let strings: Vec<Text> = order.texts.iter().map(|text| Text { first: worst[text.at] as u64, rest: worst[text.at + 1] as u64 }).collect();
+            let strings: Vec<Text> = order.texts.iter().map(|text| string(worst, text.at)).collect();
             // The best string is an empty one. In a descending order, that's never at zero, unless it's null.
             let has_better = bound.iter().any(|word| *word > 0) || strings.iter().any(|text| !text.is_empty());
             if let Some(first) = order.first_text() {
@@ -307,6 +327,11 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
+}
+
+/// The string that starts at a word of a row.
+fn string(row: &[i64], at: usize) -> Text {
+    Text { first: row[at] as u64, rest: row[at + 1] as u64 }
 }
 
 /// The end of a scan for a query about rows.

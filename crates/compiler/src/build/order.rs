@@ -26,6 +26,7 @@ struct Key {
     /// What's packed for it: the key itself, or a number for its first bytes if it's text.
     number: Expr,
     pieces: Pieces,
+    can_fail: bool,
 }
 
 /// With fewer bits, the first bytes of a string aren't worth much, so they start in a new word.
@@ -45,11 +46,12 @@ impl Packing {
             }
             let number = if expr.ty == Type::Text { first_bytes(&expr, &mut bits, bounds) } else { expr.clone() };
             let pieces = pieces(number.bounds(bounds), descending, nulls_first, &mut bits);
-            keys.push(Key { expr, descending, number, pieces });
+            let can_fail = expr.can_fail(bounds);
+            keys.push(Key { expr, descending, number, pieces, can_fail });
         }
         // Neither does one that's the same for all rows. But errors count for all rows if there's an order, and only
         // the statistics know that there is none.
-        if keys.iter().any(|key| can_fail || key.expr.can_fail(bounds)) {
+        if keys.iter().any(|key| can_fail || key.can_fail) {
             bits = bits.max(1);
         }
         let key_bits = bits;
@@ -114,11 +116,11 @@ impl Packing {
     pub fn first_key(&self, bounds: &dyn Fn(usize) -> Bounds) -> Option<FirstKey> {
         let key = self.keys.iter().find(|key| key.pieces.iter().any(|piece| piece.bits > 0))?;
         let column = column(&key.expr)?;
-        let (pieces, descending, is_only) = (key.pieces.clone(), key.descending, self.key_bits == key.words() * 64);
+        let (pieces, descending) = (key.pieces.clone(), key.descending);
         let ExprKind::OfText { function: TextFunction::Prefix(bits), .. } = key.number.kind else {
             return Some(FirstKey { column, bounds: bounds(column), pieces, text: None });
         };
-        Some(FirstKey { column, bounds: key.number.bounds(bounds), pieces, text: Some(FirstText { bits, descending, is_only }) })
+        Some(FirstKey { column, bounds: key.number.bounds(bounds), pieces, text: Some(FirstText { bits, descending }) })
     }
 
     /// How many words have bits of keys.
@@ -128,7 +130,8 @@ impl Packing {
 
     /// Skips rows in a loop over a batch if their first word shows that they aren't good enough.
     pub fn keep_best_early(&self, steps: &mut Steps, column: &mut ColumnStep) {
-        let of = self.key_values(steps, column);
+        // Other keys only matter now if they can fail, because that counts for all rows.
+        let of = self.key_values(steps, column, |key| key.can_fail || key.pieces.iter().any(|piece| piece.words().contains(&0)));
         let word = pack(steps, 0, &of);
         steps.push(Step::KeepBest { words: vec![word], texts: vec![] });
     }
@@ -144,7 +147,7 @@ impl Packing {
 
     /// Skips rows in a loop over single rows if any part of the key shows that they aren't good enough.
     pub fn keep_best(&self, steps: &mut Steps, column: &mut ColumnStep) {
-        let of = self.key_values(steps, column);
+        let of = self.key_values(steps, column, |_| true);
         let words = (0..self.key_words()).map(|word| pack(steps, word, &of)).collect();
         self.keep_best_with(steps, words, column);
     }
@@ -157,7 +160,7 @@ impl Packing {
 
     /// Adds the steps that append a row to those that are sorted, unless it isn't good enough.
     pub fn append(&self, steps: &mut Steps, is_checked: bool, column: &mut ColumnStep) {
-        let mut of = self.key_values(steps, column);
+        let mut of = self.key_values(steps, column, |_| true);
         let mut others = self.others.iter().peekable();
         let mut words = vec![];
         for word in 0..self.words - 2 * self.strings.len() {
@@ -177,9 +180,9 @@ impl Packing {
         steps.push(Step::Output { cells: words });
     }
 
-    fn key_values(&self, steps: &mut Steps, column: &mut ColumnStep) -> Vec<(Value, Packed)> {
+    fn key_values(&self, steps: &mut Steps, column: &mut ColumnStep, is_needed: impl Fn(&Key) -> bool) -> Vec<(Value, Packed)> {
         let mut of = vec![];
-        for key in &self.keys {
+        for key in self.keys.iter().filter(|key| is_needed(key)) {
             let value = steps.expression(&key.number, column);
             of.extend(key.pieces.iter().map(|piece| (value, *piece)));
         }

@@ -2,7 +2,7 @@
 //! checks what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{Input, KeyText, Layout, Loop, Order, Pipeline, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
+use compiler::{Input, KeyText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
 use std::{
     ops::Range,
     ptr::{null, null_mut},
@@ -430,32 +430,42 @@ fn parts_with_strings() {
         if rows.is_empty() {
             continue;
         }
-        let compare = |a: &[i64], b: &[i64]| unsafe { order.compare(a, b) };
+        let compare = |a: &[i64], b: &[i64]| unsafe { order.compare(Place::START, a, b) };
         let mut splitters: Vec<&[i64]> = (0..1 + random.below(20)).map(|_| rows[random.below(rows.len())]).collect();
         splitters.sort_by(|a, b| compare(a, b));
-        let tree = unsafe { SplitTree::new(&order, &splitters) };
-        let parts = tree.constant.len();
+        let tree = unsafe { SplitTree::new(&order, Place::START, &splitters) };
+        let parts = tree.parts.len();
         nodes += tree.memory().len();
         let (mut found, mut counts) = (vec![0u16; rows.len()], vec![0u32; 2 * parts]);
         let mut state = SortState { root: tree.root(), parts: found.as_mut_ptr(), counts: counts.as_mut_ptr(), ..STATE };
         let memory = [texts.ranges(), tree.memory(), vec![range(&found), range(&counts)]].concat();
-        run(Sorter::AssignTexts { words: order.words }, texts.numbers(), order.words, &mut state, &memory, random);
-        let part_of = |row: &[i64]| {
-            let mut part = 0;
-            for same in splitters.chunk_by(|a, b| compare(a, b).is_eq()) {
-                let order = compare(row, same[0]);
-                part += order.is_ge() as usize;
-                part += (order.is_gt() && same.len() > 1) as usize;
-            }
-            part
-        };
-        let expected: Vec<usize> = rows.iter().map(|row| part_of(row)).collect();
-        assert!(found.iter().map(|part| *part as usize - parts).eq(expected.iter().copied()), "seed {seed}");
+        let first = (random.below(2) == 0).then_some(at[0]);
+        run(Sorter::AssignTexts { words: order.words, first }, texts.numbers(), order.words, &mut state, &memory, random);
+        assert!(rows.iter().zip(&found).all(|(_, part)| (parts..2 * parts).contains(&(*part as usize))));
+        let in_part = |part: usize| rows.iter().zip(&found).filter(move |(_, p)| **p as usize == parts + part).map(|(row, _)| *row);
+        // Parts are in order, and so are the splitters, each of which is in a part of its own.
+        let mut last: Option<&[i64]> = None;
         for part in 0..parts {
-            let rows: Vec<&[i64]> = rows.iter().zip(&expected).filter(|(_, p)| **p == part).map(|(row, _)| *row).collect();
+            let rows: Vec<&[i64]> = in_part(part).collect();
             assert_eq!(counts[parts + part] as usize, rows.len());
-            assert!(!tree.constant[part] || rows.windows(2).all(|pair| compare(pair[0], pair[1]).is_eq()));
+            if let (Some(last), Some(least)) = (last, rows.iter().min_by(|a, b| compare(a, b))) {
+                assert!(compare(last, least).is_lt(), "seed {seed}");
+            }
+            last = rows.iter().copied().max_by(|a, b| compare(a, b)).or(last);
+            // Everything before a place is really the same.
+            for pair in rows.windows(2) {
+                match tree.parts[part] {
+                    None => assert!(compare(pair[0], pair[1]).is_eq()),
+                    Some(place) => assert_eq!(unsafe { order.compare(place, pair[0], pair[1]) }, compare(pair[0], pair[1]), "seed {seed}"),
+                }
+                if let Some(Place::Text { number, depth }) = tree.parts[part] {
+                    let [a, b] = [pair[0], pair[1]].map(|row| text(row, order.texts[number].at)[..depth].to_vec());
+                    assert_eq!(a, b);
+                }
+            }
         }
+        let mut same = splitters.chunk_by(|a, b| compare(a, b).is_eq()).enumerate();
+        assert!(same.all(|(i, same)| in_part(2 * i + 1).any(|row| row == same[0]) && (same.len() == 1 || tree.parts[2 * i + 1].is_none())));
     }
     assert!(nodes > 10_000);
 }

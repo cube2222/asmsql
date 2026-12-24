@@ -24,9 +24,9 @@ use crate::{
     schedule::{Cancel, Stop, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE},
 };
-use compiler::{GroupState, Order, SortState, Sorter};
+use compiler::{GroupState, Order, Place, SortState, Sorter};
 use part::{Sorted, Sorting};
-use parts::split;
+use parts::{Part, split};
 use std::{ops::Range, ptr::{null, null_mut}};
 
 /// How rows are sorted. Anything but the default is only for tests and experiments.
@@ -52,6 +52,8 @@ struct Task<'r> {
     start: usize,
     rows: &'r mut [i64],
     known: Known,
+    /// All rows are the same before this place in the key.
+    place: Place,
 }
 
 /// What's known about the order of some rows.
@@ -88,7 +90,7 @@ pub fn sort(shared: &Results, order: &Order, options: &SortOptions, mut chunks: 
         pieces.sort_unstable_by_key(|piece| piece[0] as u64);
         are_apart(&pieces, order, threads, cancel)?.then(|| vec![Known::Nothing; pieces.len()])
     } else {
-        pieces.sort_unstable_by(|a, b| unsafe { order.compare(a, b) });
+        pieces.sort_unstable_by(|a, b| unsafe { order.compare(Place::START, a, b) });
         texts::if_apart(&pieces, order, threads, cancel)?
     };
     let mut all;
@@ -96,12 +98,12 @@ pub fn sort(shared: &Results, order: &Order, options: &SortOptions, mut chunks: 
         let mut start = 0;
         pieces.into_iter().zip(known).map(|(rows, known)| {
             start += rows.len() / words;
-            Task { start: start - rows.len() / words, rows, known }
+            Task { start: start - rows.len() / words, rows, known, place: Place::START }
         }).collect()
     } else {
         let pieces: Vec<&[i64]> = pieces.into_iter().map(|piece| &*piece).collect();
         let parts;
-        (all, parts) = split(&pieces, order, options, shared.memory, threads, cancel)?;
+        (all, parts) = split(&pieces, order, Place::START, options, shared.memory, threads, cancel)?;
         drop(chunks);
         tasks(0, &mut all.numbers, words, parts).flat_map(|task| task.divide(piece_size, words)).collect()
     };
@@ -157,21 +159,21 @@ fn are_apart(pieces: &[&mut [i64]], order: &Order, threads: usize, cancel: &Canc
 const SOME_ROWS: usize = 8;
 
 /// Makes a task for each part.
-fn tasks(mut start: usize, mut rest: &mut [i64], words: usize, parts: Vec<(usize, bool)>) -> impl Iterator<Item = Task<'_>> {
-    parts.into_iter().map(move |(size, is_constant)| {
+fn tasks(mut start: usize, mut rest: &mut [i64], words: usize, parts: Vec<Part>) -> impl Iterator<Item = Task<'_>> {
+    parts.into_iter().map(move |Part { size, known, place }| {
         let (rows, after) = std::mem::take(&mut rest).split_at_mut(size);
         rest = after;
         start += size / words;
-        Task { start: start - size / words, rows, known: if is_constant { Known::Constant } else { Known::Nothing } }
+        Task { start: start - size / words, rows, known, place }
     })
 }
 
 impl<'r> Task<'r> {
     /// If the order of the rows doesn't matter, several threads can take some of them.
     fn divide(self, most: usize, words: usize) -> impl Iterator<Item = Task<'r>> {
-        let Task { start, rows, known } = self;
+        let Task { start, rows, known, place } = self;
         let most = if known == Known::Constant { most } else { rows.len().max(1) };
-        rows.chunks_mut(most).enumerate().map(move |(i, rows)| Task { start: start + i * most / words, rows, known })
+        rows.chunks_mut(most).enumerate().map(move |(i, rows)| Task { start: start + i * most / words, rows, known, place })
     }
 }
 
@@ -268,8 +270,15 @@ pub fn select(numbers: &mut Vec<i64>, order: &Order, rows: usize) {
         1 => first::<1>(numbers, rows),
         2 => first::<2>(numbers, rows),
         words => {
+            fn unsigned(row: &[i64]) -> impl Iterator<Item = u64> {
+                row.iter().map(|word| *word as u64)
+            }
             let mut sorted: Vec<&[i64]> = numbers.chunks_exact(words).collect();
-            sorted.select_nth_unstable_by(rows - 1, |a, b| unsafe { order.compare(a, b) });
+            if order.texts.is_empty() {
+                sorted.select_nth_unstable_by(rows - 1, |a, b| unsigned(a).cmp(unsigned(b)));
+            } else {
+                sorted.select_nth_unstable_by(rows - 1, |a, b| unsafe { order.compare(Place::START, a, b) });
+            }
             let best = sorted[..rows].concat();
             numbers[..best.len()].copy_from_slice(&best);
         }

@@ -1,29 +1,39 @@
 //! Moves rows to parts that can be sorted on their own. A sample of the rows gives the splitters between them.
 
-use super::{NO_SORT_STATE, SortOptions, in_parallel, part::Sorting, run};
+use super::{Known, NO_SORT_STATE, SortOptions, in_parallel, part::Sorting, run};
 use crate::{Result, limit::QueryMemory, rows::Chunk, schedule::Cancel};
-use compiler::{Order, SortState, Sorter, SplitTree, logarithm};
+use compiler::{Order, Place, SortState, Sorter, SplitTree, logarithm};
 use std::{ops::Range, ptr::null_mut, sync::Mutex};
 
-/// Moves all rows into one chunk, in parts that can be sorted on their own. Also returns the size of each, and
-/// whether all of its rows have the same key.
+/// Rows that can be sorted on their own.
+#[derive(Clone, Copy)]
+pub struct Part {
+    /// In numbers.
+    pub size: usize,
+    pub known: Known,
+    /// See [`Task::place`](super::Task::place).
+    pub place: Place,
+}
+
+/// Moves all rows into one chunk, and returns the parts that it consists of, in order. All rows are the same before `place`.
 pub fn split<'a>(
     pieces: &[&[i64]],
     order: &Order,
+    place: Place,
     options: &SortOptions,
     memory: &'a QueryMemory,
     threads: usize,
     cancel: &Cancel,
-) -> Result<(Chunk<'a>, Vec<(usize, bool)>)> {
+) -> Result<(Chunk<'a>, Vec<Part>)> {
     let words = order.words;
     let numbers: usize = pieces.iter().map(|piece| piece.len()).sum();
     let mut all = Chunk::new(numbers, memory)?;
     if numbers <= options.part_size {
         pieces.iter().for_each(|piece| all.numbers.extend(*piece));
-        return Ok((all, vec![(numbers, false)]));
+        return Ok((all, vec![Part { size: numbers, known: Known::Nothing, place }]));
     }
     let count = numbers.div_ceil(options.part_size);
-    let splitters = if order.texts.is_empty() { Splitters::new(pieces, order, count) } else { Splitters::with_texts(pieces, order, options, memory, count) };
+    let splitters = if order.texts.is_empty() { Splitters::new(pieces, order, count) } else { Splitters::with_texts(pieces, order, place, options, memory, count) };
     let assigned: Vec<Mutex<Option<Assigned>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
     in_parallel(threads, pieces.iter().zip(&assigned), cancel, || Ok(()), |(), (piece, assigned)| {
         *assigned.lock().unwrap() = Some(Assigned::new(piece, words, &splitters));
@@ -38,7 +48,10 @@ pub fn split<'a>(
         Ok(())
     })?;
     unsafe { all.numbers.set_len(numbers) };
-    let parts = ranges.into_iter().enumerate().map(|(part, range)| (range.len(), splitters.constant[part]));
+    let parts = ranges.into_iter().zip(splitters.parts).map(|(range, place)| {
+        let known = if place.is_none() { Known::Constant } else { Known::Nothing };
+        Part { size: range.len(), known, place: place.unwrap_or(Place::START) }
+    });
     Ok((all, parts.collect()))
 }
 
@@ -55,8 +68,8 @@ impl Shared {
 
 /// Cuts the range of all rows into parts.
 struct Splitters {
-    /// For each part, whether all of its rows have the same key.
-    constant: Vec<bool>,
+    /// For each part, where its rows aren't the same anymore, or `None` if all of them have the same key.
+    parts: Vec<Option<Place>>,
     search: Search,
 }
 
@@ -67,8 +80,8 @@ enum Search {
     Tree { compared: usize, levels: usize, tree: Vec<u64> },
     /// Looks at the first bits of a row, which is faster if no range of rows has more than a few splitters.
     Direct { splitters: usize, logarithmic: bool, before: Vec<u64>, ranges: Vec<u16>, base: u64, shift: usize },
-    /// Also compares strings.
-    Texts(SplitTree),
+    /// Also compares strings. `first` is where the one in the first key starts, if that's text.
+    Texts { first: Option<usize>, tree: SplitTree },
 }
 
 /// With more parts, there are too many places to write to at once.
@@ -114,21 +127,19 @@ impl Splitters {
             let first = if part == 0 { 0 } else { all[part - 1] };
             order.key_bits <= compared * 64 && all.get(part).is_some_and(|end| end - first == unit)
         };
-        Splitters { constant: (0..=all.len()).map(is_constant).collect(), search }
+        Splitters { parts: (0..=all.len()).map(|part| (!is_constant(part)).then_some(Place::START)).collect(), search }
     }
 
     /// The same if some keys are strings. They have to exist for as long as the splitters are used.
-    fn with_texts(pieces: &[&[i64]], order: &Order, options: &SortOptions, memory: &QueryMemory, parts: usize) -> Self {
+    fn with_texts(pieces: &[&[i64]], order: &Order, place: Place, options: &SortOptions, memory: &QueryMemory, parts: usize) -> Self {
         let parts = parts.next_power_of_two().clamp(2, 1 << MOST_LEVELS);
-        let samples = Sorting::new(order, options, memory).sorted(&sample(pieces, order.words, SAMPLES * parts));
+        let samples = Sorting::new(order, options, memory).sorted(&sample(pieces, order.words, SAMPLES * parts), place);
         let splitters: Vec<&[i64]> = samples.into_iter().skip(SAMPLES).step_by(SAMPLES).collect();
-        let tree = unsafe { SplitTree::new(order, &splitters) };
-        Splitters { constant: tree.constant.clone(), search: Search::Texts(tree) }
+        let tree = unsafe { SplitTree::new(order, place, &splitters) };
+        Splitters { parts: tree.parts.clone(), search: Search::Texts { first: order.first_text().map(|text| text.at), tree } }
     }
 
-    fn parts(&self) -> usize {
-        self.constant.len()
-    }
+
 }
 
 impl Search {
@@ -195,7 +206,7 @@ struct Assigned {
 
 impl Assigned {
     fn new(rows: &[i64], words: usize, splitters: &Splitters) -> Self {
-        let mut assigned = Assigned { parts: Vec::with_capacity(rows.len() / words), counts: vec![0; 2 * splitters.parts()] };
+        let mut assigned = Assigned { parts: Vec::with_capacity(rows.len() / words), counts: vec![0; 2 * splitters.parts.len()] };
         let (parts, counts) = (assigned.parts.as_mut_ptr(), assigned.counts.as_mut_ptr());
         let state = SortState { parts, counts, ..NO_SORT_STATE };
         let (kernel, mut state) = match splitters.search {
@@ -207,7 +218,7 @@ impl Assigned {
                 let state = SortState { splitters: before.as_ptr(), ranges: ranges.as_ptr(), base, shifts, mask: last, ..state };
                 (Sorter::AssignDirectly { words, splitters, logarithmic }, state)
             }
-            Search::Texts(ref tree) => (Sorter::AssignTexts { words }, SortState { root: tree.root(), ..state }),
+            Search::Texts { first, ref tree } => (Sorter::AssignTexts { words, first }, SortState { root: tree.root(), ..state }),
         };
         unsafe {
             run(kernel, rows, words, &mut state);

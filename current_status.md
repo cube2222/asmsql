@@ -56,7 +56,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Strings can be compared with `=` and `<>`, and floats with constants. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
-- **Next:** start the five tracks with an agent each: reading strings, string functions, grouping, sorting, and floats. Kuba agreed to that on 2026-12-24.
+- **Running now:** four tracks with an agent each, on the [remote machine](#practical-notes): reading strings, string functions, grouping, and floats. Sorting follows once string functions are merged. Kuba agreed to that on 2026-12-24.
 
 #### Strings
 
@@ -590,6 +590,7 @@ While several agents work at once (Kuba, 2026-12-23):
 - **Agents use the same model as the main session,** Opus 5.6 with `xhigh` effort.
 - **Benchmarks only run on the Graviton machine, one at a time.** This is for sessions on the laptop, and the [remote machine](#practical-notes) has its own way. `local/aws/run.sh cargo bench -p cli -- tpch` waits for `local/benchmark.lock`, copies the workspace there, and runs the command. It also starts the machine if it's paused. After an hour without use, the machine stops by itself. The M4 is still the primary target, so it gets a full benchmark once the agents are done.
 - **Each agent has its own copy of the repository,** made with `local/add_workspace.sh <name>`. It's a `jj` workspace in `local/workspaces/`, with links to the shared data and tools. This also works on the remote machine.
+- **Agents only run the tests and benchmarks that matter most for their part,** because four of them share 4 cores on the remote machine. The main session runs all tests, and the careful benchmarks, after each merge. (Kuba, 2026-12-24)
 - **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`. Changes can merge without a conflict and still not fit together: one track narrowed the bounds of values, and another one relied on the old ones. So after each merge, look for what one side assumes and the other one changes, and test both together.
 - **Tracks shouldn't change the same files.** Expressions and rows overlapped in 20 of them, and moving one on top of the other was a good part of the work. A smaller base with more of the shared parts would have helped.
 - **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.

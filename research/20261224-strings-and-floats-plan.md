@@ -2,7 +2,7 @@
 
 The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it is. It builds on the [design for strings](20261223-operators-architecture.md#strings), which Kuba agreed to on 2026-12-23.
 
-**Status on 2026-12-24:** the base is built and tested, and what was open is done. The five tracks haven't started.
+**Status on 2026-12-24:** the base is built and tested, and what was open is done. Tracks 1, 2, 3 and 5 are being built at the same time. Track 4 follows after track 2, because it needs the order of strings. (Kuba agreed)
 
 **Everything here is a plan.** Kuba gave the go-ahead for the base and the parallel tracks on 2026-12-24, before the details were written down. So the details are from Claude, and Kuba hasn't commented on them yet.
 
@@ -120,9 +120,9 @@ What floats should do in detail, and why, is in the [note on semantics](20261223
 
 ### Where they overlap
 
-- **Grouping (3) and floats (5)** both add a kind of state and a way to merge it (`build/states.rs`, `Merge`, `runtime/src/groups.rs`).
+- **Grouping (3) and floats (5)** both add a kind of state and a way to merge it (`build/states.rs`, `Merge`, `runtime/src/totals.rs`). To prepare for that, a state can now take several fields, which are merged together. Sums with two halves already use it.
 - **Functions (2) and reading (1)** meet in `parquet/text.rs`. Reading finds the strings, and functions only see `Text`.
-- **Functions (2) and sorting (4)** both need `<` for whole strings.
+- **Functions (2), grouping (3) and sorting (4)** need the order of whole strings. `compare_texts` in `compiler/src/text.rs` has the code for that.
 - **All of them** add cases to `front_end/expression.rs` and `Step`.
 
 ## Afterwards

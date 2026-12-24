@@ -322,6 +322,8 @@ fn only_the_row_groups_with_the_best_texts_are_read() {
         ("SELECT s, a FROM t WHERE s > 'https://example.com/003' ORDER BY s LIMIT 10", 6),
         // Some threads don't see until later that nothing is better than what others have.
         ("SELECT same FROM t ORDER BY same LIMIT 10", all / 2),
+        // But rows with the same string are better if the next key is.
+        ("SELECT same, a FROM t ORDER BY same, a DESC LIMIT 10", all),
         ("SELECT long, a FROM t ORDER BY long LIMIT 10", all),
         ("SELECT long, a FROM t ORDER BY long DESC LIMIT 10", all),
         ("SELECT a, s FROM t ORDER BY a, s LIMIT 10", all),

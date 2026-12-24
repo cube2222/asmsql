@@ -359,6 +359,20 @@ fn rows_need_memory() {
     assert_eq!(run(5, "SELECT k FROM t WHERE k > 5 LIMIT 1000").unwrap().rows.len(), 1000);
 }
 
+/// If the first bytes of the best string so far are the best ones that there are, others can still be better.
+#[test]
+fn strings_after_the_first_bytes() {
+    let (zeros, ones) = ([0; 8], [0xff; 8]);
+    let longer = |start: [u8; 8]| [&start[..], b"x"].concat();
+    for (first, last, order) in [(longer(zeros), zeros.to_vec(), ""), (ones.to_vec(), longer(ones), "DESC")] {
+        // The best ones come last.
+        let texts: Vec<Option<&Vec<u8>>> = (0..50_000).map(|i| Some(if i < 49_990 { &first } else { &last })).collect();
+        let options = Options { threads: 1, ..Default::default() };
+        let result = query(vec![("s", MemoryColumn::text(&texts))], options, &format!("SELECT s FROM t ORDER BY s {order} LIMIT 10")).unwrap();
+        assert_eq!(result.rows.iter().map(|mut row| row.next().unwrap().unwrap()).collect::<Vec<_>>(), [runtime::Value::Text(&last); 10]);
+    }
+}
+
 /// So do the copies of strings, but not those of rows that aren't among the best ones anymore.
 #[test]
 fn strings_need_memory() {

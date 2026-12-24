@@ -1,6 +1,6 @@
-//! What the best rows so far say about all others, going by the start of rows that are sorted. See
-//! [`Order`](compiler::Order).
+//! What the best rows so far say about all others, going by the start of rows that are sorted. See [`Order`].
 
+use compiler::Order;
 use std::{
     cmp::Ordering,
     sync::{
@@ -34,6 +34,12 @@ pub struct TextBound {
 }
 
 impl TextBound {
+    /// For the string in the first key of one of the best rows. Others with the same one are only better if there are more
+    /// keys.
+    pub fn new(text: &[u8], order: &Order) -> Self {
+        TextBound { text: text.into(), descending: order.texts[0].descending, included: order.key_bits > 64 }
+    }
+
     /// How another string compares with this one in the order of the rows.
     fn compare(&self, text: &[u8]) -> Ordering {
         let order = text.cmp(&self.text);

@@ -99,7 +99,7 @@ impl<'a> Results<'a> {
             a_word.cmp(b_word).then(if key.descending { order.reverse() } else { order })
         };
         let Some((word, text)) = rows.chunks_exact(order.words).map(start).max_by(compare) else { return };
-        let new = Bound { word, text: Some(TextBound { text: unsafe { text.bytes() }.into(), descending: key.descending, included: true }) };
+        let new = Bound { word, text: Some(TextBound::new(unsafe { text.bytes() }, order)) };
         let mut largest = self.largest_text.lock().unwrap();
         if largest.as_ref().is_none_or(|largest| largest.is_stricter(&new)) {
             *largest = Some(new);
@@ -309,9 +309,8 @@ impl<'a> Writer<'a> {
             let strings: Vec<Text> = order.texts.iter().map(|text| string(worst, text.at)).collect();
             // The best string is an empty one. In a descending order, that's never at zero, unless it's null.
             let has_better = bound.iter().any(|word| *word > 0) || strings.iter().any(|text| !text.is_empty());
-            if let Some(first) = order.first_text() {
-                let included = order.key_bits > 64;
-                text = Some(TextBound { text: unsafe { strings[0].bytes() }.into(), descending: first.descending, included });
+            if order.first_text().is_some() {
+                text = Some(TextBound::new(unsafe { strings[0].bytes() }, order));
             }
             bound.extend(strings.iter().flat_map(|text| [text.first, text.rest]));
             has_better

@@ -59,7 +59,7 @@ Why we chose what we did, where it isn't obvious:
 
 ## Floats and text
 
-**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude suggested what we do here, and Kuba agreed to it on 2026-12-24. The rows about `ILIKE` and `ESCAPE` came later that day, and Kuba left the choice for `ILIKE` to Claude. Everything about text is built. Of floats, only comparing them and their order are, so far.
+**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude suggested what we do here, and Kuba agreed to it on 2026-12-24. The rows about `ILIKE` and `ESCAPE` came later that day, and Kuba left the choice for `ILIKE` to Claude. All of it is built, except sorting by text.
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
@@ -69,6 +69,7 @@ Why we chose what we did, where it isn't obvious:
 | Casting 2.5 and 1.5 to whole numbers | 2 and 2 | 2 and 1 | 2 and 2 |
 | `CAST(1e300 AS FLOAT)` | Error | Infinity | Error |
 | `7.5::DOUBLE // 2` | 3.75 | Not supported | Not supported |
+| `0.3 / 0.1`, both decimals | 2.9999999999999996 | Decimal | 3.0 |
 | `'a%b' LIKE 'a\%b'` | False | True | True |
 | A pattern that ends with its `ESCAPE` character | Error | Only supports `\` | Error |
 | `ESCAPE ''` | Nothing is escaped | Error | Nothing is escaped |
@@ -79,7 +80,7 @@ Why we chose what we did, where it isn't obvious:
 | `max(x)`, the same file | Can miss it | Misses it without a filter | Finds it |
 | `ORDER BY x DESC LIMIT n`, the same file | Can miss it | Can miss it | Finds it |
 
-- **`f = 0.1`:** no `FLOAT` is exactly 0.1, so DataFusion never finds any. In DuckDB, the constant becomes a `FLOAT` as well.
+- **`f = 0.1`:** no `FLOAT` is exactly 0.1, so DataFusion never finds any. In DuckDB, the constant becomes a `FLOAT` as well. This is only about decimals such as `0.1`. A literal such as `1e-1` is a `DOUBLE`, so `f = 1e-1` compares with that and finds nothing, in all three. (Claude)
 - **Casts round to the closest number,** and to the even one in the middle, instead of cutting off the digits.
 - **`//` is for whole numbers.** In DuckDB, it's the same as `/` for others.
 - **`\` in `LIKE`** makes the next character stand for itself, also without `ESCAPE`. Someone who writes `\%` most likely means that.
@@ -97,7 +98,8 @@ They agree on these, so we do the same:
 - `NaN` is equal to itself, and larger than everything else, also in `max`. So `x > 100` is true for it, and `x < 100` is false. 0 and -0 are equal.
   - **The exception is a `NaN` with a minus sign,** such as `-x` if `x` is `NaN`. In DataFusion, it's smaller than everything else, and forms a group of its own. In DuckDB, it's like any other `NaN`, and we do the same.
 - Calculations with floats that get too large return infinity, and so does `sum`. Casting `NaN` or a float that's too large to a whole number is an error.
-- `7.5 % 0` with floats is `NaN`, and `-7.5 % 2` is -1.5.
+- `7.5 % 0` with floats is `NaN`, and `-7.5 % 2` is -1.5. With decimals, `%` returns a decimal, and fails if the divisor is 0.
+- Casting a float to a decimal rounds away from zero in the middle, unlike casting it to a whole number.
 - Text is ordered by its bytes, so `é` comes after `z`. An empty string isn't null.
 - `length` counts characters, and `_` in `LIKE` stands for one, not for a byte.
 - A `\` at the end of a pattern stands for itself, if there's no `ESCAPE`.

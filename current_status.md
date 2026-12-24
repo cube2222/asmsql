@@ -53,11 +53,12 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **Where we are:** everything is in the [detailed plan](research/20261224-strings-and-floats-plan.md), with what the base does and what each track has to do.
 
-- **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Floats can be compared with constants. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
+- **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
+- **Grouping by strings and calculating with floats work,** including `min` and `max` of strings, division, and TPC-H's Q1 apart from its `ORDER BY`.
 - **String functions work:** `LIKE`, `ILIKE`, comparisons, `IN`, and the length. Filters on strings change their order while a query runs, and row groups are skipped by their smallest and largest string.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
-- **Running now:** four tracks with an agent each, on the [remote machine](#practical-notes): grouping, sorting, and floats. Reading strings and string functions are merged since 2026-12-24. Kuba agreed to that on the same day.
+- **Running now:** sorting by strings, by an agent on the [remote machine](#practical-notes). The other four tracks are merged since 2026-12-24: reading strings, string functions, grouping, and floats. Careful measurements of all of them come after that.
 
 #### Strings
 
@@ -188,6 +189,7 @@ The files of each crate are listed roughly in the order in which a query goes th
 ```
 crates/backend/             ARM64 instructions → machine code. Knows nothing about queries
   src/inst.rs                 the table that defines every instruction, once
+  src/floats.rs               what ARM returns for floats, to the last bit, for interpreters
   src/operand.rs              what instructions operate on: typed registers, numbers, labels
   src/func.rs                 `Builder` for writing functions with virtual registers: values, variables, blocks
   src/allocate.rs             register allocation
@@ -216,6 +218,9 @@ crates/compiler/            SQL → functions for the backend
   src/generate/lanes.rs         calculations on four rows at once, for these loops
   src/generate/rows.rs          loops over single rows and groups, including hash table lookups
   src/generate/pack.rs          the steps of both that pack rows for sorting, and unpack them
+  src/generate/floats.rs        calculations with floats
+  src/generate/division.rs      divides whole numbers without slow instructions, where it can
+  src/generate/texts.rs         strings in groups: comparing keys, the largest and smallest ones, and copying them
   src/hash.rs                 the hash function that both of these have to match
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
   src/sort.rs                 generates the kernels for sorting
@@ -601,6 +606,8 @@ While several agents work at once (Kuba, 2026-12-23):
 - **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.
 
 ### Other notes
+
+**Memory in tests.** On the remote machine, a test process that holds several results with millions of rows can use up all of the memory, and is killed. Tests on real files skip results with more than a million rows for that reason.
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
 

@@ -2,7 +2,7 @@
 
 The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it is. It builds on the [design for strings](20261223-operators-architecture.md#strings), which Kuba agreed to on 2026-12-23.
 
-**Status on 2026-12-24:** the base is built and tested, and what was open is done. Tracks 1 and 2 are merged. Tracks 3, 4 and 5 are being built at the same time. (Kuba agreed)
+**Status on 2026-12-24:** the base is built and tested, and what was open is done. Tracks 1, 2, 3 and 5 are merged. Track 4 is still being built. (Kuba agreed)
 
 **Everything here is a plan.** Kuba gave the go-ahead for the base and the parallel tracks on 2026-12-24, before the details were written down. So the details are from Claude, and Kuba hasn't commented on them yet.
 
@@ -107,7 +107,7 @@ What was planned:
 
 ### 2. String functions
 
-**Done,** apart from functions of keys that are text, which need track 3. Careful measurements are still missing. A rough one on a busy machine had 24 of 25 queries 1.5 to 3.7x faster than the better of DuckDB and DataFusion. The exception compares two columns of short strings in the same table, where DuckDB takes 1 ms and we take 15. (Measured by the agent for this track)
+**Done,** also for keys that are text after grouping. Careful measurements are still missing. A rough one on a busy machine had 24 of 25 queries 1.5 to 3.7x faster than the better of DuckDB and DataFusion. The exception compares two columns of short strings in the same table, where DuckDB takes 1 ms and we take 15. (Measured by the agent for this track)
 
 - **`LIKE`, `ILIKE`, `<`, `IN`, `BETWEEN`, comparing two columns, `length` and `strlen`,** as generated code with SIMD.
 - **Functions of a string after grouping,** such as `HAVING k LIKE 'a%'`. There, no column is read, so the code has to go into the loop over groups. `TextFunction::emit` is made for that.
@@ -115,6 +115,15 @@ What was planned:
 - **Skipping row groups** by the smallest and largest string. These can be shortened in the footer.
 
 ### 3. Grouping by strings
+
+**Done,** but careful measurements are still missing. The agent for this track measured 11 kinds of keys on a busy Graviton5, from memory and from files. All were 1.3 to 4.6x faster than the better of DuckDB and DataFusion, except for 1,000 long keys in a file, where DuckDB took 24 ms and we took 34.
+
+- **The hash is made of rounds of AES,** which the CPU has instructions for. It takes 2.4 ns for a string with 13 to 64 bytes, instead of 3.8 for the one from the base. Its first bits decide about partitions and slots, so a test checks how evenly it spreads difficult strings, such as numbers, dates, and long shared beginnings.
+- **Each partition of a thread has its own memory for strings.** Before, waiting for strings that were all over the memory took over 40% of the time when merging repeated keys.
+- **`min` and `max` keep three numbers per group:** the string, and a place for its copy that the group uses again. So sorted input doesn't need a new copy for every row.
+- **`max(URL)` is slower than in DataFusion** (354 instead of 210 ms). It skips row groups using the statistics, and we don't.
+
+What was planned:
 
 - **The hash is stored next to the key,** and compared first. Longer keys are copied once per new group. Generated code can't allocate, so one way is to write down which groups are new, and to copy their strings after each batch.
 - **`min` and `max` of text,** with and without groups.
@@ -127,6 +136,10 @@ What was planned:
 - **The best row groups first,** also for text.
 
 ### 5. Floats
+
+**Done,** but careful measurements are still missing. In those of the agent for this track, on a busy Graviton5, all queries were 2.0 to 8.6x faster than the better of DuckDB and DataFusion over 10M rows in memory, and 1.6 to 4.2x from files.
+
+What was planned:
 
 - **Calculations:** `+`, `-`, `*`, `/`, `%`, the negative, casts, and literals such as `1e3`. Mixing them with whole numbers, decimals, and the other size of float.
 - **`//` and `%` for whole numbers.** They fail if the divisor is 0.

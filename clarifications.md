@@ -49,6 +49,12 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Generated code works directly on the raw Parquet value buffers, including the various types and encodings. We don't want a type-generic Rust Parquet reader that hands decoded arrays to generated code.
 - Byte columns that a file doesn't label as text are read as text anyway. Both DuckDB and DataFusion need an option for that. If somebody needs it for data that really is binary, an option can be added later.
 
+## Regular expressions
+
+- `\w`, `\d`, `\s` and `\b` are about Unicode, as in Rust's `regex` and DataFusion, and unlike in DuckDB. Everything else follows RE2, including the `\p` classes.
+- Patterns are supported even if matching them could take long, and none of them takes exponential time.
+- A group that matched nothing is an empty string. Asking for one that the pattern doesn't have is an error.
+
 ## Order of rows
 
 - Without `ORDER BY`, rows come in the order of the file or table, also with a filter or a `LIMIT`, as in DuckDB. So the same query on a file always returns the same rows.

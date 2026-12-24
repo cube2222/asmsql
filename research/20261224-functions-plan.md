@@ -4,6 +4,8 @@ For a part of [step 4](../current_status.md#4-distinct-counts-functions-and-subq
 
 **Status:** Kuba agreed to it on 2026-12-24, and all of it was built on the same day. The [results](#results) are only measured roughly so far.
 
+An agent is adding three things: a bitmap that isn't slow for long strings, a type for [nanoseconds](20261223-sql-semantics.md#nanoseconds), and [Unicode in regular expressions](20261223-sql-semantics.md#letters-in-regular-expressions).
+
 ## What the benchmarks need
 
 | | ClickBench | TPC-H |
@@ -61,7 +63,7 @@ Source: `cargo bench -p cli -- functions,`
 
 - **A pattern becomes blocks of code** with a stack for what else could be tried. If the next byte already decides, nothing goes on the stack. SIMD finds the places where a match could start.
 - **The bitmap** is there for patterns like `(a+)+$`, `a.*b` or `(.*) (\w+)$`. ClickBench's pattern doesn't need one, and a test checks that.
-- **Not supported:** references to groups within the pattern (`\1`), looking ahead or behind, classes such as `\p{L}`, names for groups with `(?<name>`, more than 1,000 repeats, very large patterns, and patterns over the keys or aggregates of groups.
+- **Not supported:** references to groups within the pattern (`\1`), looking ahead or behind, classes such as `\p{L}` ([planned](20261223-sql-semantics.md#letters-in-regular-expressions)), names for groups with `(?<name>`, more than 1,000 repeats, very large patterns, and patterns over the keys or aggregates of groups.
 
 **Compared with RE2 itself,** on one core, in ns per string:
 

@@ -111,25 +111,55 @@ The scripts for this weren't kept.
 
 ## Dates, `CASE` and regular expressions
 
-**Built** on 2026-12-24, as part of the [functions](20261224-functions-plan.md). Kuba agreed to what `substring` does with a start before the string. The rest was chosen by Claude, and Kuba hasn't commented on it yet.
+**Built** on 2026-12-24, as part of the [functions](20261224-functions-plan.md). Kuba decided on nanoseconds, `\w` and missing groups, and agreed to what `substring` does with a start before the string. Claude chose the rest, and Kuba has seen the main ones.
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
 | Type of `extract` | 64 bits | 32 bits | 64 bits |
 | A date plus an interval of hours | Timestamp | Date, without the time | Timestamp |
-| Timestamps with nanoseconds in Parquet | Kept | Kept | Cut to microseconds |
+| Timestamps with nanoseconds in Parquet | Kept | Kept | Kept, once they have a [type of their own](#nanoseconds) |
 | Constants for timestamps with a time zone, or `24:00` | Works | Not tested | Error |
 | `substring` with a negative length | What's before the start | Error | Error |
 | `substring` with positions that aren't constant | Works | Works | Not supported |
 | `CASE` with text and numbers | Converts the numbers | Not tested | Error |
 | Type of `CASE` with `1` and `1.5` | Decimal | 64-bit float | Decimal |
-| `\w` in regular expressions | Only ASCII | Unicode | Only ASCII |
-| A group that the pattern doesn't have | `''`, or an error once a row matches | Not tested | Error |
+| `\w` in regular expressions | Only ASCII | Unicode | [Unicode](#letters-in-regular-expressions), planned |
+| `regexp_extract` for a group that the pattern doesn't have | `''` | Not tested | Error |
+| `regexp_extract` for a group that matched nothing | `''` | Not tested | `''` |
 
-- **Regular expressions follow RE2,** which is what DuckDB uses. The one exception is `\B`, which never matches in the middle of a character. In RE2 it does, and then DuckDB fails, because half a character isn't valid text.
+- **Regular expressions follow RE2** otherwise, which is what DuckDB uses. Another exception is `\B`, which never matches in the middle of a character. In RE2 it does, and then DuckDB fails, because half a character isn't valid text.
 - **Timestamps in UTC** are read as plain ones.
 
-Measured by the agent that built it, with DuckDB 2.0.1 and DataFusion 56.0.0. The scripts weren't kept.
+Tried with DuckDB 2.0.1 and DataFusion 56.0.0, partly by the agent that built it. The scripts weren't kept.
+
+### Nanoseconds
+
+**Plan.** A type `TIMESTAMP_NS`, as in DuckDB. (Kuba, 2026-12-24) At first, we cut nanoseconds to microseconds, but that changes results. In a file with `…12.123456789` and `…12.123456001`:
+
+| | DuckDB and DataFusion | With microseconds |
+|---|---|---|
+| Groups | 2 | 1 |
+| Rows with `t = '…12.123456'` | 0 | 2 |
+| Rows with `t > '…12.123456'` | 2 | 0 |
+
+- **PyArrow 27 writes such files by default,** if its data has nanoseconds.
+- **DuckDB's date functions round to microseconds first.** So `date_trunc('second', …)` for the last nanosecond of 1969 returns 1970. DataFusion returns 1969, which is right, and we do the same.
+
+### Letters in regular expressions
+
+**Plan.** `\w`, `\d`, `\s` and `\b` are about Unicode, and `\p` classes such as `\pL` get supported. (Kuba, 2026-12-24)
+
+| Only ASCII | Unicode |
+|---|---|
+| RE2, which DuckDB and ClickHouse use, and Go's `regexp` | Rust's `regex`, which DataFusion uses, and Python 3 |
+
+- **PostgreSQL** goes by the locale of the database. With `C`, it's only ASCII.
+- **Why:** with ASCII, replacing `\w+` in `Müller` by `#` gives `#ü#`, which is hardly ever what someone wants. The price is that a pattern can give other results than in DuckDB for text that isn't ASCII.
+- **All four change together,** because otherwise a word boundary could be in the middle of what `\w+` matches.
+- **`[[:alpha:]]` is ASCII everywhere,** also in Rust, so it's still possible to ask for that.
+- **RE2, Go and Rust all have `\pL`** for any letter.
+
+We tried DuckDB, DataFusion, Python, and Go through OctoSQL. The others are from their documentation: [RE2](https://github.com/google/re2/blob/main/doc/syntax.txt), [ClickHouse](https://clickhouse.com/docs/sql-reference/functions/string-search-functions), [Go](https://github.com/golang/go/blob/master/src/regexp/syntax/doc.go), [Rust](https://docs.rs/regex/latest/regex/), and [PostgreSQL](https://www.postgresql.org/docs/current/functions-matching.html).
 
 ## They agree
 

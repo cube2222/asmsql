@@ -2,7 +2,7 @@
 
 The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it is. It builds on the [design for strings](20261223-operators-architecture.md#strings), which Kuba agreed to on 2026-12-23.
 
-**Status on 2026-12-24:** the base is built and tested. The five tracks haven't started.
+**Status on 2026-12-24:** the base is built and tested, and what was open is done. The five tracks haven't started.
 
 **Everything here is a plan.** Kuba gave the go-ahead for the base and the parallel tracks on 2026-12-24, before the details were written down. So the details are from Claude, and Kuba hasn't commented on them yet.
 
@@ -23,7 +23,7 @@ The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it
 - **A function of text is read like a column.** `ExprKind::OfText` becomes a `PipelineColumn` with a `TextFunction`, and the pipeline only gets its results. If a page has a dictionary, it's calculated once per entry, unless the dictionary has more entries than were needed so far. There are four functions: `Equals`, `Length`, `Hash` and `Prefix`, which is the first 8 bytes as a number to sort by. Only the first one can be used from SQL yet.
 - **Floats are compared by their order,** an integer that sorts like the float. `ExprKind::FloatOrder` gets it, and `FromFloatOrder` goes back. The bounds of a float column are also about its order, so filters skip row groups without further changes.
 - **Tables only hand out the columns that are asked for** (`Columns` in `batch.rs`). A thread can first run the filters on their own (`Pipelines::filters`), and then read the other columns only for the rows that are left. For this, each pipeline over the table has a second version without the filter (`OverTable::left`).
-- **When it filters first:** always if the query reads text. Otherwise, after a batch in which no rows were left, and until more than one in 8 are left again. For numbers, reading only some values isn't faster yet, but reading none is, because whole pages aren't even decompressed.
+- **When it filters first:** always if the query reads text. Otherwise, once 32 batches had no rows left, and until more than one in 8 are left again. For numbers, reading only some values isn't faster yet, but reading none is, because whole pages aren't even decompressed.
 - **Results have copies of their strings,** which count towards the memory limit.
 
 ### How fast it is
@@ -38,16 +38,44 @@ Queries that existed before, compared with the version before the base. The two 
 | Filter and sum, delta-packed, half of the rows | 4.10 | 4.18 | 3.97 | 4.06 |
 | One user in ClickBench | 1.83 | 1.88 | 1.80 | 1.96 |
 
-**One goal isn't met: no query should be slower.** On Graviton5, most of the 32 queries take 1 to 3% longer, and very short ones up to 9%. On the M4, it's between 5% faster and 8% slower where nothing should have changed, which is partly noise. We haven't looked for the reason. Two candidates are the extra work for each batch in `batch.rs`, and one more kernel to compile when a thread starts to filter first (about 0.04 ms).
+**At first, most other queries got 1 to 3% slower on Graviton5,** and very short ones up to 9%. On the M4, it was between 5% faster and 8% slower where nothing should have changed, which is partly noise. Most of that is [fixed](#what-made-the-base-slower).
 
 Speed with text and floats hasn't been measured at all.
 
 Source: `scripts/compare/compare.py`, compared with revision `pkmumuop`
 
-### Open before the tracks start
+### What made the base slower
 
-- **The slowdown above.** The goal was that nothing gets slower.
-- **A test failed once on Linux:** `s3::failures_are_tried_again`, when all tests ran at the same time on Graviton5. We didn't keep the error, and don't know the reason. The base didn't change the code for S3. On the M4, the test passed 89 times in a row, also with 16 of them at once, and it passed in the next full run on a Graviton5 with 4 cores. All other tests passed everywhere.
+Measured on 2026-12-24 on a Graviton5 with 4 cores (`m9g.xlarge`), not on the M4 yet. Times in ms with a single thread, because small differences are easier to see that way. Each is the median over 9 to 10 processes, of the best run in each:
+
+| Query | Before the base | With the base | Now |
+|---|---|---|---|
+| Filter and five aggregates, delta-packed | 51.3 | 52.3 | 50.9 |
+| Filter and sum, delta-packed | 28.6 | 29.3 | 28.9 |
+| `GROUP BY`, 1% pass a filter | 41.8 | 43.5 | 41.3 |
+| The best 10 rows, few different keys | 20.8 | 21.5 | 18.6 |
+| ClickBench, sums | 11.4 | 11.9 | 10.7 |
+| Narrow filter on a sorted column | 0.62 | 0.66 | 0.62 |
+
+The versions didn't all run in the same session, so the middle column is calculated from its ratio to the first one.
+
+- **Functions weren't inlined anymore,** because they are used in more places now. Finding the kernel for an encoding happens several times per batch and column, so that one is always inlined again.
+- **Making room in partitions** looked at all 256 of them for every batch, even for 20 rows. It took twice as long as before, for no reason that we know. Now it remembers how much certainly fits, and most batches skip it.
+- **Footers took longer to read,** because of floats. The smallest and largest value are in there twice, and now only one of them is converted.
+- **Filtering first needs more kernels,** which takes longer than a very short query can gain. So it only starts after 32 batches without any rows left, counted over all threads.
+
+Two changes made queries faster than before the base:
+
+- **Columns that could have nulls but don't** no longer get a bitmap for each batch, if a single run of levels covers it. That's where the 7 to 10% for ClickBench's sums and the best 10 rows come from.
+- **Decoded values start at a cache line.** That made queries on delta-packed data 0.5 to 2.5% faster.
+
+**What's left:** with all 4 cores, the 32 queries are 4% faster than before the base on average, and some are still 1 to 4% slower, by at most about 0.2 ms. Planning takes 0.013 to 0.023 ms longer, because every pipeline over a table is built twice. For TPC-H's Q6, that leaves about 0.1 ms that we can't explain. Its threads don't work longer, so they must be waiting for something.
+
+Source: `scripts/compare/compare.py`, and scripts for single threads and for sampling functions that weren't kept
+
+### A test that failed once
+
+`s3::failures_are_tried_again` had failed once on Graviton5. The fake S3 server calculated a checksum of the whole file for each request. On a busy machine, that took longer than the 200 ms that this test waits for an answer, so all 10 attempts could time out. With 24 copies of the test on a single core, all 42 that finished failed. Without the checksum, all 48 passed. The engine itself was fine.
 
 ## The tracks
 

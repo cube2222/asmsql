@@ -55,8 +55,8 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Strings can be compared with `=` and `<>`, and floats with constants. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
-- **Two things are [open](research/20261224-strings-and-floats-plan.md#open-before-the-tracks-start):** most other queries got 1 to 3% slower on Graviton5, and one test for S3 failed there once.
-- **Next:** look at these two, and then start the five tracks with an agent each: reading strings, string functions, grouping, sorting, and floats. Kuba agreed to that on 2026-12-24.
+- **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
+- **Next:** start the five tracks with an agent each: reading strings, string functions, grouping, sorting, and floats. Kuba agreed to that on 2026-12-24.
 
 #### Strings
 
@@ -604,6 +604,7 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Things that cost time before:**
 
+- `scripts/compare/compare.py` can't show differences below about 3%, because each process is a bit faster or slower than others. For less, start at least 10 processes per version, compare their medians, and include the old version twice to see the noise. A single thread (`taskset -c 2`) shows extra work best, but hides waiting.
 - Short queries need a warm-up of about 0.1 s before measuring, and the same one for all engines. Without it, the CPU isn't at full speed yet, and a query of 1.4 ms looked like 2.7 ms.
 - On Linux, how a file got into the page cache matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory. Dropping the file from the cache (`posix_fadvise` with `DONTNEED`) and reading it again from start to end fixed it. Do this for all files before a full benchmark. Other queries got up to 17% slower after that, with the same code, so always compare versions in turns, and never with older numbers.
 - The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that the query that's repeated at the end takes about as long as at the start.

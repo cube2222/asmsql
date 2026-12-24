@@ -540,6 +540,35 @@ mod tests {
         assert_eq!(list("d IN ('1970-01-02', date '1970-01-01')"), [0, 1]);
     }
 
+    #[test]
+    fn conditions_on_text() {
+        let columns = [("s", Type::Text), ("t", Type::Text), ("a", Type::Int32)].map(|(name, ty)| Column::new(name, ty, true)).to_vec();
+        let schema = Schema { rows: 10, columns, unsupported: vec![] };
+        let filter = |sql: &str| {
+            let plan = parse(&format!("SELECT a FROM x WHERE {sql}"), |_| Ok::<_, Error>(schema.clone()))?.plan;
+            let Plan::Project { input, .. } = plan else { panic!("{sql}") };
+            let Plan::Filter { predicate, .. } = *input else { panic!("{sql}") };
+            Ok::<_, Error>(predicate)
+        };
+        let same = |a: &str, b: &str| assert_eq!(filter(a).unwrap(), filter(b).unwrap(), "{a} and {b}");
+        same("s BETWEEN 'a' AND 'c'", "s >= 'a' AND 'c' >= s");
+        same("s >= 'a' AND s > 'a' AND s < 'd' AND s < 'c'", "s > 'a' AND s < 'c'");
+        same("s LIKE 'a\\%'", "s = 'a%'");
+        same("s NOT LIKE 'a!_' ESCAPE '!'", "s <> 'a_'");
+        same("s LIKE 'a%%_'", "s ~~ 'a%_'");
+        same("s ILIKE 'ab%'", "s ~~* 'Ab%'");
+        same("s IN ('b', 'a', 'b')", "s IN ('a', 'b')");
+        same("s IN ('a')", "s = 'a'");
+        same("NOT s < t", "s >= t");
+        same("len(s) = 1", "Character_Length(s) = 1");
+        for sql in [
+            "a LIKE '1%'", "s LIKE t", "s LIKE 'a' ESCAPE 'bc'", "s LIKE 'ab' ESCAPE 'b'", "s < 5", "s < a", "s IN ('a', t)", "s IN (1)",
+            "length(a) = 1", "length(s, t) = 1", "length(DISTINCT s) = 1", "upper(s) = 'A'", "s + 1 = 2",
+        ] {
+            assert!(matches!(filter(sql), Err(Error::Unsupported(_))), "{sql}: {:?}", filter(sql));
+        }
+    }
+
     /// Nothing may be ignored silently, because that would give wrong results.
     #[test]
     fn unsupported_queries_fail() {

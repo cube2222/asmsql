@@ -281,11 +281,9 @@ impl Matcher<'_> {
                 }
                 Piece::OneOf(cases) => {
                     let done = self.f.label();
+                    // If a character starts before the end, all of it does. So longer ones don't need another check.
                     for case in cases {
                         let other = self.f.label();
-                        if case.len() > piece.least() {
-                            self.need(at, self.to, case.len(), other);
-                        }
                         self.compare(at, case, &vec![0; case.len()], other);
                         self.add(at, case.len());
                         self.f.jump(done);

@@ -213,7 +213,7 @@ fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option
             first
         }
     };
-    Ok(types::like(value, &Pattern::new(pattern, escape, ignores_case)))
+    Ok(types::like(value, Pattern::new(pattern, escape, ignores_case)))
 }
 
 /// The number of characters in a text, or of bytes.

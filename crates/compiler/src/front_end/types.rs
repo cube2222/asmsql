@@ -179,10 +179,10 @@ pub fn and(left: Expr, right: Expr) -> Expr {
     }
 }
 
-pub fn like(value: Expr, pattern: &Pattern) -> Expr {
+pub fn like(value: Expr, pattern: Pattern) -> Expr {
     let function = match pattern.only() {
         Some(text) => TextFunction::Equals(text.into()),
-        None => TextFunction::Like(Arc::new(pattern.clone())),
+        None => TextFunction::Like(Arc::new(pattern)),
     };
     Expr::of_text(function, value)
 }

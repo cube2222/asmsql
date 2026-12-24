@@ -49,9 +49,11 @@ fn strings(random: &mut Random) -> Vec<Vec<u8>> {
 
 /// Strings with characters of all lengths in both cases. Many of them have some of the same words.
 fn texts(random: &mut Random) -> Vec<Vec<u8>> {
-    const WORDS: [&str; 22] = [
-        "a", "A", "ab", "kiosk", "Kiosk", "\u{212a}İosk", "é", "É", "straße", "STRAẞE", "рост", "РОСТ", "€", "😀", " ", "%", "_", "\\", "aaa", "Ⱥx", "ⱥX",
+    const WORDS: [&str; 25] = [
+        "\0", "a", "A", "ab", "kiosk", "Kiosk", "\u{212a}İosk", "é", "É", "straße", "STRAẞE", "рост", "РОСТ", "€", "😀", " ", "%", "_", "\\", "aaa", "Ⱥx", "ⱥX",
         "a longer one with 32 characters.",
+        // Each of their bytes is also one of a letter in the words before, in one of its cases.
+        "\u{400}ост", "\u{460}ОСТ",
     ];
     let text = |random: &mut Random| {
         let most = [2, 4, 12][random.below(3)];
@@ -177,6 +179,11 @@ fn ranges_and_lists() {
 
             let other = TextRange { from: Some(pick(most)).filter(|_| i % 5 > 0), to: Some(pick(most)).filter(|_| i % 7 > 0) };
             let [and, or] = [range.clone().and(other.clone()), range.clone().or(other.clone())];
+            let mut ends = [pick(1000).text, pick(1000).text];
+            ends.sort();
+            let [min, max] = &ends;
+            let is_between = strings.iter().any(|text| **min <= **text && **text <= **max && range.contains(text));
+            assert!(range.overlaps(Some(min), Some(max)) || !is_between, "{range:?} from {min:?} to {max:?}");
             for text in &strings {
                 assert_eq!(and.contains(text), range.contains(text) && other.contains(text), "{text:?} in {range:?} and {other:?}");
                 assert!(or.contains(text) || !range.contains(text) && !other.contains(text), "{text:?} in {range:?} or {other:?}");
@@ -213,11 +220,31 @@ fn patterns() {
     assert!(matching > 60_000);
 }
 
+/// With only a few different letters, there are many places that almost match.
+#[test]
+fn similar_places() {
+    let random = &mut Random(1);
+    let mut matching = 0;
+    for _ in 0..400 {
+        let mut word = |letters: &[u8], most: usize| (0..random.below(most)).map(|_| letters[random.below(letters.len())]).collect::<Vec<u8>>();
+        let strings: Vec<Vec<u8>> = (0..60).map(|i| word(b"abB", [6, 20, 90][i % 3])).collect();
+        let patterns: Vec<Vec<u8>> = (0..4).map(|_| word(b"aabb%_", 9)).collect();
+        let views = Views::new(&strings, random);
+        for (i, pattern) in patterns.iter().enumerate() {
+            let function = TextFunction::Like(Pattern::new(str::from_utf8(pattern).unwrap(), None, i % 2 == 0).into());
+            check(&function, &strings, &views, true, |_| true);
+            matching += strings.iter().filter(|text| function.apply(text) == 1).count();
+        }
+    }
+    println!("{matching} matches");
+    assert!(matching > 9000);
+}
+
 /// Matches at every position, and strings of every length around the size of a block.
 #[test]
 fn places_of_matches() {
     let random = &mut Random(1);
-    for needle in ["q", "qx", "qxz", "longer than sixteen bytes", "q_x", "Kq"] {
+    for needle in ["q", "qx", "qxz", "longer than sixteen bytes", "q_x", "Kq", "kik", "i\u{212a}İ"] {
         let mut strings = vec![];
         for len in [40, 63, 64, 65, 127, 128, 129, 200] {
             for at in 0..len {
@@ -232,7 +259,7 @@ fn places_of_matches() {
         for pattern in ["%N%", "%N", "N%", "_%N", "%N%N%", "%N%-", "%-%N%-%"] {
             for ignores_case in [false, true] {
                 let pattern = Pattern::new(&pattern.replace('N', needle), None, ignores_case);
-                check(&TextFunction::Like(pattern.into()), &strings, &views, false, |_| true);
+                check(&TextFunction::Like(pattern.into()), &strings, &views, true, |_| true);
             }
         }
     }
@@ -245,7 +272,15 @@ fn comparing_columns() {
     for seed in 0..60 {
         let random = &mut Random(seed);
         let left = strings(random);
-        let right: Vec<Vec<u8>> = left.iter().map(|text| if random.below(2) == 0 { text.clone() } else { left[random.below(left.len())].clone() }).collect();
+        let mut similar = |text: &Vec<u8>| {
+            let mut other = if random.below(4) == 0 { left[random.below(left.len())].clone() } else { text.clone() };
+            if random.below(2) == 0 && !other.is_empty() {
+                let at = random.below(other.len());
+                other[at] ^= 1 << random.below(8);
+            }
+            other
+        };
+        let right: Vec<Vec<u8>> = left.iter().map(&mut similar).collect();
         let [a, b] = [&left, &right].map(|strings| Views::new(strings, random));
         for (op, kernel) in OPS.into_iter().zip(&kernels) {
             let expected: Vec<i32> = left.iter().zip(&right).map(|(a, b)| op.holds(a.cmp(b) as i64, 0) as i32).collect();

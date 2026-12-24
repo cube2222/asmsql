@@ -2,7 +2,7 @@
 
 The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it is. It builds on the [design for strings](20261223-operators-architecture.md#strings), which Kuba agreed to on 2026-12-23.
 
-**Status on 2026-12-24:** the base is built and tested, and what was open is done. Track 2 is merged. Tracks 1, 3, 4 and 5 are being built at the same time. (Kuba agreed)
+**Status on 2026-12-24:** the base is built and tested, and what was open is done. Tracks 1 and 2 are merged. Tracks 3, 4 and 5 are being built at the same time. (Kuba agreed)
 
 **Everything here is a plan.** Kuba gave the go-ahead for the base and the parallel tracks on 2026-12-24, before the details were written down. So the details are from Claude, and Kuba hasn't commented on them yet.
 
@@ -23,7 +23,7 @@ The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it
 - **A function of text is read like a column.** `ExprKind::OfText` becomes a `PipelineColumn` with a `TextFunction`, and the pipeline only gets its results. If a page has a dictionary, it's calculated once per entry, unless the dictionary has more entries than were needed so far. There are four functions: `Equals`, `Length`, `Hash` and `Prefix`, which is the first 8 bytes as a number to sort by. Only the first one can be used from SQL yet.
 - **Floats are compared by their order,** an integer that sorts like the float. `ExprKind::FloatOrder` gets it, and `FromFloatOrder` goes back. The bounds of a float column are also about its order, so filters skip row groups without further changes.
 - **Tables only hand out the columns that are asked for** (`Columns` in `batch.rs`). A thread can first run the filters on their own (`Pipelines::filters`), and then read the other columns only for the rows that are left. For this, each pipeline over the table has a second version without the filter (`OverTable::left`).
-- **When it filters first:** always if the query reads text. Otherwise, once 32 batches had no rows left, and until more than one in 8 are left again. For numbers, reading only some values isn't faster yet, but reading none is, because whole pages aren't even decompressed.
+- **When it filters first:** always if the query reads text. Otherwise, once 32 batches had fewer than one in 8 rows left, and until more are left again, or until none of the columns gains from it. Columns with a dictionary do, and so do plain numbers if less than one in 32 rows is left. Delta-packed ones don't, because their differences have to be added up.
 - **Results have copies of their strings,** which count towards the memory limit.
 
 ### How fast it is
@@ -82,6 +82,22 @@ Source: `scripts/compare/compare.py`, and scripts for single threads and for sam
 Each one gets an agent and a workspace of its own. The [rules](../current_status.md#working-in-parallel) are the same as last time.
 
 ### 1. Reading strings
+
+**Done.** Measured by the agent for this track, on a busy Graviton5 with a single thread, so these are only rough. Best runs in ms, over 2M synthetic strings unless noted otherwise:
+
+| Query | Before | After |
+|---|---|---|
+| `= 'x'`, up to 12 bytes, lengths first | 25.2 | 6.1 |
+| The same, if a filter leaves 0.1% of the rows | 24.1 | 3.1 |
+| `= 'x'`, plain, not compressed, 10% nulls | 9.2 | 6.9 |
+| `= 'x'` on URLs, plain, Snappy | 50.3 | 48.0 |
+| ClickBench, `SearchPhrase <> ''` | 46.1 | 41.6 |
+| TPC-H, two sums and a count, 1% of the rows left | 8.3 | 5.7 |
+
+- **Plain strings gain nothing if few rows are left,** because finding one means walking the lengths of all before it. Longer ones are limited by Snappy anyway.
+- **Snappy's long literals are only used in place for pages with the lengths first** that hardly compressed. For strings of hexadecimal digits, it made queries 5 to 18% slower, because Snappy still finds a few copies in them, and each of those needs up to 64 KB of earlier output.
+
+What was planned:
 
 - **Generated kernels** for plain and delta-length pages, which are simple Rust loops now (`read_plain` and `lengths` in `parquet/text.rs`), and for looking up entries of a dictionary.
 - **`DELTA_BYTE_ARRAY`,** also for decimals.

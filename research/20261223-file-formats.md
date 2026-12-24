@@ -49,7 +49,8 @@ Sources: [Logical types](https://github.com/apache/parquet-format/blob/master/Lo
 **`DELTA_BYTE_ARRAY`** stores how many bytes a value shares with the start of the one before, and then only the rest. So each value depends on the previous one.
 
 - Java's library uses it if it writes version 2, for strings and fixed-length bytes whose dictionary gets too large. By default, it writes version 1, which doesn't.
-- **Plan:** we can't read it yet, and will as part of [strings](20261224-strings-and-floats-plan.md#1-reading-strings). (Kuba agreed on 2026-12-23)
+- **We can read it since 2026-12-24,** for strings and for decimals.
+- DuckDB 2.0.1 reads it for decimals as well, but rejects `DELTA_LENGTH_BYTE_ARRAY` for them.
 
 **`BYTE_STREAM_SPLIT`** stores the first bytes of all values together, then all second bytes, and so on. That doesn't save space by itself, but similar bytes end up next to each other and compress better.
 
@@ -74,7 +75,7 @@ Found while building [random test files](../current_status.md#random-parquet-fil
 
 - Its pages of version 1 name the old encoding for levels, even for required columns, which have no levels.
 - Its pages of version 2 with only nulls claim to be compressed, but have no bytes after the levels.
-- For fixed-length bytes, version 2 can fall back to `DELTA_BYTE_ARRAY`, which we can't read yet.
+- For fixed-length bytes, version 2 can fall back to `DELTA_BYTE_ARRAY`.
 
 **DuckDB** still writes differences of 32-bit columns with more than 32 bits, which the specification now rules out.
 
@@ -87,6 +88,7 @@ Found while building [random test files](../current_status.md#random-parquet-fil
 | The older and the newer label contradict each other | Follows the older one | Rejects the file | Rejects the column |
 | Decimal without a scale | Rejects it | Rejects it | Scale 0, as specified |
 | Decimal with 12 digits in 32 bits | Reads it | Rejects it | Rejects it, as specified |
+| Text that's labelled as JSON, but isn't | Fails | Not tested | Reads it as text |
 | Unknown types of pages | Rejects them | Rejects them | Skips them, as specified |
 | Index pages with content | Fails | Skips them | Skips them |
 | Older fields for `min` and `max`, integers | Uses them | Uses them | Uses them |

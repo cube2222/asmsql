@@ -57,7 +57,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **String functions work:** `LIKE`, `ILIKE`, comparisons, `IN`, and the length. Filters on strings change their order while a query runs, and row groups are skipped by their smallest and largest string.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
-- **Running now:** four tracks with an agent each, on the [remote machine](#practical-notes): reading strings, grouping, sorting, and floats. String functions are merged since 2026-12-24. Kuba agreed to that on the same day.
+- **Running now:** four tracks with an agent each, on the [remote machine](#practical-notes): grouping, sorting, and floats. Reading strings and string functions are merged since 2026-12-24. Kuba agreed to that on the same day.
 
 #### Strings
 
@@ -217,13 +217,13 @@ crates/compiler/            SQL → functions for the backend
   src/generate/rows.rs          loops over single rows and groups, including hash table lookups
   src/generate/pack.rs          the steps of both that pack rows for sorting, and unpack them
   src/hash.rs                 the hash function that both of these have to match
-  src/decode.rs, snappy.rs    generate the kernels for Parquet encodings and for Snappy
+  src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
   src/sort.rs                 generates the kernels for sorting
   tests/                      random pipelines, encoded data, Snappy pages, rows to sort and strings, compared with simple versions
 
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
-  src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, and `text.rs`
+  src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
   src/memory.rs               tables in memory
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
@@ -350,7 +350,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 ### Known limits
 
 - **Files are trusted.** A corrupt Parquet file can crash the process, or make it read memory that it shouldn't. So can another program that shortens a file while we read it. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
-- **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, bytes of a fixed length that aren't decimals, and columns that use the encoding `DELTA_BYTE_ARRAY`. The error says why.
+- **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, timestamps, and bytes of a fixed length that aren't decimals. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
 

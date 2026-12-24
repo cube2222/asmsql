@@ -3,8 +3,8 @@
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
 use crate::{
-    Arithmetic, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, Value, converted, float_order, from_float_order,
-    hash, plan::NO_RESULT,
+    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, Value, converted, float_order,
+    from_float_order, hash, plan::NO_RESULT,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
@@ -221,8 +221,11 @@ impl Row<'_> {
                     let code = bits.skip(packed.start).take(packed.bits).fold(0, |code, bit| code << 1 | bit);
                     (out, packed.code.decode(code))
                 }
-                Step::KeepBest { words } => {
-                    if words.iter().map(|word| number(word) as u64).gt(results.bound.iter().take(words.len()).copied()) {
+                Step::KeepBest { words, texts } => {
+                    let words: Vec<u64> = words.iter().map(|word| number(word) as u64).collect();
+                    let text = |best: &BestText| text_of(best.text.map(|part| values[&part])).expect("in place of null, there's an empty string");
+                    let texts: Vec<_> = texts.iter().map(|best| (best.after, text(best), best.descending)).collect();
+                    if !is_good_enough(&words, &texts, &results.bound) {
                         return Ok(());
                     }
                     continue;
@@ -291,6 +294,28 @@ impl Row<'_> {
         }
         Ok(())
     }
+}
+
+/// See [`GroupState::bound`](crate::GroupState::bound).
+fn is_good_enough(words: &[u64], texts: &[(usize, Text, bool)], bound: &[u64]) -> bool {
+    let (bound, strings) = bound.split_at(words.len());
+    if texts.is_empty() {
+        return words <= bound;
+    }
+    let mut from = 0;
+    for ((after, text, descending), [first, rest]) in texts.iter().zip(strings.as_chunks().0) {
+        let other = Text { first: *first, rest: *rest };
+        let order = words[from..*after].cmp(&bound[from..*after]);
+        if order.is_ne() || other.first == Text::UNKNOWN.first {
+            return order.is_le();
+        }
+        let order = text_bytes(text).cmp(text_bytes(&other));
+        if order.is_ne() {
+            return order.is_lt() != *descending;
+        }
+        from = *after;
+    }
+    words[from..] < bound[from..]
 }
 
 fn text_of(numbers: [Option<i64>; 2]) -> Option<Text> {

@@ -10,9 +10,12 @@
 //!
 //! Generated code does all of the work on rows. Those with more than two words are only moved to their part.
 //! From then on, it's about pairs of their first word and a pointer to them.
+//!
+//! If some keys are strings, pairs with the same word go on with the next bytes of their strings, see `texts.rs`.
 
 mod part;
 mod parts;
+mod texts;
 
 use crate::{
     Result,
@@ -24,7 +27,7 @@ use crate::{
 use compiler::{GroupState, Order, SortState, Sorter};
 use part::{Sorted, Sorting};
 use parts::split;
-use std::{ops::Range, ptr::null_mut};
+use std::{ops::Range, ptr::{null, null_mut}};
 
 /// How rows are sorted. Anything but the default is only for tests and experiments.
 #[derive(Clone, Debug)]
@@ -48,8 +51,19 @@ struct Task<'r> {
     /// Where they start among all sorted rows.
     start: usize,
     rows: &'r mut [i64],
-    /// Whether all of them have the same key.
-    is_constant: bool,
+    known: Known,
+}
+
+/// What's known about the order of some rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Known {
+    Nothing,
+    /// All of them have the same key.
+    Constant,
+    /// They are sorted already.
+    Sorted,
+    /// In the opposite order.
+    Reversed,
 }
 
 /// Whether some of these rows are in the range.
@@ -70,13 +84,19 @@ pub fn sort(shared: &Results, order: &Order, options: &SortOptions, mut chunks: 
     let piece_size = options.part_size.next_multiple_of(words);
     let mut pieces: Vec<&mut [i64]> = chunks.iter_mut().flat_map(|chunk| chunk.pieces(piece_size)).collect();
     // If the table is in this order already, or in the opposite one, then so are the parts.
-    pieces.sort_unstable_by_key(|piece| piece[0] as u64);
+    let known = if order.texts.is_empty() {
+        pieces.sort_unstable_by_key(|piece| piece[0] as u64);
+        are_apart(&pieces, order, threads, cancel)?.then(|| vec![Known::Nothing; pieces.len()])
+    } else {
+        pieces.sort_unstable_by(|a, b| unsafe { order.compare(a, b) });
+        texts::if_apart(&pieces, order, threads, cancel)?
+    };
     let mut all;
-    let mut tasks: Vec<Task> = if are_apart(&pieces, order, threads, cancel)? {
+    let mut tasks: Vec<Task> = if let Some(known) = known {
         let mut start = 0;
-        pieces.into_iter().map(|rows| {
+        pieces.into_iter().zip(known).map(|(rows, known)| {
             start += rows.len() / words;
-            Task { start: start - rows.len() / words, rows, is_constant: false }
+            Task { start: start - rows.len() / words, rows, known }
         }).collect()
     } else {
         let pieces: Vec<&[i64]> = pieces.into_iter().map(|piece| &*piece).collect();
@@ -142,16 +162,16 @@ fn tasks(mut start: usize, mut rest: &mut [i64], words: usize, parts: Vec<(usize
         let (rows, after) = std::mem::take(&mut rest).split_at_mut(size);
         rest = after;
         start += size / words;
-        Task { start: start - size / words, rows, is_constant }
+        Task { start: start - size / words, rows, known: if is_constant { Known::Constant } else { Known::Nothing } }
     })
 }
 
 impl<'r> Task<'r> {
     /// If the order of the rows doesn't matter, several threads can take some of them.
     fn divide(self, most: usize, words: usize) -> impl Iterator<Item = Task<'r>> {
-        let Task { start, rows, is_constant } = self;
-        let most = if is_constant { most } else { rows.len().max(1) };
-        rows.chunks_mut(most).enumerate().map(move |(i, rows)| Task { start: start + i * most / words, rows, is_constant })
+        let Task { start, rows, known } = self;
+        let most = if known == Known::Constant { most } else { rows.len().max(1) };
+        rows.chunks_mut(most).enumerate().map(move |(i, rows)| Task { start: start + i * most / words, rows, known })
     }
 }
 
@@ -187,7 +207,7 @@ fn in_parallel<T: Send, S: Send>(
     run_workers(threads, ready, &Stop::new(cancel), start, run)
 }
 
-const NO_SORT_STATE: SortState = SortState {
+pub const NO_SORT_STATE: SortState = SortState {
     splitters: null_mut(),
     ranges: null_mut(),
     parts: null_mut(),
@@ -205,6 +225,12 @@ const NO_SORT_STATE: SortState = SortState {
     shifts: [0; 2],
     mask: 0,
     moves: 0,
+    text: 0,
+    depth: 0,
+    flip: 0,
+    root: null(),
+    copies: null_mut(),
+    copies_end: null_mut(),
 };
 
 /// # Safety
@@ -233,25 +259,22 @@ pub fn decrement(number: &mut [u64]) -> bool {
 }
 
 /// Only keeps the best rows. The worst of them comes last.
-pub fn select(numbers: &mut Vec<i64>, words: usize, rows: usize) {
+pub fn select(numbers: &mut Vec<i64>, order: &Order, rows: usize) {
     fn first<const WORDS: usize>(numbers: &mut [i64], rows: usize) {
         let numbers = unsafe { std::slice::from_raw_parts_mut(numbers.as_mut_ptr().cast::<[u64; WORDS]>(), numbers.len() / WORDS) };
         numbers.select_nth_unstable(rows - 1);
     }
-    match words {
+    match order.words {
         1 => first::<1>(numbers, rows),
         2 => first::<2>(numbers, rows),
-        _ => {
-            fn unsigned(row: &[i64]) -> impl Iterator<Item = u64> {
-                row.iter().map(|word| *word as u64)
-            }
+        words => {
             let mut sorted: Vec<&[i64]> = numbers.chunks_exact(words).collect();
-            sorted.select_nth_unstable_by(rows - 1, |a, b| unsigned(a).cmp(unsigned(b)));
+            sorted.select_nth_unstable_by(rows - 1, |a, b| unsafe { order.compare(a, b) });
             let best = sorted[..rows].concat();
             numbers[..best.len()].copy_from_slice(&best);
         }
     }
-    numbers.truncate(rows * words);
+    numbers.truncate(rows * order.words);
 }
 
 #[cfg(test)]

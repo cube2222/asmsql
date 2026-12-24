@@ -2,8 +2,8 @@
 //! over batches, which only have to find out whether a row is good enough, and one for single rows.
 
 use super::{batch::Group, lanes::{Calculator, Lanes}, rows::Scalar};
-use crate::{Code, ColumnType, Packed};
-use backend::{BitRange, Builder, Cond, D2, Mask, P, S4, Val, Var, X};
+use crate::{Code, ColumnType, Packed, Text, compare_texts};
+use backend::{BitRange, Builder, Cond, D2, Label, Mask, P, S4, Val, Var, X};
 use std::array::from_fn;
 
 // ---- Single rows ----
@@ -105,7 +105,36 @@ pub fn is_within(f: &mut Builder, words: &[Val<X>], bound: &[Var<X>]) -> Val<X> 
     f.orr_x(if_same, less)
 }
 
-/// Loads the first words of the bound.
+/// Skips a row if its key isn't smaller than the bound, where the words before a string decide first. This starts new
+/// blocks. See [`GroupState::bound`](super::GroupState::bound).
+pub fn keep_best(f: &mut Builder, words: &[Var<X>], texts: &[(usize, [Var<X>; 2], bool)], bound: &[Var<X>], skip: Label) {
+    let keep = f.label();
+    let (bound, strings) = bound.split_at(words.len());
+    let mut from = 0;
+    for ((after, text, descending), string) in texts.iter().zip(strings.as_chunks::<2>().0) {
+        compare_words(f, &words[from..*after], &bound[from..*after], keep, skip);
+        let unknown = f.constant::<X>(Text::UNKNOWN.first);
+        f.branch_x(string[0], Cond::Eq, unknown, keep);
+        let order = if *descending { compare_texts(f, *string, *text) } else { compare_texts(f, *text, *string) };
+        let order = f.variable(order);
+        let zero = f.constant::<X>(0);
+        f.branch_x(order, Cond::Lt, zero, keep);
+        f.branch_x(order, Cond::Gt, zero, skip);
+        from = *after;
+    }
+    compare_words(f, &words[from..], &bound[from..], keep, skip);
+    f.jump(skip);
+    f.place(keep);
+}
+
+fn compare_words(f: &mut Builder, words: &[Var<X>], bound: &[Var<X>], smaller: Label, larger: Label) {
+    for (word, bound) in words.iter().zip(bound) {
+        f.branch_x(*word, Cond::Below, *bound, smaller);
+        f.branch_x(*word, Cond::Above, *bound, larger);
+    }
+}
+
+/// Loads the bound.
 pub fn bound(f: &mut Builder, from: Val<P>, words: usize) -> Vec<Var<X>> {
     let word = |word| {
         let word = f.ldr_x(from, word * 8);

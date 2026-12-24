@@ -62,7 +62,9 @@ pub struct GroupState {
     /// Where the next row of the result goes, or the next one to sort. There must be room for the whole
     /// input.
     pub output: *mut i64,
-    /// The largest row that's still good enough to be sorted. Has as many words as there are for keys.
+    /// The largest row that's still good enough to be sorted. Has as many words as there are for keys. If some of these
+    /// are text, their strings come after that, with two words each, and all of it is the smallest row that isn't good
+    /// enough anymore. [`Text::UNKNOWN`](crate::Text::UNKNOWN) means that rows are good enough if everything before it is the same.
     pub bound: *const u64,
     /// Room for the two numbers of a string that a function looks at, and for what it reads after them.
     pub text: [u64; 2 + TEXT_SLACK / 8],

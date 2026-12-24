@@ -1,6 +1,6 @@
 //! Results of queries.
 
-use crate::{Type, kernels::Compiled};
+use crate::{Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
 use compiler::{OutputColumn, Text};
 use std::fmt;
 
@@ -29,6 +29,21 @@ pub struct Rows {
 impl Rows {
     pub(crate) fn new(columns: Vec<OutputColumn>, width: usize, parts: Vec<Vec<i64>>, texts: Vec<Vec<u8>>) -> Self {
         Rows { columns, width, parts, _texts: texts }
+    }
+
+    /// Makes sure that the strings of the rows stay. They are among those of so many groups, whose memory is `texts`.
+    pub(crate) fn keep_texts(self, groups: usize, texts: Vec<Vec<u8>>, memory: &QueryMemory) -> Result<Self> {
+        let is_text = |column: &&OutputColumn| column.ty == Type::Text;
+        // If that's most of them, it's better to take over the memory.
+        if self.columns.iter().any(|column| is_text(&column)) && self.len() * 2 >= groups {
+            return Ok(Rows { _texts: texts, ..self });
+        }
+        let Rows { columns, width, mut parts, .. } = self;
+        let mut copies = Texts::new(memory);
+        for part in &mut parts {
+            columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(part, width, column.value) })?;
+        }
+        Ok(Rows { columns, width, parts, _texts: copies.into_chunks() })
     }
 
     pub fn len(&self) -> usize {

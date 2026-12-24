@@ -185,8 +185,7 @@ pub struct TextList {
     slots: Vec<Text>,
 }
 
-/// In place of the length and the first bytes. No string is as long as that.
-const EMPTY: Text = Text { first: u64::MAX, rest: 0 };
+const EMPTY: Text = Text::UNKNOWN;
 
 impl TextList {
     pub fn new(mut texts: Vec<Arc<[u8]>>) -> TextList {

@@ -226,11 +226,8 @@ fn check_table(seed: u64) {
     }
 
     let (limit, offset) = (seed as usize % 7 * 300, seed as usize % 3 * 100);
-    // Text can't be in rows that are sorted yet.
-    let sortable: Vec<usize> = (0..columns.len()).filter(|i| columns[*i].ty != Type::Text).collect();
-    let list: Vec<&str> = sortable.iter().map(|i| names[*i]).collect();
-    let sorted = format!("SELECT {} FROM t ORDER BY id DESC LIMIT {limit} OFFSET {offset}", list.join(", "));
-    let first = rows.iter().rev().skip(offset).take(limit).map(|row| sortable.iter().map(|i| row[*i].clone()).collect::<Row>());
+    let sorted = format!("SELECT {} FROM t ORDER BY id DESC LIMIT {limit} OFFSET {offset}", names.join(", "));
+    let first = rows.iter().rev().skip(offset).take(limit).cloned();
     let ours = engine.query(&sorted).unwrap();
     assert!(cells(&ours).into_iter().eq(first), "{sorted}");
 

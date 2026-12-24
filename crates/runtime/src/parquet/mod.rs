@@ -11,6 +11,7 @@ pub mod thrift;
 use crate::{
     Column, Error, Result, Schema, Type,
     batch::{Columns, TextKernels},
+    bound::{Bound, Start, TextBound},
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
     storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER},
@@ -20,6 +21,7 @@ use compiler::{ColumnBatch, FirstKey, PipelineColumn, Pipelines, UnsupportedColu
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{
+    cmp::Reverse,
     io,
     path::Path,
     sync::{
@@ -71,7 +73,7 @@ pub struct Morsel {
     file: usize,
     row_group: usize,
     /// See [`Fetch::least`].
-    least: u64,
+    least: Start,
 }
 
 impl ParquetFile {
@@ -172,36 +174,46 @@ impl ParquetTable {
                 let can_match = conditions.iter().all(|c| group.can_match(c, leaf(c.column)));
                 if can_match && text_conditions.iter().all(|c| file.metadata.can_match_text(group, c, leaf(c.column))) {
                     let ranges = stored.iter().map(|(number, _)| group.range(self.columns[*number].files[i].leaf)).collect();
-                    let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING, least: 0 };
-                    morsels.push((Morsel { file: i, row_group, least: 0 }, fetch));
+                    let fetch = Fetch { file: file.storage.clone(), ranges, padding: PADDING, least: Start::default() };
+                    morsels.push((Morsel { file: i, row_group, least: Start::default() }, fetch));
                 }
             }
         }
         morsels
     }
 
-    /// Puts the morsels first that can have the best rows, according to the footer. Returns the largest first word
-    /// that the best rows can have, if there are as many as needed and all of them pass the filter.
-    pub(crate) fn best_first(&self, morsels: &mut [(Morsel, Fetch)], key: &FirstKey, needed: usize) -> u64 {
+    /// Puts the morsels first that can have the best rows, according to the footer. Returns a bound for the best rows, if
+    /// there are as many as needed and all of them pass the filter.
+    pub(crate) fn best_first(&self, morsels: &mut [(Morsel, Fetch)], key: &FirstKey, needed: usize) -> Bound {
         let column = &self.columns[key.column];
+        let descending = key.text.is_some_and(|text| text.descending);
         let mut largest = vec![];
         for (morsel, fetch) in &mut *morsels {
             let in_file = &column.files[morsel.file];
-            let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
+            let metadata = &self.files[morsel.file].metadata;
+            let group = &metadata.row_groups[morsel.row_group];
             let nullable = in_file.optional && group.can_have_nulls(in_file.leaf);
-            let words = key.first_words(group.values(in_file.leaf, column.ty), nullable);
-            let (least, most) = words.unwrap_or((u64::MAX, u64::MAX));
-            (morsel.least, fetch.least) = (least, least);
+            let ends = if key.text.is_some() {
+                let ends = key.first_texts(metadata.texts(group, in_file.leaf), nullable);
+                ends.map(|(word, text)| Start { word, text: text.map(|text| text.into()) })
+            } else {
+                let (least, most) = key.first_words(group.values(in_file.leaf, column.ty), nullable).unwrap_or((u64::MAX, u64::MAX));
+                [least, most].map(|word| Start { word, text: None })
+            };
+            let [least, most] = ends;
+            (morsel.least, fetch.least) = (least.clone(), least);
             largest.push((most, group.rows));
         }
-        morsels.sort_by_key(|(morsel, _)| morsel.least);
-        largest.sort_unstable();
+        // Without a string, the smallest one could be anything, and so could the largest.
+        let text = |start: &Start| start.text.clone().map(|text| if descending { (None, Some(Reverse(text))) } else { (Some(text), None) });
+        morsels.sort_by_cached_key(|(morsel, _)| (morsel.least.word, text(&morsel.least)));
+        largest.sort_by_cached_key(|(most, _)| (most.word, most.text.is_none(), text(most)));
         let mut rows = 0;
         let enough = largest.into_iter().find(|(_, more)| {
             rows += more;
             rows >= needed
         });
-        enough.map_or(u64::MAX, |(most, _)| most)
+        enough.map_or(Bound::NONE, |(Start { word, text }, _)| Bound { word, text: text.map(|text| TextBound { text, descending, included: true }) })
     }
 
     pub(crate) fn run(
@@ -213,7 +225,7 @@ impl ParquetTable {
         sink: &mut impl Sink,
         stop: &Stop,
     ) -> Result<()> {
-        let is_done = || stop.is_stopped() || !stop.is_needed(morsel.least);
+        let is_done = || stop.is_stopped() || !stop.is_needed(&morsel.least);
         if is_done() {
             return Ok(());
         }

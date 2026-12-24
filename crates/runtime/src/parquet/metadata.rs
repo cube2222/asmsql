@@ -152,9 +152,14 @@ impl Metadata {
 
     /// Like [`RowGroup::can_match`], for a column with text.
     pub fn can_match_text(&self, group: &RowGroup, condition: &TextCondition, leaf: usize) -> bool {
+        self.texts(group, leaf).is_some_and(|[min, max]| condition.can_hold(min, max))
+    }
+
+    /// Bounds for the values of a column with text, as far as they are known. `None` if there are only nulls.
+    pub fn texts(&self, group: &RowGroup, leaf: usize) -> Option<[Option<&[u8]>; 2]> {
         let Statistics { nulls, min_text, max_text, .. } = group.chunks[leaf].statistics;
         let text = |place: Option<(u32, u32)>| place.map(|(start, len)| &self.footer[start as usize..][..len as usize]);
-        nulls != Some(group.rows) && condition.can_hold(text(min_text), text(max_text))
+        (nulls != Some(group.rows)).then(|| [text(min_text), text(max_text)])
     }
 }
 

@@ -4,9 +4,19 @@
 //! What's sorted in the end are small parts of the rows that fit in the cache. To get these, a tree of
 //! splitters says which part a row belongs to. A part is sorted by the first digits that differ, and the few
 //! rows that are still in the wrong place are then moved one by one.
+//!
+//! If some keys are strings, rows with the same first bytes go on with the next ones that aren't the same for all
+//! of them, 7 at a time. See [`string_word`].
+
+mod texts;
+mod tree;
 
 use backend::{Builder, Cond, D2, Function, Label, P, Q, Val, Var, X};
 use std::mem::offset_of;
+use texts::{copy_texts, insert_texts, load_texts};
+pub use texts::{Place, string_word};
+use tree::assign_texts;
+pub use tree::{SplitNode, SplitTree};
 
 /// Rows have a number of words, and the first ones are compared if there's a choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +42,20 @@ pub enum Sorter {
     Insert { words: usize, compared: usize },
     /// Returns how many rows at the start have the same bits from the shift on.
     CountSame { words: usize },
+    /// Returns how many rows there are before the first one that has the same bits from the shift on as the next.
+    CountDifferent { words: usize },
+    /// Finds the part that each row belongs to, and counts the rows of each, if some keys are strings. This goes through a
+    /// tree of [`SplitNode`]s.
+    AssignTexts { words: usize },
+    /// Takes pairs of a word and a pointer to a row, whose strings have the same first `depth` bytes. Finds out how many
+    /// bytes are the same in all of them, replaces the words with the [`string_word`] after that, and returns how many
+    /// bytes that was.
+    LoadTexts,
+    /// Sorts such pairs by their strings, moving them one by one. It's only fast for a few of them.
+    InsertTexts { descending: bool },
+    /// Copies the strings of rows that have an address, and replaces that. Returns how many rows were done before there was
+    /// no room left.
+    CopyTexts { words: usize },
 }
 
 /// What the kernels work with. Each one only uses some of it.
@@ -75,6 +99,17 @@ pub struct SortState {
     pub mask: u64,
     /// How far rows can be moved in total.
     pub moves: u64,
+    /// Where the string is in a row, in bytes, and how many bytes of it are known to be the same as in other rows.
+    pub text: u64,
+    pub depth: u64,
+    /// What the words of strings are combined with: 0, or all bits if the order is descending.
+    pub flip: u64,
+    /// The root of the tree of splitters.
+    pub root: *const SplitNode,
+    /// Where the copies of strings go, and where the room for them ends. After that, there have to be
+    /// [`TEXT_SLACK`](crate::TEXT_SLACK) more bytes.
+    pub copies: *mut u8,
+    pub copies_end: *mut u8,
 }
 
 /// A number that grows about as the logarithm of a distance. It's the same for all distances of more than 63 bits,
@@ -144,6 +179,11 @@ impl Sorter {
             Sorter::Assign { words, compared, levels } => assign(words, compared, levels),
             Sorter::AssignDirectly { words, splitters, logarithmic } => assign_directly(words, splitters, logarithmic),
             Sorter::CountSame { words } => count_same(words),
+            Sorter::CountDifferent { words } => count_different(words),
+            Sorter::AssignTexts { words } => assign_texts(words),
+            Sorter::LoadTexts => load_texts(),
+            Sorter::InsertTexts { descending } => insert_texts(descending),
+            Sorter::CopyTexts { words } => copy_texts(words),
             Sorter::Distribute { words } => distribute(words),
             Sorter::Inspect { words } => inspect(words),
             Sorter::Refer { words } => refer(words),
@@ -322,9 +362,14 @@ impl Digit {
         }
     }
 
-    fn of(&self, f: &mut Builder, word: Val<X>) -> Val<X> {
+    /// All bits from the shift on.
+    fn bits(&self, f: &mut Builder, word: Val<X>) -> Val<X> {
         let distance = f.sub_x(word, self.base);
-        let digit = f.lsr_x_by(distance, self.shift);
+        f.lsr_x_by(distance, self.shift)
+    }
+
+    fn of(&self, f: &mut Builder, word: Val<X>) -> Val<X> {
+        let digit = self.bits(f, word);
         f.and_x(digit, self.mask)
     }
 }
@@ -368,21 +413,48 @@ fn count_same(words: usize) -> Function {
         let digit = Digit::new(f, state, 0);
         let first = f.ldr_p(state, offset_of!(SortState, output));
         let first = f.ldr_x(first, 0);
-        let first = f.sub_x(first, digit.base);
-        let first = f.lsr_x_by(first, digit.shift);
+        let first = digit.bits(f, first);
         let zero = f.mov_x_imm(0);
         (digit, f.variable(first), f.variable(zero))
     });
     let f = &mut l.f;
     let word = f.ldr_x(l.row, 0);
-    let distance = f.sub_x(word, digit.base);
-    let bits = f.lsr_x_by(distance, digit.shift);
+    let bits = digit.bits(f, word);
     f.branch_x(bits, Cond::Ne, first, l.done);
     let more = f.add_x_imm(rows, 1);
     f.set(rows, more);
     l.next(words);
     let rows = l.f.get(rows);
     l.f.ret(rows);
+    l.f.finish()
+}
+
+fn count_different(words: usize) -> Function {
+    let (mut l, (digit, previous, rows)) = Loop::new(|f, state| {
+        let digit = Digit::new(f, state, 0);
+        let none = f.mov_x_imm(0);
+        // The first row has nothing before it, so this has to be different.
+        let first = f.ldr_p(state, offset_of!(SortState, output));
+        let first = f.ldr_x(first, 0);
+        let first = digit.bits(f, first);
+        let other = f.sub_x_imm(first, 1);
+        (digit, f.variable(other), f.variable(none))
+    });
+    let f = &mut l.f;
+    let word = f.ldr_x(l.row, 0);
+    let bits = digit.bits(f, word);
+    let found = f.label();
+    f.branch_x(bits, Cond::Eq, previous, found);
+    f.set(previous, bits);
+    let more = f.add_x_imm(rows, 1);
+    f.set(rows, more);
+    l.next(words);
+    let f = &mut l.f;
+    let all = f.get(rows);
+    f.ret(all);
+    f.place(found);
+    let before = f.sub_x_imm(rows, 1);
+    f.ret(before);
     l.f.finish()
 }
 

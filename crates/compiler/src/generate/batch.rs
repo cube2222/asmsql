@@ -472,7 +472,7 @@ impl Generator<'_> {
                     });
                     (out, groups)
                 }
-                Step::KeepBest { words } => {
+                Step::KeepBest { words, .. } => {
                     if let Some(passed) = self.buffer.as_ref().and_then(|buffer| buffer.passed) {
                         for active in active.into_iter().flatten() {
                             // Active lanes are -1.

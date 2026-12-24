@@ -35,9 +35,6 @@ impl Pipelines {
             return Err(Error::Unsupported(format!("sorting by more than {MOST_SORT_KEYS} keys")));
         }
         let ending = Ending { sort, offset, limit, outputs };
-        if !sort.is_empty() && sort.iter().map(|key| &key.expr).chain(outputs).any(|expr| expr.ty == Type::Text) {
-            return Err(Error::Unsupported("sorting rows with text".into()));
-        }
         // Of the groups, if there are any, or else of the table.
         let (last_filter, input) = below_filter(input);
         let (query, filter, input) = match input {
@@ -169,13 +166,13 @@ impl Table<'_> {
         for predicate in predicates {
             steps.keep(predicate, &mut |steps, input| self.input(steps, input, input.bounds(known)));
         }
-        self.add_filter(steps);
+        self.add_filter(steps, Input::Batch);
     }
 
-    /// Adds a filter with these steps.
-    fn add_filter(&mut self, mut steps: Steps) {
+    /// Adds a filter with these steps, which gets all rows of a batch, one or several at a time.
+    fn add_filter(&mut self, mut steps: Steps, input: Input) {
         steps.push(Step::Buffer { hash: None });
-        self.filters.push(Pipeline { columns: self.columns.clone(), loops: vec![steps.build(Input::Batch)], ..Pipeline::default() });
+        self.filters.push(Pipeline { columns: self.columns.clone(), loops: vec![steps.build(input)], ..Pipeline::default() });
     }
 
     /// Whether loops have to skip rows that don't pass the filter.

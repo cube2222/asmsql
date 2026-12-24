@@ -148,7 +148,8 @@ fn functions() {
         let strings = [strings(&mut random), texts(&mut random)].concat();
         let views = Views::new(&strings, &mut random);
         assert!(views.all().iter().zip(&strings).all(|(view, text)| unsafe { view.bytes() } == *text));
-        let mut functions = vec![TextFunction::Length, TextFunction::Characters, TextFunction::Hash, TextFunction::Prefix];
+        let mut functions = vec![TextFunction::Length, TextFunction::Characters, TextFunction::Hash];
+        functions.extend([1, 7, 31, 32, 63, 64].map(TextFunction::Prefix));
         functions.extend(strings.iter().map(|text| TextFunction::Equals(text[..].into())));
         for function in functions {
             check(&function, &strings, &views, true, |_| true);
@@ -336,16 +337,18 @@ fn comparing_two() {
     }
 }
 
-/// The order of the numbers is the one of the strings, unless the first 8 bytes are the same.
+/// The order of the numbers is the one of the strings, unless the first bits are the same.
 #[test]
 fn prefixes() {
     let mut random = Random(1);
-    assert_eq!(TextFunction::Prefix.stored(), ColumnType::Int64);
+    assert_eq!([31, 32].map(|bits| TextFunction::Prefix(bits).stored()), [ColumnType::Int32, ColumnType::Int64]);
     let strings = strings(&mut random);
-    for a in &strings {
-        for b in &strings {
-            let [first, second] = [a, b].map(|text| TextFunction::Prefix.apply(text));
-            assert!(first == second || first.cmp(&second) == a.cmp(b), "{a:?} and {b:?}");
+    for bits in [8, 31, 63, 64] {
+        for a in &strings {
+            for b in &strings {
+                let [first, second] = [a, b].map(|text| TextFunction::Prefix(bits).apply(text));
+                assert!(first == second || first.cmp(&second) == a.cmp(b), "{a:?} and {b:?}");
+            }
         }
     }
 }

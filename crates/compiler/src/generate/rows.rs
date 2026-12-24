@@ -82,6 +82,8 @@ struct Generator<'a> {
     /// The end of the list with texts that groups copy to a room of their own.
     better_texts: Option<Var<P>>,
     output: Option<Var<P>>,
+    /// Where the numbers of rows go, and how many there are so far.
+    buffer: Option<(Var<P>, Var<X>)>,
     bound: Vec<Var<X>>,
     /// The cells of the result that a value goes to. Once it's certain that the row stays, they are stored
     /// right after calculating it, so that it doesn't have to be kept in a register.
@@ -142,7 +144,12 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     });
     let better_texts = (is_batch && uses(|s| matches!(s, Step::RaiseText { .. }))).then(|| pointer(f, offset_of!(GroupState, better_texts)));
 
-    let bound_words = steps.iter().find_map(|s| if let Step::KeepBest { words } = s { Some(words.len()) } else { None });
+    let buffer = uses(|s| matches!(s, Step::Buffer { .. })).then(|| {
+        let none = f.mov_x_imm(0);
+        (pointer(f, offset_of!(GroupState, rows)), f.variable(none))
+    });
+
+    let bound_words = steps.iter().find_map(|s| if let Step::KeepBest { words, texts } = s { Some(words.len() + 2 * texts.len()) } else { None });
     let bound = bound_words.map_or(vec![], |words| {
         let from = f.ldr_p(state, offset_of!(GroupState, bound));
         pack::bound(f, from, words)
@@ -207,7 +214,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, bound, cells, values,
+        f, steps, bounds, layout, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, buffer, bound, cells, values,
         vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -423,10 +430,16 @@ impl Generator<'_> {
                 let words: Vec<_> = words.iter().map(|word| get(word).number).collect();
                 (out, pack::unpack(f, &words, *packed))
             }
-            Step::KeepBest { words } => {
+            Step::KeepBest { words, texts } if texts.is_empty() => {
                 let words: Vec<_> = words.iter().map(|word| get(word).number).collect();
                 let within = pack::is_within(f, &words, &self.bound);
                 return f.branch_zero(within, self.next);
+            }
+            Step::KeepBest { words, texts } => {
+                let words: Vec<_> = words.iter().map(|word| f.variable(get(word).number)).collect();
+                let texts: Vec<_> = texts.iter().map(|best| (best.after, self.text(best.text), best.descending)).collect();
+                self.keep_values(&self.steps[number + 1..]);
+                return pack::keep_best(self.f, &words, &texts, &self.bound, self.next);
             }
             Step::KeepPartition { hash } => {
                 let (partition, shift) = self.partition.unwrap();
@@ -505,6 +518,12 @@ impl Generator<'_> {
             Step::Output { cells } => {
                 return advance(f, self.output.unwrap(), cells.len() * 8);
             }
+            Step::Buffer { .. } => {
+                let (Position::Batch { row, .. }, (rows, count)) = (&self.position, self.buffer.unwrap()) else { unreachable!("groups have no numbers") };
+                f.str_w_at(row.fixed(), rows, count);
+                let more = f.add_x_imm(count, 1);
+                return f.set(count, more);
+            }
             Step::CountRows { .. }
             | Step::CountValues { .. }
             | Step::Sum { .. }
@@ -512,8 +531,7 @@ impl Generator<'_> {
             | Step::SumLow { .. }
             | Step::SumHigh { .. }
             | Step::Extreme { .. }
-            | Step::CopyText
-            | Step::Buffer { .. } => unreachable!("`{step}` is for other loops"),
+            | Step::CopyText => unreachable!("`{step}` is for other loops"),
         };
         self.values.insert(*out, value);
     }
@@ -910,6 +928,10 @@ impl Generator<'_> {
         }
         if let Some(output) = self.output {
             self.f.str_p(output, self.state, offset_of!(GroupState, output));
+        }
+        if let Some((_, count)) = self.buffer {
+            self.f.str_x(count, self.state, offset_of!(GroupState, buffered));
+            self.f.str_x(count, self.state, offset_of!(GroupState, passed));
         }
     }
 }

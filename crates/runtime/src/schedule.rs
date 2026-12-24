@@ -7,13 +7,13 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, storage::{Bytes, Storage}};
+use crate::{Error, Result, bound::{Bound, SharedBound, Start}, storage::{Bytes, Storage}};
 use crossbeam_channel::{Receiver, Sender};
 use std::{
     ops::Range,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
 };
 use tokio::{
@@ -58,27 +58,27 @@ impl Cancel {
 pub struct Stop {
     cancel: Cancel,
     enough: Cancel,
-    /// The first word of the best bound that a thread has, see [`Order`](compiler::Order).
-    bound: Arc<AtomicU64>,
+    bound: Arc<SharedBound>,
 }
 
 impl Stop {
     pub fn new(cancel: &Cancel) -> Self {
-        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(AtomicU64::new(u64::MAX)) }
+        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(SharedBound::new()) }
     }
 
-    /// Rows with a larger first word aren't good enough anymore.
-    pub fn tighten(&self, bound: u64) {
-        self.bound.fetch_min(bound, Relaxed);
+    /// Rows after this aren't good enough anymore.
+    pub fn tighten(&self, bound: Bound) {
+        self.bound.tighten(bound);
     }
 
+    /// The first word of the best bound that a thread has.
     pub fn bound(&self) -> u64 {
-        self.bound.load(Relaxed)
+        self.bound.word()
     }
 
-    /// Whether some rows may still be good enough, given the smallest first word that they can have.
-    pub fn is_needed(&self, least: u64) -> bool {
-        least <= self.bound()
+    /// Whether some rows may still be good enough, given the smallest start that they can have.
+    pub fn is_needed(&self, least: &Start) -> bool {
+        self.bound.admits(least)
     }
 
     pub fn enough(&self) {
@@ -168,8 +168,8 @@ pub struct Fetch {
     pub ranges: Vec<Range<u64>>,
     /// Readable bytes after each range.
     pub padding: usize,
-    /// The smallest first word that its rows can have if they are sorted, or 0. See [`Stop::is_needed`].
-    pub least: u64,
+    /// The smallest start that its rows can have if they are sorted. See [`Stop::is_needed`].
+    pub least: Start,
 }
 
 /// The bytes of a morsel. When it's dropped, its memory goes back to the budget.
@@ -203,7 +203,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
         for (morsel, fetch) in morsels {
             let reservation = budget.reserve(fetch.bytes()).await;
             // The best ones come first, so the others aren't needed either.
-            if !stop.is_needed(fetch.least) {
+            if !stop.is_needed(&fetch.least) {
                 break;
             }
             let (ready, pool) = (ready.clone(), pool.clone());

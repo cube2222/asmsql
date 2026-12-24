@@ -2,10 +2,12 @@
 
 use crate::{
     Result,
+    kernels::sorter,
     limit::{QueryMemory, Reservation},
     sink::BATCH,
+    sort::NO_SORT_STATE,
 };
-use compiler::{GroupState, Layout, NewText, TEXT_SLACK, Text, TextRoom};
+use compiler::{GroupState, Layout, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom};
 use std::{cmp::Ordering, ptr::null_mut};
 
 /// Copies of strings. They never move.
@@ -39,10 +41,6 @@ impl<'a> Texts<'a> {
     ///
     /// # Safety
     /// There has to be a string at its address.
-    pub unsafe fn keep(&mut self, text: Text) -> Result<Text> {
-        unsafe { self.keep_in(0, text) }
-    }
-
     unsafe fn keep_in(&mut self, room: usize, text: Text) -> Result<Text> {
         if !text.has_address() {
             return Ok(text);
@@ -54,6 +52,15 @@ impl<'a> Texts<'a> {
 
     /// Memory for this many bytes. What comes after them can be read as well.
     fn allocate(&mut self, room: usize, bytes: usize) -> Result<*mut u8> {
+        self.make_room(room, bytes)?;
+        let next = &mut self.rooms[room].next;
+        let start = *next;
+        *next = unsafe { start.add(bytes) };
+        Ok(start)
+    }
+
+    /// Makes sure that this many bytes fit into the last chunk of a room.
+    fn make_room(&mut self, room: usize, bytes: usize) -> Result<()> {
         let TextRoom { next, end } = &mut self.rooms[room];
         if (*end as usize - *next as usize) < bytes {
             let size = (2 * self.sizes[room]).clamp(FIRST_CHUNK, LARGEST_CHUNK).max(bytes + TEXT_SLACK);
@@ -63,14 +70,40 @@ impl<'a> Texts<'a> {
             self.sizes[room] = size;
             self.chunks.push(chunk);
         }
-        let start = *next;
-        *next = unsafe { start.add(bytes) };
-        Ok(start)
+        Ok(())
+    }
+
+    /// Replaces a string in each of these rows by a copy that stays. A row has `words` numbers, and its string starts at
+    /// one of them.
+    ///
+    /// # Safety
+    /// Like `keep_in`.
+    pub unsafe fn keep_all(&mut self, mut rows: &mut [i64], words: usize, at: usize) -> Result<()> {
+        let copy = sorter(Sorter::CopyTexts { words });
+        while !rows.is_empty() {
+            let TextRoom { next, end } = self.rooms[0];
+            let mut state = SortState { text: at as u64 * 8, copies: next, copies_end: end, ..NO_SORT_STATE };
+            let done = unsafe { copy(rows.as_ptr().cast(), rows.len() / words, &mut state) } as usize;
+            self.rooms[0].next = state.copies;
+            rows = &mut rows[done * words..];
+            if let Some(first) = rows.get(at) {
+                self.make_room(0, Text { first: *first as u64, rest: 0 }.len())?;
+            }
+        }
+        Ok(())
     }
 
     /// The memory, for as long as someone uses the strings.
-    pub fn into_chunks(self) -> Vec<Vec<u8>> {
-        self.chunks
+    pub fn into_chunks(mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.chunks)
+    }
+}
+
+/// So that tests notice if something still uses the strings.
+#[cfg(debug_assertions)]
+impl Drop for Texts<'_> {
+    fn drop(&mut self) {
+        self.chunks.iter_mut().for_each(|chunk| unsafe { chunk.as_mut_ptr().write_bytes(0xdd, chunk.capacity()) });
     }
 }
 
@@ -152,9 +185,9 @@ impl<'a> GroupTexts<'a> {
         Ok(())
     }
 
-    /// The memory of a query without partitions.
+    /// All of their memory.
     pub fn into_chunks(self) -> Vec<Vec<u8>> {
-        self.texts.into_chunks()
+        [Some(self.texts), self.by_partition].into_iter().flatten().flat_map(Texts::into_chunks).collect()
     }
 }
 

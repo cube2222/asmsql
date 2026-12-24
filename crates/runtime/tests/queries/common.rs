@@ -344,10 +344,10 @@ impl RowQuery {
 pub fn row_queries(columns: &[TestColumn], table: &str, count: usize, seed: u64) -> Vec<RowQuery> {
     let mut random = Random(seed);
     let all: Vec<&TestColumn> = columns.iter().collect();
-    let can_sort: Vec<&TestColumn> = columns.iter().filter(|c| c.ty != Type::Text).collect();
+    let can_group: Vec<&TestColumn> = columns.iter().filter(|c| !c.ty.is_float()).collect();
     let mut query = |i: usize| {
         let sorts = random.below(5) > 0;
-        let columns = if sorts { &can_sort } else { &all };
+        let columns = if random.below(2) == 0 || can_group.is_empty() { &all } else { &can_group };
         row_query(columns, &columns[i % columns.len()].name, table, sorts, &mut random)
     };
     (0..count).map(&mut query).collect()
@@ -365,8 +365,8 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
         let constant = if column.values.is_empty() { 5 } else { random.pick(&column.values).unwrap_or(1) };
         rest += &format!(" WHERE {} {} {constant}", column.name, random.pick(&["<>", "<", ">="]));
     }
-    // Groups of text aren't supported yet. DuckDB keeps the sign of zero, so rows with floats can't be compared as text.
-    let grouped = random.below(3) == 0 && columns.iter().all(|c| !c.ty.is_float() && c.ty != Type::Text);
+    // DuckDB keeps the sign of zero, so rows with floats can't be compared as text.
+    let grouped = random.below(3) == 0 && columns.iter().all(|c| !c.ty.is_float());
     if grouped {
         // Sums of these always fit.
         let small: Vec<&TestColumn> = columns.iter().copied().filter(|c| c.ty == Type::Int32).collect();
@@ -374,13 +374,17 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
         rest += &format!(" GROUP BY {}", keys.join(", "));
         let sum = if small.is_empty() { "count(*)".into() } else { format!("sum({})", random.pick(&small).name) };
         available = [keys, vec!["count(*)".into(), sum]].concat();
+        let texts: Vec<&TestColumn> = columns.iter().copied().filter(|c| c.ty == Type::Text).collect();
+        if random.below(3) == 0 && !texts.is_empty() {
+            available.push(format!("{}({})", random.pick(&["min", "max"]), random.pick(&texts).name));
+        }
         if random.below(3) == 0 {
             rest += &format!(" HAVING count(*) {} {}", random.pick(&["<", ">"]), random.below(5));
         }
     }
 
     let outputs: Vec<String> = (0..1 + random.below(5)).map(|_| random.pick(&available).clone()).collect();
-    let is_number = |name: &&String| name.contains('(') || integers.iter().any(|c| c.name == **name);
+    let is_number = |name: &&String| name.starts_with("count(") || name.starts_with("sum(") || integers.iter().any(|c| c.name == **name);
     let numbers: Vec<&String> = available.iter().filter(is_number).collect();
     let (mut keys, mut texts) = (vec![], vec![]);
     for i in 0..if sorts { 1 + random.below(4) } else { 0 } {
@@ -424,9 +428,8 @@ fn row_query(columns: &[&TestColumn], first: &str, table: &str, sorts: bool, ran
 /// one right answer, and finding it out doesn't take all rows.
 pub fn first_rows(columns: &[TestColumn], table: &str, count: usize, seed: u64) -> Vec<RowQuery> {
     let mut random = Random(seed);
-    let columns: Vec<&TestColumn> = columns.iter().filter(|c| c.ty != Type::Text).collect();
     let mut query = || {
-        let outputs: Vec<&str> = (0..1 + random.below(4)).map(|_| &random.pick(&columns).name[..]).collect();
+        let outputs: Vec<&str> = (0..1 + random.below(4)).map(|_| &random.pick(columns).name[..]).collect();
         let keys: Vec<String> = outputs.iter().map(|key| format!("{key}{}", random.pick(&["", " DESC", " NULLS FIRST"]))).collect();
         let (limit, offset) = (random.below(1000), *random.pick(&[0, 1, 3000]));
         let (list, from) = (outputs.join(", "), format!("FROM {table} ORDER BY {}", keys.join(", ")));

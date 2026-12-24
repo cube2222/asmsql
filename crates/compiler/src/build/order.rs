@@ -1,67 +1,124 @@
 //! How rows are packed into numbers, so that sorting them only means comparing these. See [`Order`].
 
 use super::{Ending, filter::column, numbers, steps::{ColumnStep, Steps}};
-use crate::{Bounds, Code, Expr, Field, FieldType, FirstKey, Layout, Merge, Packed, SortKey, Step, Type, Value};
+use crate::{
+    BestText, Bounds, Code, Expr, ExprKind, Field, FieldType, FirstKey, FirstText, KeyText, Layout, Merge, Packed, SortKey, Step, TextFunction, Type, Value,
+};
 
 /// The bits that a value gets. More than one piece if its number and null don't fit into 64 bits.
 type Pieces = Vec<Packed>;
 
 pub struct Packing {
-    keys: Vec<(SortKey, Pieces)>,
+    keys: Vec<Key>,
     pub key_bits: usize,
-    /// What the result needs of the input, apart from the keys.
+    /// What the result needs of the input, apart from the keys. For strings, this is only whether they are null.
     others: Vec<(Expr, Pieces)>,
+    /// The strings of a row, keys or not, and the first of the two words that each one has at the end of the row.
+    strings: Vec<(Expr, usize)>,
     pub words: usize,
     /// See [`Order::keeps_best`](crate::Order::keeps_best).
     pub keeps_best: bool,
 }
+
+struct Key {
+    expr: Expr,
+    descending: bool,
+    /// What's packed for it: the key itself, or a number for its first bytes if it's text.
+    number: Expr,
+    pieces: Pieces,
+}
+
+/// With fewer bits, the first bytes of a string aren't worth much, so they start in a new word.
+const FEWEST_BITS: usize = 8;
 
 impl Packing {
     /// `None` if there's nothing to sort by, so that any order is right. `rows` is the most that there can be, and
     /// `can_fail` says whether something before sorting can fail for some of them.
     pub fn new(ending: &Ending, rows: usize, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = 0;
-        let mut keys: Vec<(SortKey, Pieces)> = vec![];
+        let mut keys: Vec<Key> = vec![];
         for &SortKey { ref expr, descending, nulls_first } in ending.sort {
             let expr = expr.simplified(bounds).ordered();
             // A key that comes again makes no difference.
-            if keys.iter().all(|(earlier, _)| earlier.expr != expr) {
-                let pieces = pieces(expr.bounds(bounds), descending, nulls_first, &mut bits);
-                keys.push((SortKey { expr, descending, nulls_first }, pieces));
+            if keys.iter().any(|earlier| earlier.expr == expr) {
+                continue;
             }
+            let number = if expr.ty == Type::Text { first_bytes(&expr, &mut bits, bounds) } else { expr.clone() };
+            let pieces = pieces(number.bounds(bounds), descending, nulls_first, &mut bits);
+            keys.push(Key { expr, descending, number, pieces });
         }
         // Neither does one that's the same for all rows. But errors count for all rows if there's an order, and only
         // the statistics know that there is none.
-        if keys.iter().any(|(key, _)| can_fail || key.expr.can_fail(bounds)) {
+        if keys.iter().any(|key| can_fail || key.expr.can_fail(bounds)) {
             bits = bits.max(1);
         }
         let key_bits = bits;
         // Threads only look for the best rows once they have twice as many as needed.
         let keeps_best = ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
-        let mut packing = Packing { keys, key_bits, others: vec![], words: 0, keeps_best };
+        let strings = keys.iter().filter(|key| key.expr.ty == Type::Text).map(|key| (key.expr.clone(), 0)).collect();
+        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, keeps_best };
         for number in ending.outputs.iter().flat_map(|output| numbers(output.simplified(bounds))) {
             for input in number.inputs() {
-                if packing.pieces(input).is_none() {
-                    packing.others.push((input.clone(), pieces(input.bounds(bounds), false, false, &mut bits)));
-                }
+                packing.add(input, bounds, &mut bits);
             }
         }
         packing.words = bits.div_ceil(64);
+        for (_, at) in &mut packing.strings {
+            *at = packing.words;
+            packing.words += 2;
+        }
         (key_bits > 0).then_some(packing)
+    }
+
+    /// Makes room for something that the result needs, unless it's there already.
+    fn add(&mut self, input: &Expr, bounds: &dyn Fn(usize) -> Bounds, bits: &mut usize) {
+        let Some(text) = text_of(input) else {
+            if self.pieces(input).is_none() {
+                self.others.push((input.clone(), pieces(input.bounds(bounds), false, false, bits)));
+            }
+            return;
+        };
+        if self.strings.iter().all(|(string, _)| string != text) {
+            self.strings.push((text.clone(), 0));
+            if text.bounds(bounds).nullable {
+                self.others.push((text.clone(), vec![Packed { code: Code::Null { last: true }, start: *bits, bits: 1 }]));
+                *bits += 1;
+            }
+        }
     }
 
     /// Where something is that the result needs. It can also be a key. Not for floats, because the number for the order
     /// isn't enough to get back which kind of zero or NaN it was.
     fn pieces(&self, input: &Expr) -> Option<&Pieces> {
-        let key = self.keys.iter().find(|(key, _)| key.expr == *input).map(|(_, pieces)| pieces);
+        let key = self.keys.iter().find(|key| key.expr == *input).map(|key| &key.pieces);
         key.or_else(|| self.others.iter().find(|(other, _)| other == input).map(|(_, pieces)| pieces))
+    }
+
+    /// Which word has the first number of a string.
+    fn string(&self, text: &Expr) -> usize {
+        self.strings.iter().find(|(string, _)| string == text).expect("everything that the result needs is packed").1
+    }
+
+    /// See [`Order::strings`](crate::Order::strings).
+    pub fn strings(&self) -> Vec<usize> {
+        self.strings.iter().map(|(_, at)| *at).collect()
+    }
+
+    /// See [`Order::texts`](crate::Order::texts).
+    pub fn texts(&self) -> Vec<KeyText> {
+        let texts = self.keys.iter().filter(|key| key.expr.ty == Type::Text);
+        texts.map(|key| KeyText { after: key.words(), at: self.string(&key.expr), descending: key.descending }).collect()
     }
 
     /// See [`Order::first`](crate::Order::first).
     pub fn first_key(&self, bounds: &dyn Fn(usize) -> Bounds) -> Option<FirstKey> {
-        let (key, pieces) = self.keys.iter().find(|(_, pieces)| pieces.iter().any(|piece| piece.bits > 0))?;
+        let key = self.keys.iter().find(|key| key.pieces.iter().any(|piece| piece.bits > 0))?;
         let column = column(&key.expr)?;
-        Some(FirstKey { column, bounds: bounds(column), pieces: pieces.clone() })
+        let (pieces, descending, is_only) = (key.pieces.clone(), key.descending, self.key_bits == key.words() * 64);
+        let ExprKind::OfText { function: TextFunction::Prefix(bits), .. } = key.number.kind else {
+            return Some(FirstKey { column, bounds: bounds(column), pieces, text: None });
+        };
+        Some(FirstKey { column, bounds: key.number.bounds(bounds), pieces, text: Some(FirstText { bits, descending, is_only }) })
     }
 
     /// How many words have bits of keys.
@@ -73,12 +130,29 @@ impl Packing {
     pub fn keep_best_early(&self, steps: &mut Steps, column: &mut ColumnStep) {
         let of = self.key_values(steps, column);
         let word = pack(steps, 0, &of);
-        steps.push(Step::KeepBest { words: vec![word] });
+        steps.push(Step::KeepBest { words: vec![word], texts: vec![] });
     }
 
     /// Whether that's all of the key, so that they don't have to be checked again.
     pub fn is_checked_early(&self) -> bool {
-        self.key_words() == 1
+        self.key_words() == 1 && !self.has_texts()
+    }
+
+    pub fn has_texts(&self) -> bool {
+        self.keys.iter().any(|key| key.expr.ty == Type::Text)
+    }
+
+    /// Skips rows in a loop over single rows if any part of the key shows that they aren't good enough.
+    pub fn keep_best(&self, steps: &mut Steps, column: &mut ColumnStep) {
+        let of = self.key_values(steps, column);
+        let words = (0..self.key_words()).map(|word| pack(steps, word, &of)).collect();
+        self.keep_best_with(steps, words, column);
+    }
+
+    fn keep_best_with(&self, steps: &mut Steps, words: Vec<Value>, column: &mut ColumnStep) {
+        let texts = self.keys.iter().filter(|key| key.expr.ty == Type::Text);
+        let texts = texts.map(|key| BestText { after: key.words(), text: string(steps, &key.expr, column), descending: key.descending }).collect();
+        steps.push(Step::KeepBest { words, texts });
     }
 
     /// Adds the steps that append a row to those that are sorted, unless it isn't good enough.
@@ -86,7 +160,7 @@ impl Packing {
         let mut of = self.key_values(steps, column);
         let mut others = self.others.iter().peekable();
         let mut words = vec![];
-        for word in 0..self.words {
+        for word in 0..self.words - 2 * self.strings.len() {
             // Only gets the columns of this word, so that not all of them need a register at the same time.
             while let Some((input, pieces)) = others.next_if(|(_, pieces)| pieces[0].start / 64 == word) {
                 let value = column(steps, input);
@@ -94,17 +168,20 @@ impl Packing {
             }
             words.push(pack(steps, word, &of));
             if self.keeps_best && !is_checked && words.len() == self.key_words() {
-                steps.push(Step::KeepBest { words: words.clone() });
+                self.keep_best_with(steps, words.clone(), column);
             }
+        }
+        for (text, _) in &self.strings {
+            words.extend(string(steps, text, column));
         }
         steps.push(Step::Output { cells: words });
     }
 
     fn key_values(&self, steps: &mut Steps, column: &mut ColumnStep) -> Vec<(Value, Packed)> {
         let mut of = vec![];
-        for (key, pieces) in &self.keys {
-            let value = steps.expression(&key.expr, column);
-            of.extend(pieces.iter().map(|piece| (value, *piece)));
+        for key in &self.keys {
+            let value = steps.expression(&key.number, column);
+            of.extend(key.pieces.iter().map(|piece| (value, *piece)));
         }
         of
     }
@@ -112,6 +189,13 @@ impl Packing {
     /// Adds the steps that get something with these bounds back from the words of a row. `loaded` has those that were
     /// needed so far.
     pub fn input(&self, steps: &mut Steps, loaded: &mut [Option<Value>], input: &Expr, bounds: Bounds) -> Value {
+        if let Some(text) = text_of(input) {
+            let field = self.string(text) + (text != input) as usize;
+            let value = steps.add(|out| Step::Field { out, field });
+            let Some(pieces) = self.pieces(text).filter(|_| bounds.nullable) else { return value };
+            let count = self.present(steps, loaded, pieces);
+            return steps.add_bounded(bounds, |out| Step::NullIfNone { out, value, count });
+        }
         let pieces = self.pieces(input).expect("everything that the result needs is packed");
         let mut unpack = |packed: Packed, bounds| {
             let mut load = |word: usize| *loaded[word].get_or_insert_with(|| steps.add(|out| Step::Field { out, field: word }));
@@ -132,10 +216,57 @@ impl Packing {
         }
     }
 
+    /// Whether a string isn't null, given the pieces of its first bytes, or the bit that it has instead.
+    fn present(&self, steps: &mut Steps, loaded: &mut [Option<Value>], pieces: &Pieces) -> Value {
+        let [piece] = pieces[..] else { unreachable!("there's room for null") };
+        let word = piece.start / 64;
+        let word = *loaded[word].get_or_insert_with(|| steps.add(|out| Step::Field { out, field: word }));
+        let packed = Packed { start: piece.start % 64, ..piece };
+        if let Code::Null { .. } = piece.code {
+            return steps.add_bounded(Type::Boolean.limits(), |out| Step::Unpack { out, words: vec![word], packed });
+        }
+        let value = steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::Unpack { out, words: vec![word], packed });
+        steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value })
+    }
+
     pub fn layout(&self) -> Layout {
         let fields = (0..self.words).map(|word| Field { offset: word * 8, ty: FieldType::Int64, merge: Merge::Same }).collect();
         Layout { fields, keys: 0, texts: vec![], marker: 0, size: self.words * 8 }
     }
+}
+
+impl Key {
+    /// How many words there are up to the end of this key.
+    fn words(&self) -> usize {
+        self.pieces.last().map_or(0, |piece| (piece.start + piece.bits).div_ceil(64))
+    }
+}
+
+/// The text that this is one of the two numbers of.
+fn text_of(input: &Expr) -> Option<&Expr> {
+    match &input.kind {
+        ExprKind::Rest(text) => Some(text),
+        _ => (input.ty == Type::Text).then_some(input),
+    }
+}
+
+/// Adds the steps for both numbers of a string. Null is an empty one, because whatever is in its place can have an address.
+fn string(steps: &mut Steps, text: &Expr, column: &mut ColumnStep) -> [Value; 2] {
+    [text.clone(), text.clone().rest()].map(|number| {
+        let value = steps.expression(&number, column);
+        if steps.bounds(value).nullable { steps.add(|out| Step::OrZero { out, value }) } else { value }
+    })
+}
+
+/// The number for the first bytes of a key with text. They fill the rest of the word, together with null if there is
+/// one.
+fn first_bytes(text: &Expr, end: &mut usize, bounds: &dyn Fn(usize) -> Bounds) -> Expr {
+    if end.next_multiple_of(64) - *end < FEWEST_BITS {
+        *end = end.next_multiple_of(64);
+    }
+    let room = 64 - *end % 64;
+    let bits = if text.bounds(bounds).nullable { room - 1 } else { room };
+    Expr::of_text(TextFunction::Prefix(bits as u32), text.clone())
 }
 
 fn pieces(bounds: Bounds, descending: bool, nulls_first: bool, end: &mut usize) -> Pieces {

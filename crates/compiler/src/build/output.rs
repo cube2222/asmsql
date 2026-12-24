@@ -14,12 +14,18 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
     if let Some(best) = best {
         let mut steps = Steps::default();
         best.keep_best_early(&mut steps, &mut |steps, input| table.passing_input(steps, input));
-        table.add_filter(steps);
+        table.add_filter(steps, Input::Batch);
+        if best.has_texts() {
+            // Looks at the whole key before the other columns are read, because the first bytes are often the same.
+            let mut steps = Steps::default();
+            best.keep_best(&mut steps, &mut |steps, input| table.passing_input(steps, input));
+            table.add_filter(steps, Input::Buffer { filtered: false });
+        }
     }
 
     let mut output = None;
     let rows = table.over_table(&Layout::default(), |table| {
-        let (mut loops, is_checked) = (vec![], best.is_some_and(|best| best.is_checked_early()));
+        let (mut loops, is_checked) = (vec![], best.is_some_and(|best| best.is_checked_early() || best.has_texts() && table.after_filters));
         let filtered = !table.after_filters && (table.is_filtered() || best.is_some());
         if filtered {
             let mut steps = Steps::default();
@@ -79,7 +85,7 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_chec
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let Packing { words, key_bits, keeps_best, .. } = *packing;
-        order = Some(Order { words, key_bits, keeps_best, first: packing.first_key(bounds), output });
+        order = Some(Order { words, key_bits, texts: packing.texts(), strings: packing.strings(), keeps_best, first: packing.first_key(bounds), output });
     } else {
         (columns, width) = row(steps, ending, column, bounds);
         order = None;

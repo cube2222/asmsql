@@ -1,32 +1,34 @@
 //! Sorts the rows of a part, which fit in the cache, by the first digits of their keys that differ.
 
-use super::{NO_SORT_STATE, SortOptions, Task, overlap, parts::split, run, tasks};
+use super::{Known, NO_SORT_STATE, SortOptions, Task, overlap, parts::split, run, tasks};
 use crate::{Result, kernels::sorter, limit::QueryMemory, rows::Chunk, schedule::Cancel};
 use compiler::{MOST_WORDS_TO_MOVE, Order, SortFn, SortState, Sorter};
 use std::{ops::Range, ptr::null_mut};
 
 /// What a thread needs for sorting parts.
 pub struct Sorting<'a> {
-    order: &'a Order,
+    pub order: &'a Order,
+    /// How many of the first bits of a row or pair are compared.
+    pub key_bits: usize,
     options: &'a SortOptions,
     memory: &'a QueryMemory,
     /// Whether it sorts pairs of a word and a pointer, because rows are too large to be moved.
     pairs: bool,
     /// The size of what is moved: a row, or a pair.
     words: usize,
-    kernels: Kernels,
+    pub kernels: Kernels,
     counts: Vec<u32>,
     ends: Vec<*mut u64>,
     /// As large as the largest part so far.
     scratch: Option<Chunk<'a>>,
 }
 
-struct Kernels {
+pub struct Kernels {
     inspect: SortFn,
     count: SortFn,
     scatter: SortFn,
     insert: SortFn,
-    count_same: SortFn,
+    pub count_same: SortFn,
 }
 
 // The pointers are only used during a call of a kernel.
@@ -68,20 +70,20 @@ impl<'a> Sorting<'a> {
         };
         let digits = 1 << options.digit_bits;
         let (counts, ends) = (vec![0; 2 * digits], vec![null_mut(); digits]);
-        Sorting { order, options, memory, pairs, words, kernels, counts, ends, scratch: None }
+        Sorting { order, key_bits: order.key_bits, options, memory, pairs, words, kernels, counts, ends, scratch: None }
     }
 
     /// Sorts the rows of a task, and passes on all that are wanted, in one or more pieces.
     pub fn run(&mut self, task: Task, wanted: &Range<usize>, done: &mut dyn FnMut(usize, Sorted) -> Result<()>) -> Result<()> {
-        let Task { start, rows, is_constant } = task;
+        let Task { start, rows, known } = task;
         let words = self.order.words;
         if !overlap(wanted, start, rows.len() / words) {
             return Ok(());
         }
-        if is_constant && !self.pairs {
+        if known == Known::Constant && !self.pairs {
             return done(start, Sorted::Rows(rows));
         }
-        if !is_constant && rows.len() > TOO_LARGE * self.options.part_size {
+        if known == Known::Nothing && rows.len() > TOO_LARGE * self.options.part_size {
             let (mut all, parts) = split(&[rows], self.order, self.options, self.memory, 1, &Cancel::new())?;
             // Unless they can't be told apart by the words that splitters look at.
             if parts.iter().all(|(size, _)| *size < rows.len()) {
@@ -100,7 +102,18 @@ impl<'a> Sorting<'a> {
             let (pairs, other) = free.split_at_mut(size / 2);
             let mut state = SortState { output: pairs.as_mut_ptr().cast(), ..NO_SORT_STATE };
             unsafe { run(Sorter::Refer { words }, rows, words, &mut state) };
-            Sorted::Pairs(if is_constant { pairs } else { self.sort(pairs, other, 0) })
+            Sorted::Pairs(match known {
+                Known::Constant | Known::Sorted => pairs,
+                Known::Reversed => {
+                    pairs.as_chunks_mut::<2>().0.reverse();
+                    pairs
+                }
+                Known::Nothing if self.order.texts.is_empty() => self.sort(pairs, other, 0),
+                Known::Nothing => {
+                    self.sort_texts(pairs, other);
+                    pairs
+                }
+            })
         } else {
             Sorted::Rows(self.sort(rows, free, 0))
         };
@@ -111,13 +124,13 @@ impl<'a> Sorting<'a> {
 
     /// Sorts rows or pairs by this word and the ones after it. All words before it are the same. The result is in
     /// one of the two slices.
-    fn sort<'r>(&mut self, rows: &'r mut [i64], other: &'r mut [i64], word: usize) -> &'r mut [i64] {
+    pub fn sort<'r>(&mut self, rows: &'r mut [i64], other: &'r mut [i64], word: usize) -> &'r mut [i64] {
         let count = rows.len() / self.words;
-        let is_last = word + 1 == self.order.key_bits.div_ceil(64);
+        let is_last = word + 1 == self.key_bits.div_ceil(64);
         // Pairs only have one word at a time, but others are compared as a whole.
         let compares_all = is_last || !self.pairs;
         // The last bits of the last word aren't part of the key.
-        let ignored = self.order.key_bits.next_multiple_of(64) - self.order.key_bits;
+        let ignored = self.key_bits.next_multiple_of(64) - self.key_bits;
         let lowest = if is_last { ignored } else { 0 };
         let ignored = if self.pairs { lowest } else { ignored };
         if count <= FEW_ROWS && compares_all {
@@ -173,7 +186,7 @@ impl<'a> Sorting<'a> {
     fn sort_same(&mut self, rows: &mut [i64], other: &mut [i64], same: Same) {
         let Same { word, base, from, ignored } = same;
         let at = if self.pairs { 0 } else { word };
-        let compares_all = !self.pairs || word + 1 == self.order.key_bits.div_ceil(64);
+        let compares_all = !self.pairs || word + 1 == self.key_bits.div_ceil(64);
         // If only a few are the same, they are moved one by one, together with their neighbors. That's where they start.
         let (mut few, mut first) = (0, 0);
         while first < rows.len() {
@@ -196,7 +209,7 @@ impl<'a> Sorting<'a> {
     }
 
     /// The slice may start at some other word of the first row.
-    fn call(&self, kernel: SortFn, rows: &[i64], state: &mut SortState) -> u64 {
+    pub fn call(&self, kernel: SortFn, rows: &[i64], state: &mut SortState) -> u64 {
         unsafe { kernel(rows.as_ptr().cast(), rows.len().div_ceil(self.words), state) }
     }
 

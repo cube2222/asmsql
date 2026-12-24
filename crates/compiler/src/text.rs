@@ -28,6 +28,9 @@ pub const SHORT_TEXT: usize = 12;
 pub const TEXT_SLACK: usize = 64;
 
 impl Text {
+    /// Stands for something that isn't known. No string is as long as that.
+    pub const UNKNOWN: Text = Text { first: u64::MAX, rest: 0 };
+
     /// It's only valid as long as the bytes are, if there are more than [`SHORT_TEXT`].
     pub fn new(bytes: &[u8]) -> Text {
         let number = |from: usize, to: usize| {
@@ -77,8 +80,8 @@ pub enum TextFunction {
     Characters,
     /// Any number, but always the same one for the same string.
     Hash,
-    /// The first 8 bytes, with zeros after the end, as a number that has the same order.
-    Prefix,
+    /// This many bits of the first 8 bytes, with zeros after the end, as a number that has the same order.
+    Prefix(u32),
 }
 
 /// Takes strings, how many there are, and where to write the results. Always returns 0. It must be possible to read
@@ -93,7 +96,7 @@ impl TextFunction {
         match self {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
-            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix => Type::Int64,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) => Type::Int64,
         }
     }
 
@@ -108,7 +111,8 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
-            TextFunction::Prefix => Bounds::ANY,
+            TextFunction::Prefix(64) => Bounds::ANY,
+            TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
         }
     }
 
@@ -124,7 +128,8 @@ impl TextFunction {
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
             TextFunction::Hash => hash::of_text(text) as i64,
-            TextFunction::Prefix => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
+            TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
+            TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
         }
     }
 
@@ -171,7 +176,7 @@ impl TextFunction {
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => unreachable!("it has a kernel of its own"),
-            TextFunction::Prefix => prefix(f, first, rest),
+            TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
         }
     }
 
@@ -185,7 +190,7 @@ impl TextFunction {
                 let (prefix, is_all) = pattern.prefix();
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
-            TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix => None,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) => None,
         }
     }
 
@@ -404,7 +409,7 @@ fn characters(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
     f.get(all)
 }
 
-fn prefix(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
+fn prefix(f: &mut Builder, first: Var<X>, rest: Var<X>, bits: u32) -> Val<X> {
     let done = f.label();
     let bytes = f.lsr_x(first, 32);
     let bytes = f.add_x_lsl(bytes, rest, 32);
@@ -416,6 +421,9 @@ fn prefix(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
     f.set(bytes, start);
     f.place(done);
     let number = f.rev_x(bytes);
+    if bits < 64 {
+        return f.lsr_x(number, 64 - bits as usize);
+    }
     let sign = f.constant::<X>(SIGN);
     f.eor_x(number, sign)
 }
@@ -430,7 +438,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Length => write!(f, "Length"),
             TextFunction::Characters => write!(f, "Characters"),
             TextFunction::Hash => write!(f, "Hash"),
-            TextFunction::Prefix => write!(f, "Prefix"),
+            TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
         }
     }
 }

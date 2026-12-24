@@ -3,10 +3,14 @@
 //! Each thread has a writer. If the result isn't sorted, the writers fill parts of it, and a `LIMIT` ends the
 //! work as soon as they have enough rows together. Otherwise, they collect rows to sort. With a `LIMIT`, a
 //! writer then only keeps the best ones, and generated code skips all that can't be among them anymore.
+//!
+//! The strings of a batch are only valid until it's done, so writers copy those of the rows that they keep. Those of groups
+//! stay for longer.
 
 use crate::{
     Error, Options, Result,
     batch::{Batch, Columns, TableKernel},
+    bound::{Bound, TextBound},
     limit::{QueryMemory, Reservation},
     result::Rows,
     schedule::{Cancel, Stop},
@@ -16,7 +20,7 @@ use crate::{
 };
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{GroupState, Order, Output, Text, Type};
+use compiler::{GroupState, Order, Output, TEXT_SLACK, Text, Type};
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
@@ -38,11 +42,23 @@ pub struct Results<'a> {
     can_stop: bool,
     /// The error of rows that weren't needed so far.
     failed: Mutex<Option<Error>>,
+    /// Whether strings stay until there's a result, so that writers don't have to copy them.
+    strings_stay: bool,
 }
 
 impl<'a> Results<'a> {
-    /// `any_rows` says whether errors only matter if there aren't enough other rows.
-    pub fn new(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, any_rows: bool) -> Self {
+    /// For rows of a table.
+    pub fn new(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
+        // Errors only matter if there aren't enough other rows.
+        Results::with(query, memory, stop, query.order.is_none(), false)
+    }
+
+    /// For groups, whose strings have to stay until there's a result.
+    pub fn of_groups(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
+        Results::with(query, memory, stop, false, true)
+    }
+
+    fn with(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, any_rows: bool, strings_stay: bool) -> Self {
         Results {
             query,
             memory,
@@ -52,6 +68,7 @@ impl<'a> Results<'a> {
             largest: AtomicU64::new(0),
             can_stop: any_rows || !query.can_fail,
             failed: Mutex::new(None),
+            strings_stay,
         }
     }
 
@@ -68,7 +85,7 @@ impl<'a> Results<'a> {
         // Whoever sees this number also sees the largest word from before.
         let rows = rows.len() / width;
         if self.made.fetch_add(rows, AcqRel) + rows >= self.needed {
-            self.stop.tighten(self.largest.load(Relaxed));
+            self.stop.tighten(Bound { word: self.largest.load(Relaxed), text: None });
         }
     }
 
@@ -77,6 +94,9 @@ impl<'a> Results<'a> {
         self.query.order.is_none() && self.query.limit.is_some()
     }
 }
+
+/// Kernels can read this many numbers after a string that's part of a row.
+const CHUNK_SLACK: usize = TEXT_SLACK / 8;
 
 /// Rows, or parts of them, in 64-bit numbers.
 pub struct Chunk<'a> {
@@ -88,8 +108,13 @@ pub struct Chunk<'a> {
 
 impl<'a> Chunk<'a> {
     pub fn new(numbers: usize, memory: &'a QueryMemory) -> Result<Self> {
-        let reservation = memory.reserve(numbers * 8)?;
-        Ok(Chunk { numbers: Vec::with_capacity(numbers), starts: vec![0], _reservation: reservation })
+        let reservation = memory.reserve((numbers + CHUNK_SLACK) * 8)?;
+        Ok(Chunk { numbers: Vec::with_capacity(numbers + CHUNK_SLACK), starts: vec![0], _reservation: reservation })
+    }
+
+    /// How many numbers there's room for.
+    fn room(&self) -> usize {
+        self.numbers.capacity() - self.numbers.len() - CHUNK_SLACK
     }
 
     /// Splits the rows into pieces of at most this many numbers, which has to be a multiple of their size. All rows
@@ -120,9 +145,9 @@ pub struct Writer<'a> {
     chunks: Vec<Chunk<'a>>,
     /// How many numbers were added since the last piece started.
     in_piece: usize,
-    /// The largest row that's still good enough.
+    /// See [`GroupState::bound`].
     bound: Vec<u64>,
-    /// The strings in the rows, and where they are in a row.
+    /// The strings of the rows and of the bound, and where they start in a row.
     texts: Texts<'a>,
     texts_at: Vec<usize>,
 }
@@ -130,14 +155,16 @@ pub struct Writer<'a> {
 impl<'a> Writer<'a> {
     pub fn new(shared: &'a Results<'a>) -> Self {
         let order = shared.query.order.as_ref();
+        let columns = shared.query.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value);
         Writer {
             shared,
             width: order.map_or(shared.query.width, |order| order.words),
             chunks: vec![],
             in_piece: 0,
-            bound: vec![u64::MAX; order.map_or(0, |order| order.key_bits.div_ceil(64))],
+            // For strings, that means that they aren't known.
+            bound: vec![u64::MAX; order.map_or(0, |order| order.key_bits.div_ceil(64) + 2 * order.texts.len())],
             texts: Texts::new(shared.memory),
-            texts_at: shared.query.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value).collect(),
+            texts_at: order.map_or_else(|| columns.collect(), |order| order.strings.clone()),
         }
     }
 
@@ -148,7 +175,7 @@ impl<'a> Writer<'a> {
         Ok(GroupState { output, bound: self.bound(), ..NO_STATE })
     }
 
-    /// The largest row that's still good enough. The pointer is valid until the next rows are added.
+    /// See [`GroupState::bound`]. The pointer is valid until the next rows are added.
     fn bound(&mut self) -> *const u64 {
         let best = self.shared.stop.bound();
         if self.bound.first().is_some_and(|word| best < *word) {
@@ -170,9 +197,7 @@ impl<'a> Writer<'a> {
             let before = made.fetch_add(new, Relaxed);
             let kept = new.min(needed.saturating_sub(before));
             numbers.truncate(numbers.len() - (new - kept) * self.width);
-            for row in numbers.rchunks_exact_mut(self.width).take(kept) {
-                keep_texts(row, &self.texts_at, &mut self.texts)?;
-            }
+            self.keep_texts(kept * self.width)?;
             if before + new >= *needed {
                 self.enough();
             }
@@ -181,14 +206,24 @@ impl<'a> Writer<'a> {
                 self.shared.first_bound(&numbers[numbers.len() - new..], self.width);
             }
             if numbers.len() / self.width >= self.shared.needed.saturating_mul(2) {
-                self.tighten(order);
+                self.tighten(order)?;
+            } else {
+                self.keep_texts(new)?;
             }
-        } else if self.shared.query.order.is_none() {
-            for row in numbers.rchunks_exact_mut(self.width).take(new / self.width) {
-                keep_texts(row, &self.texts_at, &mut self.texts)?;
-            }
+        } else {
+            self.keep_texts(new)?;
         }
         Ok(())
+    }
+
+    /// Replaces the strings of the last rows by copies that stay.
+    fn keep_texts(&mut self, numbers: usize) -> Result<()> {
+        if self.shared.strings_stay {
+            return Ok(());
+        }
+        let all = &mut self.chunks.last_mut().unwrap().numbers;
+        let start = all.len() - numbers;
+        self.texts_at.iter().try_for_each(|at| unsafe { self.texts.keep_all(&mut all[start..], self.width, *at) })
     }
 
     /// The next rows are from somewhere else.
@@ -219,8 +254,7 @@ impl<'a> Writer<'a> {
 
     fn make_room(&mut self, rows: usize) -> Result<()> {
         let size = rows * self.width;
-        let has_room = |chunk: &Chunk| chunk.numbers.capacity() - chunk.numbers.len() >= size;
-        if self.chunks.last().is_some_and(has_room) {
+        if self.chunks.last().is_some_and(|chunk| chunk.room() >= size) {
             return Ok(());
         }
         let last = self.chunks.last().map_or(0, |chunk| chunk.numbers.capacity());
@@ -235,28 +269,44 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Only keeps the best rows, and from now on, skips those that aren't better than the worst of them.
-    fn tighten(&mut self, order: &Order) {
+    /// Only keeps the best rows, and from now on, skips those that aren't better than the worst of them. The strings of the
+    /// last rows don't have a copy yet, so that only those that stay get one.
+    fn tighten(&mut self, order: &Order) -> Result<()> {
         let numbers = &mut self.chunks[0].numbers;
-        sort::select(numbers, order.words, self.shared.needed);
-        let mut bound = sort::key(&numbers[numbers.len() - self.width..], order.key_bits);
+        sort::select(numbers, order, self.shared.needed);
+        let count = numbers.len();
+        // Without those of the rows that were dropped. This happens after at least as many new rows, so all of the
+        // copies together take at most twice as long as the first ones.
+        let earlier = std::mem::replace(&mut self.texts, Texts::new(self.shared.memory));
+        self.keep_texts(count)?;
+        drop(earlier);
+
         // Rows with the same key aren't better.
-        if sort::decrement(&mut bound) {
-            self.shared.stop.tighten(bound[0]);
-            self.bound = bound;
+        let worst = &self.chunks[0].numbers[count - self.width..];
+        let mut bound = sort::key(worst, order.key_bits);
+        let mut text = None;
+        let has_better = if order.texts.is_empty() { sort::decrement(&mut bound) } else {
+            let strings: Vec<Text> = order.texts.iter().map(|text| Text { first: worst[text.at] as u64, rest: worst[text.at + 1] as u64 }).collect();
+            // The best string is an empty one. In a descending order, that's never at zero, unless it's null.
+            let has_better = bound.iter().any(|word| *word > 0) || strings.iter().any(|text| !text.is_empty());
+            if let Some(first) = order.first_text() {
+                let included = order.key_bits > 64;
+                text = Some(TextBound { text: unsafe { strings[0].bytes() }.into(), descending: first.descending, included });
+            }
+            bound.extend(strings.iter().flat_map(|text| [text.first, text.rest]));
+            has_better
+        };
+        if has_better {
+            self.shared.stop.tighten(Bound { word: bound[0], text });
         } else {
             self.enough();
         }
+        // If they are strings, the ones of the bound before don't exist anymore.
+        if has_better || !order.texts.is_empty() {
+            self.bound = bound;
+        }
+        Ok(())
     }
-}
-
-/// Replaces the strings of a row by copies that stay.
-fn keep_texts(row: &mut [i64], texts_at: &[usize], texts: &mut Texts) -> Result<()> {
-    for &at in texts_at {
-        let text = unsafe { texts.keep(Text { first: row[at] as u64, rest: row[at + 1] as u64 })? };
-        row[at + 1] = text.rest as i64;
-    }
-    Ok(())
 }
 
 /// The end of a scan for a query about rows.
@@ -316,14 +366,14 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
         return Err(error);
     }
     let Output { order, columns, width, offset, .. } = shared.query;
-    let (chunks, texts): (Vec<Vec<Chunk>>, Vec<Vec<Vec<u8>>>) = writers.into_iter().map(|writer| (writer.chunks, writer.texts.into_chunks())).unzip();
+    let (chunks, texts): (Vec<Vec<Chunk>>, Vec<Texts>) = writers.into_iter().map(|writer| (writer.chunks, writer.texts)).unzip();
     let chunks: Vec<Chunk> = chunks.into_iter().flatten().collect();
     let parts = match order {
         Some(order) => sort::sort(shared, order, &options.sort, chunks, options.threads, cancel)?,
         None => skip(chunks.into_iter().map(|chunk| chunk.numbers).collect(), offset.saturating_mul(*width)),
     };
     // They must not move, because the rows have their addresses.
-    Ok(Rows::new(columns.clone(), *width, parts, texts.into_iter().flatten().collect()))
+    Ok(Rows::new(columns.clone(), *width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect()))
 }
 
 /// Removes this many numbers.
@@ -368,7 +418,7 @@ mod tests {
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
         let stop = Stop::new(&cancel);
-        let shared = Results::new(&select.output, &memory, &stop, true);
+        let shared = Results::new(&select.output, &memory, &stop);
         let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(&pipelines, [&select.rows], Filtering::Adaptive));
         let mut worker = Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.columns));
         for value in batches {

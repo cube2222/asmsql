@@ -151,12 +151,21 @@ pub struct Output {
 /// columns that the result needs. So comparing two rows doesn't depend on the types of the keys, their
 /// directions, or where nulls go. Every column only gets as many bits as its smallest and largest value
 /// need, and a key that's also part of the result isn't stored twice.
+///
+/// Text doesn't fit into such a number. If it's a key, only its first bytes are part of it, and its strings have to be
+/// compared where these are the same.
 #[derive(Debug)]
 pub struct Order {
     /// The size of a row, in 64-bit integers. The first one has the highest bits.
     pub words: usize,
-    /// How many of the first bits belong to the keys. The order of rows where these are the same doesn't matter.
+    /// How many of the first bits belong to the keys. The order of rows where these are the same doesn't matter, unless
+    /// there's text.
     pub key_bits: usize,
+    /// The keys that are text, in order.
+    pub texts: Vec<KeyText>,
+    /// Where all strings of a row are, including those that aren't keys. Each one takes two words, see
+    /// [`Text`](crate::Text), and starts at this one. In place of a null, there's an empty string.
+    pub strings: Vec<usize>,
     /// Whether the pipeline that makes the rows skips those that aren't within a bound. Only with a limit, and if
     /// it's small enough for a single thread to have many more rows.
     pub keeps_best: bool,
@@ -164,6 +173,24 @@ pub struct Order {
     pub first: Option<FirstKey>,
     /// From sorted rows to rows of the result.
     pub output: Pipeline,
+}
+
+impl Order {
+    /// The key with text that the first word ends with, if there is one.
+    pub fn first_text(&self) -> Option<&KeyText> {
+        self.texts.first().filter(|text| text.after == 1)
+    }
+}
+
+/// A key that is text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyText {
+    /// Its strings decide about rows where this many words are the same. The last one ends with the first bytes of the
+    /// string, and other keys start after it.
+    pub after: usize,
+    /// Which word of a row its string starts at.
+    pub at: usize,
+    pub descending: bool,
 }
 
 /// The column that rows are sorted by first.
@@ -175,6 +202,16 @@ pub struct FirstKey {
     pub bounds: Bounds,
     /// The bits that it has in a row, from the first one on.
     pub pieces: Vec<Packed>,
+    /// If it's text. The bounds and the pieces are about this many of its first bits then.
+    pub text: Option<FirstText>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirstText {
+    pub bits: u32,
+    pub descending: bool,
+    /// Whether there are no other keys, so that rows with the same string are just as good.
+    pub is_only: bool,
 }
 
 impl FirstKey {
@@ -184,6 +221,19 @@ impl FirstKey {
         let values = values.map(|(min, max)| (min.max(self.bounds.min), max.min(self.bounds.max))).filter(|(min, max)| min <= max);
         let ends = values.into_iter().flat_map(|(min, max)| [Some(min), Some(max)]).chain((nullable && self.bounds.nullable).then_some(None));
         ends.map(|value| self.words_of(value)).reduce(|(least, most), (a, b)| (least.min(a), most.max(b)))
+    }
+
+    /// The same for text: the first word of the smallest and of the largest row, and the string if it's known. Takes the
+    /// smallest and largest string of some rows, as far as these are known, or `None` if there are only nulls.
+    pub fn first_texts<'t>(&self, values: Option<[Option<&'t [u8]>; 2]>, nullable: bool) -> [(u64, Option<&'t [u8]>); 2] {
+        let FirstText { bits, descending, .. } = self.text.expect("it's text");
+        let null = (nullable && self.bounds.nullable).then(|| (self.words_of(None).0, None));
+        let Some([min, max]) = values else { return [null.unwrap_or((u64::MAX, None)); 2] };
+        let start = |text: &'t [u8]| (self.words_of(Some(TextFunction::Prefix(bits).apply(text))).0, Some(text));
+        let [least, most] = if descending { [max, min] } else { [min, max] };
+        let ends = [least.map_or((0, None), start), most.map_or((u64::MAX, None), start)];
+        // Null is before all strings, or after them.
+        null.map_or(ends, |null| [if null.0 < ends[0].0 { null } else { ends[0] }, if null.0 > ends[1].0 { null } else { ends[1] }])
     }
 
     /// The same for rows with this value.
@@ -382,6 +432,14 @@ pub struct Check {
     pub when: Option<Value>,
 }
 
+/// A key with text of a row that may be good enough. See [`KeyText`].
+#[derive(Clone, Copy, Debug)]
+pub struct BestText {
+    pub after: usize,
+    pub text: [Value; 2],
+    pub descending: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Step {
     /// Reads a column at the current rows. If it's text, `rest` says which of its two numbers.
@@ -422,8 +480,8 @@ pub enum Step {
     /// One word of a row that can be sorted, with the bits that these values have there.
     Pack { out: Value, word: usize, of: Vec<(Value, Packed)> },
     /// Skips rows that are larger than the bound, given their first words. Loops over a batch only look at
-    /// one word.
-    KeepBest { words: Vec<Value> },
+    /// one word. If there are keys with text, it also skips those that are as large as the bound. See [`GroupState::bound`](crate::GroupState::bound).
+    KeepBest { words: Vec<Value>, texts: Vec<BestText> },
 
     // ---- Only in loops over a batch ----
 
@@ -442,7 +500,8 @@ pub enum Step {
     /// Finds the largest or smallest active value that isn't null. The slot has its distance from `start`,
     /// which none of the values is beyond, as an unsigned number.
     Extreme { value: Value, slot: usize, start: i64, largest: bool },
-    /// Puts the active rows into the buffer, together with their hash if they have one.
+    /// Puts the active rows into the buffer, together with their hash if they have one. Loops over single rows can do it
+    /// as well, without a hash.
     Buffer { hash: Option<Value> },
 
     // ---- Only in loops over single rows ----
@@ -604,7 +663,8 @@ impl Step {
             Step::Buffer { hash } => hash.iter().copied().collect(),
             Step::KeepPartition { hash } => vec![*hash],
             Step::Pack { of, .. } => of.iter().map(|(value, _)| *value).collect(),
-            Step::KeepBest { words } | Step::Unpack { words, .. } => words.clone(),
+            Step::Unpack { words, .. } => words.clone(),
+            Step::KeepBest { words, texts } => words.iter().copied().chain(texts.iter().flat_map(|text| text.text)).collect(),
             Step::Tag { of, .. } => of.clone(),
             Step::Untag { value, tag, .. } => vec![*value, *tag],
             Step::NullIfNone { value, count, .. } => vec![*value, *count],
@@ -719,7 +779,7 @@ impl fmt::Display for Step {
                 let parts = of.iter().map(|(value, packed)| format!("{value} at {packed}")).collect::<Vec<_>>().join(", ");
                 write!(f, "{out} = word {word} with {parts}")
             }
-            Step::KeepBest { words } => write!(f, "keep if {} is within bound", list(words)),
+            Step::KeepBest { .. } => write!(f, "keep if {} is within bound", list(&self.uses())),
             Step::Unpack { out, words, packed } => write!(f, "{out} = {packed} of {}", list(words)),
             Step::BufferedHash(out) => write!(f, "{out} = buffered hash"),
             Step::Field { out, field } => write!(f, "{out} = field {field}"),

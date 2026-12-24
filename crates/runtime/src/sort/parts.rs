@@ -1,8 +1,8 @@
 //! Moves rows to parts that can be sorted on their own. A sample of the rows gives the splitters between them.
 
-use super::{NO_SORT_STATE, SortOptions, in_parallel, run};
+use super::{NO_SORT_STATE, SortOptions, in_parallel, part::Sorting, run};
 use crate::{Result, limit::QueryMemory, rows::Chunk, schedule::Cancel};
-use compiler::{Order, SortState, Sorter, logarithm};
+use compiler::{Order, SortState, Sorter, SplitTree, logarithm};
 use std::{ops::Range, ptr::null_mut, sync::Mutex};
 
 /// Moves all rows into one chunk, in parts that can be sorted on their own. Also returns the size of each, and
@@ -22,7 +22,8 @@ pub fn split<'a>(
         pieces.iter().for_each(|piece| all.numbers.extend(*piece));
         return Ok((all, vec![(numbers, false)]));
     }
-    let splitters = Splitters::new(pieces, order, numbers.div_ceil(options.part_size));
+    let count = numbers.div_ceil(options.part_size);
+    let splitters = if order.texts.is_empty() { Splitters::new(pieces, order, count) } else { Splitters::with_texts(pieces, order, options, memory, count) };
     let assigned: Vec<Mutex<Option<Assigned>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
     in_parallel(threads, pieces.iter().zip(&assigned), cancel, || Ok(()), |(), (piece, assigned)| {
         *assigned.lock().unwrap() = Some(Assigned::new(piece, words, &splitters));
@@ -37,7 +38,7 @@ pub fn split<'a>(
         Ok(())
     })?;
     unsafe { all.numbers.set_len(numbers) };
-    let parts = ranges.into_iter().enumerate().map(|(part, range)| (range.len(), splitters.is_constant(part, order.key_bits)));
+    let parts = ranges.into_iter().enumerate().map(|(part, range)| (range.len(), splitters.constant[part]));
     Ok((all, parts.collect()))
 }
 
@@ -54,22 +55,20 @@ impl Shared {
 
 /// Cuts the range of all rows into parts.
 struct Splitters {
-    /// The first two words of rows, or 0 in place of the second one, without any bits after the key. In order, and
-    /// one less than there are parts.
-    all: Vec<u128>,
-    /// The distance between a key and the next one.
-    unit: u128,
-    /// How many words of a row are compared with them.
-    compared: usize,
+    /// For each part, whether all of its rows have the same key.
+    constant: Vec<bool>,
     search: Search,
 }
 
 /// How to find the part of a row. See [`SortState`] for what this needs.
 enum Search {
-    /// Works for all splitters. The number of parts is 2 to the power of `levels`.
-    Tree { levels: usize, tree: Vec<u64> },
+    /// Works for all splitters. The number of parts is 2 to the power of `levels`. `compared` is how many words of a row are
+    /// compared with them.
+    Tree { compared: usize, levels: usize, tree: Vec<u64> },
     /// Looks at the first bits of a row, which is faster if no range of rows has more than a few splitters.
     Direct { splitters: usize, logarithmic: bool, before: Vec<u64>, ranges: Vec<u16>, base: u64, shift: usize },
+    /// Also compares strings.
+    Texts(SplitTree),
 }
 
 /// With more parts, there are too many places to write to at once.
@@ -85,11 +84,13 @@ impl Splitters {
     fn new(pieces: &[&[i64]], order: &Order, parts: usize) -> Self {
         let words = order.words;
         let levels = (parts.next_power_of_two().ilog2() as usize).clamp(1, MOST_LEVELS);
-        let mut samples = sample(pieces, words, SAMPLES << levels);
+        let first_words = |row: &[i64]| (row[0] as u64 as u128) << 64 | row.get(1).map_or(0, |word| *word as u64 as u128);
+        let mut samples: Vec<u128> = sample(pieces, words, SAMPLES << levels).into_iter().map(first_words).collect();
         samples.sort_unstable();
         // The order of rows with the same key doesn't matter. So if there are many of them, they get a part of
         // their own, which doesn't have to be sorted.
         let unit = 1 << 128usize.saturating_sub(order.key_bits);
+        // The first two words of rows, or 0 in place of the second one, without any bits after the key.
         let mut all: Vec<u128> = vec![];
         for part in 1..1 << levels {
             let key = samples[part * SAMPLES] & !(unit - 1);
@@ -107,19 +108,26 @@ impl Splitters {
             all.resize((1 << levels) - 1, *all.last().expect("the first splitter is larger than 0"));
             let mut tree = vec![0; compared << levels];
             plant(&all, 1, compared, &mut tree);
-            Search::Tree { levels, tree }
+            Search::Tree { compared, levels, tree }
         });
-        Splitters { all, unit, compared, search }
+        let is_constant = |part: usize| {
+            let first = if part == 0 { 0 } else { all[part - 1] };
+            order.key_bits <= compared * 64 && all.get(part).is_some_and(|end| end - first == unit)
+        };
+        Splitters { constant: (0..=all.len()).map(is_constant).collect(), search }
+    }
+
+    /// The same if some keys are strings. They have to exist for as long as the splitters are used.
+    fn with_texts(pieces: &[&[i64]], order: &Order, options: &SortOptions, memory: &QueryMemory, parts: usize) -> Self {
+        let parts = parts.next_power_of_two().clamp(2, 1 << MOST_LEVELS);
+        let samples = Sorting::new(order, options, memory).sorted(&sample(pieces, order.words, SAMPLES * parts));
+        let splitters: Vec<&[i64]> = samples.into_iter().skip(SAMPLES).step_by(SAMPLES).collect();
+        let tree = unsafe { SplitTree::new(order, &splitters) };
+        Splitters { constant: tree.constant.clone(), search: Search::Texts(tree) }
     }
 
     fn parts(&self) -> usize {
-        self.all.len() + 1
-    }
-
-    /// Whether all rows of a part have the same key.
-    fn is_constant(&self, part: usize, key_bits: usize) -> bool {
-        let first = if part == 0 { 0 } else { self.all[part - 1] };
-        key_bits <= self.compared * 64 && self.all.get(part).is_some_and(|end| end - first == self.unit)
+        self.constant.len()
     }
 }
 
@@ -146,8 +154,8 @@ impl Search {
     }
 }
 
-/// The first words of random rows.
-fn sample(pieces: &[&[i64]], words: usize, count: usize) -> Vec<u128> {
+/// Random rows.
+fn sample<'r>(pieces: &[&'r [i64]], words: usize, count: usize) -> Vec<&'r [i64]> {
     let rows: usize = pieces.iter().map(|piece| piece.len() / words).sum();
     let mut samples = Vec::with_capacity(count);
     let (mut piece, mut start) = (0, 0);
@@ -161,8 +169,7 @@ fn sample(pieces: &[&[i64]], words: usize, count: usize) -> Vec<u128> {
             start += pieces[piece].len() / words;
             piece += 1;
         }
-        let row = &pieces[piece][(row - start) * words..][..words];
-        samples.push((row[0] as u64 as u128) << 64 | row.get(1).map_or(0, |word| *word as u64 as u128));
+        samples.push(&pieces[piece][(row - start) * words..][..words]);
     }
     samples
 }
@@ -192,14 +199,15 @@ impl Assigned {
         let (parts, counts) = (assigned.parts.as_mut_ptr(), assigned.counts.as_mut_ptr());
         let state = SortState { parts, counts, ..NO_SORT_STATE };
         let (kernel, mut state) = match splitters.search {
-            Search::Tree { levels, ref tree } => {
-                (Sorter::Assign { words, compared: splitters.compared, levels }, SortState { splitters: tree.as_ptr(), ..state })
+            Search::Tree { compared, levels, ref tree } => {
+                (Sorter::Assign { words, compared, levels }, SortState { splitters: tree.as_ptr(), ..state })
             }
             Search::Direct { splitters, logarithmic, ref before, ref ranges, base, shift } => {
                 let (last, shifts) = (ranges.len() as u64 - 1, [shift as u64, 0]);
                 let state = SortState { splitters: before.as_ptr(), ranges: ranges.as_ptr(), base, shifts, mask: last, ..state };
                 (Sorter::AssignDirectly { words, splitters, logarithmic }, state)
             }
+            Search::Texts(ref tree) => (Sorter::AssignTexts { words }, SortState { root: tree.root(), ..state }),
         };
         unsafe {
             run(kernel, rows, words, &mut state);

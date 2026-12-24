@@ -184,6 +184,51 @@ fn many_rows() {
     compare(20_000, 600);
 }
 
+/// Sorts by strings, and rows with strings by something else.
+fn compare_rows(rows: usize, count: usize) {
+    let random = &mut Random(rows as u64);
+    let columns = text_columns(rows, random);
+    let queries = row_queries(&columns, "t", count, rows as u64);
+    let directory = Directory::new(&format!("text-rows-test-{rows}"));
+    let mut setup = create_table(&columns, &directory.0);
+    let files = [("v1", 2048), ("v2", 2048), ("v2", 122_880)].map(|(version, size)| {
+        let path = directory.0.join(format!("{version}_{size}.parquet"));
+        setup += &format!("COPY t TO '{}' (FORMAT parquet, PARQUET_VERSION {version}, ROW_GROUP_SIZE {size});\n", path.display());
+        path
+    });
+    let expected = expected_in_order(&setup, &queries);
+    std::thread::scope(|scope| {
+        for file in [None].into_iter().chain(files.iter().map(Some)) {
+            let (columns, queries, expected) = (&columns, &queries, &expected);
+            scope.spawn(move || {
+                let mut engines = sorting_engines();
+                for (_, engine) in &mut engines {
+                    match file {
+                        None => engine.add("t", table(columns)),
+                        Some(file) => engine.add("t", engine.open(&[file]).unwrap()),
+                    }
+                }
+                for (query, expected) in queries.iter().zip(expected) {
+                    for (name, engine) in &engines {
+                        check_rows(&format!("{name}, {file:?}, {rows} rows"), query, engine.query(&query.sql), expected);
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn few_sorted_rows() {
+    [0, 1, 9, 100].into_iter().for_each(|rows| compare_rows(rows, 300));
+}
+
+#[test]
+fn many_sorted_rows() {
+    compare_rows(2049, 200);
+    compare_rows(20_003, 120);
+}
+
 /// `LIKE` where DuckDB is different, or where both others were a reason to choose something.
 #[test]
 fn unusual_patterns() {

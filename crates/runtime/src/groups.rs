@@ -473,6 +473,8 @@ struct Merger<'a> {
     /// For splitting a part. Kept for the next one, because new memory is expensive.
     split: Partitions<'a>,
     writer: Writer<'a>,
+    /// How many groups there were so far.
+    all: usize,
 }
 
 impl<'a> Merger<'a> {
@@ -557,6 +559,7 @@ impl<'a> Merger<'a> {
     /// Turns the merged groups of a part into rows of the result.
     fn finish(&mut self, part: Part) -> Result<()> {
         self.groups = self.table.used << part.bits;
+        self.all += self.table.used;
         for start in (0..self.table.slots).step_by(BATCH) {
             self.output(start, BATCH.min(self.table.slots - start))?;
         }
@@ -605,9 +608,11 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
     drop(sender);
 
     let stop = Stop::new(cancel);
-    let results = Results::new(&shared.query.output, shared.memory, &stop, false);
-    let start = || Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), writer: Writer::new(&results) });
+    let results = Results::of_groups(&shared.query.output, shared.memory, &stop);
+    let start = || Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), writer: Writer::new(&results), all: 0 });
     let threads = shared.options.threads.min(1 << bits);
     let mergers = run_workers(threads, ready, &stop, start, |merger, (part, chunks)| merger.run(part, chunks, &tables))?;
-    collect(&results, mergers.into_iter().map(|merger| merger.writer).collect(), shared.options, cancel)
+    let all: usize = mergers.iter().map(|merger| merger.all).sum();
+    let rows = collect(&results, mergers.into_iter().map(|merger| merger.writer).collect(), shared.options, cancel)?;
+    rows.keep_texts(all, texts.into_iter().flat_map(GroupTexts::into_chunks).collect(), shared.memory)
 }

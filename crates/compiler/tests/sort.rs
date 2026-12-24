@@ -2,8 +2,11 @@
 //! checks what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{SortFn, SortState, Sorter, logarithm};
-use std::{ops::Range, ptr::null_mut};
+use compiler::{Input, KeyText, Layout, Loop, Order, Pipeline, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
+use std::{
+    ops::Range,
+    ptr::{null, null_mut},
+};
 
 /// SplitMix64.
 struct Random(u64);
@@ -57,6 +60,12 @@ const STATE: SortState = SortState {
     shifts: [0; 2],
     mask: 0,
     moves: 0,
+    text: 0,
+    depth: 0,
+    flip: 0,
+    root: null(),
+    copies: null_mut(),
+    copies_end: null_mut(),
 };
 
 fn range<T>(slice: &[T]) -> Range<usize> {
@@ -207,6 +216,9 @@ fn digits() {
             let same = run(Sorter::CountSame { words }, &rows, words, &mut state, &[], random);
             let bits = |row: &[u64]| row[0].wrapping_sub(base) >> shifts[0];
             assert_eq!(same as usize, rows.chunks_exact(words).take_while(|row| bits(row) == bits(&rows)).count(), "seed {seed}");
+            let all: Vec<u64> = rows.chunks_exact(words).map(bits).collect();
+            let different = run(Sorter::CountDifferent { words }, &rows, words, &mut state, &[], random);
+            assert_eq!(different as usize, all.windows(2).position(|pair| pair[0] == pair[1]).unwrap_or(all.len()), "seed {seed}");
         }
 
         let mut output = vec![0; rows.len()];
@@ -252,4 +264,198 @@ fn inserting() {
         }
     }
     assert!(failed > 500);
+}
+
+/// Rows with strings.
+struct Texts {
+    /// Every string is readable after its end.
+    memory: Vec<Vec<u8>>,
+    /// With room to read after them.
+    rows: Vec<i64>,
+    count: usize,
+    words: usize,
+}
+
+impl Texts {
+    /// Strings start at the given words, and the others have few different values.
+    fn new(words: usize, at: &[usize], random: &mut Random) -> Texts {
+        let mut memory: Vec<Vec<u8>> = [&b""[..], b"\0", b"abcdefg", b"abcdefgh", b"abcdefg\0", &[0xff; 30]].map(|text| text.to_vec()).to_vec();
+        let start = b"what all of them have in common, but some are shorter than that";
+        for _ in 0..20 {
+            let mut text = memory[random.below(memory.len())].clone();
+            if random.below(2) == 0 {
+                text = start[..random.below(start.len())].to_vec();
+            }
+            text.extend((0..random.below(20)).map(|_| [b'a', b'b', 0, 0xff][random.below(4)]));
+            memory.push(text);
+        }
+        let lens: Vec<usize> = memory.iter().map(|text| text.len()).collect();
+        memory.iter_mut().for_each(|text| text.extend([(); TEXT_SLACK].map(|()| random.next() as u8)));
+        let few = [3, memory.len()][random.below(2)];
+        let count = random.below(80);
+        let mut rows: Vec<i64> = (0..count * words).map(|_| random.below(3) as i64 - 1).collect();
+        for row in rows.chunks_exact_mut(words) {
+            for at in at {
+                let number = random.below(few);
+                let text = Text::new(&memory[number][..lens[number]]);
+                (row[*at], row[at + 1]) = (text.first as i64, text.rest as i64);
+            }
+        }
+        rows.extend([0x55; TEXT_SLACK / 8]);
+        Texts { memory, rows, count, words }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &[i64]> {
+        self.rows.chunks_exact(self.words).take(self.count)
+    }
+
+    fn numbers(&self) -> &[u64] {
+        unsafe { std::slice::from_raw_parts(self.rows.as_ptr().cast(), self.count * self.words) }
+    }
+
+    fn ranges(&self) -> Vec<Range<usize>> {
+        self.memory.iter().map(|text| range(text)).chain([range(&self.rows)]).collect()
+    }
+}
+
+fn text(row: &[i64], at: usize) -> Vec<u8> {
+    let text = Text { first: row[at] as u64, rest: row[at + 1] as u64 };
+    unsafe { text.bytes() }.to_vec()
+}
+
+#[test]
+fn words_of_strings() {
+    let random = &mut Random(1);
+    let texts = Texts::new(2, &[0], random);
+    for a in texts.rows().map(|row| text(row, 0)) {
+        for b in texts.rows().map(|row| text(row, 0)) {
+            let same = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+            for from in 0..=same {
+                let words = [&a, &b].map(|text| string_word(text, from));
+                assert!(words[0] == words[1] && (words[0] & 0xff == 8 || a == b) || words[0].cmp(&words[1]) == a.cmp(&b), "{a:?} and {b:?} from {from}");
+            }
+        }
+    }
+}
+
+#[test]
+fn strings() {
+    for seed in 0..3000 {
+        let random = &mut Random(seed);
+        let (words, at) = (3 + random.below(3), 1);
+        let texts = Texts::new(words, &[at], random);
+        let texts_of = |pairs: &[u64]| pairs.chunks_exact(2).map(|pair| text(unsafe { std::slice::from_raw_parts(pair[1] as *const i64, words) }, at)).collect::<Vec<_>>();
+        // All of them have the same start.
+        let mut rows: Vec<&[i64]> = texts.rows().collect();
+        rows.sort_by_key(|row| text(row, at));
+        let depth = [0, 0, 5, 12, 20][random.below(5)];
+        let start = |row: &[i64]| text(row, at).get(..depth).map(|start| start.to_vec());
+        let Some(group) = rows.chunk_by(|a, b| start(a) == start(b)).filter(|rows| start(rows[0]).is_some()).max_by_key(|rows| rows.len()) else { continue };
+        let mut pairs: Vec<u64> = group.iter().flat_map(|row| [7, row.as_ptr() as u64]).collect();
+        for i in (1..group.len()).rev() {
+            let j = random.below(i + 1);
+            (0..2).for_each(|word| pairs.swap(2 * i + word, 2 * j + word));
+        }
+        let before = texts_of(&pairs);
+        let descending = random.below(2) == 0;
+        let flip = if descending { u64::MAX } else { 0 };
+        let mut state = SortState { text: at as u64 * 8, depth: depth as u64, flip, output: pairs.as_mut_ptr(), ..STATE };
+
+        let same = run(Sorter::LoadTexts, &pairs, 2, &mut state, &texts.ranges(), random) as usize;
+        let (least, most) = (before.iter().min().unwrap(), before.iter().max().unwrap());
+        assert_eq!(same, least.iter().zip(most).take_while(|(a, b)| a == b).count(), "seed {seed}");
+        assert_eq!(texts_of(&pairs), before);
+        assert!(pairs.iter().step_by(2).zip(&before).all(|(word, text)| *word == string_word(text, same) ^ flip), "seed {seed}");
+
+        run(Sorter::InsertTexts { descending }, &pairs, 2, &mut state, &texts.ranges(), random);
+        let mut sorted = before;
+        sorted.sort();
+        if descending {
+            sorted.reverse();
+        }
+        assert_eq!(texts_of(&pairs), sorted, "seed {seed}");
+    }
+}
+
+#[test]
+fn copying() {
+    for seed in 0..1000 {
+        let random = &mut Random(seed);
+        let (words, at) = (2 + random.below(3), 0);
+        let mut texts = Texts::new(words, &[at], random);
+        let before: Vec<Vec<u8>> = texts.rows().map(|row| text(row, at)).collect();
+        let mut copies = vec![0u8; random.below(1500) + TEXT_SLACK];
+        let end = copies.len() - TEXT_SLACK;
+        let mut state = SortState { copies: copies.as_mut_ptr(), copies_end: copies[end..].as_mut_ptr(), ..STATE };
+        let ranges = [texts.ranges(), vec![range(&copies)]].concat();
+        let done = run(Sorter::CopyTexts { words }, texts.numbers(), words, &mut state, &ranges, random) as usize;
+        let size = |text: &Vec<u8>| if text.len() > 12 { text.len() } else { 0 };
+        let mut used = 0;
+        let fitting = before.iter().take_while(|text| { used += size(text); used <= end }).count();
+        assert_eq!(done, fitting, "seed {seed}");
+        assert_eq!(state.copies as usize - copies.as_ptr() as usize, before[..done].iter().map(size).sum::<usize>());
+        // The old ones aren't needed anymore.
+        let is_copied = |row: &[i64]| row[at] as u32 <= 12 || range(&copies).contains(&(row[at + 1] as usize));
+        assert!(texts.rows().take(done).all(is_copied));
+        texts.memory.iter_mut().for_each(|text| text.fill(0));
+        assert!(texts.rows().map(|row| text(row, at)).take(done).eq(before.into_iter().take(done)), "seed {seed}");
+    }
+}
+
+/// An order with keys that are text, whose numbers in a row aren't about their first bytes.
+fn order(random: &mut Random) -> (Order, Vec<usize>) {
+    let keys = 1 + random.below(2);
+    let first = 1 + random.below(2);
+    let after: Vec<usize> = (0..keys).map(|key| first + key).collect();
+    let last = first + keys - 1;
+    // Often, there's a number after the last string.
+    let key_bits = last * 64 + [0, 0, 7, 64][random.below(4)];
+    let words = key_bits.div_ceil(64) + random.below(2);
+    let texts: Vec<KeyText> = after.into_iter().enumerate().map(|(key, after)| KeyText { after, at: words + 2 * key, descending: random.below(2) == 0 }).collect();
+    let strings = texts.iter().map(|text| text.at).collect();
+    let output = Pipeline { columns: vec![], layout: Layout::default(), loops: vec![Loop { input: Input::RowPointers, steps: vec![], bounds: vec![] }] };
+    let order = Order { words: words + 2 * keys, key_bits, texts, strings, keeps_best: false, first: None, output };
+    let strings = order.strings.clone();
+    (order, strings)
+}
+
+#[test]
+fn parts_with_strings() {
+    let mut nodes = 0;
+    for seed in 0..3000 {
+        let random = &mut Random(seed);
+        let (order, at) = order(random);
+        let texts = Texts::new(order.words, &at, random);
+        let rows: Vec<&[i64]> = texts.rows().collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let compare = |a: &[i64], b: &[i64]| unsafe { order.compare(a, b) };
+        let mut splitters: Vec<&[i64]> = (0..1 + random.below(20)).map(|_| rows[random.below(rows.len())]).collect();
+        splitters.sort_by(|a, b| compare(a, b));
+        let tree = unsafe { SplitTree::new(&order, &splitters) };
+        let parts = tree.constant.len();
+        nodes += tree.memory().len();
+        let (mut found, mut counts) = (vec![0u16; rows.len()], vec![0u32; 2 * parts]);
+        let mut state = SortState { root: tree.root(), parts: found.as_mut_ptr(), counts: counts.as_mut_ptr(), ..STATE };
+        let memory = [texts.ranges(), tree.memory(), vec![range(&found), range(&counts)]].concat();
+        run(Sorter::AssignTexts { words: order.words }, texts.numbers(), order.words, &mut state, &memory, random);
+        let part_of = |row: &[i64]| {
+            let mut part = 0;
+            for same in splitters.chunk_by(|a, b| compare(a, b).is_eq()) {
+                let order = compare(row, same[0]);
+                part += order.is_ge() as usize;
+                part += (order.is_gt() && same.len() > 1) as usize;
+            }
+            part
+        };
+        let expected: Vec<usize> = rows.iter().map(|row| part_of(row)).collect();
+        assert!(found.iter().map(|part| *part as usize - parts).eq(expected.iter().copied()), "seed {seed}");
+        for part in 0..parts {
+            let rows: Vec<&[i64]> = rows.iter().zip(&expected).filter(|(_, p)| **p == part).map(|(row, _)| *row).collect();
+            assert_eq!(counts[parts + part] as usize, rows.len());
+            assert!(!tree.constant[part] || rows.windows(2).all(|pair| compare(pair[0], pair[1]).is_eq()));
+        }
+    }
+    assert!(nodes > 10_000);
 }

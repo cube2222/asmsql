@@ -481,6 +481,9 @@ instructions! { cpu;
     /// Loads 32 bits without extending the sign, from an index that counts bytes.
     ldr_w_byte(p: P, i: Index) -> (t: X)
         "ldr w{t}, [x{p}, x{i}]" [0xb8606800 | i << 16 | p << 5 | t] { cpu.load::<u32>(p + i) as u64 }
+    /// The same with 64 bits.
+    ldr_x_byte(p: P, i: Index) -> (t: X)
+        "ldr x{t}, [x{p}, x{i}]" [0xf8606800 | i << 16 | p << 5 | t] { cpu.load::<u64>(p + i) }
     /// Loads 32 bits and extends the sign.
     ldrsw_at(p: P, i: Index) -> (t: X)
         "ldrsw x{t}, [x{p}, x{i}, lsl #2]" [0xb8a07800 | i << 16 | p << 5 | t] { cpu.load::<i32>(p + i * 4) as u64 }

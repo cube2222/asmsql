@@ -1,6 +1,7 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
 mod batch;
+mod bound;
 mod groups;
 mod kernels;
 mod limit;
@@ -213,7 +214,7 @@ impl Engine {
         match &pipelines.kind {
             Kind::Rows(select) => {
                 let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(pipelines, [&select.rows], filtering));
-                let shared = rows::Results::new(&select.output, &memory, &stop, select.output.order.is_none());
+                let shared = rows::Results::new(&select.output, &memory, &stop);
                 let workers = self.scan(table, pipelines, &stop, || Ok(rows::Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.columns))))?;
                 rows::finish(&shared, workers, &self.options, cancel)
             }
@@ -271,15 +272,15 @@ impl Engine {
             Table::Parquet(table) => {
                 let (mut morsels, pool) = (table.morsels(pipelines), self.read_buffers.clone());
                 let best = pipelines.best_first().map(|(key, needed)| table.best_first(&mut morsels, key, needed));
-                if let Some(bound) = best.filter(|_| !pipelines.is_filtered) {
+                if let Some(bound) = best.clone().filter(|_| !pipelines.is_filtered) {
                     stop.tighten(bound);
                 }
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 // The network should be busy right away.
                 let most = if table.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };
-                let start = match best {
+                let start = match &best {
                     // At least the ones that can be this good are read in any case.
-                    Some(bound) => first(morsels.partition_point(|(_, fetch)| fetch.least <= bound).max(self.options.threads)).min(most),
+                    Some(bound) => first(morsels.partition_point(|(_, fetch)| bound.admits(&fetch.least)).max(self.options.threads)).min(most),
                     // The first morsel of each thread can be enough.
                     None if pipelines.can_end_early() => first(self.options.threads).min(START_MEMORY),
                     None => most,

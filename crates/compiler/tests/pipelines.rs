@@ -3,7 +3,7 @@
 
 use backend::{Kernel, Pool};
 use compiler::*;
-use std::{collections::BTreeMap, ops::Range, ptr::null_mut, sync::LazyLock};
+use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::null_mut, sync::LazyLock};
 
 /// SplitMix64.
 struct Random(u64);
@@ -56,6 +56,10 @@ static TEXTS: LazyLock<(Vec<u8>, Vec<Text>)> = LazyLock::new(|| {
             all.push(other);
         }
     }
+    // The same first bytes, but not the same strings, and the largest ones.
+    let others = [&b"\0\0"[..], b"a\0", b"abcdefg", b"abcdefgh", b"abcdefghi", b"https://example.com/a", b"https://example.com/b", b"https://example.com/a/and/more"];
+    all.extend(others.map(<[u8]>::to_vec));
+    all.extend([5, 8, 20].map(|len| vec![0xff; len]));
     let bytes = [&all.concat()[..], &[0xcd; TEXT_SLACK]].concat();
     let mut at = 0;
     let texts = all.iter().map(|text| {
@@ -394,8 +398,6 @@ fn scan(table: &mut Expressions, schema: &Schema) -> Plan {
 /// Adds the rest of a query, which often sorts the rows.
 fn ending(input: &mut Expressions, mut plan: Plan) -> Plan {
     if input.random.chance(75) {
-        // These can't be sorted yet.
-        input.texts.clear();
         let count = 1 + input.random.below(4);
         let key = |_| SortKey { expr: input.output(), descending: input.random.chance(50), nulls_first: input.random.chance(50) };
         plan = Plan::Sort { input: Box::new(plan), keys: (0..count).map(key).collect() };
@@ -530,7 +532,7 @@ impl Batch {
 
     fn memory(&self) -> Vec<Range<usize>> {
         let columns = self.data.iter().flat_map(|d| [range(&d.values), range(&d.valid), range(&d.texts)]);
-        columns.chain([range(&self.columns)]).collect()
+        columns.chain([range(&self.columns), range(&TEXTS.0)]).collect()
     }
 }
 
@@ -848,6 +850,22 @@ fn before(number: &[u64]) -> Option<Vec<u64>> {
     Some(words.map(|(i, word)| if i < last { *word } else if i == last { word - 1 } else { u64::MAX }).collect())
 }
 
+/// Compares the keys of two rows.
+fn compare(order: &Order, a: &[i64], b: &[i64]) -> Ordering {
+    let [a_key, b_key] = [a, b].map(|row| key(row, order.key_bits));
+    let mut from = 0;
+    for &KeyText { after, at, descending } in &order.texts {
+        let [a_text, b_text] = [a, b].map(|row| text(&row[at..]));
+        let texts = unsafe { a_text.bytes().cmp(b_text.bytes()) };
+        let result = a_key[from..after].cmp(&b_key[from..after]).then(if descending { texts.reverse() } else { texts });
+        if result.is_ne() {
+            return result;
+        }
+        from = after;
+    }
+    a_key[from..].cmp(&b_key[from..])
+}
+
 /// Checks the rows that a pipeline makes, first without a bound and then with one. If they are sorted, also
 /// checks what they become in the end. Returns whether there was no error.
 fn check_rows(
@@ -865,14 +883,25 @@ fn check_rows(
 
     if order.keeps_best {
         // Only rows with a smaller key than this one are good enough.
-        let end = key(&random.pick(&rows), order.key_bits);
+        let end = random.pick(&rows);
         let mut bounded = Memory::new(&Layout::default(), words, room, random);
-        if let Some(bound) = before(&end) {
-            bounded.bound[..bound.len()].copy_from_slice(&bound);
+        let mut bound = Some(key(&end, order.key_bits)).filter(|_| !order.texts.is_empty()).or(before(&key(&end, order.key_bits)));
+        // Sometimes, the first string isn't known, and nothing after it.
+        let is_known = order.texts.is_empty() || random.chance(70);
+        for text in &order.texts {
+            let string = if is_known { [end[text.at] as u64, end[text.at + 1] as u64] } else { [Text::UNKNOWN.first, 0] };
+            bound.as_mut().unwrap().extend(string);
+        }
+        if let Some(bound) = bound {
+            bounded.bound = bound;
+            bounded.state[0].bound = bounded.bound.as_ptr();
             let best = run(&mut bounded, random).unwrap();
             assert_eq!(bounded.written(), best.concat(), "{}", context());
-            let expected = rows.iter().filter(|row| key(row, order.key_bits) < end);
-            assert!(best.iter().eq(expected), "{}", context());
+            let is_good_enough = |row: &Vec<i64>| if is_known { compare(order, row, &end).is_lt() } else {
+                let first = order.texts[0].after;
+                key(row, order.key_bits)[..first] <= key(&end, order.key_bits)[..first]
+            };
+            assert!(best.iter().eq(rows.iter().filter(|row| is_good_enough(row))), "{}", context());
         }
     }
 
@@ -881,7 +910,7 @@ fn check_rows(
     let mut memory = Memory::new(&order.output.layout, output.width, room, random);
     let mut expected = Results::default();
     let expected_status = status(order.output.interpret(Rows::Groups(&rows), &mut expected));
-    let ranges = [vec![range(&numbers), range(&pointers)], memory.ranges()].concat();
+    let ranges = [vec![range(&numbers), range(&pointers), range(&TEXTS.0)], memory.ranges()].concat();
     let status = if order.output.loops[0].input == Input::RowPointers {
         self::run(&order.output, false, &pointers, rows.len(), &mut memory.state, ranges, random)
     } else {
@@ -896,7 +925,7 @@ fn check_rows(
 
 #[test]
 fn plain_rows() {
-    let (mut tested, mut wide, mut keys, mut failed) = (0, 0, 0, 0);
+    let (mut tested, mut wide, mut keys, mut texts, mut failed) = (0, 0, 0, 0, 0);
     for seed in 0..5000 {
         let random = &mut Random(seed);
         let schema = schema(random);
@@ -933,9 +962,10 @@ fn plain_rows() {
         failed += !done as usize;
         wide += output.order.as_ref().is_some_and(|order| order.words > 2) as usize;
         keys += output.order.as_ref().is_some_and(|order| order.key_bits > 64) as usize;
+        texts += output.order.as_ref().is_some_and(|order| !order.texts.is_empty()) as usize;
     }
-    println!("{tested} queries, {wide} with large rows, {keys} with large keys, {failed} that failed");
-    assert!(tested > 3000 && wide > 300 && keys > 500 && (400..2000).contains(&failed));
+    println!("{tested} queries, {wide} with large rows, {keys} with large keys, {texts} that sort by text, {failed} that failed");
+    assert!(tested > 4900 && wide > 300 && keys > 500 && texts > 300 && (400..2000).contains(&failed));
 }
 
 const PARTITIONS: usize = 64;
@@ -973,7 +1003,7 @@ impl Memory {
             hashes: vec![0; 48],
             rows: vec![0; 48],
             output: vec![0; room * cells],
-            bound: vec![u64::MAX; cells],
+            bound: vec![u64::MAX; cells + 8],
             new_texts: vec![],
             better_texts: vec![],
             text_rooms: vec![],
@@ -1038,11 +1068,13 @@ impl Memory {
 
     /// Makes sure that the texts in the output don't need the batch anymore.
     fn find_texts(&mut self, output: &Output) {
-        let rows = self.written().len() / output.width;
-        for row in self.output.chunks_exact_mut(output.width).take(rows) {
-            for column in output.columns.iter().filter(|column| column.ty == Type::Text) {
-                let text = found(&row[column.value..]);
-                row[column.value..][..2].copy_from_slice(&text);
+        let columns = output.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value);
+        let (width, texts) = output.order.as_ref().map_or_else(|| (output.width, columns.collect()), |order| (order.words, order.strings.clone()));
+        let rows = self.written().len() / width;
+        for row in self.output.chunks_exact_mut(width).take(rows) {
+            for &at in &texts {
+                let text = found(&row[at..]);
+                row[at..at + 2].copy_from_slice(&text);
             }
         }
     }
@@ -1112,7 +1144,7 @@ fn rows(table: &BTreeMap<Vec<i64>, Vec<i64>>) -> Vec<Vec<i64>> {
 
 #[test]
 fn groups() {
-    let (mut tested, mut with_texts, mut failed, mut failed_later) = (0, 0, 0, 0);
+    let (mut tested, mut with_texts, mut by_text, mut failed, mut failed_later) = (0, 0, 0, 0, 0);
     'queries: for seed in 0..4000 {
         let mut random = Random(seed);
         let random = &mut random;
@@ -1126,6 +1158,7 @@ fn groups() {
         let Grouping { aggregate, aggregate_new, partition_rows, partition_groups, merge, rows: to_rows, output } = &**grouping;
         let layout = &merge.layout;
         with_texts += !layout.texts.is_empty() as usize;
+        by_text += output.order.as_ref().is_some_and(|order| !order.texts.is_empty()) as usize;
         let context = || format!("seed {seed}, {layout:?}\n{pipelines}");
 
         // Some batches into the table, and the same ones into partitions.
@@ -1195,8 +1228,8 @@ fn groups() {
         let groups: Vec<_> = rows(&expected_merged.table).iter().map(|group| repeated(group, layout, &[], times)).collect();
         failed_later += !check_output(to_rows, output, &groups, random, &context) as usize;
     }
-    println!("{tested} queries, {with_texts} with texts, {failed} that failed, and {failed_later} at the end");
-    assert!(tested > 3000 && with_texts > 500 && (400..2000).contains(&failed) && failed_later > 100);
+    println!("{tested} queries, {with_texts} with texts, {by_text} that sort by them, {failed} that failed, and {failed_later} at the end");
+    assert!(tested > 3000 && with_texts > 500 && by_text > 200 && (400..2000).contains(&failed) && failed_later > 100);
 }
 
 /// Values and counts only take 32 bits, and sums a single number, if the table's statistics prove that it's enough.

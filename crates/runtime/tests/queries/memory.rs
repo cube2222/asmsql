@@ -291,9 +291,9 @@ fn texts_of_groups_need_memory() {
 fn unsupported_with_texts() {
     let columns = || vec![("s", MemoryColumn::text(&[Some("a"), None])), ("k", MemoryColumn::int64(&[1, 2]))];
     for sql in [
-        "SELECT s, count(*) FROM t GROUP BY s ORDER BY count(*)",
-        "SELECT k FROM t GROUP BY k ORDER BY min(s)",
         "SELECT sum(s) FROM t",
+        "SELECT s + 1 FROM t",
+        "SELECT k FROM t ORDER BY k + s",
     ] {
         let error = query(columns(), Options::default(), sql).unwrap_err();
         assert!(matches!(error, Error::Compiler(compiler::Error::Unsupported(_))), "{sql}: {error}");

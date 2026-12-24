@@ -61,7 +61,7 @@ Why we chose what we did, where it isn't obvious:
 
 ## Floats and text
 
-**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude suggested what we do here, and Kuba agreed to it on 2026-12-24. The rows about `ILIKE` and `ESCAPE` came later that day, and Kuba left the choice for `ILIKE` to Claude. All of it is built, except sorting by text.
+**Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude suggested what we do here, and Kuba agreed to it on 2026-12-24. The rows about `ILIKE` and `ESCAPE` came later that day, and Kuba left the choice for `ILIKE` to Claude. All of it is built.
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|

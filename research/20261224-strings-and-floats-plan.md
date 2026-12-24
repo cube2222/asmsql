@@ -2,7 +2,7 @@
 
 The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it is. It builds on the [design for strings](20261223-operators-architecture.md#strings), which Kuba agreed to on 2026-12-23.
 
-**Status on 2026-12-24:** the base is built and tested, and what was open is done. Tracks 1, 2, 3 and 5 are merged. Track 4 is still being built. (Kuba agreed)
+**Status on 2026-12-24:** everything is built and merged. What's left is what comes [afterwards](#afterwards), mostly careful measurements.
 
 **Everything here is a plan.** Kuba gave the go-ahead for the base and the parallel tracks on 2026-12-24, before the details were written down. So the details are from Claude, and Kuba hasn't commented on them yet.
 
@@ -133,6 +133,36 @@ What was planned:
 
 ### 4. Sorting by strings
 
+**Done,** but careful measurements are still missing. [How it works](20261223-sorting-results.md#strings) is in the note on sorting. The agent for this track measured this on a busy Graviton5 with 4 cores, best of 9 runs in ms, over 5M rows in a file. Each query returns the key and an integer:
+
+| Key | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Random, 32 bytes | 373 | 346 | 62.2 |
+| Random, 4 to 12 bytes | 190 | 238 | 55.1 |
+| 100 different ones | 250 | 140 | 25.8 |
+| URLs with a long common start | 1,101 | 623 | 120.7 |
+| Sorted already | 96 | 250 | 26.1 |
+| Sentences, 30% nulls | 369 | 289 | 93.9 |
+| Two keys, 100 different strings and an integer | 623 | 573 | 79.2 |
+| An integer, with URLs in the result | 251 | 198 | 41.8 |
+
+Other queries, best of 5, with 10M rows from ClickBench or 6M from TPC-H:
+
+| Query | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| `URL` and `UserID`, by `URL` | 4,027 | 1,122 | 417 |
+| The 10 URLs with the most rows | 241 | 307 | 121 |
+| TPC-H's Q1 | 45 | 74 | 21.2 |
+
+- **One query may be slower than in DataFusion:** the best groups by a string took 110 ms, and 69 there. That was a single noisy run, and nobody looked into it yet.
+- **Queries without strings didn't get slower,** by 0.6% on average over 32 of them, which is less than the noise.
+- **Sharing the copies of equal strings** wasn't faster, and took 23% more CPU time for ClickBench's `Title`. But it halved the memory there, from 458 to 230 MB for 1M rows, so it's an option if memory matters.
+- **ClickBench: 31 of the 43 queries run now.** 8 need `COUNT(DISTINCT)`, and 4 the [functions](20261224-functions-plan.md) that are being built.
+
+Source: `cargo bench -p cli -- "sort, text"` for the first table, and a script that wasn't kept for the second
+
+What was planned:
+
 - **The first 8 bytes go into the row,** as the number that `Prefix` returns. Only rows where these are the same are compared further.
 - **Strings in rows that are sorted by something else.** Their copies are the difficult part, because a `LIMIT` throws most rows away again.
 - **The best row groups first,** also for text.
@@ -164,4 +194,4 @@ What floats should do in detail, and why, is in the [note on semantics](20261223
 - Add queries over strings and floats to the benchmark that aren't from ClickBench: different lengths, numbers of different values, shares of rows that pass, and nulls.
 - A full benchmark on both machines, and then the notes.
 
-**Goals:** 30 ClickBench queries run, the prototype's two string queries are within 10% of it, and everything is faster than DuckDB and DataFusion.
+**Goals:** 30 ClickBench queries run (31 do), the prototype's two string queries are within 10% of it, and everything is faster than DuckDB and DataFusion.

@@ -144,8 +144,6 @@ impl Splitters {
         let tree = unsafe { SplitTree::new(order, place, &splitters) };
         Splitters { parts: tree.parts.clone(), search: Search::Texts { first, repeats, tree } }
     }
-
-
 }
 
 impl Search {

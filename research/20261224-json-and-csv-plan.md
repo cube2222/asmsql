@@ -55,7 +55,9 @@ So a field that's only needed in the result is only converted for the rows that 
 
 - **Decided:** column names and types come from the first 1,000 rows, and the parser is generated for them. If a later value doesn't fit, a good error message or any safe result is fine. (Kuba)
 - **Types:** `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE` and `VARCHAR`, as in DuckDB. Timestamps follow once we have them.
-- **Without statistics,** sums need 128 bits, and calculations need checks. The number of rows isn't known either, so bounds have to go by the size of the file.
+- **Without statistics,** sums need 128 bits, and calculations need checks. The number of rows isn't known either, so there are two numbers for it:
+  - **The most that there can be,** from the size of the file and the shortest possible line. Everything that would give wrong results if there were more rows goes by this, such as whether 32 bits are enough for a count.
+  - **An estimate,** from the size of the file and the average length of the lines in the sample. (Kuba's idea, 2026-12-24) It's for choices that only affect speed: how many pieces a `LIMIT` reads first, and whether `ORDER BY` with `LIMIT` keeps only the best rows or sorts all of them. Later also for the order of joins.
 
 ## Who builds what
 

@@ -10,7 +10,7 @@ Last updated: 2026-12-24. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT k, sum(v * a), count(*) AS n FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20 ORDER BY n DESC LIMIT 10"
 ```
 
-It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, and true or false. Strings and floats [work as well](#2-strings-and-floats), except for sorting by strings, and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, and true or false. Strings and floats [work as well](#2-strings-and-floats), and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
@@ -30,16 +30,17 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**We're in the middle of [strings and floats](#2-strings-and-floats).** Four of the five parallel tracks are merged, and sorting by strings is still being built. JSON, CSV and functions have started as well. The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
+**[Strings and floats](#2-strings-and-floats) are built,** and what's left are careful measurements. JSON, CSV and functions are being built. The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
 | | ClickBench (43) | TPC-H (22) |
 |---|---|---|
-| Today, after the third slice | 13 | 1 |
-| After strings and floats | 30 | 2 |
-| After joins | 30 | 6 |
-| After distinct counts, functions and subqueries | 43 | 22 |
+| After the third slice | 13 | 1 |
+| Today, after strings and floats | 31 | 2 |
+| After the [functions](research/20261224-functions-plan.md) that are being built | 35 | 2 |
+| After joins | 35 | 6 |
+| After distinct counts and subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
 
@@ -58,7 +59,9 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **String functions work:** `LIKE`, `ILIKE`, comparisons, `IN`, and the length. Filters on strings change their order while a query runs, and row groups are skipped by their smallest and largest string.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
-- **Running now,** with an agent each on the [remote machine](#practical-notes): sorting by strings, the base for [JSON and CSV](research/20261224-json-and-csv-plan.md), and [functions](research/20261224-functions-plan.md). Kuba agreed to start the last two before joins. The other four tracks are merged since 2026-12-24: reading strings, string functions, grouping, and floats. Careful measurements of all of them come after that.
+- **Sorting by strings works,** also for groups, and in rows that are sorted by something else. So all five tracks are merged since 2026-12-24.
+- **Still open:** careful measurements of all tracks, also on the M4, and whether older queries got slower. They need a machine where nothing else is running.
+- **Running now,** with an agent each on the [remote machine](#practical-notes): the base for [JSON and CSV](research/20261224-json-and-csv-plan.md), and [functions](research/20261224-functions-plan.md). Kuba agreed to start them before joins.
 
 #### Strings
 
@@ -91,7 +94,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### Small: rows in the order of the file
 
-**After sorting by strings is merged,** because it changes the same code. Without `ORDER BY`, rows should come in the [order of the file](clarifications.md#order-of-rows), also with a filter or a `LIMIT`. (Kuba, 2026-12-24)
+**This is next.** It waited for sorting by strings, which changed the same code. Without `ORDER BY`, rows should come in the [order of the file](clarifications.md#order-of-rows), also with a filter or a `LIMIT`. (Kuba, 2026-12-24)
 
 - **Every morsel has a number,** and the rows that a thread finds are put in this order at the end. No rows have to be sorted for that.
 - **With `LIMIT`,** rows only count once all morsels before them are done. So a query with a filter may read a bit more before it stops.
@@ -241,6 +244,7 @@ crates/compiler/            SQL → functions for the backend
   src/hash.rs                 the hash function that both of these have to match
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
   src/sort.rs                 generates the kernels for sorting
+  src/sort/                     the ones for strings: `texts.rs` for comparing and copying them, `tree.rs` for finding the part of a row
   tests/                      random pipelines, encoded data, Snappy pages, rows to sort and strings, compared with simple versions
 
 crates/runtime/             everything around generated code: files, threads, memory
@@ -258,7 +262,8 @@ crates/runtime/             everything around generated code: files, threads, me
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
-  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part
+  src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
+  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings
   src/text.rs                 copies of strings that outlive the pages they are from
   src/limit.rs                the memory limit of a query
   src/result.rs               the rows of a result, and their values with types
@@ -576,7 +581,7 @@ Beyond what's in `clarifications.md`:
 - `local/data`: integer data (20M rows) as a DuckDB database and Parquet, plus 10 ClickBench partitions (`hits_0`, `hits_10`, ... `hits_90`), about 3 GB in total, and TPC-H at scale factor 1 as Parquet (about 0.5 GB)
 - `local/data/reviews/books.json`: the first 1.05 GB of [book reviews from Amazon](research/20261223-file-formats.md#what-skipping-fields-is-worth), and `local/data/csv/lineitem.csv`, for reading JSON and CSV
 - `local/data/strings`: strings of different lengths and encodings, with the scripts that measured them
-- `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.5 GB)
+- `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.9 GB)
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
 - `local/tools/bin/octosql`: OctoSQL 0.13.0, for benchmarks on JSON and CSV. Set `OCTOSQL_NO_TELEMETRY=1`, or it sends usage data
 - DuckDB 2.0.1 comes from Homebrew

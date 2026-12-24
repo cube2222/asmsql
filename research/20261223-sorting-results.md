@@ -18,6 +18,7 @@ SELECT a, b, c                   ├─────────────┼�
 - **Every column only takes as many bits as its smallest and largest value need.** In TPC-H, order, part, supplier and line number of `lineitem` fit into one word together. As the 64-bit integers that they are in the file, they would take four.
 - **A key that's also in the result is only stored once.** Its value can be calculated back.
 - **Floats** are turned into integers with the same order. Both kinds of zero are the same, and `NaN` is larger than infinity.
+- **Strings** only have their [first bytes](#strings) in there.
 
 ### Sorting all rows
 
@@ -50,6 +51,16 @@ This only happens if `LIMIT` and `OFFSET` add up to less than half of the table.
 - **It only works if the first key is a column,** and if nothing in the query can fail, because an error has to be found even in a row that isn't needed.
 
 If no row can be better than the bound, because all rows of the result have the smallest possible key, the query stops reading.
+
+### Strings
+
+Built on 2026-12-24, and only [measured roughly](20261224-strings-and-floats-plan.md#4-sorting-by-strings) so far.
+
+- **The first bytes fill up a word of the row,** as many as fit after the keys before them. The whole string, which takes two words, is at the end of the row.
+- **Rows with the same first bytes** are sorted by the next 7 bytes, starting where not all of their strings are the same anymore. So a long common start, as in URLs, is only looked at once. Up to 12 strings are compared directly instead.
+- **The splitters between parts** are a tree. Each place in it compares a word or the next bytes of a string, and skips what all splitters below it have in common. If a sample shows that the same strings come again and again, a small table remembers which part they went to.
+- **Strings are copied after each batch,** because their page won't stay. With a `LIMIT`, rows that aren't good enough are dropped first, and once a thread throws away its worse half, their copies go as well.
+- **Threads also share the string of the best bound,** not only its first bytes. So row groups can be skipped even if all of their strings start in the same way.
 
 ### Only `LIMIT`
 
@@ -121,7 +132,7 @@ TPC-H's `lineitem` by part and order, with 6M rows and four columns, takes 13.6 
 
 **Starting with the best row groups made the difference for the first four with `LIMIT 10`.** Before, they took 4.6, 4.6, 4.8 and 15.0 ms, and DataFusion was faster. It uses the worst row so far as a filter for the scan as well ([dynamic filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/)). Even random data gains, because the smallest values of row groups differ a bit. With only a few different keys, it can't help.
 
-**What DataFusion can do, and we only do in part,** is to leave out values of the other columns in the row groups that are left. When we still read all of them, `LIMIT 10` took 14.8 ms with 8 columns, and 3.3 with only the key. Since 2026-12-24, batches without any good enough row skip the other columns, which took the query with 8 columns [from 4.9 to 3.9 ms](20261224-strings-and-floats-plan.md#how-fast-it-is). It isn't in the table above. If at least one row is good enough, all numbers of the batch are still decoded.
+**DataFusion also leaves out values of the other columns** in the row groups that are left, and we only do that in part. When we still read all of them, `LIMIT 10` took 14.8 ms with 8 columns, and 3.3 with only the key. Since 2026-12-24, batches without any good enough row skip the other columns, which took the query with 8 columns [from 4.9 to 3.9 ms](20261224-strings-and-floats-plan.md#how-fast-it-is). It isn't in the table above. If only a few rows of a batch are good enough, strings, dictionary codes and plain numbers are now read just for these, but delta-packed ones for all rows.
 
 ### On the M4
 

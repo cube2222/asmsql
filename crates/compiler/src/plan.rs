@@ -59,6 +59,8 @@ pub enum Type {
     Date,
     /// The number of microseconds since then, without a time zone.
     Timestamp,
+    /// The number of nanoseconds, which is only possible from 1677 to 2262.
+    TimestampNs,
     /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
     /// in total. Results can have up to 38, but we only support those that fit in 64 bits.
     Decimal { digits: u8, scale: u8 },
@@ -73,7 +75,7 @@ impl Type {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Timestamp | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Text => ColumnType::Text,
         }
     }
@@ -101,6 +103,7 @@ impl Type {
             Type::Date => symmetric(i32::MAX as i64 - 1),
             // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.
             Type::Timestamp => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
+            Type::TimestampNs => symmetric(i64::MAX - 1),
             Type::Decimal { digits: digits @ ..=18, .. } => symmetric(10i64.pow(digits as u32) - 1),
             _ => Bounds::new(self.stored().min(), self.stored().max()),
         }
@@ -134,7 +137,7 @@ impl Column {
     pub fn bounds(&self) -> Bounds {
         let known = Exact::from(Bounds::new(self.min, self.max));
         // Dates and timestamps can also be infinite.
-        let range = if matches!(self.ty, Type::Date | Type::Timestamp) { known.within(Bounds::ANY) } else { known.within(self.ty.limits()) };
+        let range = if matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) { known.within(Bounds::ANY) } else { known.within(self.ty.limits()) };
         Bounds { nullable: self.nullable, ..range }
     }
 }
@@ -939,6 +942,7 @@ impl fmt::Display for Type {
             Type::Int64 => write!(f, "BIGINT"),
             Type::Date => write!(f, "DATE"),
             Type::Timestamp => write!(f, "TIMESTAMP"),
+            Type::TimestampNs => write!(f, "TIMESTAMP_NS"),
             Type::Decimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
             Type::Float32 => write!(f, "FLOAT"),
             Type::Float64 => write!(f, "DOUBLE"),

@@ -85,6 +85,8 @@ pub fn limits(ty: Type) -> (i64, i64) {
         // DuckDB can't read its own output for years before 1 or after 9999.
         Type::Date => (-719_162, 2_932_896),
         Type::Timestamp => (-719_162 * DAY, 2_932_897 * DAY - 1),
+        // Those around these stand for infinity.
+        Type::TimestampNs => (2 - i64::MAX, i64::MAX - 1),
         Type::Decimal { digits, .. } => (1 - 10i64.pow(digits as u32), 10i64.pow(digits as u32) - 1),
         _ => (ty.stored().min(), ty.stored().max()),
     }
@@ -176,6 +178,7 @@ fn constant(number: i64, ty: Type) -> String {
     match ty {
         Type::Date => format!("DATE '{value}'"),
         Type::Timestamp => format!("TIMESTAMP '{value}'"),
+        Type::TimestampNs => format!("TIMESTAMP_NS '{value}'"),
         _ => value.to_string(),
     }
 }
@@ -225,7 +228,7 @@ impl TestColumn {
             2..6 if self.ty.is_float() && !name.starts_with("extreme") => (format!("{}({name})", random.pick(&["sum", "avg"])), Type::Float64),
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
             2 => (format!("count({name})"), Type::Int64),
-            _ if matches!(self.ty, Type::Date | Type::Timestamp) => (format!("max({name})"), self.ty),
+            _ if matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) => (format!("max({name})"), self.ty),
             3 => (format!("avg({name})"), Type::Float64),
             _ => (format!("sum({name})"), if let Type::Decimal { .. } = self.ty { self.ty } else { Type::Int64 }),
         }
@@ -546,6 +549,7 @@ fn sql_type(ty: Type) -> String {
         Type::Int64 => "BIGINT".into(),
         Type::Date => "DATE".into(),
         Type::Timestamp => "TIMESTAMP".into(),
+        Type::TimestampNs => "TIMESTAMP_NS".into(),
         Type::Decimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
         Type::Float32 => "FLOAT".into(),
         Type::Float64 => "DOUBLE".into(),

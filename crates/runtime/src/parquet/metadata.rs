@@ -118,7 +118,6 @@ impl Statistics {
         for bound in [&mut self.min, &mut self.max] {
             *bound = bound.and_then(|value| match unit {
                 TimeUnit::Milliseconds => value.checked_mul(1000),
-                TimeUnit::Nanoseconds => Some(value.div_euclid(1000)),
                 TimeUnit::Julian => None,
             });
         }
@@ -209,6 +208,7 @@ enum Meaning {
     Date,
     /// Microseconds, unless there's another unit.
     Timestamp(Option<TimeUnit>),
+    Nanoseconds,
     Decimal(Decimal),
     Other,
 }
@@ -283,7 +283,7 @@ impl Meaning {
                 meaning = match unit.id {
                     1 => Meaning::Timestamp(Some(TimeUnit::Milliseconds)),
                     2 => Meaning::Timestamp(None),
-                    3 => Meaning::Timestamp(Some(TimeUnit::Nanoseconds)),
+                    3 => Meaning::Nanoseconds,
                     _ => Meaning::Other,
                 };
                 r.skip(unit.kind);
@@ -361,6 +361,7 @@ impl SchemaElement {
             (INT32, Meaning::Date) => Ok(Type::Date),
             // Nothing else was ever stored like the latter.
             (INT64, Meaning::Timestamp(_)) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
+            (INT64, Meaning::Nanoseconds) => Ok(Type::TimestampNs),
             (_, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more than 18 digits"),
             // The specification rules this out.
             (INT32, Meaning::Decimal(Decimal { digits: 10.., .. })) => Err("a decimal with more digits than 32 bits can have"),
@@ -634,7 +635,7 @@ mod tests {
 
         let timestamp = |unit| Some(Meaning::Timestamp(unit));
         assert_eq!(ty(INT64, Some(9), none, timestamp(Some(TimeUnit::Milliseconds))), Ok(Type::Timestamp));
-        assert_eq!(ty(INT64, None, none, timestamp(Some(TimeUnit::Nanoseconds))), Ok(Type::Timestamp));
+        assert_eq!(ty(INT64, None, none, Some(Meaning::Nanoseconds)), Ok(Type::TimestampNs));
         assert_eq!(ty(INT96, None, none, None), Ok(Type::Timestamp));
 
         let contradiction = Err("whose type is declared in two ways that contradict each other");

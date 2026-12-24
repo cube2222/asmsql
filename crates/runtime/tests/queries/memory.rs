@@ -421,6 +421,7 @@ fn types_and_orders() {
         column(Type::Boolean, &[0, 1]),
         column(Type::Date, &[-700_000, -1, 0, 1, 20_000]),
         column(Type::Timestamp, &[-700_000 * DAY, -1, 0, 1_000_000, 1_600_000_000_123_456]),
+        column(Type::TimestampNs, &[2 - i64::MAX, -1, 0, 1_000_000_000, 1_600_000_000_123_456_789, i64::MAX - 1]),
         column(Type::Decimal { digits: 9, scale: 3 }, &[-999_999_999, -1, 0, 5000, 999_999_999]),
         column(Type::Decimal { digits: 18, scale: 0 }, &[-999_999_999_999_999_999, 7, 999_999_999_999_999_999]),
         column(Type::Float64, &floats.map(|float: f64| float.to_bits() as i64)),

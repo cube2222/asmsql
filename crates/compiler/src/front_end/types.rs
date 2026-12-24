@@ -7,7 +7,7 @@ use crate::{
     calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order,
     from_float_order, plan::power_of_ten,
 };
-use std::sync::Arc;
+use std::{cmp::Ordering, sync::Arc};
 
 pub const MAX_DIGITS: u8 = 38;
 
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::Float32 | Type::Float64 | Type::Text => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Float32 | Type::Float64 | Type::Text => None,
     }
 }
 
@@ -185,32 +185,93 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (from @ (Boolean | Int32 | Int64 | Decimal { .. }), Int32 | Int64 | Decimal { .. }) if scale(from) == scale(ty) => Ok(converted(value, ty)),
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
-        (Date, Timestamp) => Ok(timestamp(value)),
-        (Timestamp, Date) => Ok(date(value)),
+        (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
 }
 
 // ---- Dates and timestamps ----
 
+/// A day in the unit of a type. `None` if it's not about days.
+fn length_of_day(ty: Type) -> Option<i64> {
+    match ty {
+        Type::Date => Some(1),
+        Type::Timestamp => Some(DAY),
+        Type::TimestampNs => Some(DAY * 1000),
+        _ => None,
+    }
+}
+
+pub fn is_day(ty: Type) -> bool {
+    length_of_day(ty).is_some()
+}
+
+/// How many units of the second type are in one of the first.
+fn ratio(coarse: Type, fine: Type) -> i64 {
+    length_of_day(fine).zip(length_of_day(coarse)).map(|(fine, coarse)| fine / coarse).expect("both are about days")
+}
+
 /// A whole number of units of time, which is the number for a timestamp if they are microseconds.
 fn with_constant(op: Arithmetic, value: Expr, constant: i64, ty: Type) -> Expr {
-    calculation(op, value, Expr::constant(constant, Type::Int64), ty)
+    match &value.kind {
+        // Rounding down twice is the same as once.
+        ExprKind::Arithmetic { op: Arithmetic::Floor, left, right } if op == Arithmetic::Floor
+            && let Some(divisor) = self::constant(right).and_then(|divisor| divisor.checked_mul(constant)) =>
+        {
+            Expr::arithmetic(op, (**left).clone(), Expr::constant(divisor, Type::Int64), ty)
+        }
+        _ => calculation(op, value, Expr::constant(constant, Type::Int64), ty),
+    }
 }
 
-/// A timestamp from a number of units with this many microseconds.
-pub fn from_units(count: Expr, unit: i64) -> Expr {
-    with_constant(Arithmetic::Multiply, count, unit, Type::Timestamp)
+/// A timestamp from a number of units, each of which is this many of the type's.
+pub fn from_units(count: Expr, unit: i64, ty: Type) -> Expr {
+    with_constant(Arithmetic::Multiply, count, unit, ty)
 }
 
-/// Midnight at the start of a date. Timestamps stay as they are.
-pub fn timestamp(value: Expr) -> Expr {
-    if value.ty == Type::Date { from_units(value, DAY) } else { value }
+/// The same moment with another type, or the last one before it that the type has. A date is midnight at its start.
+fn moment(value: Expr, ty: Type) -> Expr {
+    match length_of_day(value.ty).cmp(&length_of_day(ty)) {
+        Ordering::Less => { let unit = ratio(value.ty, ty); from_units(value, unit, ty) }
+        Ordering::Equal => value,
+        Ordering::Greater => { let unit = ratio(ty, value.ty); with_constant(Arithmetic::Floor, value, unit, ty) }
+    }
+}
+
+fn timestamp(value: Expr) -> Expr {
+    moment(value, Type::Timestamp)
 }
 
 /// Without the time of day.
 fn date(value: Expr) -> Expr {
-    if value.ty == Type::Timestamp { with_constant(Arithmetic::Floor, value, DAY, Type::Date) } else { value }
+    moment(value, Type::Date)
+}
+
+/// The number for the same moment in another type, or `None` if it doesn't have that one. It can be too large for the type.
+pub fn same_moment(number: i64, from: Type, to: Type) -> Option<i128> {
+    if length_of_day(from) <= length_of_day(to) {
+        return Some(number as i128 * ratio(from, to) as i128);
+    }
+    let unit = ratio(to, from);
+    (number % unit == 0).then_some((number / unit) as i128)
+}
+
+/// Compares two moments, of which the first one has a smaller unit. This can't fail, unlike turning the second one into the type
+/// of the first, which may be too far away for that.
+fn compare_units(op: Comparison, fine: Expr, coarse: Expr) -> Expr {
+    let (unit, ty) = (ratio(coarse.ty, fine.ty), coarse.ty);
+    let calculate = |op, value: Expr, constant: i64| with_constant(op, value, constant, Type::Int64);
+    // In the larger unit, rounded down and up. They are the same if nothing has to be cut off.
+    let down = moment(fine.clone(), ty);
+    let rest = calculate(Arithmetic::Modulo, fine, unit);
+    let more = calculate(Arithmetic::Floor, calculate(Arithmetic::Add, rest, unit - 1), unit);
+    let up = calculation(Arithmetic::Add, down.clone(), more, ty);
+    match op {
+        Comparison::Lt | Comparison::Ge => Expr::compare(op, down, coarse),
+        Comparison::Le | Comparison::Gt => Expr::compare(op, up, coarse),
+        Comparison::Eq => Expr::compare(op, down, coarse.clone()).and(Expr::compare(op, up, coarse)),
+        Comparison::Ne => Expr::compare(op, down, coarse.clone()).or(Expr::compare(op, up, coarse)),
+    }
 }
 
 fn of_date(function: DateFunction, date: Expr) -> Expr {
@@ -252,7 +313,7 @@ pub fn is_part(name: &str) -> bool {
 
 /// `extract`, or `date_part`. The result is a whole number.
 pub fn part(name: &str, value: Expr) -> Result<Expr> {
-    if !matches!(value.ty, Type::Date | Type::Timestamp) {
+    if !is_day(value.ty) {
         return unsupported(format!("the {name} of {}", value.ty));
     }
     let calculate = |op, value: Expr, constant: i64| with_constant(op, value, constant, Type::Int64);
@@ -280,12 +341,13 @@ pub fn part(name: &str, value: Expr) -> Result<Expr> {
     })
 }
 
-/// `date_trunc`: the start of the year, hour and so on. The result is always a timestamp, as in both other engines.
+/// `date_trunc`: the start of the year, hour and so on. The result is always a timestamp in microseconds, as in DuckDB. That's
+/// enough for all of them, and in nanoseconds, the first day would start before the first timestamp.
 pub fn start_of(name: &str, value: Expr) -> Result<Expr> {
-    if !matches!(value.ty, Type::Date | Type::Timestamp) {
+    if !is_day(value.ty) {
         return unsupported(format!("the start of the {name} of {}", value.ty));
     }
-    let of_day = |unit: i64, value: Expr| from_units(with_constant(Arithmetic::Floor, timestamp(value), unit, Type::Int64), unit);
+    let of_day = |unit: i64, value: Expr| from_units(with_constant(Arithmetic::Floor, timestamp(value), unit, Type::Int64), unit, Type::Timestamp);
     Ok(match &part_name(name)[..] {
         "year" => timestamp(of_date(DateFunction::StartOfYear, date(value))),
         "quarter" => timestamp(of_date(DateFunction::StartOfQuarter, date(value))),
@@ -306,19 +368,22 @@ pub fn start_of(name: &str, value: Expr) -> Result<Expr> {
 
 /// A date or timestamp plus an interval. A date stays one, unless the interval has a time.
 pub fn moved(value: Expr, interval: Interval) -> Option<Expr> {
-    let value = if interval.micros == 0 { value } else { timestamp(value) };
+    let value = if interval.micros != 0 && value.ty == Type::Date { timestamp(value) } else { value };
+    let (ty, day) = (value.ty, length_of_day(value.ty)?);
     let with_months = match interval.months {
         0 => value,
         _ => {
             let moved = of_date(interval.add_months()?, date(value.clone()));
-            if value.ty == Type::Date { moved } else {
-                let time = with_constant(Arithmetic::Modulo, value, DAY, Type::Int64);
-                calculation(Arithmetic::Add, timestamp(moved), time, Type::Timestamp)
+            if ty == Type::Date { moved } else {
+                // Counted from noon, because the first timestamp in nanoseconds is after midnight.
+                let half_days = with_constant(Arithmetic::Add, with_constant(Arithmetic::Multiply, moved, 2, Type::Int64), 1, Type::Int64);
+                let time = with_constant(Arithmetic::Subtract, with_constant(Arithmetic::Modulo, value, day, Type::Int64), day / 2, Type::Int64);
+                calculation(Arithmetic::Add, from_units(half_days, day / 2, ty), time, ty)
             }
         }
     };
-    let ty = with_months.ty;
-    let more = if ty == Type::Date { interval.days } else { interval.days.checked_mul(DAY)?.checked_add(interval.micros)? };
+    let micros = interval.micros.checked_mul(if ty == Type::TimestampNs { 1000 } else { 1 })?;
+    let more = interval.days.checked_mul(day)?.checked_add(micros)?;
     Some(if more == 0 { with_months } else { with_constant(Arithmetic::Add, with_months, more, ty) })
 }
 
@@ -352,9 +417,23 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             }
         });
     }
-    let has_timestamp = [left.ty, right.ty].contains(&Type::Timestamp);
-    let [left, right] = [left, right].map(|side| if has_timestamp { timestamp(side) } else { side });
+    let (left_day, right_day) = (length_of_day(left.ty), length_of_day(right.ty));
     match (constant(&left), constant(&right)) {
+        (_, Some(number)) if left_day.is_some() && right_day.is_some() => {
+            // In the smaller unit. The constant doesn't have to fit in its type, and what's calculated for the other side moves
+            // over to it, so this can't fail either.
+            let ty = if left_day < right_day { right.ty } else { left.ty };
+            let number = same_moment(number, right.ty, ty).expect("the unit isn't larger");
+            Ok(compared(op, moment(left, ty), number))
+        }
+        (Some(_), None) if left_day.is_some() && right_day.is_some() => compare(op.swapped(), right, left),
+        (None, None) if left_day > right_day && left.ty == Type::TimestampNs && right_day.is_some() => Ok(compare_units(op, left, right)),
+        (None, None) if left_day < right_day && right.ty == Type::TimestampNs && left_day.is_some() => Ok(compare_units(op.swapped(), right, left)),
+        // It would have to be hundreds of thousands of years away for this to fail.
+        (None, None) if left_day != right_day && left_day.is_some() && right_day.is_some() => {
+            let [left, right] = [left, right].map(timestamp);
+            Ok(Expr::compare(op, left, right))
+        }
         (_, Some(number)) if is_number(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
         (Some(number), _) if is_number(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
         _ if is_number(left.ty) && is_number(right.ty) => {
@@ -362,7 +441,6 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(|side| rescaled(side, MAX_DIGITS, to));
             Ok(Expr::compare(op, left, right))
         }
-        (None, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Date | Type::Timestamp) => Ok(compared(op, left, number as i128)),
         (Some(_), None) if left.ty == right.ty => compare(op.swapped(), right, left),
         _ if left.ty == Type::Text && right.ty == Type::Text => Ok(Expr::compare_texts(op, left, right, &against_text)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
@@ -406,7 +484,7 @@ fn without_rounding(value: &Expr, number: i128) -> Option<(Expr, i128, i128)> {
             let unit = constant(right)? as i128;
             Some(((**left).clone(), limited(number.saturating_mul(unit)), limited((number + 1).saturating_mul(unit))))
         }
-        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if value.ty == Type::Timestamp => {
+        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(value.ty, Type::Timestamp | Type::TimestampNs) => {
             let unit = constant(right)? as i128;
             Some(((**left).clone(), -(-number).div_euclid(unit), number.div_euclid(unit) + 1))
         }
@@ -491,7 +569,7 @@ fn common(left: Type, right: Type) -> Result<Type> {
         return Ok(float);
     }
     match (left, right) {
-        (Type::Date, Type::Timestamp) | (Type::Timestamp, Type::Date) => Ok(Type::Timestamp),
+        _ if is_day(left) && is_day(right) => Ok(if length_of_day(left) > length_of_day(right) { left } else { right }),
         (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
         _ => {
             let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };

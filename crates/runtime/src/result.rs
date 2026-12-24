@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ConstantText, DAY, OutputColumn, Text, civil};
+use compiler::{ConstantText, OutputColumn, Text, civil};
 use std::{fmt, ops::Range};
 
 #[derive(Debug)]
@@ -116,6 +116,7 @@ pub enum Value<'a> {
     Date(i64),
     /// Microseconds since then.
     Timestamp(i64),
+    TimestampNs(i64),
     /// The number without its point, and how many digits come after it.
     Decimal(i64, u8),
     Float32(f32),
@@ -132,6 +133,7 @@ impl Value<'_> {
             Type::Int32 | Type::Int64 => Value::Integer(number),
             Type::Date => Value::Date(number),
             Type::Timestamp => Value::Timestamp(number),
+            Type::TimestampNs => Value::TimestampNs(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
@@ -146,13 +148,8 @@ impl fmt::Display for Value<'_> {
             Value::Boolean(value) => value.fmt(f),
             Value::Integer(value) => value.fmt(f),
             Value::Date(days) => write_date(f, days),
-            Value::Timestamp(micros) => {
-                write_date(f, micros.div_euclid(DAY))?;
-                let time = micros.rem_euclid(DAY);
-                let (seconds, rest) = (time / 1_000_000, time % 1_000_000);
-                write!(f, " {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
-                if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
-            }
+            Value::Timestamp(micros) => write_timestamp(f, micros, 6),
+            Value::TimestampNs(nanos) => write_timestamp(f, nanos, 9),
             Value::Decimal(value, 0) => value.fmt(f),
             Value::Decimal(value, scale) => {
                 let (sign, one) = (if value < 0 { "-" } else { "" }, 10u64.pow(scale as u32));
@@ -175,6 +172,16 @@ fn write_nan(f: &mut fmt::Formatter, is_negative: bool) -> fmt::Result {
 fn write_float(f: &mut fmt::Formatter, text: &str) -> fmt::Result {
     let Some((number, exponent)) = text.split_once('e') else { return f.write_str(text) };
     write!(f, "{number}e{:+03}", exponent.parse::<i32>().expect("it's a number"))
+}
+
+/// A number of units since 1970, each of which is a second divided by a power of ten.
+fn write_timestamp(f: &mut fmt::Formatter, number: i64, digits: usize) -> fmt::Result {
+    let units = 10i64.pow(digits as u32);
+    let (seconds, rest) = (number.div_euclid(units), number.rem_euclid(units));
+    write_date(f, seconds.div_euclid(86_400))?;
+    let time = seconds.rem_euclid(86_400);
+    write!(f, " {:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)?;
+    if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
 }
 
 fn write_date(f: &mut fmt::Formatter, days: i64) -> fmt::Result {
@@ -203,6 +210,15 @@ mod tests {
             (-9_223_372_036_854_775_806, "290309-12-21 (BC) 19:59:05.224194"),
         ] {
             assert_eq!(Value::Timestamp(micros).to_string(), text);
+        }
+        for (nanos, text) in [
+            (0, "1970-01-01 00:00:00"),
+            (-1, "1969-12-31 23:59:59.999999999"),
+            (1_500_000_000, "1970-01-01 00:00:01.5"),
+            (1_709_287_212_123_456_010, "2024-03-01 10:00:12.12345601"),
+            (i64::MIN, "1677-09-21 00:12:43.145224192"),
+        ] {
+            assert_eq!(Value::TimestampNs(nanos).to_string(), text);
         }
         for (value, scale, text) in [(1234, 2, "12.34"), (-5, 2, "-0.05"), (0, 3, "0.000"), (i64::MIN, 18, "-9.223372036854775808"), (7, 0, "7")] {
             assert_eq!(Value::Decimal(value, scale).to_string(), text);

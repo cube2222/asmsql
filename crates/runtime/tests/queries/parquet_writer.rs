@@ -74,9 +74,8 @@ struct Metadata<'a> {
 enum Physical<'a> {
     Int32,
     Int64,
-    /// Timestamps in units other than microseconds.
+    /// Timestamps that aren't in microseconds.
     Milliseconds,
-    Nanoseconds,
     /// Timestamps in an old format, see [`TimeUnit`](compiler::TimeUnit).
     Int96,
     FixedBytes(usize),
@@ -119,7 +118,6 @@ impl fmt::Debug for Physical<'_> {
             Physical::Int32 => write!(f, "Int32"),
             Physical::Int64 => write!(f, "Int64"),
             Physical::Milliseconds => write!(f, "Milliseconds"),
-            Physical::Nanoseconds => write!(f, "Nanoseconds"),
             Physical::Int96 => write!(f, "Int96"),
             Physical::FixedBytes(len) => write!(f, "FixedBytes({len})"),
             Physical::Bytes { more } => write!(f, "Bytes with {more} more"),
@@ -132,7 +130,7 @@ impl Physical<'_> {
     fn number(self) -> i64 {
         match self {
             Physical::Int32 => INT32,
-            Physical::Int64 | Physical::Milliseconds | Physical::Nanoseconds => INT64,
+            Physical::Int64 | Physical::Milliseconds => INT64,
             Physical::Int96 => INT96,
             Physical::FixedBytes(_) => FIXED_LEN_BYTE_ARRAY,
             Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
@@ -147,8 +145,6 @@ impl Physical<'_> {
     fn stored(self, value: i64) -> i64 {
         match self {
             Physical::Milliseconds => value.div_euclid(1000),
-            // Not all values have to be stored like this. Whatever comes after the microseconds is cut off.
-            Physical::Nanoseconds => value.wrapping_mul(1000).wrapping_add(value.rem_euclid(1000)),
             _ => value,
         }
     }
@@ -156,7 +152,7 @@ impl Physical<'_> {
     fn encode(self, value: i64) -> Vec<u8> {
         let len = match self {
             Physical::Int32 => return (value as i32).to_le_bytes().to_vec(),
-            Physical::Int64 | Physical::Milliseconds | Physical::Nanoseconds => return self.stored(value).to_le_bytes().to_vec(),
+            Physical::Int64 | Physical::Milliseconds => return self.stored(value).to_le_bytes().to_vec(),
             Physical::Int96 => {
                 let (day, time) = (value.div_euclid(DAY) + 2_440_588, value.rem_euclid(DAY) * 1000);
                 return [&time.to_le_bytes()[..], &(day as i32).to_le_bytes()].concat();
@@ -256,14 +252,12 @@ impl Writer<'_> {
     fn physical<'a>(&mut self, column: &'a TestColumn) -> Physical<'a> {
         let digits = match column.ty {
             Type::Decimal { digits, .. } => digits,
-            Type::Int64 => return Physical::Int64,
+            Type::Int64 | Type::TimestampNs => return Physical::Int64,
             Type::Text => return Physical::Text(&column.texts),
             Type::Timestamp => {
                 let all = |is_possible: fn(i64) -> bool| column.values.iter().flatten().all(|value| is_possible(*value));
                 let mut possible = vec![Physical::Int64, Physical::Int96];
                 possible.extend(all(|value| value % 1000 == 0).then_some(Physical::Milliseconds));
-                // For DuckDB, that's another type. With some room for bounds.
-                possible.extend((self.exotic && all(|value| value.unsigned_abs() < 9 << 49)).then_some(Physical::Nanoseconds));
                 return *self.random.pick(&possible);
             }
             _ => return Physical::Int32,
@@ -290,10 +284,10 @@ impl Writer<'_> {
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
             Type::Timestamp if physical == Physical::Int96 => None,
-            Type::Timestamp => {
+            Type::Timestamp | Type::TimestampNs => {
                 let (converted, unit) = match physical {
+                    _ if column.ty == Type::TimestampNs => (None, 3),
                     Physical::Milliseconds => (Some(9), 1),
-                    Physical::Nanoseconds => (None, 3),
                     _ => (Some(10), 2),
                 };
                 // DuckDB prints those in UTC in another time zone.

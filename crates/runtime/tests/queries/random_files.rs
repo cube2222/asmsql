@@ -70,7 +70,7 @@ impl RandomTable {
 fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
     let digits = 1 + random.below(18) as u8;
     let decimal = Type::Decimal { digits, scale: random.below(digits as usize + 1) as u8 };
-    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, decimal, decimal, Type::Text, Type::Text]);
+    let ty = *random.pick(&[Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, Type::TimestampNs, decimal, decimal, Type::Text, Type::Text]);
     let texts = if ty == Type::Text { random_texts(rows, random) } else { vec![] };
     let (min, max) = if ty == Type::Text { (0, texts.len() as i64 - 1) } else { limits(ty) };
     let most_bits = 1 + random.below(ty.stored().width().min(8) * 8);

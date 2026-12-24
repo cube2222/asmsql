@@ -38,10 +38,8 @@ pub enum Decoder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeUnit {
     Milliseconds,
-    /// Whatever doesn't fit into microseconds is cut off.
-    Nanoseconds,
     /// In 96 bits: first the nanoseconds since midnight, and then the number of the day in the Julian calendar. Only old
-    /// files have this.
+    /// files have this. Whatever doesn't fit into microseconds is cut off.
     Julian,
 }
 
@@ -404,16 +402,11 @@ fn timestamps(f: &mut Builder, unit: TimeUnit, input: Var<P>, out: Var<P>) {
         return;
     }
     for i in 0..8 {
-        let result = if unit == TimeUnit::Nanoseconds {
-            let value = f.ldr_x(input, i * 8);
-            rounded_down(f, Arithmetic::Floor, value, 1000)
-        } else {
-            let (time, day) = (f.ldur_x(input, i * 12), f.ldur_w(input, i * 12 + 8));
-            let time = rounded_down(f, Arithmetic::Floor, time, 1000);
-            let (start, size) = (f.constant::<X>(JULIAN_START as u64), f.constant::<X>(DAY as u64));
-            let day = f.sub_x(day, start);
-            f.madd_x(day, size, time)
-        };
+        let (time, day) = (f.ldur_x(input, i * 12), f.ldur_w(input, i * 12 + 8));
+        let time = rounded_down(f, Arithmetic::Floor, time, 1000);
+        let (start, size) = (f.constant::<X>(JULIAN_START as u64), f.constant::<X>(DAY as u64));
+        let day = f.sub_x(day, start);
+        let result = f.madd_x(day, size, time);
         f.str_x(result, out, i * 8);
     }
 }

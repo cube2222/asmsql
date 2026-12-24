@@ -133,7 +133,11 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     match expr {
         ast::Expr::Nested(inner) => expression(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
-        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type) => day(expr, &string.value.value, ty),
+        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type) => match day(expr, &string.value.value, Type::TimestampNs) {
+            // The digits say how exact it has to be, as in standard SQL.
+            Ok(exact) if ty == Type::Timestamp && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
+            _ => day(expr, &string.value.value, ty),
+        },
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
             UnaryOperator::Minus => types::negative(expression(inner, scope)?),
@@ -297,8 +301,9 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)
         }
         (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
-        ("epoch_ms", [count]) => from_units(expr, count, 1000, scope),
-        ("make_timestamp", [count]) => from_units(expr, count, 1, scope),
+        ("epoch_ms", [count]) => from_units(expr, count, 1000, Type::Timestamp, scope),
+        ("make_timestamp", [count]) => from_units(expr, count, 1, Type::Timestamp, scope),
+        ("make_timestamp_ns", [count]) => from_units(expr, count, 1, Type::TimestampNs, scope),
         _ => unsupported(expr),
     }
 }
@@ -321,10 +326,10 @@ fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Result<
     for value in values {
         results.push(value.filter(|value| !is_null(value)).map(|value| expression(value, scope)).transpose()?);
     }
-    if let Some(ty) = results.iter().flatten().map(|value| value.ty).find(|ty| is_day(*ty)) {
+    if let Some(ty) = results.iter().flatten().map(|value| value.ty).find(|ty| types::is_day(*ty)) {
         for (value, result) in values.iter().zip(&mut results) {
             if let Some(value) = value && let Some(text) = string(value) {
-                *result = Some(day(value, text, ty)?);
+                *result = Some(day_next_to(value, text, ty)?);
             }
         }
     }
@@ -340,10 +345,10 @@ fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &m
     if value.ty == Type::Text { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
 }
 
-/// A timestamp from a whole number of units with this many microseconds.
-fn from_units(expr: &ast::Expr, count: &ast::Expr, unit: i64, scope: &mut dyn Scope) -> Result<Expr> {
+/// A timestamp from a whole number of units, each of which is this many of the type's.
+fn from_units(expr: &ast::Expr, count: &ast::Expr, unit: i64, ty: Type, scope: &mut dyn Scope) -> Result<Expr> {
     let count = expression(count, scope)?;
-    if matches!(count.ty, Type::Int32 | Type::Int64) { Ok(types::from_units(count, unit)) } else { unsupported(expr) }
+    if matches!(count.ty, Type::Int32 | Type::Int64) { Ok(types::from_units(count, unit, ty)) } else { unsupported(expr) }
 }
 
 /// An expression that is true or false.
@@ -384,10 +389,10 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
         (Side::Value(left), Side::Value(right)) => types::compare(op, left, right),
         (Side::Value(value), Side::Huge(number)) => types::against(op, value, number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), value, number, 0),
-        (Side::Value(value), Side::String(expr, text)) if is_day(value.ty) => types::compare(op, value.clone(), day(expr, text, value.ty)?),
+        (Side::Value(value), Side::String(expr, text)) if types::is_day(value.ty) => types::compare(op, value.clone(), day_next_to(expr, text, value.ty)?),
         (Side::Value(value), Side::String(expr, text)) if value.ty == Type::Text => types::compare(op, value, literal(expr, text)?),
         (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Text => types::compare(op, literal(expr, text)?, value),
-        (Side::String(expr, text), Side::Value(value)) if is_day(value.ty) => types::compare(op, day(expr, text, value.ty)?, value),
+        (Side::String(expr, text), Side::Value(value)) if types::is_day(value.ty) => types::compare(op, day_next_to(expr, text, value.ty)?, value),
         (Side::Value(value), Side::String(expr, text)) if value.ty.is_float() => types::compare(op, value.clone(), float(expr, text, value.ty)?),
         (Side::String(expr, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, float(expr, text, value.ty)?, value),
         _ => unsupported(format!("comparing `{left}` with `{right}`")),
@@ -410,20 +415,21 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     let constant = |expr: &ast::Expr| {
         let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
         let constant = match side(expr, scope)? {
-            Side::Huge(number) if types::is_number(value.ty) => return Ok((number, 0)),
-            Side::String(expr, text) if is_day(value.ty) => day(expr, text, value.ty)?,
-            Side::Value(constant) if value.ty == Type::Timestamp => types::timestamp(constant),
+            Side::Huge(number) if types::is_number(value.ty) => return Ok(Some((number, 0))),
+            Side::String(expr, text) if types::is_day(value.ty) => day_next_to(expr, text, value.ty)?,
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
         let comparable = constant.ty == value.ty || types::is_number(constant.ty) && types::is_number(value.ty);
         match types::constant(&constant) {
-            Some(number) if comparable => Ok((number as i128, types::scale(constant.ty))),
+            // It's left out if no value can be the same.
+            Some(number) if types::is_day(constant.ty) && types::is_day(value.ty) => Ok(types::same_moment(number, constant.ty, value.ty).map(|number| (number, 0))),
+            Some(number) if comparable => Ok(Some((number as i128, types::scale(constant.ty)))),
             _ => not_supported(),
         }
     };
     let constants = list.iter().map(constant).collect::<Result<Vec<_>>>()?;
-    types::one_of(value, &constants)
+    types::one_of(value, &constants.into_iter().flatten().collect::<Vec<_>>())
 }
 
 /// The constants of a list with numbers, if the value or one of them is a float.
@@ -489,15 +495,13 @@ fn float(expr: &ast::Expr, text: &ast::Value, ty: Type) -> Result<Expr> {
     number.map_or_else(|| unsupported(format!("`{expr}` as a number")), |number| Ok(types::float(number, ty)))
 }
 
-fn is_day(ty: Type) -> bool {
-    matches!(ty, Type::Date | Type::Timestamp)
-}
-
 /// If the type is about days.
 fn day_type(ty: &DataType) -> Option<Type> {
     match ty {
         DataType::Date => Some(Type::Date),
-        DataType::Timestamp(None, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) | DataType::Datetime(None) => Some(Type::Timestamp),
+        DataType::Timestamp(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) | DataType::Datetime(None) => Some(Type::Timestamp),
+        DataType::Timestamp(Some(9), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Some(Type::TimestampNs),
+        DataType::Custom(name, arguments) if name.to_string().eq_ignore_ascii_case("timestamp_ns") && arguments.is_empty() => Some(Type::TimestampNs),
         _ => None,
     }
 }
@@ -505,8 +509,17 @@ fn day_type(ty: &DataType) -> Option<Type> {
 /// A date or a timestamp.
 fn day(expr: &ast::Expr, text: &ast::Value, ty: Type) -> Result<Expr> {
     let ast::Value::SingleQuotedString(text) = text else { return unsupported(expr) };
-    let number = if ty == Type::Date { dates::date(text) } else { dates::timestamp(text) };
+    let number = match ty {
+        Type::Date => dates::date(text),
+        Type::Timestamp => dates::timestamp(text),
+        _ => dates::timestamp_ns(text),
+    };
     number.map_or_else(|| unsupported(format!("`{expr}` as a {}", ty.to_string().to_lowercase())), |number| Ok(Expr::constant(number, ty)))
+}
+
+/// The same next to something with that type. If it's too far away for nanoseconds, it can still be compared with them.
+fn day_next_to(expr: &ast::Expr, text: &ast::Value, ty: Type) -> Result<Expr> {
+    day(expr, text, ty).or_else(|error| if ty == Type::TimestampNs { day(expr, text, Type::Timestamp) } else { Err(error) })
 }
 
 /// A date or a timestamp plus or minus an interval.
@@ -521,7 +534,7 @@ fn moved(expr: &ast::Expr, value: Expr, interval: &ast::Interval, op: Arithmetic
         return unsupported(format!("`{interval}`"));
     };
     let interval = if op == Arithmetic::Subtract { interval.negated() } else { interval };
-    let moved = if is_day(value.ty) { types::moved(value, interval) } else { None };
+    let moved = if types::is_day(value.ty) { types::moved(value, interval) } else { None };
     moved.map_or_else(|| unsupported(expr), Ok)
 }
 

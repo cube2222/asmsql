@@ -45,6 +45,8 @@ fn columns(rows: usize, random: &mut Random) -> Vec<TestColumn> {
         ("day", Type::Date, (8000, 11_000)),
         ("time", Type::Timestamp, (8000 * DAY, 11_000 * DAY)),
         ("time_any", Type::Timestamp, (-700_000 * DAY, 2_900_000 * DAY)),
+        ("nano", Type::TimestampNs, (8000 * DAY * 1000, 11_000 * DAY * 1000)),
+        ("nano_any", Type::TimestampNs, (2 - i64::MAX, i64::MAX - 1)),
         ("flag", Type::Boolean, (0, 1)),
         // Numbers with few digits, whose sums are the same in any order.
         ("d_few", Type::Float64, (-4_000_000, 4_000_000)),
@@ -503,20 +505,80 @@ impl Expressions<'_> {
 
     /// Something about a date or a timestamp that is a number.
     fn part_of_day(&mut self, depth: usize) -> Sql {
-        let value = if self.chance(50) { self.day(depth) } else { self.moment(depth) };
+        let value = self.any_day(depth);
         let parts = ["year", "quarter", "month", "week", "day", "dow", "isodow", "doy", "hour", "minute", "second"];
         let part = *self.random.pick(&parts);
         let pattern = if self.chance(50) { format!("extract({part} FROM {{}})") } else { format!("date_part('{part}', {{}})") };
         Sql::of(&pattern, &[&value], Type::Int64)
     }
 
+    /// A date or any kind of timestamp.
+    fn any_day(&mut self, depth: usize) -> Sql {
+        match self.random.below(3) {
+            0 => self.day(depth),
+            1 => self.moment(depth),
+            _ => self.nano(depth),
+        }
+    }
+
+    /// A timestamp with nanoseconds.
+    fn nano(&mut self, depth: usize) -> Sql {
+        let column = self.column(|ty| ty == Type::TimestampNs).unwrap_or(Sql::constant("TIMESTAMP_NS '1996-02-29 10:20:30.000000005'", Type::TimestampNs));
+        match self.random.below(if depth == 0 { 4 } else { 9 }) {
+            0 => {
+                let text = *self.random.pick(&["1996-02-29 23:59:59.999999999", "1969-12-31T23:59:59.9999999", "1994-01-01 00:00:00.000000001"]);
+                let ours = self.pattern(&["TIMESTAMP_NS '{}'", "timestamp '{}'", "'{}'::TIMESTAMP_NS", "CAST('{}' AS TIMESTAMP(9))", "TIMESTAMP(9) '{}'"]).replace("{}", text);
+                // It doesn't look at how many digits a constant has.
+                Sql { duckdb: format!("TIMESTAMP_NS '{text}'"), ..Sql::constant(ours, Type::TimestampNs) }
+            }
+            1..4 => column,
+            4 => {
+                let time = self.column(|ty| ty == Type::Timestamp).filter(|c| !c.ours.contains("any"));
+                let value = if self.chance(50) { self.day(0) } else { time.unwrap_or(self.day(0)) };
+                Sql::of(self.pattern(&["CAST({} AS TIMESTAMP_NS)", "coalesce({}, TIMESTAMP_NS '1996-02-29 00:00:00.000000001')"]), &[&value], Type::TimestampNs)
+            }
+            5 => {
+                let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.starts_with("b_any")) else { return column };
+                let sql = Sql::of("make_timestamp_ns({})", &[&number], Type::TimestampNs);
+                Sql { duckdb: format!("make_timestamp_ns(CAST({} AS BIGINT))", number.duckdb), can_fail: true, ..sql }
+            }
+            _ => {
+                let intervals = ["INTERVAL '1' MONTH", "INTERVAL '13' MONTH", "INTERVAL '1' DAY", "INTERVAL 90 MINUTE", "INTERVAL '1 year -40 days 5 hours'", "INTERVAL '-7' MICROSECOND"];
+                let (interval, op) = (*self.random.pick(&intervals), *self.random.pick(&["+", "-"]));
+                Sql { can_fail: true, ..Sql::of(&format!("({{}} {op} {interval})"), &[&column], Type::TimestampNs) }
+            }
+        }
+    }
+
+    /// What it is in microseconds, which are always rounded down. DuckDB rounds to the closest one, also for `date_trunc` and
+    /// for dates, so that the end of a day can be on the next one.
+    fn without_nanos(sql: &Sql) -> Sql {
+        let nanos = format!("epoch_ns({})", sql.duckdb);
+        Sql { duckdb: format!("make_timestamp((({nanos}::HUGEINT - ({nanos} % 1000 + 1000) % 1000) // 1000)::BIGINT)"), ..sql.clone() }
+    }
+
+    /// Compares two moments. If only one of them has nanoseconds, DuckDB fails if the other one is too far away.
+    fn compared_moments(op: &str, left: &Sql, right: &Sql) -> Sql {
+        let pattern = format!("({{}} {op} {{}})");
+        let sql = Sql { huge: false, ..Sql::of(&pattern, &[left, right], Type::Boolean) };
+        if left.ty == right.ty || ![left.ty, right.ty].contains(&Type::TimestampNs) {
+            return sql;
+        }
+        let [left, right] = [left, right].map(|side| match side.ty {
+            Type::TimestampNs => format!("epoch_ns({})::HUGEINT", side.duckdb),
+            _ => format!("epoch_us(({})::TIMESTAMP)::HUGEINT * 1000", side.duckdb),
+        });
+        Sql { duckdb: format!("({left} {op} {right})"), ..sql }
+    }
+
     /// A timestamp.
     fn moment(&mut self, depth: usize) -> Sql {
         let column = self.column(|ty| ty == Type::Timestamp).unwrap_or(Sql::constant("TIMESTAMP '1996-02-29 10:20:30.5'", Type::Timestamp));
-        match self.random.below(if depth == 0 { 3 } else { 10 }) {
+        match self.random.below(if depth == 0 { 3 } else { 11 }) {
             0 => Sql::constant(*self.random.pick(&["TIMESTAMP '1996-02-29 23:59:59.999999'", "TIMESTAMP '1969-12-31T01:02'", "'1994-01-01'::TIMESTAMP"]), Type::Timestamp),
             1 | 2 => column,
             3 => Sql::of("CAST({} AS TIMESTAMP)", &[&self.day(depth - 1)], Type::Timestamp),
+            10 => Sql::of("CAST({} AS TIMESTAMP)", &[&Self::without_nanos(&self.nano(depth - 1))], Type::Timestamp),
             4 | 5 => {
                 let intervals = [
                     "INTERVAL '1' MONTH", "INTERVAL '13' MONTH", "INTERVAL '1' DAY", "INTERVAL 90 MINUTE", "INTERVAL '1 year -40 days 5 hours'", "INTERVAL '2 weeks 7 seconds'",
@@ -533,7 +595,10 @@ impl Expressions<'_> {
             }
             _ => {
                 let unit = *self.random.pick(&["year", "quarter", "month", "week", "day", "hour", "minute", "second", "milliseconds"]);
-                let value = if self.chance(50) { self.day(depth - 1) } else { self.moment(depth - 1) };
+                let value = match self.any_day(depth - 1) {
+                    nano if nano.ty == Type::TimestampNs => Self::without_nanos(&nano),
+                    other => other,
+                };
                 Sql::of(&format!("date_trunc('{unit}', {{}})"), &[&value], Type::Timestamp)
             }
         }
@@ -547,7 +612,8 @@ impl Expressions<'_> {
             let sql = Sql::of(pattern, &[day], Type::Date);
             Sql { duckdb: format!("({}::DATE)", sql.duckdb), can_fail: true, ..sql }
         };
-        match self.random.below(if depth == 0 { 3 } else { 7 }) {
+        match self.random.below(if depth == 0 { 3 } else { 8 }) {
+            7 => Sql::of("CAST({} AS DATE)", &[&Self::without_nanos(&self.nano(depth - 1))], Type::Date),
             6 => Sql::of("CAST({} AS DATE)", &[&self.moment(depth - 1)], Type::Date),
             0 => Sql::constant(*self.random.pick(&["DATE '1996-02-29'", "DATE '1994-01-01'", "CAST('1998-12-31' AS DATE)"]), Type::Date),
             1 | 2 => column,
@@ -650,11 +716,11 @@ impl Expressions<'_> {
                 }
             }
             0 => {
-                let [left, right] = [(); 2].map(|()| if self.chance(50) { self.day(1) } else { self.moment(1) });
-                boolean(&format!("({{}} {op} {{}})"), &[&left, &right])
+                let [left, right] = [(); 2].map(|()| self.any_day(1));
+                Self::compared_moments(op, &left, &right)
             }
             1 => {
-                let day = if self.chance(50) { self.day(1) } else { self.moment(1) };
+                let day = self.any_day(1);
                 boolean(self.pattern(&["({} >= '1995-06-01')", "('1996-01-01' > {})", "({} BETWEEN '1993-01-01' AND DATE '1997-01-01')", "({} IN ('1994-02-28', '1994-03-01'))"]), &[&day])
             }
             2 => self.column(|ty| ty == Type::Boolean).unwrap_or(Sql::constant("true", Type::Boolean)),
@@ -724,11 +790,12 @@ impl Expressions<'_> {
                 break condition;
             }
         };
-        let kind = self.random.below(4);
+        let kind = self.random.below(5);
         let mut value = || match kind {
             0 => self.day(depth),
             1 => self.moment(depth),
             2 => self.float(depth),
+            3 => self.nano(depth),
             _ => self.number(depth),
         };
         let [then, otherwise] = [value(), value()];
@@ -761,7 +828,7 @@ impl Expressions<'_> {
         match self.random.below(10) {
             0 => self.condition_as_value(depth),
             1 => self.day(depth),
-            2 => self.moment(depth),
+            2 => if self.chance(50) { self.moment(depth) } else { self.nano(depth) },
             3..6 => self.float(depth),
             _ => self.number(depth),
         }
@@ -1630,5 +1697,84 @@ fn remainders_of_floats() {
     for divisor in unusual.iter().filter(|divisor| divisor.is_finite()) {
         let columns = [("x", wide_column(&|(x, _)| x)), ("rest", wide_column(&|(x, _)| x % divisor))];
         check_rows_and_batches(&columns, &format!("x % ({divisor:e}) = rest"));
+    }
+}
+
+/// Where DuckDB fails, or rounds to the next day.
+#[test]
+fn nanoseconds() {
+    const DAY: i64 = compiler::DAY * 1000;
+    let moment = 19_783 * DAY + 36_012_123_456_000;
+    let nanos = [moment + 789, moment + 1, -1, i64::MIN + 2, i64::MAX - 1, moment];
+    // The last ones are in the years 9999 and 1.
+    let micros = [moment / 1000, moment / 1000 + 1, 0, 2_932_896 * compiler::DAY, -719_162 * compiler::DAY, moment / 1000];
+    let columns = [
+        ("i", MemoryColumn::int64(&[1, 2, 3, 4, 5, 6])),
+        ("t", MemoryColumn::typed(Type::TimestampNs, &nanos)),
+        ("us", MemoryColumn::typed(Type::Timestamp, &micros)),
+        ("d", MemoryColumn::typed(Type::Date, &micros.map(|micros| micros.div_euclid(compiler::DAY)))),
+    ];
+    // Which rows pass, as a sum of powers of 10.
+    let passing = |condition: &str| {
+        let sql = format!("SELECT sum(CASE i WHEN 1 THEN 1 WHEN 2 THEN 10 WHEN 3 THEN 100 WHEN 4 THEN 1000 WHEN 5 THEN 10000 ELSE 100000 END) FROM t WHERE {condition}");
+        row(&columns, &sql).unwrap()[0].clone()
+    };
+    for (condition, expected) in [
+        ("t = TIMESTAMP '2024-03-01 10:00:12.123456'", "100000"),
+        ("t > TIMESTAMP '2024-03-01 10:00:12.123456'", "10011"),
+        ("t = TIMESTAMP '2024-03-01 10:00:12.123456789'", "1"),
+        ("t = '2024-03-01 10:00:12.123456001'", "10"),
+        ("t <= '2024-03-01 10:00:12.123456001'", "101110"),
+        ("t IN ('2024-03-01 10:00:12.123456001', TIMESTAMP '2024-03-01 10:00:12.123456', TIMESTAMP '3000-01-01', DATE '1000-01-01', '3000-01-01')", "100010"),
+        ("us IN (TIMESTAMP_NS '2024-03-01 10:00:12.123456001', TIMESTAMP_NS '2024-03-01 10:00:12.123456000')", "100001"),
+        ("us = TIMESTAMP '2024-03-01 10:00:12.123456001'", "NULL"),
+        ("us < TIMESTAMP '2024-03-01 10:00:12.123456001'", "110101"),
+        // Too far away for nanoseconds.
+        ("t < TIMESTAMP '3000-01-01'", "111111"),
+        ("t >= '3000-01-01'", "NULL"),
+        ("t > DATE '1000-01-01'", "111111"),
+        ("t <> TIMESTAMP '3000-01-01'", "111111"),
+        ("t BETWEEN DATE '1000-01-01' AND '9999-12-31'", "111111"),
+        ("CAST(us AS TIMESTAMP_NS) > '2000-01-01'", "101011"),
+        // The same between columns.
+        ("t = us", "100000"),
+        ("t <> us", "11111"),
+        ("t < us", "1110"),
+        ("t <= us", "101110"),
+        ("us < t", "10001"),
+        ("us >= t", "101110"),
+        ("t > d", "110011"),
+        ("d = t", "NULL"),
+        ("CAST(t AS DATE) = d", "100011"),
+    ] {
+        assert_eq!(passing(condition), expected, "{condition}");
+    }
+    let value = |expr: &str, i: usize| row(&columns, &format!("SELECT max({expr}) FROM t WHERE i = {i}")).map(|row| row[0].clone());
+    for (expr, i, expected) in [
+        ("t", 1, "2024-03-01 10:00:12.123456789"),
+        ("CAST(t AS TIMESTAMP)", 1, "2024-03-01 10:00:12.123456"),
+        ("CAST(t AS TIMESTAMP)", 3, "1969-12-31 23:59:59.999999"),
+        ("CAST(t AS DATE)", 3, "1969-12-31"),
+        ("date_trunc('second', t)", 3, "1969-12-31 23:59:59"),
+        ("date_trunc('day', t)", 4, "1677-09-21 00:00:00"),
+        ("date_trunc('microsecond', t)", 1, "2024-03-01 10:00:12.123456"),
+        ("t + INTERVAL '1' MONTH - INTERVAL '1' MONTH", 4, "1677-09-21 00:12:43.145224194"),
+        ("t - INTERVAL '1' MONTH + INTERVAL '1' MONTH", 5, "2262-04-11 23:47:16.854775806"),
+        ("CASE WHEN i = 1 THEN t ELSE us END", 1, "2024-03-01 10:00:12.123456789"),
+        ("CASE WHEN i = 1 THEN us ELSE t END", 1, "2024-03-01 10:00:12.123456"),
+        ("CASE WHEN i = 1 THEN t ELSE '3000-01-01' END", 1, "2024-03-01 10:00:12.123456789"),
+    ] {
+        assert_eq!(value(expr, i).unwrap(), expected, "{expr} of row {i}");
+    }
+    for (expr, i) in [
+        ("CAST(us AS TIMESTAMP_NS)", 4),
+        ("CAST(d AS TIMESTAMP_NS)", 5),
+        ("CASE WHEN i = 1 THEN t ELSE us END", 4),
+        ("CASE WHEN i = 1 THEN t ELSE '3000-01-01' END", 2),
+        ("t + INTERVAL '1' SECOND", 5),
+        ("t - INTERVAL '1' MONTH", 4),
+        ("t + INTERVAL '1' MICROSECOND", 5),
+    ] {
+        assert!(matches!(value(expr, i), Err(Compiler(OutOfRange))), "{expr} of row {i}: {:?}", value(expr, i));
     }
 }

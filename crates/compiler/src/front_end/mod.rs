@@ -9,7 +9,8 @@ use expression::{AliasScope, GroupScope, NoColumns, Scope, TableScope, expressio
 use sqlparser::{
     ast::{self, SelectItem, SetExpr, Statement},
     dialect::DuckDbDialect,
-    parser::Parser,
+    parser::{Parser, ParserError},
+    tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
 
 #[derive(Debug, PartialEq)]
@@ -25,10 +26,27 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
 
 /// `schema_of` looks up a table by name.
 pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnOnce(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
-    let statements = Parser::parse_sql(&DuckDbDialect {}, sql).map_err(Error::from)?;
+    let statements = statements(sql).map_err(Error::from)?;
     let query = Clauses::new(statements)?;
     let schema = schema_of(&table(&query.select)?)?;
     Ok(query.resolve(schema)?)
+}
+
+fn statements(sql: &str) -> std::result::Result<Vec<Statement>, ParserError> {
+    let tokens = Tokenizer::new(&DuckDbDialect {}, sql).tokenize_with_location()?;
+    // The parser doesn't know this type in front of a string, but it knows another name for it.
+    let is_name = |token: &Token| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("timestamp_ns"));
+    let mut result = vec![];
+    for (i, token) in tokens.iter().enumerate() {
+        let next = tokens[i + 1..].iter().find(|token| !matches!(token.token, Token::Whitespace(_)));
+        if is_name(&token.token) && next.is_some_and(|next| matches!(next.token, Token::SingleQuotedString(_))) {
+            let words = [Token::make_keyword("TIMESTAMP"), Token::LParen, Token::Number("9".into(), false), Token::RParen];
+            result.extend(words.map(|word| TokenWithSpan::new(word, token.span)));
+        } else {
+            result.push(token.clone());
+        }
+    }
+    Parser::new(&DuckDbDialect {}).with_tokens_with_locations(result).parse_statements()
 }
 
 /// The parts of a query that are supported.

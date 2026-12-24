@@ -11,11 +11,23 @@ pub fn date(text: &str) -> Option<i64> {
     exists.then(|| days(year, month, day))
 }
 
-/// Reads `1994-01-31 10:20:30.5`, also with a `T` in between. The seconds, and all of the time, can be left out. More than
-/// 6 digits after the point are cut off.
+/// In microseconds. More than 6 digits after the point are cut off.
 pub fn timestamp(text: &str) -> Option<i64> {
+    let (seconds, nanos) = moment(text)?;
+    Some(seconds * SECOND + nanos / 1000)
+}
+
+/// In nanoseconds. More than 9 digits after the point are cut off. `None` as well if it's too far away.
+pub fn timestamp_ns(text: &str) -> Option<i64> {
+    let (seconds, nanos) = moment(text)?;
+    i64::try_from(seconds as i128 * SECOND as i128 * 1000 + nanos as i128).ok()
+}
+
+/// Reads `1994-01-31 10:20:30.5`, also with a `T` in between. The seconds, and all of the time, can be left out. Returns the
+/// number of seconds, and the nanoseconds after that.
+fn moment(text: &str) -> Option<(i64, i64)> {
     let text = text.trim();
-    let Some((date, time)) = text.split_once([' ', 'T']) else { return Some(self::date(text)? * DAY) };
+    let Some((date, time)) = text.split_once([' ', 'T']) else { return Some((self::date(text)? * DAY / SECOND, 0)) };
     let (time, fraction) = time.split_once('.').map_or((time, None), |(time, fraction)| (time, Some(fraction)));
     let mut parts = time.split(':').map(|part| part.parse::<u8>().ok().map(i64::from));
     let (hour, minute, second) = (parts.next()??, parts.next()??, parts.next());
@@ -23,8 +35,9 @@ pub fn timestamp(text: &str) -> Option<i64> {
     let second = second.unwrap_or(Some(0))?;
     let fraction = fraction.unwrap_or("0");
     let is_number = !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit());
-    let micros = fraction.bytes().chain([b'0'; 6]).take(6).fold(0, |number, digit| number * 10 + digit as i64 - b'0' as i64);
-    (exists && second < 60 && is_number).then_some(self::date(date)? * DAY + hour * HOUR + minute * MINUTE + second * SECOND + micros)
+    let nanos = fraction.bytes().chain([b'0'; 9]).take(9).fold(0, |number, digit| number * 10 + digit as i64 - b'0' as i64);
+    let time = hour * HOUR + minute * MINUTE + second * SECOND;
+    (exists && second < 60 && is_number).then_some(((self::date(date)? * DAY + time) / SECOND, nanos))
 }
 
 /// The parts of an interval. They are added in this order.
@@ -105,6 +118,20 @@ mod tests {
         }
         for text in ["", "10:00", "1970-01-01 10", "1970-01-01 24:00", "1970-01-01 10:60", "1970-01-01 10:00:60", "1970-01-01 10:00.5", "1970-01-01 10:00:00.", "1970-01-01 10:00:00Z", "1970-01-32 10:00", "1970-01-01 10:00:00.x"] {
             assert_eq!(timestamp(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn nanoseconds() {
+        for (text, expected) in [
+            ("1970-01-01 00:00:00.0000019", Some(1900)),
+            ("1969-12-31 23:59:59.9999999999", Some(-1)),
+            ("2262-04-11 23:47:16.854775807", Some(i64::MAX)),
+            ("2262-04-11 23:47:16.854775808", None),
+            ("1677-09-21 00:12:43.145224192", Some(i64::MIN)),
+            ("1677-09-21", None),
+        ] {
+            assert_eq!(timestamp_ns(text), expected, "{text}");
         }
     }
 

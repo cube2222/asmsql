@@ -62,6 +62,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Sorting by strings works,** also for groups, and in rows that are sorted by something else. So all five tracks are merged since 2026-12-24.
 - **Still open:** careful measurements of all tracks, also on the M4, and whether older queries got slower. They need a machine where nothing else is running.
 - **Running now,** with an agent each on the [remote machine](#practical-notes): the base for [JSON and CSV](research/20261224-json-and-csv-plan.md), and [functions](research/20261224-functions-plan.md). Kuba agreed to start them before joins.
+- **After these two are merged, we measure first,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
 
 #### Strings
 
@@ -103,7 +104,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### Small: columns with true or false
 
-**Plan,** once the [functions](research/20261224-functions-plan.md) are merged. (Kuba, 2026-12-24) Parquet columns with true or false can't be read yet, so even `SELECT *` fails on files that have one.
+**Plan,** once the [functions](research/20261224-functions-plan.md) and the base for JSON and CSV are merged and measured. (Kuba, 2026-12-24) Parquet columns with true or false can't be read yet, so even `SELECT *` fails on files that have one.
 
 - **Both encodings that writers use for them:** plain, with one bit per value, and runs, as for definition levels.
 - **Everywhere:** in results, as conditions, as keys, in `min` and `max`, for sorting, and with nulls. Conditions already give such values, so most of it should work once the column can be read.

@@ -63,7 +63,8 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Still open:** the same on the M4 and on the Graviton5 with 8 cores, which only a session on the laptop can start.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
 - **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. (2026-12-24)
-- **Running now,** on the [remote machine](#practical-notes): one agent for [JSON and one for CSV](research/20261224-json-and-csv-plan.md#the-base).
+- **[Fast CSV](research/20261224-json-and-csv-plan.md#fast-csv) is merged** since 2026-12-24. It fixed the query that was slower.
+- **Running now,** on the [remote machine](#practical-notes): one agent for [JSON](research/20261224-json-and-csv-plan.md#the-base).
 
 #### Strings
 
@@ -134,7 +135,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 5. JSON and CSV
 
-**The [base](research/20261224-json-and-csv-plan.md#the-base) is done** on 2026-12-24. Both formats work, but finding the fields is still simple Rust code. One agent each for JSON and for CSV comes next.
+**The [base](research/20261224-json-and-csv-plan.md#the-base) is done** on 2026-12-24. Generated kernels find the fields in [CSV files](research/20261224-json-and-csv-plan.md#fast-csv), and are being built for JSON.
 
 - **Generated code does the parsing,** as [idea.md](idea.md) asks for, and only converts fields that a query uses.
 - **One large file is split between all threads.** In OctoSQL, splitting lines ran on a single core.
@@ -267,7 +268,7 @@ crates/compiler/            SQL → functions for the backend
   src/generate/texts.rs         strings in groups: comparing keys, the largest and smallest ones, and copying them
   src/hash.rs                 the hash function that both of these have to match
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
-  src/lines/                  generates the kernels that turn fields of JSON and CSV files into values
+  src/lines/                  generates the kernels that turn fields of JSON and CSV files into values, and in `csv/` those that find them
   src/sort.rs                 generates the kernels for sorting
   src/sort/                     the ones for strings: `texts.rs` for comparing and copying them, `tree.rs` for finding the part of a row
   tests/                      random pipelines, encoded data, Snappy pages, rows to sort and strings, compared with simple versions
@@ -275,7 +276,7 @@ crates/compiler/            SQL → functions for the backend
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
-  src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them
+  src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once

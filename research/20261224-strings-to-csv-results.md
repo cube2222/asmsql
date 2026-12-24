@@ -144,6 +144,8 @@ The same two files as in the [plan](20261224-json-and-csv-plan.md#what-matters-m
 
 OctoSQL can't run the queries without a number, and its times are for the whole process.
 
+**CSV got much faster right after this,** see [fast CSV](20261224-json-and-csv-plan.md#fast-csv).
+
 ## Did older queries get slower?
 
 **No, on average they are 3 to 5% faster than before the base for strings and floats.** 37 queries with numbers only, compared with revision `pkmumuop`. Medians of the best run in 6 to 9 processes, which took turns. The old version ran twice, and differed from itself by 0.5% on average.

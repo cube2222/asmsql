@@ -2,7 +2,7 @@
 
 For [step 5](../current_status.md#5-json-and-csv). Kuba asked for this plan on 2026-12-24.
 
-**Status:** Kuba agreed to it on 2026-12-24, and [the base](#the-base) was built on the same day. The agents for JSON and for CSV come next. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
+**Status:** Kuba agreed to it on 2026-12-24, and [the base](#the-base) was built on the same day. [CSV](#fast-csv) is done as well, and JSON is being built. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
 
 ## What matters most
 
@@ -54,7 +54,7 @@ So a field that's only needed in the result is only converted for the rows that 
 ## Types
 
 - **Decided:** column names and types come from the first 1,000 rows, and the parser is generated for them. If a later value doesn't fit, a good error message or any safe result is fine. (Kuba)
-- **Types:** `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE` and `VARCHAR`, as in DuckDB. Timestamps follow once we have them.
+- **Types:** `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `VARCHAR`, as in DuckDB. In JSON, timestamps are still text.
 - **Without statistics,** sums need 128 bits, and calculations need checks. The number of rows isn't known either, so there are two numbers for it:
   - **The most that there can be,** from the size of the file and the shortest possible line. Everything that would give wrong results if there were more rows goes by this, such as whether 32 bits are enough for a count.
   - **An estimate,** from the size of the file and the average length of the lines in the sample. (Kuba's idea, 2026-12-24) It's for choices that only affect speed: how many pieces a `LIMIT` reads first, and whether `ORDER BY` with `LIMIT` keeps only the best rows or sorts all of them. Later also for the order of joins.
@@ -87,8 +87,49 @@ Source: `cargo bench -p cli -- json,` and the same with `csv,`
 **What's missing** is what the next two agents build:
 
 - **JSON:** a generated kernel that finds the fields and guesses the next key, and kernels for strings with escaped characters and for nested values. Today, that's Rust code, which looks at one key after the other.
-- **CSV:** marking delimiters, quotes and line ends with SIMD, which should fix the last column. Other delimiters are only known for `.tsv` files. Files with their columns in another order are an error, and so is an empty line before the header. The first line should also count as names if its values don't fit the types of the others, as in DuckDB and DataFusion.
-- **Both:** timestamps are read as text, errors don't say in which line they are, and invalid UTF-8 isn't noticed. Nothing was measured on S3 or on the M4.
+- **CSV:** [done](#fast-csv).
+- **Both:** errors don't say in which line they are, and invalid UTF-8 isn't noticed. Timestamps in JSON are read as text. Nothing was measured on S3 or on the M4.
+
+## Fast CSV
+
+**Built** on 2026-12-24. It's faster than DuckDB, DataFusion and OctoSQL on all queries that were compared, also the one for the last column, where the base had been slower.
+
+### How it works
+
+1. **Mark.** A kernel goes through a piece of 1 MB once, 128 bytes at a time, and writes a bit for each byte: one set of bits for delimiters, one for line breaks, and one for quotes. If there are quotes, a second kernel removes the marks of everything inside of them.
+2. **Find.** Lines and columns are found by counting these bits, without looking at the file again. The kernel for that is generated for each query, and goes to the next line after the last column that's needed.
+3. **Convert.** As in the base. The end of a text is known from the marks, and a kernel finds the nulls.
+
+**A piece that starts within quotes** is usually no problem. In the wrong state, the first quote that's out of place shows it after a few values. So only the start of a piece is marked for all possible states, and the rest once.
+
+### How fast it is
+
+CPU time in ms for the file with 6M rows and 16 columns, and for synthetic ones of 256 MB. Medians of 3 processes that took turns, measured by the agent that built it, on a busy Graviton5 with 4 cores:
+
+| | Before | After |
+|---|---|---|
+| `count(*)` | 266 | 108 |
+| The 1st column | 309 | 173 |
+| The 6th | 525 | 190 |
+| The 16th, which is the last | 1,005 | 232 |
+| All 16 columns | 1,548 | 842 |
+| The last of 300 short columns | 883 | 42 |
+| 16 columns, all values in quotes | 1,556 | 256 |
+| 20 columns, 80% nulls | 1,748 | 761 |
+| 4 columns with long texts | 75 | 69 |
+
+- **On 10 kinds of synthetic files,** it's 2.2 to 9.3x faster than the better of DuckDB and DataFusion. They differ in the number of columns, the length of values, nulls and quotes.
+- **One column takes less than a third of the time of all of them,** as planned, in files with 16 or more columns. With only 2 columns or with long texts, reading memory takes most of the time, so it's 55 to 77%.
+- **What's left is converting values,** which takes most of the time if all columns are needed.
+- **`SELECT * ... LIMIT 10` got slightly slower,** with 1.09 instead of 0.94 ms, because every query generates its own kernel for finding columns.
+
+### What didn't help
+
+- Prefetching values before they're converted.
+- Mapping the file's memory in larger steps.
+- Loading the marks again every few columns.
+
+Source: the agent's scripts, which weren't kept. `cargo bench -p cli -- csv,` has the queries on the large file
 
 ## Who builds what
 
@@ -133,3 +174,20 @@ Claude chose these while building the base:
 | Whole numbers in JSON that need more than 64 bits | 128 bits | Fails | `DOUBLE` |
 | CSV lines with fewer values than others | Unclear | Fails | Null |
 | CSV lines with more values than others | Unclear | Fails | The others are ignored |
+
+And these came with fast CSV, also from Claude:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Delimiters that are found out | Several | Only `,` | `,` `\|` `;` and tab |
+| Files with their columns in another order | By name | By position, and fails | By name |
+| Names in upper and lower case in different files | Fails | Fails | They match |
+| A file without one of the columns | Fails | Fails | Only fails if a query needs it, as for Parquet |
+| The first line is `1.5,a`, and the second `2,b` | Names | Names | A row, because numbers fit numbers |
+| `;` between values that have decimal commas, with a header | Splits at `,` | A single column | Splits at `;` |
+| Dates and timestamps in the same column | Text | Timestamp | Timestamp |
+| Timestamps with `Z` or `+02:00` | Keep their time zone | Converted to UTC | Converted to UTC |
+| Timestamps without seconds | Timestamp | Text | Timestamp |
+| More than 6 digits for a second | Cut | Nanoseconds | Cut |
+
+**Open: the last row.** For Parquet, Kuba chose a [type for nanoseconds](20261223-sql-semantics.md#nanoseconds), because cutting digits changes results. That would be possible here as well, if the sample has more than 6 digits.

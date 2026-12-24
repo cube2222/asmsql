@@ -103,8 +103,9 @@ enum Others {
     Everywhere,
 }
 
-/// If at least one in this many rows is left after filtering, finding all fields at once is faster.
-const MANY_LEFT: usize = 4;
+/// If more than this share of the rows is left after filtering, it's faster to find all fields at once, and not to go through
+/// these lines again. In percent.
+const MANY_LEFT: usize = 80;
 
 /// Batches with fewer rows than this don't say much about the next ones.
 const SMALL: usize = 64;
@@ -159,7 +160,7 @@ impl<'a, 'b> Batch<'a, 'b> {
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines.
     pub fn next(&mut self) -> Result<Option<usize>> {
         if self.rows >= SMALL {
-            self.buffers.together = self.left * MANY_LEFT >= self.rows;
+            self.buffers.together = self.left * 100 > self.rows * MANY_LEFT;
         }
         if self.at == self.lines.bytes.len() {
             return Ok(None);

@@ -2,7 +2,7 @@
 
 For [step 3](../current_status.md#3-joins). Kuba asked for this plan on 2026-12-24, and pointed out that the order of joins and the strategy can change performance a lot. So these two get most of the space.
 
-**Status: a proposal from Claude.** Kuba decided three of the four [choices](#choices) on the same day. The first one, the approach itself, is still open. He asked [why others don't do it](#why-others-dont-do-this), and how samples help.
+**Status: a proposal from Claude.** Kuba decided three of the four [choices](#choices) on the same day. The first one, the approach itself, is still open. After Kuba's questions about it, there's now a part on [why others don't do this](#why-others-dont-do-this), and a [test on real data](#tried-on-real-data).
 
 **All measurements here are rough.** They're from a Graviton5 with 4 cores, while two agents were working on it. The code is in `local/experiments/joins`, which isn't checked in.
 
@@ -107,7 +107,7 @@ If a table turns out to be empty, the query can stop right there.
 
 ### Which table comes last
 
-**With 8 tables, there are only 8 candidates,** and not thousands of orders. For each one, we estimate how many rows are stored and looked up in total. Storing a row counts several times as much. The cheapest one wins.
+**A simple rule is enough:** the next table to store is always the one with the fewest rows left. It has to be one that shares keys with only a single table that isn't finished yet, because its rows are looked up from there. Whatever is left at the end comes last. So nothing has to search through thousands of orders.
 
 **The numbers come from three places,** from cheap to exact:
 
@@ -135,6 +135,29 @@ If a table turns out to be empty, the query can stop right there.
 
 **Why a rough estimate is enough** (our reasoning, not measured): if two tables are about equally large, both choices are fine. A mistake is only expensive if one is much larger, and that's easy to see in a sample.
 
+### Tried on real data
+
+We tested the rule before building anything, on 2026-12-24, with the 113 queries of the [Join Order Benchmark](#choices). They join 4 to 17 tables with up to 36M rows, about movies and actors. A script chose the order, and DuckDB 2.0.1 ran both that one and its own. So only the order is different. Best of 3 runs each, on 4 cores that other agents used as well:
+
+| Time compared with DuckDB's own order | With samples | With exact numbers |
+|---|---|---|
+| Average | 0.87 | 0.84 |
+| Median | 0.92 | 0.92 |
+| 9 of 10 queries are below | 1.14 | 1.11 |
+| At least 10% faster | 53 queries | 54 |
+| At least 10% slower | 15 queries | 13 |
+| The worst | 1.5 | 1.5 |
+
+- **The simple rule is slightly better than DuckDB's optimizer.** The time for choosing isn't included, though, while DuckDB's times include its own.
+- **Samples are nearly as good as exact numbers,** with 3% more time on average. They had 2,048 rows from 64 places in each table.
+- **One query isn't in the last row,** where our order took 3.7 times as long (82 instead of 22 ms). One of its tables ends up empty, so our engine could stop before reading the last one, which DuckDB doesn't do in that order.
+- **For TPC-H's joins,** both orders took the same time, within 6%, except for Q5 with 43 instead of 37 ms. As planned, `orders` came last in Q8, Q9 and Q12, and `part` in Q14.
+- **All results were the same.**
+
+**What the test added to the plan:** a finished table can filter every other one that has the same key, not only the one that looks it up in the end. In Q5, the five Asian countries then also filter `customer`, and 78,000 instead of 380,000 rows are stored. The table above is from before that.
+
+Source: `local/experiments/joins/job.py`, which isn't checked in
+
 ### Many matches, and cycles
 
 - **All lookups come first, and then the copies.** If a row has several matches in several tables, those with the fewest matches are copied first.
@@ -147,7 +170,8 @@ If a table turns out to be empty, the query can stop right there.
 
 - **Two large tables that hardly filter each other.** One of them has to be stored. That's the same for every engine.
 - **A large table is stored although the last one only needs a few of its rows.** The example is `orders` in Q9, if `lineitem` came last. Choosing by what's left avoids that in TPC-H, but not always. A filter in the other direction would help, and is a [loose idea](#loose-ideas).
-  - **This is the main risk of the plan.** In the paper with the Join Order Benchmark, plans that store all tables but one took up to 6.8 times as long as the best ones, because of large tables. Their tables weren't filtered by the smaller ones first, which ours are. How much that helps has to be measured with that benchmark. ([Leis et al. 2015](https://www.vldb.org/pvldb/vol9/p204-leis.pdf), table 2)
+  - **This looked like the main risk of the plan.** In the paper with the Join Order Benchmark, plans that store all tables but one took up to 6.8 times as long as the best ones, because of large tables. ([Leis et al. 2015](https://www.vldb.org/pvldb/vol9/p204-leis.pdf), table 2) Their tables weren't filtered by the smaller ones first, as ours are, and with that, it [didn't happen](#tried-on-real-data).
+- **Reading is ignored so far.** The rule only counts rows. But a slow filter, such as `LIKE` on 4M names, is cheaper if another table has already removed most rows. That's probably why some queries were up to 1.5 times slower than in DuckDB's order.
 - **Cycles where every key repeats often,** such as finding triangles in a graph. That needs other algorithms.
 
 ### What's left for an optimizer
@@ -209,7 +233,7 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 1. **The base, first:** several tables in the front end and in plans, one simple hash table, lookups as filters, and inner joins from SQL to result. The last table is simply the largest one.
 2. **Then three agents:**
    - **Tables and lookups:** bitmaps, generated kernels, filters in front, building in parallel, and keys of all types.
-   - **The order:** samples, costs, choosing again, cycles, conditions from `OR`, and skipping row groups.
+   - **The order:** samples, the rule from above, cycles, conditions from `OR`, and skipping row groups.
    - **Kinds of joins:** outer, semi and anti joins, several matches, and conditions next to the keys.
 
 ## Testing
@@ -229,7 +253,7 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 1. **Open: the approach itself,** which means choosing the last table with samples and real numbers, instead of a classical optimizer that searches through all orders with estimates. The [optimizer note](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) had planned "a proper way to choose the join order", and this would be it.
 2. **Agreed: no promised order of rows for joins** without `ORDER BY`. Otherwise, we couldn't choose the last table freely. DuckDB returned a different order in each of three runs.
 3. **Agreed: simple subqueries in `FROM`,** without groups or limits, are merged into the query around them. It's a small addition, and Q7, Q8 and Q9 will then run as well.
-4. **Agreed: the Join Order Benchmark** as another indicator besides TPC-H. It has 113 queries over real movie data with 21 tables, up to 17 joins, and columns that depend on each other. TPC-H's data is too even to show bad estimates. The data is 3.6 GB as CSV, and the authors still [offer it](https://event.cwi.nl/da/job/imdb.tgz).
+4. **Agreed: the Join Order Benchmark** as another indicator besides TPC-H. It has 113 queries over real movie data with 21 tables, up to 17 joins, and columns that depend on each other. TPC-H's data is too even to show bad estimates. The data is 3.6 GB as CSV, and [CWI](https://event.cwi.nl/da/job/imdb.tgz) still offers it. The queries are on [GitHub](https://github.com/gregrahn/join-order-benchmark).
 
 ## Loose ideas
 

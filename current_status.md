@@ -610,6 +610,8 @@ Beyond what's in `clarifications.md`:
 
 - `local/data`: integer data (20M rows) as a DuckDB database and Parquet, plus 10 ClickBench partitions (`hits_0`, `hits_10`, ... `hits_90`), about 3 GB in total, and TPC-H at scale factor 1 as Parquet (about 0.5 GB)
 - `local/data/reviews/books.json`: the first 1.05 GB of [book reviews from Amazon](research/20261223-file-formats.md#what-skipping-fields-is-worth), and `local/data/csv/lineitem.csv`, for reading JSON and CSV
+- `local/data/tpch/tables`: all eight TPC-H tables at scale factor 1, from DuckDB, for joins
+- `local/data/job`: the [Join Order Benchmark](research/20261224-joins-plan.md#choices), as 21 Parquet files (1.8 GB), with its queries. `imdb.tgz` is the original
 - `local/data/strings`: strings of different lengths and encodings, with the scripts that measured them
 - `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.9 GB)
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0

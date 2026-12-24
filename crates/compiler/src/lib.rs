@@ -30,7 +30,9 @@ pub use plan::{
 };
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{SortFn, SortState, Sorter, logarithm};
-pub use text::{SHORT_TEXT, TEXT_SLACK, Text, TextFn, TextFunction, compare_texts};
+pub use text::{
+    CompareFn, End, Pattern, SHORT_TEXT, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, compare_columns, compare_texts, compare_with,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

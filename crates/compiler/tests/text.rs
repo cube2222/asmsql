@@ -1,7 +1,10 @@
 //! Compares the kernels for functions of strings with simple versions.
 
 use backend::{Builder, Kernel, P, Pool};
-use compiler::{ColumnType, TEXT_SLACK, Text, TextFn, TextFunction, compare_texts};
+use compiler::{
+    ColumnType, CompareFn, Comparison, End, Pattern, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, compare_columns, compare_texts,
+};
+use std::ops::Range;
 
 /// SplitMix64.
 struct Random(u64);
@@ -44,42 +47,216 @@ fn strings(random: &mut Random) -> Vec<Vec<u8>> {
     all
 }
 
-/// Each string at the end of its own memory. What comes after it is different every time.
-fn views(strings: &[Vec<u8>], random: &mut Random) -> (Vec<Vec<u8>>, Vec<Text>) {
-    let memory: Vec<Vec<u8>> = strings.iter().map(|text| [&text[..], &[(); TEXT_SLACK].map(|()| random.next() as u8)].concat()).collect();
-    let views = memory.iter().zip(strings).map(|(memory, text)| Text::new(&memory[..text.len()])).collect();
-    (memory, views)
+/// Strings with characters of all lengths in both cases. Many of them have some of the same words.
+fn texts(random: &mut Random) -> Vec<Vec<u8>> {
+    const WORDS: [&str; 22] = [
+        "a", "A", "ab", "kiosk", "Kiosk", "\u{212a}İosk", "é", "É", "straße", "STRAẞE", "рост", "РОСТ", "€", "😀", " ", "%", "_", "\\", "aaa", "Ⱥx", "ⱥX",
+        "a longer one with 32 characters.",
+    ];
+    let text = |random: &mut Random| {
+        let most = [2, 4, 12][random.below(3)];
+        (0..random.below(most)).map(|_| WORDS[random.below(WORDS.len())]).collect::<String>().into_bytes()
+    };
+    (0..60).map(|_| text(random)).collect()
+}
+
+/// A pattern that often matches this text.
+fn pattern(text: &str, random: &mut Random) -> String {
+    let mut pattern = String::new();
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() || random.below(4) == 0 {
+        match random.below(12) {
+            0 | 1 => {
+                pattern.push('%');
+                (0..random.below(6)).for_each(|_| _ = chars.next());
+            }
+            2 => pattern.extend(chars.next().map(|_| '_')),
+            3 => pattern.push(['%', '_', 'a', 'k', 'É', '\\'][random.below(6)]),
+            _ => {
+                for char in chars.by_ref().take(1 + random.below(20)) {
+                    pattern.extend(if ['%', '_', '\\'].contains(&char) && random.below(4) > 0 { Some('\\') } else { None });
+                    pattern.push(char);
+                }
+            }
+        }
+    }
+    pattern
+}
+
+fn range(bytes: &[u8]) -> Range<usize> {
+    bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len()
+}
+
+/// Each string at the end of its own memory. What comes after it is different every time, and so is what comes after all
+/// of them.
+struct Views {
+    memory: Vec<Vec<u8>>,
+    views: Vec<Text>,
+    count: usize,
+}
+
+impl Views {
+    fn new(strings: &[Vec<u8>], random: &mut Random) -> Views {
+        let memory: Vec<Vec<u8>> = strings.iter().map(|text| [&text[..], &[(); TEXT_SLACK].map(|()| random.next() as u8)].concat()).collect();
+        let mut views: Vec<Text> = memory.iter().zip(strings).map(|(memory, text)| Text::new(&memory[..text.len()])).collect();
+        views.extend((0..TEXT_SLACK / size_of::<Text>()).map(|_| Text { first: random.next(), rest: random.next() }));
+        Views { memory, views, count: strings.len() }
+    }
+
+    fn all(&self) -> &[Text] {
+        &self.views[..self.count]
+    }
+
+    fn ranges(&self) -> Vec<Range<usize>> {
+        let views = self.views.as_ptr_range();
+        self.memory.iter().map(|memory| range(memory)).chain([views.start as usize..views.end as usize]).collect()
+    }
+}
+
+/// Runs the kernel, and the interpreter as well if `interpreted`, and compares the results where `matters` is true.
+fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interpreted: bool, matters: impl Fn(&[u8]) -> bool) {
+    let width = function.stored().width();
+    let code = function.generate();
+    let mut all = vec![];
+    let mut results = vec![0x55; strings.len() * width];
+    let arguments = [views.views.as_ptr() as u64, strings.len() as u64, results.as_mut_ptr() as u64];
+    if interpreted {
+        let ranges = [views.ranges(), function.memory(), vec![range(&results)]].concat();
+        unsafe { code.interpret(&arguments, &ranges) };
+        all.push(("interpreted", results.clone()));
+        results.fill(0x55);
+    }
+    let kernel = Kernel::new(&code.allocate(Pool::ALL));
+    unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), strings.len(), results.as_mut_ptr()) };
+    all.push(("compiled", results));
+    for (how, results) in all {
+        for (text, result) in strings.iter().zip(results.chunks(width)).filter(|(text, _)| matters(text)) {
+            let expected = function.apply(text);
+            assert!(function.bounds().contains(expected as i128));
+            assert_eq!(result, &expected.to_le_bytes()[..width], "{function:?} of {:?} should be {expected}, {how}", String::from_utf8_lossy(text));
+        }
+    }
 }
 
 #[test]
 fn functions() {
     for seed in 0..50 {
         let mut random = Random(seed);
-        let strings = strings(&mut random);
-        let (memory, views) = views(&strings, &mut random);
-        assert!(views.iter().zip(&strings).all(|(view, text)| unsafe { view.bytes() } == *text));
-        let mut functions = vec![TextFunction::Length, TextFunction::Hash, TextFunction::Prefix];
+        let strings = [strings(&mut random), texts(&mut random)].concat();
+        let views = Views::new(&strings, &mut random);
+        assert!(views.all().iter().zip(&strings).all(|(view, text)| unsafe { view.bytes() } == *text));
+        let mut functions = vec![TextFunction::Length, TextFunction::Characters, TextFunction::Hash, TextFunction::Prefix];
         functions.extend(strings.iter().map(|text| TextFunction::Equals(text[..].into())));
         for function in functions {
-            let width = function.stored().width();
-            let expected: Vec<i64> = strings.iter().map(|text| function.apply(text)).collect();
-            assert!(expected.iter().all(|result| function.bounds().contains(*result as i128)));
-            let expected: Vec<u8> = expected.iter().flat_map(|result| result.to_le_bytes().into_iter().take(width)).collect();
-            let code = function.generate();
-            let mut results = [vec![0x55; expected.len()], vec![0x55; expected.len()]];
+            check(&function, &strings, &views, true, |_| true);
+        }
+    }
+}
 
-            let range = |bytes: &[u8]| bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len();
-            let mut ranges: Vec<_> = memory.iter().map(|memory| range(memory)).collect();
-            ranges.extend([views.as_ptr() as usize..views.as_ptr_range().end as usize, range(&results[0])]);
-            if let TextFunction::Equals(text) = &function {
-                ranges.push(range(text));
+#[test]
+fn ranges_and_lists() {
+    for seed in 0..60 {
+        let random = &mut Random(seed);
+        let strings = [strings(random), texts(random)].concat();
+        let views = Views::new(&strings, random);
+        // Constants of different sizes need different code.
+        let mut pick = |most: usize| loop {
+            let text = &strings[random.below(strings.len())];
+            if text.len() <= most {
+                return End::new(text, random.below(2) == 0);
             }
-            let arguments = [views.as_ptr() as u64, views.len() as u64, results[0].as_mut_ptr() as u64];
-            unsafe { code.interpret(&arguments, &ranges) };
-            assert_eq!(results[0], expected, "{function:?}, interpreted");
-            let kernel = Kernel::new(&code.allocate(Pool::ALL));
-            unsafe { kernel.function::<TextFn>()(views.as_ptr(), views.len(), results[1].as_mut_ptr()) };
-            assert_eq!(results[1], expected, "{function:?}");
+        };
+        for i in 0..40 {
+            let most = [4, 12, 1000][i % 3];
+            let range = match i % 4 {
+                0 => TextRange { from: Some(pick(most)), to: None },
+                1 => TextRange { from: None, to: Some(pick(most)) },
+                _ => TextRange { from: Some(pick(most)), to: Some(pick(most)) },
+            };
+            check(&TextFunction::Within(range.clone()), &strings, &views, i < 8, |_| true);
+
+            let other = TextRange { from: Some(pick(most)).filter(|_| i % 5 > 0), to: Some(pick(most)).filter(|_| i % 7 > 0) };
+            let [and, or] = [range.clone().and(other.clone()), range.clone().or(other.clone())];
+            for text in &strings {
+                assert_eq!(and.contains(text), range.contains(text) && other.contains(text), "{text:?} in {range:?} and {other:?}");
+                assert!(or.contains(text) || !range.contains(text) && !other.contains(text), "{text:?} in {range:?} or {other:?}");
+                let start = TextRange::starting_with(&pick(most).text);
+                assert_eq!(start.contains(text), text.starts_with(&start.from.as_ref().unwrap().text), "{text:?} in {start:?}");
+            }
+        }
+        for i in 0..12 {
+            let size = [1, 3, 4, 5, 9, 50][i % 6];
+            let texts = (0..size).map(|_| pick([4, 12, 1000][i % 3]).text).collect();
+            check(&TextFunction::In(TextList::new(texts).into()), &strings, &views, i < 6, |_| true);
+        }
+    }
+}
+
+#[test]
+fn patterns() {
+    let mut matching = 0;
+    for seed in 0..150 {
+        let random = &mut Random(seed);
+        // Also bytes that aren't UTF-8. What these match doesn't matter.
+        let texts = texts(random);
+        let strings = [strings(random), texts.clone()].concat();
+        let views = Views::new(&strings, random);
+        let is_text = |text: &[u8]| std::str::from_utf8(text).is_ok();
+        for i in 0..60 {
+            let pattern = pattern(str::from_utf8(&texts[random.below(texts.len())]).unwrap(), random);
+            let function = TextFunction::Like(Pattern::new(&pattern, Some('\\'), i % 2 == 0).into());
+            check(&function, &strings, &views, i < 6, is_text);
+            matching += texts.iter().filter(|text| function.apply(text) == 1).count();
+        }
+    }
+    println!("{matching} matches");
+    assert!(matching > 60_000);
+}
+
+/// Matches at every position, and strings of every length around the size of a block.
+#[test]
+fn places_of_matches() {
+    let random = &mut Random(1);
+    for needle in ["q", "qx", "qxz", "longer than sixteen bytes", "q_x", "Kq"] {
+        let mut strings = vec![];
+        for len in [40, 63, 64, 65, 127, 128, 129, 200] {
+            for at in 0..len {
+                let mut text = vec![b'q'; len];
+                text.iter_mut().step_by(1 + random.below(3)).for_each(|byte| *byte = b'-');
+                let needle = needle.replace('_', "é");
+                text.splice(at..(at + needle.len()).min(len), needle.bytes());
+                strings.push(text);
+            }
+        }
+        let views = Views::new(&strings, random);
+        for pattern in ["%N%", "%N", "N%", "_%N", "%N%N%", "%N%-", "%-%N%-%"] {
+            for ignores_case in [false, true] {
+                let pattern = Pattern::new(&pattern.replace('N', needle), None, ignores_case);
+                check(&TextFunction::Like(pattern.into()), &strings, &views, false, |_| true);
+            }
+        }
+    }
+}
+
+#[test]
+fn comparing_columns() {
+    const OPS: [Comparison; 6] = [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];
+    let kernels = OPS.map(|op| Kernel::new(&compare_columns(op).allocate(Pool::ALL)));
+    for seed in 0..60 {
+        let random = &mut Random(seed);
+        let left = strings(random);
+        let right: Vec<Vec<u8>> = left.iter().map(|text| if random.below(2) == 0 { text.clone() } else { left[random.below(left.len())].clone() }).collect();
+        let [a, b] = [&left, &right].map(|strings| Views::new(strings, random));
+        for (op, kernel) in OPS.into_iter().zip(&kernels) {
+            let expected: Vec<i32> = left.iter().zip(&right).map(|(a, b)| op.holds(a.cmp(b) as i64, 0) as i32).collect();
+            let mut results = vec![0i32; expected.len()];
+            let arguments = [a.views.as_ptr() as u64, b.views.as_ptr() as u64, left.len() as u64, results.as_mut_ptr() as u64];
+            let ranges = [a.ranges(), b.ranges(), vec![results.as_ptr() as usize..results.as_ptr_range().end as usize]].concat();
+            unsafe { compare_columns(op).interpret(&arguments, &ranges) };
+            assert_eq!(results, expected, "{op:?}, interpreted");
+            results.fill(7);
+            unsafe { kernel.function::<CompareFn>()(a.views.as_ptr(), b.views.as_ptr(), left.len(), results.as_mut_ptr().cast()) };
+            assert_eq!(results, expected, "{op:?}");
         }
     }
 }
@@ -108,11 +285,10 @@ fn comparing_two() {
             other[at] ^= 1 << random.below(8);
             strings.extend([text[..at].to_vec(), [&text[..], &[0]].concat(), other, text]);
         }
-        let (memory, views) = views(&strings, &mut random);
-        let ranges: Vec<_> = memory.iter().map(|m| m.as_ptr() as usize..m.as_ptr() as usize + m.len()).collect();
-        let ranges = [ranges, vec![views.as_ptr() as usize..views.as_ptr_range().end as usize]].concat();
-        for (a, left) in strings.iter().zip(&views) {
-            for (b, right) in strings.iter().zip(&views) {
+        let views = Views::new(&strings, &mut random);
+        let ranges = views.ranges();
+        for (a, left) in strings.iter().zip(views.all()) {
+            for (b, right) in strings.iter().zip(views.all()) {
                 let expected = a.cmp(b) as i64;
                 let arguments = [left, right].map(|text| &raw const *text as u64);
                 if seed < 2 {

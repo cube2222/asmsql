@@ -1,8 +1,15 @@
 //! Strings, and functions of them. While a column is read, a kernel calculates a function for many strings at once.
 
+mod like;
+mod order;
+mod search;
+
 use crate::{Bounds, ColumnType, Type};
-use backend::{BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
-use std::{array::from_fn, fmt, sync::Arc};
+use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
+pub use like::Pattern;
+pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
+use like::is_continuation;
+use std::{array::from_fn, fmt, ops::Range, sync::Arc};
 
 /// A string the way generated code sees it: its length in 32 bits, and then all of its bytes with zeros after
 /// them, or the first 4 bytes and the address of all of them.
@@ -58,15 +65,24 @@ impl Text {
 pub enum TextFunction {
     /// Whether it's the same string.
     Equals(Arc<[u8]>),
+    /// Whether it's in this range, which has at least one end.
+    Within(TextRange),
+    /// Whether it's one of these.
+    In(Arc<TextList>),
+    /// Whether it matches the pattern.
+    Like(Arc<Pattern>),
     /// In bytes.
     Length,
+    /// The number of characters in UTF-8, going by their first bytes.
+    Characters,
     /// Any number, but always the same one for the same string.
     Hash,
     /// The first 8 bytes, with zeros after the end, as a number that has the same order.
     Prefix,
 }
 
-/// Takes strings, how many there are, and where to write the results. Always returns 0.
+/// Takes strings, how many there are, and where to write the results. Always returns 0. It must be possible to read
+/// [`TEXT_SLACK`] bytes after the last [`Text`].
 pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8) -> u64;
 
 const HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -77,9 +93,9 @@ const SIGN: u64 = 1 << 63;
 impl TextFunction {
     pub fn ty(&self) -> Type {
         match self {
-            TextFunction::Equals(_) => Type::Boolean,
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
-            TextFunction::Length | TextFunction::Prefix => Type::Int64,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix => Type::Int64,
         }
     }
 
@@ -90,8 +106,9 @@ impl TextFunction {
 
     pub fn bounds(&self) -> Bounds {
         match self {
-            TextFunction::Equals(_) => Type::Boolean.limits(),
-            TextFunction::Length => Bounds::new(0, i32::MAX as i64),
+            TextFunction::Like(pattern) if pattern.matches_all() => Bounds::constant(1),
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
+            TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
             TextFunction::Prefix => Bounds::ANY,
         }
@@ -103,7 +120,11 @@ impl TextFunction {
         let word = |from: usize| from_fn(|i| text.get(from + i).copied().unwrap_or(0));
         match self {
             TextFunction::Equals(other) => (**other == *text) as i64,
+            TextFunction::Within(range) => range.contains(text) as i64,
+            TextFunction::In(list) => list.contains(text) as i64,
+            TextFunction::Like(pattern) => pattern.matches(text) as i64,
             TextFunction::Length => text.len() as i64,
+            TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
             TextFunction::Hash => {
                 let Text { first, rest } = Text::new(text);
                 let mut words = vec![first];
@@ -132,7 +153,7 @@ impl TextFunction {
         let start = f.place_here();
         let (first, rest) = f.ldp_x(input, 0);
         let (first, rest) = (f.variable(first), f.variable(rest));
-        let result = self.emit(&mut f, first, rest);
+        let result = self.emit(&mut f, TextVars { first, rest, place: input });
         match self.stored() {
             ColumnType::Int32 => f.str_w(result, out, 0),
             ColumnType::Int64 => f.str_x(result, out, 0),
@@ -153,13 +174,62 @@ impl TextFunction {
 
     /// Emits the calculation for a single string. This can start new blocks. The constants in the function have to
     /// exist for as long as the code does.
-    pub fn emit(&self, f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
+    pub fn emit(&self, f: &mut Builder, text: TextVars) -> Val<X> {
+        let TextVars { first, rest, .. } = text;
         match self {
             TextFunction::Equals(text) => equals(f, first, rest, text),
+            TextFunction::Within(range) => range.emit(f, text),
+            TextFunction::In(list) => list.emit(f, text),
+            TextFunction::Like(pattern) => search::matches(f, text, pattern),
             TextFunction::Length => length(f, first),
+            TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => hash(f, first, rest),
             TextFunction::Prefix => prefix(f, first, rest),
         }
+    }
+
+    /// The strings for which it can be 1, if it's a condition, and whether it's 1 for all of them.
+    pub fn range(&self) -> Option<(TextRange, bool)> {
+        match self {
+            TextFunction::Equals(text) => Some((TextRange::only(text), true)),
+            TextFunction::Within(range) => Some((range.clone(), true)),
+            TextFunction::In(list) => Some((list.range(), false)),
+            TextFunction::Like(pattern) => {
+                let (prefix, is_all) = pattern.prefix();
+                (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
+            }
+            TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix => None,
+        }
+    }
+
+    /// The memory of the function itself that its code reads.
+    pub fn memory(&self) -> Vec<Range<usize>> {
+        let parts: Vec<&[u8]> = match self {
+            TextFunction::Equals(text) => vec![text],
+            TextFunction::Within(TextRange { from, to }) => from.iter().chain(to).map(|end| &*end.text).collect(),
+            TextFunction::In(list) => list.memory().collect(),
+            _ => vec![],
+        };
+        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).collect()
+    }
+}
+
+/// A string in generated code, as the two numbers of a [`Text`].
+#[derive(Clone, Copy)]
+pub struct TextVars {
+    pub first: Var<X>,
+    pub rest: Var<X>,
+    /// Where both are in memory. It must be possible to read [`TEXT_SLACK`] bytes after them.
+    pub place: Var<P>,
+}
+
+impl TextVars {
+    /// Where its bytes are, also if they are part of the two numbers.
+    fn start(self, f: &mut Builder) -> Val<P> {
+        let len = length(f, self.first);
+        let (inside, outside) = (f.add_p_imm(self.place, 4), address(f, self.rest));
+        let most = f.constant::<X>(SHORT_TEXT as u64);
+        f.select_p(len, Cond::BelowEq, most, inside, outside)
     }
 }
 
@@ -290,6 +360,62 @@ fn equals(f: &mut Builder, first: Var<X>, rest: Var<X>, text: &Arc<[u8]>) -> Val
     f.compare_x(different, Cond::Eq, zero)
 }
 
+/// Counts the first bytes of all characters, 16 bytes at a time.
+fn characters(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
+    // As signed numbers, all others are up to this one.
+    let last_other = f.constant::<B16>([0xbf; 16]);
+    let count = |f: &mut Builder, bytes: Val<B16>, matters: Option<Val<B16>>| {
+        let mut firsts = f.cmgt_16b(bytes, last_other);
+        if let Some(matters) = matters {
+            firsts = f.and(firsts, matters);
+        }
+        let firsts = f.ushr_16b(firsts, 7);
+        let sum = f.uaddlv_16b(firsts);
+        f.fmov_x_d(sum)
+    };
+    // If it's short, the string is in there after its length, and has zeros after it.
+    let len = length(f, first);
+    let len = f.variable(len);
+    let bytes = f.fmov_d_x(first);
+    let bytes = f.ins_high(bytes.cast(), rest);
+    let all = count(f, bytes.cast(), None);
+    let unused = f.constant::<X>(16);
+    let unused = f.sub_x(unused, len);
+    let all = f.sub_x(all, unused);
+    let all = f.variable(all);
+    let done = f.label();
+    f.branch_x_imm(len, Cond::BelowEq, SHORT_TEXT, done);
+
+    let start = address(f, rest);
+    let start = f.variable(start);
+    let zero = f.mov_x_imm(0);
+    f.set(all, zero);
+    let left = f.get(len);
+    let left = f.variable(left);
+    let (next, end) = (f.label(), f.label());
+    f.place(next);
+    f.branch_x_imm(left, Cond::Below, 16, end);
+    let bytes = f.ldr_q(start, 0);
+    let more = count(f, bytes.cast(), None);
+    let more = f.add_x(all, more);
+    f.set(all, more);
+    let after = f.add_p_imm(start, 16);
+    f.set(start, after);
+    let fewer = f.sub_x_imm(left, 16);
+    f.set(left, fewer);
+    f.jump(next);
+    f.place(end);
+    let bytes = f.ldr_q(start, 0);
+    let left = f.dup_16b(left);
+    let numbers = f.constant::<B16>(from_fn(|i| i as u8));
+    let matters = f.cmgt_16b(left, numbers);
+    let more = count(f, bytes.cast(), Some(matters));
+    let more = f.add_x(all, more);
+    f.set(all, more);
+    f.place(done);
+    f.get(all)
+}
+
 fn hash(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
     let multiplier = f.constant::<X>(HASH_MULTIPLIER);
     let done = f.label();
@@ -351,7 +477,11 @@ impl fmt::Debug for TextFunction {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             TextFunction::Equals(text) => write!(f, "Equals({:?})", String::from_utf8_lossy(text)),
+            TextFunction::Within(range) => write!(f, "Within({range:?})"),
+            TextFunction::In(list) => write!(f, "In({list:?})"),
+            TextFunction::Like(pattern) => write!(f, "Like({pattern:?})"),
             TextFunction::Length => write!(f, "Length"),
+            TextFunction::Characters => write!(f, "Characters"),
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::Prefix => write!(f, "Prefix"),
         }

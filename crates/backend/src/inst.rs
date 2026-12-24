@@ -455,6 +455,7 @@ instructions! { cpu;
     fmov_x_d(n: D) -> (d: X) "fmov x{d}, d{n}" [0x9e660000 | n << 5 | d] { n }
     /// Clears the high 64 bits.
     fmov_d_x(n: X) -> (d: D) "fmov d{d}, x{n}" [0x9e670000 | n << 5 | d] { n }
+    dup_16b(n: X) -> (d: B16) "dup v{d}.16b, w{n}" [0x4e010c00 | n << 5 | d] { [n as u8; 16] }
     dup_4s(n: X) -> (d: S4) "dup v{d}.4s, w{n}" [0x4e040c00 | n << 5 | d] { [n as u32; 4] }
     dup_2d(n: X) -> (d: D2) "dup v{d}.2d, x{n}" [0x4e080c00 | n << 5 | d] { [n; 2] }
     dup_lane_4s(n: S4, lane: Lane<3>) -> (d: S4)

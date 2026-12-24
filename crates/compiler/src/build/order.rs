@@ -33,7 +33,7 @@ struct Key {
 const FEWEST_BITS: usize = 8;
 
 impl Packing {
-    /// `None` if there's nothing to sort by, so that any order is right. `rows` is the most that there can be, and
+    /// `None` if there's nothing to sort by, so that any order is right. `rows` is about how many there are, and
     /// `can_fail` says whether something before sorting can fail for some of them.
     pub fn new(ending: &Ending, rows: usize, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = 0;

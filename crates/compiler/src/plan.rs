@@ -141,8 +141,11 @@ impl Column {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
-    /// The number of rows in the table.
-    pub rows: usize,
+    /// The table never has more rows than this. For everything that would give wrong results if it had: whether counts fit in
+    /// 32 bits and sums in 64, and the bounds of both.
+    pub most_rows: usize,
+    /// About how many there are, which can be far off. Only for choosing what's probably faster.
+    pub estimated_rows: usize,
     pub columns: Vec<Column>,
     pub unsupported: Vec<UnsupportedColumn>,
 }

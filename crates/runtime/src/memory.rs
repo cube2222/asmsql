@@ -118,7 +118,7 @@ impl MemoryTable {
             Column { name: name.clone(), ty: c.ty, nullable: c.valid.is_some(), min: c.min, max: c.max }
         };
         let columns = self.names.iter().zip(&self.columns).map(column).collect();
-        Schema { rows: self.rows, columns, unsupported: vec![] }
+        Schema { most_rows: self.rows, estimated_rows: self.rows, columns, unsupported: vec![] }
     }
 
     /// Leaves out the last ones if fewer rows are enough.

@@ -357,6 +357,8 @@ impl Engine {
                         threads = 1;
                         Budget::new(first(1), first(1))
                     }
+                    // If the lines are longer than in the sample, it goes on after these.
+                    () if let Some(rows) = *enough => Budget::new(table.usual_size(rows).saturating_add(first(1)), most),
                     () if pipelines.can_end_early() => Budget::new(first(threads), most),
                     () if table.is_remote() => Budget::new(most, most),
                     () => Budget::new(START_MEMORY.max(first(2 * threads)), most),

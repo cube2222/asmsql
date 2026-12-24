@@ -75,10 +75,28 @@ impl Storage for Started {
     }
 }
 
-/// The average length of a line, at least 1.
-pub fn usual_line(samples: &[Sample]) -> usize {
-    let sum = |of: &dyn Fn(&Sample) -> usize| samples.iter().map(of).sum::<usize>();
-    (sum(&|sample| sample.bytes().len()) / sum(&|sample| sample.breaks()).max(1)).max(1)
+/// How long lines are in the sample, for estimates. All other lines can be much longer or shorter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Density {
+    lines: usize,
+    bytes: usize,
+}
+
+impl Density {
+    pub fn new(samples: &[Sample]) -> Self {
+        let sum = |of: &dyn Fn(&Sample) -> usize| samples.iter().map(of).sum::<usize>().max(1);
+        Density { lines: sum(&|sample| sample.breaks()), bytes: sum(&|sample| sample.bytes().len()) }
+    }
+
+    /// About how many rows there are in this many bytes.
+    pub fn rows(self, bytes: usize) -> usize {
+        (bytes as u128 * self.lines as u128 / self.bytes as u128) as usize
+    }
+
+    /// About how many bytes this many rows take.
+    pub fn bytes(self, rows: usize) -> usize {
+        (rows as u128 * self.bytes as u128).div_ceil(self.lines as u128).try_into().unwrap_or(usize::MAX)
+    }
 }
 
 /// Reads about this many lines, from the first file if it has enough, or else from several. Keeps what it has read.

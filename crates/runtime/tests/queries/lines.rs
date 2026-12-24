@@ -112,7 +112,13 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
     queries.push("SELECT booleans, count(*) FROM t GROUP BY booleans".into());
     queries.push("SELECT count(*), max(dates) FROM t WHERE NOT booleans".into());
     let directory = Directory::new(&format!("lines-test-{rows}"));
-    let expected = expected(&create_table(&columns, &directory.0), &queries);
+    let setup = create_table(&columns, &directory.0);
+    let expected = expected(&setup, &queries);
+    // Sorted rows and those with a limit, whose strings are kept after their batch is done.
+    let texts: Vec<TestColumn> = columns.extract_if(.., |column| column.ty == Type::Text || column.name.starts_with("small")).collect();
+    let sorted = row_queries(&texts, "t", 40 * per_column, 3);
+    columns.extend(texts);
+    let expected_sorted = expected_in_order(&setup, &sorted);
     let filtering = [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder];
     let mut tables = vec![];
     for (i, piece) in pieces.iter().enumerate() {
@@ -125,7 +131,7 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
                 let ty = if column.ty == Type::Int32 { Type::Int64 } else { column.ty };
                 assert!(found.contains(&(column.name.clone(), ty)), "{} should be {ty} in {format:?}: {found:?}", column.name);
             }
-            assert!(table.schema().rows >= rows);
+            assert!(table.schema().most_rows >= rows);
             engine.add("t", table);
             tables.push((format!("{format:?} in pieces of {piece} bytes, {} files", files.len()), engine));
         }
@@ -133,15 +139,18 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
     // Several at once, as each table gets all of them.
     std::thread::scope(|scope| {
         for (name, engine) in &tables {
-            let (queries, expected) = (&queries, &expected);
+            let (queries, expected, sorted, expected_sorted) = (&queries, &expected, &sorted, &expected_sorted);
             scope.spawn(move || {
                 for (query, expected) in queries.iter().zip(expected) {
                     check(&format!("{query} -- {name}"), engine.query(query), expected);
                 }
+                for (query, expected) in sorted.iter().zip(expected_sorted) {
+                    check_rows(name, query, engine.query(&query.sql), expected);
+                }
             });
         }
     });
-    println!("{} queries over {} tables with {rows} rows", queries.len(), tables.len());
+    println!("{} queries over {} tables with {rows} rows", queries.len() + sorted.len(), tables.len());
 }
 
 #[test]
@@ -276,5 +285,49 @@ fn empty_files() {
         }
         let engine = engine_with(10, Filtering::Adaptive);
         assert!(matches!(open(&engine, format, &[""; 0], false), Err(Error::NoFiles)));
+    }
+}
+
+/// How many rows there are is estimated from the sample. If that's wrong, only the way to the result can be another one.
+#[test]
+fn wrong_estimates() {
+    const ROWS: usize = 40_000;
+    let random = &mut Random(9);
+    let values: Vec<i64> = (0..ROWS).map(|_| random.next() as i64 >> 20).collect();
+    // The first lines are either much shorter than the others, or much longer.
+    for (first, count, others) in [(0, 15_000, 300), (3000, 500, 0)] {
+        let text = |row: usize| "x".repeat(if row < count { first } else { others });
+        let json: String = values.iter().enumerate().map(|(row, value)| format!("{{\"v\": {value}, \"row\": {row}, \"s\": \"{}\"}}\n", text(row))).collect();
+        let csv: String = values.iter().enumerate().map(|(row, value)| format!("{value},{row},{}\n", text(row))).collect();
+        for (format, file) in [(LineFormat::Json, json), (LineFormat::Csv { delimiter: b',' }, format!("v,row,s\n{csv}"))] {
+            let engine = |sample: usize| {
+                let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample, piece: 100_000, ..Default::default() }, ..Default::default() });
+                let table = open(&engine, format, &[&file], false).unwrap();
+                let schema = table.schema();
+                assert!(schema.most_rows >= ROWS && schema.estimated_rows <= schema.most_rows);
+                engine.add("t", table);
+                (engine, schema.estimated_rows)
+            };
+            let (wrong, estimate) = engine(400);
+            assert!(if first == 0 { estimate > 4 * ROWS } else { estimate < ROWS / 5 }, "{estimate}");
+            let (right, estimate) = engine(usize::MAX);
+            assert!((ROWS..ROWS + 2).contains(&estimate), "{estimate}");
+
+            let mut sorted = values.clone();
+            sorted.sort();
+            for limit in [1, 100, 5000, 15_000, ROWS - 1, ROWS + 10] {
+                let query = format!("SELECT v FROM t ORDER BY v LIMIT {limit}");
+                let expected: Vec<Vec<Option<i128>>> = sorted.iter().take(limit).map(|value| vec![Some(*value as i128)]).collect();
+                for engine in [&wrong, &right] {
+                    assert_eq!(rows(&engine.query(&query).unwrap()), expected, "{query}");
+                    // Any rows, but each of them only once.
+                    let mut some = rows(&engine.query(&format!("SELECT row FROM t LIMIT {limit}")).unwrap());
+                    some.dedup();
+                    assert_eq!(some.len(), limit.min(ROWS), "{limit} rows of {format:?}");
+                }
+            }
+            let sums = "SELECT row % 10 AS k, count(*), sum(v), max(s) FROM t GROUP BY k ORDER BY k LIMIT 7";
+            assert_eq!(cells(&wrong.query(sums).unwrap()), cells(&right.query(sums).unwrap()));
+        }
     }
 }

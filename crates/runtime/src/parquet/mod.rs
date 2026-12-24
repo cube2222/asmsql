@@ -165,7 +165,8 @@ impl ParquetTable {
             Column { name: c.name.clone(), ty: c.ty, nullable, min, max }
         };
         let columns = self.columns.iter().map(column).collect();
-        Schema { rows: groups().map(|(_, group)| group.rows).sum(), columns, unsupported: self.unsupported.clone() }
+        let rows = groups().map(|(_, group)| group.rows).sum();
+        Schema { most_rows: rows, estimated_rows: rows, columns, unsupported: self.unsupported.clone() }
     }
 
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row

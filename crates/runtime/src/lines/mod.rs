@@ -29,6 +29,7 @@ use crate::{
 use batch::Batch;
 pub use batch::Buffers;
 use compiler::{Converter, LINES_SLACK, Pipelines};
+use sample::Density;
 use split::{Joined, Piece, STATES, Shape, Split, State};
 use std::sync::{Arc, Mutex};
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
@@ -191,10 +192,9 @@ pub struct LineTable {
     files: Vec<LineFile>,
     format: Box<dyn Format>,
     columns: Vec<Column>,
-    /// The most rows that there can be.
-    rows: usize,
-    /// The usual length of a line.
-    line: usize,
+    /// See [`Schema::most_rows`].
+    most_rows: usize,
+    density: Density,
     piece: usize,
     /// How much memory the sample takes.
     in_memory: usize,
@@ -239,11 +239,11 @@ impl LineTable {
             }
         };
         // The last line doesn't need a line break.
-        let rows = files.iter().map(|file| (file.size as usize + 1) / shortest).sum();
+        let most_rows = files.iter().map(|file| (file.size as usize + 1) / shortest).sum();
         let columns = columns.into_iter().map(|(name, ty)| Column::new(name, ty, true)).collect();
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { files, format, columns, rows, line: sample::usual_line(&sample), piece: piece.clamp(1, 1 << 30), in_memory })
+        Ok(LineTable { files, format, columns, most_rows, density: Density::new(&sample), piece: piece.clamp(1, 1 << 30), in_memory })
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -256,12 +256,19 @@ impl LineTable {
     }
 
     pub fn schema(&self) -> Schema {
-        Schema { rows: self.rows, columns: self.columns.clone(), unsupported: vec![] }
+        let size = self.files.iter().map(|file| file.size as usize).sum();
+        let estimated_rows = self.density.rows(size).min(self.most_rows);
+        Schema { most_rows: self.most_rows, estimated_rows, columns: self.columns.clone(), unsupported: vec![] }
     }
 
-    /// The size of the pieces for a query, and whether to read one after the other, given how many rows are enough.
+    /// About how much of the files a query needs, given how many rows are enough.
+    pub(crate) fn usual_size(&self, rows: usize) -> usize {
+        self.density.bytes(rows)
+    }
+
+    /// The size of the pieces for a query, and whether to read one after the other.
     pub(crate) fn piece_size(&self, enough: Option<usize>) -> (usize, bool) {
-        let few = enough.map(|rows| rows.saturating_mul(self.line)).filter(|bytes| *bytes <= FEW);
+        let few = enough.map(|rows| self.usual_size(rows)).filter(|bytes| *bytes <= FEW);
         few.map_or((self.piece, false), |bytes| (bytes.max(SMALLEST_PIECE).min(self.piece), true))
     }
 

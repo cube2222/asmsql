@@ -151,7 +151,7 @@ fn schema(random: &mut Random) -> Schema {
         Column { min, max, ..Column::new(format!("c{i}"), ty, random.chance(50)) }
     });
     let columns = columns.collect();
-    Schema { rows: random.pick(&[1000, 1 << 31, 1 << 33]), columns, unsupported: vec![] }
+    Schema { most_rows: random.pick(&[1000, 1 << 31, 1 << 33]), estimated_rows: random.pick(&[0, 1000, 1 << 33]), columns, unsupported: vec![] }
 }
 
 /// Replaces some of the columns.
@@ -759,7 +759,7 @@ fn totals() {
 
         // The tag is never 0.
         state[0] = 1;
-        let state = repeated(&state, &rows.layout, &totals.halves, times(&mut random, schema.rows));
+        let state = repeated(&state, &rows.layout, &totals.halves, times(&mut random, schema.most_rows));
         failed_later += !check_output(rows, output, &[state], &mut random, &context) as usize;
     }
     println!("{failed} queries failed, and {failed_later} at the end");
@@ -909,7 +909,7 @@ fn best_groups_with_texts() {
 fn conditions_with_nulls() {
     let column = |name: &str, ty, nullable| Column { min: 0, max: 1, ..Column::new(name, ty, nullable) };
     let columns = vec![column("k", Type::Int32, false), column("f", Type::Boolean, true), column("g", Type::Boolean, true)];
-    let schema = Schema { rows: 1000, columns, unsupported: vec![] };
+    let schema = Schema { most_rows: 1000, estimated_rows: 1000, columns, unsupported: vec![] };
     let sql = "SELECT k, sum(f OR g), count(f OR g), sum(f AND g), count(f AND g), max(f OR g), min(f AND NOT g) FROM t GROUP BY k";
     let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
     let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
@@ -935,7 +935,7 @@ fn pipelines_know_whether_they_can_fail() {
     let (small, large) = ((0, 9), (i32::MIN as i64, i32::MAX as i64));
     let columns = vec![column("small", Type::Int32, small.0, small.1), column("large", Type::Int32, large.0, large.1), column("wide", Type::Int64, i64::MIN, i64::MAX)];
     let can_fail = |sql: &str| {
-        let query = parse(&format!("SELECT {sql}"), |_| Ok::<_, Error>(Schema { rows: 1000, columns: columns.clone(), unsupported: vec![] })).unwrap();
+        let query = parse(&format!("SELECT {sql}"), |_| Ok::<_, Error>(Schema { most_rows: 1000, estimated_rows: 1000, columns: columns.clone(), unsupported: vec![] })).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
         pipelines.kind.output().can_fail
     };
@@ -972,7 +972,7 @@ fn pipelines_know_whether_they_can_fail() {
 #[test]
 fn sums_over_huge_tables() {
     let columns = vec![Column::new("a", Type::Int32, false)];
-    let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(Schema { rows: 1 << 40, columns, unsupported: vec![] })).unwrap();
+    let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(Schema { most_rows: 1 << 40, estimated_rows: 1 << 40, columns, unsupported: vec![] })).unwrap();
     let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
     let Kind::Totals(totals) = &pipelines.kind else { panic!() };
     let mut results = Results { slots: vec![0; totals.rows.layout.fields.len()], ..Default::default() };
@@ -1409,7 +1409,7 @@ fn groups() {
         assert_eq!(merged.groups(), same_nans(layout, &expected_merged.table), "{}", context());
 
         // The result, also of groups with much larger sums.
-        let times = times(random, schema.rows);
+        let times = times(random, schema.most_rows);
         let groups: Vec<_> = rows(&expected_merged.table).iter().map(|group| repeated(group, layout, &[], times)).collect();
         failed_later += !check_output(to_rows, output, &groups, random, &context) as usize;
     }
@@ -1424,7 +1424,7 @@ fn layouts() {
         let column = |name: &str, nullable, max: i64| Column { min: -max, max, ..Column::new(name, Type::Int64, nullable) };
         let texts = [("s", false), ("t", true)].map(|(name, nullable)| Column::new(name, Type::Text, nullable));
         let columns = [column("k", false, i64::MAX), column("n", true, max), column("v", false, max)].into_iter().chain(texts).collect();
-        let query = parse(sql, |_| Ok::<_, Error>(Schema { rows, columns, unsupported: vec![] })).unwrap();
+        let query = parse(sql, |_| Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns, unsupported: vec![] })).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
         let Kind::Groups(grouping) = pipelines.kind else { panic!() };
         let layout = grouping.merge.layout;

@@ -260,7 +260,7 @@ mod tests {
         let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            Ok(Schema { rows: 10, columns, unsupported })
+            Ok(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported })
         })
     }
 
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn conditions_on_text() {
         let columns = [("s", Type::Text), ("t", Type::Text), ("a", Type::Int32)].map(|(name, ty)| Column::new(name, ty, true)).to_vec();
-        let schema = Schema { rows: 10, columns, unsupported: vec![] };
+        let schema = Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] };
         let filter = |sql: &str| {
             let plan = parse(&format!("SELECT a FROM x WHERE {sql}"), |_| Ok::<_, Error>(schema.clone()))?.plan;
             let Plan::Project { input, .. } = plan else { panic!("{sql}") };

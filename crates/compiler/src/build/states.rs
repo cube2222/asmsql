@@ -156,7 +156,7 @@ fn texts(keys: &[Key], states: &[Kept]) -> Vec<usize> {
 
 /// Whether 32 bits are enough to count them.
 fn has_few_rows(table: &Table) -> bool {
-    table.schema.rows <= u32::MAX as usize
+    table.schema.most_rows <= u32::MAX as usize
 }
 
 /// All numbers of a group have to fit into a stack frame, and loads and stores have to reach them.
@@ -288,7 +288,7 @@ impl Sum {
         }
         // Adding constants at the end is exact, so this can't fail anymore. With more rows, the product of the
         // count and the offset may not fit.
-        let (value, offset) = if table.schema.rows < 1 << 31 { without_offset(expr) } else { (expr, 0) };
+        let (value, offset) = if table.schema.most_rows < 1 << 31 { without_offset(expr) } else { (expr, 0) };
         match offset.try_into() {
             Ok(offset) => Sum { value: value.clone(), factor: 1, offset },
             Err(_) => Sum { value: expr.clone(), factor: 1, offset: 0 },
@@ -322,13 +322,13 @@ impl Sum {
     /// beyond what the type's limits allow for each row, because the offset is only added at the end.
     pub fn bounds(&self, table: &Table) -> Exact {
         let Bounds { min, max, .. } = table.bounds(&self.value);
-        let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset as i128) * table.schema.rows as i128);
+        let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset as i128) * table.schema.most_rows as i128);
         Exact { min: ends[0].min(ends[1]).min(0), max: ends[0].max(ends[1]).max(0) }
     }
 
     /// Whether 64 bits are enough for all sums and products, which the statistics have to prove.
     pub fn fits(&self, table: &Table) -> bool {
-        let rows = Bounds::new(0, table.schema.rows as i64);
+        let rows = Bounds::new(0, table.schema.most_rows as i64);
         let times = |a: Bounds, b: Bounds| Some(Arithmetic::Multiply.range(a, b)).filter(|exact| exact.fits(Bounds::ANY)).map(|exact| exact.within(Bounds::ANY));
         let sum = times(table.bounds(&self.value), rows).and_then(|sum| times(sum, Bounds::constant(self.factor)));
         let offsets = times(rows, Bounds::constant(self.offset));
@@ -357,7 +357,7 @@ fn without_offset(expr: &Expr) -> (&Expr, i128) {
 
 impl Table<'_> {
     pub fn count_bounds(&self) -> Bounds {
-        Bounds::new(0, self.schema.rows as i64)
+        Bounds::new(0, self.schema.most_rows as i64)
     }
 
     /// All values that the sum of an expression can have, also of only some of the rows.

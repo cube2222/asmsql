@@ -127,7 +127,16 @@ fn queries(columns: &[TestColumn], count: usize, random: &mut Random) -> Vec<Str
             _ => format!("SELECT count(*), sum(n), count({text}), sum(length({text})) FROM t WHERE {filter}"),
         }
     };
-    (0..count).map(|_| query()).collect()
+    let mut queries: Vec<String> = (0..count).map(|_| query()).collect();
+    // Several filters that need the same columns, some of which are also part of the result.
+    for _ in 0..count / 5 {
+        let mut compared = || format!("{} {} {}", columns[random.below(3)].name, random.pick(&["<>", "<", ">="]), columns[random.below(3)].name);
+        let [a, b, c, d] = [compared(), compared(), compared(), compared()];
+        let e = format!("{} > 'k'", columns[random.below(3)].name);
+        let filter = format!("{b} AND {c} AND n + 1 > 5 AND ({d} OR n < 50) AND ({e} OR n > 90) AND ({e} OR m < 50)");
+        queries.push(format!("SELECT n, {a}, {} FROM t WHERE {filter}", columns[random.below(3)].name));
+    }
+    queries
 }
 
 fn compare(rows: usize, count: usize) {
@@ -162,7 +171,7 @@ fn compare(rows: usize, count: usize) {
         }
     });
     let filtered = expected.iter().filter(|rows| rows.is_empty() || matches!(&rows[0][0], Some(Cell::Number(0)))).count();
-    println!("{count} queries over {rows} rows, {filtered} without any rows left");
+    println!("{} queries over {rows} rows, {filtered} without any rows left", queries.len());
 }
 
 #[test]

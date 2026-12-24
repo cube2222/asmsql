@@ -220,8 +220,9 @@ pub struct Batch<'a> {
     /// What the next pipeline gets, by column. Only those that were loaded since rows were filtered out.
     columns: Vec<ColumnBatch>,
     is_loaded: Vec<bool>,
-    /// Columns that were read for all rows.
+    /// Columns that were read for all rows, and whether they were read for only some.
     whole: Vec<Option<ColumnBatch>>,
+    is_partial: Vec<bool>,
     picked: Vec<Picked>,
     /// Output of a filter.
     numbers: Vec<u32>,
@@ -253,6 +254,7 @@ impl<'a> Batch<'a> {
             columns: vec![NOT_LOADED; columns.len()],
             is_loaded: vec![false; columns.len()],
             whole: vec![None; columns.len()],
+            is_partial: vec![false; columns.len()],
             picked: columns.iter().map(|_| Picked::default()).collect(),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
@@ -281,6 +283,7 @@ impl<'a> Batch<'a> {
         self.unused = self.left.take().unwrap_or_else(|| std::mem::take(&mut self.unused));
         self.is_loaded.fill(false);
         self.whole.fill(None);
+        self.is_partial.fill(false);
         self.is_filtered = match self.filters.filtering {
             Filtering::Adaptive => self.filter_first,
             Filtering::First | Filtering::AnyOrder => true,
@@ -358,12 +361,14 @@ impl<'a> Batch<'a> {
                 self.columns[column] = self.picked[column].compare(comparison, sides, rows);
                 continue;
             }
+            debug_assert!(!self.is_partial[column], "nothing is read twice");
             self.columns[column] = match &self.left {
                 None => *self.whole[column].get_or_insert_with(|| source.all(column)),
                 Some(rows) => {
                     // If a later filter leaves even fewer, these are picked from all values again.
                     let is_last = self.last[column] <= position;
                     let some = if is_last && self.whole[column].is_none() { source.some(column, rows) } else { None };
+                    self.is_partial[column] = some.is_some();
                     some.unwrap_or_else(|| {
                         let whole = *self.whole[column].get_or_insert_with(|| source.all(column));
                         self.picked[column].pick(whole, self.types[column], rows)

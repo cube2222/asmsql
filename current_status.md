@@ -115,7 +115,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB, but they aren't fast yet. Three agents [continue from there](research/20261224-joins-plan.md#who-builds-what).
+**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB, but they aren't fast yet. **Running now:** one agent makes [tables and lookups](research/20261224-joins-plan.md#who-builds-what) fast, one builds the choice of the order, and one the simple [subqueries in `FROM`](research/20261224-joins-plan.md#choices). Outer, semi and anti joins come after that, because they change the same files.
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.

@@ -2,7 +2,7 @@
 
 For [step 3](../current_status.md#3-joins). Kuba asked for this plan on 2026-12-24, and pointed out that the order of joins and the strategy can change performance a lot. So these two get most of the space.
 
-**Status: a proposal from Claude.** Kuba hasn't agreed to it yet, and there are [choices](#choices-for-kuba) to make at the end.
+**Status: a proposal from Claude.** Kuba decided three of the four [choices](#choices) on the same day. The first one, the approach itself, is still open. He asked [why others don't do it](#why-others-dont-do-this), and how samples help.
 
 **All measurements here are rough.** They're from a Graviton5 with 4 cores, while two agents were working on it. The code is in `local/experiments/joins`, which isn't checked in.
 
@@ -117,12 +117,29 @@ If a table turns out to be empty, the query can stop right there.
 
 **The choice is made again whenever a table is finished,** until the first large one has to be read. Small tables come first, so by then we know most of what matters. In Q9, for example, we'd know that `part` leaves about 5% of `lineitem`, and that `orders` should come last.
 
+**How good samples are.** 2,048 rows from 8 places in the table, compared with DuckDB's estimates and with what's really there:
+
+| Rows left | DuckDB expects | From the sample | Really |
+|---|---|---|---|
+| `part`, `p_name LIKE '%green%'` | 40,000 | 11,621 | 10,664 |
+| `part`, `p_size < 5` | 40,000 | 18,457 | 16,209 |
+| `part`, one brand and one container | 40,000 | 0 | 211 |
+| `part`, `p_retailprice > 2000` | 40,000 | **0** | **4,950** |
+| `lineitem`, Q12's five conditions | 240,048 | 40,884 | 30,988 |
+| `lineitem`, only green parts | no filter for that | 315,392 | 319,404 |
+
+- **DuckDB assumed that 20% are left** for each filter on `part`, whatever it was. So does DataFusion's setting for filters that it can't estimate.
+- **The last row is where samples help most.** They work with other tables as well, once those are finished.
+- **Samples can't tell apart what's rare,** but "hardly any" is usually all we need to know.
+- **They miss rows that are close together,** as with the prices. So a sample needs more than 8 places, or the smallest and largest values of row groups as a second opinion.
+
 **Why a rough estimate is enough** (our reasoning, not measured): if two tables are about equally large, both choices are fine. A mistake is only expensive if one is much larger, and that's easy to see in a sample.
 
 ### Many matches, and cycles
 
 - **All lookups come first, and then the copies.** If a row has several matches in several tables, those with the fewest matches are copied first.
 - **Tables should hang on keys that are unique, or nearly.** That avoids the trap in Q5, where customers and suppliers only share a country. Whether a key is unique is often visible in the footer, if there are about as many numbers as rows. Otherwise, the sample shows how often keys repeat.
+- **If several tables have the same key,** they form a chain, from the smallest to the largest. In Q9, `part` filters `partsupp`, which has only 43,000 of its 800,000 rows left before it's stored.
 - **Outer joins limit the choice,** because rows without a match have to stay. A table whose rows are all kept can't be filtered by the other one.
 - **If joins form a cycle,** one condition doesn't fit into this picture. It becomes a filter as soon as both of its columns are there. In Q5, that's the condition that customer and supplier are from the same country.
 
@@ -130,7 +147,20 @@ If a table turns out to be empty, the query can stop right there.
 
 - **Two large tables that hardly filter each other.** One of them has to be stored. That's the same for every engine.
 - **A large table is stored although the last one only needs a few of its rows.** The example is `orders` in Q9, if `lineitem` came last. Choosing by what's left avoids that in TPC-H, but not always. A filter in the other direction would help, and is a [loose idea](#loose-ideas).
+  - **This is the main risk of the plan.** In the paper with the Join Order Benchmark, plans that store all tables but one took up to 6.8 times as long as the best ones, because of large tables. Their tables weren't filtered by the smaller ones first, which ours are. How much that helps has to be measured with that benchmark. ([Leis et al. 2015](https://www.vldb.org/pvldb/vol9/p204-leis.pdf), table 2)
 - **Cycles where every key repeats often,** such as finding triangles in a graph. That needs other algorithms.
+
+### What's left for an optimizer
+
+This only replaces the search for a join order, and the estimates behind it. Everything else is still needed: moving filters down to the tables, reading only the columns that are needed, turning subqueries into joins, and grouping before a join if that's better.
+
+### Why others don't do this
+
+- **The idea is old, but was considered too slow.** Filtering all tables by each other goes back to Yannakakis in 1981. Few systems use it, because doing it with hash tables cost more than it gained. Bloom filters changed that in the last few years. ([Zhao et al. 2025](https://arxiv.org/abs/2502.15181), section 2.2)
+- **They are getting there.** DuckDB 2.0 filters the last table with Bloom filters, and there's an [extension](https://duckdb.org/community_extensions/extensions/robust) that goes further. Umbra's authors proposed to do all lookups first.
+- **Most engines fix the whole plan before they start.** Then there's only one chance to be right, and a better number that comes later is of no use. Spark is an exception, and [plans again](https://spark.apache.org/docs/3.5.6/sql-performance-tuning.html) between the stages of a query. For us, it's cheap, because each pipeline is compiled on its own, in about 0.1 ms.
+- **Samples used to be expensive.** On a hard disk, 10 random rows took 30 ms. ([Leis et al. 2017](https://www.cidrdb.org/cidr2017/papers/p9-leis-cidr17.pdf))
+- **They have more to choose from** (our reasoning). With indexes and tables that are sorted or spread over several machines, there are many more plans. We only have files, which have to be read as a whole anyway.
 
 ## The tables
 
@@ -172,7 +202,7 @@ If a table turns out to be empty, the query can stop right there.
 
 **Where both engines agree, we do the same:** null never matches, `NaN` matches `NaN`, and 0 matches -0. `SELECT *` has the columns of all tables, but those in `USING` only once. A name that exists in two tables is an error. (Tried on 2026-12-24 with DuckDB 2.0.1 and DataFusion 56.0.0)
 
-**8 of TPC-H's 22 queries will run:** 1, 3, 5, 6, 10, 12, 14 and 19. With one of the [choices](#choices-for-kuba), it's 11.
+**11 of TPC-H's 22 queries will run:** 1, 3, 5 to 10, 12, 14 and 19. Three of them need simple [subqueries in `FROM`](#choices).
 
 ## Who builds what
 
@@ -194,12 +224,12 @@ If a table turns out to be empty, the query can stop right there.
 - **The chosen order takes at most 1.5 times as long as the best one,** for every query in the benchmark. That's what makes it reliable, and not only fast on average.
 - **Queries without joins don't get slower.**
 
-## Choices for Kuba
+## Choices
 
-1. **The approach itself:** choosing the last table with samples and real numbers, instead of a classical optimizer that searches through all orders with estimates. The [optimizer note](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) had planned "a proper way to choose the join order", and this would be it.
-2. **No promised order of rows for joins** without `ORDER BY`. Otherwise, we couldn't choose the last table freely. DuckDB returned a different order in each of three runs.
-3. **Simple subqueries in `FROM`,** without groups or limits, could be merged into the query around them. It's a small addition, and Q7, Q8 and Q9 would then run as well. I'd include it.
-4. **The Join Order Benchmark** as another indicator besides TPC-H. It has 113 queries over real movie data with 21 tables, up to 17 joins, and columns that depend on each other. TPC-H's data is too even to show bad estimates. We'd have to find out where to get the data, which is 3.6 GB as CSV. I'd include it, because it's the best protection against overfitting here.
+1. **Open: the approach itself,** which means choosing the last table with samples and real numbers, instead of a classical optimizer that searches through all orders with estimates. The [optimizer note](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) had planned "a proper way to choose the join order", and this would be it.
+2. **Agreed: no promised order of rows for joins** without `ORDER BY`. Otherwise, we couldn't choose the last table freely. DuckDB returned a different order in each of three runs.
+3. **Agreed: simple subqueries in `FROM`,** without groups or limits, are merged into the query around them. It's a small addition, and Q7, Q8 and Q9 will then run as well.
+4. **Agreed: the Join Order Benchmark** as another indicator besides TPC-H. It has 113 queries over real movie data with 21 tables, up to 17 joins, and columns that depend on each other. TPC-H's data is too even to show bad estimates. The data is 3.6 GB as CSV, and the authors still [offer it](https://event.cwi.nl/da/job/imdb.tgz).
 
 ## Loose ideas
 

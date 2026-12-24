@@ -39,7 +39,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After the third slice | 13 | 1 |
 | After strings and floats | 31 | 2 |
 | Today, after the [functions](research/20261224-functions-plan.md) | 35 | 2 |
-| After joins | 35 | 8 |
+| After joins | 35 | 11 |
 | After distinct counts and subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
@@ -115,13 +115,13 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** which Claude proposed on 2026-12-24. Kuba hasn't agreed to it yet, and has a few choices to make.
+**There's a [detailed plan](research/20261224-joins-plan.md),** which Claude proposed on 2026-12-24. Kuba agreed to most of its choices, but not yet to the approach itself.
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.
 - **The first real work for the optimizer:** a good join order, and never reading [unused fields](research/20261223-query-optimizer.md#unused-fields-are-never-read), also across joins.
 
-**Goals:** TPC-H joins the regular benchmark, with the 8 queries that work by then. Joins over plain integers are measured as well, with small and large tables, skewed keys, and few or many matches.
+**Goals:** TPC-H joins the regular benchmark, with the 11 queries that work by then, and so does the Join Order Benchmark. Joins over plain integers are measured as well, with small and large tables, skewed keys, and few or many matches.
 
 ### 4. Distinct counts, functions and subqueries
 

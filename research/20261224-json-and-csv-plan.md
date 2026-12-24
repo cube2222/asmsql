@@ -190,4 +190,4 @@ And these came with fast CSV, also from Claude:
 | Timestamps without seconds | Timestamp | Text | Timestamp |
 | More than 6 digits for a second | Cut | Nanoseconds | Cut |
 
-**Open: the last row.** For Parquet, Kuba chose a [type for nanoseconds](20261223-sql-semantics.md#nanoseconds), because cutting digits changes results. That would be possible here as well, if the sample has more than 6 digits.
+**The last row will change:** if the sample has more than 6 digits, the column becomes [`TIMESTAMP_NS`](20261223-sql-semantics.md#nanoseconds), as in DataFusion, and as for Parquet. If it also has dates that are too far away for that, it stays `TIMESTAMP`, where DataFusion fails. (Kuba left this to Claude, who will add it to CSV and JSON once both are merged)

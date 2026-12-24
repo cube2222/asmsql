@@ -238,12 +238,11 @@ impl<'a> TextReader<'a> {
                     &self.positions[..]
                 };
                 (self.rows, self.has_all, self.present) = (only.len(), false, positions.len());
+                // Pages without rows can come before this one, and have other encodings.
+                self.has_codes = matches!(page.values, PageValues::Codes(_));
                 match &mut page.values {
                     PageValues::Codes(values) => values.pick(count, positions, bytes(self.codes), bytes(self.all_codes), &mut vec![]),
-                    PageValues::Strings(strings) => {
-                        self.has_codes = false;
-                        strings.pick(count, positions, self.texts, self.strings);
-                    }
+                    PageValues::Strings(strings) => strings.pick(count, positions, self.texts, self.strings),
                 }
                 self.codes[self.present..][..ROWS_PER_STEP].fill(0);
                 return;
@@ -378,25 +377,62 @@ mod tests {
     use crate::{Column, Error, Schema, Type};
     use compiler::Pipelines;
 
-    /// Others may look at the strings in place of nulls, and the ones from an earlier batch may not exist anymore.
-    #[test]
-    fn nulls_are_empty_strings() {
+    const TEXT: &str = "a string with an address";
+
+    /// A page without compression, and with something after it. The second part of its kind are the levels.
+    fn page<'a>(kind: PageKind<'a>, values: usize, data: &'a [u8]) -> Page<'a> {
+        let data = &data[..data.len() - PADDING];
+        Page { kind, values, data, uncompressed_len: data.len(), snappy: false }
+    }
+
+    /// Reads batches, either all of their rows or only some, and compares what's there. Nulls are `None`.
+    fn check(pages: Vec<Page>, batches: &[(usize, Option<&[u32]>, &[Option<&str>])]) {
         let schema = Schema { rows: 6, columns: vec![Column::new("x", Type::Text, true)], unsupported: vec![] };
         let query = compiler::parse("SELECT x FROM t", |_| Ok::<_, Error>(schema)).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
-        let text = b"a string with an address";
-        let data = [&(text.len() as u32).to_le_bytes(), &text[..], &[0; PADDING]].concat();
-        // Two rows of which one is null, and then only nulls.
-        let page = |values, levels, data| Page { kind: PageKind::V2(Encoding::Plain, levels), values, data, uncompressed_len: data.len(), snappy: false };
-        let pages = vec![page(2, &[2, 1, 2, 0], &data[..4 + text.len()]), page(5, &[10, 0], &[])];
         let (kernels, mut buffers) = (TextKernels::new(&pipelines.columns), TextBuffers::default());
         let mut reader = TextReader::new(true, pages, &mut buffers, &kernels, &[0]);
-        for (rows, some, expected) in [(2, None, vec![&text[..], b""]), (3, None, vec![b""; 3]), (2, Some([1, 0, 0, 0, 0, 0, 0, 0]), vec![b""])] {
-            reader.load(rows, some.as_ref().map(|rows| &rows[..1]), true);
-            let ColumnBatch { values, valid } = reader.output(0, some.as_ref().map(|rows| &rows[..1]));
-            assert!(!valid.is_null());
-            let texts = unsafe { std::slice::from_raw_parts(values.cast::<Text>(), expected.len()) };
-            assert!(texts.iter().zip(expected).all(|(text, expected)| unsafe { text.bytes() } == expected), "{texts:?}");
+        for (rows, some, expected) in batches {
+            let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());
+            let some = padded.as_ref().map(|rows| &rows[..expected.len()]);
+            reader.load(*rows, some, true);
+            let ColumnBatch { values, valid } = reader.output(0, some);
+            for (i, expected) in expected.iter().enumerate() {
+                let is_valid = valid.is_null() || unsafe { *valid.add(i / 8) } >> (i % 8) & 1 == 1;
+                assert_eq!(is_valid, expected.is_some());
+                // Others may look at what's in place of a null.
+                let text = unsafe { *values.cast::<Text>().add(i) };
+                assert_eq!(unsafe { text.bytes() }, expected.unwrap_or("").as_bytes());
+            }
+        }
+    }
+
+    fn plain(strings: &[&str]) -> Vec<u8> {
+        let strings = strings.iter().flat_map(|text| [&(text.len() as u32).to_le_bytes(), text.as_bytes()].concat());
+        strings.chain([0; PADDING]).collect()
+    }
+
+    /// The strings from an earlier batch may not exist anymore.
+    #[test]
+    fn nulls_are_empty_strings() {
+        // Two rows of which the second one is null, and then only nulls.
+        let (text, nothing) = (plain(&[TEXT]), plain(&[]));
+        let pages = vec![page(PageKind::V2(Encoding::Plain, &[2, 1, 2, 0]), 2, &text), page(PageKind::V2(Encoding::Plain, &[10, 0]), 5, &nothing)];
+        check(pages, &[(2, None, &[Some(TEXT), None]), (3, None, &[None; 3]), (2, Some(&[1]), &[None])]);
+    }
+
+    /// A page without rows can have another encoding than the one after it.
+    #[test]
+    fn empty_pages() {
+        let (entries, nothing) = (plain(&["b", TEXT, "c"]), plain(&[]));
+        // A width of 2 bits, and 8 packed codes: 2, 1, 0, 1, 2, 1, 0, 1.
+        let codes = [&[2, 3, 0b0100_0110, 0b0100_0110][..], &[0; PADDING]].concat();
+        for some in [None, Some(&[1, 2][..])] {
+            let empty = || page(PageKind::V2(Encoding::Plain, &[]), 0, &nothing);
+            let codes = page(PageKind::V2(Encoding::Dictionary, &[16, 1]), 8, &codes);
+            let pages = vec![page(PageKind::Dictionary, 3, &entries), empty(), codes, empty()];
+            let all = [Some("c"), Some(TEXT), Some("b"), Some(TEXT), Some("c"), Some(TEXT), Some("b"), Some(TEXT)];
+            check(pages, &[(8, some, if some.is_some() { &all[1..3] } else { &all })]);
         }
     }
 }

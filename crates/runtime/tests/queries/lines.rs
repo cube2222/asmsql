@@ -81,6 +81,12 @@ pub fn texts(rows: Vec<Row>) -> Vec<Vec<Option<String>>> {
     rows.into_iter().map(|row| row.into_iter().map(|cell| cell.map(text)).collect()).collect()
 }
 
+/// Rows with integers. Unlike `rows`, this doesn't sort them.
+fn in_order(result: &runtime::QueryResult) -> Vec<Vec<Option<i128>>> {
+    let number = |cell: Option<Cell>| cell.map(|cell| cell.number() as i128);
+    cells(result).into_iter().map(|row| row.into_iter().map(number).collect()).collect()
+}
+
 /// The message of the error that a query has to fail with, because of what's in the file.
 pub fn error_of<T: std::fmt::Debug>(result: runtime::Result<T>) -> String {
     match result {
@@ -252,7 +258,7 @@ fn first_rows() {
             let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 100, ..Default::default() }, ..Default::default() });
             engine.add("t", open(&engine, format, &files, is_slow).unwrap());
             for limit in [1, 10, 1000, 5001, 7000] {
-                let rows = rows(&engine.query(&format!("SELECT i FROM t LIMIT {limit}")).unwrap());
+                let rows = in_order(&engine.query(&format!("SELECT i FROM t LIMIT {limit}")).unwrap());
                 assert_eq!(rows, (0..limit).map(|i| vec![Some(i)]).collect::<Vec<_>>(), "{format:?}");
             }
             for (sql, expected) in [
@@ -261,8 +267,24 @@ fn first_rows() {
                 ("SELECT i FROM t WHERE i > 100 LIMIT 3000 OFFSET 3000", 3101..6101),
                 ("SELECT i FROM t WHERE i > 9000", 9001..10_000),
             ] {
-                assert_eq!(rows(&engine.query(sql).unwrap()), expected.map(|i| vec![Some(i)]).collect::<Vec<_>>(), "{sql} from {format:?}");
+                assert_eq!(in_order(&engine.query(sql).unwrap()), expected.map(|i| vec![Some(i)]).collect::<Vec<_>>(), "{sql} from {format:?}");
             }
+        }
+    }
+}
+
+/// Files stay in the order of the list, also if their last line has no line break.
+#[test]
+fn many_files() {
+    const FILES: usize = 300;
+    let line = |i: usize| format!("{{\"i\": {i}}}");
+    let files: Vec<String> = (0..FILES).map(|file| (file * 3..file * 3 + 3).map(line).collect::<Vec<_>>().join("\n") + if file % 3 == 0 { "\n" } else { "" }).collect();
+    for piece in [5, 1000] {
+        let mut engine = engine_with(piece, Filtering::Adaptive);
+        engine.add("t", open(&engine, LineFormat::Json, &files, true).unwrap());
+        for _ in 0..10 {
+            let expected: Vec<_> = (0..FILES as i128 * 3).map(|i| vec![Some(i)]).collect();
+            assert_eq!(in_order(&engine.query("SELECT i FROM t").unwrap()), expected, "in pieces of {piece} bytes");
         }
     }
 }
@@ -281,7 +303,7 @@ fn a_limit_stops_reading() {
             for (sql, first, count) in [("LIMIT 10", 0, 10), ("LIMIT 100 OFFSET 300", 300, 100), ("WHERE i >= 400 LIMIT 5", 400, 5)] {
                 read.store(0, Relaxed);
                 let result = engine.query(&format!("SELECT i FROM t {sql}")).unwrap();
-                assert_eq!(rows(&result), (first..first + count).map(|i| vec![Some(i)]).collect::<Vec<_>>());
+                assert_eq!(in_order(&result), (first..first + count).map(|i| vec![Some(i)]).collect::<Vec<_>>());
                 assert!(read.load(Relaxed) < size / 4, "{sql} reads {} of {size} bytes, in pieces of {piece}", read.load(Relaxed));
             }
         }
@@ -310,7 +332,7 @@ fn errors_after_a_limit() {
             engine.add("t", open(&engine, format, &[&file], false).unwrap());
             for (sql, first) in [("SELECT i FROM t", 0), ("SELECT i FROM t WHERE n >= 10", 10), ("SELECT i FROM t WHERE i >= 10", 10)] {
                 for limit in [1, 2048, BAD - 10, BAD - first] {
-                    let rows = rows(&engine.query(&format!("{sql} LIMIT {limit}")).unwrap());
+                    let rows = in_order(&engine.query(&format!("{sql} LIMIT {limit}")).unwrap());
                     assert_eq!(rows, (first..first + limit).map(|i| vec![Some(i as i128)]).collect::<Vec<_>>(), "{sql} LIMIT {limit} from {format:?}");
                 }
                 for end in [format!("LIMIT {}", BAD - first + 1), "LIMIT 10000".into(), String::new(), "ORDER BY i LIMIT 5".into()] {

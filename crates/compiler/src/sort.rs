@@ -16,7 +16,7 @@ use std::mem::offset_of;
 use texts::{copy_texts, insert_texts, load_texts};
 pub use texts::{Place, string_word};
 use tree::assign_texts;
-pub use tree::{SplitNode, SplitTree};
+pub use tree::{KNOWN_TEXTS, KnownText, SplitNode, SplitTree};
 
 /// Rows have a number of words, and the first ones are compared if there's a choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,8 +45,10 @@ pub enum Sorter {
     /// Returns how many rows there are before the first one that has the same bits from the shift on as the next.
     CountDifferent { words: usize },
     /// Finds the part that each row belongs to, and counts the rows of each, if some keys are strings. This goes through a
-    /// tree of [`SplitNode`]s. `first` is where a string starts that most rows need, if there is one.
-    AssignTexts { words: usize, first: Option<usize> },
+    /// tree of [`SplitNode`]s. `first` is where the string of the first word starts, if it ends with one and the tree
+    /// doesn't start after that. If the same strings come again and again, it's faster to remember where some of them went,
+    /// see [`KnownText`].
+    AssignTexts { words: usize, first: Option<usize>, repeats: bool },
     /// Takes pairs of a word and a pointer to a row, whose strings have the same first `depth` bytes. Finds out how many
     /// bytes are the same in all of them, replaces the words with the [`string_word`] after that, and returns how many
     /// bytes that was.
@@ -106,6 +108,8 @@ pub struct SortState {
     pub flip: u64,
     /// The root of the tree of splitters.
     pub root: *const SplitNode,
+    /// [`KNOWN_TEXTS`] of them, and one more.
+    pub known: *mut KnownText,
     /// Where the copies of strings go, and where the room for them ends. After that, there have to be
     /// [`TEXT_SLACK`](crate::TEXT_SLACK) more bytes.
     pub copies: *mut u8,
@@ -180,7 +184,7 @@ impl Sorter {
             Sorter::AssignDirectly { words, splitters, logarithmic } => assign_directly(words, splitters, logarithmic),
             Sorter::CountSame { words } => count_same(words),
             Sorter::CountDifferent { words } => count_different(words),
-            Sorter::AssignTexts { words, first } => assign_texts(words, first),
+            Sorter::AssignTexts { words, first, repeats } => assign_texts(words, first.map(|at| (at, repeats))),
             Sorter::LoadTexts => load_texts(),
             Sorter::InsertTexts { descending } => insert_texts(descending),
             Sorter::CopyTexts { words } => copy_texts(words),

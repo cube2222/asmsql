@@ -174,12 +174,24 @@ fn branch_on_order(f: &mut Builder, [a, b]: [StringVars; 2], at: Var<X>, smaller
     f.branch_x(a.len, Cond::Above, b.len, larger);
 }
 
-/// The row or pair whose string should be prefetched, because it's needed soon. Strings are all over the place, so it takes a
-/// while to get them. Near the end, it's the current one.
+/// The row or pair that comes a bit later, or near the end, the current one. Strings are all over the memory, so it takes a
+/// while to get them.
 pub fn ahead(f: &mut Builder, row: Var<P>, left: Var<X>, size: usize) -> Val<P> {
     const ROWS: usize = 12;
     let (rows, later) = (f.constant::<X>(ROWS as u64), f.add_bytes(row, ROWS * size));
     f.select_p(left, Cond::Above, rows, later, row)
+}
+
+/// Prefetches the bytes of a string from one on, given where its two numbers are. If they are in there already, this must
+/// not try to use them as an address, because looking for one that doesn't exist takes long.
+pub fn prefetch(f: &mut Builder, place: Val<P>, from: Val<X>) {
+    let (first, rest) = f.ldp_x(place, 0);
+    let len = f.and_x_imm(first, LENGTH);
+    let (most, zero) = (f.constant::<X>(SHORT_TEXT as u64), f.constant::<P>(0));
+    let outside = f.add_p(zero, rest);
+    let start = f.select_p(len, Cond::Above, most, outside, place);
+    let at = f.add_p(start, from);
+    f.prefetch(at, 0);
 }
 
 pub fn load_texts() -> Function {
@@ -204,9 +216,7 @@ pub fn load_texts() -> Function {
     let later = ahead(&mut f, pair, left, PAIR);
     let row = f.ldr_p(later, 8);
     let place = f.add_p(row, text);
-    let string = f.ldr_p(place, 8);
-    let string = f.add_p(string, depth);
-    f.prefetch(string, 0);
+    prefetch(&mut f, place, depth.fixed());
     let row = f.ldr_p(pair, 8);
     let string = StringVars::load(&mut f, row, text);
     let shorter = f.select_x(string.len, Cond::Below, same, string.len, same);

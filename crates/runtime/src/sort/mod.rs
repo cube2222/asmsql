@@ -231,6 +231,7 @@ pub const NO_SORT_STATE: SortState = SortState {
     depth: 0,
     flip: 0,
     root: null(),
+    known: null_mut(),
     copies: null_mut(),
     copies_end: null_mut(),
 };

@@ -2,7 +2,7 @@
 //! checks what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{Input, KeyText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
+use compiler::{Input, KNOWN_TEXTS, KeyText, KnownText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
 use std::{
     ops::Range,
     ptr::{null, null_mut},
@@ -64,6 +64,7 @@ const STATE: SortState = SortState {
     depth: 0,
     flip: 0,
     root: null(),
+    known: null_mut(),
     copies: null_mut(),
     copies_end: null_mut(),
 };
@@ -437,10 +438,18 @@ fn parts_with_strings() {
         let parts = tree.parts.len();
         nodes += tree.memory().len();
         let (mut found, mut counts) = (vec![0u16; rows.len()], vec![0u32; 2 * parts]);
-        let mut state = SortState { root: tree.root(), parts: found.as_mut_ptr(), counts: counts.as_mut_ptr(), ..STATE };
-        let memory = [texts.ranges(), tree.memory(), vec![range(&found), range(&counts)]].concat();
-        let first = (random.below(2) == 0).then_some(at[0]);
-        run(Sorter::AssignTexts { words: order.words, first }, texts.numbers(), order.words, &mut state, &memory, random);
+        let mut known = vec![KnownText::NONE; KNOWN_TEXTS + 1];
+        let mut state = SortState { root: tree.root(), known: known.as_mut_ptr(), parts: found.as_mut_ptr(), counts: counts.as_mut_ptr(), ..STATE };
+        let memory = [texts.ranges(), tree.memory(), vec![range(&found), range(&counts), range(&known)]].concat();
+        let first = order.first_text().map(|text| text.at);
+        let repeats = random.below(2) == 0;
+        // The same rows again, which are all known by then.
+        for _ in 0..random.below(2) {
+            run(Sorter::AssignTexts { words: order.words, first, repeats }, texts.numbers(), order.words, &mut state, &memory, random);
+            (state.parts, state.counts) = (found.as_mut_ptr(), counts.as_mut_ptr());
+            counts.fill(0);
+        }
+        run(Sorter::AssignTexts { words: order.words, first, repeats }, texts.numbers(), order.words, &mut state, &memory, random);
         assert!(rows.iter().zip(&found).all(|(_, part)| (parts..2 * parts).contains(&(*part as usize))));
         let in_part = |part: usize| rows.iter().zip(&found).filter(move |(_, p)| **p as usize == parts + part).map(|(row, _)| *row);
         // Parts are in order, and so are the splitters, each of which is in a part of its own.

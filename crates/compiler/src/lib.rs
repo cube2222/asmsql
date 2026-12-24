@@ -34,7 +34,7 @@ pub use plan::{
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
-pub use sort::{Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
+pub use sort::{KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{
     CompareFn, End, Pattern, SHORT_TEXT, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, compare_columns, compare_texts, compare_with,
 };

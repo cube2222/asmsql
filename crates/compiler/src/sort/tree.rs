@@ -2,7 +2,7 @@
 //! tree: each place in it compares one word of a row, or the next bytes of a string. Whatever all splitters below
 //! that have in common is only compared once.
 
-use super::{Loop, Place, SortState, add_one, number, pointer, string_word, texts::{StringVars, ahead, find_difference}};
+use super::{Loop, Place, SortState, add_one, number, pointer, string_word, texts::{StringVars, ahead, find_difference, prefetch}};
 use crate::{KeyText, Order, Text};
 use backend::{Cond, Function, P, X};
 use std::{mem::offset_of, ops::Range, ptr::null};
@@ -31,7 +31,27 @@ pub struct SplitNode {
     /// Where rows go: those before the first word, those with that word, those between it and the second one, and so on.
     /// This is a pointer to another node or, if it's less than [`MOST_PARTS`], the number of a part, plus how many there are.
     pub children: *const u64,
+    /// Whether it comes after the first word and its string.
+    pub is_later: u64,
 }
+
+/// Where rows go that start with this word and this string, given its two numbers. That's a child of a node. Strings with an
+/// address are only found if it's the same one.
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct KnownText {
+    pub word: u64,
+    pub text: Text,
+    pub child: u64,
+}
+
+impl KnownText {
+    pub const NONE: KnownText = KnownText { word: 0, text: Text::UNKNOWN, child: 0 };
+}
+
+pub const KNOWN_TEXTS: usize = 1 << 9;
+
+const HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// No pointer is as small as that.
 pub const MOST_PARTS: u64 = 1 << 16;
@@ -122,8 +142,9 @@ impl TreeBuilder<'_> {
     fn node(&mut self, splitters: &[Splitter], place: Place) -> *const SplitNode {
         let (first, last) = (&splitters[0], &splitters[splitters.len() - 1]);
         let [smaller, larger] = [first.part - 1, last.part + 1].map(|part| self.part(part));
+        let is_later = !matches!(place, Place::START | Place::Text { number: 0, .. }) as u64;
         let mut node =
-            SplitNode { at: 0, is_text: 0, from: 0, to: 0, same: null(), smaller, larger, flip: 0, mask: 0, words: null(), count: 0, children: null() };
+            SplitNode { at: 0, is_text: 0, from: 0, to: 0, same: null(), smaller, larger, flip: 0, mask: 0, words: null(), count: 0, children: null(), is_later };
         // From where on rows between two of the splitters have to be compared.
         let mut between = place;
         let word_of: Box<dyn Fn(&Splitter) -> u64> = match place {
@@ -171,24 +192,48 @@ impl TreeBuilder<'_> {
     }
 }
 
-pub fn assign_texts(words: usize, first: Option<usize>) -> Function {
+/// `first` is where the string of the first word starts, and whether the same ones come again.
+pub fn assign_texts(words: usize, first: Option<(usize, bool)>) -> Function {
     let (mut l, (root, parts, counts)) = Loop::new(|f, state| {
         let root = pointer(f, state, offset_of!(SortState, root));
         (root, pointer(f, state, offset_of!(SortState, parts)), pointer(f, state, offset_of!(SortState, counts)))
     });
     let f = &mut l.f;
-    if let Some(at) = first {
+    if let Some((at, _)) = first {
         let row = ahead(f, l.row, l.left, words * 8);
         let place = f.add_bytes(row, at * 8);
-        let string = f.ldr_p(place, 8);
-        f.prefetch(string, 0);
-        f.prefetch(string, 64);
+        let start = f.constant::<X>(0);
+        prefetch(f, place, start);
     }
     let node = f.get(root);
     let node = f.variable(node);
     let (word, child) = (f.uninitialized::<X>(), f.uninitialized::<X>());
-    let (is_word, search, smaller, larger, found) = (f.label(), f.label(), f.label(), f.label(), f.label());
-    let look = f.place_here();
+    let (look, is_word, search, smaller, larger, found, is_known) = (f.label(), f.label(), f.label(), f.label(), f.label(), f.label(), f.label());
+    let known = first.filter(|(_, repeats)| *repeats).map(|(at, _)| {
+        let place = f.add_bytes(l.row, at * 8);
+        let (start, (first, rest)) = (f.ldr_x(l.row, 0), f.ldp_x(place, 0));
+        let row = [start, first, rest].map(|number| f.variable(number));
+        let multiplier = f.constant::<X>(HASH_MULTIPLIER);
+        let hash = f.eor_x(row[0], row[1]);
+        let hash = f.mul_x(hash, multiplier);
+        let hash = f.eor_x(hash, row[2]);
+        let hash = f.mul_x(hash, multiplier);
+        let number = f.lsr_x(hash, 64 - KNOWN_TEXTS.ilog2() as usize);
+        let all = f.ldr_p(l.state, offset_of!(SortState, known));
+        let unused = f.add_bytes(all, KNOWN_TEXTS * size_of::<KnownText>());
+        let unused = f.variable(unused);
+        let number = f.lsl_x(number, 1);
+        let slot = f.add_p_scaled(all, number, 4);
+        let slot = f.variable(slot);
+        let ((a, b), (c, next)) = (f.ldp_x(slot, 0), f.ldp_x(slot, 16));
+        f.set(child, next);
+        let bits = [a, b, c].into_iter().zip(row).map(|(theirs, ours)| f.eor_x(theirs, ours)).collect::<Vec<_>>();
+        let different = f.orr_x(bits[0], bits[1]);
+        let different = f.orr_x(different, bits[2]);
+        f.branch_zero(different, is_known);
+        (row, slot, unused)
+    });
+    f.place(look);
     let place = number(f, node, offset_of!(SplitNode, at));
     let is_text = f.ldr_x(node, offset_of!(SplitNode, is_text));
     f.branch_zero(is_text, is_word);
@@ -263,7 +308,30 @@ pub fn assign_texts(words: usize, first: Option<usize>) -> Function {
     let next = f.add_p(zero, child);
     f.set(node, next);
     let most = f.constant::<X>(MOST_PARTS);
-    f.branch_x(child, Cond::AboveEq, most, look);
+    if let Some((row, slot, unused)) = known {
+        // Everything so far only depended on the first word and its string.
+        let is_part = f.label();
+        f.branch_x(child, Cond::Below, most, is_part);
+        let is_later = f.ldr_x(node, offset_of!(SplitNode, is_later));
+        f.branch_zero(is_later, look);
+        f.place(is_part);
+        f.stp_x(row[0], row[1], slot, 0);
+        f.stp_x(row[2], child, slot, 16);
+        f.set(slot, unused.fixed());
+        let done = f.label();
+        f.branch_x(child, Cond::Below, most, done);
+        f.jump(look);
+        // The slot must stay as it is.
+        f.place(is_known);
+        f.set(slot, unused.fixed());
+        let next = f.add_p(zero, child);
+        f.set(node, next);
+        f.branch_x(child, Cond::AboveEq, most, look);
+        f.place(done);
+    } else {
+        f.place(is_known);
+        f.branch_x(child, Cond::AboveEq, most, look);
+    }
     f.strh(child.fixed(), parts, 0);
     let next = f.add_p_imm(parts, 2);
     f.set(parts, next);

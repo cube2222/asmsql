@@ -2,7 +2,7 @@
 
 use super::{Known, NO_SORT_STATE, SortOptions, in_parallel, part::Sorting, run};
 use crate::{Result, limit::QueryMemory, rows::Chunk, schedule::Cancel};
-use compiler::{Order, Place, SortState, Sorter, SplitTree, logarithm};
+use compiler::{KNOWN_TEXTS, KnownText, Order, Place, SortState, Sorter, SplitTree, logarithm};
 use std::{ops::Range, ptr::null_mut, sync::Mutex};
 
 /// Rows that can be sorted on their own.
@@ -80,8 +80,9 @@ enum Search {
     Tree { compared: usize, levels: usize, tree: Vec<u64> },
     /// Looks at the first bits of a row, which is faster if no range of rows has more than a few splitters.
     Direct { splitters: usize, logarithmic: bool, before: Vec<u64>, ranges: Vec<u16>, base: u64, shift: usize },
-    /// Also compares strings. `first` is where the one in the first key starts, if that's text.
-    Texts { first: Option<usize>, tree: SplitTree },
+    /// Also compares strings. `first` is where the one of the first word starts, and `repeats` whether the same ones come
+    /// again.
+    Texts { first: Option<usize>, repeats: bool, tree: SplitTree },
 }
 
 /// With more parts, there are too many places to write to at once.
@@ -134,9 +135,14 @@ impl Splitters {
     fn with_texts(pieces: &[&[i64]], order: &Order, place: Place, options: &SortOptions, memory: &QueryMemory, parts: usize) -> Self {
         let parts = parts.next_power_of_two().clamp(2, 1 << MOST_LEVELS);
         let samples = Sorting::new(order, options, memory).sorted(&sample(pieces, order.words, SAMPLES * parts), place);
+        // If all rows have the same first string, it doesn't matter anymore.
+        let first = order.first_text().filter(|_| matches!(place, Place::START | Place::Text { number: 0, .. })).map(|text| text.at);
+        // Longer strings have different addresses.
+        let is_same = |pair: &&[&[i64]], at: usize| pair[0][0] == pair[1][0] && pair[0][at..at + 2] == pair[1][at..at + 2];
+        let repeats = first.is_some_and(|at| samples.windows(2).filter(|pair| is_same(pair, at)).count() * 2 > samples.len());
         let splitters: Vec<&[i64]> = samples.into_iter().skip(SAMPLES).step_by(SAMPLES).collect();
         let tree = unsafe { SplitTree::new(order, place, &splitters) };
-        Splitters { parts: tree.parts.clone(), search: Search::Texts { first: order.first_text().map(|text| text.at), tree } }
+        Splitters { parts: tree.parts.clone(), search: Search::Texts { first, repeats, tree } }
     }
 
 
@@ -209,6 +215,7 @@ impl Assigned {
         let mut assigned = Assigned { parts: Vec::with_capacity(rows.len() / words), counts: vec![0; 2 * splitters.parts.len()] };
         let (parts, counts) = (assigned.parts.as_mut_ptr(), assigned.counts.as_mut_ptr());
         let state = SortState { parts, counts, ..NO_SORT_STATE };
+        let mut known = vec![];
         let (kernel, mut state) = match splitters.search {
             Search::Tree { compared, levels, ref tree } => {
                 (Sorter::Assign { words, compared, levels }, SortState { splitters: tree.as_ptr(), ..state })
@@ -218,7 +225,10 @@ impl Assigned {
                 let state = SortState { splitters: before.as_ptr(), ranges: ranges.as_ptr(), base, shifts, mask: last, ..state };
                 (Sorter::AssignDirectly { words, splitters, logarithmic }, state)
             }
-            Search::Texts { first, ref tree } => (Sorter::AssignTexts { words, first }, SortState { root: tree.root(), ..state }),
+            Search::Texts { first, repeats, ref tree } => {
+                known.resize(if repeats { KNOWN_TEXTS + 1 } else { 0 }, KnownText::NONE);
+                (Sorter::AssignTexts { words, first, repeats }, SortState { root: tree.root(), known: known.as_mut_ptr(), ..state })
+            }
         };
         unsafe {
             run(kernel, rows, words, &mut state);

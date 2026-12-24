@@ -2,7 +2,8 @@
 //!
 //! 1. **Variables and constants** each get a home: a register that is theirs in all blocks where
 //!    they are alive, or a place in memory. The ones used most, counting loops, choose first, and
-//!    they leave enough registers for the temporaries of each block.
+//!    they leave enough registers for the temporaries of each block. Blocks that rarely run don't
+//!    count as loops.
 //! 2. **Temporaries** share what's left in their block, in one pass from top to bottom. If they run
 //!    out, the one whose next use is furthest away moves to the stack.
 //!
@@ -189,10 +190,11 @@ fn analyze(function: &Function) -> Analysis {
     let mut weights = vec![0; count];
     let mut pressure = vec![[0; 2]; blocks];
     let mut widest = vec![[0; 2]; blocks];
-    // Variables that a block uses before setting them, sets before it can jump away, or mentions.
+    // Variables that a block uses before setting them, or mentions.
     let mut used = vec![Set::new(count); blocks];
-    let mut set = vec![Set::new(count); blocks];
     let mut mentioned = vec![Set::new(count); blocks];
+    // Where each block can go on, and the variables that it sets before that.
+    let mut exits: Vec<Vec<(usize, Set)>> = vec![vec![]; blocks];
 
     let mut next = vec![NEVER; count];
     let mut next_jump = NEVER;
@@ -202,8 +204,11 @@ fn analyze(function: &Function) -> Analysis {
     for b in (0..blocks).rev() {
         let insts = &code.blocks[b].insts;
         let start = end - insts.len() as u32;
-        let weight = 8u64.pow(depths[b].min(8));
+        let weight = if code.blocks[b].is_rare { 1 } else { 8u64.pow(depths[b].min(8)) };
         let mut alive = [0; 2];
+        if b + 1 < blocks && !insts.last().is_some_and(|inst| inst.is_end()) {
+            exits[b].push((b + 1, Set::new(count)));
+        }
         for (i, inst) in insts.iter().enumerate().rev() {
             let at = start + i as u32;
             inst.inputs(&mut inputs);
@@ -244,7 +249,7 @@ fn analyze(function: &Function) -> Analysis {
                 } else {
                     weights[r.index()] += weight;
                     mentioned[b].insert(r.index());
-                    set[b].insert(r.index());
+                    exits[b].iter_mut().for_each(|(_, set)| set.insert(r.index()));
                     used[b].remove(r.index());
                     next[r.index()] = at;
                 }
@@ -252,10 +257,9 @@ fn analyze(function: &Function) -> Analysis {
             (0..2).for_each(|c| pressure[b][c] = pressure[b][c].max(alive[c]));
             outputs.iter().filter(|o| temporary(o.register)).for_each(|o| alive[class(o.register)] -= 1);
 
-            if inst.target().is_some() {
+            if let Some(target) = inst.target() {
                 next_jump = at;
-                // Whatever is set after this isn't set when jumping away here.
-                set[b] = Set::new(count);
+                exits[b].push((code.position(target), Set::new(count)));
             }
 
             for (i, input) in inputs.iter().enumerate() {
@@ -287,20 +291,19 @@ fn analyze(function: &Function) -> Analysis {
         end = start;
     }
 
-    // The usual fixed point: what's alive at the end of a block is alive at the start of a successor.
+    // The usual fixed point: what's alive at the start of a block is alive wherever that comes next, until it's set.
     let mut at_start = used;
-    loop {
-        let before = at_start.clone();
+    let mut is_done = false;
+    while !is_done {
+        is_done = true;
         for b in (0..blocks).rev() {
-            let mut at_end = Set::new(count);
-            let targets = code.blocks[b].insts.iter().filter_map(|i| i.target()).map(|to| code.position(to));
-            targets.chain((b + 1 < blocks).then_some(b + 1)).for_each(|s| at_end.add_all(&at_start[s]));
-            mentioned[b].add_all(&at_end);
-            at_end.0.iter_mut().zip(&set[b].0).for_each(|(a, s)| *a &= !s);
-            at_start[b].add_all(&at_end);
-        }
-        if at_start == before {
-            break;
+            let mut now = at_start[b].clone();
+            for (next, set) in &exits[b] {
+                mentioned[b].add_all(&at_start[*next]);
+                now.0.iter_mut().zip(&at_start[*next].0).zip(&set.0).for_each(|((now, next), set)| *now |= next & !set);
+            }
+            is_done &= now == at_start[b];
+            at_start[b] = now;
         }
     }
     let mut alive = vec![Set::new(blocks); count];
@@ -626,7 +629,7 @@ impl Function {
             {
                 insts.pop();
             }
-            blocks.push(Block { label: block.label, insts });
+            blocks.push(Block { label: block.label, insts, is_rare: block.is_rare });
         }
 
         self.finish(blocks, &homes, rewriter.frame, rewriter.touched)
@@ -677,7 +680,7 @@ impl Function {
 
         // The new block goes first, and gets a label that nothing jumps to.
         let mut positions: Vec<usize> = self.code.positions.iter().map(|p| p + 1).collect();
-        blocks.insert(0, Block { label: Label(positions.len() as u32), insts });
+        blocks.insert(0, Block { label: Label(positions.len() as u32), insts, is_rare: false });
         positions.push(0);
         Allocated { code: Code { blocks, parameters, literals: self.code.literals.clone(), positions } }
     }

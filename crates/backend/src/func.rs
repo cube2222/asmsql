@@ -16,6 +16,8 @@ use std::{
 pub struct Block<R: Register> {
     pub label: Label,
     pub insts: Vec<Inst<R>>,
+    /// See [`Builder::set_rare`].
+    pub is_rare: bool,
 }
 
 /// A function's blocks, in the order they are laid out. Each one continues with the next.
@@ -202,6 +204,7 @@ pub struct Builder {
     pub(crate) registers: Vec<Info>,
     /// Which block each temporary belongs to.
     homes: Vec<usize>,
+    is_rare: bool,
 }
 
 impl Builder {
@@ -288,7 +291,13 @@ impl Builder {
     pub fn place(&mut self, label: Label) {
         let position = self.positions[label.0 as usize].replace(self.blocks.len());
         assert!(position.is_none(), "a block can only be in one place");
-        self.blocks.push(Block { label, insts: vec![] });
+        self.blocks.push(Block { label, insts: vec![], is_rare: self.is_rare });
+    }
+
+    /// Whether the next blocks aren't expected to run often. Then what they use is no reason to keep it in a register, even if they
+    /// are a loop. Returns what it was before.
+    pub fn set_rare(&mut self, is_rare: bool) -> bool {
+        std::mem::replace(&mut self.is_rare, is_rare)
     }
 
     /// Starts a new block here, for jumping back to.

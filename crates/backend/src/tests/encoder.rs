@@ -51,7 +51,7 @@ fn matches_clang() {
             let is_same = |inst: &Inst<_>| matches!(inst, Inst::ldp_q { t, u, .. } | Inst::ldp_x { t, u, .. } | Inst::ldp_p { t, u, .. } if t == u);
             std::iter::repeat_with(sample).find(|inst| !is_same(inst)).unwrap()
         });
-        Block { label: Label(b as u32), insts: insts.collect() }
+        Block { label: Label(b as u32), insts: insts.collect(), is_rare: false }
     });
     let blocks = blocks.collect();
     let literals = (0..LITERALS).map(|_| random.vector()).collect();

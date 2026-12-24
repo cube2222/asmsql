@@ -32,6 +32,11 @@ impl<R: Register> Inst<R> {
         if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } = self { SCRATCH } else { 0..0 }
     }
 
+    /// Whether the code after this only runs if something jumps to it.
+    pub fn is_end(self) -> bool {
+        matches!(self, Inst::jump { .. } | Inst::ret { .. })
+    }
+
     /// Whether it can set the CPU's flag for numbers that were cut off. It's there even if nothing
     /// uses the result.
     pub fn saturates(self) -> bool {
@@ -321,6 +326,8 @@ instructions! { cpu;
         "eor w{d}, w{n}, w{m}, lsr #{by}" [0x4a400000 | m << 16 | by << 10 | n << 5 | d] { (n as u32 ^ m as u32 >> by) as u64 }
     /// `n & !m`
     bic_x(n: X, m: X) -> (d: X) "bic x{d}, x{n}, x{m}" [0x8a200000 | m << 16 | n << 5 | d] { n & !m }
+    /// `n | !m`
+    orn_x(n: X, m: X) -> (d: X) "orn x{d}, x{n}, x{m}" [0xaa200000 | m << 16 | n << 5 | d] { n | !m }
     orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
     eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
     lsl_x(n: X, by: Shift64) -> (d: X)
@@ -410,6 +417,14 @@ instructions! { cpu;
 
     // ---- Control flow ----
 
+    /// The sum, and 1 if it takes more than 64 bits, else 0.
+    add_x_carry(n: X, m: X) -> (d: X, e: X)
+        "adds x{d}, x{n}, x{m}\ncset x{e}, hs" [0xab000000 | m << 16 | n << 5 | d, 0x9a9f37e0 | e]
+        { let (sum, is_large) = n.overflowing_add(m); (sum, is_large as u64) }
+    /// The difference, and 1 if it's negative for unsigned numbers, else 0.
+    sub_x_borrow(n: X, m: X) -> (d: X, e: X)
+        "subs x{d}, x{n}, x{m}\ncset x{e}, lo" [0xeb000000 | m << 16 | n << 5 | d, 0x9a9f27e0 | e]
+        { let (difference, is_negative) = n.overflowing_sub(m); (difference, is_negative as u64) }
     /// Jumps if the signed sum doesn't fit.
     add_x_checked(n: X, m: X, to: Label) -> (d: X)
         "adds x{d}, x{n}, x{m}\nb.vs {to}" [0xab000000 | m << 16 | n << 5 | d, 0x54000006 | near(to.wrapping_sub(1))]

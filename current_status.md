@@ -176,6 +176,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | What | Where |
 |---|---|
 | Vision | [idea.md](idea.md) |
+| Features for people to read, only updated when Kuba asks for it | [features.md](features.md) |
 | Decisions, which win over the vision | [clarifications.md](clarifications.md) |
 | Operators, mostly loose ideas | [operators architecture](research/20261223-operators-architecture.md) |
 | Code emission, IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |

@@ -2,7 +2,10 @@
 //!
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
-use crate::{Bounds, Check, Code, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, Value, hash, plan::float_order};
+use crate::{
+    Arithmetic, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, Value, converted, float_order, from_float_order,
+    hash, plan::NO_RESULT,
+};
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
 /// What a pipeline runs over.
@@ -91,10 +94,27 @@ impl Row<'_> {
                 Step::Assume { out, value } => (out, get(value)),
                 Step::Arithmetic { out, op, left, right, check } => {
                     let exact = get(left).zip(get(right)).map(|(left, right)| op.apply(left, right));
-                    (out, exact.map(|exact| checked(exact, check, &values)).transpose()?)
+                    let result = exact.map(|exact| checked(exact, check, &values)).transpose()?;
+                    // Where dividing by 0 doesn't matter, the result can be anything.
+                    (out, if exact == Some(NO_RESULT) { Some(l.bounds[out.0].min) } else { result })
                 }
                 Step::Limit { out, value, check } => {
                     (out, get(value).map(|value| checked(value as i128, &Some(*check), &values)).transpose()?)
+                }
+                Step::FloatArithmetic { out, op, left, right, ty } => {
+                    (out, get(left).zip(get(right)).map(|(left, right)| op.apply_to_floats(left, right, *ty)))
+                }
+                Step::Convert { out, value, from, to, when } => {
+                    let matters = when.is_none_or(|when| values[&when] == Some(1));
+                    let convert = |value| match converted(value, *from, *to) {
+                        None if matters => Err(Error::OutOfRange),
+                        result => Ok(result.unwrap_or(0)),
+                    };
+                    (out, get(value).map(convert).transpose()?)
+                }
+                Step::CompareFloats { out, op, left, right, ty, .. } => {
+                    let order = |value| get(value).map(|value| float_order(value, *ty));
+                    (out, order(left).zip(order(right)).map(|(left, right)| op.holds(left, right) as i64))
                 }
                 Step::Compare { out, op, left, right } => {
                     (out, get(left).zip(get(right)).map(|(left, right)| op.holds(left, right) as i64))
@@ -140,7 +160,7 @@ impl Row<'_> {
                     (out, Some(average.to_bits() as i64))
                 }
                 Step::FloatOrder { out, value, ty } => (out, get(value).map(|value| float_order(value, *ty))),
-                Step::FromFloatOrder { out, value, ty } => (out, get(value).map(|order| if order < 0 { ty.min() - order } else { order })),
+                Step::FromFloatOrder { out, value, ty } => (out, get(value).map(|order| from_float_order(order, *ty))),
                 Step::Keep(value) => match get(value) {
                     Some(1) => continue,
                     _ => return Ok(()),
@@ -161,6 +181,10 @@ impl Row<'_> {
                 }
                 Step::Sum { value, slot } => {
                     results.slots[*slot] += get(value).unwrap_or(0);
+                    continue;
+                }
+                Step::SumFloats { value, slot } => {
+                    results.slots[*slot] = added(results.slots[*slot], get(value).unwrap_or(0));
                     continue;
                 }
                 Step::SumLow { value, slot } => {
@@ -219,6 +243,11 @@ impl Row<'_> {
                     group[field - self.layout.keys] += number(value);
                     continue;
                 }
+                Step::AddFloat { field, value } => {
+                    let field = &mut results.table.get_mut(self.group.as_ref().unwrap()).unwrap()[field - self.layout.keys];
+                    *field = added(*field, number(value));
+                    continue;
+                }
                 Step::Raise { field, value } => {
                     let field = &mut results.table.get_mut(self.group.as_ref().unwrap()).unwrap()[field - self.layout.keys];
                     *field = (*field as u64).max(number(value) as u64) as i64;
@@ -274,12 +303,21 @@ fn text_bytes(text: &Text) -> &[u8] {
     unsafe { text.bytes() }
 }
 
+/// The sum of two floats with 64 bits.
+fn added(left: i64, right: i64) -> i64 {
+    Arithmetic::Add.apply_to_floats(left, right, ColumnType::Int64)
+}
+
 /// The result of a calculation, if it passes its check.
 fn checked(exact: i128, check: &Option<Check>, values: &HashMap<Value, Option<i64>>) -> Result<i64> {
     let Some(Check { min, max, when }) = check else { return Ok(exact as i64) };
     let limits = Bounds::new(*min, *max);
     let matters = when.is_none_or(|when| values[&when] == Some(1));
-    if matters && !limits.contains(exact) { Err(Error::OutOfRange) } else { Ok(exact.clamp(*min as i128, *max as i128) as i64) }
+    match exact {
+        NO_RESULT if matters => Err(Error::DivisionByZero),
+        _ if matters && !limits.contains(exact) => Err(Error::OutOfRange),
+        _ => Ok(exact.clamp(*min as i128, *max as i128) as i64),
+    }
 }
 
 impl Code {

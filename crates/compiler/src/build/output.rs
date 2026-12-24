@@ -121,6 +121,7 @@ fn bounds(query: &Query, table: &Table, number: usize) -> Bounds {
     let of = |expr: &Expr, bounds: Bounds| Bounds { nullable: query.can_be_empty(expr, table), ..bounds };
     match aggregate {
         Aggregate::CountRows | Aggregate::Count(_) => table.count_bounds(),
+        Aggregate::Sum(expr) if expr.ty.is_float() => of(expr, Bounds::ANY),
         Aggregate::Sum(expr) => of(expr, Sum::of(expr, table).bounds(table).within(Bounds::ANY)),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
         Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, table.bounds(&expr.clone().ordered())),
@@ -214,6 +215,19 @@ fn aggregated_number(steps: &mut Steps, query: &Query, table: &Table, stored: &S
     match aggregate {
         Aggregate::CountRows => stored.read(steps, &State::Rows, table.count_bounds()),
         Aggregate::Count(expr) => count(steps, expr),
+        Aggregate::Sum(expr) | Aggregate::Average(expr) if expr.ty.is_float() => {
+            let mut value = stored.read(steps, &State::FloatSum(expr.clone()), Bounds::ANY);
+            let (is_average, can_be_empty) = (matches!(aggregate, Aggregate::Average(_)), query.can_be_empty(expr, table));
+            if !is_average && !can_be_empty {
+                return value;
+            }
+            let count = count(steps, expr);
+            if is_average {
+                let divisor = steps.convert(count, Type::Int64, Type::Float64);
+                value = steps.float_arithmetic(Arithmetic::Divide, value, divisor, Type::Float64);
+            }
+            if can_be_empty { null_if_none(steps, value, count) } else { value }
+        }
         Aggregate::Sum(expr) => {
             let value = match sum(steps, table, stored, expr) {
                 (sum, None) => sum,

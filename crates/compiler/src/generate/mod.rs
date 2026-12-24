@@ -1,7 +1,10 @@
 //! Generates the code of pipelines: `batch.rs` for loops that use SIMD, and `rows.rs` for those that
-//! go row by row. `pack.rs` has the steps of both that are for sorting, and `texts.rs` those for texts in groups.
+//! go row by row. `pack.rs` has the steps of both that are for sorting, `floats.rs` those for floats, `texts.rs` those for
+//! texts in groups, and `division.rs` divides whole numbers.
 
 mod batch;
+mod division;
+mod floats;
 mod lanes;
 mod pack;
 mod rows;
@@ -105,12 +108,15 @@ pub const DONE: u64 = 0;
 pub const SUM_OVERFLOW: u64 = 1;
 /// A calculation or a cast has a result that its type can't have.
 pub const OUT_OF_RANGE: u64 = 2;
+/// A whole number or a decimal is divided by 0.
+pub const DIVISION_BY_ZERO: u64 = 3;
 
 /// Where to go if something fails.
 #[derive(Clone, Copy)]
 struct Failures {
     sum: Label,
     range: Label,
+    zero: Label,
 }
 
 /// The function's parameters.
@@ -129,7 +135,7 @@ impl Pipeline {
     pub fn generate(&self, nulls: bool, few_pass: bool) -> Function {
         let mut f = Builder::new();
         let parameters = Parameters { input: f.parameter(), rows: f.parameter(), state: f.parameter() };
-        let failures = Failures { sum: f.label(), range: f.label() };
+        let failures = Failures { sum: f.label(), range: f.label(), zero: f.label() };
         for l in &self.loops {
             match l.input {
                 Input::Batch => batch::generate(&mut f, self, l, nulls, few_pass, parameters, failures),
@@ -139,7 +145,7 @@ impl Pipeline {
         }
         let done = f.mov_x_imm(DONE as usize);
         f.ret(done);
-        for (label, status) in [(failures.sum, SUM_OVERFLOW), (failures.range, OUT_OF_RANGE)] {
+        for (label, status) in [(failures.sum, SUM_OVERFLOW), (failures.range, OUT_OF_RANGE), (failures.zero, DIVISION_BY_ZERO)] {
             f.place(label);
             let failed = f.mov_x_imm(status as usize);
             f.ret(failed);

@@ -11,6 +11,8 @@ pub enum State {
     /// How many rows there are where none of these is null.
     Values(Vec<Expr>),
     Sum(Expr),
+    /// The sum of floats with 64 bits. The last digits depend on the order in which they are added.
+    FloatSum(Expr),
     /// The sum of the low halves of the values and the one of the high halves, for a sum that might not fit in 64 bits.
     Halves(Expr),
     /// The largest or smallest value, as its distance from [`Extreme::start`]. For floats, that's about their order.
@@ -209,6 +211,7 @@ impl State {
         match self {
             State::Rows | State::Values(_) => vec![(unsigned(has_few_rows(table)), Merge::Add)],
             State::Sum(_) => vec![(FieldType::Int64, Merge::Add)],
+            State::FloatSum(_) => vec![(FieldType::Int64, Merge::AddFloats)],
             State::Halves(_) => vec![(FieldType::Int64, Merge::Add); 2],
             State::Extreme { value, largest } => {
                 let is_small = Extreme::new(table.bounds(value), *largest).distance <= u32::MAX as u64;
@@ -250,6 +253,11 @@ fn aggregate_states(query: &Query, table: &Table, aggregate: &Aggregate) -> Vec<
     match aggregate {
         Aggregate::CountRows => vec![State::Rows],
         Aggregate::Count(expr) => vec![State::count(expr, table)],
+        Aggregate::Sum(expr) | Aggregate::Average(expr) if expr.ty.is_float() => {
+            let needs_count = matches!(aggregate, Aggregate::Average(_)) || query.can_be_empty(expr, table);
+            let count = needs_count.then(|| State::count(expr, table));
+            count.into_iter().chain([State::FloatSum(expr.clone())]).collect()
+        }
         Aggregate::Sum(expr) | Aggregate::Average(expr) => {
             let sum = Sum::of(expr, table);
             let is_average = matches!(aggregate, Aggregate::Average(_));
@@ -296,7 +304,7 @@ impl Sum {
         };
         match &expr.kind {
             ExprKind::Cast(inner) => Sum::linear(inner),
-            ExprKind::Arithmetic { op, left, right } => match (op, &left.kind, &right.kind) {
+            ExprKind::Arithmetic { op, left, right } if !op.divides() => match (op, &left.kind, &right.kind) {
                 (_, _, ExprKind::Constant(constant)) => combined(left, *op, *constant),
                 (Arithmetic::Add | Arithmetic::Multiply, ExprKind::Constant(constant), _) => combined(right, *op, *constant),
                 (Arithmetic::Subtract, ExprKind::Constant(constant), _) => {

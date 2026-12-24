@@ -2,7 +2,10 @@
 //! with less than 32 or more than 64 bits.
 
 use super::unsupported;
-use crate::{Arithmetic, Comparison, End, Expr, ExprKind, Pattern, Result, TextFunction, TextList, TextRange, Type};
+use crate::{
+    Arithmetic, Column, Comparison, End, Expr, ExprKind, Pattern, Result, TextFunction, TextList, TextRange, Type, converted as closest, float_order,
+    from_float_order, plan::power_of_ten,
+};
 use std::sync::Arc;
 
 pub const MAX_DIGITS: u8 = 38;
@@ -22,7 +25,17 @@ pub fn is_number(ty: Type) -> bool {
 }
 
 pub fn scale(ty: Type) -> u8 {
-    digits(ty).map_or(0, |(_, scale)| scale)
+    ty.scale()
+}
+
+/// The type that both sides get if at least one of them is a float.
+fn common_float(left: Type, right: Type) -> Option<Type> {
+    let can_be_float = |ty: Type| ty.is_float() || is_number(ty);
+    match (left, right) {
+        (Type::Float64, other) | (other, Type::Float64) if can_be_float(other) => Some(Type::Float64),
+        (Type::Float32, other) | (other, Type::Float32) if can_be_float(other) => Some(Type::Float32),
+        _ => None,
+    }
 }
 
 pub fn constant(expr: &Expr) -> Option<i64> {
@@ -52,7 +65,65 @@ fn rescaled(value: Expr, total: u8, to: u8) -> Expr {
     rescaled(scaled, total, to)
 }
 
+/// From a float to another type, or the other way around.
+fn converted_float(value: Expr, ty: Type) -> Expr {
+    if value.ty == ty {
+        return value;
+    }
+    match constant(&value).and_then(|number| closest(number, value.ty, ty)) {
+        Some(number) => Expr::constant(number, ty),
+        None => value.convert(ty),
+    }
+}
+
+/// Of two floats with the same type.
+fn float_calculation(op: Arithmetic, left: Expr, right: Expr) -> Expr {
+    let ty = left.ty;
+    match (constant(&left), constant(&right)) {
+        (Some(left), Some(right)) => Expr::constant(op.apply_to_floats(left, right, ty.stored()), ty),
+        // Multiplying is faster, and just as exact for powers of two.
+        (None, Some(divisor)) if op == Arithmetic::Divide && let Some(inverse) = exact_inverse(divisor, ty) => {
+            Expr::float_arithmetic(Arithmetic::Multiply, left, Expr::constant(inverse, ty))
+        }
+        _ => Expr::float_arithmetic(op, left, right),
+    }
+}
+
+/// `1 / float`, if it's not rounded.
+fn exact_inverse(float: i64, ty: Type) -> Option<i64> {
+    let one = closest(1, Type::Int32, ty)?;
+    let inverse = Arithmetic::Divide.apply_to_floats(one, float, ty.stored());
+    let is_power_of_two = float & ((1 << if ty == Type::Float32 { 23 } else { 52 }) - 1) == 0;
+    let is_normal = inverse & ty.stored().infinity() != 0;
+    (is_power_of_two && is_normal && Arithmetic::Divide.apply_to_floats(one, inverse, ty.stored()) == float).then_some(inverse)
+}
+
+/// `/`, which always returns a float.
+pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
+    if let Some(ty) = common_float(left.ty, right.ty) {
+        let [left, right] = [left, right].map(|side| converted_float(side, ty));
+        return Ok(float_calculation(Arithmetic::Divide, left, right));
+    }
+    if !is_number(left.ty) || !is_number(right.ty) {
+        return unsupported(format!("dividing {} by {}", left.ty, right.ty));
+    }
+    // Without their points, dividing the numbers gives the same if both have as many digits after them. That's faster, and
+    // only rounds once.
+    let (l, r) = (scale(left.ty), scale(right.ty));
+    let without_point = |side: Expr, times: u8| {
+        let float = converted_float(converted(side, Type::Int64), Type::Float64);
+        let factor = Expr::constant(power_of_ten(times).to_bits() as i64, Type::Float64);
+        if times == 0 { float } else { float_calculation(Arithmetic::Multiply, float, factor) }
+    };
+    Ok(float_calculation(Arithmetic::Divide, without_point(left, r.saturating_sub(l)), without_point(right, l.saturating_sub(r))))
+}
+
+/// `//` isn't for floats and decimals, but `%` is.
 pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    if let Some(ty) = common_float(left.ty, right.ty).filter(|_| op != Arithmetic::Divide) {
+        let [left, right] = [left, right].map(|side| converted_float(side, ty));
+        return Ok(float_calculation(op, left, right));
+    }
     let ty = match (left.ty, op, right.ty) {
         (Type::Int32, _, Type::Int32) => Type::Int32,
         (Type::Int32 | Type::Int64, _, Type::Int32 | Type::Int64) => Type::Int64,
@@ -60,6 +131,9 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         (Type::Int32 | Type::Int64, Arithmetic::Add, Type::Date) => Type::Date,
         (Type::Date, Arithmetic::Subtract, Type::Date) => Type::Int64,
         (l, _, r) => {
+            if op == Arithmetic::Divide {
+                return unsupported(format!("`//` with {l} and {r}, as it's only for whole numbers"));
+            }
             let (Some(l), Some(r)) = (digits(l), digits(r)) else { return unsupported(format!("calculating with {l} and {r}")) };
             return decimal(op, left, right, l, r);
         }
@@ -70,7 +144,8 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
 fn decimal(op: Arithmetic, left: Expr, right: Expr, l: (u8, u8), r: (u8, u8)) -> Result<Expr> {
     if op != Arithmetic::Multiply {
         let scale = l.1.max(r.1);
-        let digits = (scale + (l.0 - l.1).max(r.0 - r.1) + 1).min(MAX_DIGITS);
+        // A sum can have one more, but not what's left after dividing.
+        let digits = (scale + (l.0 - l.1).max(r.0 - r.1) + (op != Arithmetic::Remainder) as u8).min(MAX_DIGITS);
         let [left, right] = [left, right].map(|side| rescaled(side, digits, scale));
         return Ok(calculation(op, left, right, Type::Decimal { digits, scale }));
     }
@@ -84,6 +159,11 @@ fn decimal(op: Arithmetic, left: Expr, right: Expr, l: (u8, u8), r: (u8, u8)) ->
 }
 
 pub fn negative(value: Expr) -> Result<Expr> {
+    if value.ty.is_float() {
+        // The negative of 0 is -0, unlike `0 - 0`.
+        let zero = Expr::constant(value.ty.stored().min(), value.ty);
+        return Ok(float_calculation(Arithmetic::Subtract, zero, value));
+    }
     if digits(value.ty).is_none() {
         return unsupported(format!("the negative of {}", value.ty));
     }
@@ -95,13 +175,28 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
     use Type::*;
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
-        (Int32 | Int64 | Decimal { .. }, Boolean) => against(Comparison::Ne, value, 0, 0),
+        (Int32 | Int64 | Decimal { .. } | Float32 | Float64, Boolean) => against(Comparison::Ne, value, 0, 0),
+        (Float32 | Float64, Int32 | Int64 | Decimal { .. } | Float32 | Float64) => Ok(converted_float(value, ty)),
+        (Boolean | Int32 | Int64 | Decimal { .. }, Float32 | Float64) => Ok(converted_float(value, ty)),
         // A date is the number of days since 1970.
         (Boolean | Date, Int32 | Int64) | (Int32 | Int64, Int32 | Int64 | Date) => Ok(converted(value, ty)),
         (Boolean | Int32 | Int64 | Decimal { .. }, Decimal { digits, scale: to }) if scale(value.ty) < to => Ok(rescaled(value, digits, to)),
         (from @ (Boolean | Int32 | Int64 | Decimal { .. }), Int32 | Int64 | Decimal { .. }) if scale(from) == scale(ty) => Ok(converted(value, ty)),
+        // The largest power of 10 that fits in 64 bits.
+        (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
+}
+
+/// The number divided by a power of 10. Rounds to the closest number, or to the one further away from 0 in the middle.
+fn without_digits(value: Expr, digits: u8) -> Expr {
+    let calculate = |op, left: Expr, right: i64| calculation(op, left, Expr::constant(right, Type::Int64), Type::Int64);
+    let factor = 10i64.pow(digits as u32);
+    let quotient = calculate(Arithmetic::Divide, value.clone(), factor);
+    let rest = calculate(Arithmetic::Multiply, calculate(Arithmetic::Remainder, value, factor), 2);
+    // 1 or -1 from the middle on.
+    let more = calculate(Arithmetic::Divide, rest, factor);
+    calculation(Arithmetic::Add, quotient, more, Type::Int64)
 }
 
 /// The same number as another type.
@@ -113,16 +208,24 @@ fn converted(value: Expr, ty: Type) -> Expr {
 }
 
 pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
-    let with_constant = |ty: Type| ty.is_float() || is_number(ty);
+    if let Some(ty) = common_float(left.ty, right.ty) {
+        return Ok(match (constant(&left), constant(&right)) {
+            (None, Some(number)) if left.ty != ty && right.ty == ty => against_float(op, left, number, ty),
+            (Some(_), None) => return compare(op.swapped(), right, left),
+            _ => {
+                let [left, right] = [left, right].map(|side| converted_float(side, ty).float_order());
+                Expr::compare(op, left, right)
+            }
+        });
+    }
     match (constant(&left), constant(&right)) {
-        (_, Some(number)) if with_constant(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
-        (Some(number), _) if with_constant(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
+        (_, Some(number)) if is_number(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
+        (Some(number), _) if is_number(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
         _ if is_number(left.ty) && is_number(right.ty) => {
             let to = scale(left.ty).max(scale(right.ty));
             let [left, right] = [left, right].map(|side| rescaled(side, MAX_DIGITS, to));
             Ok(Expr::compare(op, left, right))
         }
-        _ if left.ty == right.ty && left.ty.is_float() => Ok(Expr::compare(op, left.float_order(), right.float_order())),
         (Some(_), None) if left.ty == right.ty => Ok(Expr::compare(op.swapped(), right, left)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
@@ -146,7 +249,46 @@ pub fn against(op: Comparison, value: Expr, number: i128, digits_after: u8) -> R
     Ok(Expr::compare(op, value, Expr::constant(number, ty)))
 }
 
-fn float(number: f64, ty: Type) -> Expr {
+/// Compares a value of another type with a constant float, by finding out which of its numbers become a smaller float, and
+/// which ones the same. This way, only whole numbers are compared, which can also be done with statistics.
+fn against_float(op: Comparison, value: Expr, constant: i64, float: Type) -> Expr {
+    let (from, number) = (value.ty, value.ordered());
+    let order = |number: i64| {
+        let value = if from.is_float() { from_float_order(number, from.stored()) } else { number };
+        float_order(closest(value, from, float).expect("every number has a closest float"), float.stored())
+    };
+    let constant = float_order(constant, float.stored());
+    let (min, max) = Column::widest(from);
+    // The first number that's at least the constant, and the first larger one. They can be one more than the largest.
+    let first = |is_before: &dyn Fn(i64) -> bool| {
+        let (mut low, mut high) = (min as i128, max as i128 + 1);
+        while low < high {
+            let middle = (low + high).div_euclid(2);
+            if is_before(middle as i64) { low = middle + 1 } else { high = middle }
+        }
+        low
+    };
+    let (start, end) = (first(&|number| order(number) < constant), first(&|number| order(number) <= constant));
+    let against = |op, limit: i128| {
+        let (op, number, limit) = without_constants(op, number.clone(), limit);
+        let ((op, limit), ty) = (fit(op, limit, number.ty), number.ty);
+        Expr::compare(op, number, Expr::constant(limit, ty))
+    };
+    match op {
+        Comparison::Lt => against(Comparison::Lt, start),
+        Comparison::Ge => against(Comparison::Ge, start),
+        Comparison::Le => against(Comparison::Lt, end),
+        Comparison::Gt => against(Comparison::Ge, end),
+        Comparison::Eq if end - start == 1 => against(Comparison::Eq, start),
+        Comparison::Ne if end - start == 1 => against(Comparison::Ne, start),
+        // Several numbers or none.
+        Comparison::Eq => against(Comparison::Ge, start).and(against(Comparison::Lt, end)),
+        Comparison::Ne => against(Comparison::Lt, start).or(against(Comparison::Ge, end)),
+    }
+}
+
+/// A constant. Infinity if it's too large.
+pub fn float(number: f64, ty: Type) -> Expr {
     // The bits have a sign, like all numbers with 32 bits.
     let bits = if ty == Type::Float32 { (number as f32).to_bits() as i32 as i64 } else { number.to_bits() as i64 };
     Expr::constant(bits, ty)
@@ -290,4 +432,18 @@ pub fn one_of(value: Expr, constants: &[(i128, u8)]) -> Result<Expr> {
     list.sort();
     list.dedup();
     Ok(Expr::boolean(ExprKind::In { value: Box::new(value), list }))
+}
+
+/// The same if at least one of them is a float.
+pub fn one_of_floats(value: Expr, constants: Vec<Expr>) -> Result<Expr> {
+    if constants.len() > LONGEST_LIST {
+        return unsupported(format!("lists of more than {LONGEST_LIST} constants"));
+    }
+    let is_double = [&value].into_iter().chain(&constants).any(|side| side.ty == Type::Float64);
+    let ty = if is_double { Type::Float64 } else { Type::Float32 };
+    let orders = constants.into_iter().map(|side| constant(&converted_float(side, ty).float_order()));
+    let mut list: Vec<i64> = orders.collect::<Option<_>>().expect("all constants have a closest float");
+    list.sort();
+    list.dedup();
+    Ok(Expr::boolean(ExprKind::In { value: Box::new(converted_float(value, ty).float_order()), list }))
 }

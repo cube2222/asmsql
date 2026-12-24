@@ -31,7 +31,7 @@
 //!
 //! This is better if few rows are needed, because the other columns only have to be read for these.
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, TextCondition, TextFunction, Type};
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, TextCondition, TextFunction, Type, conversion_can_fail};
 use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
@@ -262,6 +262,8 @@ pub enum Merge {
     Add,
     /// Takes the larger one, as unsigned numbers.
     Max,
+    /// Adds them as 64-bit floats.
+    AddFloats,
     /// The first of three fields, which stay together: the two numbers of a text, of which the largest or smallest one is
     /// kept, and its room. That's 0 if there's no text yet, and otherwise 1, or the address of memory that belongs to
     /// this group, for copies of its text.
@@ -391,8 +393,15 @@ pub enum Step {
     Arithmetic { out: Value, op: Arithmetic, left: Value, right: Value, check: Option<Check> },
     /// The same value, if it passes the check.
     Limit { out: Value, value: Value, check: Check },
+    /// With the bits of floats that are stored like this, and so is the result. Null if either side is.
+    FloatArithmetic { out: Value, op: Arithmetic, left: Value, right: Value, ty: ColumnType },
+    /// See [`converted`](crate::converted). Fails if there's no such value, but only where `when` is true, if it's set.
+    Convert { out: Value, value: Value, from: Type, to: Type, when: Option<Value> },
     /// Null if either side is. Like all conditions, the result is 1 for true, and 0 for false.
     Compare { out: Value, op: Comparison, left: Value, right: Value },
+    /// The same as comparing the [order](Step::FloatOrder) of two floats that are stored like this. If the right one is
+    /// certainly not NaN, that's faster.
+    CompareFloats { out: Value, op: Comparison, left: Value, right: Value, ty: ColumnType, right_can_be_nan: bool },
     /// Of two conditions. Null if it depends on one that is null.
     And { out: Value, left: Value, right: Value },
     Or { out: Value, left: Value, right: Value },
@@ -424,6 +433,8 @@ pub enum Step {
     CountValues { values: Vec<Value>, slot: usize },
     /// Adds up the active values that aren't null.
     Sum { value: Value, slot: usize },
+    /// The same for the bits of floats with 64 bits.
+    SumFloats { value: Value, slot: usize },
     /// The same for their low 32 bits, without a sign.
     SumLow { value: Value, slot: usize },
     /// The same for their high 32 bits, with their sign. Neither of the two can overflow.
@@ -467,6 +478,8 @@ pub enum Step {
     FindGroup { hash: Value, keys: Vec<Value>, often_new: bool },
     /// Adds to a field of the group that was found.
     Add { field: usize, value: Value },
+    /// The same for the bits of floats with 64 bits.
+    AddFloat { field: usize, value: Value },
     /// Makes such a field at least this large, as unsigned numbers.
     Raise { field: usize, value: Value },
     /// The same for the three fields of a [`Merge::Text`].
@@ -510,10 +523,12 @@ impl Pipeline {
 
 impl Step {
     /// Lists all steps, so that this isn't forgotten for new ones.
-    fn can_fail(&self) -> bool {
+    pub fn can_fail(&self) -> bool {
         match self {
             Step::Whole { .. } | Step::Limit { .. } => true,
             Step::Arithmetic { check, .. } => check.is_some(),
+            Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
+            Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Assume { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
@@ -537,6 +552,9 @@ impl Step {
             | Step::Assume { out, .. }
             | Step::Arithmetic { out, .. }
             | Step::Limit { out, .. }
+            | Step::FloatArithmetic { out, .. }
+            | Step::Convert { out, .. }
+            | Step::CompareFloats { out, .. }
             | Step::Compare { out, .. }
             | Step::And { out, .. }
             | Step::Or { out, .. }
@@ -570,6 +588,9 @@ impl Step {
             Step::OnlyGroup | Step::CopyText => vec![],
             Step::Arithmetic { left, right, check, .. } => [*left, *right].into_iter().chain(check.and_then(|c| c.when)).collect(),
             Step::Limit { value, check, .. } => [*value].into_iter().chain(check.when).collect(),
+            Step::FloatArithmetic { left, right, .. } | Step::CompareFloats { left, right, .. } => vec![*left, *right],
+            Step::Convert { value, when, .. } => [*value].into_iter().chain(*when).collect(),
+            Step::SumFloats { value, .. } | Step::AddFloat { value, .. } => vec![*value],
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
             Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
@@ -672,6 +693,12 @@ impl fmt::Display for Step {
             Step::Arithmetic { out, op, left, right, check: None } => write!(f, "{out} = {left} {op:?} {right}"),
             Step::Arithmetic { out, op, left, right, check: Some(check) } => write!(f, "{out} = {left} {op:?} {right}{check}"),
             Step::Limit { out, value, check } => write!(f, "{out} = {value}{check}"),
+            Step::FloatArithmetic { out, op, left, right, ty } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),
+            Step::Convert { out, value, from, to, when } => {
+                write!(f, "{out} = {value} from {from} to {to}")?;
+                when.map_or(Ok(()), |when| write!(f, ", can only fail if {when}"))
+            }
+            Step::CompareFloats { out, op, left, right, ty, .. } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),
             Step::Compare { out, op, left, right } => write!(f, "{out} = {left} {op:?} {right}"),
             Step::And { out, left, right } => write!(f, "{out} = {left} and {right}"),
             Step::Or { out, left, right } => write!(f, "{out} = {left} or {right}"),
@@ -681,6 +708,7 @@ impl fmt::Display for Step {
             Step::CountRows { slot } => write!(f, "slot {slot} += 1"),
             Step::CountValues { values, slot } => write!(f, "slot {slot} += 1 if not null: {}", list(values)),
             Step::Sum { value, slot } => write!(f, "slot {slot} += {value}"),
+            Step::SumFloats { value, slot } => write!(f, "slot {slot} += {value} as floats"),
             Step::SumLow { value, slot } => write!(f, "slot {slot} += low half of {value}"),
             Step::SumHigh { value, slot } => write!(f, "slot {slot} += high half of {value}"),
             Step::Extreme { value, slot, start, largest: true } => write!(f, "slot {slot} = largest {value}, from {start}"),
@@ -714,6 +742,7 @@ impl fmt::Display for Step {
                 write!(f, "find group {} at {hash}{}", list(keys), if *often_new { ", often new" } else { "" })
             }
             Step::Add { field, value } => write!(f, "group.{field} += {value}"),
+            Step::AddFloat { field, value } => write!(f, "group.{field} += {value} as floats"),
             Step::Raise { field, value } => write!(f, "group.{field} = max(group.{field}, {value})"),
             Step::RaiseText { field, value, largest } => {
                 write!(f, "group.{field} = {}(group.{field}, {}) as text", if *largest { "max" } else { "min" }, list(value))

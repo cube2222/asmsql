@@ -246,14 +246,14 @@ fn filtered(input: Plan, predicate: Option<Expr>) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Arithmetic, Column, Comparison, ExprKind, Type, UnsupportedColumn};
+    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, ExprKind, Type, UnsupportedColumn, float_order};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
     }
 
     fn plan_with(sql: &str, unsupported: Vec<UnsupportedColumn>) -> Result<Query> {
-        let columns = [("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4))];
+        let columns = [("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4)), ("small", Type::Float32), ("large", Type::Float64)];
         let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
         parse(sql, |table| {
             assert_eq!(table, "ints");
@@ -382,11 +382,11 @@ mod tests {
         assert_eq!(query("select a as x, count(*) as n from ints group by 1 having n > 5").1, compare(Comparison::Gt, long(1), 5));
         assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(0), 5)));
         let all = |sql| plan_with(sql, vec![]).map(|query| query.plan);
-        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price") else { panic!() };
-        assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4))]);
+        let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price, small, large") else { panic!() };
+        assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64)]);
         assert!(matches!(all("select * from ints group by v"), Err(Error::NotGrouped(name)) if name == "a"));
         let Ok(Plan::Project { columns, .. }) = all("select *, a from ints") else { panic!() };
-        assert_eq!(columns, [int(0), long(1), Expr::column(2, Type::Date), Expr::column(3, decimal(9, 2)), Expr::column(4, decimal(18, 4)), int(0)]);
+        assert_eq!(columns, [int(0), long(1), Expr::column(2, Type::Date), Expr::column(3, decimal(9, 2)), Expr::column(4, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), int(0)]);
         assert!(matches!(plan("select a, count(*) as v from ints group by a having v > 5"), Err(Error::NotGrouped(_))));
 
         let sum = Expr::arithmetic(Arithmetic::Add, int(0), Expr::constant(1, Type::Int32), Type::Int32);
@@ -463,12 +463,34 @@ mod tests {
             ("price::decimal(18, 4)", decimal(18, 4)),
             ("a > 1", Type::Boolean),
             ("a is null", Type::Boolean),
+            ("a // 2", Type::Int32),
+            ("a // v", Type::Int64),
+            ("a % v", Type::Int64),
+            ("price % 2", decimal(12, 2)),
+            ("price % price", decimal(9, 2)),
+            ("price % 0.001", decimal(10, 3)),
+            ("a / 2", Type::Float64),
+            ("price / price", Type::Float64),
+            ("1e3", Type::Float64),
+            ("small + 1.5", Type::Float32),
+            ("small * a", Type::Float32),
+            ("price - small", Type::Float32),
+            ("small / v", Type::Float32),
+            ("small % small", Type::Float32),
+            ("-small", Type::Float32),
+            ("small + 1e3", Type::Float64),
+            ("small + large", Type::Float64),
+            ("a / large", Type::Float64),
+            ("large::real", Type::Float32),
+            ("cast(a > 1 as double)", Type::Float64),
+            ("cast('nan' as float)", Type::Float32),
+            ("price::int", Type::Int32),
         ] {
             assert_eq!(type_of(sql), ty, "{sql}");
         }
-        let all = parts("select sum(price), avg(price), sum(a), min(d), count(d), sum(a < 1) from ints");
+        let all = parts("select sum(price), avg(price), sum(a), min(d), count(d), sum(a < 1), sum(small), avg(small), min(small) from ints");
         let types: Vec<Type> = all.aggregates.iter().map(|aggregate| aggregate.ty()).collect();
-        assert_eq!(types, [decimal(38, 2), Type::Float64, Type::Int64, Type::Date, Type::Int64, Type::Int64]);
+        assert_eq!(types, [decimal(38, 2), Type::Float64, Type::Int64, Type::Date, Type::Int64, Type::Int64, Type::Float64, Type::Float64, Type::Float32]);
     }
 
     #[test]
@@ -484,8 +506,30 @@ mod tests {
         assert_eq!(constant("1::decimal(5, 2)"), Expr::constant(100, decimal(5, 2)));
         assert_eq!(constant("0::decimal(38, 20)"), Expr::constant(0, decimal(38, 20)));
         assert!(matches!(constant("1::decimal(38, 20)").kind, ExprKind::Arithmetic { op: Arithmetic::Multiply, .. }));
-        // This fails, but only if there are rows.
+        // These fail, but only if there are rows.
         assert!(matches!(constant("(2147483647 + 1)").kind, ExprKind::Arithmetic { op: Arithmetic::Add, .. }));
+        assert!(matches!(constant("(1 % 0)").kind, ExprKind::Arithmetic { op: Arithmetic::Remainder, .. }));
+        assert!(matches!(constant("cast(1e300 as float)").kind, ExprKind::Convert(_)));
+        for (sql, expected) in [
+            ("(5 / 2)", 2.5),
+            ("(1 / 0)", f64::INFINITY),
+            ("(0.3 / 0.1)", 3.0),
+            ("(1.5 / 100)", 0.015),
+            ("(1e3 - 1)", 999.0),
+            ("(-7.5e0 % 2)", -1.5),
+            ("cast(' -Infinity' as double)", f64::NEG_INFINITY),
+            ("(2.5::real * 2)::double", 5.0),
+        ] {
+            assert_eq!(constant(sql), Expr::constant(expected.to_bits() as i64, Type::Float64), "{sql}");
+        }
+        let numbers = [
+            ("2.5e0", "int", 2), ("3.5e0", "bigint", 4), ("2.5", "int", 3), ("-2.5", "int", -3), ("2.4999", "int", 2), ("(-7 // 2)", "int", -3), ("(-7 % 3)", "int", -1),
+            ("(0.125e0 * 100)", "decimal(3, 0)", 13), ("2.5e0", "decimal(3, 0)", 3), ("1.25", "decimal(3, 1)", 13),
+        ];
+        for (sql, ty, expected) in numbers {
+            let ExprKind::Constant(actual) = constant(&format!("cast({sql} as {ty})")).kind else { panic!("{sql}") };
+            assert_eq!(actual, expected, "{sql} as {ty}");
+        }
     }
 
     /// Constants move to the other side of a comparison. Then they are given the scale of the column.
@@ -516,9 +560,34 @@ mod tests {
             ("d >= '1994-01-01'", (Ge, 8766)),
             ("'1994-01-01' < d", (Gt, 8766)),
             ("d < date '1994-01-01' + interval '1' year", (Lt, 9131)),
+            // The same goes for floats, so that statistics can be used.
+            ("a < 1e3", (Lt, 1000)),
+            ("a <= 1.5e0", (Lt, 2)),
+            ("1.5e0 < a + 1", (Ge, 1)),
+            ("a = 7e0", (Eq, 7)),
+            ("a <> 7e0", (Ne, 7)),
+            ("a > 1e300", (Gt, i32::MAX as i64)),
+            ("a < 'nan'::double", (Le, i32::MAX as i64)),
+            ("a >= '-inf'::double", (Ge, i32::MIN as i64)),
+            // There's no float that is exactly 0.1, but the closest one is the same for both sides.
+            ("price = 1e-1", (Eq, 10)),
+            ("price < 1e-1", (Lt, 10)),
         ] {
             assert_eq!(comparison(sql), expected, "{sql}");
         }
+        // Several numbers become the same float.
+        let filter = |sql: &str| parts(&format!("SELECT count(*) FROM ints WHERE {sql}")).filter.unwrap();
+        assert_eq!(filter("v = 9007199254740992e0"), filter("v >= 9007199254740992 AND v < 9007199254740994"));
+        assert_eq!(filter("a <> 1.5e0"), filter("a < 2 OR a >= 2"));
+        let order = |float: f32| float_order(float.to_bits() as i32 as i64, ColumnType::Int32);
+        assert_eq!(comparison("small = 0.1"), (Eq, order(0.1)));
+        assert_eq!(comparison("small < 0"), (Lt, 0));
+        // 0.1 with 64 bits is between two floats with 32.
+        assert_eq!(comparison("small > 1e-1"), (Ge, order(0.1)));
+        assert_eq!(comparison("small <= 1e-1"), (Lt, order(0.1)));
+        assert_eq!(comparison("small >= 'NaN'"), (Ge, order(f32::INFINITY) + 1));
+        assert_eq!(comparison("small < 1e300"), (Lt, order(f32::INFINITY)));
+        assert_eq!(comparison("large = 0.1"), (Eq, 0.1f64.to_bits() as i64));
     }
 
     #[test]
@@ -617,7 +686,6 @@ mod tests {
             "select sum(a) from ints where a and a > 1",
             "select sum(a) from ints where a < null",
             "select sum(a) from ints where a < '5'",
-            "select sum(a) from ints where a < 1e3",
             "select sum(a) from ints where d < 5",
             "select sum(a) from ints where d < 'yesterday'",
             "select sum(a) from ints where d < '1994-02-30'",
@@ -629,8 +697,20 @@ mod tests {
             "select sum(a) from ints where a in (select 1)",
             "select sum(a) from ints where a is true",
             "select sum(a) from ints where a is distinct from 1",
-            "select sum(a / 2) from ints",
-            "select sum(a % 2) from ints",
+            "select sum(price // 2) from ints",
+            "select sum(large // 2) from ints",
+            "select sum(a // 0.5) from ints",
+            "select max(d / 2) from ints",
+            "select max(d % 2) from ints",
+            "select max(d + 1e0) from ints",
+            "select max((a > 1) + large) from ints",
+            "select max(cast(d as double)) from ints",
+            "select max(cast(large as date)) from ints",
+            "select sum(a) from ints where d > 1e0",
+            "select sum(a) from ints where (a > 1) = 1e0",
+            "select sum(a) from ints where large < 'five'",
+            "select sum(a) from ints where large in (1, a)",
+            "select sum(a) from ints where large in (1, null)",
             "select sum(a + 9223372036854775808) from ints",
             "select sum(a + 0.0000000000000000000000000000000000000001) from ints",
             "select sum(a) from ints where a < 0.0000000000000000000000000000000000000001",
@@ -638,14 +718,11 @@ mod tests {
             "select max(d + d) from ints",
             "select max(a - d) from ints",
             "select max(-d) from ints",
-            "select max(cast(price as int)) from ints",
-            "select max(cast(price as decimal(9, 1))) from ints",
-            "select max(cast(a as double)) from ints",
+            "select max(cast(cast(a as decimal(38, 20)) as int)) from ints",
             "select max(cast(a as smallint)) from ints",
             "select max(cast(a as decimal(39, 0))) from ints",
             "select max(try_cast(v as int)) from ints",
             "select max('text') from ints",
-            "select avg(a) + 1 from ints",
             "select sum(a) from ints; select sum(a) from ints",
             "select sum(url) from ints",
         ] {

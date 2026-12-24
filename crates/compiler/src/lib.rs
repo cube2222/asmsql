@@ -21,14 +21,17 @@ pub use build::MOST_WORDS_TO_MOVE;
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use front_end::parse;
-pub use generate::{ColumnBatch, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants};
+pub use generate::{
+    ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
+};
 pub use interpret::{Results, Rows};
 pub use pipeline::{
     Check, Code, Field, FieldType, FirstKey, Grouping, Input, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
     PipelineColumn, Pipelines, Select, Step, Totals, Value,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn, float_order,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
+    conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{SortFn, SortState, Sorter, logarithm};
@@ -50,6 +53,8 @@ pub enum Error {
     SumOverflow,
     #[error("the result of a calculation or a cast is out of range for its type")]
     OutOfRange,
+    #[error("a number is divided by 0")]
+    DivisionByZero,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -4,8 +4,9 @@
 //! the CPU, which only has to be read once, after the loop. In rows that must not fail, one of the operands
 //! is replaced by 0 before that.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, Exact};
-use backend::{Builder, D2, S4, Val, X};
+use super::{division, floats};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Type, conversion_can_fail};
+use backend::{Builder, D2, Q, S4, Val, Var, X};
 use std::collections::HashMap;
 
 /// Four rows of a value.
@@ -33,6 +34,8 @@ pub struct Known {
 pub struct Calculator<'a> {
     pub f: &'a mut Builder,
     pub known: &'a mut Known,
+    /// The rows so far where a number was divided by 0, if that can happen.
+    pub zeros: Option<Var<S4>>,
 }
 
 impl Calculator<'_> {
@@ -125,6 +128,7 @@ impl Calculator<'_> {
         let (result, active) = match op {
             Arithmetic::Add | Arithmetic::Subtract => (self.sum(op, lanes, bounds, check, active), active),
             Arithmetic::Multiply => (self.product(lanes, bounds, check, active), None),
+            Arithmetic::Divide | Arithmetic::Remainder => return self.division(op, lanes, bounds, check, active),
         };
         check.map_or(result, |check| self.limit(result, exact, check, active))
     }
@@ -231,6 +235,104 @@ impl Calculator<'_> {
             }
             vector(f, products)
         }))
+    }
+
+    /// There are no SIMD instructions for this. Floats have the right result if the numbers aren't too large.
+    fn division(&mut self, op: Arithmetic, [left, right]: [Lanes; 2], bounds: [Bounds; 2], check: Option<Check>, active: Active) -> Lanes {
+        if check.is_some() && bounds[1].contains(0) {
+            let is_zero = self.compare(Comparison::Eq, [right, Lanes::Constant(0)], bounds[1].is_narrow());
+            let is_zero = self.both(active, Some(is_zero)).unwrap();
+            let zeros = self.zeros.expect("something is divided");
+            let next = self.f.orr(zeros, is_zero);
+            self.f.set(zeros, next);
+        }
+        let (l, r) = (self.wide(left), self.wide(right));
+        let is_exact = bounds.iter().all(|side| Exact::from(*side).fits(division::EXACT));
+        let lanes = std::array::from_fn(|i| {
+            if is_exact {
+                return division::divided_lanes(self.f, op, l[i], r[i], bounds[1]);
+            }
+            let f = &mut *self.f;
+            let l = [f.fmov_x_d(l[i].cast()), f.umov_x_high(l[i])];
+            let r = [f.fmov_x_d(r[i].cast()), f.umov_x_high(r[i])];
+            let results = std::array::from_fn(|lane| division::divided(f, op, l[lane], r[lane], bounds[1]));
+            vector(f, results)
+        });
+        let exact = op.results(bounds[0], bounds[1]);
+        match check {
+            Some(check) if !exact.fits(Bounds::new(check.min, check.max)) => {
+                if !exact.fits(Bounds::ANY) {
+                    // Only the smallest number divided by -1 doesn't fit in 64 bits.
+                    let (min, one) = (Lanes::Constant(i64::MIN), Lanes::Constant(-1));
+                    let sides = [self.compare(Comparison::Eq, [left, min], false), self.compare(Comparison::Eq, [right, one], false)];
+                    let wrong = self.f.and(sides[0], sides[1]);
+                    self.fail(wrong, active);
+                }
+                self.limit(Lanes::Wide(lanes), exact, check, active)
+            }
+            _ => Lanes::Wide(lanes),
+        }
+    }
+
+    /// Fails if a lane of the mask is set in a row that is active.
+    fn fail(&mut self, wrong: Val<S4>, active: Active) {
+        let wrong = self.both(Some(wrong), active).unwrap();
+        let most = self.f.constant::<D2>([u64::MAX; 2]);
+        self.f.uqadd_2d(wrong.cast(), most);
+    }
+
+    pub fn float_arithmetic(&mut self, op: Arithmetic, [left, right]: [Lanes; 2], ty: ColumnType) -> Lanes {
+        let divisor = if let Lanes::Constant(bits) = right && ty == ColumnType::Int64 { Some(f64::from_bits(bits as u64)) } else { None };
+        self.of_floats([left, right], ty, |f, [left, right]| floats::arithmetic(f, op, ty, left, right, divisor))
+    }
+
+    pub fn compare_floats(&mut self, op: Comparison, sides: [Lanes; 2], ty: ColumnType, right_can_be_nan: bool) -> Val<S4> {
+        match self.of_floats(sides, ty, |f, [left, right]| floats::compare(f, op, ty, left, right, right_can_be_nan)) {
+            Lanes::Wide([a, b]) => self.f.uzp1_4s(a.cast(), b.cast()),
+            lanes => self.narrow(lanes),
+        }
+    }
+
+    /// Calculates each vector of the result from one of both sides.
+    fn of_floats(&mut self, sides: [Lanes; 2], ty: ColumnType, mut calculate: impl FnMut(&mut Builder, [Val<Q>; 2]) -> Val<Q>) -> Lanes {
+        if ty == ColumnType::Int32 {
+            let sides = sides.map(|side| self.narrow(side).cast());
+            return Lanes::Narrow(calculate(self.f, sides).cast());
+        }
+        let sides = sides.map(|side| self.wide(side));
+        Lanes::Wide([0, 1].map(|i| calculate(self.f, sides.map(|side| side[i].cast())).cast()))
+    }
+
+    /// `active` are the rows where the result matters. `is_narrow` says whether the value fits in 32 bits.
+    pub fn convert(&mut self, value: Lanes, is_narrow: bool, from: Type, to: Type, active: Active) -> Lanes {
+        if !from.is_float() {
+            if is_narrow && to == Type::Float32 && from.scale() == 0 {
+                let numbers = self.narrow(value);
+                return Lanes::Narrow(self.f.scvtf_4s(numbers));
+            }
+            let floats = self.wide(value).map(|numbers| floats::from_numbers(self.f, numbers, from.scale()));
+            return if to == Type::Float32 { Lanes::Narrow(floats::narrowed(self.f, floats)) } else { Lanes::Wide(floats) };
+        }
+        let floats = if from == Type::Float32 {
+            let narrow = self.narrow(value);
+            floats::widened(self.f, narrow)
+        } else {
+            self.wide(value)
+        };
+        if !conversion_can_fail(from, to) {
+            return Lanes::Wide(floats);
+        }
+        if to == Type::Float32 {
+            let wrong = floats.map(|floats| floats::is_too_large(self.f, floats));
+            let wrong = self.f.uzp1_4s(wrong[0].cast(), wrong[1].cast());
+            self.fail(wrong, active);
+            return Lanes::Narrow(floats::narrowed(self.f, floats));
+        }
+        let [a, b] = floats.map(|floats| floats::to_numbers(self.f, floats, to));
+        let fits = self.f.uzp1_4s(a.1.cast(), b.1.cast());
+        let wrong = self.f.not_q(fits).cast();
+        self.fail(wrong, active);
+        Lanes::Wide([a.0, b.0])
     }
 
     /// Fails if a result isn't within the limits, and makes it as narrow as they are. `exact` is what the

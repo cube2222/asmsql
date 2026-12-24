@@ -99,9 +99,23 @@ const OPS: [Comparison; 6] =
 const TYPES: [Type; 6] =
     [Type::Int32, Type::Int32, Type::Int64, Type::Int64, Type::Date, Type::Decimal { digits: 18, scale: 4 }];
 
+/// The name of columns with floats that have few digits, so that their sum is the same in any order.
+const EXACT: &str = "exact";
+
+fn float_column(i: usize, random: &mut Random) -> Column {
+    let ty = random.pick(&[Type::Float32, Type::Float64]);
+    let is_exact = random.chance(60);
+    let any = Column::new(if is_exact { format!("{EXACT}{i}") } else { format!("f{i}") }, ty, random.chance(50));
+    let order = |float: f64| float_order(converted(float.to_bits() as i64, Type::Float64, ty).unwrap(), ty.stored());
+    if is_exact && random.chance(50) { Column { min: order(-1000.0), max: order(1000.0), ..any } } else { any }
+}
+
 fn schema(random: &mut Random) -> Schema {
-    let booleans = random.pick(&[5, 5, 5, 80]);
+    let (booleans, floats) = (random.pick(&[5, 5, 5, 80]), random.pick(&[0, 0, 30, 60]));
     let columns = (0..1 + random.below(6)).map(|i| {
+        if random.chance(floats) {
+            return float_column(i, random);
+        }
         let ty = if random.chance(booleans) { Type::Boolean } else { random.pick(&TYPES) };
         let limits = ty.limits();
         // With small numbers, sums and products certainly fit, and rows share groups.
@@ -128,9 +142,10 @@ fn with_types(mut schema: Schema, types: &[Type], random: &mut Random) -> Schema
 struct Expressions<'a> {
     random: &'a mut Random,
     columns: Vec<Expr>,
-    /// There are no calculations with these so far.
     floats: Vec<Expr>,
-    /// Neither with these.
+    /// The ones that can be added in any order.
+    exact: Vec<Expr>,
+    /// There are no calculations with these so far.
     texts: Vec<Expr>,
     /// Hashes of text are only calculated while reading a column.
     can_hash_texts: bool,
@@ -146,7 +161,13 @@ impl Expressions<'_> {
         if columns.is_empty() {
             columns.push(Expr::constant(1, Type::Int32));
         }
-        Expressions { random, columns, floats, texts, can_hash_texts: true, earlier: vec![] }
+        Expressions { random, columns, floats, exact: vec![], texts, can_hash_texts: true, earlier: vec![] }
+    }
+
+    fn over_table<'a>(random: &'a mut Random, schema: &Schema) -> Expressions<'a> {
+        let is_exact = |(i, column): (usize, &Column)| column.name.starts_with(EXACT).then(|| Expr::column(i, column.ty));
+        let exact = schema.columns.iter().enumerate().filter_map(is_exact).collect();
+        Expressions { exact, ..Expressions::new(random, schema.columns.iter().map(|column| column.ty)) }
     }
 
     fn constant(&mut self) -> Expr {
@@ -176,18 +197,54 @@ impl Expressions<'_> {
         if self.random.chance(15) {
             return self.number(depth - 1).cast(ty);
         }
-        let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply]);
+        if !self.floats.is_empty() && self.random.chance(15) {
+            return self.float(depth - 1).convert(ty);
+        }
+        let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder]);
         let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
         Expr::arithmetic(op, left, right, ty)
+    }
+
+    fn float(&mut self, depth: usize) -> Expr {
+        let ty = self.random.pick(&[Type::Float32, Type::Float64]);
+        self.float_of(ty, depth)
+    }
+
+    fn float_of(&mut self, ty: Type, depth: usize) -> Expr {
+        let columns: Vec<Expr> = self.floats.iter().filter(|column| column.ty == ty).cloned().collect();
+        let other = if ty == Type::Float32 { Type::Float64 } else { Type::Float32 };
+        match self.random.below(10) {
+            0 => Expr::constant(random_float(self.random, ty), ty),
+            1..4 if depth > 0 => {
+                let ops = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder];
+                let [left, right] = [self.float_of(ty, depth - 1), self.float_of(ty, depth - 1)];
+                Expr::float_arithmetic(self.random.pick(&ops), left, right)
+            }
+            4 if depth > 0 => self.float_of(other, depth - 1).convert(ty),
+            5 if depth > 0 => self.number(depth - 1).convert(ty),
+            _ if columns.is_empty() => self.random.pick(&self.columns).convert(ty),
+            _ => self.random.pick(&columns),
+        }
+    }
+
+    /// Sums of these don't have to be rounded, whether they are of 32 or 64 bits.
+    fn exact_float(&mut self) -> Expr {
+        let value = self.random.pick(&self.exact);
+        let same_type: Vec<Expr> = self.exact.iter().filter(|column| column.ty == value.ty).cloned().collect();
+        let other = self.random.pick(&same_type);
+        let value = match self.random.below(3) {
+            0 => Expr::float_arithmetic(self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply]), value, other),
+            _ => value,
+        };
+        if value.ty == Type::Float32 { value.convert(Type::Float64) } else { value }
     }
 
     fn condition(&mut self, depth: usize) -> Expr {
         match self.random.below(if depth == 0 { 6 } else { 10 }) {
             _ if !self.floats.is_empty() && self.random.chance(20) => {
-                let float = self.random.pick(&self.floats);
-                let constant = Expr::constant(random_float(self.random, float.ty), float.ty);
-                let [left, right] = [float, constant].map(Expr::float_order);
-                Expr::compare(self.random.pick(&OPS), left, right)
+                let left = self.float(1);
+                let right = if self.random.chance(60) { Expr::constant(random_float(self.random, left.ty), left.ty) } else { self.float_of(left.ty, 1) };
+                Expr::compare(self.random.pick(&OPS), left.float_order(), right.float_order())
             }
             _ if !self.texts.is_empty() && self.random.chance(20) => {
                 let text = self.random.pick(&self.texts);
@@ -236,7 +293,11 @@ impl Expressions<'_> {
 
     /// Mostly a number.
     fn any(&mut self, depth: usize) -> Expr {
-        if self.random.chance(15) { self.condition(depth) } else { self.number(depth) }
+        match self.random.below(100) {
+            0..15 => self.condition(depth),
+            15..40 if !self.floats.is_empty() => self.float(depth),
+            _ => self.number(depth),
+        }
     }
 
     /// Something for the result, or to sort by.
@@ -253,16 +314,23 @@ impl Expressions<'_> {
         match self.random.below(9) {
             0 | 1 => Aggregate::CountRows,
             2 => Aggregate::Count(self.any(2)),
+            _ if !self.exact.is_empty() && self.random.chance(30) => {
+                let value = self.exact_float();
+                if self.random.chance(50) { Aggregate::Sum(value) } else { Aggregate::Average(value) }
+            }
             3 => Aggregate::Min(self.any(1)),
             4 => Aggregate::Max(self.any(1)),
             5 => Aggregate::Average(self.number(1)),
-            _ => Aggregate::Sum(self.any(2)),
+            _ => Aggregate::Sum(if self.random.chance(15) { self.condition(2) } else { self.number(2) }),
         }
     }
 }
 
-/// The bits of a float, half of the time of an unusual one.
+/// The bits of a float, and in a third of the cases of an unusual one.
 fn random_float(random: &mut Random, ty: Type) -> i64 {
+    if random.chance(33) {
+        return exact_float(random, ty);
+    }
     let float = random.pick(&FLOATS);
     match (ty, random.chance(50)) {
         (Type::Float32, true) => (float as f32).to_bits() as i32 as i64,
@@ -272,8 +340,14 @@ fn random_float(random: &mut Random, ty: Type) -> i64 {
     }
 }
 
+/// One of a few small ones.
+fn exact_float(random: &mut Random, ty: Type) -> i64 {
+    let quarters = if random.chance(50) { random.below(8) as i64 - 4 } else { random.below(8001) as i64 - 4000 };
+    converted((quarters as f64 / 4.0).to_bits() as i64, Type::Float64, ty).unwrap()
+}
+
 fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
-    let mut table = Expressions::new(random, schema.columns.iter().map(|column| column.ty));
+    let mut table = Expressions::over_table(random, schema);
     let mut aggregates = vec![];
     for _ in 0..table.random.below(6) + !grouped as usize {
         let aggregate = table.aggregate();
@@ -283,9 +357,10 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
     }
     let mut keys: Vec<Expr> = vec![];
     for _ in 0..if grouped { 1 + table.random.below(3) } else { 0 } {
+        let columns = [&table.columns[..], &table.floats].concat();
         let key = match table.random.below(5) {
             0 | 1 if !table.texts.is_empty() => table.random.pick(&table.texts),
-            0..3 => table.random.pick(&table.columns),
+            0..3 => table.random.pick(&columns),
             _ => table.any(2),
         };
         if !keys.contains(&key) {
@@ -391,7 +466,12 @@ impl Batch {
                 }
                 (Some(function), _) => [function.apply(unsafe { texts[c.number][row].bytes() }), 0],
                 (_, Type::Text) => numbers(texts[c.number][row]),
-                (_, Type::Float32 | Type::Float64) => [random_float(random, column.ty), 0],
+                (_, Type::Float32 | Type::Float64) if !column.name.starts_with(EXACT) => [random_float(random, column.ty), 0],
+                (_, Type::Float32 | Type::Float64) if (column.min, column.max) == Column::widest(column.ty) && random.chance(2) => {
+                    let float = random.pick(&[f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN]);
+                    [converted(float.to_bits() as i64, Type::Float64, column.ty).unwrap(), 0]
+                }
+                (_, Type::Float32 | Type::Float64) => [exact_float(random, column.ty), 0],
                 _ => [random.between(column.min, column.max), 0],
             };
             // Comparisons are null where one of the sides is.
@@ -461,7 +541,8 @@ fn status(result: Result<()>) -> u64 {
     match result {
         Ok(()) => DONE,
         Err(Error::SumOverflow) => SUM_OVERFLOW,
-        Err(Error::OutOfRange) => OUT_OF_RANGE,
+        // Which one it is depends on the order in which rows are looked at.
+        Err(Error::OutOfRange | Error::DivisionByZero) => OUT_OF_RANGE,
         Err(error) => panic!("{error}"),
     }
 }
@@ -474,11 +555,27 @@ fn range<T>(slice: &[T]) -> Range<usize> {
 /// Runs the machine code, and in half of the cases the interpreter for instructions.
 fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: &mut [S], mut memory: Vec<Range<usize>>, random: &mut Random) -> u64 {
     let function = pipeline.generate(nulls, random.chance(50)).allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
-    if random.below(2) == 0 {
+    let status = if random.below(2) == 0 {
         memory.extend([range(state), constants()]);
-        return unsafe { function.interpret(&[input.as_ptr() as u64, rows as u64, state.as_mut_ptr() as u64], &memory) };
+        unsafe { function.interpret(&[input.as_ptr() as u64, rows as u64, state.as_mut_ptr() as u64], &memory) }
+    } else {
+        unsafe { Kernel::new(&function).function::<PipelineFn>()(input.as_ptr().cast(), rows, state.as_mut_ptr().cast()) }
+    };
+    if status == DIVISION_BY_ZERO { OUT_OF_RANGE } else { status }
+}
+
+/// If a sum of floats is NaN, which one that is depends on the order in which they are added.
+fn same_nan(fields: &[Field], mut group: Vec<i64>) -> Vec<i64> {
+    for (value, field) in group.iter_mut().zip(fields) {
+        if field.merge == Merge::AddFloats && f64::from_bits(*value as u64).is_nan() {
+            *value = f64::NAN.to_bits() as i64;
+        }
     }
-    unsafe { Kernel::new(&function).function::<PipelineFn>()(input.as_ptr().cast(), rows, state.as_mut_ptr().cast()) }
+    group
+}
+
+fn same_nans(layout: &Layout, table: &BTreeMap<Vec<i64>, Vec<i64>>) -> BTreeMap<Vec<i64>, Vec<i64>> {
+    table.iter().map(|(key, state)| (key.clone(), same_nan(&layout.fields[layout.keys..], state.clone()))).collect()
 }
 
 #[test]
@@ -533,7 +630,8 @@ fn totals() {
             failed += 1;
             continue;
         }
-        assert_eq!(state, expected.slots, "{}", context());
+        let [mut state, slots] = [state, std::mem::take(&mut expected.slots)].map(|state| same_nan(&rows.layout.fields, state));
+        assert_eq!(state, slots, "{}", context());
         if texts.is_some() {
             let texts = with_found(read(&rows.layout, &memory.table).swap_remove(0), &rows.layout);
             let none = vec![0; texts.len()];
@@ -797,8 +895,8 @@ fn plain_rows() {
     for seed in 0..5000 {
         let random = &mut Random(seed);
         let schema = schema(random);
-        let schema = with_types(schema, &[Type::Float32, Type::Float64, Type::Text], random);
-        let mut table = Expressions::new(random, schema.columns.iter().map(|column| column.ty));
+        let schema = with_types(schema, &[Type::Text], random);
+        let mut table = Expressions::over_table(random, &schema);
         let input = scan(&mut table, &schema);
         let Ok(pipelines) = Pipelines::new(&ending(&mut table, input), u32::MAX) else { continue };
         tested += 1;
@@ -960,7 +1058,7 @@ impl Memory {
     /// The groups in the hash table, with their key.
     fn groups(&self) -> BTreeMap<Vec<i64>, Vec<i64>> {
         let groups = read(&self.layout, &self.table).into_iter().filter(|g| g[self.layout.marker] != 0).map(|g| with_found(g, &self.layout));
-        let groups: Vec<_> = groups.map(|mut g| { let state = g.split_off(self.layout.keys); (g, state) }).collect();
+        let groups: Vec<_> = groups.map(|g| same_nan(&self.layout.fields, g)).map(|mut g| { let state = g.split_off(self.layout.keys); (g, state) }).collect();
         assert_eq!(groups.len(), self.state[0].used as usize);
         let map: BTreeMap<_, _> = groups.iter().cloned().collect();
         assert_eq!(map.len(), groups.len(), "a group is in several slots");
@@ -970,7 +1068,7 @@ impl Memory {
     fn partitions(&self) -> BTreeMap<usize, Vec<Vec<i64>>> {
         let filled = |(p, memory): (usize, &Vec<u8>)| {
             let len = self.ends[p] as usize - memory.as_ptr() as usize;
-            (len > 0).then(|| (p, read(&self.layout, &memory[..len]).into_iter().map(|g| with_found(g, &self.layout)).collect()))
+            (len > 0).then(|| (p, read(&self.layout, &memory[..len]).into_iter().map(|g| same_nan(&self.layout.fields, with_found(g, &self.layout))).collect()))
         };
         self.partitions.iter().enumerate().filter_map(filled).collect()
     }
@@ -1054,8 +1152,11 @@ fn groups() {
                 memory.keep_texts();
             }
         }
-        assert_eq!(memory.groups(), expected.table, "{}", context());
-        assert_eq!(memory.partitions(), expected.partitions, "{}", context());
+        let same_partitions = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| -> BTreeMap<usize, Vec<Vec<i64>>> {
+            partitions.into_iter().map(|(p, groups)| (p, groups.into_iter().map(|group| same_nan(&layout.fields, group)).collect())).collect()
+        };
+        assert_eq!(memory.groups(), same_nans(layout, &expected.table), "{}", context());
+        assert_eq!(memory.partitions(), same_partitions(expected.partitions.clone()), "{}", context());
 
         // From the table to other partitions.
         let mut emptied = Memory::new(layout, output.width, 200, random);
@@ -1065,7 +1166,7 @@ fn groups() {
         assert_eq!(run(partition_groups, false, &memory.table, memory.slots(), &mut emptied.state, ranges, random), DONE);
         assert_eq!([emptied.state[0].new_text_count, emptied.state[0].better_text_count], [0; 2]);
         let sort = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| partitions.into_iter().map(|(p, g)| (p, sorted(g))).collect::<BTreeMap<_, _>>();
-        assert_eq!(sort(emptied.partitions()), sort(expected_emptied.partitions), "{}", context());
+        assert_eq!(sort(emptied.partitions()), sort(same_partitions(expected_emptied.partitions)), "{}", context());
 
         // One partition of both, merged into another table.
         let mut merged = Memory::new(layout, output.width, 400, random);
@@ -1082,7 +1183,7 @@ fn groups() {
             let ranges = [vec![range(bytes), range(&TEXTS.0)], memory.ranges(), merged.ranges()].concat();
             assert_eq!(run(merge, false, bytes, bytes.len() / layout.size, &mut merged.state, ranges, random), DONE);
         }
-        assert_eq!(merged.groups(), expected_merged.table, "{}", context());
+        assert_eq!(merged.groups(), same_nans(layout, &expected_merged.table), "{}", context());
 
         // The result, also of groups with much larger sums.
         let times = times(random, schema.rows);

@@ -66,6 +66,10 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 let value = table.expression(&mut steps, expr);
                 steps.push(Step::Sum { value, slot });
             }
+            State::FloatSum(expr) => {
+                let value = table.expression(&mut steps, expr);
+                steps.push(Step::SumFloats { value, slot });
+            }
             State::Halves(expr) => {
                 let value = table.expression(&mut steps, expr);
                 if table.bounds(expr).is_narrow() {

@@ -2,7 +2,7 @@
 
 use crate::{Result, batch::Columns, kernels::compile};
 use backend::Kernel;
-use compiler::{ColumnBatch, DONE, Error, GroupState, OUT_OF_RANGE, Pipeline, PipelineFn, SUM_OVERFLOW};
+use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, OUT_OF_RANGE, Pipeline, PipelineFn, SUM_OVERFLOW};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
 
 /// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
@@ -60,6 +60,7 @@ fn check(status: u64) -> Result<()> {
         DONE => Ok(()),
         SUM_OVERFLOW => Err(Error::SumOverflow.into()),
         OUT_OF_RANGE => Err(Error::OutOfRange.into()),
+        DIVISION_BY_ZERO => Err(Error::DivisionByZero.into()),
         _ => unreachable!("there are no other statuses"),
     }
 }

@@ -41,6 +41,7 @@ enum Total {
     /// The number of rows, in 32-bit lanes.
     Count { parts: Vec<Var<S4>>, slots: Vec<usize> },
     Sum { parts: Vec<Var<D2>>, slot: usize },
+    FloatSum { parts: Vec<Var<D2>>, slot: usize },
     Extreme { best: Best, slot: usize, start: i64, largest: bool },
 }
 
@@ -81,6 +82,8 @@ struct Generator<'a> {
     buffer: Option<Buffer>,
     /// The first word of the largest row that's good enough, in all lanes.
     bound: Option<Var<D2>>,
+    /// See [`Calculator::zeros`].
+    zeros: Option<Var<S4>>,
     few_pass: bool,
 }
 
@@ -93,7 +96,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             columns.insert(number, Column { values, valid, ty: column.ty });
         }
     }
-    let mut g = Generator { body, f, known: Known::default(), columns, totals: vec![], buffer: None, bound: None, few_pass };
+    let mut g = Generator { body, f, known: Known::default(), columns, totals: vec![], buffer: None, bound: None, zeros: None, few_pass };
     if body.steps.iter().any(|s| matches!(s, Step::Buffer { .. })) {
         g.start_buffer(parameters.state);
     } else {
@@ -105,7 +108,11 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         let bound = g.f.dup_2d(bound);
         g.bound = Some(g.f.variable(bound));
     }
-    let can_fail = body.steps.iter().any(|s| matches!(s, Step::Arithmetic { check: Some(_), .. } | Step::Limit { .. }));
+    if body.steps.iter().any(|s| matches!(s, Step::Arithmetic { op, check: Some(_), .. } if op.divides())) {
+        let zero = g.f.constant([0; 4]);
+        g.zeros = Some(g.f.variable(zero));
+    }
+    let can_fail = body.steps.iter().any(|s| s.can_fail());
     if can_fail {
         g.f.clear_saturated();
     }
@@ -113,6 +120,11 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     if can_fail {
         let failed = g.f.saturated();
         g.f.branch_not_zero(failed, failures.range);
+    }
+    if let Some(zeros) = g.zeros {
+        let any = g.f.uaddlv_4s(zeros);
+        let any = g.f.fmov_x_d(any);
+        g.f.branch_not_zero(any, failures.zero);
     }
     g.add_totals(parameters.state);
     g.finish_buffer(parameters);
@@ -148,7 +160,7 @@ fn is_filter(step: &Step) -> bool {
 
 impl Generator<'_> {
     fn calculator(&mut self) -> Calculator<'_> {
-        Calculator { f: self.f, known: &mut self.known }
+        Calculator { f: self.f, known: &mut self.known, zeros: self.zeros }
     }
 
     fn bounds(&self, value: Value) -> Bounds {
@@ -214,6 +226,8 @@ impl Generator<'_> {
         let useful = |step: &Step| match step {
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } => GROUPS,
             Step::Extreme { value, .. } => if self.bounds(*value).is_narrow() { GROUPS } else { 2 * GROUPS },
+            // Each addition waits for the one before it for several cycles.
+            Step::SumFloats { .. } => 2 * GROUPS,
             _ => 0,
         };
         let useful: Vec<usize> = self.body.steps.iter().map(useful).chain(counts.iter().map(|_| GROUPS)).collect();
@@ -225,6 +239,10 @@ impl Generator<'_> {
                 Step::Sum { slot, .. } | Step::SumLow { slot, .. } | Step::SumHigh { slot, .. } => {
                     let parts = (0..most.min(GROUPS)).map(|_| self.f.variable(zero)).collect();
                     self.totals.push(Total::Sum { parts, slot });
+                }
+                Step::SumFloats { slot, .. } => {
+                    let parts = (0..most).map(|_| self.f.variable(zero)).collect();
+                    self.totals.push(Total::FloatSum { parts, slot });
                 }
                 Step::Extreme { value, slot, start, largest } => {
                     let best = if self.bounds(value).is_narrow() {
@@ -333,6 +351,34 @@ impl Generator<'_> {
                     });
                     (out, groups)
                 }
+                Step::FloatArithmetic { out, op, left, right, ty } => {
+                    let groups = from_fn(|g| {
+                        let (left, right) = (values[left][g], values[right][g]);
+                        let lanes = self.calculator().float_arithmetic(*op, [left.lanes, right.lanes], *ty);
+                        Group { lanes, valid: self.calculator().both(left.valid, right.valid) }
+                    });
+                    (out, groups)
+                }
+                Step::Convert { out, value, from, to, when } => {
+                    let is_narrow = self.bounds(*value).is_narrow();
+                    let groups = from_fn(|g| {
+                        let Group { lanes, valid } = values[value][g];
+                        let mut calculator = self.calculator();
+                        let matters = calculator.both(active[g], valid);
+                        let when = when.map(|when| calculator.mask(values[&when][g].lanes));
+                        let matters = calculator.both(matters, when);
+                        Group { lanes: calculator.convert(lanes, is_narrow, *from, *to, matters), valid }
+                    });
+                    (out, groups)
+                }
+                Step::CompareFloats { out, op, left, right, ty, right_can_be_nan } => {
+                    let groups = from_fn(|g| {
+                        let (left, right) = (values[left][g], values[right][g]);
+                        let mask = self.calculator().compare_floats(*op, [left.lanes, right.lanes], *ty, *right_can_be_nan);
+                        Group { lanes: Lanes::Mask(mask), valid: self.calculator().both(left.valid, right.valid) }
+                    });
+                    (out, groups)
+                }
                 Step::Compare { out, op, left, right } => {
                     let narrow = self.bounds(*left).is_narrow() && self.bounds(*right).is_narrow();
                     let groups = from_fn(|g| {
@@ -391,6 +437,13 @@ impl Generator<'_> {
                             Step::Sum { .. } => self.sum(g, group.lanes, self.bounds(*value).is_narrow(), active, *slot),
                             _ => self.sum_halves(g, group.lanes, active, *slot, matches!(step, Step::SumHigh { .. })),
                         }
+                    }
+                    continue;
+                }
+                Step::SumFloats { value, slot } => {
+                    for (g, group) in values[value].into_iter().enumerate() {
+                        let active = self.calculator().both(active[g], group.valid);
+                        self.sum_floats(g, group.lanes, active, *slot);
                     }
                     continue;
                 }
@@ -622,6 +675,21 @@ impl Generator<'_> {
         self.f.set(sum, next);
     }
 
+    fn sum_floats(&mut self, group: usize, lanes: Lanes, active: Active, slot: usize) {
+        let parts = self.totals.iter().find_map(|t| match t {
+            Total::FloatSum { parts, slot: s } if *s == slot => Some(parts.clone()),
+            _ => None,
+        });
+        let parts = parts.unwrap();
+        let mut calculator = self.calculator();
+        let lanes = calculator.wide(lanes);
+        for (i, lanes) in calculator.wide_or_zero(lanes, active).into_iter().enumerate() {
+            let part = parts[(group * 2 + i) % parts.len()];
+            let next = self.f.fadd_2d(part, lanes);
+            self.f.set(part, next);
+        }
+    }
+
     fn sum_halves(&mut self, group: usize, lanes: Lanes, active: Active, slot: usize, high: bool) {
         let sum = self.part_of_sum(group, slot);
         let mut calculator = self.calculator();
@@ -677,6 +745,16 @@ impl Generator<'_> {
                     let first = f.get(parts[0]);
                     let all = parts[1..].iter().fold(first, |all, part| f.add_2d(all, *part));
                     (f.addp_d(all), vec![slot])
+                }
+                Total::FloatSum { parts, slot } => {
+                    let first = f.get(parts[0]);
+                    let all = parts[1..].iter().fold(first, |all, part| f.fadd_2d(all, *part));
+                    let sum = f.faddp_d(all);
+                    let (state, offset) = address(f, state, slot * 8);
+                    let before = f.ldr_d(state, offset);
+                    let after = f.fadd_d(before, sum);
+                    f.str_d(after, state, offset);
+                    continue;
                 }
                 Total::Extreme { best, slot, start, largest } => {
                     let best = best.finish(f, largest);

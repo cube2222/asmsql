@@ -1,6 +1,7 @@
 //! What a query computes, with resolved columns and known types.
 
 use crate::{TextFunction, TextRange};
+use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::{collections::BTreeSet, fmt};
 
 /// How the values of a column are stored. That's all that generated code knows about them.
@@ -77,6 +78,11 @@ impl Type {
 
     pub fn is_float(self) -> bool {
         matches!(self, Type::Float32 | Type::Float64)
+    }
+
+    /// How many digits come after the point.
+    pub fn scale(self) -> u8 {
+        if let Type::Decimal { scale, .. } = self { scale } else { 0 }
     }
 
     /// Whether the numbers of its values are also in the order of the values.
@@ -189,6 +195,10 @@ pub enum ExprKind {
     Arithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
     /// The same number as a value of another type. Fails if that type can't have it.
     Cast(Box<Expr>),
+    /// Of two floats that have its type.
+    FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
+    /// The closest value of another type, where at least one of the two is a float. See [`converted`].
+    Convert(Box<Expr>),
     /// An integer that compares to others of its kind like the float does. Both kinds of zero are the same, and
     /// so are all NaNs, which are larger than everything else.
     FloatOrder(Box<Expr>),
@@ -259,6 +269,14 @@ impl Expr {
         Expr { ty, kind: ExprKind::Cast(Box::new(self)) }
     }
 
+    pub fn float_arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Expr {
+        Expr { ty: left.ty, kind: ExprKind::FloatArithmetic { op, left: Box::new(left), right: Box::new(right) } }
+    }
+
+    pub fn convert(self, ty: Type) -> Expr {
+        Expr { ty, kind: ExprKind::Convert(Box::new(self)) }
+    }
+
     pub fn and(self, other: Expr) -> Expr {
         Expr::boolean(ExprKind::And(Box::new(self), Box::new(other)))
     }
@@ -281,6 +299,8 @@ impl Expr {
             ExprKind::Column(_) | ExprKind::Constant(_) => vec![],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
+            ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
+            ExprKind::Convert(value) => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
         }
@@ -296,6 +316,8 @@ impl Expr {
             ExprKind::And(left, right) => ExprKind::And(change(left), change(right)),
             ExprKind::Or(left, right) => ExprKind::Or(change(left), change(right)),
             ExprKind::Cast(value) => ExprKind::Cast(change(value)),
+            ExprKind::FloatArithmetic { op, left, right } => ExprKind::FloatArithmetic { op: *op, left: change(left), right: change(right) },
+            ExprKind::Convert(value) => ExprKind::Convert(change(value)),
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
@@ -316,9 +338,10 @@ impl Expr {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
             ExprKind::Rest(_) | ExprKind::FromFloatOrder(_) => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::FloatArithmetic { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Constant(value) => Bounds::constant(*value),
-            ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.range(bounds[0], bounds[1]).within(self.ty.limits()) },
+            ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.results(bounds[0], bounds[1]).within(self.ty.limits()) },
             ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
             ExprKind::FloatOrder(value) => {
                 let (min, max) = Column::widest(value.ty);
@@ -346,6 +369,7 @@ impl Expr {
         let fails = match &self.kind {
             ExprKind::Arithmetic { op, left, right } => !op.range(left.bounds(input), right.bounds(input)).fits(self.ty.limits()),
             ExprKind::Cast(value) => !Exact::from(value.bounds(input)).fits(self.ty.limits()),
+            ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty),
             // This can be said without calculating the value. See `simplified`.
             ExprKind::IsNull(value) if value.is_strict() => return false,
             _ => false,
@@ -458,12 +482,59 @@ pub fn float_order(bits: i64, ty: ColumnType) -> i64 {
     }
 }
 
+/// 10 to the power of the scale.
+pub fn power_of_ten(scale: u8) -> f64 {
+    format!("1e{scale}").parse().unwrap()
+}
+
+/// Whether some value of a type has no counterpart in another one, where at least one of the two is a float.
+pub fn conversion_can_fail(from: Type, to: Type) -> bool {
+    from.is_float() && to != Type::Float64
+}
+
+/// The closest value of another type, where at least one of the two is a float. `None` if there is none: a number that's
+/// too large, but also NaN if the other type isn't a float.
+///
+/// If two are equally close, a decimal is the one further away from 0, and a whole number the even one, as in DuckDB.
+pub fn converted(value: i64, from: Type, to: Type) -> Option<i64> {
+    let bits = match from {
+        Type::Float32 => widened(value as u32),
+        Type::Float64 => value as u64,
+        _ => (value as f64 / power_of_ten(from.scale())).to_bits(),
+    };
+    let float = f64::from_bits(bits);
+    match to {
+        Type::Float64 => Some(bits as i64),
+        Type::Float32 => {
+            let result = narrowed(bits) as i32;
+            (!f32::from_bits(result as u32).is_infinite() || float.is_infinite()).then_some(result as i64)
+        }
+        _ => {
+            let is_decimal = matches!(to, Type::Decimal { .. });
+            let rounded = if is_decimal { (float * power_of_ten(to.scale())).round() } else { float.round_ties_even() };
+            (!rounded.is_nan() && to.limits().contains(rounded as i128)).then_some(rounded as i64)
+        }
+    }
+}
+
+/// The bits of the float with this order. See [`ExprKind::FromFloatOrder`].
+pub fn from_float_order(order: i64, ty: ColumnType) -> i64 {
+    if order < 0 { ty.min() - order } else { order }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arithmetic {
     Add,
     Subtract,
     Multiply,
+    /// For whole numbers, this is without the digits after the point.
+    Divide,
+    /// What's left if the result is a whole number, with the sign of the left side.
+    Remainder,
 }
+
+/// In place of the result of dividing by 0. It doesn't fit in any type, so that fails.
+pub const NO_RESULT: i128 = i128::MAX;
 
 impl Arithmetic {
     /// The exact result.
@@ -473,13 +544,56 @@ impl Arithmetic {
             Arithmetic::Add => left + right,
             Arithmetic::Subtract => left - right,
             Arithmetic::Multiply => left * right,
+            Arithmetic::Divide => left.checked_div(right).unwrap_or(NO_RESULT),
+            Arithmetic::Remainder => left.checked_rem(right).unwrap_or(NO_RESULT),
         }
     }
 
+    /// The bits of the result for two floats that are stored like this.
+    pub fn apply_to_floats(self, left: i64, right: i64, ty: ColumnType) -> i64 {
+        let is_narrow = ty == ColumnType::Int32;
+        let bits = [left, right].map(|side| if is_narrow { widened(side as u32) } else { side as u64 });
+        let [left_float, right_float] = bits.map(f64::from_bits);
+        // Rounding this again to 32 bits gives the same as if it was only rounded once.
+        let result = match self {
+            Arithmetic::Add => left_float + right_float,
+            Arithmetic::Subtract => left_float - right_float,
+            Arithmetic::Multiply => left_float * right_float,
+            Arithmetic::Divide => left_float / right_float,
+            Arithmetic::Remainder => {
+                let rest = remainder(bits[0], bits[1]);
+                return if is_narrow { narrowed(rest) as i32 as i64 } else { rest as i64 };
+            }
+        };
+        if is_narrow { or_nan32(result as f32, &[left as u32, right as u32]) as i32 as i64 } else { or_nan64(result, &bits) as i64 }
+    }
+
+    pub fn divides(self) -> bool {
+        matches!(self, Arithmetic::Divide | Arithmetic::Remainder)
+    }
+
+    /// All results, including [`NO_RESULT`] if the right side can be 0.
     pub fn range(self, left: Bounds, right: Bounds) -> Exact {
-        let corners = [(left.min, right.min), (left.min, right.max), (left.max, right.min), (left.max, right.max)];
-        let results = corners.map(|(left, right)| self.apply(left, right));
-        Exact { min: *results.iter().min().unwrap(), max: *results.iter().max().unwrap() }
+        let results = self.results(left, right);
+        if self.divides() && right.contains(0) { Exact { max: NO_RESULT, ..results } } else { results }
+    }
+
+    /// The same without that.
+    pub fn results(self, left: Bounds, right: Bounds) -> Exact {
+        if self == Arithmetic::Remainder {
+            let largest = right.min.unsigned_abs().max(right.max.unsigned_abs()).saturating_sub(1) as i128;
+            return Exact { min: (left.min as i128).clamp(-largest, 0), max: (left.max as i128).clamp(0, largest) };
+        }
+        // The largest results of a division come from the divisors that are the closest to 0.
+        let smallest = [-1, 1].into_iter().filter(|_| self == Arithmetic::Divide);
+        let is_possible = |side: &i64| right.contains(*side as i128) && !(self == Arithmetic::Divide && *side == 0);
+        let ends = [right.min, right.max].into_iter().chain(smallest).filter(is_possible);
+        let results = ends.flat_map(|right| [left.min, left.max].map(|left| self.apply(left, right)));
+        let range = results.fold(None, |range: Option<Exact>, result| {
+            let Exact { min, max } = range.unwrap_or(Exact { min: result, max: result });
+            Some(Exact { min: min.min(result), max: max.max(result) })
+        });
+        range.unwrap_or(Exact { min: 0, max: 0 })
     }
 }
 
@@ -646,7 +760,7 @@ pub enum Aggregate {
     CountRows,
     /// How many values aren't null.
     Count(Expr),
-    /// The others are null if there are no values.
+    /// The others are null if there are no values. If this and the average are about floats, they have 64 bits.
     Sum(Expr),
     Average(Expr),
     Min(Expr),
@@ -657,6 +771,7 @@ impl Aggregate {
     pub fn ty(&self) -> Type {
         match self {
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
+            Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) => value.ty,

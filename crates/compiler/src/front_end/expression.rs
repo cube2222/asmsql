@@ -163,7 +163,11 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             if let (Some(value), DataType::Date) = (string(value), data_type) {
                 return date(expr, value);
             }
-            types::cast(expression(value, scope)?, sql_type(data_type)?)
+            let ty = sql_type(data_type)?;
+            match string(value) {
+                Some(text) if ty.is_float() => float(expr, text, ty),
+                _ => types::cast(expression(value, scope)?, ty),
+            }
         }
         _ => unsupported(expr),
     }
@@ -179,6 +183,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::Plus => return arithmetic(Arithmetic::Add),
         BinaryOperator::Minus => return arithmetic(Arithmetic::Subtract),
         BinaryOperator::Multiply => return arithmetic(Arithmetic::Multiply),
+        BinaryOperator::DuckIntegerDivide => return arithmetic(Arithmetic::Divide),
+        BinaryOperator::Modulo => return arithmetic(Arithmetic::Remainder),
+        BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::Or => return Ok(predicate(left, scope)?.or(predicate(right, scope)?)),
         BinaryOperator::Eq => Comparison::Eq,
@@ -278,6 +285,8 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
             types::against_text(op.swapped(), value, text)
         }
         (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Date => types::compare(op, date(expr, text)?, value),
+        (Side::Value(value), Side::String(expr, text)) if value.ty.is_float() => types::compare(op, value.clone(), float(expr, text, value.ty)?),
+        (Side::String(expr, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, float(expr, text, value.ty)?, value),
         _ => unsupported(format!("comparing `{left}` with `{right}`")),
     }
 }
@@ -292,8 +301,8 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
         let texts = list.iter().map(text).collect::<Result<Vec<_>>>()?;
         return Ok(types::one_of_texts(value, texts));
     }
-    if value.ty.is_float() {
-        return unsupported(format!("`IN` with {}", value.ty));
+    if let Some(constants) = floats(&value, list, scope)? {
+        return types::one_of_floats(value, constants);
     }
     let constant = |expr: &ast::Expr| {
         let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
@@ -313,6 +322,22 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     types::one_of(value, &constants)
 }
 
+/// The constants of a list with numbers, if the value or one of them is a float.
+fn floats(value: &Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Option<Vec<Expr>>> {
+    let mut constants = vec![];
+    for expr in list {
+        constants.push(match side(expr, scope)? {
+            Side::Huge(number) if value.ty.is_float() => types::float(number as f64, value.ty),
+            Side::String(expr, text) if value.ty.is_float() => float(expr, text, value.ty)?,
+            Side::Value(constant) if types::constant(&constant).is_some() && (constant.ty.is_float() || types::is_number(constant.ty)) => constant,
+            _ if value.ty.is_float() => return unsupported(format!("`{expr}` in a list for {}", value.ty)),
+            _ => return Ok(None),
+        });
+    }
+    let has_floats = value.ty.is_float() || types::is_number(value.ty) && constants.iter().any(|constant| constant.ty.is_float());
+    Ok(has_floats.then_some(constants))
+}
+
 fn literal(expr: &ast::Expr, value: &ast::Value) -> Result<Expr> {
     match value {
         ast::Value::Boolean(value) => Ok(Expr::constant(*value as i64, Type::Boolean)),
@@ -322,6 +347,9 @@ fn literal(expr: &ast::Expr, value: &ast::Value) -> Result<Expr> {
 }
 
 fn number(text: &str) -> Option<Expr> {
+    if text.contains(['e', 'E']) {
+        return Some(types::float(text.parse().ok()?, Type::Float64));
+    }
     let Some((whole, fraction)) = text.split_once('.') else {
         let value = text.parse().ok()?;
         let ty = if i32::try_from(value).is_ok() { Type::Int32 } else { Type::Int64 };
@@ -348,6 +376,12 @@ fn string(expr: &ast::Expr) -> Option<&ast::Value> {
         ast::Expr::Value(ast::ValueWithSpan { value: value @ ast::Value::SingleQuotedString(_), .. }) => Some(value),
         _ => None,
     }
+}
+
+/// Also understands `nan` and `inf`.
+fn float(expr: &ast::Expr, text: &ast::Value, ty: Type) -> Result<Expr> {
+    let number = if let ast::Value::SingleQuotedString(text) = text { text.trim().parse().ok() } else { None };
+    number.map_or_else(|| unsupported(format!("`{expr}` as a number")), |number| Ok(types::float(number, ty)))
 }
 
 fn date(expr: &ast::Expr, text: &ast::Value) -> Result<Expr> {
@@ -381,6 +415,8 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Ok(Type::Int32),
         DataType::BigInt(None) | DataType::Int8(None) => Ok(Type::Int64),
         DataType::Boolean | DataType::Bool => Ok(Type::Boolean),
+        DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
+        DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         DataType::Date => Ok(Type::Date),
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),
@@ -414,7 +450,10 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
     };
     let of_numbers = |aggregate: fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {
         let is_possible = types::is_number(value.ty) || others.contains(&value.ty);
-        if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
+        if value.ty.is_float() {
+            // Their sums have 64 bits, also for smaller ones.
+            types::cast(value, Type::Float64).map(aggregate)
+        } else if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
     };
     match &name[..] {
         "count" => Ok(Aggregate::Count(value?)),

@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Bounds, Check, Comparison, Exact, Expr, ExprKind, Input, Loop, Step, Type, Value};
+use crate::{Arithmetic, Bounds, Check, Comparison, Exact, Expr, ExprKind, Input, Loop, Step, Type, Value, conversion_can_fail, from_float_order};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -97,9 +97,9 @@ impl Steps {
             ExprKind::Constant(value) => self.constant(*value, expr.ty),
             ExprKind::Arithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
-                let exact = op.range(self.bounds(left), self.bounds(right));
-                let check = self.check(exact, expr.ty);
-                let bounds = Bounds { nullable: self.any_nullable(&[left, right]), ..exact.within(expr.ty.limits()) };
+                let sides = [self.bounds(left), self.bounds(right)];
+                let check = self.check(op.range(sides[0], sides[1]), expr.ty);
+                let bounds = Bounds { nullable: self.any_nullable(&[left, right]), ..op.results(sides[0], sides[1]).within(expr.ty.limits()) };
                 self.add_bounded(bounds, |out| Step::Arithmetic { out, op: *op, left, right, check })
             }
             ExprKind::Cast(value) => {
@@ -108,6 +108,14 @@ impl Steps {
                 let Some(check) = self.check(exact, expr.ty) else { return value };
                 let bounds = Bounds { nullable: bounds.nullable, ..exact.within(expr.ty.limits()) };
                 self.add_bounded(bounds, |out| Step::Limit { out, value, check })
+            }
+            ExprKind::FloatArithmetic { op, left, right } => {
+                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                self.float_arithmetic(*op, left, right, expr.ty)
+            }
+            ExprKind::Convert(from) => {
+                let value = self.expression(from, column);
+                self.convert(value, from.ty, expr.ty)
             }
             ExprKind::FloatOrder(value) => {
                 let ty = value.ty.stored();
@@ -118,6 +126,11 @@ impl Steps {
             ExprKind::FromFloatOrder(value) => {
                 let value = self.expression(value, column);
                 self.float_with_order(value, expr.ty)
+            }
+            ExprKind::Compare { op, left, right } if let Some((left, right, right_can_be_nan)) = compared_floats(left, right) => {
+                let ty = left.ty.stored();
+                let [left, right] = [left, &right].map(|side| self.expression(side, column));
+                self.boolean(&[left, right], |out| Step::CompareFloats { out, op: *op, left, right, ty, right_can_be_nan })
             }
             ExprKind::Compare { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
@@ -163,6 +176,18 @@ impl Steps {
             }
             _ => column(self, input),
         }
+    }
+
+    /// Of two floats of this type.
+    pub fn float_arithmetic(&mut self, op: Arithmetic, left: Value, right: Value, ty: Type) -> Value {
+        let bounds = Bounds { nullable: self.any_nullable(&[left, right]), ..ty.limits() };
+        self.add_bounded(bounds, |out| Step::FloatArithmetic { out, op, left, right, ty: ty.stored() })
+    }
+
+    pub fn convert(&mut self, value: Value, from: Type, to: Type) -> Value {
+        let when = if conversion_can_fail(from, to) { self.when() } else { None };
+        let bounds = Bounds { nullable: self.any_nullable(&[value]), ..to.limits() };
+        self.add_bounded(bounds, |out| Step::Convert { out, value, from, to, when })
     }
 
     pub fn float_with_order(&mut self, value: Value, ty: Type) -> Value {
@@ -238,16 +263,35 @@ impl Steps {
         if exact.fits(ty.limits()) {
             return None;
         }
+        Some(Check { min, max, when: self.when() })
+    }
+
+    /// Whether it matters that a calculation fails. `None` if it always does.
+    fn when(&mut self) -> Option<Value> {
         self.checks += 1;
         let mut when = None;
         for (value, negated) in self.when.clone() {
             let value = if negated { self.boolean(&[], |out| Step::Not { out, value }) } else { value };
             when = Some(when.map_or(value, |left| self.boolean(&[], |out| Step::And { out, left, right: value })));
         }
-        Some(Check { min, max, when })
+        when
     }
 
     pub fn build(self, input: Input) -> Loop {
         Loop { input, steps: self.steps, bounds: self.bounds }
+    }
+}
+
+/// The two floats whose order is compared, and whether the second one can be NaN. Comparing them directly is faster than
+/// calculating their order first.
+fn compared_floats<'a>(left: &'a Expr, right: &Expr) -> Option<(&'a Expr, Expr, bool)> {
+    let ExprKind::FloatOrder(left) = &left.kind else { return None };
+    match &right.kind {
+        ExprKind::FloatOrder(right) => Some((left, (**right).clone(), true)),
+        ExprKind::Constant(order) => {
+            let bits = from_float_order(*order, left.ty.stored());
+            Some((left, Expr::constant(bits, left.ty), *order > left.ty.stored().infinity()))
+        }
+        _ => None,
     }
 }

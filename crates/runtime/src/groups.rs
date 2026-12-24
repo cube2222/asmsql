@@ -568,10 +568,10 @@ impl<'a> Merger<'a> {
         match unsafe { self.shared.output.run(self.table.pointer(start), slots, &mut state) } {
             Ok(()) => self.writer.add(&state)?,
             // Which groups are next to each other is up to chance, so each one has to fail on its own.
-            Err(Error::Compiler(compiler::Error::OutOfRange)) if slots > 1 => {
+            Err(Error::Compiler(compiler::Error::OutOfRange | compiler::Error::DivisionByZero)) if slots > 1 => {
                 (start..start + slots).try_for_each(|slot| self.output(slot, 1))?;
             }
-            Err(error @ Error::Compiler(compiler::Error::OutOfRange)) => self.writer.leave_out(error)?,
+            Err(error @ Error::Compiler(compiler::Error::OutOfRange | compiler::Error::DivisionByZero)) => self.writer.leave_out(error)?,
             // A sum that doesn't fit is an error for every group.
             Err(error) => return Err(error),
         }

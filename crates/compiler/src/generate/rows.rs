@@ -2,11 +2,12 @@
 //!
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
-use super::{Failures, GroupState, NewText, Parameters, address, advance, column_pointers, pack, texts::{self, NewTexts}};
+use super::{Failures, GroupState, NewText, Parameters, address, advance, column_pointers, division, floats, pack, texts::{self, NewTexts}};
 use crate::{
-    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextVars, Value, compare_texts, compare_with, hash,
+    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextVars, Type, Value, compare_texts,
+    compare_with, conversion_can_fail, hash,
 };
-use backend::{BitRange, Builder, Cond, Label, Mask, P, Val, Var, X};
+use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
 
 #[derive(Clone, Copy)]
@@ -86,6 +87,8 @@ struct Generator<'a> {
     /// right after calculating it, so that it doesn't have to be kept in a register.
     cells: HashMap<Value, Vec<usize>>,
     values: HashMap<Value, Scalar>,
+    /// Those that are also in the first lane of a vector, in the current block.
+    vectors: HashMap<Value, Val<D2>>,
     /// Continues with the next row.
     next: Label,
     failures: Failures,
@@ -205,7 +208,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     }
     let mut g = Generator {
         f, steps, bounds, layout, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, bound, cells, values,
-        next, failures,
+        vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
     for (i, step) in steps.iter().enumerate() {
@@ -285,6 +288,23 @@ impl Generator<'_> {
                 let exact = self.bounds[value.0].into();
                 self.limit(number, exact, *check, present);
                 (out, Scalar { number, present })
+            }
+            Step::FloatArithmetic { out, op, left, right, ty } => {
+                let present = both(f, get(left).present, get(right).present);
+                let [left, right] = [left, right].map(|side| self.vector(*side).cast());
+                let result = floats::arithmetic(self.f, *op, *ty, left, right, None);
+                (out, Scalar { number: self.from_vector(*out, result.cast(), *ty == ColumnType::Int32), present })
+            }
+            Step::Convert { out, value, from, to, when } => {
+                let present = get(value).present;
+                (out, Scalar { number: self.convert(*out, *value, *from, *to, *when, present), present })
+            }
+            Step::CompareFloats { out, op, left, right, ty, right_can_be_nan } => {
+                let present = both(f, get(left).present, get(right).present);
+                let [left, right] = [left, right].map(|side| self.vector(*side).cast());
+                let mask = floats::compare(self.f, *op, *ty, left, right, *right_can_be_nan);
+                let mask = self.f.fmov_x_d(mask.cast());
+                (out, Scalar { number: self.f.and_x_imm(mask, Mask(BitRange { start: 0, len: 1 })), present })
             }
             Step::Compare { out, op, left, right } => {
                 let (left, right) = (get(left), get(right));
@@ -410,6 +430,14 @@ impl Generator<'_> {
                 let after = f.add_x(before, get(value).number);
                 return store(f, group, field, after);
             }
+            Step::AddFloat { field, value } => {
+                let (group, field) = (self.table.as_ref().unwrap().group, self.layout.fields[*field]);
+                let value: Val<D> = self.vector(*value).cast();
+                let (group, offset) = address(self.f, group, field.offset);
+                let before = self.f.ldr_d(group, offset);
+                let after = self.f.fadd_d(before, value);
+                return self.f.str_d(after, group, offset);
+            }
             Step::Raise { field, value } => {
                 let (group, field) = (self.table.as_ref().unwrap().group, self.layout.fields[*field]);
                 let (before, value) = (load(f, group, field), get(value).number);
@@ -467,6 +495,7 @@ impl Generator<'_> {
             Step::CountRows { .. }
             | Step::CountValues { .. }
             | Step::Sum { .. }
+            | Step::SumFloats { .. }
             | Step::SumLow { .. }
             | Step::SumHigh { .. }
             | Step::Extreme { .. }
@@ -490,9 +519,51 @@ impl Generator<'_> {
         Scalar { present: value.present.filter(|_| self.bounds[out.0].nullable), ..value }
     }
 
+    /// The value in the first lane of a vector. The other ones can have anything.
+    fn vector(&mut self, value: Value) -> Val<D2> {
+        let number = self.values[&value].number;
+        *self.vectors.entry(value).or_insert_with(|| self.f.fmov_d_x(number).cast())
+    }
+
+    /// The opposite, for the value that is calculated.
+    fn from_vector(&mut self, value: Value, vector: Val<D2>, is_narrow: bool) -> Val<X> {
+        self.vectors.insert(value, vector);
+        if is_narrow { self.f.smov_x_s(vector.cast::<S4>()) } else { self.f.fmov_x_d(vector.cast::<D>()) }
+    }
+
+    fn convert(&mut self, out: Value, value: Value, from: Type, to: Type, when: Option<Value>, present: Option<Val<X>>) -> Val<X> {
+        let mut vector = self.vector(value);
+        if !from.is_float() {
+            vector = floats::from_numbers(self.f, vector, from.scale());
+        } else if from == Type::Float32 {
+            vector = self.f.fcvtl_2d(vector.cast::<S4>());
+        }
+        // Not 0 where it fails.
+        let mut wrong = None;
+        if to == Type::Float32 {
+            wrong = conversion_can_fail(from, to).then(|| floats::is_too_large(self.f, vector));
+            vector = self.f.fcvtn_2s(vector).cast();
+        } else if !to.is_float() {
+            let (numbers, fits) = floats::to_numbers(self.f, vector, to);
+            wrong = Some(self.f.not_q(fits).cast());
+            vector = numbers;
+        }
+        if let Some(wrong) = wrong {
+            let number = self.f.fmov_x_d(wrong.cast::<D>());
+            let when = when.map(|when| self.values[&when].number);
+            let present = both(self.f, present, when);
+            let wrong = self.or_zero(Scalar { number, present });
+            self.f.branch_not_zero(wrong, self.failures.range);
+        }
+        self.from_vector(out, vector, to == Type::Float32)
+    }
+
     /// Whether the result matters is up to `present`, and to the condition of the check.
     fn arithmetic(&mut self, op: Arithmetic, step: &Step, [left, right]: [Val<X>; 2], check: Option<Check>, present: Option<Val<X>>) -> Val<X> {
         let [left_bounds, right_bounds] = [step.uses()[0], step.uses()[1]].map(|value| self.bounds[value.0]);
+        if op.divides() {
+            return self.division(op, [left, right], [left_bounds, right_bounds], check, present);
+        }
         let exact = op.range(left_bounds, right_bounds);
         let check = match check {
             Some(check) if !exact.fits(Bounds::ANY) => check,
@@ -501,6 +572,7 @@ impl Generator<'_> {
                     Arithmetic::Add => self.f.add_x(left, right),
                     Arithmetic::Subtract => self.f.sub_x(left, right),
                     Arithmetic::Multiply => self.f.mul_x(left, right),
+                    Arithmetic::Divide | Arithmetic::Remainder => unreachable!("they have their own function"),
                 };
                 if let Some(check) = check {
                     self.limit(result, exact, check, present);
@@ -519,7 +591,34 @@ impl Generator<'_> {
                 f.branch_product_overflow(high, low, fail);
                 low
             }
+            Arithmetic::Divide | Arithmetic::Remainder => unreachable!("they have their own function"),
         };
+        self.limit(result, exact, check, present);
+        result
+    }
+
+    fn division(&mut self, op: Arithmetic, [left, right]: [Val<X>; 2], bounds: [Bounds; 2], check: Option<Check>, present: Option<Val<X>>) -> Val<X> {
+        let result = division::divided(self.f, op, left, right, bounds[1]);
+        let Some(check) = check else { return result };
+        let when = check.when.map(|when| self.values[&when].number);
+        let matters = both(self.f, present, when);
+        let fail_if_zero = |f: &mut Builder, number: Val<X>, fail: Label| {
+            // 1 where the check doesn't apply.
+            let (zero, one) = (f.constant::<X>(0), f.constant::<X>(1));
+            let number = matters.map_or(number, |matters| f.select_x(matters, Cond::Ne, zero, number, one));
+            f.branch_zero(number, fail);
+        };
+        if bounds[1].contains(0) {
+            fail_if_zero(self.f, right, self.failures.zero);
+        }
+        let exact = op.results(bounds[0], bounds[1]);
+        if !exact.fits(Bounds::ANY) {
+            // Only the smallest number divided by -1 doesn't fit in 64 bits.
+            let (min, one) = (self.f.constant::<X>(i64::MIN as u64), self.f.constant::<X>(1));
+            let (left, right) = (self.f.eor_x(left, min), self.f.add_x(right, one));
+            let either = self.f.orr_x(left, right);
+            fail_if_zero(self.f, either, self.failures.range);
+        }
         self.limit(result, exact, check, present);
         result
     }
@@ -690,6 +789,7 @@ impl Generator<'_> {
 
     /// Makes sure that the values that later steps need are still there after new blocks have started. Only variables are.
     fn keep_values(&mut self, later: &[Step]) {
+        self.vectors.clear();
         self.values.retain(|value, _| later.iter().any(|step| step.uses().contains(value)));
         for scalar in self.values.values_mut() {
             scalar.number = self.f.variable(scalar.number).fixed();

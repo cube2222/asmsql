@@ -91,6 +91,7 @@ impl Builder<'_, '_> {
                 Merge::Same | Merge::Text { .. } | Merge::Rest => unreachable!("keys aren't merged, and text is handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
+                Merge::AddFloats => Step::AddFloat { field, value },
             });
         }
     }
@@ -161,7 +162,7 @@ impl Builder<'_, '_> {
                 let all = present.into_iter().reduce(|left, right| steps.add_bounded(Type::Boolean.limits(), |out| Step::And { out, left, right }));
                 all.expect("something can be null")
             }
-            State::Sum(expr) => self.value_or_zero(steps, expr),
+            State::Sum(expr) | State::FloatSum(expr) => self.value_or_zero(steps, expr),
             State::Halves(expr) => {
                 let value = self.value_or_zero(steps, expr);
                 return vec![steps.add(|out| Step::Low { out, value }), steps.add(|out| Step::High { out, value })];

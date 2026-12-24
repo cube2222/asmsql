@@ -85,7 +85,7 @@ impl Sink for Worker<'_> {
 fn widen(part: i64, how: Merge) -> i128 {
     match how {
         Merge::Same | Merge::Add => part as i128,
-        Merge::Max => part as u64 as i128,
+        Merge::Max | Merge::AddFloats => part as u64 as i128,
         Merge::Text { .. } | Merge::Rest => unreachable!("texts are merged separately"),
     }
 }
@@ -94,7 +94,7 @@ fn widen(part: i64, how: Merge) -> i128 {
 fn narrow(total: i128, how: Merge) -> i64 {
     match how {
         Merge::Same | Merge::Add => total.try_into().expect("even the largest sum has a small high half"),
-        Merge::Max => total as u64 as i64,
+        Merge::Max | Merge::AddFloats => total as u64 as i64,
         // They are taken over from the texts.
         Merge::Text { .. } | Merge::Rest => 0,
     }
@@ -105,6 +105,7 @@ fn merge(total: &mut i128, part: i128, how: Merge) {
         Merge::Same | Merge::Text { .. } | Merge::Rest => {}
         Merge::Add => *total += part,
         Merge::Max => *total = part.max(*total),
+        Merge::AddFloats => *total = (f64::from_bits(*total as u64) + f64::from_bits(part as u64)).to_bits() as i128,
     }
 }
 

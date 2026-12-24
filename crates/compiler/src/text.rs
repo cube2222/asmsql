@@ -173,6 +173,82 @@ fn address(f: &mut Builder, rest: Var<X>) -> Val<P> {
     f.add_p(zero, rest)
 }
 
+/// Emits the comparison of two strings, each given by its two numbers. The result is -1 if the left one comes first, 0 if
+/// they are the same, and otherwise 1. This starts new blocks. Most strings differ in the first 12 bytes, and then nothing
+/// else is looked at.
+pub fn compare_texts(f: &mut Builder, left: [Var<X>; 2], right: [Var<X>; 2]) -> Val<X> {
+    let done = f.label();
+    // What decides: the next bytes of both, as numbers with the same order, or their lengths in the end.
+    let [a, b] = [left, right].map(|[first, _]| {
+        let bytes = f.lsr_x(first, 32);
+        let number = f.rev_x(bytes);
+        f.variable(number)
+    });
+    f.branch_x(a, Cond::Ne, b, done);
+
+    // Short strings have zeros after them. If all 12 bytes are the same, the lengths decide for those.
+    for ([first, rest], to) in [(left, a), (right, b)] {
+        let is_short = f.label();
+        let bytes = f.variable(rest.fixed());
+        let len = length(f, first);
+        f.branch_x_imm(len, Cond::BelowEq, SHORT_TEXT, is_short);
+        let start = address(f, rest);
+        let more = f.ldur_x(start, 4);
+        f.set(bytes, more);
+        f.place(is_short);
+        let number = f.rev_x(bytes);
+        f.set(to, number);
+    }
+    f.branch_x(a, Cond::Ne, b, done);
+    let ends = f.label();
+    let lens = [left, right].map(|[first, _]| {
+        let len = length(f, first);
+        f.variable(len)
+    });
+    let shorter = f.select_x(lens[0], Cond::Below, lens[1], lens[0], lens[1]);
+    let shorter = f.variable(shorter);
+    f.branch_x_imm(shorter, Cond::BelowEq, SHORT_TEXT, ends);
+
+    // Both have an address. The last 8 bytes of the shorter one can overlap with those before.
+    let starts = [left, right].map(|[_, rest]| {
+        let start = address(f, rest);
+        f.variable(start)
+    });
+    let last = f.sub_x_imm(shorter, 8);
+    let last = f.variable(last);
+    let at = f.constant::<X>(SHORT_TEXT as u64);
+    let at = f.variable(at);
+    let load = |f: &mut Builder, at: Var<X>| {
+        for (start, to) in starts.into_iter().zip([a, b]) {
+            let from = f.add_p(start, at);
+            let bytes = f.ldr_x(from, 0);
+            let number = f.rev_x(bytes);
+            f.set(to, number);
+        }
+    };
+    let (next, end) = (f.label(), f.label());
+    f.place(next);
+    f.branch_x(at, Cond::AboveEq, last, end);
+    load(f, at);
+    f.branch_x(a, Cond::Ne, b, done);
+    let after = f.add_x_imm(at, 8);
+    f.set(at, after);
+    f.jump(next);
+    f.place(end);
+    load(f, last);
+    f.branch_x(a, Cond::Ne, b, done);
+
+    f.place(ends);
+    for (len, to) in lens.into_iter().zip([a, b]) {
+        let len = f.get(len);
+        f.set(to, len);
+    }
+    f.place(done);
+    let above = f.compare_x(a, Cond::Above, b);
+    let below = f.compare_x(a, Cond::Below, b);
+    f.sub_x(above, below)
+}
+
 /// Without any branches. If the length or the first 4 bytes differ, the string is replaced by the constant, so that the
 /// rest doesn't have to be loaded.
 fn equals(f: &mut Builder, first: Var<X>, rest: Var<X>, text: &Arc<[u8]>) -> Val<X> {

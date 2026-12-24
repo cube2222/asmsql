@@ -1,7 +1,7 @@
 //! Compares the kernels for functions of strings with simple versions.
 
-use backend::{Kernel, Pool};
-use compiler::{ColumnType, TEXT_SLACK, Text, TextFn, TextFunction};
+use backend::{Builder, Kernel, P, Pool};
+use compiler::{ColumnType, TEXT_SLACK, Text, TextFn, TextFunction, compare_texts};
 
 /// SplitMix64.
 struct Random(u64);
@@ -80,6 +80,46 @@ fn functions() {
             let kernel = Kernel::new(&code.allocate(Pool::ALL));
             unsafe { kernel.function::<TextFn>()(views.as_ptr(), views.len(), results[1].as_mut_ptr()) };
             assert_eq!(results[1], expected, "{function:?}");
+        }
+    }
+}
+
+#[test]
+fn comparing_two() {
+    let mut f = Builder::new();
+    let sides = [f.parameter::<P>(), f.parameter::<P>()];
+    let [left, right] = sides.map(|side| {
+        let (first, rest) = f.ldp_x(side, 0);
+        [f.variable(first), f.variable(rest)]
+    });
+    let order = compare_texts(&mut f, left, right);
+    f.ret(order);
+    let code = f.finish();
+    let kernel = Kernel::new(&code.allocate(Pool::ALL));
+    let run = unsafe { kernel.function::<unsafe extern "C" fn(*const Text, *const Text) -> i64>() };
+    for seed in 0..30 {
+        let mut random = Random(seed);
+        let mut strings = strings(&mut random);
+        // Long ones that only differ close to the end, or in their length.
+        for len in [13, 16, 20, 21, 28, 29, 50] {
+            let text: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+            let at = 12 + random.below(len - 12);
+            let mut other = text.clone();
+            other[at] ^= 1 << random.below(8);
+            strings.extend([text[..at].to_vec(), [&text[..], &[0]].concat(), other, text]);
+        }
+        let (memory, views) = views(&strings, &mut random);
+        let ranges: Vec<_> = memory.iter().map(|m| m.as_ptr() as usize..m.as_ptr() as usize + m.len()).collect();
+        let ranges = [ranges, vec![views.as_ptr() as usize..views.as_ptr_range().end as usize]].concat();
+        for (a, left) in strings.iter().zip(&views) {
+            for (b, right) in strings.iter().zip(&views) {
+                let expected = a.cmp(b) as i64;
+                let arguments = [left, right].map(|text| &raw const *text as u64);
+                if seed < 2 {
+                    assert_eq!(unsafe { code.interpret(&arguments, &ranges) } as i64, expected, "{a:?} and {b:?}, interpreted");
+                }
+                assert_eq!(unsafe { run(left, right) }, expected, "{a:?} and {b:?}");
+            }
         }
     }
 }

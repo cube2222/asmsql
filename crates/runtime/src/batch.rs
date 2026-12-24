@@ -49,8 +49,14 @@ pub enum Filtering {
     Together,
 }
 
-/// If at least one in this many rows is left, it's better to filter them together with everything else.
+/// If at least one in this many rows is left, it's better to filter them together with everything else. A thread also
+/// does so at first, until a batch has no rows left at all. Reading only some of the values isn't much faster, but not
+/// reading any is.
 const MANY_LEFT: usize = 8;
+
+/// If fewer than one in this many rows pass a filter, the version of the code for that is better for the next batch. If
+/// one in 10 rows passes, it's slower.
+const FEW_PASS: usize = 64;
 
 /// The filters of a query, which all threads share.
 pub struct Filters<'a> {
@@ -109,7 +115,7 @@ pub struct Batch<'a> {
     types: Vec<ColumnType>,
     /// Whether to filter the next batch first.
     filter_first: bool,
-    /// For each filter, whether few rows passed the last time.
+    /// For each filter, and for all of them together, whether few rows passed the last time.
     few_pass: Vec<bool>,
 
     rows: usize,
@@ -140,8 +146,8 @@ impl<'a> Batch<'a> {
         Batch {
             filters,
             types: columns.iter().map(|column| column.ty).collect(),
-            filter_first: true,
-            few_pass: vec![false; filters.kernels.len()],
+            filter_first: false,
+            few_pass: vec![false; filters.kernels.len() + 1],
             rows: 0,
             is_filtered: false,
             left: None,
@@ -186,7 +192,8 @@ impl<'a> Batch<'a> {
 
     /// Tells how many rows of the batch were needed in the end.
     pub fn end(&mut self, needed: usize) {
-        self.filter_first = needed * MANY_LEFT < self.rows;
+        self.filter_first = if self.is_filtered { needed * MANY_LEFT < self.rows } else { needed == 0 };
+        *self.few_pass.last_mut().unwrap() = needed * FEW_PASS < self.rows;
     }
 
     unsafe fn filter(&mut self, source: &mut dyn Columns, number: usize, state: &GroupState) -> Result<()> {
@@ -195,8 +202,7 @@ impl<'a> Batch<'a> {
         let mut state = GroupState { rows: self.numbers.as_mut_ptr(), ..*state };
         unsafe { kernel.run(&mut self.columns, before, self.few_pass[number], &raw mut state)? };
         let (passed, kept) = (state.passed as usize, state.buffered as usize);
-        // Up to about 1%, the version for that is faster, but if 10% pass, it's slower.
-        self.few_pass[number] = passed * 64 < before;
+        self.few_pass[number] = passed * FEW_PASS < before;
         if kept == before {
             return Ok(());
         }
@@ -242,10 +248,10 @@ impl<'a> Batch<'a> {
     /// # Safety
     /// The state has to be what the pipeline needs.
     pub unsafe fn run<S>(&mut self, source: &mut dyn Columns, kernel: &TableKernel, state: *mut S) -> Result<()> {
-        let kernel = if self.is_filtered { &kernel.left } else { &kernel.all };
-        self.load(source, &kernel.reads, self.filters.kernels.len());
-        let rows = self.count();
-        unsafe { kernel.run(&mut self.columns, rows, false, state) }
+        let (all, rows) = (self.filters.kernels.len(), self.count());
+        let (kernel, few_pass) = if self.is_filtered { (&kernel.left, false) } else { (&kernel.all, self.few_pass[all]) };
+        self.load(source, &kernel.reads, all);
+        unsafe { kernel.run(&mut self.columns, rows, few_pass, state) }
     }
 }
 

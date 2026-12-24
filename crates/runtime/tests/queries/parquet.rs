@@ -45,13 +45,12 @@ fn compare(rows: usize, per_column: usize) {
         for file in &files {
             let (queries, expected, sorted, expected_rows) = (&queries, &expected, &sorted, &expected_rows);
             scope.spawn(move || {
-                let mut engine = engine();
-                let table = engine.open(&[file]).unwrap();
-                engine.add("t", table);
-                for (query, expected) in queries.iter().zip(expected) {
+                let mut engines = filtering_engines();
+                engines.iter_mut().for_each(|engine| engine.add("t", engine.open(&[file]).unwrap()));
+                for ((query, expected), engine) in queries.iter().zip(expected).zip(engines.iter().cycle()) {
                     check(&format!("{query} -- {}", file.display()), engine.query(query), expected);
                 }
-                for (query, expected) in sorted.iter().zip(expected_rows) {
+                for ((query, expected), engine) in sorted.iter().zip(expected_rows).zip(engines.iter().cycle()) {
                     check_rows(&file.display().to_string(), query, engine.query(&query.sql), expected);
                 }
             });

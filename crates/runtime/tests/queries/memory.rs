@@ -23,9 +23,9 @@ fn compare(rows: usize) {
     let queries = queries(&columns, "t", 6, rows as u64);
     let directory = Directory::new(&format!("memory-test-{rows}"));
     let expected = expected(&create_table(&columns, &directory.0), &queries);
-    let mut engine = engine();
-    engine.add("t", table(&columns));
-    for (query, expected) in queries.iter().zip(&expected) {
+    let mut engines = filtering_engines();
+    engines.iter_mut().for_each(|engine| engine.add("t", table(&columns)));
+    for ((query, expected), engine) in queries.iter().zip(&expected).zip(engines.iter().cycle()) {
         check(query, engine.query(query), expected);
     }
     let overflows = expected.iter().flatten().flatten().flatten().filter(|cell| !cell.fits()).count();

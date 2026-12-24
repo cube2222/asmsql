@@ -1,6 +1,6 @@
 //! Test data, and DuckDB to compare with.
 
-use runtime::{ColumnType, Engine, GroupOptions, Options, SortOptions, Strategy, Type, Value};
+use runtime::{ColumnType, Engine, Filtering, GroupOptions, Options, SortOptions, Strategy, Type, Value};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -10,6 +10,11 @@ use std::{
 /// An engine with few threads, because many tests run at once.
 pub fn engine() -> Engine {
     Engine::new(Options { threads: 3, ..Default::default() })
+}
+
+/// Engines that filter in different ways. Queries can take turns with them.
+pub fn filtering_engines() -> [Engine; 3] {
+    [Filtering::First, Filtering::Together, Filtering::Adaptive].map(|filtering| Engine::new(Options { threads: 3, filtering, ..Default::default() }))
 }
 
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.
@@ -27,19 +32,20 @@ pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
         ("bad hashes", groups(Strategy::Adaptive, large, 0xc0fc_0000)),
         ("bad hashes, always direct", groups(Strategy::Partition, large, 0xc0fc_0000)),
     ];
-    let engine = |groups| Engine::new(Options { threads: 3, groups, ..Default::default() });
-    options.into_iter().map(|(name, options)| (name, engine(options))).collect()
+    let engine = |groups, filtering| Engine::new(Options { threads: 3, groups, filtering, ..Default::default() });
+    let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together].into_iter().cycle();
+    options.into_iter().zip(filtering).map(|((name, options), filtering)| (name, engine(options, filtering))).collect()
 }
 
 /// Engines that sort in different ways, so that rare cases happen all the time.
 pub fn sorting_engines() -> Vec<(&'static str, Engine)> {
     let options = [
-        ("default", SortOptions::default()),
-        ("tiny parts", SortOptions { part_size: 100, ..Default::default() }),
-        ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0 }),
+        ("default", SortOptions::default(), Filtering::Adaptive),
+        ("tiny parts, filters first", SortOptions { part_size: 100, ..Default::default() }, Filtering::First),
+        ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0 }, Filtering::Together),
     ];
-    let engine = |sort| Engine::new(Options { threads: 3, sort, ..Default::default() });
-    options.into_iter().map(|(name, options)| (name, engine(options))).collect()
+    let engine = |sort, filtering| Engine::new(Options { threads: 3, sort, filtering, ..Default::default() });
+    options.into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()
 }
 
 /// SplitMix64.

@@ -10,7 +10,7 @@ use crate::{
     common::*,
     parquet_writer::{RandomFile, write},
 };
-use runtime::{BoxFuture, End, Engine, Options, ParquetTable, Storage, Type};
+use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Storage, Type};
 use std::{
     io,
     ops::Range,
@@ -166,7 +166,8 @@ fn check_table(seed: u64) {
     table.files.iter().zip(&paths).for_each(|(file, path)| std::fs::write(path, &file.bytes).unwrap());
 
     // With a single thread, the same seed always does the same.
-    let mut engine = Engine::new(Options { threads: 1, ..Default::default() });
+    let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
+    let mut engine = Engine::new(Options { threads: 1, filtering, ..Default::default() });
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());

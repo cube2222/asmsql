@@ -206,11 +206,19 @@ impl Rows {
     }
 }
 
-/// Skips a quote, and returns 1 if there was one, or 0.
+/// Skips a quote, and returns 1 if there was one, or 0. Usually, either all values of a column have one or none. So the CPU
+/// can guess that, and look at the value before it has seen what's in front of it. This starts a new block.
 fn skip_quote(f: &mut Builder, at: Val<P>) -> (Val<P>, Var<X>) {
+    let zero = f.mov_x_imm(0);
+    let (start, quoted) = (f.variable(at), f.variable(zero));
     let first = f.ldrb(at, 0);
-    let quoted = f.compare_x_imm(first, Cond::Eq, b'"' as usize);
-    (f.add_p(at, quoted), f.variable(quoted))
+    let go_on = f.label();
+    f.branch_x_imm(first, Cond::Ne, b'"' as usize, go_on);
+    let (after, one) = (f.add_p_imm(at, 1), f.mov_x_imm(1));
+    f.set(start, after);
+    f.set(quoted, one);
+    f.place(go_on);
+    (start.fixed(), quoted)
 }
 
 /// `true` and `false`, in any case.

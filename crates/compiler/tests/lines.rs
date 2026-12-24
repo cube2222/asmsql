@@ -146,6 +146,14 @@ fn decimal(random: &mut Random) -> String {
     if whole.is_empty() { text.replace('.', "0.") } else { text }
 }
 
+/// Only the ones with more digits than fit, with many digits before the point, or with only zeros.
+fn is_unusual_float(text: &str) -> bool {
+    let text = text.trim_matches(['"', '-']);
+    text.bytes().filter(|byte| byte.is_ascii_digit()).count() > 19
+        || text.find('.').is_some_and(|point| point >= 16)
+        || text.len() >= 16 && text.bytes().all(|byte| b".0".contains(&byte))
+}
+
 #[test]
 fn floats() {
     let random = &mut Random(2);
@@ -157,10 +165,7 @@ fn floats() {
         fields.extend((0..100).map(|_| ((random.next() >> 11) as f64 / (1u64 << 53) as f64 * [1.0, 100.0, 1e-3][random.below(3)]).to_string()));
         let fields: Vec<_> = fields.into_iter().map(|field| quoted(field, random)).collect();
         let unusual = check(Converter::Float, &fields, random, round < 30);
-        // Only the ones with more digits than fit, or with only zeros.
-        let is_long = |text: &String| text.bytes().filter(|byte| byte.is_ascii_digit()).count() > 19;
-        let is_zero = |text: &String| text.len() >= 16 && text.bytes().all(|byte| b"-.0\"".contains(&byte));
-        assert!(unusual.iter().all(|text| is_long(text) || is_zero(text)), "{unusual:?}");
+        assert!(unusual.iter().all(|text| is_unusual_float(text)), "{unusual:?}");
         left_out += unusual.len();
     }
     println!("{left_out} were left out");
@@ -175,7 +180,7 @@ fn halfway_between_floats() {
     for _ in 0..20_000 {
         // One bit more than a float has, divided by a power of two that has few enough digits.
         let odd = (random.next() >> 11 | 1 << 52) * 2 + 1;
-        let places = random.below(5) as u32;
+        let places = random.pick(&[0, 0, 0, 1, 2, 3, 4]);
         let Some(number) = 5u64.pow(places).checked_mul(odd) else { continue };
         for number in [number - 1, number, number + 1] {
             let digits = number.to_string();
@@ -184,7 +189,7 @@ fn halfway_between_floats() {
         }
     }
     let unusual = check(Converter::Float, &fields, random, false);
-    assert!(unusual.iter().all(|text| text.len() > 19), "{unusual:?}");
+    assert!(unusual.iter().all(|text| is_unusual_float(text)) && unusual.len() < fields.len() / 2, "{} of {}", unusual.len(), fields.len());
     check(Converter::Float, &fields[..300], random, true);
 }
 

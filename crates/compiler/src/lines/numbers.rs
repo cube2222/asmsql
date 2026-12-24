@@ -200,20 +200,23 @@ pub fn floats() -> Function {
     let without_first = f.sub_x_imm(marks, 1);
     let marks = f.and_x(marks, without_first);
     let second = f.trailing_zeros_x(marks);
-    let first_place = f.lsr_x(first, 2);
-    let point = f.ldrb_at(at, first_place);
+    let first = f.lsr_x(first, 2);
+    let first = f.variable(first);
+    let point = f.ldrb_at(at, first);
     let has_point = f.compare_x_imm(point, Cond::Eq, b'.' as usize);
+    let has_point = f.variable(has_point);
+    // Without a second one, this is 16.
+    let second = f.lsr_x(second, 2);
     let zero = f.constant::<X>(0);
-    let last = f.select_x(has_point, Cond::Ne, zero, second, first);
-    f.branch_x_imm(last, Cond::Eq, 64, long);
+    let last = f.select_x(has_point, Cond::Ne, zero, second, first.fixed());
+    f.branch_x_imm(last, Cond::Eq, 16, long);
 
-    let last = f.lsr_x(last, 2);
     let count = f.sub_x(last, has_point);
-    let digits = without_point(f, digits, at, 0, first_place);
+    let digits = without_point(f, digits, at, 0, first.fixed());
     let count_nibbles = f.lsl_x(count, 2);
     let number = combine(f, digits, count_nibbles);
     // Without a point, this is 0.
-    let after_point = f.sub_x(count, first_place);
+    let after_point = f.sub_x(count, first);
     // Both of these are exact, so the result is only rounded once.
     let powers = f.constant::<P>(FLOAT_POWERS.as_ptr() as u64);
     let (number, power) = (f.scvtf_d(number), f.ldr_d_at(powers, after_point));
@@ -233,7 +236,7 @@ pub fn floats() -> Function {
     let mut f = rows.finish(signed, is_usual, Type::Float64);
 
     f.place(long);
-    long_float(&mut f, at, value, is_number, end);
+    long_float(&mut f, at, [first, has_point], value, is_number, end);
     f.jump(finish);
     f.finish()
 }
@@ -251,31 +254,17 @@ fn without_point(f: &mut Builder, digits: Val<B16>, at: Var<P>, offset: usize, p
 ///
 /// That's too many for exact floats. So this multiplies with 128 bits of `1 / 10^n`, which is always enough to round the
 /// result correctly. See Lemire, "Number Parsing at a Gigabyte per Second".
-fn long_float(f: &mut Builder, at: Var<P>, value: Var<X>, is_number: Var<X>, end: Var<P>) {
+fn long_float(f: &mut Builder, at: Var<P>, [first, has_point]: [Var<X>; 2], value: Var<X>, is_number: Var<X>, end: Var<P>) {
     /// The digits that are converted first. There are at least 15.
     const FIRST: usize = 12;
-    let windows = [0, 16].map(|offset| {
-        let digits = load(f, at.fixed(), offset);
-        let nines = f.constant::<B16>([9; 16]);
-        f.cmhi_16b(digits, nines)
-    });
-    // A bit for each character that isn't a digit.
-    let bits = f.constant::<B16>(std::array::from_fn(|i| 1 << (i % 8)));
-    let [low, high] = windows.map(|others| f.and(others, bits));
-    let marks = f.addp_16b(low, high);
-    let marks = f.addp_16b(marks, marks);
-    let marks = f.addp_16b(marks, marks);
-    let marks = f.smov_x_s(marks.cast());
-    let none = f.constant::<X>(1 << 32);
-    let marks = f.orr_x(marks, none);
-    let first = f.trailing_zeros_x(marks);
-    let without_first = f.sub_x_imm(marks, 1);
-    let marks = f.and_x(marks, without_first);
-    let second = f.trailing_zeros_x(marks);
-    let point = f.ldrb_at(at, first);
-    let has_point = f.compare_x_imm(point, Cond::Eq, b'.' as usize);
-    let zero = f.constant::<X>(0);
-    let last = f.select_x(has_point, Cond::Ne, zero, second, first);
+    // Without a point, all digits stay where they are. If it comes after the first 16 characters, the value is unusual.
+    let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(64));
+    let first = f.select_x(has_point, Cond::Ne, zero, first, nowhere);
+    let digits = load(f, at.fixed(), 16);
+    let others = others(f, digits);
+    let last = f.trailing_zeros_x(others);
+    let last = f.lsr_x(last, 2);
+    let last = f.add_x_imm(last, 16);
     let count = f.sub_x(last, has_point);
     let after = f.add_p(at, last);
     f.set(end, after);
@@ -298,7 +287,7 @@ fn long_float(f: &mut Builder, at: Var<P>, value: Var<X>, is_number: Var<X>, end
     let number = f.madd_x(high, power, low);
     let after_point = f.sub_or_zero_x(count, first);
 
-    let is_positive = f.compare_x(number, Cond::Ne, zero);
+    let is_positive = f.compare_x_imm(number, Cond::Ne, 0);
     let usual = f.and_x(is_short, is_positive);
     f.set(is_number, usual);
     let bits = divided(f, number, after_point);

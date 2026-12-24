@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table};
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, Filtering, Finished, JoinOptions, JoinRule, Joins, MemoryColumn, MemoryTable, Options, Stage, Tables, Type};
+use runtime::{Cancel, Engine, Error, Filtering, Finished, JoinOptions, JoinRule, Joins, KeyFilters, MemoryColumn, MemoryTable, Options, Stage, Tables, Type};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -70,11 +70,12 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     let filtering = [Filtering::AnyOrder, Filtering::First, Filtering::Together];
     options.extend((0..5).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), ..default.clone() }, filtering[last % 3])));
     options.extend((0..3).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), ..default.clone() }, filtering[i as usize])));
-    for (i, tables) in [Tables::Bitmaps, Tables::Hashes].into_iter().enumerate() {
-        options.push((format!("{tables:?}"), JoinOptions { rule: random_rule(seed + 3 + i as u64), tables, ..default.clone() }, Filtering::AnyOrder));
+    for (i, (tables, filters)) in [(Tables::Bitmaps, KeyFilters::Adaptive), (Tables::Hashes, KeyFilters::Never), (Tables::Hashes, KeyFilters::Always)].into_iter().enumerate() {
+        let joins = JoinOptions { rule: random_rule(seed + 3 + i as u64), tables, filters, ..default.clone() };
+        options.push((format!("{tables:?} with filters {filters:?}"), joins, Filtering::AnyOrder));
     }
     // Few different buckets, and hardly anything to tell keys apart by.
-    options.push(("bad hashes".into(), JoinOptions { hash_mask: 0xc000_0000_0000_0007, tables: Tables::Hashes, ..default }, Filtering::AnyOrder));
+    options.push(("bad hashes".into(), JoinOptions { hash_mask: 0xc000_0000_0000_0007, tables: Tables::Hashes, filters: KeyFilters::Always, ..default }, Filtering::AnyOrder));
     let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
     options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect()
 }

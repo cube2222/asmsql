@@ -17,11 +17,13 @@
 
 mod building;
 mod copies;
+mod filter;
 mod index;
 mod lookup;
 mod store;
 mod table;
 
+pub use filter::KeyFilters;
 pub use index::Tables;
 pub use lookup::{Lookup, LookupBuffers};
 
@@ -43,13 +45,14 @@ pub struct JoinOptions {
     /// Decides in which order the tables are read.
     pub rule: JoinRule,
     pub tables: Tables,
+    pub filters: KeyFilters,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
 
 impl Default for JoinOptions {
     fn default() -> Self {
-        JoinOptions { rule: Arc::new(|joins, finished| joins.smallest_first(finished, None)), tables: Tables::Adaptive, hash_mask: u64::MAX }
+        JoinOptions { rule: Arc::new(|joins, finished| joins.smallest_first(finished, None)), tables: Tables::Adaptive, filters: KeyFilters::Adaptive, hash_mask: u64::MAX }
     }
 }
 

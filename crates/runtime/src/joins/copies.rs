@@ -7,11 +7,12 @@ use super::{Stored, find, table::{StoredColumn, StoredTable, size_of_values}};
 use crate::{
     Result,
     batch::{Batch, Columns, Picked, TextKernels, WorkBuffers},
+    kernels::{decode, match_copier},
     limit::{QueryMemory, Reservation},
     schedule::Stop,
     sink::{BATCH, NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, ColumnSource, ColumnType, LastStage, ROWS_PER_STEP, Stage};
+use compiler::{ColumnBatch, ColumnSource, ColumnType, CopyState, Decoder, LastStage, ROWS_PER_STEP, Stage};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// What all threads share.
@@ -116,34 +117,41 @@ impl<'a> Copies<'a> {
     }
 }
 
-/// Some rows of the join, as far as their matches are copied.
+/// Some rows of the join, as far as their matches are copied. All lists have room for a batch, and end with some zeros.
 #[derive(Default)]
 struct Combinations {
     count: usize,
-    /// The number of the row in the scan, among those that are left after filtering. Empty if it's the same as here.
-    scanned: Vec<u32>,
+    /// The number of the row in the scan, among those that are left after filtering. `None` if it's the same as here.
+    scanned: Option<Vec<u32>>,
     /// The rows of each branch.
     rows: Vec<Vec<u32>>,
 }
 
-impl Combinations {
-    /// Replaces them by some of others, given their numbers, for all branches before one.
-    fn pick(&mut self, from: &Combinations, numbers: &[u32], branches: usize) {
-        self.count = numbers.len();
-        fill(&mut self.scanned, numbers.iter().map(|number| from.scanned.get(*number as usize).copied().unwrap_or(*number)));
-        for (to, from) in self.rows.iter_mut().zip(&from.rows).take(branches) {
-            fill(to, numbers.iter().map(|number| from[*number as usize]));
-        }
-    }
+/// Replaces a list by numbers from another one, given their positions. There are some zeros after them, which kernels can read.
+///
+/// # Safety
+/// Numbers have to be there at these positions, and at position 0. After the positions come 7 more that are 0.
+unsafe fn pick(list: &mut Vec<u32>, from: *const u32, positions: &[u32]) {
+    list.resize(BATCH + ROWS_PER_STEP, 0);
+    let groups = positions.len().div_ceil(ROWS_PER_STEP);
+    unsafe { decode(Decoder::Gather { ty: ColumnType::Int32 })(from.cast(), groups, positions.as_ptr().cast_mut().cast(), list.as_mut_ptr().cast()) };
+    end_with_zeros(list, positions.len());
 }
 
-/// Replaces the numbers in a list. There are some zeros after them, which kernels can read.
-fn fill(list: &mut Vec<u32>, numbers: impl Iterator<Item = u32>) {
-    list.clear();
-    list.extend(numbers);
-    let count = list.len();
-    list.extend([0; ROWS_PER_STEP]);
-    list.truncate(count);
+/// The same for the first numbers of the other list.
+///
+/// # Safety
+/// There have to be this many.
+unsafe fn copy(list: &mut Vec<u32>, from: *const u32, count: usize) {
+    list.resize(BATCH + ROWS_PER_STEP, 0);
+    unsafe { list.as_mut_ptr().copy_from_nonoverlapping(from, count) };
+    end_with_zeros(list, count);
+}
+
+/// Kernels can read a few numbers after the last one. These have to be the positions of something that exists.
+fn end_with_zeros(list: &mut Vec<u32>, len: usize) {
+    list[len..len + ROWS_PER_STEP].fill(0);
+    list.truncate(len);
 }
 
 /// A thread's end of the scan of the last table. The rest of the query is behind another sink.
@@ -155,7 +163,9 @@ pub struct Worker<'a, S> {
     /// The combinations before the matches of each branch are copied, and after all of them.
     steps: Vec<Combinations>,
     /// For each branch, the numbers of the keys that these match.
-    firsts: Vec<Vec<u32>>,
+    keys: Vec<Vec<u32>>,
+    /// Which combination each of the next ones is a copy of.
+    copies: Vec<u32>,
     picked: Vec<Picked>,
     positions: Vec<u32>,
     pub inner: S,
@@ -166,42 +176,54 @@ impl<'a, S: Sink> Worker<'a, S> {
         let branches = shared.branches.len();
         let steps = (0..=branches).map(|_| Combinations { rows: vec![vec![]; branches], ..Default::default() }).collect();
         let picked = shared.sources.iter().map(|_| Picked::default()).collect();
-        Worker { shared, batch, stop, morsel: 0, steps, firsts: vec![vec![]; branches], picked, positions: vec![], inner }
+        Worker { shared, batch, stop, morsel: 0, steps, keys: vec![vec![]; branches], copies: vec![], picked, positions: vec![], inner }
     }
 
     /// Copies the matches of a branch and of all after it. If there are many, this happens in several parts, so that each step never
     /// has more than a batch.
     fn copy(&mut self, source: &mut dyn Columns, number: usize) -> Result<()> {
         let Some(Branch { table, first }) = self.shared.branches.get(number) else { return self.pass_on(source) };
-        self.find_first(source, number, *first)?;
-        if table.is_unique() {
+        self.find_keys(source, number, *first)?;
+        let count = self.steps[number].count;
+        let Some(starts) = table.starts() else {
+            // Keys have the numbers of their rows.
             let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
             std::mem::swap(before, after);
-            std::mem::swap(&mut after.rows[number], &mut self.firsts[number]);
+            std::mem::swap(&mut after.rows[number], &mut self.keys[number]);
             return self.copy(source, number + 1);
-        }
-        let mut numbers: Vec<u32> = Vec::with_capacity(BATCH);
-        // The current key, and its next row.
-        let (mut at, mut row) = (0, table.rows_of(self.firsts[number][0]).0);
-        while at < self.steps[number].count && !self.is_done() {
+        };
+        let kernel = match_copier();
+        let (mut at, mut row) = (0, starts[self.keys[number][0] as usize] as u64);
+        while at < count && !self.is_done() {
             let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
-            numbers.clear();
             let rows = &mut after.rows[number];
-            rows.clear();
-            while numbers.len() < BATCH && at < before.count {
-                let (_, end) = table.rows_of(self.firsts[number][at]);
-                let now = (BATCH - numbers.len()).min((end - row) as usize);
-                numbers.extend(std::iter::repeat_n(at as u32, now));
-                rows.extend(row..row + now as u32);
-                row += now as u32;
-                if row == end {
-                    at += 1;
-                    row = self.firsts[number].get(at).map_or(0, |key| table.rows_of(*key).0);
-                }
+            for list in [&mut self.copies, rows] {
+                list.resize(BATCH + ROWS_PER_STEP, 0);
             }
-            rows.extend([0; ROWS_PER_STEP]);
-            rows.truncate(numbers.len());
-            after.pick(before, &numbers, number);
+            let mut state = CopyState {
+                keys: self.keys[number].as_ptr(),
+                count: count as u64,
+                at: at as u64,
+                row,
+                starts: starts.as_ptr(),
+                copies: self.copies.as_mut_ptr(),
+                rows: rows.as_mut_ptr(),
+                room: BATCH as u64,
+            };
+            let len = unsafe { kernel(&mut state) } as usize;
+            (at, row) = (state.at as usize, state.row);
+            for list in [&mut self.copies, rows] {
+                end_with_zeros(list, len);
+            }
+            after.count = len;
+            let scanned = after.scanned.get_or_insert_default();
+            match &before.scanned {
+                None => unsafe { copy(scanned, self.copies.as_ptr(), len) },
+                Some(before) => unsafe { pick(scanned, before.as_ptr(), &self.copies) },
+            }
+            for (to, from) in after.rows.iter_mut().zip(&before.rows).take(number) {
+                unsafe { pick(to, from.as_ptr(), &self.copies) };
+            }
             self.copy(source, number + 1)?;
         }
         Ok(())
@@ -212,17 +234,18 @@ impl<'a, S: Sink> Worker<'a, S> {
         self.stop.is_stopped() || !self.stop.needs(self.morsel)
     }
 
-    fn find_first(&mut self, source: &mut dyn Columns, number: usize, first: First) -> Result<()> {
+    fn find_keys(&mut self, source: &mut dyn Columns, number: usize, first: First) -> Result<()> {
         let Combinations { count, scanned, rows } = &self.steps[number];
-        let firsts = &mut self.firsts[number];
-        // Nobody else looks at these while the slices exist.
-        let row = |values: *const u8, row: usize| unsafe { *values.cast::<u32>().add(row) };
+        let keys = &mut self.keys[number];
         match first {
             First::Scan(position) => {
-                let matches = self.batch.column(source, position)?.values;
-                fill(firsts, (0..*count).map(|i| row(matches, scanned.get(i).map_or(i, |scanned| *scanned as usize))));
+                let matches = self.batch.column(source, position)?.values.cast::<u32>();
+                match scanned {
+                    Some(scanned) => unsafe { pick(keys, matches, scanned) },
+                    None => unsafe { copy(keys, matches, *count) },
+                }
             }
-            First::Branch(other, column) => fill(firsts, rows[other].iter().map(|other| row(column.all().values, *other as usize))),
+            First::Branch(other, column) => unsafe { pick(keys, column.all().values.cast(), &rows[other]) },
         }
         Ok(())
     }
@@ -254,17 +277,16 @@ impl JoinedBatch<'_, '_> {
     /// The values of a column in some of the rows, or in all of them.
     fn read(&mut self, column: usize, some: Option<&[u32]>) -> Result<ColumnBatch> {
         let (values, rows) = match &self.shared.sources[column] {
-            Source::Scan(position) => (self.batch.column(self.source, *position)?, &self.rows.scanned),
-            Source::Branch(branch, values) => (*values, &self.rows.rows[*branch]),
+            Source::Scan(position) => (self.batch.column(self.source, *position)?, self.rows.scanned.as_ref()),
+            Source::Branch(branch, values) => (*values, Some(&self.rows.rows[*branch])),
             Source::None => unreachable!("comparisons aren't read"),
         };
-        let is_same = matches!(self.shared.sources[column], Source::Scan(_)) && rows.is_empty();
-        let positions = match some {
-            None if is_same => return Ok(values),
-            None => rows,
-            Some(some) if is_same => some,
-            Some(some) => {
-                fill(self.positions, some.iter().map(|number| rows[*number as usize]));
+        let positions = match (some, rows) {
+            (None, None) => return Ok(values),
+            (None, Some(rows)) => rows,
+            (Some(some), None) => some,
+            (Some(some), Some(rows)) => {
+                unsafe { pick(self.positions, rows.as_ptr(), some) };
                 &*self.positions
             }
         };
@@ -292,7 +314,7 @@ impl<S: Sink> Sink for Worker<'_, S> {
         let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
         if left > 0 {
             self.steps[0].count = left;
-            self.steps[0].scanned.clear();
+            self.steps[0].scanned = None;
             self.copy(columns, 0)?;
         }
         self.batch.end(left);

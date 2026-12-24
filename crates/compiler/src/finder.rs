@@ -7,9 +7,11 @@
 //! In a hash table, a key belongs to a bucket of [`BUCKET`] slots, or to the next one that isn't full. A kernel compares a part of
 //! its hash with all slots of a bucket at once, and only goes on with the few keys whose bucket is full. In the end, it compares
 //! the keys themselves, which are nearly always the same.
+//!
+//! If several rows have the same key, another kernel makes a list of all of them.
 
-use crate::{generate::{active_lanes, branch_if_different}, hash::TextHash};
-use backend::{BitRange, Builder, Cond, Function, Label, P, S4, Val, Var, X};
+use crate::{SHORT_TEXT, generate::{active_lanes, branch_if_different}, hash::TextHash};
+use backend::{BitRange, Builder, Cond, Function, Label, Mask, P, S4, Val, Var, X};
 use std::mem::offset_of;
 
 /// What a key looks like, and how it's hashed.
@@ -34,6 +36,11 @@ pub enum KeyFinder {
     Hash(KeyShape),
     /// Looks up keys in a hash table, given their hashes.
     Slots(KeyShape),
+    /// The same, but only for those that passed the filter.
+    PassedSlots(KeyShape),
+    /// Checks hashes with a Bloom filter, and makes a list of the keys that could be in the table. The words of the filter are in place
+    /// of the slots.
+    Filter,
 }
 
 /// What the kernels work with. Each one only uses some of it.
@@ -61,7 +68,17 @@ pub struct KeyState {
     pub mask: u64,
     /// The keys in the table, by their number.
     pub stored: *const i64,
+    /// How many keys passed the filter. Their numbers are where those of found keys go later.
+    pub passed: u64,
 }
+
+/// The bits of a word that belong to a key in the Bloom filter in front of a hash table, given its hash. The last bits of the hash say
+/// which word it is.
+pub fn filter_bits(hash: u64) -> u64 {
+    FILTER_SHIFTS.iter().fold(0, |bits, shift| bits | 1 << (hash >> shift & 63))
+}
+
+const FILTER_SHIFTS: [usize; 4] = [32, 38, 44, 50];
 
 /// How many slots a bucket has.
 pub const BUCKET: usize = 4;
@@ -88,9 +105,118 @@ impl KeyFinder {
             KeyFinder::Range => range(),
             KeyFinder::Bitmap => bitmap(),
             KeyFinder::Hash(shape) => hash(shape),
-            KeyFinder::Slots(shape) => slots(shape),
+            KeyFinder::Slots(shape) => slots(shape, false),
+            KeyFinder::PassedSlots(shape) => slots(shape, true),
+            KeyFinder::Filter => filter(),
         }
     }
+}
+
+/// What [`copy_matches`] works with.
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct CopyState {
+    /// The numbers of some keys. After the last one, another number can be read.
+    pub keys: *const u32,
+    pub count: u64,
+    /// Which one of them comes next, and the next one of its rows.
+    pub at: u64,
+    pub row: u64,
+    /// Where the rows of each key in the table start, and the end of the last ones.
+    pub starts: *const u32,
+    /// For each row of a match, which of the keys it's for, and the row. These need room for 8 more than there may be.
+    pub copies: *mut u32,
+    pub rows: *mut u32,
+    /// How many rows there may be, which can't be 0.
+    pub room: u64,
+}
+
+/// Takes the state, and returns how many rows there are. They are fewer than there may be if that's all of them.
+pub type CopyFn = unsafe extern "C" fn(state: *mut CopyState) -> u64;
+
+/// Generates the kernel that makes a list of all rows with some keys. Most keys usually have only a few rows, and how many can't be
+/// predicted. So it always writes 8 rows, and then goes on after as many as there really are.
+pub fn copy_matches() -> Function {
+    const AT_ONCE: usize = 8;
+    let mut f = Builder::new();
+    let state = f.parameter::<P>();
+    let [keys, starts, copies, rows] = [offset_of!(CopyState, keys), offset_of!(CopyState, starts), offset_of!(CopyState, copies), offset_of!(CopyState, rows)]
+        .map(|field| pointer(&mut f, state, field));
+    let [count, at, row, room] = [offset_of!(CopyState, count), offset_of!(CopyState, at), offset_of!(CopyState, row), offset_of!(CopyState, room)]
+        .map(|field| number(&mut f, state, field));
+    let (len, done, next, many, no_room) = (zero(&mut f), f.label(), f.label(), f.label(), f.label());
+    let (end, new) = (f.uninitialized::<X>(), f.uninitialized::<X>());
+    // Writes some rows for the current key, after those that are there already.
+    let write = |f: &mut Builder, row: Var<X>, len: Var<X>| {
+        let key = f.dup_4s(at);
+        let first = f.dup_4s(row);
+        let to = [copies, rows].map(|list| f.add_p_scaled(list, len, 2));
+        f.stp_q(key, key, to[0], 0);
+        let numbers = [[0, 1, 2, 3], [4, 5, 6, 7]].map(|numbers| {
+            let numbers = f.constant::<S4>(numbers);
+            f.add_4s(first, numbers)
+        });
+        f.stp_q(numbers[0], numbers[1], to[1], 0);
+    };
+    let start = f.place_here();
+    let key = f.ldr_w_at(keys, at);
+    let key = f.add_x_imm(key, 1);
+    let to = f.ldr_w_at(starts, key);
+    f.set(end, to);
+    let new_len = f.sub_x(end, row);
+    let new_len = f.add_x(len, new_len);
+    f.set(new, new_len);
+    f.branch_x(new, Cond::Above, room, no_room);
+    write(&mut f, row, len);
+    let written = f.add_x_imm(len, AT_ONCE);
+    f.branch_x(written, Cond::Below, new, many);
+
+    f.place(next);
+    f.set(len, new.fixed());
+    let after = f.add_x_imm(at, 1);
+    f.set(at, after);
+    let key = f.ldr_w_at(keys, at);
+    let first = f.ldr_w_at(starts, key);
+    f.set(row, first);
+    f.branch_x(at, Cond::Below, count, start);
+    f.jump(done);
+
+    // The rest of the rows, if there are more than 8.
+    f.place(many);
+    let more = f.place_here();
+    for var in [row, len] {
+        let after = f.add_x_imm(var, AT_ONCE);
+        f.set(var, after);
+    }
+    write(&mut f, row, len);
+    let written = f.add_x_imm(len, AT_ONCE);
+    f.branch_x(written, Cond::Below, new, more);
+    f.jump(next);
+
+    // Only some rows of the last key fit.
+    f.place(no_room);
+    let last = f.place_here();
+    let full = f.label();
+    f.branch_x(len, Cond::AboveEq, room, full);
+    write(&mut f, row, len);
+    for var in [row, len] {
+        let after = f.add_x_imm(var, AT_ONCE);
+        f.set(var, after);
+    }
+    f.jump(last);
+    f.place(full);
+    let too_many = f.sub_x(len, room);
+    let first = f.sub_x(row, too_many);
+    f.set(row, first);
+    let all = f.get(room);
+    f.set(len, all);
+
+    f.place(done);
+    f.str_x(at, state, offset_of!(CopyState, at));
+    f.str_x(row, state, offset_of!(CopyState, row));
+    let len = f.get(len);
+    f.ret(len);
+    f.finish()
 }
 
 fn pointer(f: &mut Builder, state: Var<P>, field: usize) -> Var<P> {
@@ -283,6 +409,31 @@ fn hash(shape: &KeyShape) -> Function {
     f.finish()
 }
 
+fn filter() -> Function {
+    let mut f = Builder::new();
+    let (state, count) = (f.parameter::<P>(), f.parameter::<X>());
+    let [hashes, words, found] = [offset_of!(KeyState, hashes), offset_of!(KeyState, slots), offset_of!(KeyState, found)].map(|field| pointer(&mut f, state, field));
+    let mask = number(&mut f, state, offset_of!(KeyState, mask));
+    let len = zero(&mut f);
+    count_up(&mut f, count, |f, i| {
+        let hash = f.ldr_x_at(hashes, i);
+        let word = f.and_x(hash, mask);
+        let word = f.ldr_x_at(words, word);
+        // This only looks at the last 6 bits of what it shifts by.
+        let bits = FILTER_SHIFTS.map(|shift| {
+            let by = f.lsr_x(hash, shift);
+            f.lsr_x_by(word, by)
+        });
+        let halves = [f.and_x(bits[0], bits[1]), f.and_x(bits[2], bits[3])];
+        let all = f.and_x(halves[0], halves[1]);
+        let passes = f.and_x_imm(all, Mask(BitRange { start: 0, len: 1 }));
+        append(f, found, len, i, passes);
+    });
+    let len = f.get(len);
+    f.ret(len);
+    f.finish()
+}
+
 /// The pointers and numbers for looking up keys in a hash table.
 struct Slots<'a> {
     shape: &'a KeyShape,
@@ -320,6 +471,30 @@ impl Slots<'_> {
         (number, f.compare_x_imm(last, Cond::Ne, 0))
     }
 
+    /// Gets the strings of keys in the table into the cache. Comparing strings takes so many instructions that the CPU wouldn't start
+    /// with many of them at once. Only the first cache line of the first string, because the others usually follow.
+    fn prefetch_texts(&self, f: &mut Builder, matches: Var<P>, found: Var<P>, len: Var<X>) {
+        let size = f.constant::<X>(self.shape.width as u64 * 8);
+        let row = |f: &mut Builder, i: Var<X>| {
+            let key = f.ldr_w_at(found, i);
+            let number = f.ldr_w_at(matches, key);
+            f.madd_p(self.stored, number, size)
+        };
+        count_up(f, len, |f, i| {
+            let row = row(f, i);
+            f.prefetch(row, 0);
+        });
+        count_up(f, len, |f, i| {
+            let row = row(f, i);
+            let text = f.add_bytes(row, self.shape.texts[0] * 8);
+            let (len, start) = (f.ldr_w(text, 0), f.ldr_p(text, 8));
+            // Short ones don't have an address, and it's slow to prefetch one that doesn't exist.
+            let most = f.constant::<X>(SHORT_TEXT as u64);
+            let start = f.select_p(len, Cond::Above, most, start, text);
+            f.prefetch(start, 0);
+        });
+    }
+
     /// Jumps if a key isn't the same as one in the table. This may start new blocks.
     fn compare(&self, f: &mut Builder, key: Var<X>, stored: Var<X>, to: Label) {
         let KeyShape { width, ref texts, .. } = *self.shape;
@@ -352,7 +527,7 @@ impl Slots<'_> {
 /// In place of the number of a key that turned out to have no match.
 const REMOVED: u64 = u32::MAX as u64;
 
-fn slots(shape: &KeyShape) -> Function {
+fn slots(shape: &KeyShape, filtered: bool) -> Function {
     let mut f = Builder::new();
     let (state, count) = (f.parameter::<P>(), f.parameter::<X>());
     let [keys, hashes, slots, matches, found, stored] = [
@@ -371,18 +546,40 @@ fn slots(shape: &KeyShape) -> Function {
     let stored = f.sub_p(stored, size);
     let table = Slots { shape, hashes, slots, mask, buckets, keys, stored: f.variable(stored) };
 
-    // All keys look at their first bucket. The list of those that have to go on uses the memory for those that are found.
-    let len = zero(&mut f);
-    count_up(&mut f, count, |f, key| {
-        let (number, goes_on) = table.look(f, key, None);
-        f.str_w_at(number, matches, key);
-        append(f, found, len, key, goes_on);
-    });
-    let (after, compact) = (zero(&mut f), f.label());
+    // The list of keys that have to go on uses the memory for those that are found.
+    let (len, after, compact) = (zero(&mut f), zero(&mut f), f.label());
+    if filtered {
+        let passed = f.ldr_x(state, offset_of!(KeyState, passed));
+        f.set(len, passed);
+        // Nothing is found so far.
+        let (row, left) = (f.get(matches), f.get(count));
+        let (row, left, none) = (f.variable(row), f.variable(left), f.constant::<S4>([0; 4]));
+        let start = f.place_here();
+        f.stp_q(none, none, row, 0);
+        advance(&mut f, row, 8 * 4);
+        let fewer = f.sub_x_imm(left, 8);
+        f.set(left, fewer);
+        f.branch_x_imm(left, Cond::Gt, 0, start);
+        f.branch_zero(len, compact);
+        count_up(&mut f, len, |f, i| {
+            let key = f.ldr_w_at(found, i);
+            let hash = f.ldr_x_at(hashes, key);
+            let bucket = f.and_x(hash, buckets);
+            let bucket = f.add_p_scaled(slots, bucket, 3);
+            f.prefetch(bucket, 0);
+        });
+    } else {
+        // All keys look at their first bucket.
+        count_up(&mut f, count, |f, key| {
+            let (number, goes_on) = table.look(f, key, None);
+            f.str_w_at(number, matches, key);
+            append(f, found, len, key, goes_on);
+        });
+        let next = f.constant::<X>(BUCKET as u64);
+        f.set(after, next);
+    }
     let round = f.place_here();
     f.branch_zero(len, compact);
-    let next = f.add_x_imm(after, BUCKET);
-    f.set(after, next);
     let before = f.get(len);
     let before = f.variable(before);
     let none = f.mov_x_imm(0);
@@ -394,6 +591,8 @@ fn slots(shape: &KeyShape) -> Function {
         f.str_w_at(number, matches, key);
         append(f, found, len, key, goes_on);
     });
+    let next = f.add_x_imm(after, BUCKET);
+    f.set(after, next);
     f.jump(round);
 
     // Then only those with the same part of the hash are left.
@@ -415,6 +614,10 @@ fn slots(shape: &KeyShape) -> Function {
     let len = list.len(&mut f);
     let (len, done) = (f.variable(len), f.label());
     f.branch_zero(len, done);
+
+    if !shape.texts.is_empty() {
+        table.prefetch_texts(&mut f, matches, found, len);
+    }
 
     // Compares their keys.
     let (search, right, continued) = (f.label(), f.label(), f.label());

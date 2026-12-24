@@ -2,7 +2,7 @@
 //! what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{BUCKET, KeyFindFn, KeyFinder, KeyShape, KeyState, SHORT_TEXT, TEXT_SLACK, Text, constants, hash_key};
+use compiler::{BUCKET, CopyFn, CopyState, KeyFindFn, KeyFinder, KeyShape, KeyState, SHORT_TEXT, TEXT_SLACK, Text, constants, copy_matches, filter_bits, hash_key};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -45,6 +45,7 @@ const STATE: KeyState = KeyState {
     slots: null(),
     mask: 0,
     stored: null(),
+    passed: 0,
 };
 
 /// Runs the machine code, and in half of the cases the interpreter for instructions.
@@ -163,6 +164,24 @@ fn hash_tables() {
         let memory = [&texts[..], &[range(&probe), range(&slots), range(&keys)]].concat();
         let finders = [KeyFinder::Hash(shape.clone()), KeyFinder::Slots(shape.clone())];
         assert_eq!(found(&mut state, &finders, count, &memory, &mut random), expected, "{shape:?} with {} of {different}", stored.len());
+
+        // With a filter in front, which has to let all keys through that are in the table.
+        let (mut matches, mut passed, mut hashes_of_all) = (vec![7u32; count + 8], vec![0u32; count + 8], hashes(&shape, &probe, &texts, &mut random));
+        let mut filter = vec![0u64; random.pick(&[1, 2, 16])];
+        let hashes = if stored.is_empty() { vec![] } else { hashes(&shape, &keys, &texts, &mut random) };
+        let words = filter.len();
+        hashes.iter().for_each(|hash| filter[*hash as usize % words] |= filter_bits(*hash));
+        (state.matches, state.found, state.hashes) = (matches.as_mut_ptr(), passed.as_mut_ptr(), hashes_of_all.as_mut_ptr());
+        let memory = [&memory[..], &[range(&matches), range(&passed), range(&hashes_of_all), range(&filter)]].concat();
+        let mut filtering = KeyState { slots: filter.as_ptr(), mask: words as u64 - 1, ..state.clone() };
+        let len = run(&KeyFinder::Filter, &mut filtering, count, &memory, &mut random);
+        let is_in = |hash: &u64| filter[*hash as usize % words] & filter_bits(*hash) == filter_bits(*hash);
+        assert_eq!(passed[..len], (0..count as u32).filter(|i| is_in(&hashes_of_all[*i as usize])).collect::<Vec<u32>>());
+        state.passed = len as u64;
+        let len = run(&KeyFinder::PassedSlots(shape.clone()), &mut state, count, &memory, &mut random);
+        let mut found = vec![None; count];
+        passed[..len].iter().for_each(|number| found[*number as usize] = Some(matches[*number as usize]));
+        assert_eq!(found, expected, "{shape:?} with {} of {different} after a filter", stored.len());
     }
 }
 
@@ -217,4 +236,43 @@ fn texts_have_different_hashes() {
     let different = |part: &dyn Fn(u64) -> u64| hashes.iter().map(|hash| part(*hash)).collect::<HashSet<u64>>().len();
     assert_eq!(different(&|hash| hash), texts.len());
     assert!(different(&|hash| hash >> 32) > texts.len() - 10 && different(&|hash| hash & 0xffff_ffff) > texts.len() - 10);
+}
+
+#[test]
+fn copies_of_matches() {
+    let mut random = Random(4);
+    for _ in 0..500 {
+        let different = 1 + random.below(20);
+        let most = random.pick(&[1, 3, 9, 100]);
+        let mut starts = vec![random.below(1000) as u32];
+        (0..different).for_each(|key| starts.push(starts[key] + 1 + random.below(most) as u32));
+        let count = 1 + random.below(30);
+        let keys: Vec<u32> = (0..count).map(|_| random.below(different) as u32).chain([0]).collect();
+        let expected = keys[..count].iter().enumerate().flat_map(|(i, key)| (starts[*key as usize]..starts[*key as usize + 1]).map(move |row| (i as u32, row)));
+        let expected: Vec<(u32, u32)> = expected.collect();
+        let room = 1 + random.below(50);
+        let (mut copies, mut rows) = (vec![0u32; room + 8], vec![0u32; room + 8]);
+        let mut state = CopyState {
+            keys: keys.as_ptr(),
+            count: count as u64,
+            at: 0,
+            row: starts[keys[0] as usize] as u64,
+            starts: starts.as_ptr(),
+            copies: copies.as_mut_ptr(),
+            rows: rows.as_mut_ptr(),
+            room: room as u64,
+        };
+        let function = copy_matches().allocate(if random.below(2) == 0 { Pool::ALL } else { Pool::first(10) });
+        let kernel = Kernel::new(&function);
+        let interprets = random.below(2) == 0;
+        let mut found = vec![];
+        while state.at < count as u64 {
+            let pointer = &raw mut state;
+            let memory = [range(&keys), range(&starts), range(&copies), range(&rows), pointer as usize..pointer as usize + size_of::<CopyState>()];
+            let len = if interprets { unsafe { function.interpret(&[pointer as u64], &memory) } } else { unsafe { kernel.function::<CopyFn>()(pointer) } };
+            assert!(len as usize == room || state.at == count as u64, "{len} of {room}");
+            found.extend(copies[..len as usize].iter().copied().zip(rows[..len as usize].iter().copied()));
+        }
+        assert_eq!(found, expected, "{starts:?} {keys:?} {room}");
+    }
 }

@@ -2,7 +2,7 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    ConvertFn, Converter, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, csv,
+    ConvertFn, Converter, CopyFn, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, copy_matches, csv,
     json::{self, JsonFindFn, JsonFinder, UnescapeFn},
 };
 use std::{
@@ -122,6 +122,12 @@ pub fn sorter(sorter: Sorter) -> SortFn {
 pub fn key_finder(finder: KeyFinder) -> KeyFindFn {
     static KERNELS: Shared<KeyFinder> = LazyLock::new(Default::default);
     unsafe { shared(&KERNELS, finder, |finder| finder.generate()) }
+}
+
+/// The kernel that makes a list of all rows with some keys. The first caller generates it.
+pub fn match_copier() -> CopyFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(copy_matches)).function() }
 }
 
 type Shared<K> = LazyLock<RwLock<HashMap<K, Kernel>>>;

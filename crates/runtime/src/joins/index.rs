@@ -6,12 +6,21 @@
 //! - Everything else is a hash table. A slot takes 8 bytes: a part of the hash, and the number of the key. So most lookups only have
 //!   to compare a single key.
 
-use super::building::{Building, List, prefix_sums};
+use super::{
+    JoinOptions,
+    building::{Building, List, prefix_sums},
+    filter::{Choice, KeyFilter, KeyFilters},
+};
 use crate::{Result, kernels::key_finder, limit::Reservation, sink::BATCH};
 use compiler::{BUCKET, KeyFindFn, KeyFinder, KeyRows, KeyShape, KeyState, ROWS_PER_STEP, Text};
 use std::{
+    ops::Range,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Instant,
 };
 
 /// Which kinds of tables there are. Anything but the default is only for tests and experiments.
@@ -33,14 +42,20 @@ const LARGEST_RANGE: usize = 1 << 26;
 pub struct Index<'a> {
     /// How many different keys there are.
     pub keys: usize,
-    finders: Vec<KeyFindFn>,
-    /// What these need to know about the table.
+    finder: Finder<'a>,
+    /// What the kernels need to know about the table.
     state: KeyState,
     /// What the state has pointers to.
     _words: Vec<[u64; 2]>,
     _slots: Vec<u64>,
     _stored: Vec<i64>,
     _reservations: Vec<Reservation<'a>>,
+}
+
+/// The kernels for a table.
+enum Finder<'a> {
+    Numbers(KeyFindFn),
+    Hashes { width: usize, hash: KeyFindFn, slots: KeyFindFn, filter: KeyFilter<'a>, passed_slots: OnceLock<KeyFindFn>, shape: KeyShape },
 }
 
 // Nobody changes what the pointers are to.
@@ -55,6 +70,7 @@ pub struct Found {
     pub matches: Vec<u32>,
     /// Which keys were found.
     pub keys: Vec<u32>,
+    choice: Choice,
 }
 
 const NO_KEYS: KeyState = KeyState {
@@ -68,6 +84,7 @@ const NO_KEYS: KeyState = KeyState {
     slots: null(),
     mask: 0,
     stored: null(),
+    passed: 0,
 };
 
 /// The number of the key for each row of a table. `None` if all keys are different, and have the number of their row.
@@ -75,7 +92,7 @@ type Numbers<'m> = Option<List<'m, u32>>;
 
 impl<'m> Index<'m> {
     /// The strings of the keys have to stay for as long as this is used.
-    pub fn new(building: &Building<'_, 'm>, key: &KeyRows, tables: Tables, hash_mask: u64) -> Result<(Self, Numbers<'m>)> {
+    pub fn new(building: &Building<'_, 'm>, key: &KeyRows, &JoinOptions { tables, filters, hash_mask, .. }: &JoinOptions) -> Result<(Self, Numbers<'m>)> {
         let shape = KeyShape { width: key.width, texts: key.texts.clone(), hash_mask };
         if key.width == 1 && key.texts.is_empty() && building.rows > 0 && tables != Tables::Hashes {
             let ranges = building.chunks.iter().map(|(_, chunk)| chunk.range);
@@ -88,7 +105,7 @@ impl<'m> Index<'m> {
                 return Ok(index);
             }
         }
-        Index::hash_table(building, shape)
+        Index::hash_table(building, shape, filters)
     }
 
     /// `None` if there are more numbers than there may be for so many different keys.
@@ -132,7 +149,7 @@ impl<'m> Index<'m> {
         let state = KeyState { min, range: range as u64, words: words.as_ptr(), ..NO_KEYS };
         let index = Index {
             keys,
-            finders: vec![key_finder(finder)],
+            finder: Finder::Numbers(key_finder(finder)),
             state,
             _words: if has_all { vec![] } else { words },
             _slots: vec![],
@@ -157,7 +174,7 @@ impl<'m> Index<'m> {
     }
 
     /// All threads fill the same table. Whoever is the first one to change an empty slot has it.
-    fn hash_table(building: &Building<'_, 'm>, shape: KeyShape) -> Result<(Self, Numbers<'m>)> {
+    fn hash_table(building: &Building<'_, 'm>, shape: KeyShape, filters: KeyFilters) -> Result<(Self, Numbers<'m>)> {
         let (rows, width) = (building.rows, shape.width);
         let stored = building.list::<i64>(rows * width)?;
         building.each_chunk(|first, chunk| {
@@ -191,7 +208,14 @@ impl<'m> Index<'m> {
         let ((slots, slots_memory), (stored, stored_memory)) = unsafe { (slots.finish(), stored.finish()) };
         let index = Index {
             keys,
-            finders: vec![hash, key_finder(KeyFinder::Slots(shape))],
+            finder: Finder::Hashes {
+                width,
+                hash,
+                slots: key_finder(KeyFinder::Slots(shape.clone())),
+                filter: KeyFilter::new(keys, filters, building.memory),
+                passed_slots: OnceLock::new(),
+                shape,
+            },
             state: KeyState { slots: slots.as_ptr(), mask, stored: stored.as_ptr(), ..NO_KEYS },
             _words: vec![],
             _slots: slots,
@@ -220,7 +244,44 @@ impl<'m> Index<'m> {
             found: found.keys.as_mut_ptr(),
             ..self.state
         };
-        self.finders.iter().fold(0, |_, finder| unsafe { finder(&mut state, count) as usize })
+        let Finder::Hashes { hash, slots, filter, passed_slots, shape, .. } = &self.finder else {
+            let Finder::Numbers(finder) = self.finder else { unreachable!("there are only two kinds") };
+            return unsafe { finder(&mut state, count) as usize };
+        };
+        let words = filter.get(&found.choice, |keys, words, add| unsafe { self.hash_stored(keys, words, add) });
+        let start = Instant::now();
+        let len = match words {
+            None => unsafe {
+                hash(&mut state, count);
+                slots(&mut state, count)
+            },
+            Some(words) => unsafe {
+                (state.slots, state.mask) = (words.as_ptr().cast(), words.len() as u64 - 1);
+                hash(&mut state, count);
+                state.passed = key_finder(KeyFinder::Filter)(&mut state, count);
+                (state.slots, state.mask) = (self.state.slots, self.state.mask);
+                let slots = passed_slots.get_or_init(|| key_finder(KeyFinder::PassedSlots(shape.clone())));
+                slots(&mut state, count)
+            },
+        };
+        filter.measure(&mut found.choice, start, count, len as usize);
+        len as usize
+    }
+
+    /// Passes on the hashes of some keys in the table, and gets their words of the filter into the cache.
+    ///
+    /// # Safety
+    /// The strings of the keys have to be there.
+    unsafe fn hash_stored(&self, keys: Range<usize>, words: &[AtomicU64], add: &mut dyn FnMut(&[u64])) {
+        let Finder::Hashes { width, hash, .. } = &self.finder else { unreachable!("only hash tables have a filter") };
+        let mut hashes = [0; BATCH];
+        for first in keys.clone().step_by(BATCH) {
+            let count = BATCH.min(keys.end - first);
+            let stored = unsafe { self.state.stored.add(first * width) };
+            let mut state = KeyState { keys: stored, hashes: hashes.as_mut_ptr(), slots: words.as_ptr().cast(), mask: words.len() as u64 - 1, ..NO_KEYS };
+            unsafe { hash(&mut state, count) };
+            add(&hashes[..count]);
+        }
     }
 }
 

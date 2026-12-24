@@ -68,7 +68,7 @@ impl<'a> StoredTable<'a> {
         if rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
-        let (index, numbers) = Index::new(&building, key, options.joins.tables, options.joins.hash_mask)?;
+        let (index, numbers) = Index::new(&building, key, &options.joins)?;
         let mut reservations = vec![];
         let (mut starts, mut most_matches, mut places) = (vec![], 1, numbers);
         if index.keys < rows {
@@ -114,9 +114,9 @@ impl<'a> StoredTable<'a> {
         self.starts.is_empty()
     }
 
-    /// The first row with a key, given its number, and the one after the last.
-    pub fn rows_of(&self, key: u32) -> (u32, u32) {
-        if self.is_unique() { (key, key + 1) } else { (self.starts[key as usize], self.starts[key as usize + 1]) }
+    /// Where the rows of each key start, and the end of the last ones. If all keys are different, they have the numbers of their rows.
+    pub fn starts(&self) -> Option<&[u32]> {
+        (!self.is_unique()).then_some(&self.starts)
     }
 
     /// How many rows a key has on average.

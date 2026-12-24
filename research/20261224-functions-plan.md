@@ -2,7 +2,7 @@
 
 For a part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries): the functions that ClickBench and TPC-H use. Distinct counts and subqueries come later.
 
-**Status:** Kuba agreed to it on 2026-12-24, and all of it was built on the same day. The [results](#results) are only measured roughly so far.
+**Status:** Kuba agreed to it on 2026-12-24, and all of it was built on the same day. The [results](#results) are from the agent that built it, and there are [careful ones](20261224-strings-to-csv-results.md#functions) as well.
 
 A type for [nanoseconds](20261223-sql-semantics.md#nanoseconds) and [Unicode in regular expressions](20261223-sql-semantics.md#letters-in-regular-expressions) were added after that.
 
@@ -39,7 +39,7 @@ Sources: [ClickBench's queries](https://github.com/ClickHouse/ClickBench/blob/ma
 
 ## Results
 
-Measured by the agent that built it, on a Graviton5 with 4 cores, while other agents were working. Careful measurements are still missing, also on the M4.
+Measured by the agent that built it, on a Graviton5 with 4 cores, while other agents were working. The [careful ones](20261224-strings-to-csv-results.md#functions) are nearly the same.
 
 **All four ClickBench queries run.** So do the parts of TPC-H's Q7, 8, 9, 12, 14 and 22 that are about a single table. Best of 9 runs in ms:
 
@@ -75,7 +75,7 @@ Source: `cargo bench -p cli -- functions,`
 | | `zebra[0-9]+`, which is rare | 42 | 5.0 |
 | Lines of a log, 50 bytes | `[0-9]{4}-[0-9]{2}` | 49 | 3.6 |
 | | `(\w+)@\w+\.com`, extract | 167 | 42 |
-| Book reviews, 2 KB | `\s+`, replace all | 37,512 | 4,965 |
+| Book reviews, 2 KB | `\s+`, replace all | 37,512 | 6,506 |
 | | `character.*plot.*ending` | 1,919 | 1,356 |
 | **Where RE2 is faster** | | | |
 | Book reviews, 2 KB | `^(\w+\W+)+zebra` | 3,654 | 7,893 |

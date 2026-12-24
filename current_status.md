@@ -30,7 +30,7 @@ More in the results of the [first slice](research/20261223-first-slice-results.m
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**[Strings and floats](#2-strings-and-floats) are built,** and what's left are careful measurements. The [functions](research/20261224-functions-plan.md) that ClickBench and TPC-H use are built as well, and so is the base for [JSON and CSV](#5-json-and-csv). The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
+**[Strings and floats](#2-strings-and-floats) are built** and [measured](research/20261224-strings-to-csv-results.md), but not on the M4 yet. The [functions](research/20261224-functions-plan.md) that ClickBench and TPC-H use are built as well, and so is the base for [JSON and CSV](#5-json-and-csv). The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
@@ -60,9 +60,9 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.
 - **The two open things are done:** most of the [slowdown](research/20261224-strings-and-floats-plan.md#what-made-the-base-slower) is gone, and queries are 4% faster than before the base on average. The test for S3 that failed once was a problem of the test. The M4 hasn't been measured since then.
 - **Sorting by strings works,** also for groups, and in rows that are sorted by something else. So all five tracks are merged since 2026-12-24.
-- **Still open:** careful measurements of all tracks, also on the M4, and whether older queries got slower. They need a machine where nothing else is running.
+- **Still open:** the same on the M4 and on the Graviton5 with 8 cores, which only a session on the laptop can start.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
-- **Next, we measure everything,** with no agent running. Only then do the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
+- **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. Next, the [columns with true or false](#small-columns-with-true-or-false) and the agents for JSON and for CSV start. (Kuba, 2026-12-24)
 
 #### Strings
 
@@ -202,6 +202,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
 | The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
+| How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
@@ -667,6 +668,8 @@ While several agents work at once (Kuba, 2026-12-23):
 
 - On the remote machine, `/tmp` is in memory, with a quota of 7.7 GB for everything together. Several Cargo build folders in there filled it, and tests failed. Put them under `target/` instead.
 - `scripts/compare/compare.py` can't show differences below about 3%, because each process is a bit faster or slower than others. For less, start at least 10 processes per version, compare their medians, and include the old version twice to see the noise. A single thread (`taskset -c 2`) shows extra work best, but hides waiting.
+- With 16 GB of memory, `cargo bench -p cli -- all` keeps so much in memory that large files can drop out of the page cache. `csv, count` then took 2,287 instead of 76 ms, in DuckDB as well. If a time looks strange, repeat that query on its own.
+- If something small gets slower without a reason, a function may not be inlined anymore, because it's used in one more place. It has happened twice. Sampling the program counter shows it right away.
 - Short queries need a warm-up of about 0.1 s before measuring, and the same one for all engines. Without it, the CPU isn't at full speed yet, and a query of 1.4 ms looked like 2.7 ms.
 - On Linux, how a file got into the page cache matters. A query on delta-packed integers took 9.9 instead of 7.0 ms after other benchmarks had used a lot of memory. Dropping the file from the cache (`posix_fadvise` with `DONTNEED`) and reading it again from start to end fixed it. Do this for all files before a full benchmark. Other queries got up to 17% slower after that, with the same code, so always compare versions in turns, and never with older numbers.
 - The machine is a fanless MacBook Air, and gets up to 40% slower under sustained load. Run one benchmark at a time with nothing else going on, and check that the query that's repeated at the end takes about as long as at the start.

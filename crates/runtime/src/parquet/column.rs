@@ -536,6 +536,8 @@ impl<'a> Codes<'a> {
 }
 
 impl Run {
+    /// Many columns have very short runs, so a call would take a good part of the time.
+    #[inline(always)]
     fn read(reader: &mut Reader, width: usize) -> Run {
         let header = reader.varint() as usize;
         if header & 1 == 1 {

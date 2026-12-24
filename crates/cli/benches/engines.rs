@@ -245,6 +245,7 @@ fn queries() -> Vec<Query> {
     expression_queries(&mut queries);
     float_queries(&mut queries);
     function_queries(&mut queries);
+    clickbench_queries(&mut queries);
     line_queries(&mut queries);
     queries
 }
@@ -283,20 +284,6 @@ fn function_queries(queries: &mut Vec<Query>) {
         ("regex, all numbers", "SELECT regexp_replace(message, '[0-9]+', 'N', 'g'), count(*) FROM {} GROUP BY regexp_replace(message, '[0-9]+', 'N', 'g')"),
     ] {
         add(name, sql, &Source::Files(events()));
-    }
-    let hits = Source::Files(data().join("hits/*.parquet"));
-    let minute = "extract(minute FROM make_timestamp(\"EventTime\" * 1000000))";
-    let start = "date_trunc('minute', make_timestamp(\"EventTime\" * 1000000))";
-    let host = "regexp_replace(\"Referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')";
-    let source = "CASE WHEN \"SearchEngineID\" = 0 AND \"AdvEngineID\" = 0 THEN \"Referer\" ELSE '' END";
-    let one = |first: u32, last: u32| format!("WHERE \"CounterID\" = 62 AND \"EventDate\" >= {first} AND \"EventDate\" <= {last}");
-    for (name, sql) in [
-        ("q19", format!("SELECT \"UserID\", {minute}, \"SearchPhrase\", count(*) FROM {{}} GROUP BY \"UserID\", {minute}, \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10")),
-        ("q29", format!("SELECT {host}, avg(length(\"Referer\")), count(*), min(\"Referer\") FROM {{}} WHERE \"Referer\" <> '' GROUP BY {host} HAVING count(*) > 10000 ORDER BY avg(length(\"Referer\")) DESC LIMIT 25")),
-        ("q40", format!("SELECT \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", {source}, \"URL\", count(*) FROM {{}} {} AND \"IsRefresh\" = 0 GROUP BY \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", {source}, \"URL\" ORDER BY count(*) DESC LIMIT 10 OFFSET 1000", one(15887, 15917))),
-        ("q43", format!("SELECT {start}, count(*) FROM {{}} {} AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 GROUP BY {start} ORDER BY {start} LIMIT 10 OFFSET 1000", one(15900, 15901))),
-    ] {
-        add(&format!("clickbench {name}"), &sql, &hits);
     }
 }
 
@@ -510,6 +497,60 @@ fn expression_queries(queries: &mut Vec<Query>) {
     ] {
         add(&format!("clickbench, {name}"), &sql, Source::Files(data().join("hits/*.parquet")));
     }
+}
+
+/// All queries of ClickBench that work, with their numbers from there. Dates stay the numbers that are in the files.
+fn clickbench_queries(queries: &mut Vec<Query>) {
+    let widths: Vec<String> = (0..90).map(|i| format!("sum(\"ResolutionWidth\" + {i})")).collect();
+    let mut all = vec![
+        (1, "SELECT count(*) FROM {}"),
+        (2, "SELECT count(*) FROM {} WHERE \"AdvEngineID\" <> 0"),
+        (3, "SELECT sum(\"AdvEngineID\"), count(*), avg(\"ResolutionWidth\") FROM {}"),
+        (4, "SELECT avg(\"UserID\") FROM {}"),
+        (7, "SELECT min(\"EventDate\"), max(\"EventDate\") FROM {}"),
+        (8, "SELECT \"AdvEngineID\", count(*) FROM {} WHERE \"AdvEngineID\" <> 0 GROUP BY \"AdvEngineID\" ORDER BY count(*) DESC"),
+        (13, "SELECT \"SearchPhrase\", count(*) FROM {} WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
+        (15, "SELECT \"SearchEngineID\", \"SearchPhrase\", count(*) FROM {} WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchEngineID\", \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
+        (16, "SELECT \"UserID\", count(*) FROM {} GROUP BY \"UserID\" ORDER BY count(*) DESC LIMIT 10"),
+        (17, "SELECT \"UserID\", \"SearchPhrase\", count(*) FROM {} GROUP BY \"UserID\", \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
+        (18, "SELECT \"UserID\", \"SearchPhrase\", count(*) FROM {} GROUP BY \"UserID\", \"SearchPhrase\" LIMIT 10"),
+        (19, "SELECT \"UserID\", extract(minute FROM make_timestamp(\"EventTime\" * 1000000)), \"SearchPhrase\", count(*) FROM {} GROUP BY \"UserID\", extract(minute FROM make_timestamp(\"EventTime\" * 1000000)), \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
+        (20, "SELECT \"UserID\" FROM {} WHERE \"UserID\" = 435090932899640449"),
+        (21, "SELECT count(*) FROM {} WHERE \"URL\" LIKE '%google%'"),
+        (22, "SELECT \"SearchPhrase\", min(\"URL\"), count(*) FROM {} WHERE \"URL\" LIKE '%google%' AND \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY count(*) DESC LIMIT 10"),
+        (24, "SELECT * FROM {} WHERE \"URL\" LIKE '%google%' ORDER BY \"EventTime\" LIMIT 10"),
+        (25, "SELECT \"SearchPhrase\" FROM {} WHERE \"SearchPhrase\" <> '' ORDER BY \"EventTime\" LIMIT 10"),
+        (26, "SELECT \"SearchPhrase\" FROM {} WHERE \"SearchPhrase\" <> '' ORDER BY \"SearchPhrase\" LIMIT 10"),
+        (27, "SELECT \"SearchPhrase\" FROM {} WHERE \"SearchPhrase\" <> '' ORDER BY \"EventTime\", \"SearchPhrase\" LIMIT 10"),
+        (28, "SELECT \"CounterID\", avg(length(\"URL\")), count(*) FROM {} WHERE \"URL\" <> '' GROUP BY \"CounterID\" HAVING count(*) > 100000 ORDER BY avg(length(\"URL\")) DESC LIMIT 25"),
+        (29, "SELECT regexp_replace(\"Referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1'), avg(length(\"Referer\")), count(*), min(\"Referer\") FROM {} WHERE \"Referer\" <> '' GROUP BY regexp_replace(\"Referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') HAVING count(*) > 100000 ORDER BY avg(length(\"Referer\")) DESC LIMIT 25"),
+        (31, "SELECT \"SearchEngineID\", \"ClientIP\", count(*), sum(\"IsRefresh\"), avg(\"ResolutionWidth\") FROM {} WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchEngineID\", \"ClientIP\" ORDER BY count(*) DESC LIMIT 10"),
+        (32, "SELECT \"WatchID\", \"ClientIP\", count(*), sum(\"IsRefresh\"), avg(\"ResolutionWidth\") FROM {} WHERE \"SearchPhrase\" <> '' GROUP BY \"WatchID\", \"ClientIP\" ORDER BY count(*) DESC LIMIT 10"),
+        (33, "SELECT \"WatchID\", \"ClientIP\", count(*), sum(\"IsRefresh\"), avg(\"ResolutionWidth\") FROM {} GROUP BY \"WatchID\", \"ClientIP\" ORDER BY count(*) DESC LIMIT 10"),
+        (34, "SELECT \"URL\", count(*) FROM {} GROUP BY \"URL\" ORDER BY count(*) DESC LIMIT 10"),
+        (35, "SELECT 1, \"URL\", count(*) FROM {} GROUP BY 1, \"URL\" ORDER BY count(*) DESC LIMIT 10"),
+        (36, "SELECT \"ClientIP\", \"ClientIP\" - 1, \"ClientIP\" - 2, \"ClientIP\" - 3, count(*) FROM {} GROUP BY \"ClientIP\", \"ClientIP\" - 1, \"ClientIP\" - 2, \"ClientIP\" - 3 ORDER BY count(*) DESC LIMIT 10"),
+        (37, "SELECT \"URL\", count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15887 AND \"EventDate\" <= 15917 AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 AND \"URL\" <> '' GROUP BY \"URL\" ORDER BY count(*) DESC LIMIT 10"),
+        (38, "SELECT \"Title\", count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15887 AND \"EventDate\" <= 15917 AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 AND \"Title\" <> '' GROUP BY \"Title\" ORDER BY count(*) DESC LIMIT 10"),
+        (39, "SELECT \"URL\", count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15887 AND \"EventDate\" <= 15917 AND \"IsRefresh\" = 0 AND \"IsLink\" <> 0 AND \"IsDownload\" = 0 GROUP BY \"URL\" ORDER BY count(*) DESC LIMIT 10 OFFSET 1000"),
+        (40, "SELECT \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", CASE WHEN \"SearchEngineID\" = 0 AND \"AdvEngineID\" = 0 THEN \"Referer\" ELSE '' END, \"URL\", count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15887 AND \"EventDate\" <= 15917 AND \"IsRefresh\" = 0 GROUP BY \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", CASE WHEN \"SearchEngineID\" = 0 AND \"AdvEngineID\" = 0 THEN \"Referer\" ELSE '' END, \"URL\" ORDER BY count(*) DESC LIMIT 10 OFFSET 1000"),
+        (41, "SELECT \"URLHash\", \"EventDate\", count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15887 AND \"EventDate\" <= 15917 AND \"IsRefresh\" = 0 AND \"TraficSourceID\" IN (-1, 6) AND \"RefererHash\" = 3594120000172545465 GROUP BY \"URLHash\", \"EventDate\" ORDER BY count(*) DESC LIMIT 10 OFFSET 100"),
+        (42, "SELECT \"WindowClientWidth\", \"WindowClientHeight\", count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15887 AND \"EventDate\" <= 15917 AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 AND \"URLHash\" = 2868770270353813622 GROUP BY \"WindowClientWidth\", \"WindowClientHeight\" ORDER BY count(*) DESC LIMIT 10 OFFSET 10000"),
+        (43, "SELECT date_trunc('minute', make_timestamp(\"EventTime\" * 1000000)), count(*) FROM {} WHERE \"CounterID\" = 62 AND \"EventDate\" >= 15900 AND \"EventDate\" <= 15901 AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 GROUP BY date_trunc('minute', make_timestamp(\"EventTime\" * 1000000)) ORDER BY date_trunc('minute', make_timestamp(\"EventTime\" * 1000000)) LIMIT 10 OFFSET 1000"),
+    ];
+    let widths = format!("SELECT {} FROM {{}}", widths.join(", "));
+    all.push((30, &widths));
+    all.sort_by_key(|(number, _)| *number);
+    let hits = Source::Files(data().join("hits/*.parquet"));
+    queries.extend(all.into_iter().map(|(number, sql)| Query { name: format!("clickbench, q{number:02}"), sql: sql.into(), source: hits.clone() }));
+    let discounted = "l_extendedprice * (1 - l_discount)";
+    let sums = format!("sum(l_quantity), sum(l_extendedprice), sum({discounted}), sum({discounted} * (1 + l_tax)), avg(l_quantity), avg(l_extendedprice), avg(l_discount), count(*)");
+    let q1 = format!(
+        "SELECT l_returnflag, l_linestatus, {sums} FROM {{}} WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY \
+         GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus"
+    );
+    let file = |writer: &str| Source::Files(data().join(format!("tpch/lineitem_{writer}.parquet")));
+    queries.extend(["duckdb", "pyarrow"].map(|writer| Query { name: format!("tpch q1, {writer}"), sql: q1.clone(), source: file(writer) }));
 }
 
 /// `HAVING` only leaves a few groups, so that this doesn't measure how fast they are printed.

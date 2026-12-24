@@ -2,7 +2,7 @@
 
 For [step 5](../current_status.md#5-json-and-csv). Kuba asked for this plan on 2026-12-24.
 
-**Status:** Kuba agreed to it on 2026-12-24, and [the base](#the-base) was built on the same day. The agents for JSON and for CSV come next, after [measuring](../current_status.md#2-strings-and-floats). The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
+**Status:** Kuba agreed to it on 2026-12-24, and [the base](#the-base) was built on the same day. The agents for JSON and for CSV come next. The facts behind it are in the [file formats note](20261223-file-formats.md#json-and-csv).
 
 ## What matters most
 
@@ -61,7 +61,7 @@ So a field that's only needed in the result is only converted for the rows that 
 
 ## The base
 
-**Built** on 2026-12-24. Both formats work with everything that the engine can do, locally and on S3. Measured by the agent that built it, on a Graviton5 with 4 cores, while others were working. Best times in ms, for the same two files as above:
+**Built** on 2026-12-24. Both formats work with everything that the engine can do, locally and on S3. Measured by the agent that built it, on a Graviton5 with 4 cores, while others were working. The [careful ones](20261224-strings-to-csv-results.md#json-and-csv) are similar. Best times in ms, for the same two files as above:
 
 | | Ours | DuckDB | DataFusion | OctoSQL |
 |---|---|---|---|---|

@@ -2,7 +2,7 @@
 
 The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it is. It builds on the [design for strings](20261223-operators-architecture.md#strings), which Kuba agreed to on 2026-12-23.
 
-**Status on 2026-12-24:** everything is built and merged. What's left is what comes [afterwards](#afterwards), mostly careful measurements.
+**Status on 2026-12-24:** everything is built and merged. The [results](20261224-strings-to-csv-results.md) have careful measurements of everything, but not from the M4 yet.
 
 **Everything here is a plan.** Kuba gave the go-ahead for the base and the parallel tracks on 2026-12-24, before the details were written down. So the details are from Claude, and Kuba hasn't commented on them yet.
 
@@ -154,7 +154,7 @@ Other queries, best of 5, with 10M rows from ClickBench or 6M from TPC-H:
 | The 10 URLs with the most rows | 241 | 307 | 121 |
 | TPC-H's Q1 | 45 | 74 | 21.2 |
 
-- **One query may be slower than in DataFusion:** the best groups by a string took 110 ms, and 69 there. That was a single noisy run, and nobody looked into it yet.
+- **The best groups by a string** looked slower than in DataFusion in one noisy run. They [aren't](20261224-strings-to-csv-results.md#strings).
 - **Queries without strings didn't get slower,** by 0.6% on average over 32 of them, which is less than the noise.
 - **Sharing the copies of equal strings** wasn't faster, and took 23% more CPU time for ClickBench's `Title`. But it halved the memory there, from 458 to 230 MB for 1M rows, so it's an option if memory matters.
 - **ClickBench: 31 of the 43 queries run now.** 8 need `COUNT(DISTINCT)`, and 4 the [functions](20261224-functions-plan.md) that are being built.

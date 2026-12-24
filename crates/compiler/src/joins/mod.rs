@@ -8,12 +8,14 @@
 //!                          └────── what's known once it's finished ───────┘
 //! ```
 //!
-//! - `split.rs` finds out which conditions are about a single table, and what has to be the same in several of them.
+//! - `split.rs` finds out which conditions are about a single table, and what has to be the same in several of them. `either.rs` helps
+//!   with those that have an `OR`.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. Anything else can decide that as well,
 //!   because every list of stages that [`Joins::is_valid`] accepts gives the same rows.
 //! - `build/joins.rs` makes the pipelines. After the last stage, it's an ordinary query over a single table that has the columns
 //!   of all others as well. So nothing that comes later knows about joins.
 
+mod either;
 mod rule;
 mod split;
 

@@ -514,6 +514,23 @@ fn null_nan_and_zero_as_keys() {
     assert_eq!(run(&tables, "SELECT a.n, c.n FROM a, b, c WHERE a.k = b.k AND b.k = c.k").unwrap(), pairs(&[[1, 0], [2, 1], [3, 1]]));
 }
 
+/// The same table 25 times, where each one has the next number, and all of them together.
+#[test]
+fn many_tables() {
+    const TABLES: usize = 25;
+    let column = |more: i64| MemoryColumn::int64(&(0..100).map(|i| i + more).collect::<Vec<_>>());
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("i".into(), column(0)), ("next".into(), column(1))]));
+    let tables: Vec<String> = (0..TABLES).map(|i| format!("t t{i}")).collect();
+    let run = |condition: &dyn Fn(usize) -> String| {
+        let conditions: Vec<String> = (1..TABLES).map(condition).collect();
+        let sql = format!("SELECT count(*), min(t0.i), max(t{}.i) FROM {} WHERE {}", TABLES - 1, tables.join(", "), conditions.join(" AND "));
+        rows(&engine.query(&sql).unwrap())
+    };
+    assert_eq!(run(&|i| format!("t{}.next = t{i}.i", i - 1)), [[Some(101 - TABLES as i128), Some(0), Some(99)]]);
+    assert_eq!(run(&|i| format!("t0.next = t{i}.i")), [[Some(99), Some(0), Some(99)]]);
+}
+
 #[test]
 fn unsupported_joins() {
     let tables = || [

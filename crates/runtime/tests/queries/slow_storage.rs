@@ -594,3 +594,29 @@ fn joins_can_be_cancelled_and_fail() {
         assert_eq!(engine.query(SQL).unwrap_err().to_string(), "slow: connection lost");
     }
 }
+
+/// If the rows are sorted by a column of the last table, it starts with the best row groups there as well.
+#[test]
+fn joins_read_the_best_row_groups_first() {
+    let (mut engine, _) = setup_joins(Duration::ZERO, Fails::Never);
+    let rows = "SELECT (20479 - range)::INTEGER down, (range % 4096)::INTEGER a, range::BIGINT up FROM range(20480)";
+    let sorted = add_file(&mut engine, "sorted", rows, Duration::from_millis(5), Fails::Never);
+    // How many columns the query needs of the sorted table, the number of rows, the first number in them, and how many of the 10 row
+    // groups are read at most.
+    for (sql, columns, count, first, most) in [
+        ("SELECT up, n FROM sorted JOIN small USING (a) ORDER BY up LIMIT 10", 2, 10, 0, 6),
+        ("SELECT up, n FROM sorted JOIN small USING (a) ORDER BY up DESC LIMIT 10", 2, 10, 20479, 6),
+        ("SELECT up, n FROM sorted JOIN small USING (a) WHERE n = 5 ORDER BY up LIMIT 10 OFFSET 1", 2, 10, 15, 6),
+        ("SELECT down, up FROM small JOIN sorted USING (a) ORDER BY down, up LIMIT 5", 3, 5, 0, 6),
+        // The key is in the other table.
+        ("SELECT n, up FROM sorted JOIN small USING (a) ORDER BY n DESC, up LIMIT 5", 2, 5, 9, 10),
+        ("SELECT small.a, n FROM small JOIN sorted USING (a) ORDER BY small.a LIMIT 7", 1, 7, 0, 10),
+    ] {
+        let before = sorted.0.started.load(SeqCst);
+        let result = cells(&engine.query(sql).unwrap());
+        wait_until("dropping the reads", || sorted.0.reads.load(SeqCst) == 0);
+        let read = (sorted.0.started.load(SeqCst) - before).div_ceil(columns);
+        assert_eq!((result.len(), result[0][0].as_ref().unwrap().number()), (count, first), "{sql}");
+        assert!(read <= most, "{read} row groups instead of {most}: {sql}");
+    }
+}

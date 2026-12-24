@@ -1,6 +1,6 @@
 //! Splits the conditions of a query with joins.
 
-use super::{JoinKey, JoinTable, Joins};
+use super::{JoinKey, JoinTable, Joins, either::without_common};
 use crate::{Column, Comparison, Error, Expr, ExprKind, Pipelines, Plan, Result, Schema};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,21 +92,6 @@ fn take_filter(plan: &mut Plan) -> Option<Expr> {
         Plan::Scan { .. } | Plan::Join { .. } => None,
         Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => take_filter(input),
     }
-}
-
-/// Takes what all sides of an `OR` have in common out of it. Without that, `a.x = b.x AND a.y > 5 OR a.x = b.x AND b.y > 7` would only
-/// be known after the join.
-fn without_common(condition: &Expr) -> Vec<Expr> {
-    let sides: Vec<Vec<&Expr>> = condition.disjuncts().into_iter().map(|side| side.conjuncts()).collect();
-    let is_common = |expr: &&&Expr| !expr.is_fallible() && sides[1..].iter().all(|side| side.contains(*expr));
-    let common: Vec<&Expr> = sides[0].iter().filter(is_common).copied().collect();
-    if sides.len() == 1 || common.is_empty() {
-        return vec![condition.clone()];
-    }
-    // If nothing is left of one of them, it's true wherever the others are.
-    let rest = |side: &Vec<&Expr>| side.iter().filter(|expr| !common.contains(expr)).map(|expr| (*expr).clone()).reduce(Expr::and);
-    let rest = sides.iter().map(rest).collect::<Option<Vec<Expr>>>().and_then(|sides| sides.into_iter().reduce(Expr::or));
-    common.into_iter().cloned().chain(rest).collect()
 }
 
 /// What was found so far.

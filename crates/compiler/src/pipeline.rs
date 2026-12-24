@@ -30,6 +30,8 @@
 //! ```
 //!
 //! This is better if few rows are needed, because the other columns only have to be read for these.
+//!
+//! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, TextCondition, TextFunction, Type, conversion_can_fail};
 use std::{collections::BTreeSet, fmt};

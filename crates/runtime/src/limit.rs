@@ -3,7 +3,7 @@
 use crate::{Error, Result};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// How much memory a query takes for its groups, for rows that are sorted, and for its result, over all
+/// How much memory a query takes for its groups, for rows that are sorted, for tables that are joined, and for its result, over all
 /// threads.
 pub struct QueryMemory {
     used: AtomicUsize,

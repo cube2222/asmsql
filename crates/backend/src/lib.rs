@@ -9,6 +9,7 @@
 
 mod allocate;
 mod encode;
+pub mod floats;
 mod func;
 mod inst;
 mod interpret;

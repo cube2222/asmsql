@@ -7,6 +7,7 @@
 
 use crate::{
     encode::Layout,
+    floats,
     func::{Argument, Builder, Val},
     interpret::Cpu,
     operand::*,
@@ -28,7 +29,7 @@ impl<R: Register> Inst<R> {
     /// Vector registers that the instruction changes apart from its outputs. The allocator doesn't use
     /// them in functions with such an instruction.
     pub fn scratch(self) -> std::ops::Range<u8> {
-        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } = self { SCRATCH } else { 0..0 }
+        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } = self { SCRATCH } else { 0..0 }
     }
 
     /// Whether it can set the CPU's flag for numbers that were cut off. It's there even if nothing
@@ -269,6 +270,16 @@ pub fn aes_round(a: [u8; 16], m: [u8; 16]) -> [u8; 16] {
     })
 }
 
+/// Calculates with the lanes of two vectors with 64-bit floats.
+fn floats64(n: [u64; 2], m: [u64; 2], calculate: impl Fn(f64, f64) -> f64) -> [u64; 2] {
+    from_fn(|i| floats::or_nan64(calculate(float(n[i]), float(m[i])), &[n[i], m[i]]))
+}
+
+/// The same for 32 bits.
+fn floats32(n: [u32; 4], m: [u32; 4], calculate: impl Fn(f32, f32) -> f32) -> [u32; 4] {
+    from_fn(|i| floats::or_nan32(calculate(f32::from_bits(n[i]), f32::from_bits(m[i])), &[n[i], m[i]]))
+}
+
 instructions! { cpu;
     // ---- General purpose registers ----
 
@@ -288,6 +299,12 @@ instructions! { cpu;
     /// The high 64 bits of the signed product.
     smulh_x(n: X, m: X) -> (d: X)
         "smulh x{d}, x{n}, x{m}" [0x9b407c00 | m << 16 | n << 5 | d] { ((n as i64 as i128 * m as i64 as i128) >> 64) as u64 }
+    /// Without the digits after the point. 0 if `m` is 0, and it wraps around for the smallest number divided by -1.
+    sdiv_x(n: X, m: X) -> (d: X)
+        "sdiv x{d}, x{n}, x{m}" [0x9ac00c00 | m << 16 | n << 5 | d] { if m == 0 { 0 } else { (n as i64).wrapping_div(m as i64) as u64 } }
+    /// `a - n * m`
+    msub_x(n: X, m: X, a: X) -> (d: X)
+        "msub x{d}, x{n}, x{m}, x{a}" [0x9b008000 | m << 16 | a << 10 | n << 5 | d] { a.wrapping_sub(n.wrapping_mul(m)) }
     and_x(n: X, m: X) -> (d: X) "and x{d}, x{n}, x{m}" [0x8a000000 | m << 16 | n << 5 | d] { n & m }
     and_x_imm(n: X, mask: Mask) -> (d: X) "and x{d}, x{n}, #{mask}" [0x92400000 | mask | n << 5 | d] { n & mask }
     /// `n & (m >> by)`
@@ -505,6 +522,8 @@ instructions! { cpu;
     umov_x_high(n: D2) -> (d: X) "mov x{d}, v{n}.d[1]" [0x4e183c00 | n << 5 | d] { n[1] }
     /// The low 64 bits.
     fmov_x_d(n: D) -> (d: X) "fmov x{d}, d{n}" [0x9e660000 | n << 5 | d] { n }
+    /// The first lane, with its sign extended.
+    smov_x_s(n: S4) -> (d: X) "smov x{d}, v{n}.s[0]" [0x4e042c00 | n << 5 | d] { n[0] as i32 as u64 }
     /// Clears the high 64 bits.
     fmov_d_x(n: X) -> (d: D) "fmov d{d}, x{n}" [0x9e670000 | n << 5 | d] { n }
     dup_16b(n: X) -> (d: B16) "dup v{d}.16b, w{n}" [0x4e010c00 | n << 5 | d] { [n as u8; 16] }
@@ -638,9 +657,91 @@ instructions! { cpu;
     scvtf_d(n: X) -> (d: D) "scvtf d{d}, x{n}" [0x9e620000 | n << 5 | d] { (n as i64 as f64).to_bits() }
     /// From an unsigned number of which the low 32 bits come after the point.
     ucvtf_d_fixed(n: X) -> (d: D) "ucvtf d{d}, x{n}, #32" [0x9e438000 | n << 5 | d] { (n as f64 / (1u64 << 32) as f64).to_bits() }
-    fadd_d(n: D, m: D) -> (d: D) "fadd d{d}, d{n}, d{m}" [0x1e602800 | m << 16 | n << 5 | d] { (float(n) + float(m)).to_bits() }
-    fmul_d(n: D, m: D) -> (d: D) "fmul d{d}, d{n}, d{m}" [0x1e600800 | m << 16 | n << 5 | d] { (float(n) * float(m)).to_bits() }
-    fdiv_d(n: D, m: D) -> (d: D) "fdiv d{d}, d{n}, d{m}" [0x1e601800 | m << 16 | n << 5 | d] { (float(n) / float(m)).to_bits() }
+    fadd_d(n: D, m: D) -> (d: D)
+        "fadd d{d}, d{n}, d{m}" [0x1e602800 | m << 16 | n << 5 | d] { floats::or_nan64(float(n) + float(m), &[n, m]) }
+    fmul_d(n: D, m: D) -> (d: D)
+        "fmul d{d}, d{n}, d{m}" [0x1e600800 | m << 16 | n << 5 | d] { floats::or_nan64(float(n) * float(m), &[n, m]) }
+    fdiv_d(n: D, m: D) -> (d: D)
+        "fdiv d{d}, d{n}, d{m}" [0x1e601800 | m << 16 | n << 5 | d] { floats::or_nan64(float(n) / float(m), &[n, m]) }
+    ldr_d(p: P, off: Offset8) -> (t: D) "ldr d{t}, [x{p}, #{off}]" [0xfd400000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
+    str_d(t: D, p: P, off: Offset8) -> () "str d{t}, [x{p}, #{off}]" [0xfd000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
+
+    // ---- Vectors of floats ----
+
+    fadd_4s(n: S4, m: S4) -> (d: S4)
+        "fadd v{d}.4s, v{n}.4s, v{m}.4s" [0x4e20d400 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n + m) }
+    fadd_2d(n: D2, m: D2) -> (d: D2)
+        "fadd v{d}.2d, v{n}.2d, v{m}.2d" [0x4e60d400 | m << 16 | n << 5 | d] { floats64(n, m, |n, m| n + m) }
+    fsub_4s(n: S4, m: S4) -> (d: S4)
+        "fsub v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea0d400 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n - m) }
+    fsub_2d(n: D2, m: D2) -> (d: D2)
+        "fsub v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee0d400 | m << 16 | n << 5 | d] { floats64(n, m, |n, m| n - m) }
+    fmul_4s(n: S4, m: S4) -> (d: S4)
+        "fmul v{d}.4s, v{n}.4s, v{m}.4s" [0x6e20dc00 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n * m) }
+    fmul_2d(n: D2, m: D2) -> (d: D2)
+        "fmul v{d}.2d, v{n}.2d, v{m}.2d" [0x6e60dc00 | m << 16 | n << 5 | d] { floats64(n, m, |n, m| n * m) }
+    fdiv_4s(n: S4, m: S4) -> (d: S4)
+        "fdiv v{d}.4s, v{n}.4s, v{m}.4s" [0x6e20fc00 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n / m) }
+    fdiv_2d(n: D2, m: D2) -> (d: D2)
+        "fdiv v{d}.2d, v{n}.2d, v{m}.2d" [0x6e60fc00 | m << 16 | n << 5 | d] { floats64(n, m, |n, m| n / m) }
+    /// `n * m`, but with the sign changed, and without rounding before it's added to `a`.
+    fmls_2d(a: D2, n: D2, m: D2) -> (d: D2 = a)
+        "fmls v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee0cc00 | m << 16 | n << 5 | d]
+        { from_fn(|i| floats::multiply_subtract(a[i], n[i], m[i])) }
+    /// The sum of both lanes.
+    faddp_d(n: D2) -> (d: D) "faddp d{d}, v{n}.2d" [0x7e70d800 | n << 5 | d] { floats::or_nan64(float(n[0]) + float(n[1]), &n) }
+    /// The remainder of `n / m` with the sign of `n`, like `%` in Rust. It's exact, but NaN if `n / m` is too large for a
+    /// float.
+    ///
+    /// This is a loop, but a single round is enough unless the quotient has more bits than a float. In that case, `n - q * m`
+    /// is only smaller than `n`, and not yet smaller than `m`. As `n / m` can be rounded up, the rest can end up below 0.
+    remainder_2d(n: D2, m: D2) -> (d: D2)
+        "movi v29.2d, #0\nfsub v29.2d, v{m}.2d, v29.2d\nfabs v28.2d, v{n}.2d\nfdiv v30.2d, v28.2d, v29.2d\nfrintz v30.2d, v30.2d\nmov v31.16b, v28.16b\nfmls v31.2d, v30.2d, v29.2d\nfacgt v30.2d, v29.2d, v28.2d\nbif v28.16b, v31.16b, v30.16b\nfacge v30.2d, v28.2d, v29.2d\naddp d30, v30.2d\nfcmp d30, #0.0\nb.ne #-36\nfcmlt v30.2d, v28.2d, #0.0\nfabs v29.2d, v29.2d\nand v30.16b, v30.16b, v29.16b\nfadd v28.2d, v28.2d, v30.2d\nmovi v31.2d, #0\nfneg v31.2d, v31.2d\nbsl v31.16b, v{n}.16b, v28.16b\nmov v{d}.16b, v31.16b"
+        // Subtracting 0 only changes which NaN is the result, so that it doesn't depend on the other lane.
+        [0x6f00e41d, 0x4efdd41d | m << 5, 0x4ee0f81c | n << 5,
+         0x6e7dff9e, 0x4ee19bde, 0x4ebc1f9f, 0x4efdcfdf, 0x6efcefbe, 0x6efe1ffc, 0x6e7def9e, 0x5ef1bbde, 0x1e6023c8, 0x54000001 | near(9u32.wrapping_neg()),
+         0x4ee0eb9e, 0x4ee0fbbd, 0x4e3d1fde, 0x4e7ed79c, 0x6f00e41f, 0x6ee0fbff, 0x6e7c1c1f | n << 5, 0x4ebf1fe0 | d]
+        { from_fn(|i| if (float(n[i]) / float(m[i])).is_infinite() { floats::NAN | n[i] & 1 << 63 } else { floats::remainder(n[i], m[i]) }) }
+    /// The closest integer. If two are equally close, the even one.
+    frintn_2d(n: D2) -> (d: D2)
+        "frintn v{d}.2d, v{n}.2d" [0x4e618800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).round_ties_even(), &[n])) }
+    /// If two are equally close, the one that's further away from 0.
+    frinta_2d(n: D2) -> (d: D2) "frinta v{d}.2d, v{n}.2d" [0x6e618800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).round(), &[n])) }
+    /// Without the digits after the point.
+    frintz_2d(n: D2) -> (d: D2) "frintz v{d}.2d, v{n}.2d" [0x4ee19800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).trunc(), &[n])) }
+    /// From signed integers.
+    scvtf_4s(n: S4) -> (d: S4) "scvtf v{d}.4s, v{n}.4s" [0x4e21d800 | n << 5 | d] { n.map(|n| (n as i32 as f32).to_bits()) }
+    scvtf_2d(n: D2) -> (d: D2) "scvtf v{d}.2d, v{n}.2d" [0x4e61d800 | n << 5 | d] { n.map(|n| (n as i64 as f64).to_bits()) }
+    /// To signed integers, without the digits after the point. What's too large becomes the closest number that fits, and NaN
+    /// becomes 0.
+    fcvtzs_2d(n: D2) -> (d: D2) "fcvtzs v{d}.2d, v{n}.2d" [0x4ee1b800 | n << 5 | d] { n.map(|n| float(n) as i64 as u64) }
+    /// The low two lanes with 64 bits.
+    fcvtl_2d(n: S4) -> (d: D2) "fcvtl v{d}.2d, v{n}.2s" [0x0e617800 | n << 5 | d] { from_fn(|i| floats::widened(n[i])) }
+    fcvtl2_2d(n: S4) -> (d: D2) "fcvtl2 v{d}.2d, v{n}.4s" [0x4e617800 | n << 5 | d] { from_fn(|i| floats::widened(n[i + 2])) }
+    /// Both lanes with 32 bits, in the low half of the result.
+    fcvtn_2s(n: D2) -> (d: S4) "fcvtn v{d}.2s, v{n}.2d" [0x0e616800 | n << 5 | d] { [floats::narrowed(n[0]), floats::narrowed(n[1]), 0, 0] }
+    /// The same, but for the high half of `a`.
+    fcvtn2_4s(a: S4, n: D2) -> (d: S4 = a)
+        "fcvtn2 v{d}.4s, v{n}.2d" [0x4e616800 | n << 5 | d] { [a[0], a[1], floats::narrowed(n[0]), floats::narrowed(n[1])] }
+
+    /// Comparisons never hold for NaN. All bits of a lane are set where they do.
+    fcmeq_4s(n: S4, m: S4) -> (d: S4)
+        "fcmeq v{d}.4s, v{n}.4s, v{m}.4s" [0x4e20e400 | m << 16 | n << 5 | d] { from_fn(|i| mask32(f32::from_bits(n[i]) == f32::from_bits(m[i]))) }
+    fcmeq_2d(n: D2, m: D2) -> (d: D2)
+        "fcmeq v{d}.2d, v{n}.2d, v{m}.2d" [0x4e60e400 | m << 16 | n << 5 | d] { from_fn(|i| mask64(float(n[i]) == float(m[i]))) }
+    fcmge_4s(n: S4, m: S4) -> (d: S4)
+        "fcmge v{d}.4s, v{n}.4s, v{m}.4s" [0x6e20e400 | m << 16 | n << 5 | d] { from_fn(|i| mask32(f32::from_bits(n[i]) >= f32::from_bits(m[i]))) }
+    fcmge_2d(n: D2, m: D2) -> (d: D2)
+        "fcmge v{d}.2d, v{n}.2d, v{m}.2d" [0x6e60e400 | m << 16 | n << 5 | d] { from_fn(|i| mask64(float(n[i]) >= float(m[i]))) }
+    fcmgt_4s(n: S4, m: S4) -> (d: S4)
+        "fcmgt v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea0e400 | m << 16 | n << 5 | d] { from_fn(|i| mask32(f32::from_bits(n[i]) > f32::from_bits(m[i]))) }
+    fcmgt_2d(n: D2, m: D2) -> (d: D2)
+        "fcmgt v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee0e400 | m << 16 | n << 5 | d] { from_fn(|i| mask64(float(n[i]) > float(m[i]))) }
+    /// Without their signs.
+    facge_2d(n: D2, m: D2) -> (d: D2)
+        "facge v{d}.2d, v{n}.2d, v{m}.2d" [0x6e60ec00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(float(n[i]).abs() >= float(m[i]).abs())) }
+    facgt_2d(n: D2, m: D2) -> (d: D2)
+        "facgt v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee0ec00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(float(n[i]).abs() > float(m[i]).abs())) }
 
     // ---- Vector comparisons. All bits of a lane are set where they hold ----
 
@@ -707,6 +808,12 @@ instructions! { cpu;
     uzp1_2d(n: D2, m: D2) -> (d: D2) "uzp1 v{d}.2d, v{n}.2d, v{m}.2d" [0x4ec01800 | m << 16 | n << 5 | d] { [n[0], m[0]] }
     /// The high lanes of both.
     uzp2_2d(n: D2, m: D2) -> (d: D2) "uzp2 v{d}.2d, v{n}.2d, v{m}.2d" [0x4ec05800 | m << 16 | n << 5 | d] { [n[1], m[1]] }
+    /// The low lanes of both, taking turns.
+    zip1_16b(n: B16, m: B16) -> (d: B16)
+        "zip1 v{d}.16b, v{n}.16b, v{m}.16b" [0x4e003800 | m << 16 | n << 5 | d] { from_fn(|i| if i % 2 == 0 { n[i / 2] } else { m[i / 2] }) }
+    /// The high lanes of both, taking turns.
+    zip2_16b(n: B16, m: B16) -> (d: B16)
+        "zip2 v{d}.16b, v{n}.16b, v{m}.16b" [0x4e007800 | m << 16 | n << 5 | d] { from_fn(|i| if i % 2 == 0 { n[8 + i / 2] } else { m[8 + i / 2] }) }
     /// The even lanes of both, taking turns.
     trn1_4s(n: S4, m: S4) -> (d: S4) "trn1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e802800 | m << 16 | n << 5 | d] { [n[0], m[0], n[2], m[2]] }
     /// The low two lanes, with their sign extended.

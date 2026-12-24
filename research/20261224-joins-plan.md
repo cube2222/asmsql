@@ -2,7 +2,7 @@
 
 For [step 3](../current_status.md#3-joins). Kuba asked for this plan on 2026-12-24, and pointed out that the order of joins and the strategy can change performance a lot. So these two get most of the space.
 
-**Status:** Kuba agreed to it on the same day, including all of the [choices](#choices). His questions led to the parts on [why others don't do this](#why-others-dont-do-this), [what papers support](#what-papers-support-and-whats-our-own), the [order of lookups](#the-order-of-lookups), and a [test on real data](#tried-on-real-data). Nothing is built yet.
+**Status:** Kuba agreed to it on the same day, including all of the [choices](#choices). His questions led to the parts on [why others don't do this](#why-others-dont-do-this), [what papers support](#what-papers-support-and-whats-our-own), the [order of lookups](#the-order-of-lookups), and a [test on real data](#tried-on-real-data). One agent builds the [base](#who-builds-what) since the same evening.
 
 **All measurements here are rough.** They're from a Graviton5 with 4 cores, while two agents were working on it. The code is in `local/experiments/joins`, which isn't checked in.
 

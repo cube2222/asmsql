@@ -211,6 +211,7 @@ impl<'a, 'b> Batch<'a, 'b> {
         if self.buffers.fields[number].converted.is_none() {
             let only = rows.filter(|_| are_last || field.outputs.len() == 1);
             if !field.is_first {
+                self.left = self.left.max(rows.map_or(self.rows, |rows| rows.len()));
                 self.find_others(only)?;
             }
             self.convert(number, only)?;
@@ -233,7 +234,6 @@ impl<'a, 'b> Batch<'a, 'b> {
 
     /// Finds the fields that no filter needs, if they weren't found in these rows yet.
     fn find_others(&mut self, rows: Option<&[u32]>) -> Result<()> {
-        self.left = self.left.max(rows.map_or(self.rows, |rows| rows.len()));
         let Some([_, others]) = &self.scan.plan.separate else { return Ok(()) };
         let every: Vec<u32>;
         let rows = match (self.others, rows) {

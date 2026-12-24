@@ -3,9 +3,23 @@
 //! Where we don't do the same as DuckDB, its version of the query says so explicitly.
 
 use crate::{common::*, memory::table};
-use compiler::Error::{OutOfRange, SumOverflow};
+use compiler::Error::{DivisionByZero, OutOfRange, SumOverflow};
 use runtime::{Error::Compiler, MemoryColumn, MemoryTable, Type, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+const UNUSUAL: [f64; 16] = [
+    0.0, -0.0, 0.1, 0.5, 1.5, 2.5, -2.5, 7.0, 1e30, -1e-30, 3e38, 2147483647.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN,
+];
+
+/// The float that a random number stands for.
+fn float(name: &str, number: i64, ty: Type) -> i64 {
+    let float = match &name[1..] {
+        "_few" => number as f64 / 4.0,
+        "_any" => number as f64 / 2f64.powi(30 + (number % 50) as i32) * if number % 3 == 0 { -1.0 } else { 1.0 },
+        _ => UNUSUAL[number as usize],
+    };
+    if ty == Type::Float32 { (float as f32).to_bits() as i32 as i64 } else { float.to_bits() as i64 }
+}
 
 /// Columns with numbers that are small, or large enough for calculations to fail now and then, and some
 /// that are as large as possible.
@@ -27,6 +41,15 @@ fn columns(rows: usize, random: &mut Random) -> Vec<TestColumn> {
         ("dec18", DECIMAL(18, 4), (-999_999_999_999_999_999, 999_999_999_999_999_999)),
         ("day", Type::Date, (8000, 11_000)),
         ("flag", Type::Boolean, (0, 1)),
+        // Numbers with few digits, whose sums are the same in any order.
+        ("d_few", Type::Float64, (-4_000_000, 4_000_000)),
+        ("f_few", Type::Float32, (-10_000, 10_000)),
+        // Any digits, and different sizes.
+        ("d_any", Type::Float64, (1, i64::MAX)),
+        ("f_any", Type::Float32, (1, i64::MAX)),
+        // Many of these have rules of their own.
+        ("d_odd", Type::Float64, (0, UNUSUAL.len() as i64 - 1)),
+        ("f_odd", Type::Float32, (0, UNUSUAL.len() as i64 - 1)),
     ];
     let mut columns = vec![];
     for (name, ty, (min, max)) in kinds {
@@ -40,7 +63,8 @@ fn columns(rows: usize, random: &mut Random) -> Vec<TestColumn> {
                     _ => any as i64,
                 }
             };
-            let values: Vec<i64> = (0..rows).map(&mut value).collect();
+            let values = (0..rows).map(&mut value);
+            let values: Vec<i64> = values.map(|value| if ty.is_float() { float(name, value, ty) } else { value }).collect();
             let values = values.into_iter().map(|value| (random.below(100) >= nulls).then_some(value)).collect();
             columns.push(TestColumn::new(format!("{name}{}", if nulls > 0 { "_n" } else { "" }), ty, values, nulls > 0));
         }
@@ -73,12 +97,14 @@ struct Sql {
     both: Option<Box<[Sql; 2]>>,
     /// For sums, if constants are added at the end: the rest with 128 bits. Then they can't fail.
     exact: Option<String>,
+    /// Whether the last digits of a float can be different in DuckDB. Then nothing else is calculated with it.
+    rounded: bool,
 }
 
 impl Sql {
     fn new(text: impl Into<String>, ty: Type) -> Sql {
         let text = text.into();
-        Sql { ours: text.clone(), duckdb: text, ty, can_fail: false, huge: false, is_constant: false, columns: Some(vec![]), fallible_parts: vec![], is_moved: false, guarded: None, both: None, exact: None }
+        Sql { ours: text.clone(), duckdb: text, ty, can_fail: false, huge: false, is_constant: false, columns: Some(vec![]), fallible_parts: vec![], is_moved: false, guarded: None, both: None, exact: None, rounded: false }
     }
 
     fn column(name: &str, ty: Type) -> Sql {
@@ -96,6 +122,7 @@ impl Sql {
             can_fail: parts.iter().any(|part| part.can_fail),
             is_constant: parts.iter().all(|part| part.is_constant),
             huge: parts.iter().any(|part| part.huge),
+            rounded: parts.iter().any(|part| part.rounded),
             columns: parts.iter().map(|part| part.columns.clone()).collect::<Option<Vec<_>>>().map(|columns| columns.concat()),
             fallible_parts: parts.iter().flat_map(|part| part.fallible()).collect(),
             ..Sql { ours: fill(|part| &part.ours), duckdb: fill(|part| &part.duckdb), ..Sql::new("", ty) }
@@ -111,6 +138,14 @@ impl Sql {
         let [min, max] = [i64::MIN, i64::MAX].map(|limit| with_point(format!("{:0>20}", limit.unsigned_abs())));
         let duckdb = format!("(CASE WHEN {0} NOT BETWEEN -{min} AND {max} THEN error('more than 64 bits') ELSE {0} END)", self.duckdb);
         Sql { duckdb, can_fail: true, ..self }
+    }
+
+    /// DuckDB prints the first kind of zero that was in a group, and we always the one without a sign.
+    fn without_sign_of_zero(self) -> Sql {
+        if !self.ty.is_float() {
+            return self;
+        }
+        Sql { duckdb: format!("(CASE WHEN {0} = 0 THEN 0::{1} ELSE {0} END)", self.duckdb, self.ty), ..self }
     }
 
     /// Two conditions, of which the second one only matters where the first one is this.
@@ -188,6 +223,14 @@ struct Expressions<'a> {
     earlier: Vec<Sql>,
 }
 
+fn is_number(ty: Type) -> bool {
+    matches!(ty, Type::Int32 | Type::Int64 | Type::Decimal { .. })
+}
+
+fn left_as_float(value: Sql) -> Sql {
+    Sql::of("CAST({} AS DOUBLE)", &[&value], Type::Float64)
+}
+
 impl Expressions<'_> {
     fn chance(&mut self, percent: usize) -> bool {
         self.random.below(100) < percent
@@ -223,12 +266,11 @@ impl Expressions<'_> {
     }
 
     fn new_number(&mut self, depth: usize) -> Sql {
-        let is_number = |ty| matches!(ty, Type::Int32 | Type::Int64 | Type::Decimal { .. });
         if depth == 0 || self.chance(30) {
             let column = if self.chance(80) { self.column(is_number) } else { None };
             return column.unwrap_or_else(|| self.number_constant());
         }
-        match self.random.below(12) {
+        match self.random.below(14) {
             0 => {
                 let value = self.number(depth - 1);
                 let (ty, scale) = (value.ty, value.scale());
@@ -248,6 +290,17 @@ impl Expressions<'_> {
                 let duckdb = format!("({} - DATE '1970-01-01')::INTEGER", day.duckdb);
                 Sql { duckdb, ..Sql::of("CAST({} AS INTEGER)", &[&day], Type::Int32) }
             }
+            3 => {
+                let op = *self.random.pick(&["//", "%"]);
+                let [left, right] = [self.number(depth - 1), if self.chance(40) { self.number_constant() } else { self.number(depth - 1) }];
+                self.division(op, left, right)
+            }
+            4 => {
+                let value = self.float(depth - 1);
+                let types = [("INTEGER", Type::Int32), ("BIGINT", Type::Int64), ("DECIMAL(9, 2)", Type::Decimal { digits: 9, scale: 2 }), ("DECIMAL(18, 0)", Type::Decimal { digits: 18, scale: 0 })];
+                let (name, ty) = *self.random.pick(&types);
+                Sql { can_fail: true, ..Sql::of(&format!("CAST({{}} AS {name})"), &[&value], ty) }
+            }
             _ => {
                 let op = *self.random.pick(&["+", "-", "*", "*"]);
                 let left = self.number(depth - 1);
@@ -255,6 +308,99 @@ impl Expressions<'_> {
                 self.arithmetic(op, left, right)
             }
         }
+    }
+
+    /// Fails if the right side is 0.
+    fn division(&mut self, op: &str, mut left: Sql, mut right: Sql) -> Sql {
+        let is_integer = |sql: &Sql| matches!(sql.ty, Type::Int32 | Type::Int64);
+        // DuckDB calculates constants before it looks at any rows.
+        if left.is_constant || right.ours == "0" || left.ours == right.ours || op == "//" && !(is_integer(&left) && is_integer(&right)) {
+            return left;
+        }
+        [left, right] = Self::with_same_scale([left, right]);
+        let (l, r) = (left.digits(), right.digits());
+        let ty = match (left.ty, right.ty) {
+            (Type::Int32, Type::Int32) => Type::Int32,
+            _ if is_integer(&left) && is_integer(&right) => Type::Int64,
+            _ => {
+                let scale = l.1.max(r.1);
+                Type::Decimal { digits: (scale + (l.0 - l.1).max(r.0 - r.1)).min(38), scale }
+            }
+        };
+        Sql { can_fail: true, ..Sql::of(&format!("({{}} {op} {{}})"), &[&left, &right], ty) }
+    }
+
+    /// One that has the same bits in DuckDB.
+    fn float(&mut self, depth: usize) -> Sql {
+        if depth == 0 || self.chance(30) {
+            let column = if self.chance(85) { self.column(|ty| ty.is_float()) } else { None };
+            return column.unwrap_or_else(|| self.float_constant());
+        }
+        let boolean = |sql: &Sql| sql.ty == Type::Boolean;
+        match self.random.below(10) {
+            0 => {
+                let value = self.float(depth - 1);
+                Sql::of("(-{})", &[&value], value.ty)
+            }
+            1 => {
+                let value = if self.chance(50) { self.float(depth - 1) } else { self.number_for_floats() };
+                Sql::of("CAST({} AS DOUBLE)", &[&value], Type::Float64)
+            }
+            2 => {
+                let value = if self.chance(50) { self.float(depth - 1) } else { self.number_for_floats() };
+                Sql { can_fail: value.can_fail || value.ty == Type::Float64, ..Sql::of("CAST({} AS FLOAT)", &[&value], Type::Float32) }
+            }
+            3 => {
+                let [left, right] = [self.number_for_floats(), self.number_for_floats()];
+                // With decimals, we only round once.
+                let rounded = [&left, &right].iter().any(|side| side.scale() > 0 || boolean(side));
+                if rounded || left.is_constant && right.is_constant { left_as_float(left) } else { Sql::of("({} / {})", &[&left, &right], Type::Float64) }
+            }
+            _ => {
+                let op = *self.random.pick(&["+", "-", "*", "/", "%"]);
+                let float = self.float(depth - 1);
+                let other = if self.chance(60) { self.float(depth - 1) } else { self.number_for_floats() };
+                let ty = if [float.ty, other.ty].contains(&Type::Float64) { Type::Float64 } else { Type::Float32 };
+                // DuckDB doesn't calculate `x - x`, and doesn't look at any rows for constants.
+                if float.ours == other.ours || float.is_constant && other.is_constant {
+                    return float;
+                }
+                // Neither does it for `x * 0`, `x * 1` and so on.
+                if ["0", "1", "0.0"].contains(&&other.ours[..]) {
+                    return float;
+                }
+                let sides = if self.chance(50) { [&float, &other] } else { [&other, &float] };
+                Sql::of(&format!("({{}} {op} {{}})"), &sides, ty)
+            }
+        }
+    }
+
+    fn float_constant(&mut self) -> Sql {
+        let constants = [
+            ("1e3", Type::Float64), ("0.1", Type::Decimal { digits: 2, scale: 1 }), ("2.5e0", Type::Float64), ("CAST('nan' AS DOUBLE)", Type::Float64), ("1e-30", Type::Float64),
+            ("CAST(2.5 AS FLOAT)", Type::Float32), ("CAST('-inf' AS FLOAT)", Type::Float32),
+        ];
+        let (text, ty) = *self.random.pick(&constants);
+        if ty.is_float() { Sql::constant(text, ty) } else { Sql::constant(format!("CAST({text} AS DOUBLE)"), Type::Float64) }
+    }
+
+    /// Both engines convert these to the same floats, also to those with 32 bits.
+    fn number_for_floats(&mut self) -> Sql {
+        let names = ["i_tiny", "i_small", "i_medium", "b_small", "discount", "dec4"];
+        let columns: Vec<Sql> = self.columns.iter().filter(|column| names.iter().any(|name| column.ours.trim_end_matches("_n") == *name)).cloned().collect();
+        if columns.is_empty() || self.chance(30) { Sql::constant(self.random.below(12).to_string(), Type::Int32) } else { self.random.pick(&columns).clone() }
+    }
+
+    /// Those that may be rounded differently as well.
+    fn any_float(&mut self, depth: usize) -> Sql {
+        if self.chance(70) {
+            return self.float(depth);
+        }
+        let [left, right] = [self.number(1), self.number(1)];
+        if left.is_constant && right.is_constant || left.ours == right.ours {
+            return self.float(depth);
+        }
+        Sql { rounded: true, ..Sql::of("({} / {})", &[&left, &right], Type::Float64) }
     }
 
     fn arithmetic(&mut self, op: &str, mut left: Sql, mut right: Sql) -> Sql {
@@ -333,8 +479,8 @@ impl Expressions<'_> {
             _ => unreachable!(),
         };
         let to = if let Type::Decimal { scale, .. } = ty { scale } else { 0 };
-        // We can't round yet.
-        if value.scale() > to {
+        // Not more digits than what fits in 64 bits.
+        if value.scale() > to + 18 {
             return value;
         }
         let pattern = if self.chance(80) { format!("CAST({{}} AS {name})") } else { format!("({{}}::{name})") };
@@ -430,6 +576,24 @@ impl Expressions<'_> {
         let boolean = |pattern: &str, parts: &[&Sql]| Sql { huge: false, ..Sql::of(pattern, parts, Type::Boolean) };
         let op = *self.random.pick(&["=", "<>", "<", "<=", ">", ">="]);
         match self.random.below(if depth == 0 { 10 } else { 16 }) {
+            _ if self.chance(20) => {
+                let left = self.float(1);
+                let right = if self.chance(50) { self.float(1) } else { self.number_for_floats() };
+                match self.random.below(6) {
+                    0 if !right.is_constant => {
+                        let [low, high] = [self.float_constant(), self.float_constant()];
+                        boolean("({} BETWEEN {} AND {})", &[&left, &low, &high])
+                    }
+                    1 => boolean("({} IN (1.5, {}, 7))", &[&left, &self.float_constant()]),
+                    2 => {
+                        let number = self.number_for_floats();
+                        let constant = Sql::constant(*self.random.pick(&["1e0", "2.5e0", "-1e9", "1e30", "0.1e0", "5e-2", "CAST(0.05 AS FLOAT)"]), Type::Float64);
+                        boolean(&format!("({{}} {op} {{}})"), &[&number, &constant])
+                    }
+                    _ if left.ours == right.ours => boolean("({} > 0.1)", &[&left]),
+                    _ => boolean(&format!("({{}} {op} {{}})"), &[&left, &right]),
+                }
+            }
             0 => {
                 let [left, right] = [self.day(1), self.day(1)];
                 boolean(&format!("({{}} {op} {{}})"), &[&left, &right])
@@ -500,6 +664,7 @@ impl Expressions<'_> {
         match self.random.below(10) {
             0 => self.condition_as_value(depth),
             1 | 2 => self.day(depth),
+            3..6 => self.float(depth),
             _ => self.number(depth),
         }
     }
@@ -529,10 +694,11 @@ impl Expressions<'_> {
             }
             2 if !value.can_fail => Sql::of("count({})", &[&value], Type::Int64),
             0..3 => Sql::new("count(*)", Type::Int64),
-            3 => Sql::of("min({})", &[&value], value.ty),
-            4 => Sql::of("max({})", &[&value], value.ty),
+            3 => Sql::of("min({})", &[&value], value.ty).without_sign_of_zero(),
+            4 => Sql::of("max({})", &[&value], value.ty).without_sign_of_zero(),
+            5 | 6 if self.chance(40) => self.float_sum(),
             5 => {
-                let average = Sql::of("avg({})", &[&number], Type::Float64);
+                let average = Sql { rounded: true, ..Sql::of("avg({})", &[&number], Type::Float64) };
                 number.exact.as_ref().map_or(average.clone(), |exact| Sql { duckdb: format!("avg({exact})"), ..average })
             }
             _ => {
@@ -544,6 +710,29 @@ impl Expressions<'_> {
 }
 
 impl Expressions<'_> {
+    /// The sum or average of floats.
+    fn float_sum(&mut self) -> Sql {
+        let function = self.pattern(&["sum({})", "avg({})"]);
+        let few: Vec<Sql> = self.columns.iter().filter(|column| column.ours.contains("_few")).cloned().collect();
+        if few.is_empty() {
+            return Sql::new("count(*)", Type::Int64);
+        }
+        let value = self.random.pick(&few).clone();
+        let other = self.random.pick(&few).clone();
+        let value = match self.random.below(5) {
+            0 if value.ours != other.ours && value.ty == Type::Float64 => Sql::of("({} - {})", &[&value, &other], Type::Float64),
+            1 => Sql::of("({} * 3)", &[&value], value.ty),
+            2 => Sql::of("({} + 0.5)", &[&value], value.ty),
+            // Only positive ones, so that rounding makes hardly any difference.
+            3 => {
+                let value = Sql::of("({} * {})", &[&value, &value], value.ty);
+                return Sql { rounded: true, ..Sql::of(function, &[&value], Type::Float64) };
+            }
+            _ => value,
+        };
+        Sql::of(function, &[&value], Type::Float64)
+    }
+
     /// Averages of these are the same in both engines, to the last bit.
     fn sortable_aggregate(&mut self) -> Sql {
         if self.chance(25) {
@@ -553,7 +742,7 @@ impl Expressions<'_> {
         }
         loop {
             let aggregate = self.aggregate();
-            if aggregate.ty != Type::Float64 {
+            if !aggregate.rounded {
                 return aggregate;
             }
         }
@@ -592,7 +781,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
         let key = if table.chance(50) { table.column(|_| true).unwrap() } else { table.any(2) };
         // A number would be the position of a column.
         if !key.is_constant {
-            group.push(key);
+            group.push(key.without_sign_of_zero());
         }
     }
     let group = independent(group);
@@ -600,7 +789,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     let mut outputs: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();
     // DuckDB doesn't recognize a key with `AND` or `OR` if it's part of a larger one.
     let is_merged = |sql: &Sql| sql.ty == Type::Boolean && (sql.duckdb.contains(" AND ") || sql.duckdb.contains(" OR "));
-    let is_usable = |sql: &&Sql| sql.ty != Type::Float64 && !is_merged(sql);
+    let is_usable = |sql: &&Sql| !sql.rounded && !is_merged(sql);
     if !outputs.iter().any(|output| is_usable(&output)) {
         outputs.push(Sql::new("count(*)", Type::Int64));
     }
@@ -612,7 +801,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
     let having = if groups.chance(30) && !can_fail { groups.filter() } else { None };
     // DuckDB may check it for rows that the other filter removes.
     let having = having.filter(|having| filter.is_none() || !having.can_fail);
-    let extra = groups.any(1);
+    let extra = if groups.chance(70) { groups.any(1) } else { groups.any_float(1) };
     outputs.push(extra);
     let text = |text: fn(&Sql) -> &str| {
         let list = |all: &[Sql]| all.iter().map(text).collect::<Vec<_>>().join(", ");
@@ -639,7 +828,7 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
     if keys > 0 {
         let mut group: Vec<Sql> = (0..keys).map(|_| if input.chance(50) { input.column(|_| true).unwrap() } else { input.any(2) }).collect();
         group.retain(|key| !key.is_constant);
-        group = independent(group);
+        group = independent(group).into_iter().map(Sql::without_sign_of_zero).collect();
         if group.is_empty() {
             group.extend(input.column(|_| true));
         }
@@ -727,7 +916,7 @@ fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) 
         let query = format!("{}\n-- in DuckDB: {}\n-- {name}", queries[i].ours, queries[i].duckdb);
         match (engine.query(&queries[i].ours), &expected[i]) {
             (Ok(ours), Ok(expected)) => check_any_order(&query, &ours, expected),
-            (Err(Compiler(OutOfRange | SumOverflow)), Err(_)) => {}
+            (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero)), Err(_)) => {}
             (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
             (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),
             (Err(error), Err(expected)) => panic!("{query}: {error} instead of {expected}"),

@@ -243,8 +243,13 @@ impl Expressions<'_> {
         match self.random.below(if depth == 0 { 6 } else { 10 }) {
             _ if !self.floats.is_empty() && self.random.chance(20) => {
                 let left = self.float(1);
-                let right = if self.random.chance(60) { Expr::constant(random_float(self.random, left.ty), left.ty) } else { self.float_of(left.ty, 1) };
-                Expr::compare(self.random.pick(&OPS), left.float_order(), right.float_order())
+                let mut right = if self.random.chance(60) { Expr::constant(random_float(self.random, left.ty), left.ty) } else { self.float_of(left.ty, 1) };
+                right = right.float_order();
+                if let ExprKind::Constant(order) = &mut right.kind {
+                    // The last number that's smaller can also be before or after all floats.
+                    *order += self.random.pick(&[0, 0, -1, 1]);
+                }
+                Expr::compare(self.random.pick(&OPS), left.float_order(), right)
             }
             _ if !self.texts.is_empty() && self.random.chance(20) => {
                 let text = self.random.pick(&self.texts);

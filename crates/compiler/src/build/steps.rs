@@ -283,14 +283,15 @@ impl Steps {
 }
 
 /// The two floats whose order is compared, and whether the second one can be NaN. Comparing them directly is faster than
-/// calculating their order first.
+/// calculating their order first. `None` also if a constant is just beyond the order of any float.
 fn compared_floats<'a>(left: &'a Expr, right: &Expr) -> Option<(&'a Expr, Expr, bool)> {
     let ExprKind::FloatOrder(left) = &left.kind else { return None };
+    let infinity = left.ty.stored().infinity();
     match &right.kind {
         ExprKind::FloatOrder(right) => Some((left, (**right).clone(), true)),
-        ExprKind::Constant(order) => {
+        ExprKind::Constant(order) if (-infinity..=infinity + 1).contains(order) => {
             let bits = from_float_order(*order, left.ty.stored());
-            Some((left, Expr::constant(bits, left.ty), *order > left.ty.stored().infinity()))
+            Some((left, Expr::constant(bits, left.ty), *order > infinity))
         }
         _ => None,
     }

@@ -447,9 +447,13 @@ pub fn expected_in_order(setup: &str, queries: &[RowQuery]) -> Vec<Result<Vec<Ro
 pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::QueryResult>, all: &Result<Vec<Row>, String>) {
     let context = || format!("{}\n-- in DuckDB: {}\n-- {name}", query.sql, query.all);
     let takes_any = !query.sorts && query.limit.is_some();
+    let mut are_floats = vec![];
     let ours = match ours {
-        Ok(result) => Some(cells(&result)),
-        Err(runtime::Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow)) => None,
+        Ok(result) => {
+            are_floats = floats(&result);
+            Some(cells(&result).iter().map(|row| printed_again(row, &are_floats)).collect::<Vec<_>>())
+        }
+        Err(runtime::Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow | compiler::Error::DivisionByZero)) => None,
         Err(error) => panic!("{}: {error}", context()),
     };
     let (rows, ours) = match (all, ours) {
@@ -458,7 +462,7 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
         // The filter, a sum or a key fails, which always counts, unless other rows are just as good.
         (Err(_), None) => return,
         (Err(error), Some(ours)) => return assert!(takes_any && ours.len() == query.limit.unwrap(), "{}: {error}", context()),
-        (Ok(rows), ours) => (rows, ours),
+        (Ok(rows), ours) => (rows.iter().map(|row| printed_again(row, &are_floats)).collect::<Vec<_>>(), ours),
     };
     let fails = |row: &&Row| row[query.outputs] == Some(Cell::Text("true".into()));
     let range = query.offset.min(rows.len())..query.limit.map_or(rows.len(), |limit| (query.offset + limit).min(rows.len()));
@@ -563,6 +567,8 @@ impl Cell {
     }
 
     fn parse(text: &str) -> Cell {
+        // All of them are equal, whatever their sign is.
+        let text = if text == "-nan" { "nan" } else { text };
         // DuckDB leaves out the 0 before the point if a decimal only has digits after it.
         let with_zero = || if text.starts_with('.') { format!("0{text}") } else { text.replace("-.", "-0.") };
         text.parse().map_or_else(|_| Cell::Text(with_zero()), Cell::Number)
@@ -583,6 +589,30 @@ impl Cell {
 }
 
 pub type Row = Vec<Option<Cell>>;
+
+/// The columns with floats, and whether they only have 32 bits.
+fn floats(result: &runtime::QueryResult) -> Vec<Option<bool>> {
+    let is_small = |value: Option<Value>| match value {
+        Some(Value::Float32(_)) => Some(true),
+        Some(Value::Float64(_)) => Some(false),
+        _ => None,
+    };
+    let rows = result.rows.iter().map(|row| row.map(is_small).collect::<Vec<_>>());
+    let either = |a: Vec<Option<bool>>, b: Vec<Option<bool>>| a.into_iter().zip(b).map(|(a, b)| a.or(b)).collect();
+    rows.reduce(either).unwrap_or(vec![None; result.names.len()])
+}
+
+/// Prints these again, because DuckDB sometimes prints other digits for the same float, and more of them if it only has
+/// 32 bits.
+fn printed_again(row: &[Option<Cell>], floats: &[Option<bool>]) -> Row {
+    let print = |text: &str, small: bool| if small { format!("{:?}", text.parse::<f32>().unwrap()) } else { format!("{:?}", text.parse::<f64>().unwrap()) };
+    let cell = |(cell, small): (&Option<Cell>, &Option<bool>)| match (cell, small) {
+        (Some(Cell::Text(text)), Some(small)) => Some(Cell::Text(print(text, *small))),
+        (cell, _) => cell.clone(),
+    };
+    let rest = &row[floats.len().min(row.len())..];
+    row.iter().zip(floats).map(cell).chain(rest.iter().cloned()).collect()
+}
 
 /// Our rows, in the order that they came.
 pub fn cells(result: &runtime::QueryResult) -> Vec<Row> {
@@ -674,14 +704,13 @@ type Float = Option<(bool, f64)>;
 /// Compares rows in any order.
 pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row]) {
     let rows: Vec<Vec<Option<Value>>> = ours.rows.iter().map(|row| row.collect()).collect();
-    let is_float = |column: usize| rows.iter().any(|row| matches!(row[column], Some(Value::Float32(_) | Value::Float64(_))));
-    let floats: Vec<bool> = (0..ours.names.len()).map(is_float).collect();
+    let floats = floats(ours);
     let cell = |value: &Option<Value>| match value {
         Some(Value::Integer(value)) => Some(Cell::Number(*value as i128)),
         other => other.map(|value| Cell::parse(&value.to_string())),
     };
     let rows = rows.iter().map(|row| split(row.iter().map(cell).collect(), &floats));
-    let expected = expected.iter().map(|row| split(row.clone(), &floats));
+    let expected = expected.iter().map(|row| split(printed_again(row, &floats), &floats));
     let [rows, expected] = [rows.collect(), expected.collect()].map(|mut rows: Vec<SplitRow>| {
         rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
         rows
@@ -694,19 +723,19 @@ pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row
     }
 }
 
-fn split(row: Row, floats: &[bool]) -> SplitRow {
+fn split(row: Row, floats: &[Option<bool>]) -> SplitRow {
     let float = |cell: &Option<Cell>| cell.as_ref().map(|cell| {
         let float: f64 = if let Cell::Text(text) = cell { text.parse().unwrap() } else { cell.number() as f64 };
         if float.is_nan() { (true, 0.0) } else { (false, float) }
     });
-    let (cells, floats): (Vec<_>, Vec<_>) = row.into_iter().zip(floats).partition(|(_, is_float)| !**is_float);
+    let (cells, floats): (Vec<_>, Vec<_>) = row.into_iter().zip(floats).partition(|(_, float)| float.is_none());
     (cells.into_iter().map(|(cell, _)| cell).collect(), floats.iter().map(|(cell, _)| float(cell)).collect())
 }
 
-/// Floats may be rounded differently.
+/// Floats may be rounded differently, and even more so if many of them are added up in another order.
 fn close((a, b): (&Float, &Float)) -> bool {
     match (a, b) {
-        (Some((a_is_nan, a)), Some((b_is_nan, b))) => a_is_nan == b_is_nan && (a == b || (a - b).abs() <= 1e-14 * a.abs().max(b.abs())),
+        (Some((a_is_nan, a)), Some((b_is_nan, b))) => a_is_nan == b_is_nan && (a == b || (a - b).abs() <= 1e-12 * a.abs().max(b.abs())),
         (a, b) => a.is_none() && b.is_none(),
     }
 }

@@ -31,7 +31,6 @@ fn range<T>(of: &[T]) -> Range<usize> {
 /// Lines that end after the last field, and where each field starts.
 struct Lines {
     bytes: Vec<u8>,
-    len: usize,
     places: Vec<u32>,
 }
 
@@ -45,13 +44,12 @@ impl Lines {
             bytes.extend([field, *after].concat());
         }
         bytes.push(b'\n');
-        let len = bytes.len();
         // Digits, quotes and commas are what could be mistaken for a part of the last field.
         let after = random.pick(&[b'0', b'"', b',', b'x', b'.']);
         bytes.extend((0..LINES_SLACK).map(|_| if random.below(3) == 0 { random.next() as u8 } else { after }));
         // The interpreter only notices reads outside of it if this isn't followed by other known memory.
         bytes.shrink_to_fit();
-        Lines { bytes, len, places }
+        Lines { bytes, places }
     }
 }
 
@@ -65,8 +63,7 @@ fn run(converter: Converter, lines: &Lines, interpreted: bool) -> (Vec<u8>, Vec<
     let run = |run: &dyn Fn(*const Fields, *mut u8, Vec<Range<usize>>) -> u64| {
         let (mut values, mut unusual) = (vec![0x55u8; count * width], vec![0x5555_5555u32; count + 1]);
         let start = lines.bytes.as_ptr();
-        let end = unsafe { start.add(lines.len) };
-        let fields = Fields { start, end, places: lines.places.as_ptr(), ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
+        let fields = Fields { start, places: lines.places.as_ptr(), ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
         let mut memory = Converter::memory();
         memory.extend([range(&lines.bytes), range(&lines.places), range(&ENDS), range(&values), range(&unusual), range(std::slice::from_ref(&fields))]);
         let left = run(&fields, values.as_mut_ptr(), memory) as usize;

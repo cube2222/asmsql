@@ -2,8 +2,8 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    ConvertFn, Converter, DecodeFn, Decoder, JsonFindFn, JsonFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, UnescapeFn, csv, json_nulls as generate_json_nulls,
-    unescape as generate_unescape,
+    ConvertFn, Converter, DecodeFn, Decoder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, csv,
+    json::{self, JsonFindFn, JsonFinder, UnescapeFn},
 };
 use std::{
     collections::HashMap,
@@ -91,7 +91,7 @@ pub fn nulls(width: usize) -> NullsFn {
 /// The same for JSON.
 pub fn json_nulls(width: usize) -> NullsFn {
     static KERNELS: Shared<usize> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, width, generate_json_nulls) }
+    unsafe { shared(&KERNELS, width, json::nulls) }
 }
 
 /// The kernel that finds fields in lines of JSON.
@@ -103,7 +103,7 @@ pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
 /// The kernel for strings in JSON with escaped characters, either few or many of them. The first caller generates it.
 pub fn unescape(has_many: bool) -> UnescapeFn {
     static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
-    unsafe { KERNELS[has_many as usize].get_or_init(|| compile(|| generate_unescape(has_many))).function() }
+    unsafe { KERNELS[has_many as usize].get_or_init(|| compile(|| json::unescape(has_many))).function() }
 }
 
 /// The kernel for a Snappy decompressor. The first caller generates it.

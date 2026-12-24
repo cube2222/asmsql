@@ -9,12 +9,11 @@
 
 pub mod csv;
 mod dates;
-mod json;
+pub mod json;
 mod nulls;
 mod numbers;
 mod parse;
 
-pub use json::{EscapedTexts, JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key as JsonKey, UnescapeFn, nulls as json_nulls, unescape, unescape_memory};
 pub use nulls::NullsFn;
 pub use parse::{Guess, parse};
 
@@ -51,11 +50,10 @@ pub enum Converter {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Fields {
-    /// The first line, and the end of the last one, which is always a line break. It must be possible to read
-    /// [`LINES_SLACK`] bytes after that. Nothing else is certain about what's in there.
+    /// The first line. The last one ends with a line break, and it must be possible to read [`LINES_SLACK`] bytes after that.
+    /// Nothing else is certain about what's in there.
     pub start: *const u8,
-    pub end: *const u8,
-    /// Where the field starts in each row, as a distance from `start`. It has to be before `end`.
+    /// Where the field starts in each row, as a distance from `start`. It has to be in one of the lines.
     pub places: *const u32,
     /// What can come after a value, see [`ends`].
     pub ends: *const [u8; 256],

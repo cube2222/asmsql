@@ -10,7 +10,10 @@ use super::{
     split::{STATES, State},
 };
 use crate::{Result, Type, kernels};
-use compiler::{Converter, EscapedTexts, Fields, Guess, JsonKey, JsonLines, JsonSearch, NullsFn, Text, ends};
+use compiler::{
+    Converter, Fields, Guess, NullsFn, Text, ends,
+    json::{EscapedTexts, JsonLines, JsonSearch, Key},
+};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -230,7 +233,7 @@ impl Format for Json {
         let fields: Vec<(usize, &Column)> = self.order.iter().filter_map(|column| Some((place(*column)?, &self.columns[*column]))).collect();
         // The kernel only searches for one way to write each key.
         let has_one = fields.iter().all(|(_, column)| column.keys.len() == 1);
-        let keys: Vec<JsonKey> = fields.iter().map(|(number, column)| JsonKey { name: &column.keys[0], number: *number, is_long: self.is_long(column) }).collect();
+        let keys: Vec<Key> = fields.iter().map(|(number, column)| Key { name: &column.keys[0], number: *number, is_long: self.is_long(column) }).collect();
         let search = if has_one { JsonSearch::new(&keys, &self.excerpt) } else { None };
         let long = keys.iter().filter(|key| key.is_long).map(|key| key.number).collect();
         Box::new(JsonFinder { search, long, fields: fields.into_iter().map(|(number, column)| (number, column.name.clone().into_bytes())).collect() })
@@ -521,9 +524,9 @@ fn value_end(bytes: &[u8], start: usize) -> Read<usize> {
 
 /// The same for a nested value or a string with escaped characters. `None` if it has no end in the same line.
 fn long_value_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let (Range { start: first, end }, place) = (bytes.as_ptr_range(), start as u32);
+    let place = start as u32;
     let (mut text, mut unusual) = (Text::default(), [0; 2]);
-    let fields = Fields { start: first, end, places: &place, ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
+    let fields = Fields { start: bytes.as_ptr(), places: &place, ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
     let left = unsafe { kernels::converter(Converter::JsonRaw)(&fields, 1, (&raw mut text).cast()) };
     (left == 0).then(|| start + text.len())
 }

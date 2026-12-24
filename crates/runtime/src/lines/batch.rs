@@ -292,12 +292,10 @@ impl<'a, 'b> Batch<'a, 'b> {
         let width = ty.stored().width();
         values.resize(ROOM * width, 0);
         unusual.resize(ROOM, 0);
-        let bytes = self.lines.bytes.as_ptr_range();
         let (kind, ends) = format.converter(column);
         let marks = self.lines.marks;
         let fields = Fields {
-            start: bytes.start,
-            end: bytes.end,
+            start: self.lines.bytes.as_ptr(),
             places: places.as_ptr(),
             ends,
             separators: marks.separators(),

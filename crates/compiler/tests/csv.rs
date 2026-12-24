@@ -329,7 +329,6 @@ fn texts_and_nulls() {
             let (mut texts, mut unusual) = (vec![Text::UNKNOWN; places.len()], vec![u32::MAX; places.len()]);
             let fields = Fields {
                 start: file.as_ptr(),
-                end: file[len..].as_ptr(),
                 places: places.as_ptr(),
                 ends: &ENDS,
                 separators: separators.as_ptr(),

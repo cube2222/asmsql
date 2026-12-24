@@ -4,7 +4,7 @@ mod escapes;
 mod finder;
 mod nested;
 
-pub use escapes::{EscapedTexts, UnescapeFn, memory as unescape_memory, unescape};
+pub use escapes::{EscapedTexts, UnescapeFn, memory, unescape};
 pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key};
 
 use super::{Fields, Rows, nibbles};

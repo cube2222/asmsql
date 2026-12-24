@@ -1,7 +1,10 @@
 //! Compares the kernels that only JSON needs with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{ConvertFn, Converter, EscapedTexts, Fields, JsonFindFn, JsonKey, JsonLines, JsonSearch, LINES_SLACK, NullsFn, Text, UnescapeFn, ends, json_nulls, unescape, unescape_memory};
+use compiler::{
+    ConvertFn, Converter, Fields, LINES_SLACK, NullsFn, Text, ends,
+    json::{EscapedTexts, JsonFindFn, JsonLines, JsonSearch, Key, UnescapeFn, nulls, unescape},
+};
 use std::{collections::HashMap, ops::Range, ptr::null};
 
 /// SplitMix64.
@@ -185,8 +188,8 @@ fn finds_keys() {
         needed.truncate(most);
         // Any order of the places.
         let has_long = random.below(3) == 0;
-        let fields = needed.iter().enumerate().map(|(i, key)| JsonKey { name: key.as_bytes(), number: needed.len() - 1 - i, is_long: has_long && random.below(2) == 0 });
-        let fields: Vec<JsonKey> = fields.collect();
+        let fields = needed.iter().enumerate().map(|(i, key)| Key { name: key.as_bytes(), number: needed.len() - 1 - i, is_long: has_long && random.below(2) == 0 });
+        let fields: Vec<Key> = fields.collect();
         let samples = [&file[..file.len() / 2], b"", b"\"id\": 5 \"user_id\", \"user\"          -                    -                      -              "];
         let expected: Vec<HashMap<Vec<u8>, usize>> = lines.iter().map(|line| values(line.as_bytes())).collect();
         let mut starts = vec![0];
@@ -247,8 +250,8 @@ fn any_lines() {
         let text: String = (0..random.below(most)).map(|_| random.pick(&words)).collect::<String>() + "\n";
         let file = with_slack(text.as_bytes(), random);
         let is_long = random.below(2) == 0;
-        let keys = [("user", 1), ("id", 0), ("x\\\"", 2)].map(|(name, number)| JsonKey { name: name.as_bytes(), number, is_long });
-        let single = [JsonKey { number: 0, ..keys[0] }];
+        let keys = [("user", 1), ("id", 0), ("x\\\"", 2)].map(|(name, number)| Key { name: name.as_bytes(), number, is_long });
+        let single = [Key { number: 0, ..keys[0] }];
         let keys = random.pick(&[&keys[..], &keys[..2], &single]);
         let samples = [&file[..], b"", b"\"id\" \"us  \"i:   \"xd\"       \"u\"        -            -              -              -                     "];
         let results = samples.map(|sample| find(&JsonSearch::new(keys, sample).unwrap(), keys.len(), &file, None, 1000, round < 500));
@@ -275,7 +278,7 @@ fn any_lines() {
 #[test]
 fn long_strings_without_an_end() {
     let random = &mut Random(7);
-    let keys = [JsonKey { name: b"text", number: 0, is_long: true }, JsonKey { name: b"id", number: 1, is_long: false }];
+    let keys = [Key { name: b"text", number: 0, is_long: true }, Key { name: b"id", number: 1, is_long: false }];
     let search = JsonSearch::new(&keys, b"").unwrap();
     for len in 0..200 {
         for start in ["", "\\n"] {
@@ -291,8 +294,8 @@ fn long_strings_without_an_end() {
 
 #[test]
 fn keys_that_are_not_clear() {
-    fn new(name: &str) -> JsonKey<'_> {
-        JsonKey { name: name.as_bytes(), number: 0, is_long: false }
+    fn new(name: &str) -> Key<'_> {
+        Key { name: name.as_bytes(), number: 0, is_long: false }
     }
     for key in [":", ",a", "} ", "]", " id", "\t"] {
         assert!(JsonSearch::new(&["id", key].map(new), b"").is_none());
@@ -373,7 +376,7 @@ fn escaped_characters() {
             let to = memory.as_mut_ptr();
             let mut state = EscapedTexts { start: file.as_ptr(), places: places.as_ptr(), rows: left.as_mut_ptr(), to, texts: texts.as_mut_ptr() };
             let mut known = vec![range(&file), range(&places), range(&left), range(&memory), range(&texts), range(std::slice::from_ref(&state)), Converter::memory().pop().unwrap()];
-            known.extend(unescape_memory());
+            known.extend(compiler::json::memory());
             let count = run(&mut state, known) as usize;
             left.truncate(count);
             assert!(unsafe { state.to.offset_from(to) } as usize <= bytes.len());
@@ -407,9 +410,8 @@ fn texts(converter: Converter, lines: &[u8], places: &[u32], string_ends: &[u32]
     let run = |run: &dyn Fn(*const Fields, *mut u8, Vec<Range<usize>>) -> u64| {
         let (mut texts, mut unusual) = (vec![Text::default(); places.len()], vec![0u32; places.len() + 1]);
         let start = lines.as_ptr();
-        let end = unsafe { start.add(lines.len() - LINES_SLACK) };
         let fields = Fields {
-            start, end, places: places.as_ptr(), ends: &ends, separators: null(), quotes: null(), string_ends: string_ends.as_ptr(), unusual: unusual.as_mut_ptr(),
+            start, places: places.as_ptr(), ends: &ends, separators: null(), quotes: null(), string_ends: string_ends.as_ptr(), unusual: unusual.as_mut_ptr(),
         };
         let mut memory = vec![range(lines), range(places), range(string_ends), range(&ends), range(&texts), range(&unusual), range(std::slice::from_ref(&fields))];
         memory.extend(Converter::memory());
@@ -512,7 +514,7 @@ fn values_without_an_end() {
 #[test]
 fn nulls_and_missing_fields() {
     let random = &mut Random(8);
-    let kernels = [4, 8, 16].map(|width| (width, json_nulls(width)));
+    let kernels = [4, 8, 16].map(|width| (width, nulls(width)));
     for round in 0..300 {
         let (mut file, mut places, mut is_null) = (String::from("{"), vec![], vec![]);
         let values = ["null", "null", "missing", "\"null\"", "5", "nullx", "nul", "{}", "[null]"];
@@ -532,7 +534,7 @@ fn nulls_and_missing_fields() {
             let (mut list, mut out, mut valid) = (left_out.clone(), vec![0x55u8; rows * width], vec![u64::MAX; rows.div_ceil(64)]);
             let ends = ends(b"", false);
             let fields = Fields {
-                start: file.as_ptr(), end: file[file.len() - LINES_SLACK..].as_ptr(), places: places.as_ptr(), ends: &ends, separators: null(), quotes: null(), string_ends: null(),
+                start: file.as_ptr(), places: places.as_ptr(), ends: &ends, separators: null(), quotes: null(), string_ends: null(),
                 unusual: list.as_mut_ptr(),
             };
             let memory = vec![range(&file), range(&places), range(&list), range(&out), range(&valid), range(&ends), range(std::slice::from_ref(&fields))];

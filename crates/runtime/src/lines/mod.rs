@@ -8,7 +8,7 @@
 //! So a field that's only needed in the result is only converted for the rows that are left after filtering, and one that
 //! isn't needed at all costs nothing but skipping it.
 //!
-//! The kernels for converting are in the compiler. What's different between the two formats is behind the traits [`Format`]
+//! The kernels for both are in the compiler. What's different between the two formats is behind the traits [`Format`]
 //! and [`Finder`], in `json.rs` and `csv.rs`. The names and types of columns come from a sample (`sample.rs`).
 
 mod batch;

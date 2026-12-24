@@ -76,7 +76,7 @@ fn more_files_than_allowed_by_default() {
 
 #[test]
 fn files_with_lines() {
-    let directory = std::env::temp_dir().join(format!("cli-test-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("cli-lines-test-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let write = |name: &str, text: &str| std::fs::write(directory.join(name), text).unwrap();
     write("a.json", "{\"x\": 1, \"y\": \"é\"}\n{\"x\": 2}\n");

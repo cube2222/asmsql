@@ -283,12 +283,14 @@ struct CsvFinder {
 impl Finder for CsvFinder {
     fn next(&self, lines: Lines, mut at: usize, most: usize, found: &mut Found) -> Read<usize> {
         while at < lines.bytes.len() && found.starts.len() < most {
-            let mut last = at;
-            if !self.csv.is_blank(lines.bytes, at) {
-                found.starts.push(at as u32);
-                last = self.find_in(lines.bytes, at, found.starts.len() - 1, &mut found.places)?;
+            if self.csv.is_blank(lines.bytes, at) {
+                at = self.csv.row_end(lines, at)? + 1;
+                continue;
             }
-            at = self.csv.row_end(lines, last)? + 1;
+            let last = self.find_in(lines.bytes, at, found.starts.len(), &mut found.places)?;
+            let end = self.csv.row_end(lines, last)?;
+            found.starts.push(at as u32);
+            at = end + 1;
         }
         Ok(at)
     }

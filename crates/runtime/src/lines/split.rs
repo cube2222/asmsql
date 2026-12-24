@@ -64,6 +64,8 @@ pub struct Joined {
     bytes: Vec<u8>,
     /// Where it starts in the file.
     pub start: u64,
+    /// The number of the piece that it ends in, or how many there are if it ends with the file.
+    pub ends_in: usize,
 }
 
 impl Joined {
@@ -170,6 +172,6 @@ impl Progress {
             bytes.push(b'\n');
         }
         bytes.resize(bytes.len() + LINES_SLACK, 0);
-        Some(Joined { bytes, start: parts[0].start })
+        Some(Joined { bytes, start: parts[0].start, ends_in: last / 2 - 1 })
     }
 }

@@ -45,8 +45,8 @@ pub struct LineOptions {
     pub remote_piece: usize,
 }
 
-/// If a query needs any rows, and these take about this much of a file at most, a single thread reads them from the start. So
-/// these are the first ones, and nothing else is read.
+/// If a query only needs the first rows, and these take about this much of a file at most, a single thread reads one piece after
+/// the other, until it has enough. So hardly anything else is read.
 const FEW: usize = 4 << 20;
 
 /// The smallest pieces for that.
@@ -137,7 +137,8 @@ pub enum Value<'a> {
 /// Finds the same fields in all lines.
 pub trait Finder: Send + Sync {
     /// Goes through the lines from `at` on until there are `most` rows, or no more lines. Adds them to [`Found::starts`], which
-    /// is empty, and sets the places of the fields in the same rows. Returns where the next line starts.
+    /// is empty, and sets the places of the fields in the same rows. Returns where the next line starts. If a line is broken,
+    /// it still adds all rows before it, but not that one.
     fn next(&self, lines: Lines, at: usize, most: usize, found: &mut Found) -> Read<usize>;
 
     /// Sets the places in these rows, whose starts are known.
@@ -200,11 +201,25 @@ pub struct LineTable {
     in_memory: usize,
 }
 
-/// A piece of a file. They are handed out in order: by file, and then by number.
+/// A piece of a file.
+///
+/// Rows have to be in order, and joined lines come between those of two pieces. So for other parts of the engine, there are two
+/// morsels for each piece: the line that ends first in it, and the lines that are only in this piece. After the last piece of a
+/// file comes its last line.
 pub struct Morsel {
     file: usize,
-    number: usize,
+    piece: usize,
     start: u64,
+}
+
+/// The number of the first morsel of each file, in the order of the table.
+fn first_morsels(files: &[LineFile], piece: usize) -> Vec<usize> {
+    let first = |next: &mut usize, file: &LineFile| {
+        let first = *next;
+        *next += 2 * file.pieces(piece) + 1;
+        Some(first)
+    };
+    files.iter().scan(0, first).collect()
 }
 
 impl LineTable {
@@ -275,15 +290,15 @@ impl LineTable {
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough.
     pub(crate) fn morsels(&self, piece: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
         let files: Vec<LineFile> = self.files.iter().map(|file| LineFile { storage: file.storage.clone(), size: file.size }).collect();
-        let pieces = files.into_iter().enumerate().flat_map(move |(number, file)| {
+        let first = first_morsels(&files, piece);
+        files.into_iter().zip(first).enumerate().flat_map(move |(number, (file, first))| {
             (0..file.pieces(piece)).map(move |i| {
                 let start = i as u64 * piece as u64;
                 let range = start..file.size.min(start + piece as u64);
-                let fetch = Fetch { number: 0, file: file.storage.clone(), ranges: vec![range], padding: LINES_SLACK, least: Start::default() };
-                (Morsel { file: number, number: i, start }, fetch)
+                let fetch = Fetch { number: first + 2 * i, file: file.storage.clone(), ranges: vec![range], padding: LINES_SLACK, least: Start::default() };
+                (Morsel { file: number, piece: i, start }, fetch)
             })
-        });
-        pieces.enumerate().map(|(number, (morsel, fetch))| (morsel, Fetch { number, ..fetch }))
+        })
     }
 }
 
@@ -291,74 +306,97 @@ impl LineTable {
 pub struct Scan<'a> {
     table: &'a LineTable,
     plan: batch::ScanPlan<'a>,
-    /// One for each file.
-    splits: Vec<Split>,
+    /// One for each file, and the number of its first morsel.
+    splits: Vec<(Split, usize)>,
     /// Pieces that nobody works on yet, but that were in the queue already.
     ready: Mutex<Vec<(Piece, Shape)>>,
 }
 
 impl<'a> Scan<'a> {
     pub fn new(table: &'a LineTable, piece: usize, pipelines: &Pipelines, kernels: &'a TextKernels<'a>) -> Self {
-        let splits = table.files.iter().map(|file| Split::new(file.pieces(piece))).collect();
+        let splits = table.files.iter().map(|file| Split::new(file.pieces(piece))).zip(first_morsels(&table.files, piece)).collect();
         Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), splits, ready: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
-    pub fn run(&self, Morsel { file, number, start }: Morsel, data: Fetched, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let mut done = self.splits[file].arrange(Piece { file, number, start, data }, &*self.table.format).into_iter();
+    pub fn run(&self, Morsel { file, piece, start }: Morsel, data: Fetched, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+        let (split, _) = &self.splits[file];
+        let mut done = split.arrange(Piece { file, number: piece, start, data }, &*self.table.format).into_iter();
         let mut next = done.next();
         self.ready.lock().unwrap().extend(done.rev());
-        loop {
-            let Some((piece, shape)) = next.or_else(|| self.ready.lock().unwrap().pop()) else { return Ok(()) };
+        while let Some((piece, shape)) = next.take().or_else(|| self.ready.lock().unwrap().pop()) {
             if stop.is_stopped() {
-                return Ok(());
+                break;
             }
             self.run_piece(&piece, &shape, buffers, sink, stop)?;
-            next = None;
         }
-    }
-
-    fn run_piece(&self, piece: &Piece, shape: &Shape, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let joined = self.splits[piece.file].join(piece, shape);
-        // In the order of the file. If the last line ends with it, that comes after the others.
-        let after = joined.partition_point(|joined| joined.start <= piece.start);
-        for joined in &joined[..after] {
-            self.run_joined(piece.file, joined, buffers, sink, stop)?;
-        }
-        if let Some(range) = &shape.lines {
-            let lines = Lines { bytes: &piece[range.clone()], has_quotes: shape.has_quotes };
-            self.run_lines(piece.file, lines, piece.start + range.start as u64, buffers, sink, stop)?;
-        }
-        for joined in &joined[after..] {
-            self.run_joined(piece.file, joined, buffers, sink, stop)?;
-        }
-        sink.end_morsel();
         Ok(())
     }
 
-    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let mut lines = joined.lines();
-        if lines.bytes.len() > u32::MAX as usize {
-            return Err(self.error(file, joined.start, "this line has more than 4 GB"));
+    fn run_piece(&self, piece: &Piece, shape: &Shape, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+        let (split, first) = &self.splits[piece.file];
+        let number = first + 2 * piece.number;
+        // Later lines need it even less.
+        if !stop.needs(number) {
+            return Ok(());
         }
-        if joined.start == 0 {
-            let all = lines.bytes.len();
-            lines.bytes = self.table.format.first_line(lines.bytes).map_err(|broken| self.error(file, broken.at as u64, broken.what))?;
-            return self.run_lines(file, lines, (all - lines.bytes.len()) as u64, buffers, sink, stop);
+        let joined = split.join(piece, shape);
+        let mut run_joined = |joined: &Joined| {
+            let (lines, skipped) = self.joined_lines(piece.file, joined);
+            self.run_lines(first + 2 * joined.ends_in, piece.file, lines, joined.start + skipped, buffers, sink, stop)
+        };
+        joined.iter().try_for_each(&mut run_joined)?;
+        if shape.lines.is_none() {
+            // Everyone has to know that no line ends here.
+            sink.start_morsel(number);
+            sink.end_morsel();
         }
-        self.run_lines(file, lines, joined.start, buffers, sink, stop)
+        let range = shape.lines.clone().unwrap_or(0..0);
+        let (lines, start) = (Lines { bytes: &piece[range.clone()], has_quotes: shape.has_quotes }, piece.start + range.start as u64);
+        self.run_lines(number + 1, piece.file, Ok(lines), start, buffers, sink, stop)
     }
 
-    /// `start` is the place of the lines in the file.
-    fn run_lines(&self, file: usize, lines: Lines, start: u64, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let mut batch = Batch::new(self, file, lines, start, buffers);
-        while !stop.is_stopped() {
-            let Some(rows) = batch.next()? else { break };
-            if rows > 0 {
-                unsafe { sink.batch(&mut batch, rows)? };
-            }
+    /// A joined line without the part that isn't a row, and how long that is.
+    fn joined_lines<'b>(&self, file: usize, joined: &'b Joined) -> (Result<Lines<'b>>, u64) {
+        let lines = joined.lines();
+        if lines.bytes.len() > u32::MAX as usize {
+            return (Err(self.error(file, joined.start, "this line has more than 4 GB")), 0);
         }
+        if joined.start > 0 {
+            return (Ok(lines), 0);
+        }
+        match self.table.format.first_line(lines.bytes) {
+            Ok(rest) => (Ok(Lines { bytes: rest, ..lines }), (lines.bytes.len() - rest.len()) as u64),
+            Err(broken) => (Err(self.error(file, broken.at as u64, broken.what)), 0),
+        }
+    }
+
+    /// Passes the rows in some lines to the sink, or the reason why there are none. `number` is the one of their morsel, and
+    /// `start` their place in the file.
+    fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+        sink.start_morsel(number);
+        let result = lines.and_then(|lines| {
+            let mut batch = Batch::new(self, file, lines, start, buffers);
+            while !stop.is_stopped()
+                && stop.needs(number)
+                && let Some(rows) = batch.next()?
+            {
+                if rows == 0 {
+                    continue;
+                }
+                match unsafe { sink.batch(&mut batch, rows) } {
+                    Err(Error::File(_)) if rows > 1 && sink.ends_at_errors() => batch.repeat_carefully(),
+                    result => result?,
+                }
+            }
+            Ok(())
+        });
+        match result {
+            Err(error @ Error::File(_)) => sink.fail(error)?,
+            result => result?,
+        }
+        sink.end_morsel();
         Ok(())
     }
 

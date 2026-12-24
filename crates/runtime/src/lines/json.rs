@@ -204,8 +204,8 @@ impl Finder for JsonFinder {
         while at < lines.bytes.len() && found.starts.len() < most {
             let mut end = at;
             if let Some(object) = Object::start(lines.bytes, at)? {
+                end = self.find_in(object, found.starts.len(), &mut found.places)?;
                 found.starts.push(at as u32);
-                end = self.find_in(object, found.starts.len() - 1, &mut found.places)?;
             }
             at = find_far(lines.bytes, end, b'\n').expect("each line has an end") + 1;
         }

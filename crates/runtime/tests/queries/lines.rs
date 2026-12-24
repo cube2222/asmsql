@@ -192,13 +192,10 @@ fn any_bytes_in_any_pieces() {
         }
         let run = |piece: usize, engine: &mut Engine, sql: &str| {
             engine.add("t", open(engine, format, &[&file], piece.is_multiple_of(5))?);
-            engine.query(sql).map(|result| {
-                let mut rows = cells(&result);
-                rows.sort();
-                rows
-            })
+            engine.query(sql).map(|result| cells(&result))
         };
-        for sql in ["SELECT * FROM t", "SELECT count(*) FROM t", "SELECT b FROM t WHERE a IS NOT NULL"] {
+        // With a limit, an error in a later line doesn't matter.
+        for sql in ["SELECT * FROM t", "SELECT count(*) FROM t", "SELECT b FROM t WHERE a IS NOT NULL", "SELECT a FROM t LIMIT 3"] {
             let [(piece, engine), others @ ..] = &mut engines;
             let whole = run(*piece, engine, sql);
             valid[round % 2] += whole.is_ok() as usize;
@@ -215,7 +212,7 @@ fn any_bytes_in_any_pieces() {
     assert!(valid.iter().all(|valid| *valid > 60));
 }
 
-/// Without a filter, a small limit returns the first rows in their order, and doesn't read much more.
+/// Rows come in the order of the file. If a line can't be read, that only matters if it's needed.
 #[test]
 fn first_rows() {
     let numbers = |from: usize, line: &dyn Fn(usize) -> String| (from..from + 5000).map(line).collect::<String>();
@@ -229,7 +226,48 @@ fn first_rows() {
                 let rows = rows(&engine.query(&format!("SELECT i FROM t LIMIT {limit}")).unwrap());
                 assert_eq!(rows, (0..limit).map(|i| vec![Some(i)]).collect::<Vec<_>>(), "{format:?}");
             }
-            assert_eq!(engine.query("SELECT i FROM t WHERE i > 100 LIMIT 10").unwrap().rows.len(), 10);
+            for (sql, expected) in [
+                ("SELECT i FROM t", 0..10_000),
+                ("SELECT i FROM t WHERE i >= 4990 AND x <> 'a' LIMIT 20", 4990..5010),
+                ("SELECT i FROM t WHERE i > 100 LIMIT 3000 OFFSET 3000", 3101..6101),
+                ("SELECT i FROM t WHERE i > 9000", 9001..10_000),
+            ] {
+                assert_eq!(rows(&engine.query(sql).unwrap()), expected.map(|i| vec![Some(i)]).collect::<Vec<_>>(), "{sql} from {format:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn errors_after_a_limit() {
+    const BAD: usize = 7000;
+    let csv = LineFormat::Csv { delimiter: b',' };
+    // A value that doesn't fit, and a line where it can't be found.
+    for (format, bad, message) in [
+        (LineFormat::Json, "{\"n\": 7000, \"i\": \"x\"}", "`\"x\"`"),
+        (LineFormat::Json, "{\"n\": 7000, \"i\" 5}", "colon"),
+        (csv, "7000,x", "`x`"),
+        (csv, "\"7000,5", "quote"),
+    ] {
+        let line = |i: usize| match format {
+            _ if i == BAD => format!("{bad}\n"),
+            LineFormat::Json => format!("{{\"n\": {i}, \"i\": {i}}}\n"),
+            _ => format!("{i},{i}\n"),
+        };
+        let file = if format == csv { "n,i\n" } else { "" }.to_string() + &(0..10_000).map(line).collect::<String>();
+        for (piece, filtering) in [(100, Filtering::First), (5000, Filtering::Together), (1 << 20, Filtering::Adaptive)] {
+            let mut engine = Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: 100, piece, ..Default::default() }, ..Default::default() });
+            engine.add("t", open(&engine, format, &[&file], false).unwrap());
+            for (sql, first) in [("SELECT i FROM t", 0), ("SELECT i FROM t WHERE n >= 10", 10), ("SELECT i FROM t WHERE i >= 10", 10)] {
+                for limit in [1, 2048, BAD - 10, BAD - first] {
+                    let rows = rows(&engine.query(&format!("{sql} LIMIT {limit}")).unwrap());
+                    assert_eq!(rows, (first..first + limit).map(|i| vec![Some(i as i128)]).collect::<Vec<_>>(), "{sql} LIMIT {limit} from {format:?}");
+                }
+                for end in [format!("LIMIT {}", BAD - first + 1), "LIMIT 10000".into(), String::new(), "ORDER BY i LIMIT 5".into()] {
+                    let error = error_of(engine.query(&format!("{sql} {end}")));
+                    assert!(error.contains(message), "{sql} {end}: {error}");
+                }
+            }
         }
     }
 }

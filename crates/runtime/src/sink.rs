@@ -20,6 +20,17 @@ pub trait Sink {
     /// The columns must be readable as [`ColumnBatch`] says, for this many rows.
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()>;
 
+    /// Whether it needs the rows before one that can't be read, because the error only matters if they aren't enough.
+    fn ends_at_errors(&self) -> bool {
+        false
+    }
+
+    /// Called instead of the next batch, if its first row can't be read. The morsel ends there, unless that's an error for
+    /// the whole query.
+    fn fail(&mut self, error: crate::Error) -> Result<()> {
+        Err(error)
+    }
+
     /// Called after the last batch of a morsel, which can have up to 2^31 rows.
     fn end_morsel(&mut self) {}
 }

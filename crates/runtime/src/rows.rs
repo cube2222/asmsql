@@ -405,6 +405,16 @@ impl Sink for Worker<'_> {
         self.writer.morsel = number;
     }
 
+    fn ends_at_errors(&self) -> bool {
+        self.writer.shared.first.is_some()
+    }
+
+    fn fail(&mut self, error: Error) -> Result<()> {
+        let Some(first) = &self.writer.shared.first else { return Err(error) };
+        first.fail(self.writer.morsel, error);
+        Ok(())
+    }
+
     fn end_morsel(&mut self) {
         self.writer.end_morsel();
     }

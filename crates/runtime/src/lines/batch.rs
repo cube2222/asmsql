@@ -139,9 +139,14 @@ pub struct Batch<'a, 'b> {
     scan: &'a Scan<'a>,
     origin: Origin<'a>,
     lines: Lines<'a>,
-    /// The next line.
+    /// Where the current batch starts, and the next line after it.
+    begin: usize,
     at: usize,
     rows: usize,
+    /// What's wrong with the next line, if the batch ends because of that.
+    failed: Option<Error>,
+    /// Up to here, every row is a batch of its own.
+    careful_until: usize,
     others: Others,
     /// How many rows were left when something needed the other fields.
     left: usize,
@@ -154,11 +159,15 @@ impl<'a, 'b> Batch<'a, 'b> {
         buffers.fields.resize_with(fields, Default::default);
         buffers.found.places.resize_with(fields, Default::default);
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
-        Batch { scan, origin: Origin { scan, file, start }, lines, at: 0, rows: 0, others: Others::Nowhere, left: 0, buffers }
+        Batch { scan, origin: Origin { scan, file, start }, lines, begin: 0, at: 0, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers }
     }
 
-    /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines.
+    /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
+    /// only an error once there are no other rows before it.
     pub fn next(&mut self) -> Result<Option<usize>> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
         if self.rows >= SMALL {
             self.buffers.together = self.left * 100 > self.rows * MANY_LEFT;
         }
@@ -176,10 +185,24 @@ impl<'a, 'b> Batch<'a, 'b> {
             _ => (&plan.all, Others::Everywhere),
         };
         self.buffers.found.starts.clear();
-        self.at = finder.next(self.lines, self.at, BATCH, &mut self.buffers.found).map_err(|broken| self.origin.broken(broken))?;
+        self.begin = self.at;
+        let most = if self.at < self.careful_until { 1 } else { BATCH };
+        let next = finder.next(self.lines, self.at, most, &mut self.buffers.found);
         self.others = others;
         self.rows = self.buffers.found.starts.len();
+        match next.map_err(|broken| self.origin.broken(broken)) {
+            Ok(next) => self.at = next,
+            Err(error) if self.rows == 0 => return Err(error),
+            Err(error) => self.failed = Some(error),
+        }
         Ok(Some(self.rows))
+    }
+
+    /// Goes back to the start of the current batch, because one of its rows has an error. From there on, each row comes alone,
+    /// so that those before it can still be used.
+    pub fn repeat_carefully(&mut self) {
+        self.careful_until = if self.failed.take().is_some() { self.lines.bytes.len() } else { self.at };
+        self.at = self.begin;
     }
 
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {

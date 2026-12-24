@@ -144,9 +144,10 @@ fn unusual_lines() {
     let mut engine = runtime::Engine::new(runtime::Options { threads: 1, lines: runtime::LineOptions { sample: 1, ..Default::default() }, ..Default::default() });
     engine.add("t", open(&engine, LineFormat::Json, &[&broken], false).unwrap());
     assert_eq!(crate::common::rows(&engine.query("SELECT sum(a), count(*) FROM t").unwrap()), [[Some(8), Some(5)]]);
-    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 76: there should be a key in quotes");
-    engine.add("t", open(&engine, LineFormat::Json, &[&broken[..68]], false).unwrap());
     assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 65: there should be a value");
+    let lines = broken.replace("\"b\": }", "\"b\": 1}");
+    engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 77: there should be a key in quotes");
 
     for (file, at) in [("[{\"a\": 1}]", 0), ("{\"a\":\n1}\n", 5), ("{\"a\": 1}\n5\n", 9), ("{\"a\": 1 \"b\": 2}", 8), ("{\"a\" 1}", 5), ("{a: 1}", 1), ("{\"a\": [1}\n", 9), ("{\"a\": 1,}", 8), ("{\"a\": yes}", 6)] {
         let message = error_of(select(file, "SELECT * FROM t"));

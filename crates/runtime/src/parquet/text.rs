@@ -441,7 +441,7 @@ mod tests {
         let schema = Schema { most_rows: 6, estimated_rows: 6, columns: vec![Column::new("x", Type::Text, true)], unsupported: vec![] };
         let query = compiler::parse("SELECT x FROM t", |_| Ok::<_, Error>(schema)).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
-        let (kernels, mut buffers) = (TextKernels::new(&pipelines.columns), TextBuffers::default());
+        let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns), TextBuffers::default());
         let mut reader = TextReader::new(true, pages, &mut buffers, &kernels, &[0]);
         for (rows, some, expected) in batches {
             let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());

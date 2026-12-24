@@ -1,15 +1,16 @@
 //! Batches of a table. Their columns are only read when something needs them, and if few rows are left after
-//! filtering, only for these.
+//! filtering, only for these. In queries with joins, looking up rows in a stored table is a filter as well.
 
 use crate::{
     Error, Result,
+    joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
     order::{Order, Shared},
     sink::{BATCH, BatchKernel},
 };
 use backend::Kernel;
 use compiler::{
-    ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, OverTable, PipelineColumn, Pipelines, ROWS_PER_STEP, Text, TextFn, TextFunction,
+    ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, OverTable, PipelineColumn, ROWS_PER_STEP, Scan, Text, TextFn, TextFunction,
     TextWork, run_text,
     compare_columns,
 };
@@ -23,7 +24,7 @@ use std::{
     time::Instant,
 };
 
-/// Where a batch comes from. Columns are numbered as in [`Pipelines::columns`], and nothing is read twice.
+/// Where a batch comes from. Columns are numbered as in [`Scan::columns`], and nothing is read twice.
 pub trait Columns {
     /// A column in all rows of the batch.
     fn all(&mut self, column: usize) -> Result<ColumnBatch>;
@@ -163,9 +164,25 @@ const ENOUGH: usize = 32;
 /// one in 10 rows passes, it's slower.
 const FEW_PASS: usize = 64;
 
-/// The filters of a query, which all threads share.
+enum Filter<'a> {
+    Condition(BatchKernel<'a>),
+    /// With its number among all lookups.
+    Lookup(usize, Lookup<'a>),
+}
+
+impl Filter<'_> {
+    /// The columns that it needs.
+    fn reads(&self) -> &[usize] {
+        match self {
+            Filter::Condition(kernel) => &kernel.reads,
+            Filter::Lookup(_, lookup) => lookup.reads(),
+        }
+    }
+}
+
+/// The filters of a scan, which all threads share.
 pub struct Filters<'a> {
-    kernels: Vec<BatchKernel<'a>>,
+    filters: Vec<Filter<'a>>,
     /// Which columns are needed after all filters.
     needed_after: Vec<bool>,
     /// How many of the first ones can run in any order, and what's known about them.
@@ -186,24 +203,39 @@ struct TextComparison {
 
 impl<'a> Filters<'a> {
     /// `pipelines` are all that go through the table afterwards.
-    pub fn new(query: &'a Pipelines, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering) -> Self {
-        let mut needed_after = vec![false; query.columns.len()];
-        for column in pipelines.into_iter().flat_map(|pipeline| pipeline.left.reads()) {
-            needed_after[column] = true;
-            query.columns[column].comparison.iter().flat_map(|(_, columns)| columns).for_each(|column| needed_after[*column] = true);
-        }
+    pub fn new(scan: &'a Scan, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering) -> Self {
+        let needed = pipelines.into_iter().flat_map(|pipeline| pipeline.left.reads());
         // Text is so expensive to read that everything else hardly matters.
-        let has_text = query.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
+        let has_text = scan.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
         let filtering = if has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
-        let movable = &query.filters[..query.any_order];
-        let order = Shared::new(movable.iter().map(|filter| filter.reads().into_iter().map(|column| guess(&query.columns[column])).sum()));
+        Filters::with_lookups(scan, vec![], needed, filtering)
+    }
+
+    /// `needed_after` are the columns that something needs after all filters, and the matches of lookups, which are numbered
+    /// after them. With lookups, filtering always comes first.
+    pub fn with_lookups(scan: &'a Scan, lookups: Vec<Lookup<'a>>, needed_after: impl IntoIterator<Item = usize>, filtering: Filtering) -> Self {
+        let mut needed = vec![false; scan.columns.len() + lookups.len()];
+        for column in needed_after {
+            needed[column] = true;
+            let comparison = scan.columns.get(column).and_then(|column| column.comparison);
+            comparison.iter().flat_map(|(_, columns)| columns).for_each(|column| needed[*column] = true);
+        }
+        let (any_order, count) = (scan.any_order + lookups.len(), lookups.len());
+        let mut filters: Vec<Filter> = scan.filters.iter().map(|filter| Filter::Condition(BatchKernel::new(filter))).collect();
+        let lookups = lookups.into_iter().enumerate().map(|(number, lookup)| Filter::Lookup(number, lookup));
+        filters.splice(scan.any_order..scan.any_order, lookups);
+        let time = |filter: &Filter| {
+            let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
+            reads + if let Filter::Lookup(..) = filter { LOOKUP } else { 0.0 }
+        };
+        let order = Shared::new(filters[..any_order].iter().map(time));
         let comparison = |column: &PipelineColumn| column.comparison.map(|(op, columns)| TextComparison { op, columns, kernel: OnceLock::new() });
         Filters {
-            kernels: query.filters.iter().map(BatchKernel::new).collect(),
-            needed_after,
-            any_order: query.any_order,
+            filters,
+            needed_after: needed,
+            any_order,
             order,
-            comparisons: query.columns.iter().map(comparison).collect(),
+            comparisons: scan.columns.iter().map(comparison).chain((0..count).map(|_| None)).collect(),
             filtering,
             few_left: Default::default(),
         }
@@ -214,7 +246,7 @@ impl<'a> Filters<'a> {
     fn last(&self, order: &[usize]) -> Vec<usize> {
         let mut last: Vec<usize> = self.needed_after.iter().map(|needed| if *needed { order.len() } else { 0 }).collect();
         for (position, filter) in order.iter().enumerate() {
-            for &column in &self.kernels[*filter].reads {
+            for &column in self.filters[*filter].reads() {
                 last[column] = last[column].max(position);
                 self.comparisons[column].iter().flat_map(|comparison| comparison.columns).for_each(|column| last[column] = last[column].max(position));
             }
@@ -222,6 +254,9 @@ impl<'a> Filters<'a> {
         last
     }
 }
+
+/// The same for looking up a key.
+const LOOKUP: f64 = 10.0;
 
 /// Roughly how many nanoseconds a value takes, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
@@ -319,6 +354,7 @@ pub struct Batch<'a> {
     whole: Vec<Option<ColumnBatch>>,
     is_partial: Vec<bool>,
     picked: Vec<Picked>,
+    lookups: Vec<LookupBuffers>,
     /// Output of a filter.
     numbers: Vec<u32>,
     unused: Vec<u32>,
@@ -334,27 +370,30 @@ const SLACK: usize = ROWS_PER_STEP;
 
 impl<'a> Batch<'a> {
     pub fn new(filters: &'a Filters<'a>, columns: &[PipelineColumn]) -> Self {
+        let lookups = filters.filters.iter().filter(|filter| matches!(filter, Filter::Lookup(..))).count();
+        let count = columns.len() + lookups;
         let mut batch = Batch {
             filters,
-            types: columns.iter().map(|column| column.ty).collect(),
-            order: (0..filters.kernels.len()).collect(),
+            types: columns.iter().map(|column| column.ty).chain((0..lookups).map(|_| ColumnType::Int32)).collect(),
+            order: (0..filters.filters.len()).collect(),
             choice: (filters.any_order > 1 && filters.filtering != Filtering::AnyOrder).then(|| Order::new(&filters.order)),
             last: vec![],
             is_new_order: false,
             filter_first: false,
             has_read_some: false,
             can_read_some: true,
-            few_pass: vec![false; filters.kernels.len() + 1],
+            few_pass: vec![false; filters.filters.len() + 1],
             ends_at_errors: false,
             failed: None,
             rows: 0,
             is_filtered: false,
             left: None,
-            columns: vec![NOT_LOADED; columns.len()],
-            is_loaded: vec![false; columns.len()],
-            whole: vec![None; columns.len()],
-            is_partial: vec![false; columns.len()],
-            picked: columns.iter().map(|_| Picked::default()).collect(),
+            columns: vec![NOT_LOADED; count],
+            is_loaded: vec![false; count],
+            whole: vec![None; count],
+            is_partial: vec![false; count],
+            picked: (0..count).map(|_| Picked::default()).collect(),
+            lookups: (0..lookups).map(|_| LookupBuffers::default()).collect(),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
         };
@@ -433,13 +472,24 @@ impl<'a> Batch<'a> {
     }
 
     unsafe fn filter(&mut self, source: &mut dyn Columns, position: usize, state: &GroupState) -> Result<()> {
-        let number = self.order[position];
-        let kernel = &self.filters.kernels[number];
-        self.load(source, &kernel.reads, position)?;
-        let numbers = self.numbers.as_mut_ptr();
-        let (before, state) = unsafe { self.run_kernel(kernel, self.few_pass[number], |_| GroupState { rows: numbers, ..*state })? };
-        let (passed, kept) = (state.passed as usize, state.buffered as usize);
-        self.few_pass[number] = passed * FEW_PASS < before;
+        let (filters, number) = (self.filters, self.order[position]);
+        self.load(source, filters.filters[number].reads(), position)?;
+        let kept = match &filters.filters[number] {
+            Filter::Condition(kernel) => {
+                let numbers = self.numbers.as_mut_ptr();
+                let (before, state) = unsafe { self.run_kernel(kernel, self.few_pass[number], |_| GroupState { rows: numbers, ..*state })? };
+                self.few_pass[number] = state.passed as usize * FEW_PASS < before;
+                state.buffered as usize
+            }
+            Filter::Lookup(lookup_number, lookup) => {
+                let (count, buffers) = (self.count(), &mut self.lookups[*lookup_number]);
+                let kept = unsafe { lookup.run(&mut self.columns, count, self.left.as_deref(), &mut self.numbers, buffers)? };
+                // From here on, this is like a column that was read for all rows.
+                let matches = ColumnBatch { values: buffers.matches.as_ptr().cast(), valid: null() };
+                self.whole[self.types.len() - self.lookups.len() + lookup_number] = Some(matches);
+                kept
+            }
+        };
         if kept == self.count() {
             return Ok(());
         }
@@ -494,12 +544,24 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
+    /// A column in the rows that are left after all filters.
+    pub fn column(&mut self, source: &mut dyn Columns, column: usize) -> Result<ColumnBatch> {
+        self.load(source, &[column], self.order.len())?;
+        Ok(self.columns[column])
+    }
+
+    /// Runs something over the rows that are left after all filters, which gets these columns.
+    pub fn with_columns<T>(&mut self, source: &mut dyn Columns, columns: &[usize], run: impl FnOnce(&mut [ColumnBatch]) -> Result<T>) -> Result<T> {
+        self.load(source, columns, self.order.len())?;
+        run(&mut self.columns)
+    }
+
     /// Runs a pipeline over the rows that are left.
     ///
     /// # Safety
     /// The state has to be what the pipeline needs.
     pub unsafe fn run<S>(&mut self, source: &mut dyn Columns, kernel: &TableKernel, state: *mut S) -> Result<()> {
-        let (all, rows) = (self.filters.kernels.len(), self.count());
+        let (all, rows) = (self.filters.filters.len(), self.count());
         let (kernel, few_pass) = if self.is_filtered { (&kernel.left, false) } else { (&kernel.all, self.few_pass[all]) };
         self.load(source, &kernel.reads, all)?;
         unsafe { kernel.run(&mut self.columns, rows, few_pass, state) }
@@ -510,7 +572,7 @@ impl<'a> Batch<'a> {
     /// # Safety
     /// See [`Batch::run`].
     pub unsafe fn run_rows(&mut self, source: &mut dyn Columns, kernel: &TableKernel, state: impl Fn(usize) -> GroupState) -> Result<GroupState> {
-        let all = self.filters.kernels.len();
+        let all = self.filters.filters.len();
         let (kernel, few_pass) = if self.is_filtered { (&kernel.left, false) } else { (&kernel.all, self.few_pass[all]) };
         self.load(source, &kernel.reads, all)?;
         Ok(unsafe { self.run_kernel(kernel, few_pass, state)? }.1)

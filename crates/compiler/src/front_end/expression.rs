@@ -1,7 +1,7 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Output, dates, types, unsupported};
-use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Schema, Substring, TextFunction, Type};
+use super::{Output, dates, tables::TableScope, types, unsupported};
+use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
     UnaryOperator,
@@ -12,42 +12,9 @@ pub trait Scope {
     /// The column of the input that has the value of this expression. `None` if it has to be calculated.
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>>;
 
-    /// What `*` stands for.
-    fn all(&self) -> Result<Vec<Output>> {
+    /// What `*` stands for, or the same for a single table.
+    fn all(&self, _table: Option<&Ident>) -> Result<Vec<Output>> {
         unsupported("`*` without a table")
-    }
-}
-
-/// The columns of the table.
-pub struct TableScope<'a> {
-    pub schema: &'a Schema,
-}
-
-impl Scope for TableScope<'_> {
-    fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
-        let ast::Expr::Identifier(name) = expr else { return Ok(None) };
-        self.named(name).map(Some)
-    }
-
-    fn all(&self) -> Result<Vec<Output>> {
-        // Leaving them out would be a wrong result.
-        if let Some(column) = self.schema.unsupported.first() {
-            return unsupported(format!("column `{}`, {}", column.name, column.reason));
-        }
-        let columns = self.schema.columns.iter().enumerate();
-        Ok(columns.map(|(i, c)| Output { expr: Expr::column(i, c.ty), name: c.name.clone() }).collect())
-    }
-}
-
-impl TableScope<'_> {
-    pub fn named(&self, name: &Ident) -> Result<Expr> {
-        let is_named = |column: &str| column.eq_ignore_ascii_case(&name.value);
-        if let Some(column) = self.schema.unsupported.iter().find(|c| is_named(&c.name)) {
-            return unsupported(format!("column `{name}`, {}", column.reason));
-        }
-        let number = self.schema.columns.iter().position(|c| is_named(&c.name));
-        let number = number.ok_or_else(|| Error::UnknownColumn(name.value.clone()))?;
-        Ok(Expr::column(number, self.schema.columns[number].ty))
     }
 }
 
@@ -75,19 +42,22 @@ impl Scope for GroupScope<'_> {
         }
         let key = |value| self.keys.iter().position(|key| *key == value);
         let key = match expr {
-            ast::Expr::Identifier(name) => Some(key(self.table.named(name)?).ok_or_else(|| Error::NotGrouped(name.value.clone()))?),
+            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => {
+                let column = self.table.column(expr)?.expect("it's a column");
+                Some(key(column).ok_or_else(|| Error::NotGrouped(expr.to_string()))?)
+            }
             // Contains aggregates if this fails.
             _ => expression(expr, &mut self.table).ok().and_then(key),
         };
         Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
     }
 
-    fn all(&self) -> Result<Vec<Output>> {
+    fn all(&self, table: Option<&Ident>) -> Result<Vec<Output>> {
         let key = |output: Output| {
             let number = self.keys.iter().position(|key| *key == output.expr).ok_or_else(|| Error::NotGrouped(output.name.clone()))?;
             Ok(Output { expr: Expr::column(number, output.expr.ty), ..output })
         };
-        self.table.all()?.into_iter().map(key).collect()
+        self.table.all(table)?.into_iter().map(key).collect()
     }
 }
 
@@ -105,7 +75,14 @@ impl Scope for AliasScope<'_> {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         let ast::Expr::Identifier(name) = expr else { return self.input.column(expr) };
         let is_named = |output: &&Output| output.name.eq_ignore_ascii_case(&name.value);
-        let alias = self.outputs.iter().find(is_named).map(|output| output.expr.clone());
+        let mut named = self.outputs.iter().filter(is_named).map(|output| &output.expr);
+        let alias = named.next().cloned();
+        // Such as after `SELECT a.x, b.x`. If these are aliases, the first one is meant, as in DuckDB.
+        if named.any(|other| Some(other) != alias.as_ref())
+            && let Err(error @ Error::AmbiguousName(_)) = self.input.column(expr)
+        {
+            return Err(error);
+        }
         match alias {
             Some(alias) if self.alias_first => Ok(Some(alias)),
             Some(alias) => match self.input.column(expr) {
@@ -122,7 +99,10 @@ pub struct NoColumns;
 
 impl Scope for NoColumns {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
-        if let ast::Expr::Identifier(name) = expr { Err(Error::UnknownColumn(name.value.clone())) } else { Ok(None) }
+        match expr {
+            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => Err(Error::UnknownColumn(expr.to_string())),
+            _ => Ok(None),
+        }
     }
 }
 

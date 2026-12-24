@@ -163,9 +163,12 @@ pub struct UnsupportedColumn {
 
 /// A chain of operators, from the table to the result: scan, filter, aggregate, filter, sort, limit,
 /// project. Most of them are optional. Expressions refer to the columns of the operator's input.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Plan {
     Scan { schema: Schema },
+    /// Every combination of rows from several tables. Its columns are those of the first one, then those of the second one, and
+    /// so on. All conditions are in the filter after it.
+    Join { tables: Vec<Schema> },
     /// Keeps the rows for which the predicate is true, so neither false nor null.
     Filter { input: Box<Plan>, predicate: Expr },
     /// Makes a row for each distinct combination of the keys, or a single one if there are no keys.
@@ -178,6 +181,29 @@ pub enum Plan {
 }
 
 impl Plan {
+    /// Where the chain starts.
+    pub fn source(&self) -> &Plan {
+        match self {
+            Plan::Scan { .. } | Plan::Join { .. } => self,
+            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.source(),
+        }
+    }
+
+    pub fn source_mut(&mut self) -> &mut Plan {
+        match self {
+            Plan::Scan { .. } | Plan::Join { .. } => self,
+            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.source_mut(),
+        }
+    }
+
+    /// The same with a filter.
+    pub fn filtered(self, predicate: Option<Expr>) -> Plan {
+        match predicate {
+            Some(predicate) => Plan::Filter { input: Box::new(self), predicate },
+            None => self,
+        }
+    }
+
     /// The strings in the query that can be part of its result.
     pub fn constant_texts(&self) -> Vec<ConstantText> {
         let Plan::Project { columns, .. } = self else { return vec![] };
@@ -416,6 +442,14 @@ impl Expr {
         Expr { ty: self.ty, kind }
     }
 
+    /// The same expression where columns have other numbers.
+    pub fn map_columns(&self, number: &dyn Fn(usize) -> usize) -> Expr {
+        match self.kind {
+            ExprKind::Column(column) => Expr::column(number(column), self.ty),
+            _ => self.map_parts(|part| part.map_columns(number)),
+        }
+    }
+
     /// What's known about the numbers that stand for its values, given the columns of its input. For columns with
     /// floats, `input` is about their order, so it only says something about [`ExprKind::FloatOrder`].
     pub fn bounds(&self, input: &dyn Fn(usize) -> Bounds) -> Bounds {
@@ -592,6 +626,11 @@ impl Expr {
     /// Whether it's null exactly if one of its columns is.
     pub fn is_strict(&self) -> bool {
         self.strict_columns() == self.column_numbers() && self.find(|expr| expr.kind == ExprKind::Null).is_empty()
+    }
+
+    /// The condition that it isn't null.
+    pub fn is_present(self) -> Expr {
+        self.is_null().negated()
     }
 
     /// Splits it at every `AND` that isn't inside of something else.

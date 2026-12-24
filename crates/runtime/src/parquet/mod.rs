@@ -17,7 +17,7 @@ use crate::{
     storage::{End, InMemory, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, FirstKey, Pipelines, TimeUnit, UnsupportedColumn};
+use compiler::{ColumnBatch, FirstKey, Scan, TimeUnit, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, TAIL, footer_len};
 use std::{
@@ -172,7 +172,7 @@ impl ParquetTable {
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
     /// groups where no row can pass the filter, according to the footer, and the last ones if the others
     /// have enough rows.
-    pub(crate) fn morsels(&self, Pipelines { columns, conditions, text_conditions, enough, .. }: &Pipelines) -> Vec<(Morsel, Fetch)> {
+    pub(crate) fn morsels(&self, Scan { columns, conditions, text_conditions, enough, .. }: &Scan) -> Vec<(Morsel, Fetch)> {
         let (mut morsels, mut rows, stored) = (vec![], 0, stored_columns(columns));
         for (i, file) in self.files.iter().enumerate() {
             for (row_group, group) in file.metadata.row_groups.iter().enumerate() {

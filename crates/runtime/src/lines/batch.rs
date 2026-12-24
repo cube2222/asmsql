@@ -7,7 +7,7 @@ use crate::{
     kernels::converter,
     sink::BATCH,
 };
-use compiler::{ColumnBatch, ColumnType, Fields, PipelineColumn, Pipelines, ROWS_PER_STEP, Text, Type, parse_value};
+use compiler::{ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, Text, Type, parse_value};
 use std::ptr::null;
 
 /// Kernels can work on a few more rows than there are.
@@ -56,9 +56,9 @@ struct Field {
 }
 
 impl<'a> ScanPlan<'a> {
-    pub fn new(table: &LineTable, pipelines: &Pipelines, kernels: &'a TextKernels<'a>) -> Self {
-        let sides = |column: usize| pipelines.columns[column].comparison.map_or(vec![column], |(_, sides)| sides.to_vec());
-        let filtered: Vec<usize> = pipelines.filters.iter().flat_map(|filter| filter.reads()).flat_map(sides).collect();
+    pub fn new(table: &LineTable, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
+        let sides = |column: usize| scan.columns[column].comparison.map_or(vec![column], |(_, sides)| sides.to_vec());
+        let filtered: Vec<usize> = scan.filters.iter().chain(scan.lookups.iter().map(|lookup| &lookup.key.pipeline)).flat_map(|filter| filter.reads()).flat_map(sides).collect();
         let field = |(column, outputs): (usize, Vec<usize>)| {
             let ty = table.columns[column].ty;
             Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), outputs }
@@ -400,7 +400,7 @@ mod tests {
         lines::{Marks, State},
         storage::InMemory,
     };
-    use compiler::LINES_SLACK;
+    use compiler::{LINES_SLACK, Pipelines};
     use std::sync::Arc;
 
     /// Others may look at what's in place of a null. That's never a string from an earlier batch, which may not exist anymore,
@@ -416,8 +416,8 @@ mod tests {
             let table = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap();
             let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
             let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
-            let kernels = TextKernels::new(&pipelines.columns);
-            let scan = Scan::new(&table, 1 << 20, &pipelines, &kernels);
+            let kernels = TextKernels::new(&pipelines.scan.columns);
+            let scan = Scan::new(&table, 1 << 20, &pipelines.scan, &kernels);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
             table.format.explore(bytes, &scan.plan.columns, &mut marks);

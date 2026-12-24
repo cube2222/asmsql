@@ -12,6 +12,7 @@ mod front_end;
 mod generate;
 mod hash;
 mod interpret;
+mod joins;
 mod lines;
 mod pipeline;
 mod plan;
@@ -19,7 +20,7 @@ mod snappy;
 mod sort;
 mod text;
 
-pub use build::MOST_WORDS_TO_MOVE;
+pub use build::{ColumnSource, LastStage, MOST_WORDS_TO_MOVE, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
@@ -28,10 +29,11 @@ pub use generate::{
     ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{Results, Rows};
+pub use joins::{Finished, JoinKey, JoinRule, JoinTable, Joins, Stage};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyText, Kind, Layout, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
-    PipelineColumn, Pipelines, Select, Step, Totals, Value,
+    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
+    PipelineColumn, Pipelines, Scan, Select, Step, Totals, Value,
 };
 pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
@@ -51,6 +53,8 @@ pub enum Error {
     Unsupported(String),
     #[error("there is no column `{0}`")]
     UnknownColumn(String),
+    #[error("the name `{0}` is ambiguous, because several tables or columns have it")]
+    AmbiguousName(String),
     #[error("column `{0}` is neither in `GROUP BY` nor in an aggregate")]
     NotGrouped(String),
     #[error("the result of a sum doesn't fit in 64 bits")]

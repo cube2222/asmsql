@@ -2,16 +2,18 @@
 
 pub(crate) mod dates;
 mod expression;
+mod tables;
 mod types;
 
 use crate::{Error, Expr, ExprKind, Plan, Result, Schema, SortKey, Type};
-use expression::{AliasScope, GroupScope, NoColumns, Scope, TableScope, expression, integer, predicate};
+use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
 use sqlparser::{
     ast::{self, SelectItem, SetExpr, Statement},
     dialect::DuckDbDialect,
     parser::{Parser, ParserError},
     tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
+use tables::{FromClause, TableScope, Tables};
 
 #[derive(Debug, PartialEq)]
 pub struct Query {
@@ -24,12 +26,14 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(Error::Unsupported(what.to_string()))
 }
 
-/// `schema_of` looks up a table by name.
-pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnOnce(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
+/// `schema_of` looks up a table by name. It's called for each table in `FROM`, in order.
+pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
     let statements = statements(sql).map_err(Error::from)?;
     let query = Clauses::new(statements)?;
-    let schema = schema_of(&table(&query.select)?)?;
-    Ok(query.resolve(schema)?)
+    let from = FromClause::new(&query.select.from)?;
+    let schemas = from.tables.iter().map(|table| &table.name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
+    let (tables, joined) = from.resolve(schemas)?;
+    Ok(query.resolve(tables, joined)?)
 }
 
 fn statements(sql: &str) -> std::result::Result<Vec<Statement>, ParserError> {
@@ -102,9 +106,11 @@ impl Clauses {
         Ok(Clauses { select: *select, order_by, limit, offset })
     }
 
-    fn resolve(&self, schema: Schema) -> Result<Query> {
-        let mut table = TableScope { schema: &schema };
+    /// `joined` are the conditions of all joins.
+    fn resolve(&self, tables: Tables, joined: Option<Expr>) -> Result<Query> {
+        let mut table = tables.scope();
         let filter = self.select.selection.as_ref().map(|filter| predicate(filter, &mut table)).transpose()?;
+        let filter = joined.into_iter().chain(filter).reduce(types::and);
         let mut grouped = vec![];
         for key in keys(&self.select)? {
             let key = expression(self.grouped_by(key, &table)?, &mut table)?;
@@ -113,12 +119,12 @@ impl Clauses {
             }
         }
 
-        let mut groups = GroupScope { table: TableScope { schema: &schema }, keys: grouped, aggregates: vec![] };
+        let mut groups = GroupScope { table, keys: grouped, aggregates: vec![] };
         // Without any aggregates, a query is about rows, unless it has other parts that only make sense for groups.
         let is_grouped = !groups.keys.is_empty() || self.select.having.is_some();
         let of_rows = if is_grouped { None } else { Some(self.outputs(&mut table)) };
         let (input, (outputs, sort)) = match of_rows {
-            Some(Ok(result)) => (filtered(Plan::Scan { schema }, filter), result),
+            Some(Ok(result)) => (tables.into_plan().filtered(filter), result),
             other => {
                 let result = match (self.outputs(&mut groups), other) {
                     // It has no groups after all, so there was something else that failed before.
@@ -128,8 +134,8 @@ impl Clauses {
                 let mut scope = AliasScope { input: &mut groups, outputs: &result.0, alias_first: false };
                 let having = self.select.having.as_ref().map(|having| predicate(having, &mut scope)).transpose()?;
                 let GroupScope { keys, aggregates, .. } = groups;
-                let input = Box::new(filtered(Plan::Scan { schema }, filter));
-                (filtered(Plan::Aggregate { input, keys, aggregates }, having), result)
+                let input = Box::new(tables.into_plan().filtered(filter));
+                (Plan::Aggregate { input, keys, aggregates }.filtered(having), result)
             }
         };
         let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort } };
@@ -226,17 +232,6 @@ fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
     Ok(SortKey { expr, descending, nulls_first: options.nulls_first.unwrap_or(false) })
 }
 
-fn table(select: &ast::Select) -> Result<String> {
-    let [from] = &select.from[..] else { return unsupported("more than one table") };
-    match &from.relation {
-        ast::TableFactor::Table { name, .. } if name.to_string() == from.to_string() => match &name.0[..] {
-            [ast::ObjectNamePart::Identifier(name)] => Ok(name.value.clone()),
-            _ => unsupported(name),
-        },
-        _ => unsupported(from),
-    }
-}
-
 fn keys(select: &ast::Select) -> Result<&[ast::Expr]> {
     match &select.group_by {
         ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => Ok(keys),
@@ -246,19 +241,17 @@ fn keys(select: &ast::Select) -> Result<&[ast::Expr]> {
 
 fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Vec<Output>> {
     let (expr, name) = match item {
+        SelectItem::UnnamedExpr(expr @ ast::Expr::CompoundIdentifier(names)) => (expr, names.last().expect("it has a name").to_string()),
         SelectItem::UnnamedExpr(expr) => (expr, expr.to_string()),
         SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
-        SelectItem::Wildcard(_) if item.to_string() == "*" => return scope.all(),
+        SelectItem::Wildcard(_) if item.to_string() == "*" => return scope.all(None),
+        SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(name), _) if item.to_string() == format!("{name}.*") => {
+            let [ast::ObjectNamePart::Identifier(table)] = &name.0[..] else { return unsupported(item) };
+            return scope.all(Some(table));
+        }
         _ => return unsupported(item),
     };
     Ok(vec![Output { expr: expression(expr, scope)?, name }])
-}
-
-fn filtered(input: Plan, predicate: Option<Expr>) -> Plan {
-    match predicate {
-        Some(predicate) => Plan::Filter { input: Box::new(input), predicate },
-        None => input,
-    }
 }
 
 #[cfg(test)]
@@ -278,7 +271,7 @@ mod tests {
         let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            Ok(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported })
+            Ok(Schema { most_rows: 10, estimated_rows: 10, columns: columns.clone(), unsupported: unsupported.clone() })
         })
     }
 
@@ -713,6 +706,57 @@ mod tests {
         }
     }
 
+    /// The columns of the result by their numbers in all tables together, with their names, and the filter. The tables are `a` with
+    /// `k` and `x`, `b` with `k`, `x` and `y`, and `dir/c.parquet` with `k` and `z`.
+    fn joined(sql: &str) -> Result<(Vec<(usize, String)>, Option<Expr>)> {
+        let Query { plan, names } = parse(sql, |table| {
+            let columns: &[&str] = match table {
+                "a" => &["k", "x"],
+                "b" => &["k", "x", "y"],
+                _ => &["k", "z"],
+            };
+            let columns = columns.iter().map(|name| Column::new(*name, Type::Int32, false)).collect();
+            Ok::<_, Error>(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] })
+        })?;
+        let Plan::Project { input, columns } = plan else { panic!("{sql}") };
+        let filter = if let Plan::Filter { predicate, .. } = *input { Some(predicate) } else { None };
+        Ok((columns.iter().map(Expr::column_number).zip(names).collect(), filter))
+    }
+
+    #[test]
+    fn names_in_several_tables() {
+        let columns = |sql: &str| joined(sql).unwrap().0.into_iter().map(|(number, name)| format!("{name}{number}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(columns("select * from a, b"), "k0 x1 k2 x3 y4");
+        assert_eq!(columns("select b.*, a.x, Y, b.X as z from a cross join b"), "k2 x3 y4 x1 Y4 z3");
+        assert_eq!(columns("select * from a join b using (k)"), "k0 x1 x3 y4");
+        assert_eq!(columns("select k, b.k, b.* from a join b using (k)"), "k0 k2 k2 x3 y4");
+        assert_eq!(columns("select * from a join b using (k, x, k) join 'dir/c.parquet' using (k)"), "k0 x1 y4 z6");
+        assert_eq!(columns("select c.z, \"dir/c.parquet\".k from 'dir/c.parquet', a"), "z1 k0");
+        assert_eq!(columns("select t.x, u.x from a t, a as u"), "x1 x3");
+        assert_eq!(columns("select a.x, b.y from a, b order by x"), "x1 y4");
+        for sql in [
+            "select x from a, b", "select a.k from a, a", "select a.x, b.x from a, b order by x", "select x from a, b order by y", "select a.k from a join b on a.k = x",
+            "select a.x from a join b on a.k = b.k join c using (k)",
+        ] {
+            assert!(matches!(joined(sql), Err(Error::AmbiguousName(_))), "{sql}: {:?}", joined(sql));
+        }
+        // Without its own name if there's another one, and not in a join before it.
+        for sql in ["select a.y from a, b", "select d.x from a, b", "select a.x from a as t, b", "select a.k from a join b on z = 1 join c on true", "select 1 from a join b using (y)", "select d.* from a, b"] {
+            assert!(matches!(joined(sql), Err(Error::UnknownColumn(_))), "{sql}: {:?}", joined(sql));
+        }
+    }
+
+    #[test]
+    fn conditions_of_joins() {
+        let filter = |from: &str| joined(&format!("select a.k from {from}")).unwrap().1;
+        let expected = filter("a, b where a.k = b.k and a.x < b.y");
+        assert_eq!(filter("a join b on a.k = b.k where a.x < b.y"), expected);
+        assert_eq!(filter("a inner join b on a.k = b.k and a.x < b.y"), expected);
+        assert_eq!(filter("a join b using (k) where a.x < y"), expected);
+        assert_eq!(filter("a, b"), None);
+        assert_eq!(filter("a join b using (k) join c using (k)"), filter("a, b, c where a.k = b.k and a.k = c.k"));
+    }
+
     /// Nothing may be ignored silently, because that would give wrong results.
     #[test]
     fn regular_expressions_of_a_word_are_patterns() {
@@ -761,9 +805,12 @@ mod tests {
             "select sum(a) from ints group by ()",
             "select sum(a) from ints group by rollup (a)",
             "select sum(a) from ints group by grouping sets ((a), ())",
-            "select sum(a) from ints, ints",
-            "select sum(a) from ints join ints on true",
-            "select sum(a) from ints as t",
+            "select sum(a) from ints left join ints on true",
+            "select sum(a) from ints semi join ints on true",
+            "select sum(a) from ints natural join ints",
+            "select sum(a) from (ints join ints on true)",
+            "select sum(a) from ints as t (x, y)",
+            "select sum(main.ints.a) from ints",
             "select sum(a) from main.ints",
             "select sum(a) from (select * from ints)",
             "with t as (select 1) select sum(a) from ints",

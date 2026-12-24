@@ -23,13 +23,18 @@ impl<'a> Kernels<'a> {
     }
 }
 
+/// How many rows a state may have. With joins, there can be any number of them in a morsel, and up to 2^31 of them never overflow.
+const MOST_ROWS: usize = 1 << 30;
+
 /// What a single thread has calculated so far.
 pub struct Worker<'a> {
     query: &'a Totals,
     kernels: &'a Kernels<'a>,
     batch: Batch<'a>,
     state: Vec<i64>,
-    /// The same for all morsels that ended. They never overflow. Texts stay in the state.
+    /// How many rows it has seen.
+    rows: usize,
+    /// The same for all states before. They never overflow. Texts stay in the state.
     totals: Vec<i128>,
     texts: GroupTexts<'a>,
     /// Row numbers, passed from one loop to the next.
@@ -41,12 +46,24 @@ impl<'a> Worker<'a> {
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
         let numbers = if kernels.texts.is_some() { vec![0; BATCH + 8] } else { vec![] };
-        Worker { query, kernels, batch, state: vec![0; fields], totals: vec![0; fields], texts: GroupTexts::new(layout, memory), numbers }
+        Worker { query, kernels, batch, state: vec![0; fields], rows: 0, totals: vec![0; fields], texts: GroupTexts::new(layout, memory), numbers }
     }
 
-    /// How many rows of the morsel have passed the filter so far.
+    /// How many rows of the state have passed the filter.
     fn passed(&self) -> Option<usize> {
         self.query.passed.map(|field| self.state[field] as usize)
+    }
+
+    /// Adds the state to the totals, and starts a new one.
+    fn finish_state(&mut self) {
+        self.rows = 0;
+        let fields = &self.query.rows.layout.fields;
+        for ((total, slot), field) in self.totals.iter_mut().zip(&mut self.state).zip(fields) {
+            if let Merge::Text { .. } | Merge::Rest = field.merge {
+                continue;
+            }
+            merge(total, widen(std::mem::take(slot), field.merge), field.merge);
+        }
     }
 }
 
@@ -67,17 +84,15 @@ impl Sink for Worker<'_> {
             }
         }
         self.batch.end(self.passed().zip(before).map_or(rows, |(after, before)| after - before));
+        self.rows += rows;
+        if self.rows >= MOST_ROWS {
+            self.finish_state();
+        }
         Ok(())
     }
 
     fn end_morsel(&mut self) {
-        let fields = &self.query.rows.layout.fields;
-        for ((total, slot), field) in self.totals.iter_mut().zip(&mut self.state).zip(fields) {
-            if let Merge::Text { .. } | Merge::Rest = field.merge {
-                continue;
-            }
-            merge(total, widen(std::mem::take(slot), field.merge), field.merge);
-        }
+        self.finish_state();
     }
 }
 

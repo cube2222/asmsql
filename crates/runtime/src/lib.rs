@@ -4,6 +4,7 @@ mod batch;
 mod bound;
 mod first;
 mod groups;
+mod joins;
 mod kernels;
 mod limit;
 mod lines;
@@ -23,8 +24,9 @@ mod text;
 mod totals;
 
 pub use batch::Filtering;
-pub use compiler::{Column, ColumnType, Schema, Type};
+pub use compiler::{Column, ColumnType, Finished, JoinRule, Joins, Schema, Stage, Type};
 pub use groups::{GroupOptions, Strategy};
+pub use joins::JoinOptions;
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
@@ -37,7 +39,7 @@ pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use batch::{Batch, Filters, TableKernel, TextKernels};
-use compiler::{Kind, Pipelines};
+use compiler::{Kind, Pipelines, Scan};
 use limit::QueryMemory;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
@@ -132,12 +134,13 @@ pub struct Options {
     /// The most memory that data from files may take, before decompressing it. A single morsel can
     /// still take more.
     pub memory: usize,
-    /// The most memory that a query may take for its groups, for rows that are sorted, and for its result. If
-    /// it needs more, it fails.
+    /// The most memory that a query may take for its groups, for rows that are sorted, for tables that are joined, and for its
+    /// result. If it needs more, it fails.
     pub query_memory: usize,
     pub filtering: Filtering,
     pub groups: GroupOptions,
     pub sort: SortOptions,
+    pub joins: JoinOptions,
     pub s3: S3Options,
     pub lines: LineOptions,
 }
@@ -153,6 +156,7 @@ impl Default for Options {
             filtering: Filtering::Adaptive,
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
+            joins: JoinOptions::default(),
             s3: S3Options::default(),
             lines: LineOptions::default(),
         }
@@ -241,45 +245,57 @@ impl Engine {
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
         let before = Compiled::so_far();
-        let mut table = None;
+        let mut tables: Vec<(String, Arc<Table>)> = vec![];
         let query = compiler::parse(sql, |name| {
-            let table = table.insert(self.table(name, cancel)?);
+            // The same one can come several times.
+            let known = tables.iter().find(|(other, _)| other == name).map(|(_, table)| table.clone());
+            let table = known.map_or_else(|| self.table(name, cancel), Ok)?;
+            tables.push((name.into(), table.clone()));
             Ok::<_, Error>(table.schema())
         })?;
-        let table = table.expect("the query has a table");
-        let pipelines = Pipelines::new(&query.plan, self.options.groups.hash_mask)?;
-        let rows = self.run(&table, &pipelines, cancel)?.with_constants(query.plan.constant_texts());
+        let tables: Vec<Arc<Table>> = tables.into_iter().map(|(_, table)| table).collect();
+        let hash_mask = self.options.groups.hash_mask;
+        let rows = match Joins::new(&query.plan, hash_mask)? {
+            Some(joins) => self.run_joins(&tables, &joins, cancel)?,
+            None => {
+                let pipelines = Pipelines::new(&query.plan, hash_mask)?;
+                // Finding and converting fields is so expensive that everything else hardly matters.
+                let is_expensive = matches!(*tables[0], Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
+                let filtering = if is_expensive { Filtering::First } else { self.options.filtering };
+                let input = WholeTable { engine: self, table: &tables[0], scan: &pipelines.scan };
+                self.run(&input, &pipelines, filtering, &QueryMemory::new(self.options.query_memory), cancel)?
+            }
+        };
+        let rows = rows.with_constants(query.plan.constant_texts());
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
-        self.io.spawn_blocking(move || drop(table));
+        self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before) })
     }
 
-    fn run(&self, table: &Table, pipelines: &Pipelines, cancel: &Cancel) -> Result<Rows> {
-        if pipelines.kind.output().limit == Some(0) {
+    /// Runs the pipelines of a query over all rows of the input.
+    fn run(&self, input: &impl Input, pipelines: &Pipelines, filtering: Filtering, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let Pipelines { scan, kind } = pipelines;
+        if kind.output().limit == Some(0) {
             return Ok(Rows::default());
         }
-        let memory = QueryMemory::new(self.options.query_memory);
         let stop = Stop::new(cancel);
-        // Finding and converting fields is so expensive that everything else hardly matters.
-        let is_expensive = matches!(table, Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
-        let filtering = if is_expensive { Filtering::First } else { self.options.filtering };
-        match &pipelines.kind {
+        match kind {
             Kind::Rows(select) => {
-                let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(pipelines, [&select.rows], filtering));
-                let shared = rows::Results::new(&select.output, &memory, &stop);
-                let workers = self.scan(table, pipelines, &stop, || Ok(rows::Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.columns))))?;
+                let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(scan, [&select.rows], filtering));
+                let shared = rows::Results::new(&select.output, memory, &stop);
+                let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &kernel, Batch::new(&filters, &scan.columns))))?;
                 rows::finish(&shared, workers, &self.options, cancel)
             }
             Kind::Totals(totals) => {
                 let kernels = totals::Kernels::new(totals);
-                let filters = Filters::new(pipelines, totals.aggregates.iter().chain(&totals.texts), filtering);
-                let workers = self.scan(table, pipelines, &stop, || Ok(totals::Worker::new(totals, &kernels, &memory, Batch::new(&filters, &pipelines.columns))))?;
+                let filters = Filters::new(scan, totals.aggregates.iter().chain(&totals.texts), filtering);
+                let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &kernels, memory, Batch::new(&filters, &scan.columns))))?;
                 totals::finish(totals, workers)
             }
             Kind::Groups(grouping) => {
-                let filters = Filters::new(pipelines, [&grouping.aggregate, &grouping.partition_rows], filtering);
-                let shared = groups::Groups::new(grouping, &self.options, &memory);
-                let workers = self.scan(table, pipelines, &stop, || groups::Worker::new(&shared, Batch::new(&filters, &pipelines.columns)))?;
+                let filters = Filters::new(scan, [&grouping.aggregate, &grouping.partition_rows], filtering);
+                let shared = groups::Groups::new(grouping, &self.options, memory);
+                let workers = input.read(&stop, || groups::Worker::new(&shared, Batch::new(&filters, &scan.columns)))?;
                 groups::finish(&shared, workers, cancel)
             }
         }
@@ -311,11 +327,11 @@ impl Engine {
     fn scan<S: Sink + Send>(
         &self,
         table: &Table,
-        pipelines: &Pipelines,
+        scan: &Scan,
         stop: &Stop,
         start: impl Fn() -> Result<S> + Sync,
     ) -> Result<Vec<S>> {
-        let Pipelines { columns, enough, .. } = pipelines;
+        let Scan { columns, enough, .. } = scan;
         let (sender, ready) = crossbeam_channel::unbounded();
         let mut fetching = None;
         let kernels = &TextKernels::new(columns);
@@ -323,14 +339,16 @@ impl Engine {
         match table {
             Table::Memory(table) => {
                 table.morsels(*enough).for_each(|m| sender.send(Ok(Morsel::Memory(m))).expect("the queue is open"));
+                threads = threads.min(sender.len().max(1));
                 drop(sender);
             }
             Table::Parquet(table) => {
-                let (mut morsels, pool) = (table.morsels(pipelines), self.read_buffers.clone());
-                let best = pipelines.best_first().map(|(key, needed)| table.best_first(&mut morsels, key, needed));
-                if let Some(bound) = best.clone().filter(|_| !pipelines.is_filtered) {
+                let (mut morsels, pool) = (table.morsels(scan), self.read_buffers.clone());
+                let best = scan.best_first.as_ref().map(|(key, needed)| table.best_first(&mut morsels, key, *needed));
+                if let Some(bound) = best.clone().filter(|_| !scan.is_filtered) {
                     stop.tighten(bound);
                 }
+                threads = threads.min(morsels.len().max(1));
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 // The network should be busy right away.
                 let most = if table.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };
@@ -338,7 +356,7 @@ impl Engine {
                     // At least the ones that can be this good are read in any case.
                     Some(bound) => first(morsels.partition_point(|(_, fetch)| bound.admits(&fetch.least)).max(self.options.threads)).min(most),
                     // The first morsel of each thread can be enough.
-                    None if pipelines.can_end_early() => first(self.options.threads).min(START_MEMORY),
+                    None if scan.can_end_early => first(self.options.threads).min(START_MEMORY),
                     None => most,
                 };
                 let budget = Budget::new(start, self.options.memory - table.in_memory());
@@ -347,7 +365,7 @@ impl Engine {
             }
             Table::Lines(table) => {
                 let (piece, in_order) = table.piece_size(*enough);
-                lines = Some(lines::Scan::new(table, piece, pipelines, kernels));
+                lines = Some(lines::Scan::new(table, piece, scan, kernels));
                 let morsels = table.morsels(piece);
                 let first = |count: usize| table.morsels(piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 let most = self.options.memory - table.in_memory().min(self.options.memory / 2);
@@ -359,7 +377,7 @@ impl Engine {
                     }
                     // If the lines are longer than in the sample, it goes on after these.
                     () if let Some(rows) = *enough => Budget::new(table.usual_size(rows).saturating_add(first(1)), most),
-                    () if pipelines.can_end_early() => Budget::new(first(threads), most),
+                    () if scan.can_end_early => Budget::new(first(threads), most),
                     () if table.is_remote() => Budget::new(most, most),
                     () => Budget::new(START_MEMORY.max(first(2 * threads)), most),
                 };
@@ -384,6 +402,25 @@ impl Engine {
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);
         Ok(sinks)
+    }
+}
+
+/// Where the rows of a query come from.
+trait Input {
+    /// Passes all of them to sinks, one for each thread, and returns these.
+    fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>>;
+}
+
+/// A query over a single table.
+struct WholeTable<'a> {
+    engine: &'a Engine,
+    table: &'a Table,
+    scan: &'a Scan,
+}
+
+impl Input for WholeTable<'_> {
+    fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
+        self.engine.scan(self.table, self.scan, stop, start)
     }
 }
 

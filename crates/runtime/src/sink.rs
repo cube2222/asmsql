@@ -31,7 +31,7 @@ pub trait Sink {
         Err(error)
     }
 
-    /// Called after the last batch of a morsel, which can have up to 2^31 rows.
+    /// Called after the last batch of a morsel.
     fn end_morsel(&mut self) {}
 }
 

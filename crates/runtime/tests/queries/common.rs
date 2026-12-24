@@ -564,7 +564,11 @@ fn sql_type(ty: Type) -> String {
 
 /// A statement that creates the table `t` in DuckDB, via a CSV file.
 pub fn create_table(columns: &[TestColumn], directory: &Path) -> String {
-    let path = directory.join("data.csv");
+    create_named_table("t", columns, directory)
+}
+
+pub fn create_named_table(name: &str, columns: &[TestColumn], directory: &Path) -> String {
+    let path = directory.join(format!("{name}.data.csv"));
     let mut csv = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
     for row in 0..columns[0].values.len() {
         for (i, column) in columns.iter().enumerate() {
@@ -582,7 +586,7 @@ pub fn create_table(columns: &[TestColumn], directory: &Path) -> String {
     let declared: Vec<String> = columns.iter().map(|c| format!("{} {}{}", c.name, sql_type(c.ty), not_null(c))).collect();
     let types: Vec<String> = columns.iter().map(|c| format!("'{}': '{}'", c.name, sql_type(c.ty))).collect();
     let options = format!("auto_detect = false, delim = ',', header = false, nullstr = 'N', columns = {{{}}}", types.join(", "));
-    format!("CREATE TABLE t ({});\nINSERT INTO t SELECT * FROM read_csv('{}', {options});\n", declared.join(", "), path.display())
+    format!("CREATE TABLE {name} ({});\nINSERT INTO {name} SELECT * FROM read_csv('{}', {options});\n", declared.join(", "), path.display())
 }
 
 /// A value of a result, from either engine. `None` in its place is null.
@@ -670,6 +674,7 @@ pub fn results(setup: &str, queries: &[String]) -> Vec<Result<Vec<Row>, String>>
     let (output, errors) = duckdb_with_errors(&format!("{setup}{script}"));
     let cell = |cell: &str| (cell != "NULL").then(|| Cell::parse(cell));
     let (output_end, error_end) = (format!("{END}\n"), format!("Invalid Input Error: {END}\n"));
+    let last = errors.lines().last().unwrap_or_default().to_string();
     let (outputs, errors) = (output.split_terminator(&output_end), errors.split_terminator(&error_end));
     let results: Vec<_> = outputs
         .zip(errors)
@@ -678,7 +683,7 @@ pub fn results(setup: &str, queries: &[String]) -> Vec<Result<Vec<Row>, String>>
             if error.trim().is_empty() { Ok(rows) } else { Err(error.trim().to_string()) }
         })
         .collect();
-    assert_eq!(results.len(), queries.len());
+    assert_eq!(results.len(), queries.len(), "DuckDB has stopped: {last}");
     results
 }
 

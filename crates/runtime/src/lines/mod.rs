@@ -29,7 +29,7 @@ use crate::{
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
-use compiler::{Converter, LINES_SLACK, NullsFn, Pipelines, Text};
+use compiler::{Converter, LINES_SLACK, NullsFn, Text};
 use marks::Marks;
 use sample::Density;
 use split::{Joined, Piece, STATES, Split, State};
@@ -360,10 +360,10 @@ struct FileScan {
 }
 
 impl<'a> Scan<'a> {
-    pub fn new(table: &'a LineTable, piece: usize, pipelines: &Pipelines, kernels: &'a TextKernels<'a>) -> Self {
+    pub fn new(table: &'a LineTable, piece: usize, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
         let first = first_morsels(&table.files, piece).into_iter();
         let files = table.files.iter().zip(first).map(|(file, first)| FileScan { split: Split::new(file.pieces(piece)), first, finders: OnceLock::new() }).collect();
-        Scan { table, plan: batch::ScanPlan::new(table, pipelines, kernels), files, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
+        Scan { table, plan: batch::ScanPlan::new(table, scan, kernels), files, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also

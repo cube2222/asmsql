@@ -600,11 +600,11 @@ impl Batch {
 
     /// Runs the filters on their own. Returns the rows that are left, or what went wrong.
     fn filtered(&self, pipelines: &Pipelines, nulls: bool, bound: &[u64], random: &mut Random) -> std::result::Result<Batch, u64> {
-        let mut left = self.some(&(0..self.rows as u32).collect::<Vec<_>>(), &pipelines.columns, random);
+        let mut left = self.some(&(0..self.rows as u32).collect::<Vec<_>>(), &pipelines.scan.columns, random);
         // The first ones can run in any order.
-        let mut order: Vec<usize> = (0..pipelines.filters.len()).collect();
-        (1..pipelines.any_order).for_each(|i| order.swap(i, random.below(i + 1)));
-        for filter in order.into_iter().map(|number| &pipelines.filters[number]) {
+        let mut order: Vec<usize> = (0..pipelines.scan.filters.len()).collect();
+        (1..pipelines.scan.any_order).for_each(|i| order.swap(i, random.below(i + 1)));
+        for filter in order.into_iter().map(|number| &pipelines.scan.filters[number]) {
             let mut memory = Memory::new(&Layout::default(), 1, 0, random);
             memory.bound = bound.to_vec();
             memory.state[0].bound = memory.bound.as_ptr();
@@ -617,7 +617,7 @@ impl Batch {
             }
             memory.rows.truncate(memory.state[0].buffered as usize);
             assert!(memory.rows.iter().map(|row| *row as usize).eq(expected.buffer.iter().map(|(row, _)| *row)));
-            left = left.some(&memory.rows, &pipelines.columns, random);
+            left = left.some(&memory.rows, &pipelines.scan.columns, random);
         }
         Ok(left)
     }
@@ -713,7 +713,7 @@ fn totals() {
         let mut done = true;
         // The second batch has to continue with what the first one left.
         for _ in 0..2 {
-            let batch = Batch::new(&pipelines.columns, &schema, nulls, &mut random);
+            let batch = Batch::new(&pipelines.scan.columns, &schema, nulls, &mut random);
             let statuses: Vec<u64> = aggregates.iter().map(|pipeline| batch.interpret(&pipeline.all, &mut expected)).collect();
             let status = statuses.iter().copied().find(|status| *status != DONE).unwrap_or(DONE);
             // Filtering first has the same result.
@@ -919,7 +919,7 @@ fn conditions_with_nulls() {
         let aggregate = &grouping.aggregate.all;
         let mut memory = Memory::new(&aggregate.layout, grouping.output.width, 100, random);
         let mut expected = memory.results();
-        let batch = Batch::new(&pipelines.columns, &schema, true, random);
+        let batch = Batch::new(&pipelines.scan.columns, &schema, true, random);
         assert_eq!(batch.interpret(aggregate, &mut expected), DONE);
         let ranges = [batch.memory(), memory.ranges()].concat();
         assert_eq!(run(aggregate, true, &batch.columns, batch.rows, &mut memory.state, ranges, random), DONE);
@@ -972,7 +972,7 @@ fn pipelines_know_whether_they_can_fail() {
 #[test]
 fn sums_over_huge_tables() {
     let columns = vec![Column::new("a", Type::Int32, false)];
-    let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(Schema { most_rows: 1 << 40, estimated_rows: 1 << 40, columns, unsupported: vec![] })).unwrap();
+    let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(Schema { most_rows: 1 << 40, estimated_rows: 1 << 40, columns: columns.clone(), unsupported: vec![] })).unwrap();
     let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
     let Kind::Totals(totals) = &pipelines.kind else { panic!() };
     let mut results = Results { slots: vec![0; totals.rows.layout.fields.len()], ..Default::default() };
@@ -1119,7 +1119,7 @@ fn plain_rows() {
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let Select { rows, output } = &**select;
         let nulls = random.chance(50);
-        let batch = Batch::new(&pipelines.columns, &schema, nulls, random);
+        let batch = Batch::new(&pipelines.scan.columns, &schema, nulls, random);
         let context = || format!("seed {seed}\n{pipelines}");
         let done = check_rows(output, batch.rows, random, &context, |memory, random| {
             let mut expected = memory.results();
@@ -1349,7 +1349,7 @@ fn groups() {
         let mut expected = memory.results();
         for _ in 0..random.below(5) {
             let nulls = random.below(2) == 0;
-            let batch = Batch::new(&pipelines.columns, &schema, nulls, random);
+            let batch = Batch::new(&pipelines.scan.columns, &schema, nulls, random);
             for pipeline in [random.pick(&[aggregate, aggregate_new]), partition_rows] {
                 let status = batch.interpret(&pipeline.all, &mut expected);
                 // Filtering first has the same result.
@@ -1423,8 +1423,8 @@ fn layouts() {
     let types = |rows, max, sql: &str| {
         let column = |name: &str, nullable, max: i64| Column { min: -max, max, ..Column::new(name, Type::Int64, nullable) };
         let texts = [("s", false), ("t", true)].map(|(name, nullable)| Column::new(name, Type::Text, nullable));
-        let columns = [column("k", false, i64::MAX), column("n", true, max), column("v", false, max)].into_iter().chain(texts).collect();
-        let query = parse(sql, |_| Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns, unsupported: vec![] })).unwrap();
+        let columns: Vec<Column> = [column("k", false, i64::MAX), column("n", true, max), column("v", false, max)].into_iter().chain(texts).collect();
+        let query = parse(sql, |_| Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns: Vec::clone(&columns), unsupported: vec![] })).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
         let Kind::Groups(grouping) = pipelines.kind else { panic!() };
         let layout = grouping.merge.layout;

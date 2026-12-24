@@ -485,8 +485,8 @@ mod tests {
         let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
         let stop = Stop::new(&cancel);
         let shared = Results::new(&select.output, &memory, &stop);
-        let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(&pipelines, [&select.rows], Filtering::Adaptive));
-        let mut worker = Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.columns));
+        let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(&pipelines.scan, [&select.rows], Filtering::Adaptive));
+        let mut worker = Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.scan.columns));
         for (number, value) in batches.iter().enumerate() {
             worker.start_morsel(number);
             unsafe { worker.batch(&mut Repeated([*value; 8]), 8)? };

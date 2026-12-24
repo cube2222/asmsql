@@ -37,13 +37,20 @@ use std::{collections::BTreeSet, fmt};
 /// All that a query needs to run.
 #[derive(Debug)]
 pub struct Pipelines {
+    pub scan: Scan,
+    pub kind: Kind,
+}
+
+/// What is needed of a table: some of its columns, and only the rows that pass all filters.
+#[derive(Debug)]
+pub struct Scan {
     /// The columns of the table to read.
     pub columns: Vec<PipelineColumn>,
     /// Rows only matter if all of these are true. The loops check that as well, but the scan can use
     /// them to skip parts of the table.
     pub conditions: Vec<Condition>,
     pub text_conditions: Vec<TextCondition>,
-    /// Whether rows of the table have to pass a filter.
+    /// Whether rows of the table have to pass a filter, or need a match in another table.
     pub is_filtered: bool,
     /// Finds the rows that are needed. Each of these puts some of its rows into the buffer, and the next one only
     /// gets those. Empty if all rows are needed.
@@ -51,9 +58,36 @@ pub struct Pipelines {
     /// How many of the first filters can run in any order. The others rely on what these have ruled out, so they come after
     /// them, in this order.
     pub any_order: usize,
+    /// These are filters as well, which can also run in any order. Only for queries with joins.
+    pub lookups: Vec<Lookup>,
     /// If set, only this many of the first rows of the table matter, also for errors.
     pub enough: Option<usize>,
-    pub kind: Kind,
+    /// Whether the query probably doesn't need all of the table.
+    pub can_end_early: bool,
+    /// If only the best rows of the table matter, the key that decides about them, and how many are needed. Not if
+    /// something can fail, because then all rows have to be looked at.
+    pub best_first: Option<(FirstKey, usize)>,
+}
+
+/// Only keeps the rows that have a match in a table that was stored before. Which rows these are can be asked for like a
+/// column, whose position is the one after all columns of the scan, plus the number of the lookup.
+#[derive(Debug)]
+pub struct Lookup {
+    pub table: usize,
+    pub key: KeyRows,
+}
+
+/// Makes a row with numbers for the key of each row. Two keys are the same if all of their numbers are, or their strings.
+#[derive(Debug)]
+pub struct KeyRows {
+    /// Leaves out rows where a part of the key is null, because these never have a match. Puts the others into the buffer
+    /// if there can be such rows.
+    pub pipeline: Pipeline,
+    pub can_be_null: bool,
+    /// How many numbers a key has.
+    pub width: usize,
+    /// The numbers that are the first one of a string. The second one comes right after it.
+    pub texts: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -78,7 +112,7 @@ impl Kind {
 pub struct OverTable {
     /// Gets all rows of a batch.
     pub all: Pipeline,
-    /// Only gets the rows that are left after [`Pipelines::filters`].
+    /// Only gets the rows that are left after [`Scan::filters`].
     pub left: Pipeline,
 }
 
@@ -194,7 +228,7 @@ pub struct KeyText {
 }
 
 /// The column that rows are sorted by first.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FirstKey {
     /// Its number in the input of the sort.
     pub column: usize,
@@ -374,19 +408,18 @@ pub enum Input {
     NewTexts,
 }
 
-impl Pipelines {
-    /// Whether the query probably doesn't need all of the table.
+impl Kind {
+    /// See [`Scan::can_end_early`].
     pub fn can_end_early(&self) -> bool {
-        matches!(&self.kind, Kind::Rows(select) if select.output.order.is_none() && select.output.limit.is_some())
+        matches!(self, Kind::Rows(select) if select.output.order.is_none() && select.output.limit.is_some())
     }
 
-    /// If only the best rows of the table matter, the key that decides about them, and how many are needed. Not if
-    /// something can fail, because then all rows have to be looked at.
-    pub fn best_first(&self) -> Option<(&FirstKey, usize)> {
-        let Kind::Rows(select) = &self.kind else { return None };
+    /// See [`Scan::best_first`].
+    pub fn best_first(&self) -> Option<(FirstKey, usize)> {
+        let Kind::Rows(select) = self else { return None };
         let output = &select.output;
         let order = output.order.as_ref().filter(|order| order.keeps_best && !output.can_fail)?;
-        Some((order.first.as_ref()?, output.limit?.saturating_add(output.offset)))
+        Some((order.first.clone()?, output.limit?.saturating_add(output.offset)))
     }
 }
 
@@ -711,10 +744,10 @@ impl fmt::Display for Pipelines {
                 &g.output,
             ),
         };
-        self.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;
+        self.scan.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;
         for (name, OverTable { all, left }) in over_table {
             write!(f, "{name}:\n{all}")?;
-            if !self.filters.is_empty() {
+            if !self.scan.filters.is_empty() {
                 write!(f, "{name}, after filters:\n{left}")?;
             }
         }

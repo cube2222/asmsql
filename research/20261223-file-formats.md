@@ -55,7 +55,7 @@ Sources: [Logical types](https://github.com/apache/parquet-format/blob/master/Lo
 **`BYTE_STREAM_SPLIT`** stores the first bytes of all values together, then all second bytes, and so on. That doesn't save space by itself, but similar bytes end up next to each other and compress better.
 
 - DuckDB uses it for doubles with many different values, [if it writes version 2](#what-real-parquet-files-look-like). Java's library only uses it if it's turned on, also for integers.
-- **We can read it since 2026-12-24,** but only with a slow loop so far.
+- **We can read it since 2026-12-24,** with generated code. Only decimals still use a slow loop, because they are rarely stored like this.
 
 Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), [`DefaultV2ValuesWriterFactory`](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/column/values/factory/DefaultV2ValuesWriterFactory.java) and [`ParquetProperties`](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/column/ParquetProperties.java) in parquet-java
 

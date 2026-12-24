@@ -10,17 +10,19 @@ The plan for [step 2](../current_status.md#2-strings-and-floats), and how far it
 
 **Done.** It has what several tracks need, so that they change the same files less often than [last time](../current_status.md#working-in-parallel).
 
-### What works now
+### What worked right after it
+
+The [tracks](#the-tracks) have added a lot since then.
 
 - **Columns with `VARCHAR`, `FLOAT` and `DOUBLE`,** in memory and in Parquet files. All common encodings can be read, but only in a simple way so far: plain, dictionary, delta-length and `BYTE_STREAM_SPLIT`.
 - **Text** in results, `= 'x'`, `<> 'x'`, `IS NULL` and `count`.
 - **Floats** in results, in comparisons with constants, as keys in `GROUP BY` and `ORDER BY`, and in `min`, `max` and `count`.
-- **Everything else fails with an error,** such as `LIKE`, grouping or sorting by text, and calculating with floats.
+- **Everything else failed with an error,** such as `LIKE`, grouping or sorting by text, and calculating with floats.
 
 ### How it works
 
 - **Text is two 64-bit numbers to generated code.** A column with text stands for the first one, and `ExprKind::Rest` for the second one. So the steps that move numbers around can move strings as well.
-- **A function of text is read like a column.** `ExprKind::OfText` becomes a `PipelineColumn` with a `TextFunction`, and the pipeline only gets its results. If a page has a dictionary, it's calculated once per entry, unless the dictionary has more entries than were needed so far. There are four functions: `Equals`, `Length`, `Hash` and `Prefix`, which is the first 8 bytes as a number to sort by. Only the first one can be used from SQL yet.
+- **A function of text is read like a column.** `ExprKind::OfText` becomes a `PipelineColumn` with a `TextFunction`, and the pipeline only gets its results. If a page has a dictionary, it's calculated once per entry, unless the dictionary has more entries than were needed so far. Some come from SQL, such as `LIKE` and the length. Two are only used by the engine: `Hash`, and `Prefix`, which is the first 8 bytes as a number to sort by.
 - **Floats are compared by their order,** an integer that sorts like the float. `ExprKind::FloatOrder` gets it, and `FromFloatOrder` goes back. The bounds of a float column are also about its order, so filters skip row groups without further changes.
 - **Tables only hand out the columns that are asked for** (`Columns` in `batch.rs`). A thread can first run the filters on their own (`Pipelines::filters`), and then read the other columns only for the rows that are left. For this, each pipeline over the table has a second version without the filter (`OverTable::left`).
 - **When it filters first:** always if the query reads text. Otherwise, once 32 batches had fewer than one in 8 rows left, and until more are left again, or until none of the columns gains from it. Columns with a dictionary do, and so do plain numbers if less than one in 32 rows is left. Delta-packed ones don't, because their differences have to be added up.
@@ -40,7 +42,7 @@ Queries that existed before, compared with the version before the base. The two 
 
 **At first, most other queries got 1 to 3% slower on Graviton5,** and very short ones up to 9%. On the M4, it was between 5% faster and 8% slower where nothing should have changed, which is partly noise. Most of that is [fixed](#what-made-the-base-slower).
 
-Speed with text and floats hasn't been measured at all.
+Speed with text and floats wasn't measured then. The first, rough numbers are with the [tracks](#the-tracks).
 
 Source: `scripts/compare/compare.py`, compared with revision `pkmumuop`
 

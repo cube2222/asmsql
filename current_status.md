@@ -10,7 +10,7 @@ Last updated: 2026-12-24. Keep this file current: update it when the state of th
 cargo run --release -- "SELECT k, sum(v * a), count(*) AS n FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20 ORDER BY n DESC LIMIT 10"
 ```
 
-It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, and true or false. Strings and floats [work in simple queries](#2-strings-and-floats), and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, and true or false. Strings and floats [work as well](#2-strings-and-floats), except for sorting by strings, and there are no joins yet. Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
@@ -24,13 +24,13 @@ The exception is the best 10 rows of a [table in memory](research/20261223-sorti
 
 More in the results of the [first slice](research/20261223-first-slice-results.md), the [faster Snappy](research/20261223-snappy-experiments.md), [grouping](research/20261223-grouping-results.md), [sorting](research/20261223-sorting-results.md), [expressions](research/20261224-expressions-results.md), and [Graviton5](research/20261223-graviton-results.md).
 
-[poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has the only string queries, and an interpreter for more complicated lists of loops, such as joins.
+[poc/](poc/README.md) is the prototype from before: a few queries written by hand in Rust and NEON, with no compiler. It's a throwaway, but it still has an interpreter for more complicated lists of loops, such as joins.
 
 ## Next up
 
 **Plan.** Kuba set this order on 2026-12-23. The scope and goals below are the starting point. Each step gets a detailed plan of its own, which Kuba agrees to before we build it.
 
-**We're in the middle of [strings and floats](#2-strings-and-floats).** Their shared base is done, and work stopped right before the parallel tracks (Kuba, 2026-12-24). The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
+**We're in the middle of [strings and floats](#2-strings-and-floats).** Four of the five parallel tracks are merged, and sorting by strings is still being built. JSON, CSV and functions have started as well. The third slice is done, and so is most of [step 7](#7-files-on-s3), files on S3.
 
 This is about how many benchmark queries can run after each step, from a rough count by a script. JSON, CSV, zstd and S3 don't change it:
 
@@ -53,7 +53,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **Where we are:** everything is in the [detailed plan](research/20261224-strings-and-floats-plan.md), with what the base does and what each track has to do.
 
-- **The base is done** on 2026-12-24, and nothing is running. Strings and floats can be read and returned. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
+- **The base is done** on 2026-12-24. Strings and floats can be read and returned. Floats also work in `GROUP BY`, `ORDER BY`, `min` and `max`.
 - **Grouping by strings and calculating with floats work,** including `min` and `max` of strings, division, and TPC-H's Q1 apart from its `ORDER BY`.
 - **String functions work:** `LIKE`, `ILIKE`, comparisons, `IN`, and the length. Filters on strings change their order while a query runs, and row groups are skipped by their smallest and largest string.
 - **Queries now filter first if few rows are left,** and only then read the other columns. That made some queries up to 1.5x faster.

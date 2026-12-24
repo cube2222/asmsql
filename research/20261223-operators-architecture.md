@@ -97,11 +97,11 @@ A dictionary entry may occur only in rows that another filter removes. If evalua
 
 - **Plain:** values are already an array. Load them straight into vector registers and fuse the scan with the filter and aggregate.
 - **Delta-packed:** unpack miniblocks and compute the running sum with SIMD.
+- **Floats with split bytes** (`BYTE_STREAM_SPLIT`): put the bytes of each value together again with NEON's zips.
 
-**Loose ideas.**
+**Loose idea.**
 
 - **Skip sorted delta blocks.** Each block stores its minimum delta. If that isn't negative, the block is sorted, and together with the bit widths it bounds the block's values. A range filter can then accept or reject the block without producing its values. The deltas still have to be summed, because the next block starts from the last value of this one (inference from the format, ignoring overflow).
-- **Byte-stream-split floats:** re-interleave with NEON zips or table lookups.
 
 ### Strings
 
@@ -245,7 +245,7 @@ A finished build could also publish a runtime predicate to the probe-side scan.
 - **Start with the best row groups, and skip the others. Built.** The shared nth-best value becomes a [runtime predicate](#scan-predicates-that-change-at-runtime) that tightens over time, and is compared with min/max statistics. For a file that's sorted already, a query now takes [0.6 instead of 4.6 ms](20261223-sorting-results.md#the-best-rows-and-limits). The order matters as well: if a file is in time order and a query wants the latest rows, every row group is better than those before it, so skipping alone wouldn't help.
 - **Only decode the other columns where a row is good enough. Partly built,** as part of [strings](#strings), because filters need the same. Batches without such a row skip the other columns. In all others, numbers are still decoded for every row. Before that, with 8 columns in the result, a query that reads all row groups took 14.8 ms, and 3.3 with only the key.
 
-**Filters and `LIMIT` need the same change,** although they look different. (Kuba asked about this.) Comparing a key with the nth-best value is a filter whose constant changes between batches. Until 2026-12-24, all columns of a batch were decoded first, each in its own loop, and only then did generated code look for the rows that are left. Now it can be the other way around for both: decode the columns that decide, find the rows that are left, and then ask for the others. What's missing is that each kind of encoding learns to [skip rows](20261224-strings-and-floats-plan.md#1-reading-strings).
+**Filters and `LIMIT` need the same change,** although they look different. (Kuba asked about this.) Comparing a key with the nth-best value is a filter whose constant changes between batches. Until 2026-12-24, all columns of a batch were decoded first, each in its own loop, and only then did generated code look for the rows that are left. Now it can be the other way around for both: decode the columns that decide, find the rows that are left, and then ask for the others. Dictionary codes, plain numbers and strings can [skip rows](20261224-strings-and-floats-plan.md#1-reading-strings) by now. Delta-packed numbers can't, because all differences have to be added up.
 
 It's not the same as sorting only the key and a row number, and fetching all other columns for the final rows at the very end. Here, they are fetched within the same batch, and some of them are thrown away later.
 

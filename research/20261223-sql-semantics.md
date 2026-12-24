@@ -19,7 +19,7 @@ How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore 
 | `DATE + INTERVAL '1' MONTH` | Timestamp | Date | Date |
 | `CAST(15901 AS DATE)` | Not supported | `2013-07-15` | `2013-07-15` |
 | Byte columns without a label | `BLOB`. `LIKE` fails | Binary. `LIKE` works | Text |
-| `5 / 2` | 2.5 | 2 | 2.5, once we have floats |
+| `5 / 2` | 2.5 | 2 | 2.5 |
 | `1 / 0` with integers or decimals | Infinity | Error | Infinity |
 | Type of a decimal divided by a decimal | 64-bit float | Decimal with six digits after the point | 64-bit float |
 | `5 // 2` | 2 | Not supported | 2 |

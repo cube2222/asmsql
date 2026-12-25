@@ -184,6 +184,8 @@ pub enum ColumnSource {
     Mark { table: usize, link: usize },
     /// Whether there's a row of this table.
     Present(usize),
+    /// The number of the row in a table that was stored.
+    Row(usize),
     /// It's not read, because it's made from others.
     Calculated,
 }
@@ -352,6 +354,18 @@ pub struct Grouping {
     pub next: Vec<Next>,
     /// Whether there's always a group, also without any rows, because there are no keys.
     pub is_total: bool,
+    pub running: Option<RunningGroups>,
+}
+
+/// Groups with a number, which also need everything that's in those before them.
+#[derive(Debug)]
+pub struct RunningGroups {
+    /// Adds a group to the only one of the table.
+    pub add: Pipeline,
+    /// The field with the number. The first one is 0, and every number has a group.
+    pub number: usize,
+    /// Whether it's those with a larger number that are before a group.
+    pub descending: bool,
 }
 
 /// How complete groups are added to a grouping of the next stage.

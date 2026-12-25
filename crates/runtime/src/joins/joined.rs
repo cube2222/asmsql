@@ -142,6 +142,8 @@ enum Source {
     /// Whether there's a row of the scanned table, or of another one, which has the row with this number if there isn't.
     PresentInScan,
     Present(usize, u32),
+    /// The number of the row.
+    Row(usize),
     /// Nobody asks for it.
     None,
 }
@@ -160,6 +162,7 @@ impl<'a> Sources<'a> {
                     Some(number) => Source::Present(number, find(stored, table).rows as u32),
                     None => Source::PresentInScan,
                 },
+                ColumnSource::Row(table) => Source::Row(number(table).expect("a table whose rows are numbered is needed")),
                 ColumnSource::Mark { table, link } => {
                     let marks = find(stored, table).marks.iter().find(|(other, _)| *other == link);
                     Source::Table(number(table).expect("a table with marks is needed"), marks.expect("it's stored").1.all())
@@ -231,6 +234,10 @@ impl JoinedBatch<'_, '_> {
             Source::Present(table, without) => {
                 let rows = &self.rows.rows[*table];
                 return Ok(self.picked[column].numbers((0..count).map(|i| (rows[row(i)] != *without) as i32)));
+            }
+            Source::Row(table) => {
+                let rows = &self.rows.rows[*table];
+                return Ok(self.picked[column].numbers((0..count).map(|i| rows[row(i)] as i32)));
             }
             Source::None => unreachable!("calculated columns aren't read"),
         };

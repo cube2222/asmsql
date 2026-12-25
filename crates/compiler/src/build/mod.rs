@@ -16,7 +16,7 @@ mod totals;
 
 use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Value};
 use facts::Facts;
-pub use joins::{LastStage, MarkingStage, SampledTable, StoredStage};
+pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
 pub use output::MOST_WORDS_TO_MOVE;
 use std::collections::BTreeSet;
@@ -31,6 +31,11 @@ const MOST_SORT_KEYS: usize = 1000;
 impl Pipelines {
     /// Only the bits in `hash_mask` are used of each hash. Anything but all of them is for tests.
     pub fn new(plan: &Plan, hash_mask: u32) -> Result<Pipelines> {
+        Pipelines::with_running(plan, hash_mask, None)
+    }
+
+    /// The same if each group that's made from the table also needs everything in those before it.
+    pub(crate) fn with_running(plan: &Plan, hash_mask: u32, running: Option<RunningKey>) -> Result<Pipelines> {
         let Plan::Project { input, columns: outputs } = plan else { unreachable!("the front end picks columns at the end") };
         let (offset, limit, input) = match &**input {
             Plan::Limit { input, offset, rows } => (*offset, *rows, &**input),
@@ -62,7 +67,7 @@ impl Pipelines {
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if query.keys.is_empty() && !query.has_values_of_its_own() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
-            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask)?)),
+            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask, running)?)),
         };
         let output = kind.output();
         if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {
@@ -81,6 +86,14 @@ fn below_filter(plan: &Plan) -> (Option<&Expr>, &Plan) {
         Plan::Filter { input, predicate } => (Some(predicate), input),
         plan => (None, plan),
     }
+}
+
+/// The key with the numbers of the groups, by its position, and whether those with a larger number come before a group. See
+/// [`RunningGroups`](crate::RunningGroups).
+#[derive(Clone, Copy)]
+pub(crate) struct RunningKey {
+    pub key: usize,
+    pub descending: bool,
 }
 
 /// A part of a query that's about groups. Without keys, all rows are one group.

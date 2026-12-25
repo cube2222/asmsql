@@ -317,7 +317,7 @@ impl Engine {
                 let filters = Filters::new(scan, groupings.chain(grouped.middles.iter().map(|middle| &middle.select.rows)), filtering);
                 let shared = groups::Groups::new(grouped, &self.options, memory, &stop);
                 let workers = input.read(&stop, || groups::Worker::new(&shared, Batch::new(&filters, &scan.columns)))?;
-                groups::finish(&shared, workers, cancel)
+                groups::finish(&shared, workers, input.running(), cancel)
             }
         }
     }
@@ -436,6 +436,12 @@ impl Engine {
 trait Input {
     /// Passes all of them to sinks, one for each thread, and returns these.
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>>;
+
+    /// If each group also needs those before it, the numbers of the ones that don't have any before them, and at the end how many groups
+    /// there are. See [`RunningGroups`](compiler::RunningGroups).
+    fn running(&self) -> &[u32] {
+        &[]
+    }
 }
 
 /// A query over a single table.

@@ -28,6 +28,8 @@ pub struct StoredTable<'a> {
     pub most_matches: usize,
     /// Whether it makes a difference for the rest of the query which rows match, and not only whether there are some.
     pub is_needed: bool,
+    /// See [`Places::has_ties`].
+    pub has_ties: bool,
     /// The columns that are needed later, by their number in the table, the keys of matches in other tables, and whether links have a
     /// match.
     pub columns: Vec<(usize, StoredColumn)>,
@@ -123,7 +125,7 @@ impl<'a> StoredTable<'a> {
             return Err(too_many_rows());
         }
         let key_values = (0..width).map(|at| key_values(&building, layout, at)).collect();
-        let (index, Places { of_rows, starts, most_matches, order }) = Index::new(&building, width, texts, &options.joins)?;
+        let (index, Places { of_rows, starts, most_matches, order, has_ties }) = Index::new(&building, width, texts, &options.joins)?;
         let (columns, mut reservations) = gather(&all, of_rows.as_ref(), layout)?;
         let starts = starts.map(|starts| {
             let (starts, reservation) = unsafe { starts.finish() };
@@ -146,7 +148,7 @@ impl<'a> StoredTable<'a> {
         let rows = if only_keys { index.keys } else { all.rows };
         let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
-        Ok(StoredTable { rows, most_matches, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, has_ties, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that

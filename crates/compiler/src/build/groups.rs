@@ -18,12 +18,12 @@
 //! first stage. The few that are left after that are also parts with one value for the second stage, where the median is halfway between the
 //! smallest and the largest one of them. See [`Middle`].
 
-use super::{Ending, Query, Table, facts::Facts, numbers, output::{self, Groups}, states::{Extreme, Kept, Key, State, Stored, states}, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, Loop, Merge, Next, OverTable, Pipeline, Result, Step, TextFunction, Type, Value, Ways};
+use super::{Ending, Query, RunningKey, Table, facts::Facts, numbers, output::{self, Groups}, states::{Extreme, Kept, Key, State, Stored, states}, steps::Steps};
+use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, Loop, Merge, Next, OverTable, Pipeline, Result, RunningGroups, Step, TextFunction, Type, Value, Ways};
 use std::ops::Range;
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
-pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask: u32) -> Result<Grouped> {
+pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask: u32, running: Option<RunningKey>) -> Result<Grouped> {
     let mut stages: Vec<Vec<Level>> = vec![];
     let mut facts = table.facts();
     let mut middles = vec![];
@@ -49,7 +49,7 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
     let enough = ending.limit.filter(|_| any_is_right && !can_fail).map(|limit| limit.saturating_add(ending.offset));
     let stages = stages.iter().enumerate().map(|(number, stage)| {
         let next: Vec<&Level> = stages.get(number + 1).into_iter().flatten().collect();
-        stage.iter().map(|level| level.grouping(&next, hash_mask)).collect()
+        stage.iter().map(|level| level.grouping(&next, hash_mask, running.filter(|_| number == 0))).collect()
     });
     Ok(Grouped { scan, middles, stages: stages.collect(), enough, rows, table: group_table, output })
 }
@@ -195,7 +195,7 @@ impl Level {
         (next.query.keys.is_empty() && is_count).then_some(kept.fields.start)
     }
 
-    fn grouping(&self, next: &[&Level], hash_mask: u32) -> Grouping {
+    fn grouping(&self, next: &[&Level], hash_mask: u32, running: Option<RunningKey>) -> Grouping {
         let pipeline = |steps: Steps, input| Pipeline { layout: self.stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let to_next = |next: &&Level| {
             if let Some(field) = self.only_counted(next) {
@@ -224,6 +224,11 @@ impl Level {
             next: next.iter().map(to_next).collect(),
             // A part without any rows doesn't exist.
             is_total: self.query.keys.is_empty() && self.parts_of.is_none(),
+            running: running.map(|RunningKey { key, descending }| RunningGroups {
+                add: pipeline(self.stored.add(), Input::Groups),
+                number: self.stored.keys.iter().find(|stored| stored.expr == self.query.keys[key]).expect("it's a column").field,
+                descending,
+            }),
         }
     }
 }
@@ -522,6 +527,17 @@ impl Stored {
         let hash = self.hash_of_group(&mut steps, &keys, facts, hash_mask);
         steps.push(Step::KeepPartition { hash });
         steps.push(Step::FindGroup { hash, keys, often_new: false });
+        for kept in &self.states {
+            let values = fields(&mut steps, kept.fields.clone());
+            self.merge_state(&mut steps, kept, values);
+        }
+        steps
+    }
+
+    /// Adds the current group to another one, whatever their keys are.
+    fn add(&self) -> Steps {
+        let mut steps = Steps::default();
+        steps.push(Step::OnlyGroup);
         for kept in &self.states {
             let values = fields(&mut steps, kept.fields.clone());
             self.merge_state(&mut steps, kept, values);

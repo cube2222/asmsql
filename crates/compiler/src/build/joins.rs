@@ -1,10 +1,10 @@
 //! Pipelines for queries with joins. See [`Joins`].
 
-use super::{Table, filter::{column, conditions, narrow}, links::{CopiedLink, StoredOrder}};
+use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{CopiedLink, StoredOrder}};
 use crate::{
     Bounds, Column, ColumnSource, Comparison, Error, Expr, ExprKind, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
     PipelineColumn, Pipelines, Result, Scan, Schema, Stage, TextCondition, Type,
-    joins::{ColumnOf, find},
+    joins::{ColumnOf, Running, find, plan_over},
 };
 use std::borrow::Cow;
 
@@ -58,8 +58,18 @@ pub struct LastStage {
     pub links: Vec<CopiedLink>,
     /// The stored table whose rows without a match come after all others.
     pub rest_of: Option<usize>,
+    /// If every row only needs a single one of its matches in a stored table, which one. See [`Running`](crate::Running).
+    pub running: Option<RunningStage>,
     /// If set, the pipelines are only right for this many rows. With more, the query has to fail.
     pub most_rows: Option<usize>,
+}
+
+/// The table whose rows are the groups, and whether a row counts for the last one of its matches and all before it, instead of the first one
+/// and all after it.
+#[derive(Clone, Copy, Debug)]
+pub struct RunningStage {
+    pub table: usize,
+    pub descending: bool,
 }
 
 /// The largest number of rows that can matter. With more, the bounds of sums would need more than 128 bits, and nobody could wait
@@ -104,16 +114,36 @@ impl Joins {
     }
 
     /// The pipelines for the last stage. All others are finished, so it's known how many rows there can be.
-    pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32) -> Result<LastStage> {
+    /// `can_run` says whether it may do without some pairs.
+    pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32, can_run: bool) -> Result<LastStage> {
         let own_schema = self.stage_schema(stage, finished);
         let mut table = self.scan_with_lookups(&own_schema, stage, finished, vec![]);
         let (matches, marks) = self.matches(&mut table, stage, finished);
         let (links, covered) = self.copied_links(stage, &mut table, finished);
+        let left_for_the_end = self.left_for_the_end(stage, finished, &covered);
+        let running = self.running.as_ref().filter(|running| can_run && self.can_run_on(running, stage, finished, &left_for_the_end));
+        let running = running.and_then(|running| {
+            let range = links.iter().find(|link| link.table == running.table)?.condition.as_ref()?.range.as_ref()?;
+            (range.from.is_some() != range.to.is_some()).then(|| (running, RunningStage { table: running.table, descending: range.to.is_some() }))
+        });
         let build = |most_rows: usize| {
             let schema = self.joined_schema(stage, finished, &table, most_rows, true);
-            Pipelines::new(&self.plan_over(schema, self.left_for_the_end(stage, finished, &covered)), hash_mask)
+            match running {
+                Some((running, RunningStage { descending, .. })) => {
+                    let schema = self.schema_of_running(running, schema, finished);
+                    Pipelines::with_running(&plan_over(&running.rest, schema, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
+                }
+                None => Pipelines::new(&plan_over(&self.rest, schema, left_for_the_end.iter().cloned()), hash_mask),
+            }
         };
-        let possible = self.most_rows(stage, finished);
+        let possible = match running {
+            Some((running, _)) => {
+                // One match for each row, and then the rows of the table on their own.
+                let stored = find(running.table, finished);
+                self.most_rows(stage, finished).div_ceil(stored.most_matches.max(1)).saturating_add(stored.rows)
+            }
+            None => self.most_rows(stage, finished),
+        };
         let (pipelines, most_rows) = match build(possible) {
             // If a single key has many matches, there are usually far fewer rows than what's possible.
             Err(Error::Unsupported(_)) if possible > FEW_ROWS => (build(FEW_ROWS)?, Some(FEW_ROWS)),
@@ -128,7 +158,20 @@ impl Joins {
         let best_first = pipelines.scan.best_first.clone().filter(|(key, _)| is_own(key));
         let best_first = best_first.map(|(key, needed)| (crate::FirstKey { column: key.column - self.tables[stage.table].first, ..key }, needed));
         let scan = Scan { can_end_early: pipelines.scan.can_end_early, best_first, ..table.scan() };
-        Ok(LastStage { scan, pipelines, sources, matches, links, rest_of, most_rows })
+        let running = running.map(|(_, stage)| stage);
+        Ok(LastStage { scan, pipelines, sources, matches, links, rest_of, running, most_rows })
+    }
+
+    /// All other tables have no row for the rows of that table on their own.
+    fn schema_of_running(&self, running: &Running, mut schema: Schema, finished: &[Finished]) -> Schema {
+        for (column, of) in schema.columns.iter_mut().zip(&self.columns) {
+            match of {
+                ColumnOf::Table(table) if *table != running.table => column.nullable = true,
+                ColumnOf::Row(table) => column.max = find(*table, finished).rows.saturating_sub(1) as i64,
+                _ => {}
+            }
+        }
+        schema
     }
 
     /// Where each column of joined rows comes from, given the scan of the last table and what it knows about links.
@@ -149,6 +192,8 @@ impl Joins {
                     },
                     |(_, source)| *source,
                 ),
+                ColumnOf::Row(of) => ColumnSource::Row(of),
+                ColumnOf::Pair => ColumnSource::Present(own),
                 ColumnOf::Nothing => unreachable!("nobody uses it"),
             }
         };

@@ -10,9 +10,9 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 1. **A settled state:** done at 16:20. All agents had finished, and all 467 tests passed.
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
-3. **Faster builds:** [built](research/20261225-codebase-review.md#as-built) by the main session, and all tests are running on it in the workspace `json-type`, together with the first step of window functions. Builds take a third of the CPU time. Once it's on `main`, all agents have to rebase onto it.
+3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
-   - **Windows** (workspace `order`): whole partitions are done, and merged locally. Ranks and running totals (step 2) agree with DuckDB, apart from three mistakes that are being fixed. `rn = 1` and `<= 10` (step 4) are written, but haven't run. Sliding frames (step 3) come last.
+   - **Windows** (workspace `order`): whole partitions are done and on `main`. Ranks and running totals (step 2) agree with DuckDB, apart from three mistakes that are being fixed. `rn = 1` and `<= 10` (step 4) are written, but haven't run. Sliding frames (step 3) come last.
    - **`ROLLUP`** (workspace `distinct`): the slow version is merged. The fast one works, 3 to 6 times faster than DuckDB in first numbers, and is being finished. Medians and distinct counts (step 3) work with it as well.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it, and reading small tables at the same time: written, and waiting for their tests.

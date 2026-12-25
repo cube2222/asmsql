@@ -2,6 +2,14 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 22:25: window functions over partitions, and faster builds
+
+- **`sum(x) OVER (PARTITION BY k)` and the like work,** with `QUALIFY`, named windows and `FILTER`. 90 of TPC-DS's 99 queries run. Ranks and running totals are close.
+- **Builds take a third of the CPU time,** after three small changes that a [review of the codebase](research/20261225-codebase-review.md) had found. The code itself is in good shape.
+- **The machine hung at 21:55,** because five builds had used up its memory. Large jobs run one at a time now, with a limit.
+- **Plans that you agreed to today:** [`string_agg`](research/20261225-string-agg-plan.md), the [optimizer](research/20261225-optimizer-plan.md), [`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md).
+- **All 478 tests pass,** and it's pushed.
+
 ## 20:35: the first run of SQLStorm
 
 - **No wrong result for sure** in 166 queries that nobody here has seen. 153 return the same as DuckDB, and 13 have a `LIMIT` over equal rows, where both can be right. The script checks these more closely from now on.

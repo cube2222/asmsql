@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). The [first step of `ROLLUP`](#rollup-as-built) is done. The design is from Claude, unless it says something else.
+**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). The first steps of [windows](#windows-as-built) and [`ROLLUP`](#rollup-as-built) are done. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -165,6 +165,19 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 - **`CUBE` and `GROUPING SETS`** work in the same way. Each set is made from the smallest one that has all of its keys, and if there's none, from the groups by all keys.
 - **`count(DISTINCT x)` and `median`** can't be made from finished groups. For these, `x` becomes one more key of the first level, or the rows are read again for each level.
 - **If the first level hardly makes the rows fewer,** as in Q67, the next ones still have most of the work. That's worth measuring first.
+
+## Windows, as built
+
+**The first step works** since 2026-12-25: all aggregates over whole partitions, also with `DISTINCT`, `median` and over groups, `QUALIFY`, named windows, and `FILTER (WHERE ...)` with and without a window. 90 of TPC-DS's 99 queries run now.
+
+- **It's a grouping that's joined with its own rows,** as planned. Tables in memory and Parquet files are read twice for that, and everything else is stored: JSON, CSV, files on S3, and the results of joins and groups.
+- **A finished table with a single row becomes constants** instead of being joined, for all queries. That's what `OVER ()` needs.
+- **Rough speed** on a busy machine, for 20M rows: `sum(v) OVER (PARTITION BY k)` takes 130 ms of CPU time with 100 partitions, and 313 with 2M.
+- **Details that Claude chose:**
+  - An alias from `SELECT` can't be used in `PARTITION BY`, as in PostgreSQL and DataFusion.
+  - `QUALIFY` without any window function is an error, and so are two windows with the same name.
+  - A window that no function uses isn't checked, as in DuckDB and DataFusion.
+- **Not supported:** windows over the only group of a subquery that depends on the query around it.
 
 ## `ROLLUP`, as built
 

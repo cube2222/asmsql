@@ -2,7 +2,7 @@
 
 use crate::common::*;
 use futures_util::future::try_join_all;
-use runtime::{BoxFuture, Cancel, End, Engine, Error, Options, QueryResult, Storage};
+use runtime::{BoxFuture, Cancel, End, Engine, Error, JoinOptions, Options, QueryResult, Storage};
 use std::{
     io,
     ops::Range,
@@ -135,6 +135,11 @@ fn add_file(engine: &mut Engine, name: &str, rows: &str, delay: Duration, fails:
     let table = engine.open_storage(vec![Arc::new(slow.clone())]).unwrap();
     engine.add(name, table);
     slow
+}
+
+/// The only value of a result.
+fn rows_of_one(result: &QueryResult) -> i128 {
+    rows(result)[0][0].unwrap()
 }
 
 const QUERY: &str = "SELECT count(*), sum(v) FROM t WHERE a < 500";
@@ -555,6 +560,57 @@ fn joins_only_read_what_they_need() {
     assert_eq!(read("SELECT a, v FROM t JOIN small USING (a) WHERE small.a < 0"), [0, 0]);
     assert_eq!(read("SELECT a, v FROM t JOIN small USING (a) LIMIT 0"), [0, 0]);
     assert_eq!(read("SELECT v, max(s) FROM t JOIN small USING (a) WHERE s LIKE '%none' GROUP BY v ORDER BY v LIMIT 5"), [0, 4]);
+}
+
+/// The keys of a finished table say which row groups of the others can have a match.
+#[test]
+fn finished_tables_skip_row_groups() {
+    let (mut engine, files) = setup_joins(Duration::ZERO, Fails::Never);
+    let rows = format!("SELECT range::INTEGER i, printf('%06d', range) s, (range / 8)::DOUBLE f, (range % 1000)::INTEGER a FROM range({ROWS})");
+    let sorted = add_file(&mut engine, "sorted", &rows, Duration::ZERO, Fails::Never);
+    let read = |sql: &str| {
+        let before = sorted.0.finished.load(SeqCst);
+        let result = rows_of_one(&engine.query(sql).unwrap());
+        (result, sorted.0.finished.load(SeqCst) - before)
+    };
+    // Row groups have 2048 rows, and the small table has the first 4096 numbers.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a"), (4096, 2));
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE small.n = 5"), (410, 2));
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE small.s IN ('text 100', 'text 2000')"), (2, 1));
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE small.s IN ('text 3000', 'text 4000')"), (2, 1));
+    // The numbers are the same as those of floats.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON f = small.a WHERE small.s IN ('text 300', 'text 301')"), (2, 1));
+    // Two tables between them.
+    assert_eq!(read("SELECT count(*) FROM sorted, small, t WHERE i = small.a AND small.n = t.v AND t.v = 100000"), (0, 0));
+    // What a condition says about one of them counts for both.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE i BETWEEN 2100 AND 2200"), (101, 1));
+    assert_eq!(files[0].0.reads.load(SeqCst), 0);
+}
+
+/// A sample only reads some of the row groups, and only if it's worth it.
+#[test]
+fn samples_of_remote_tables() {
+    let sql = "SELECT count(*) FROM t JOIN other ON t.a = other.a WHERE t.v % 7 = 1 AND other.v % 1000 = 1";
+    let run = |sample_price: usize, fails: Fails| {
+        let joins = JoinOptions { sample_price, ..Default::default() };
+        let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+        let files = ["t", "other"].map(|name| add_file(&mut engine, name, &table(), Duration::from_millis(5), fails));
+        let reads = || files.each_ref().map(|file| file.0.started.load(SeqCst));
+        let before = reads();
+        let result = engine.query(sql).map(|result| rows_of_one(&result)).map_err(|error| error.to_string());
+        let after = reads();
+        (result, [after[0] - before[0], after[1] - before[1]])
+    };
+    let all = 2 * ROWS.div_ceil(2048);
+    let (expected, reads) = run(JoinOptions::default().sample_price, Fails::Never);
+    assert_eq!(reads, [all; 2]);
+    // 16 of the row groups, with both columns.
+    let (result, reads) = run(0, Fails::Never);
+    assert_eq!((&result, reads), (&expected, [all + 2 * 16; 2]));
+    // If a sample can't be read, that doesn't matter yet.
+    let (result, reads) = run(0, Fails::Read(10));
+    assert_eq!(result, expected);
+    assert!(reads.iter().all(|reads| (all + 1..=all + 2 * 16).contains(reads)), "{reads:?}");
 }
 
 #[test]

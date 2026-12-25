@@ -3,6 +3,7 @@
 mod common;
 mod csv;
 mod expressions;
+mod join_order;
 mod joins;
 mod json;
 mod lines;

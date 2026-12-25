@@ -1,6 +1,6 @@
 //! Results of queries.
 
-use crate::{Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
+use crate::{JoinedRows, Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
 use compiler::{ConstantText, OutputColumn, Text, civil};
 use std::{fmt, ops::Range};
 
@@ -12,6 +12,8 @@ pub struct QueryResult {
     /// The kernels that had to be generated. If several queries run at once, it can include some of
     /// the others'.
     pub compiled: Compiled,
+    /// The same goes for what joins did.
+    pub joined: JoinedRows,
 }
 
 /// Rows as generated code writes them.

@@ -27,7 +27,7 @@ mod totals;
 pub use batch::Filtering;
 pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Schema, Stage, Type};
 pub use groups::{GroupOptions, Strategy};
-pub use joins::JoinOptions;
+pub use joins::{JoinOptions, JoinedRows};
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
@@ -263,7 +263,7 @@ impl Engine {
 
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
-        let before = Compiled::so_far();
+        let before = (Compiled::so_far(), JoinedRows::so_far());
         let mut tables: Vec<(String, Arc<Table>)> = vec![];
         let query = compiler::parse(sql, |name| {
             // The same one can come several times.
@@ -288,7 +288,7 @@ impl Engine {
         let rows = rows.with_constants(query.plan.constant_texts());
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
-        Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before) })
+        Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1) })
     }
 
     /// Runs the pipelines of a query over all rows of the input.

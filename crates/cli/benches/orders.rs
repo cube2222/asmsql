@@ -12,7 +12,7 @@
 mod orders;
 
 use orders::{random_rule, with_last};
-use runtime::{Cancel, Engine, JoinOptions, JoinRule, Options, Stage, use_large_regions};
+use runtime::{Cancel, Engine, JoinOptions, JoinRule, JoinedRows, Options, Stage, use_large_regions};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -143,12 +143,21 @@ struct Switch {
 const ROUNDS: usize = 5;
 
 struct Run {
+    /// How long all threads together were busy. It depends far less on what else is running than the time that has passed.
+    work: Duration,
     time: Duration,
     stages: Vec<Stage>,
+    /// How many rows each stored table has, and what all lookups together did.
     rows: Vec<usize>,
+    joined: JoinedRows,
 }
 
 impl Run {
+    /// What the order costs, whatever the engine looks like. Storing a row takes several times as long as looking one up.
+    fn cost(&self) -> f64 {
+        (4 * self.joined.stored + self.joined.looked_up) as f64
+    }
+
     /// For example, `1:200 2+1:5000 0+2~1`, where the first table is stored with 200 rows, the next one looks it up, and the last one
     /// also filters by the first.
     fn describe(&self) -> String {
@@ -189,20 +198,27 @@ impl Switch {
                     cancel.cancel();
                 }
             });
-            let start = Instant::now();
+            let (start, before) = (Instant::now(), work());
             let result = engine.query_with(sql, cancel);
-            let time = start.elapsed();
+            let (time, work) = (start.elapsed(), work() - before);
             drop(done);
             match result {
-                Ok(_) => {
+                Ok(result) => {
                     let (stages, rows) = self.seen.lock().unwrap().clone();
-                    Some(Run { time, stages, rows })
+                    Some(Run { work, time, stages, rows, joined: result.joined })
                 }
                 Err(runtime::Error::Cancelled | runtime::Error::QueryMemory(_)) => None,
                 Err(error) => panic!("{sql}: {error}"),
             }
         })
     }
+}
+
+/// How long all threads of this process were busy so far.
+fn work() -> Duration {
+    let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// The same stages again.
@@ -221,7 +237,7 @@ fn main() {
     let engine = Engine::new(Options { joins: JoinOptions { rule: switch.rule(), ..Default::default() }, ..Default::default() });
 
     let mut results = vec![];
-    println!("query\tours\twithout estimates\tbest\tratio\tof\tour order\tbest order");
+    println!("query\tms\twithout estimates\tbest\tratio\twork ms\twithout estimates\tbest\tratio\tstored\tlooked up\tratio\tof\tour order\tbest order\tfewest rows");
     for Query { name, sql } in &queries {
         let long = Duration::from_secs(20);
         // The first run also reads the files into memory.
@@ -233,31 +249,38 @@ fn main() {
             others.extend(switch.run(&engine, sql, &rule, best * 2 + Duration::from_millis(20)));
         }
         let tried = others.len();
+        let fewest = others.iter().map(Run::cost).fold(ours.cost(), f64::min);
+        let rows = (ours.cost() + 1e4) / (fewest + 1e4);
+        let JoinedRows { stored, looked_up } = ours.joined;
+        let cheapest = others.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).filter(|run| run.cost() < ours.cost()).map_or("the same".into(), Run::describe);
         others.retain(|run| run.stages != ours.stages);
-        others.sort_by_key(|run| run.time);
+        others.sort_by_key(|run| run.work);
         others.truncate(3);
         // Then the best ones take turns, because other programs can make everything slower for a while. None of these needs estimates.
-        let ours_again = Run { time: Duration::MAX, stages: ours.stages.clone(), rows: vec![] };
-        let mut runs: Vec<(JoinRule, Run)> = [ours_again].into_iter().chain(others).map(|run| (fixed(run.stages.clone()), run)).collect();
-        runs.iter_mut().for_each(|(_, run)| run.time = Duration::MAX);
-        let mut usual_time = Duration::MAX;
+        let again = |run: Run| (fixed(run.stages.clone()), Run { work: Duration::MAX, time: Duration::MAX, ..run });
+        let same = Run { stages: ours.stages.clone(), rows: ours.rows.clone(), ..ours };
+        let mut runs = vec![(usual.clone(), Run { work: Duration::MAX, time: Duration::MAX, ..ours }), again(same)];
+        runs.extend(others.into_iter().map(again));
         for _ in 0..ROUNDS {
-            usual_time = usual_time.min(switch.run(&engine, sql, &usual, long).map_or(Duration::MAX, |run| run.time));
-            for (rule, run) in &mut runs {
-                run.time = run.time.min(switch.run(&engine, sql, rule, long).map_or(Duration::MAX, |run| run.time));
+            for (rule, best) in &mut runs {
+                let run = switch.run(&engine, sql, rule, long).expect("it was faster before");
+                (best.work, best.time) = (best.work.min(run.work), best.time.min(run.time));
             }
         }
-        let best = (0..runs.len()).min_by_key(|i| runs[*i].1.time).unwrap();
-        let (fixed_time, best_time) = (runs[0].1.time, runs[best].1.time);
-        let ratio = usual_time.as_secs_f64() / best_time.as_secs_f64();
-        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
-        let best = if best == 0 { "the same".into() } else { runs[best].1.describe() };
-        println!("{name}\t{:.1}\t{:.1}\t{:.1}\t{ratio:.2}\t{tried}\t{}\t{best}", ms(usual_time), ms(fixed_time), ms(best_time), ours.describe());
-        results.push((ratio, usual_time, best_time, name));
+        let runs: Vec<Run> = runs.into_iter().map(|(_, run)| run).collect();
+        let best = runs[1..].iter().min_by_key(|run| run.work).unwrap();
+        let time = |of: fn(&Run) -> Duration| {
+            let all = [&runs[0], &runs[1], runs[1..].iter().min_by_key(|run| of(run)).unwrap()].map(|run| of(run).as_secs_f64() * 1000.0);
+            (format!("{:.1}\t{:.1}\t{:.1}\t{:.2}", all[0], all[1], all[2], all[0] / all[2]), all)
+        };
+        let ((times, _), (works, work)) = (time(|run| run.time), time(|run| run.work));
+        let best = if best.stages == runs[0].stages { "the same".into() } else { best.describe() };
+        println!("{name}\t{times}\t{works}\t{stored}\t{looked_up}\t{rows:.2}\t{tried}\t{}\t{best}\t{cheapest}", runs[0].describe());
+        results.push((work[0] / work[2], work[0], work[2], name));
     }
     results.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let sum = |time: fn(&(f64, Duration, Duration, &String)) -> Duration| results.iter().map(time).sum::<Duration>();
+    let sum = |of: fn(&(f64, f64, f64, &String)) -> f64| results.iter().map(of).sum::<f64>();
     let above = results.iter().filter(|result| result.0 > 1.5).count();
-    println!("\n{} queries: {:.0?} in our order, and {:.0?} in the best one. {above} take more than 1.5 times as long.", results.len(), sum(|result| result.1), sum(|result| result.2));
+    println!("\n{} queries: {:.0} ms of work in our order, and {:.0} in the best one. {above} take more than 1.5 times as much.", results.len(), sum(|result| result.1), sum(|result| result.2));
     println!("Median {:.2}, 9 of 10 below {:.2}, worst {:.2} ({}).", results[results.len() / 2].0, results[results.len() * 9 / 10].0, results[results.len() - 1].0, results[results.len() - 1].3);
 }

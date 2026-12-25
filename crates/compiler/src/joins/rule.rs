@@ -39,6 +39,10 @@ const FEW_PER_KEY: f64 = 2.0;
 /// Looking up rows in one more table is worth it if it removes at least this share of them.
 const ENOUGH_REMOVED: f64 = 0.15;
 
+/// If a table can't remove more rows than another one does, it still helps to look them up there first, if that makes both together
+/// take at most this share of the time.
+const ENOUGH_FASTER: f64 = 0.8;
+
 /// A table that could be stored next.
 struct Candidate {
     table: usize,
@@ -48,6 +52,8 @@ struct Candidate {
     lookups: Vec<usize>,
     /// Others that could also remove some rows.
     filters: Vec<usize>,
+    /// The same, but one of those before removes all of these rows as well. Each with that one.
+    covered: Vec<(usize, usize)>,
 }
 
 impl Candidate {
@@ -84,7 +90,7 @@ impl Joins {
         let mut progress = Progress { stages: finished.iter().map(|finished| finished.stage.clone()).collect(), left };
         while !progress.left.is_empty() {
             let is_next = progress.stages.len() == finished.len();
-            let Candidate { table, keys, lookups, filters } = if is_next { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last, estimates) };
+            let Candidate { table, keys, lookups, filters, .. } = if is_next { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last, estimates) };
             progress.left.retain(|other| *other != table);
             progress.stages.push(Stage { table, lookups, filters, keys });
         }
@@ -149,34 +155,54 @@ impl Joins {
         let is_looked_up = |stage: &Stage| progress.stages.iter().any(|other| other.lookups.contains(&stage.table));
         let (others, lookups): (Vec<&Stage>, Vec<&Stage>) = progress.stages.iter().filter(|stage| stage.keys.is_subset(&own)).partition(|stage| is_looked_up(stage));
         let lookups: Vec<usize> = lookups.into_iter().map(|stage| stage.table).collect();
-        let mut filters = vec![];
+        let (mut filters, mut covered) = (vec![], vec![]);
         // Later ones have often been filtered by earlier ones.
         for stage in others.into_iter().rev() {
-            if !lookups.iter().chain(&filters).any(|table| progress.covers(*table, stage)) {
-                filters.push(stage.table);
+            match lookups.iter().chain(&filters).find(|table| progress.covers(**table, stage)) {
+                Some(by) => covered.push((stage.table, *by)),
+                None => filters.push(stage.table),
             }
         }
-        Candidate { table, keys, lookups, filters }
+        Candidate { table, keys, lookups, filters, covered }
     }
 
-    /// The filters that remove enough rows.
-    fn worth_it(&self, Candidate { table, lookups, filters, .. }: &Candidate, finished: &[Finished], estimates: &dyn Estimates) -> Vec<usize> {
+    /// The filters that remove enough rows, or that make it faster to remove them.
+    fn worth_it(&self, Candidate { table, lookups, filters, covered, .. }: &Candidate, finished: &[Finished], estimates: &dyn Estimates) -> Vec<usize> {
+        let find = |table: usize| finished.iter().find(|finished| finished.stage.table == table).expect("it's stored");
+        // Which share of the rows is left, if they have passed some others already.
+        let share = |checked: &[usize], filter: usize| {
+            let without = Left { table: *table, checked: checked.to_vec() };
+            let with = Left { table: *table, checked: [checked, &[filter]].concat() };
+            if estimates.price(std::slice::from_ref(&with)) == 0 {
+                let rows = estimates.about(&[without, with]);
+                return rows[1] / rows[0];
+            }
+            // If only some of its rows are left, that's probably also about how many of the keys are.
+            find(filter).rows as f64 / self.tables[filter].schema.estimated_rows.max(1) as f64
+        };
         let mut checked = lookups.clone();
         for filter in filters {
-            let without = Left { table: *table, checked: checked.clone() };
-            let with = Left { table: *table, checked: [&checked[..], &[*filter]].concat() };
-            let share = if estimates.price(std::slice::from_ref(&with)) == 0 {
-                let rows = estimates.about(&[without, with]);
-                rows[1] / rows[0]
-            } else {
-                // If only some of its rows are left, that's probably also about how many of the keys are.
-                let rows = finished.iter().find(|finished| finished.stage.table == *filter).expect("it's stored").rows;
-                rows as f64 / self.tables[*filter].schema.estimated_rows.max(1) as f64
-            };
-            if share <= 1.0 - ENOUGH_REMOVED {
+            if share(&checked, *filter) <= 1.0 - ENOUGH_REMOVED {
+                checked.push(*filter);
+            }
+        }
+        for (filter, by) in covered {
+            let (own, other) = (lookup_cost(find(*filter)), lookup_cost(find(*by)));
+            if own < ENOUGH_FASTER * other && own + share(&[], *filter) * other <= ENOUGH_FASTER * other {
                 checked.push(*filter);
             }
         }
         checked.split_off(lookups.len())
     }
+}
+
+/// How long it roughly takes to look up a row, compared with other tables. Every column has to be read, and tables that don't fit in the
+/// cache take longer.
+fn lookup_cost(Finished { stage, rows, .. }: &Finished) -> f64 {
+    let memory = match rows {
+        0..10_000 => 0.0,
+        10_000..200_000 => 1.0,
+        _ => 3.0,
+    };
+    stage.keys.len() as f64 + memory
 }

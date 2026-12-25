@@ -8,7 +8,6 @@ use crate::{
     Part, Result, Table,
     batch::{Batch, Columns, Filtering, Filters},
     limit::QueryMemory,
-    sample::pick,
     schedule::{Cancel, Stop},
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
@@ -17,9 +16,10 @@ use compiler::{Estimates, KeyRows, Left, ROWS_PER_STEP, SampledTable, Scan, Text
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
+    ops::Range,
 };
 
-/// How many of the rows that pass a filter have their keys looked up.
+/// About how many of the rows that pass a filter have their keys looked up.
 const KEPT: usize = 4096;
 
 /// How many times as long a sample takes if the files are somewhere else.
@@ -117,7 +117,7 @@ impl Estimates for Asked<'_, '_> {
         if !self.samples.0.borrow().contains_key(&table) {
             self.take_samples([&all]);
         }
-        self.samples.0.borrow_mut().get_mut(&table).map_or(1.0, |sample| sample.rows_per_key(keys))
+        self.samples.0.borrow().get(&table).map_or(1.0, |sample| sample.rows_per_key(keys))
     }
 }
 
@@ -233,8 +233,10 @@ impl<'s, 'm> Worker<'s, 'm> {
 
 impl Sink for Worker<'_, '_> {
     fn start_morsel(&mut self, number: usize) {
-        // For a table in memory, several places can have the same one.
-        self.place = self.place.max((number as u64) << 32);
+        // For a table in memory, several places in a row can have the same one.
+        if self.place >> 32 != number as u64 {
+            self.place = (number as u64) << 32;
+        }
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
@@ -252,14 +254,20 @@ impl Sink for Worker<'_, '_> {
 
 impl<'a> Sample<'a> {
     fn new(of: usize, found: Vec<Found<'a>>, keys: &[(usize, KeyRows)]) -> Self {
-        // The rows that passed, each with its place, the thread that has it, and its number there.
-        let mut all: Vec<(u64, usize, usize)> = vec![];
+        // The places in the order of the table, each with the thread that has it, its first row there, and how many there are.
+        let mut all: Vec<(u64, usize, Range<usize>)> = vec![];
         for (thread, Found { places, .. }) in found.iter().enumerate() {
-            let rows = places.iter().flat_map(|(place, count)| std::iter::repeat_n(*place, *count));
-            all.extend(rows.enumerate().map(|(row, place)| (place, thread, row)));
+            let mut next = 0;
+            all.extend(places.iter().map(|(place, count)| {
+                next += count;
+                (*place, thread, next - count..next)
+            }));
         }
-        all.sort_unstable();
-        let kept: Vec<(u64, usize, usize)> = pick(all.len(), KEPT).map(|i| all[i]).collect();
+        all.sort_unstable_by_key(|(place, ..)| *place);
+        let passed = all.iter().map(|(.., rows)| rows.len()).sum::<usize>();
+        // The same share of each one. These are rows that come right after each other, so it's still visible how often keys repeat.
+        let share = |rows: Range<usize>| rows.start..rows.start + (rows.len() * KEPT.min(passed)).div_ceil(passed.max(1));
+        let kept: Vec<(u64, usize, usize)> = all.into_iter().flat_map(|(place, thread, rows)| share(rows).map(move |row| (place, thread, row))).collect();
         let keys = keys.iter().enumerate().map(|(i, (number, key))| {
             let of = |(_, thread, row): &(u64, usize, usize)| (&found[*thread].keys[i], *row);
             let numbers = kept.iter().map(of).flat_map(|(keys, row)| keys.of(row)).copied().collect();
@@ -269,7 +277,7 @@ impl<'a> Sample<'a> {
         Sample {
             of,
             rows: found.iter().map(|found| found.rows).sum(),
-            passed: all.len(),
+            passed,
             kept: kept.len(),
             places: kept.iter().map(|(place, ..)| *place).collect(),
             keys,
@@ -304,23 +312,24 @@ impl<'a> Sample<'a> {
     }
 
     /// About how many rows have the same key as a random one.
-    fn rows_per_key(&mut self, keys: &BTreeSet<usize>) -> f64 {
+    fn rows_per_key(&self, keys: &BTreeSet<usize>) -> f64 {
         let (rows, _) = self.together(keys);
-        let mut same = HashMap::<Vec<Vec<u8>>, Vec<u64>>::new();
+        // How many rows of each place have each key.
+        let mut counts = HashMap::<Vec<Vec<u8>>, HashMap<u64, usize>>::new();
         for row in &rows {
             let key = keys.iter().map(|key| self.keys[key].bytes(*row)).collect();
-            same.entry(key).or_default().push(self.places[*row]);
+            *counts.entry(key).or_default().entry(self.places[*row]).or_default() += 1;
         }
+        let mut in_places = HashMap::<u64, usize>::new();
+        rows.iter().for_each(|row| *in_places.entry(self.places[*row]).or_default() += 1);
         // Rows with the same key are often next to each other. So within a place, they only say how many there are around it. For the
-        // whole table, what counts is how often two places have the same key.
-        same.values_mut().for_each(|places| {
-            places.sort_unstable();
-            places.dedup();
-        });
-        let pairs = |count: usize| count as f64 * (count as f64 - 1.0) / 2.0;
-        let different: usize = same.values().map(|places| places.len()).sum();
-        let nearby = rows.len() as f64 / different.max(1) as f64;
-        let share = same.values().map(|places| pairs(places.len())).sum::<f64>() / pairs(different).max(1.0);
+        // whole table, what counts is how often two rows from different places have the same key.
+        let pairs = |counts: &HashMap<u64, usize>| {
+            let square = |count: usize| count as f64 * count as f64;
+            square(counts.values().sum()) - counts.values().map(|count| square(*count)).sum::<f64>()
+        };
+        let share = counts.values().map(pairs).sum::<f64>() / pairs(&in_places).max(1.0);
+        let nearby = rows.len() as f64 / counts.values().map(|counts| counts.len()).sum::<usize>().max(1) as f64;
         (self.of as f64 * self.passed as f64 / self.rows.max(1) as f64 * share).max(nearby).max(1.0)
     }
 }

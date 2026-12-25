@@ -36,7 +36,10 @@ use across::JoinedColumns;
 use compiler::{Finished, JoinRule, Joins, LastStage, Scan, Stage};
 use copies::Copies;
 use estimates::{Asked, Samples};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use table::StoredTable;
 
 /// How queries with joins run. Anything but the default is only for tests and experiments.
@@ -54,6 +57,28 @@ pub struct JoinOptions {
 impl Default for JoinOptions {
     fn default() -> Self {
         JoinOptions { rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)), sample_price: 50_000, hash_mask: u64::MAX }
+    }
+}
+
+/// How many rows were stored, and how often rows were looked up in stored tables, by queries with joins. That's what an order costs,
+/// however fast both are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JoinedRows {
+    pub stored: usize,
+    pub looked_up: usize,
+}
+
+static STORED: AtomicUsize = AtomicUsize::new(0);
+static LOOKED_UP: AtomicUsize = AtomicUsize::new(0);
+
+impl JoinedRows {
+    /// Since the process started.
+    pub fn so_far() -> Self {
+        JoinedRows { stored: STORED.load(Relaxed), looked_up: LOOKED_UP.load(Relaxed) }
+    }
+
+    pub fn since(self, before: Self) -> Self {
+        JoinedRows { stored: self.stored - before.stored, looked_up: self.looked_up - before.looked_up }
     }
 }
 
@@ -116,6 +141,7 @@ impl Run<'_> {
 
         let table = StoredTable::new(rows, &plan.key, engine.options.joins.hash_mask, memory, cancel)?;
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
+        STORED.fetch_add(table.rows, Relaxed);
         // Strings take two numbers.
         let places = stage.keys.iter().scan(0, |next, key| {
             let (at, is_text) = (*next, plan.key.texts.contains(next));

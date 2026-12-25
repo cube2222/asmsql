@@ -4,7 +4,7 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 
 ## 20:35: the first run of SQLStorm
 
-- **No wrong result** in 166 queries that nobody here has seen. That's the best news about how right our results are in general.
+- **No wrong result for sure** in 166 queries that nobody here has seen. 153 return the same as DuckDB, and 13 have a `LIMIT` over equal rows, where both can be right. The script checks these more closely from now on.
 - **175 of 400 queries run.** Most of the others need window functions, and after that, `string_agg` is what's missing most.
 
 ## 20:25: the join order isn't overfitted

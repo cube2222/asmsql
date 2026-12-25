@@ -106,9 +106,9 @@ class DuckDB:
             self.process.wait()
             self.process = None
 
-    def run(self, number, sql):
+    def run(self, number, sql, keep):
         kept = home / "duckdb" / self.name / f"{number}.json.gz"
-        if kept.exists():
+        if keep and kept.exists():
             return json.loads(gzip.decompress(kept.read_bytes()))
         if not self.process:
             self.start()
@@ -130,8 +130,9 @@ class DuckDB:
                 for _ in range(2 if result["ms"] <= 300 else 0):
                     again = self.ask(f".timer on\n.mode trash\n{sql}\n;\n.mode csv\n.timer off", 2 * SECONDS)
                     result["ms"] = min([result["ms"], *(float(t) * 1000 for t in re.findall(taken, again or ""))])
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        kept.write_bytes(gzip.compress(json.dumps(result).encode()))
+        if keep:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_bytes(gzip.compress(json.dumps(result).encode()))
         return result
 
 
@@ -180,7 +181,23 @@ def run(count, seed):
         write_open(query, queries[query])
 
 
+LIMIT = re.compile(r"\b(LIMIT\s+\d+(\s+OFFSET\s+\d+)?|FETCH\s+(FIRST|NEXT)\s+\d+\s+ROWS?\s+ONLY)\s*$", re.I)
+
+
 def run_set(name, queries, folder):
+    found = run_both(name, queries, folder)
+    # With a limit, both can be right if several rows are equal. So these run again without the last one.
+    other = [entry for entry in found if entry.get("same") is False]
+    whole = {query: LIMIT.sub("", queries[query]) for entry in other if LIMIT.search(queries[query := entry["name"].split("/")[1]])}
+    again = {entry["name"]: entry.get("same") for entry in run_both(name, whole, folder / "whole", False)} if whole else {}
+    for entry in other:
+        # Another one further inside can still make a difference.
+        sql = whole.get(entry["name"].split("/")[1], queries[entry["name"].split("/")[1]])
+        entry["same"] = again.get(entry["name"]) or (None if re.search(r"\b(LIMIT|FETCH)\b", sql, re.I) else again.get(entry["name"], False))
+    return found
+
+
+def run_both(name, queries, folder, keep=True):
     folder.mkdir()
     for query, sql in queries.items():
         (folder / f"{query}.sql").write_text(sql)
@@ -191,12 +208,11 @@ def run_set(name, queries, folder):
         query, ms, status, rest = line.split("\t")
         entry = {"name": f"{name}/{query}", "set": name, "ms": float(ms), "status": status, "rest": rest}
         if status != "error":
-            theirs = duckdb.run(query, queries[query])
+            theirs = duckdb.run(query, queries[query], keep)
             entry["duckdb"] = theirs["ms"]
             if status == "ok" and theirs["error"] is None:
                 ours = list(csv.reader(io.StringIO((folder / f"{query}.csv").read_text()))) if int(rest) <= MOST_ROWS else int(rest)
                 entry["same"] = compare(ours, theirs["rows"])
-                entry["limit"] = bool(re.search(r"\b(LIMIT|FETCH)\b", queries[query], re.I))
         found.append(entry)
     duckdb.stop()
     return found
@@ -220,8 +236,8 @@ def report(found):
         print(f"  {times:5}  {what}")
     only = [e for e in found if e["status"] == "ok" and not e.get("duckdb")]
     slow = [e for e in found if e["status"] == "slow" and e.get("duckdb")]
-    print(f"\nOnly we finish within the time: {len(only)}, only DuckDB: {len(slow)}. Other rows, but with a LIMIT, so both can be right: {sum(e.get('same') is False and e['limit'] for e in found)}")
-    wrong = [(e["name"], "another result") for e in found if e.get("same") is False and not e["limit"]]
+    print(f"\nOnly we finish within the time: {len(only)}, only DuckDB: {len(slow)}. The same result: {sum(e.get('same') is True for e in found)}. Can't tell, because of a limit: {sum('same' in e and e['same'] is None for e in found)}")
+    wrong = [(e["name"], "another result") for e in found if e.get("same") is False]
     wrong += [(e["name"], "panic") for e in found if e["status"] == "panic"]
     if wrong:
         print("\nHave to be looked at, and are open from now on:")

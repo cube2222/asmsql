@@ -29,7 +29,7 @@ We tried 304 random queries from SQLStorm on 2026-12-25, over the data of TPC-H,
 - **The number of rows was the same** in all 108. The values weren't compared yet.
 - **What's slow is mostly one pattern:** several tables are joined with hardly any filter, then grouped, and only the first 10 groups are needed. DuckDB [groups rows before the join](#grouping-before-a-join) there. The worst query takes us 2.5 s, and DuckDB 0.5.
 
-**A second sample,** later on the same day, with the script and 400 other queries: 175 run, and 166 were compared, now with all values. **None has a wrong result.** In 13 more, other rows came back, but these have a `LIMIT`, so both can be right. We were slower in 14% of them. But DuckDB had little memory in that run, so this isn't better proof than the first one.
+**A second sample,** later on the same day, with the script and 400 other queries: 175 run, and 166 were compared, now with all values. 153 return the same. The other 13 have a `LIMIT`, where both can be right if several rows are equal, so that has to be checked again. We were slower in 14% of them. But DuckDB had little memory in that run, so this isn't better proof than the first one.
 
 **What's missing,** counted in the 4,713 [open queries](#how-we-dont-overfit), where one can miss several:
 
@@ -276,8 +276,7 @@ So all of them are something for a night, now and then, mostly to check results.
 | **5** | Trying different ways within a part. Grouping before a join is the first one | Probably the largest gain on unseen queries |
 | **6** | Time for planning that depends on the query, and choosing parts for what we learn | Fine-tuning, once the rest works |
 
-- **Steps 1 to 3 are for a single agent,** once the three that are running now are done. They change the same code.
-- **Steps 4 and 5 could go to a second one,** because most of it is in the runtime.
+- **A single agent builds it, and nobody else changes code meanwhile,** because it touches code everywhere. (Kuba) It starts after window functions, `ROLLUP`, the slower queries, [`string_agg`](20261225-string-agg-plan.md) and the cleanups.
 - **After step 3 and step 5,** all benchmarks run, and the closed part of SQLStorm.
 
 ## Goals

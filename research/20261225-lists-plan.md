@@ -43,7 +43,18 @@ texts:    count | which ones are null | where each one ends | bytes
 - **Two lists are equal if their bytes are.** For that, each list can only be written in one way. For example, -0 becomes 0, and the place of a null is always 0.
 - **Lists in lists** work in the same way, because the inner ones are just bytes with a length.
 
-**What others do:** DuckDB keeps the values of many lists in one long column, and each list is a place and a length in it. ([`list_entry_t`](https://github.com/duckdb/duckdb/blob/v2.0.1/src/include/duckdb/common/types.hpp)) Arrow, and so DataFusion, does it in a similar way. (from Claude's memory)
+**What others do.** DuckDB, ClickHouse, and Arrow (so DataFusion as well) all keep the values of many lists in one long column, and each list is a place in it:
+
+- **ClickHouse** and **Arrow** store where each list ends, so all lists are in order and without gaps. ([`ColumnArray.h`](https://github.com/ClickHouse/ClickHouse/blob/master/src/Columns/ColumnArray.h), [Arrow's format](https://arrow.apache.org/docs/format/Columnar.html#variable-size-list-layout))
+- **DuckDB** stores a place and a length for each one, so lists can be left out or put in another order without moving values. Arrow has that as a second format, the list view. ([`list_entry_t`](https://github.com/duckdb/duckdb/blob/v2.0.1/src/include/duckdb/common/types.hpp))
+
+**But when a list becomes a key of a group or a stored row, two of them copy it into one gapless range,** which looks nearly like ours:
+
+- **ClickHouse** writes the count and then the values. (`serializeValueIntoArena` in [`ColumnArray.cpp`](https://github.com/ClickHouse/ClickHouse/blob/master/src/Columns/ColumnArray.cpp))
+- **DuckDB** puts the whole list into the heap of its rows. ([`tuple_data_scatter_gather.cpp`](https://github.com/duckdb/duckdb/blob/v2.0.1/src/common/types/row/tuple_data_scatter_gather.cpp))
+- **DataFusion 56** keeps the lists of groups in long columns as well (`ListGroupValueBuilder`). For other cases, Arrow has a format for rows that puts each list together. ([`arrow-row`](https://docs.rs/arrow-row))
+
+So ClickHouse and DuckDB have two formats and convert between them, and we'd only have the second one.
 
 | | Ours | One long column |
 |---|---|---|

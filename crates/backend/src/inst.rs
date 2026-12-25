@@ -29,7 +29,7 @@ impl<R: Register> Inst<R> {
     /// Vector registers that the instruction changes apart from its outputs. The allocator doesn't use
     /// them in functions with such an instruction.
     pub fn scratch(self) -> std::ops::Range<u8> {
-        if let Inst::tbl_64b { .. } | Inst::tbl_32b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } = self { SCRATCH } else { 0..0 }
+        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } = self { SCRATCH } else { 0..0 }
     }
 
     /// Whether the code after this only runs if something jumps to it.
@@ -333,17 +333,10 @@ instructions! { cpu;
     orn_x(n: X, m: X) -> (d: X) "orn x{d}, x{n}, x{m}" [0xaa200000 | m << 16 | n << 5 | d] { n | !m }
     orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
     orr_x_imm(n: X, mask: Mask) -> (d: X) "orr x{d}, x{n}, #{mask}" [0xb2400000 | mask | n << 5 | d] { n | mask }
-    /// `n | (m << by)`
-    orr_x_lsl(n: X, m: X, by: Shift64) -> (d: X)
-        "orr x{d}, x{n}, x{m}, lsl #{by}" [0xaa000000 | m << 16 | by << 10 | n << 5 | d] { n | m << by }
     eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
     lsl_x(n: X, by: Shift64) -> (d: X)
         "lsl x{d}, x{n}, #{by}" [0xd3400000 | ((64 - by) % 64) << 16 | (63 - by) << 10 | n << 5 | d] { n << by }
     lsr_x(n: X, by: Shift64) -> (d: X) "lsr x{d}, x{n}, #{by}" [0xd340fc00 | by << 16 | n << 5 | d] { n >> by }
-
-    /// The low 64 bits of 128, the high ones of which are `n`, after shifting them.
-    extr_x(n: X, m: X, by: Shift64) -> (d: X)
-        "extr x{d}, x{n}, x{m}, #{by}" [0x93c00000 | m << 16 | by << 10 | n << 5 | d] { ((n as u128) << 64 | m as u128).unbounded_shr(by as u32) as u64 }
 
     /// The same bytes in the opposite order.
     rev_x(n: X) -> (d: X) "rev x{d}, x{n}" [0xdac00c00 | n << 5 | d] { n.swap_bytes() }
@@ -964,11 +957,6 @@ instructions! { cpu;
         [0x4ea01c00 | n << 16 | n << 5 | 30, 0x4ea01c00 | m << 16 | m << 5 | 31,
          0x4e002000 | at << 16 | 30 << 5 | 29, 0x4e002000 | bt << 16 | 30 << 5 | e, 0x4ebd1fa0 | d]
         { let pick = |at: [u8; 16]| at.map(|at| *n.iter().chain(&m).nth(at as usize).unwrap_or(&0)); (pick(at), pick(bt)) }
-    /// The same, but only once.
-    tbl_32b(n: B16, m: B16, at: B16) -> (d: B16)
-        "mov v30.16b, v{n}.16b\nmov v31.16b, v{m}.16b\ntbl v{d}.16b, {{v30.16b, v31.16b}}, v{at}.16b"
-        [0x4ea01c00 | n << 16 | n << 5 | 30, 0x4ea01c00 | m << 16 | m << 5 | 31, 0x4e002000 | at << 16 | 30 << 5 | d]
-        { at.map(|at| *n.iter().chain(&m).nth(at as usize).unwrap_or(&0)) }
     /// Picks bytes by number from 64 bytes in memory. Numbers above 63 give 0.
     ///
     /// The table has to be in four registers in a row, so it's loaded into [`SCRATCH`].

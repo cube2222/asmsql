@@ -104,6 +104,7 @@ impl<'a> Iterator for Pieces<'a> {
             }
             self.next = self.task.blocks.clone();
             let piece = from_raw_parts(from, self.task.output().offset_from_unsigned(from));
+            assert!(!piece.is_empty(), "corrupt zstd data");
             self.done += piece.len();
             Some(Piece::Buffered(piece))
         }

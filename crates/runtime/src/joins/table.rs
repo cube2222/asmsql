@@ -308,10 +308,17 @@ mod tests {
                 let table = StoredTable::new(rows, &shape, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
                 assert_eq!(table.key_range(width - 1), Some((0, 9999 * spread)));
-                let keys: Vec<i64> = (5000..15_000).flat_map(key).collect();
-                let mut found = vec![];
-                unsafe { table.look_up(&keys, |key, number| found.push((key, number))) };
-                assert_eq!(found, (0..5000).map(|key| (key, key as u32 + 5000)).collect::<Vec<_>>(), "{width} {spread} {tables:?}");
+                let keys: Vec<i64> = (5000..15_000).chain(0..5000).flat_map(key).collect();
+                let (mut found, mut numbers) = (vec![], vec![]);
+                let add = |key, number| {
+                    found.push(key);
+                    numbers.push(number);
+                };
+                unsafe { table.look_up(&keys, add) };
+                assert_eq!(found, (0..5000).chain(10_000..15_000).collect::<Vec<_>>(), "{width} {spread} {tables:?}");
+                // Which number a key has can depend on the thread that was the first one.
+                numbers.sort();
+                assert_eq!(numbers, (0..10_000).collect::<Vec<_>>(), "{width} {spread} {tables:?}");
             }
         }
     }

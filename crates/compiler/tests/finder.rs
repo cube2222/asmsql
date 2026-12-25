@@ -192,10 +192,10 @@ fn hash_tables_with_numbers() {
     for _ in 0..800 {
         let shape = KeyShape { width: 1, texts: vec![], hash_mask: random.pick(&[u64::MAX, u64::MAX, 0x10, 0]) };
         let spread = random.pick(&[1, -1, i64::MAX / 100, 1 << 32]);
-        let key = |random: &mut Random| random.below(150) as i64 * spread;
+        let key = |random: &mut Random| (random.below(150) as i64).wrapping_mul(spread);
         let stored: HashSet<i64> = (0..random.below(100)).map(|_| key(&mut random)).collect();
         let stored: Vec<i64> = stored.into_iter().collect();
-        let none = (0..).map(|i| i * spread.wrapping_mul(3)).find(|key| !stored.contains(key)).unwrap();
+        let none = (0i64..).map(|i| i.wrapping_mul(spread).wrapping_mul(3)).find(|key| !stored.contains(key)).unwrap();
         let mut buckets = vec![KeyBucket::default(); (stored.len() / 3 + 1).next_power_of_two()];
         let hashes = if stored.is_empty() { vec![] } else { hashes(&shape, &stored, &[], &mut random) };
         let mask = buckets.len() * 8 - 1;

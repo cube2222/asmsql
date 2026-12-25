@@ -1300,6 +1300,16 @@ fn keys_that_fail() {
                     }
                 }
             }
+            // Two texts are compared as they are, but both of them have to be JSON.
+            for sql in ["SELECT count(*), sum(row) FROM a JOIN b ON KEY", "SELECT count(*), sum(row) FROM a ANTI JOIN b ON KEY"] {
+                for key in ["s::JSON = id::VARCHAR::JSON", "id::VARCHAR::JSON = s::JSON"] {
+                    let run = |key: &str| engine.query(&sql.replace("KEY", key)).map(|result| rows(&result));
+                    match bad {
+                        None => assert_eq!(run(key).unwrap(), run("k = id").unwrap(), "{sql} with {key}, {name}"),
+                        Some(_) => assert!(matches!(run(key), Err(Error::Compiler(error)) if error.is_about_row()), "{sql} with {key}, {name}"),
+                    }
+                }
+            }
         }
     }
 }
@@ -1310,18 +1320,27 @@ fn keys_that_never_fail() {
     for bad in [0, ROWS - 1] {
         let mut tables = with_a_bad_row(Some(bad));
         let numbers = |by: i64| (0..70).map(|i| Some(i * by)).collect::<Vec<_>>();
+        // With 32 bits, this would be too large for some calculations.
+        let small: Vec<Option<i64>> = (0..ROWS).map(|row| Some(if row == bad { i32::MAX as i64 } else { row % 90 })).collect();
+        tables[0].1.push(("i", MemoryColumn::nullable(Type::Int32, &small)));
         let columns = [("id", Type::Int64, 1), ("amount", Type::Decimal { digits: 9, scale: 2 }, 100)];
         tables.push(("e", columns.map(|(name, ty, by)| (name, MemoryColumn::nullable(ty, &numbers(by)))).into()));
         for (name, engine) in joining_with(&tables) {
             for (condition, same) in [
                 ("CASE WHEN a.few >= 0 THEN s::BIGINT = id ELSE false END", "k = id"), ("CASE WHEN a.few = -1 THEN NULL ELSE s = id::VARCHAR END", "k = id"), ("CASE WHEN a.few >= 0 THEN s::BIGINT END = id", "k = id"),
-                ("TRY_CAST(s AS BIGINT) = id", "k = id"), ("x = amount", "k = amount"), ("x = id AND x + 1 > 5", "k = id AND k > 4"),
+                ("TRY_CAST(s AS BIGINT) = id", "k = id"), ("x = amount", "k = amount"), ("x = id AND x + 1 > 5", "k = id AND k > 4"), ("i + 1 = id", "k + 1 = id"), ("i * 3 - 2 = id", "k * 3 - 2 = id"),
             ] {
                 for sql in ["SELECT count(*), sum(row) FROM a JOIN e ON CONDITION", "SELECT count(*), sum(row), sum(id) FROM a LEFT JOIN e ON CONDITION", "SELECT count(*), sum(row) FROM a ANTI JOIN e ON CONDITION", "SELECT count(*) FROM e SEMI JOIN a ON CONDITION"] {
                     let run = |condition: &str| engine.query(&sql.replace("CONDITION", condition)).map(|result| rows(&result));
                     assert_eq!(run(condition).unwrap_or_else(|error| panic!("{sql} with {condition}, {name}: {error}")), run(same).unwrap(), "{sql} with {condition}, {name}");
                 }
             }
+            // The subquery rules out the bad row, but only once it's grouped. So it can't be filtered by the other table before that.
+            let run = |column: &str, key: &str| {
+                let sql = format!("SELECT count(*), sum(n) FROM (SELECT {column} AS v, count(*) AS n FROM a GROUP BY {column} HAVING count(*) > 5) AS q JOIN e ON {key} = id AND id = 7");
+                rows(&engine.query(&sql).unwrap_or_else(|error| panic!("{sql} with {name}: {error}")))
+            };
+            assert_eq!(run("s", "v::BIGINT"), run("k", "v"), "{name}");
         }
     }
 }
@@ -1346,7 +1365,7 @@ fn keys_that_fail_in_files() {
         for sql in [
             "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id JOIN kinds ON a.kind = kinds.kind", "SELECT count(*), sum(row), sum(id) FROM a JOIN b ON KEY = id JOIN kinds ON a.kind = kinds.kind JOIN few ON a.y = few.y",
             "SELECT count(*), sum(row) FROM a JOIN thirds ON a.z = thirds.z JOIN b ON KEY = id JOIN kinds ON a.kind = kinds.kind", "SELECT count(*), sum(row), sum(length(s)) FROM a JOIN b ON KEY = id JOIN kinds ON a.kind = kinds.kind JOIN few ON a.y = few.y WHERE a.row % 3 = 1",
-            "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id WHERE a.kind > 0", "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id JOIN few ON a.y = few.y WHERE s <> 'bad'",
+            "SELECT count(*), sum(row) FROM a JOIN b ON KEY = b.id JOIN b AS c ON KEY + 1 = c.id JOIN kinds ON a.kind = kinds.kind JOIN few ON a.y = few.y", "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id WHERE a.kind > 0", "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id JOIN few ON a.y = few.y WHERE s <> 'bad'",
         ] {
             let run = |key: &str| engine.query(&sql.replace("a JOIN", &format!("'{path}' a JOIN")).replace("KEY", key)).map(|result| rows(&result));
             let expected = run("TRY_CAST(s AS BIGINT)").unwrap();
@@ -1406,14 +1425,14 @@ fn keys_and_conditions_that_fail() {
             let mut tables = with_a_bad_row(None);
             let text = |row: i64| if row == first { "bad".into() } else if row == second { if fails { "bad too".into() } else { "7777".into() } } else { (row % 90).to_string() };
             let texts: Vec<String> = (0..ROWS).map(text).collect();
-            let numbers: Vec<i64> = (0..ROWS).map(|row| if row == first { 0 } else if row == second { i64::MAX } else { row % 90 }).collect();
+            let others: Vec<String> = (0..ROWS).map(|row| if row == first { "0".into() } else if row == second { "bad".into() } else { (row % 90).to_string() }).collect();
             tables[0].1[1] = ("s", MemoryColumn::text(&texts.iter().map(Some).collect::<Vec<_>>()));
-            tables[0].1[2] = ("x", MemoryColumn::int64(&numbers));
+            tables[0].1.push(("t", MemoryColumn::text(&others.iter().map(Some).collect::<Vec<_>>())));
             for (name, engine) in joining_with(&tables) {
                 for (sql, same) in [
-                    ("SELECT count(*), sum(row) FROM a JOIN b ON s::BIGINT = id WHERE x + 1 > 5", "SELECT count(*), sum(row) FROM a JOIN b ON k = id WHERE k > 4 AND row <> BAD"),
-                    ("SELECT count(*) FROM a SEMI JOIN b ON s::BIGINT = id WHERE x + 1 > 5", "SELECT count(*) FROM a SEMI JOIN b ON k = id WHERE k > 4 AND row <> BAD"),
-                    ("SELECT count(*), sum(row) FROM b LEFT JOIN a ON s::BIGINT = id AND x + 1 > 5", "SELECT count(*), sum(row) FROM b LEFT JOIN a ON k = id AND k > 4 AND row <> BAD"),
+                    ("SELECT count(*), sum(row) FROM a JOIN b ON s::BIGINT = id WHERE t::BIGINT > 4", "SELECT count(*), sum(row) FROM a JOIN b ON k = id WHERE k > 4 AND row <> BAD"),
+                    ("SELECT count(*) FROM a SEMI JOIN b ON s::BIGINT = id WHERE t::BIGINT > 4", "SELECT count(*) FROM a SEMI JOIN b ON k = id WHERE k > 4 AND row <> BAD"),
+                    ("SELECT count(*), sum(row) FROM b LEFT JOIN a ON s::BIGINT = id AND t::BIGINT > 4", "SELECT count(*), sum(row) FROM b LEFT JOIN a ON k = id AND k > 4 AND row <> BAD"),
                 ] {
                     let result = engine.query(sql).map(|result| rows(&result));
                     match result {

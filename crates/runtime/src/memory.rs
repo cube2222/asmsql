@@ -7,7 +7,7 @@ use crate::{
     schedule::Stop,
     sink::{BATCH, Sink},
 };
-use compiler::{ColumnBatch, ColumnType, OutputColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
+use compiler::{ColumnBatch, ColumnType, Expr, OutputColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
 use std::{any::Any, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 const MORSEL: usize = 128 * 1024;
@@ -94,6 +94,20 @@ impl MemoryColumn {
             has_nulls |= !is_valid;
         }
         self.valid = has_nulls.then_some(bits);
+    }
+
+    /// The value in the first row as a constant.
+    fn first(&self) -> Expr {
+        let number = |at: usize| i64::from_le_bytes(self.values[at..at + 8].try_into().unwrap());
+        match self.ty {
+            ty if self.valid.as_ref().is_some_and(|valid| valid[0] & 1 == 0) => Expr::null(ty),
+            ty if ty.is_text() => {
+                let text = Text { first: number(0) as u64, rest: number(8) as u64 };
+                Expr { ty, ..Expr::text(unsafe { text.bytes() }) }
+            }
+            ty if ty.stored() == ColumnType::Int32 => Expr::constant(number(0) as i32 as i64, ty),
+            ty => Expr::constant(number(0), ty),
+        }
     }
 
     fn all(&self) -> StoredValues {
@@ -276,6 +290,17 @@ impl MemoryTable {
         let types = columns.iter().map(|(_, column)| column.ty).collect();
         let (names, columns) = columns.into_iter().map(|(name, column)| (name, Some(column))).unzip();
         MemoryTable { names, columns, types, rows }
+    }
+
+    /// The values as constants, if there's just one row. Not if one is NaN, because comparing a column with that constant could skip a part of a
+    /// file that doesn't say that it has some.
+    pub(crate) fn only_row(&self) -> Option<Vec<Expr>> {
+        let is_nan = |column: &MemoryColumn| column.ty.is_float() && column.max > column.ty.stored().infinity();
+        if self.rows != 1 || self.columns.iter().flatten().any(is_nan) {
+            return None;
+        }
+        let value = |(column, ty): (&Option<MemoryColumn>, &Type)| column.as_ref().map_or(Expr::null(*ty), MemoryColumn::first);
+        Some(self.columns.iter().zip(&self.types).map(value).collect())
     }
 
     pub fn schema(&self) -> Schema {

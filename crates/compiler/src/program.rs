@@ -135,6 +135,8 @@ pub struct Known {
     pub failed: HashSet<SubqueryId>,
     /// Whether all of them should do that. For tests.
     pub all_failed: bool,
+    /// Tables of the statement for which it's faster to store some rows than to read them again, by their number.
+    pub slow_tables: HashSet<usize>,
 }
 
 impl Origin {

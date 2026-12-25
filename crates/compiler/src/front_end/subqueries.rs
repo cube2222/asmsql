@@ -297,7 +297,7 @@ impl Joining<'_, '_> {
     /// Whether its tables can become a part of the join.
     fn can_merge(&self, asked: &Asked) -> bool {
         let Clauses { select, limit, offset, .. } = self.clauses;
-        let is_about_rows = !self.clauses.is_grouped() && limit.is_none() && offset.is_none();
+        let is_about_rows = !self.clauses.is_grouped() && !self.clauses.has_windows() && limit.is_none() && offset.is_none();
         // If it's the same row twice, that only matters for a value.
         let is_possible = is_about_rows && (select.distinct.is_none() || !matches!(asked, Asked::Value));
         is_possible && self.look.outer.iter().all(|used| !used.elsewhere)
@@ -392,6 +392,9 @@ impl Joining<'_, '_> {
     /// Joins the outer rows with its aggregates. The query around it calculates what comes after these, and can use its own columns for
     /// that. Returns the columns of its only row, and a condition if that one doesn't always exist.
     fn only_group(&self, needs_columns: bool, scope: &mut dyn Scope) -> Result<(Vec<Output>, Option<Expr>)> {
+        if self.clauses.has_windows() {
+            return unsupported("window functions over the only group of a subquery that depends on the query around it");
+        }
         let (aggregates, inputs, tree, on) = self.table(true, scope)?;
         self.level.join(JoinKind::Left, inputs, tree, on);
         let clauses = self.clauses;
@@ -961,6 +964,11 @@ impl<'a> Context<'a> {
 
     pub fn is_looking(&self) -> bool {
         self.state.borrow().is_looking
+    }
+
+    /// Whether reading the same rows again is faster than storing them. These can be stored already.
+    pub fn is_cheap(&self, origin: &Origin) -> bool {
+        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Known(_) | Origin::Constants(_)) }
     }
 
     pub fn schema_of(&self, query: usize) -> Schema {

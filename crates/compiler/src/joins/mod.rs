@@ -11,6 +11,7 @@
 //! - `tree.rs` makes the tree of joins simpler, and `split.rs` finds out which conditions are about a single table, and what has to be
 //!   the same in several of them. `equal.rs` says what can be a key, and `implied.rs` finds what else follows from these for single
 //!   tables. If a part of the tree has to run on its own first, `separate.rs` makes a plan for it.
+//!   `single.rs` puts constants in place of tables that turn out to have a single row.
 //! - `running.rs` finds queries that don't need all pairs of rows in a range.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
 //!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows. What's possible is
@@ -36,6 +37,7 @@ mod progress;
 mod rule;
 mod running;
 mod separate;
+mod single;
 mod split;
 mod tree;
 

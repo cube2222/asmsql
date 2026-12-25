@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, grouping::Keys, json, level::Level, outside::is_name, subqueries::{self, Around}, tables::TableScope, types, unsupported};
+use super::{Columns, Output, dates, grouping::Keys, json, level::Level, outside::is_name, subqueries::{self, Around}, tables::TableScope, types, unsupported, windows};
 use crate::{
     Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Spread, Substring, TextFunction, Type, json_values::Form, parse_text, text::cannot_convert,
 };
@@ -60,14 +60,10 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         if let ast::Expr::Function(function) = expr
             && is_aggregate(function)
         {
+            self.table.check_place(function)?;
             let aggregates = aggregates(expr, function, &mut self.table)?;
-            let is_median = aggregates[0].middle_value().is_some();
-            let mut columns = aggregates.into_iter().map(|aggregate| self.aggregate(aggregate));
-            let first = columns.next().expect("there is at least one");
-            return Ok(Some(match columns.next() {
-                None if !is_median => first,
-                upper => types::median(first, upper),
-            }));
+            let columns: Vec<Expr> = aggregates.iter().map(|aggregate| self.aggregate(aggregate.clone())).collect();
+            return Ok(Some(aggregate_value(&aggregates, columns.into_iter())));
         }
         if let ast::Expr::Function(function) = expr
             && is_grouping(function)
@@ -297,6 +293,9 @@ fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option
 }
 
 fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Expr> {
+    if function.over.is_some() {
+        return windows::value(expr, scope);
+    }
     let name = function.name.to_string().to_lowercase();
     let arguments: Vec<ast::Expr> = unnamed_arguments(expr, function)?.into_iter().cloned().collect();
     match (&name[..], &arguments[..]) {
@@ -677,9 +676,16 @@ fn spread(name: &str) -> Option<Spread> {
     Some(Spread { of_sample, is_root })
 }
 
+/// Not if it's a window function, which has a value for each row.
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
-    ["count", "sum", "avg", "min", "max", "median"].contains(&&name[..]) || spread(&name).is_some()
+    function.over.is_none() && (["count", "sum", "avg", "min", "max", "median"].contains(&&name[..]) || spread(&name).is_some())
+}
+
+/// The value of an aggregate, given what [`aggregates`] returned for it, and the columns with these.
+pub fn aggregate_value(aggregates: &[Aggregate], mut columns: impl Iterator<Item = Expr>) -> Expr {
+    let first = columns.next().expect("there is at least one");
+    if aggregates[0].middle_value().is_some() { types::median(first, columns.next()) } else { first }
 }
 
 /// Whether it says which keys of a group are missing.
@@ -689,19 +695,31 @@ pub fn is_grouping(function: &ast::Function) -> bool {
 }
 
 /// Most need a single one, but a median can be between two values.
-fn aggregates(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope) -> Result<Vec<Aggregate>> {
+pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Vec<Aggregate>> {
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
-    // This also rules out `FILTER`, `OVER` and so on.
-    if expr.to_string() != format!("{name}({}{argument})", if is_distinct { "DISTINCT " } else { "" }) {
+    let filter = function.filter.as_ref().map_or(String::new(), |filter| format!(" FILTER (WHERE {filter})"));
+    // This also rules out an order and so on.
+    if expr.to_string() != format!("{name}({}{argument}){filter}", if is_distinct { "DISTINCT " } else { "" }) {
         return unsupported(expr);
     }
     let name = name.to_lowercase();
-    table.check_place(function)?;
+    // No aggregate counts nulls, so these can take the place of what's left out.
+    let filter = function.filter.as_ref().map(|filter| predicate(filter, scope)).transpose()?;
+    let filtered = |value: Expr| match &filter {
+        Some(filter) => {
+            let ty = value.ty;
+            types::case(filter.clone(), value, Expr::null(ty))
+        }
+        None => value,
+    };
     let value = match argument {
-        FunctionArgExpr::Wildcard if name == "count" && !is_distinct => return Ok(vec![Aggregate::CountRows]),
-        FunctionArgExpr::Expr(value) => expression(value, table),
+        FunctionArgExpr::Wildcard if name == "count" && !is_distinct => {
+            let row = Expr::constant(1, Type::Int32);
+            return Ok(vec![if filter.is_some() { Aggregate::Count(filtered(row)) } else { Aggregate::CountRows }]);
+        }
+        FunctionArgExpr::Expr(value) => expression(value, scope).map(filtered),
         _ => return unsupported(expr),
     };
     let of_numbers = |aggregate: &dyn Fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {

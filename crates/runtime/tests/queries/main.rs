@@ -25,3 +25,4 @@ mod slow_storage;
 mod subqueries;
 mod text;
 mod tpcds;
+mod windows;

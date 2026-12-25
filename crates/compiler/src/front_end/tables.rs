@@ -703,6 +703,11 @@ impl Inputs {
         if let [JoinInput::Table { origin: Origin::Query(query), .. }] = self.inputs[..] { Some(query) } else { None }
     }
 
+    /// If there's nothing else, where the rows of the table come from.
+    pub fn only_origin(&self) -> Option<&Origin> {
+        if let [JoinInput::Table { origin, .. }] = &self.inputs[..] { Some(origin) } else { None }
+    }
+
     /// Of the first table, where its rows come from. Returns the types of its columns.
     pub fn set_origin(&mut self, new: impl FnOnce(&[Type]) -> Origin) {
         let Some(JoinInput::Table { origin, schema }) = self.inputs.first_mut() else { unreachable!("it starts with a table") };

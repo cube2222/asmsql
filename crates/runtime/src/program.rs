@@ -90,7 +90,9 @@ impl<'a> Execution<'a> {
     pub fn run(engine: &'a Engine, statement: &Statement, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &'a Cancel) -> Result<(Rows, Vec<String>)> {
         let execution = Execution::new(engine, tables, memory, cancel);
         let schemas: Vec<Schema> = tables.iter().map(|table| table.schema()).collect();
-        let mut known = Known { all_failed: engine.options.subqueries.only_outer_values, ..Known::default() };
+        let is_slow = |table: &Table| table.is_remote() || matches!(table, Table::Lines(_));
+        let slow_tables = tables.iter().enumerate().filter(|(_, table)| is_slow(table)).map(|(number, _)| number).collect();
+        let mut known = Known { all_failed: engine.options.subqueries.only_outer_values, slow_tables, ..Known::default() };
         loop {
             let result = execution.run_program(statement, &schemas, &mut known);
             match (result, execution.failed.take()) {
@@ -165,7 +167,13 @@ impl<'a> Execution<'a> {
             }
             stored.push(table);
         }
-        let tables: Vec<Arc<Table>> = stored.iter().map(|stored| stored.table.clone()).collect();
+        let inputs = plan.numbers_of_tables();
+        let only_row = |input: usize| match &*stored[inputs.binary_search(&input).ok()?].table {
+            Table::Memory(table) => table.only_row(),
+            _ => None,
+        };
+        let (plan, left) = plan.without_single_rows(&only_row);
+        let tables: Vec<Arc<Table>> = inputs.iter().zip(&stored).filter(|(input, _)| left.contains(input)).map(|(_, stored)| stored.table.clone()).collect();
         let joins = |filters_early: bool| Joins::new(&plan, hash_mask, filters_early);
         let rows = match joins(engine.options.joins.filters_early)? {
             Some(first) if first.filters_early && first.tables.iter().any(|table| !table.then.is_empty()) => {

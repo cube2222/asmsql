@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported};
+use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported, windows};
 use crate::{Error, Known, Program, Query, Result, Schema, SubqueryId};
 use sqlparser::{
     ast::{self, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visit, VisitMut, Visitor, VisitorMut},
@@ -21,6 +21,7 @@ impl Statement {
         let mut statements = statements(sql)?;
         let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
         _ = VisitMut::visit(&mut query, &mut OnlySelects::default());
+        windows::without_names(&mut query)?;
         let tables = TableNames::of(&query);
         Ok(Statement { query, tables })
     }

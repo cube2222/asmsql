@@ -9,8 +9,8 @@
 //! A subquery adds columns to the rows, such as its value, or whether it has a match. The columns before that keep their numbers, so
 //! what was resolved already stays right.
 
-use super::{subqueries::{Context, Values}, tables::{Inputs, inner}};
-use crate::{Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, Type};
+use super::{subqueries::{Context, Values}, tables::{Inputs, inner}, types};
+use crate::{Aggregate, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, Type};
 use sqlparser::ast;
 use std::cell::{Cell, RefCell};
 
@@ -97,6 +97,32 @@ impl Level {
         self.inputs.borrow_mut().append(inputs);
         let left = Box::new(self.tree.take());
         self.tree.replace(JoinTree::Other { kind, left, right: Box::new(right), on });
+    }
+
+    /// Adds the aggregates of each group to its rows, where null is the same as null. Returns the columns that these are.
+    pub fn join_groups(&self, context: &Context, keys: &[Expr], aggregates: &[Aggregate]) -> Vec<Expr> {
+        let is_cheap = self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some_and(|origin| context.is_cheap(origin));
+        if !is_cheap {
+            let needed = keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
+            self.store(context, needed);
+        }
+        let (rows, _, columns) = self.inputs.borrow().only(&self.tree.borrow());
+        let own = |expr: &Expr| expr.map_columns(&|column| columns.binary_search(&column).expect("it's a column of these rows"));
+        let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
+        let groups = Plan::Aggregate {
+            input: Box::new(rows),
+            keys: keys.iter().map(own).collect(),
+            aggregates: aggregates.iter().map(|aggregate| aggregate.map(&own)).collect(),
+        };
+        let query = context.add(Query::of_all(groups, &types));
+        let mut inputs = self.next_inputs();
+        let (columns, groups) = inputs.add_table(Origin::Query(query), context.schema_of(query));
+        self.inputs.borrow_mut().append(inputs);
+        let mut columns: Vec<Expr> = columns.supported.into_iter().map(|column| column.expr).collect();
+        let values = columns.split_off(keys.len());
+        let on = keys.iter().zip(columns).map(|(key, column)| types::same_or_null(key.clone(), column)).reduce(types::and);
+        self.tree.replace(inner([self.tree.take(), groups], on));
+        values
     }
 
     /// The same if all that matters is whether there's a match. `kind` gets the number of the input for the column that says so.

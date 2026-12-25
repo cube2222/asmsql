@@ -52,13 +52,13 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ## Where we are
 
-**The first three slices of the engine work.** It takes a SQL query over one table, turns it into ARM64 code, and runs it on all cores over tables in memory, and Parquet files that are local or on S3:
+**All queries of ClickBench and TPC-H run,** with the same results as in DuckDB. The engine takes a SQL query, turns it into ARM64 code, and runs it on all cores over tables in memory, and Parquet, JSON and CSV files that are local or on S3:
 
 ```sh
 cargo run --release -- "SELECT k, sum(v * a), count(*) AS n FROM 'local/data/ints_delta.parquet' WHERE a < 500000 GROUP BY k HAVING count(*) > 20 ORDER BY n DESC LIMIT 10"
 ```
 
-It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, timestamps, and true or false. Strings and floats [work as well](#2-strings-and-floats), and so do inner [joins](#3-joins). Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
+It runs on macOS, and on Linux on ARM64. It has numbers, decimals, dates, timestamps, and true or false. [Strings and floats](#2-strings-and-floats) work as well, and so do all kinds of [joins](#3-joins) and [subqueries](research/20261225-subqueries-plan.md). Without strings and floats, it's faster than both DuckDB 2.0.1 and DataFusion 56 on all but one of the 131 benchmark queries, and on all 11 for [files on S3](research/20261223-files-on-s3.md). Compared with the better of the two:
 
 | | MacBook Air, M4 | AWS, Graviton5 |
 |---|---|---|
@@ -161,7 +161,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB. **[Fast tables and lookups](research/20261224-joins-plan.md#tables-and-lookups-as-built) and the [order](research/20261224-joins-plan.md#the-order-as-built)** are done since 2026-12-25, and we're faster than both others on all 36 queries. [Simple subqueries](research/20261224-joins-plan.md#simple-subqueries) in `FROM` are done since 2026-12-25. Outer, semi and anti joins are being built since then.
+**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB. **[Fast tables and lookups](research/20261224-joins-plan.md#tables-and-lookups-as-built) and the [order](research/20261224-joins-plan.md#the-order-as-built)** are done since 2026-12-25, and we're faster than both others on all 36 queries. [Outer, semi and anti joins](research/20261224-joins-plan.md#all-kinds-of-joins-as-built) work since 2026-12-25 as well, and so do those without an equality.
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.

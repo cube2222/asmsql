@@ -308,7 +308,7 @@ impl Steps {
         any.unwrap_or_else(|| self.compare(Comparison::Ne, value, value))
     }
 
-    fn compare(&mut self, op: Comparison, left: Value, right: Value) -> Value {
+    pub fn compare(&mut self, op: Comparison, left: Value, right: Value) -> Value {
         self.boolean(&[left, right], |out| Step::Compare { out, op, left, right })
     }
 

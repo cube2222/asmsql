@@ -741,6 +741,7 @@ instructions! { cpu;
     /// From a signed integer.
     scvtf_d(n: X) -> (d: D) "scvtf d{d}, x{n}" [0x9e620000 | n << 5 | d] { (n as i64 as f64).to_bits() }
     /// From an unsigned number of which the low 32 bits come after the point.
+    ucvtf_d(n: X) -> (d: D) "ucvtf d{d}, x{n}" [0x9e630000 | n << 5 | d] { (n as f64).to_bits() }
     ucvtf_d_fixed(n: X) -> (d: D) "ucvtf d{d}, x{n}, #32" [0x9e438000 | n << 5 | d] { (n as f64 / (1u64 << 32) as f64).to_bits() }
     fadd_d(n: D, m: D) -> (d: D)
         "fadd d{d}, d{n}, d{m}" [0x1e602800 | m << 16 | n << 5 | d] { floats::or_nan64(float(n) + float(m), &[n, m]) }
@@ -813,6 +814,8 @@ instructions! { cpu;
         "frintp v{d}.4s, v{n}.4s" [0x4ea18800 | n << 5 | d] { n.map(|n| floats::or_nan32(f32::from_bits(n).ceil(), &[n])) }
     frintp_2d(n: D2) -> (d: D2) "frintp v{d}.2d, v{n}.2d" [0x4ee18800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).ceil(), &[n])) }
     /// Without their signs, also if they are NaN.
+    fsqrt_4s(n: S4) -> (d: S4) "fsqrt v{d}.4s, v{n}.4s" [0x6ea1f800 | n << 5 | d] { n.map(|n| floats::or_nan32(f32::from_bits(n).sqrt(), &[n])) }
+    fsqrt_2d(n: D2) -> (d: D2) "fsqrt v{d}.2d, v{n}.2d" [0x6ee1f800 | n << 5 | d] { n.map(|n| floats::or_nan64(f64::from_bits(n).sqrt(), &[n])) }
     fabs_4s(n: S4) -> (d: S4) "fabs v{d}.4s, v{n}.4s" [0x4ea0f800 | n << 5 | d] { n.map(|n| n & !(1 << 31)) }
     fabs_2d(n: D2) -> (d: D2) "fabs v{d}.2d, v{n}.2d" [0x4ee0f800 | n << 5 | d] { n.map(|n| n & !(1 << 63)) }
     /// From signed integers.

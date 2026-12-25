@@ -1,8 +1,10 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, states::{Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
-use crate::{Aggregate, Arithmetic, Bounds, Column, Exact, Expr, ExprKind, GroupTable, Input, Layout, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, Step, Type, Value};
+use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
+use crate::{
+    Aggregate, Arithmetic, Bounds, Column, Comparison, Exact, Expr, ExprKind, FloatFunction, GroupTable, Input, Layout, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, Spread, Step, Type, Value,
+};
 use std::collections::BTreeSet;
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
@@ -186,6 +188,8 @@ fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::Sum(expr) if expr.ty.is_float() => of(expr, Bounds::ANY),
         Aggregate::Sum(expr) => of(expr, Sum::of(expr, facts).bounds(facts).within(Bounds::ANY)),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
+        // A single value isn't enough for a sample.
+        Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
         Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, facts.bounds(&expr.clone().ordered())),
         Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
@@ -342,6 +346,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &S
             let value = steps.add(|out| Step::Average { out, low, high, count, scale });
             if query.can_be_empty(expr, facts) { null_if_none(steps, value, count) } else { value }
         }
+        Aggregate::Spread { of, kind } => spread(steps, query, facts, stored, of, *kind),
         Aggregate::Min(value) | Aggregate::Max(value) => {
             let expr = &value.clone().ordered();
             let (largest, bounds) = (matches!(aggregate, Aggregate::Max(_)), facts.bounds(expr));
@@ -362,6 +367,47 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &S
         }
         Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
+}
+
+/// The average square of the distance from the average, or the root of that.
+fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, of: &Expr, kind: Spread) -> Value {
+    let float = Type::Float64;
+    let as_float = |steps: &mut Steps, number| steps.convert(number, Type::Int64, float);
+    let (count, squares, mut divisor);
+    if let Some(Centered { value, square }) = Centered::of(of, facts) {
+        count = stored.read(steps, &State::count(of, facts), facts.count_bounds());
+        let [sum, sum_of_squares] = [value, square].map(|value| sum(steps, facts, stored, &value));
+        squares = steps.add(|out| Step::Spread { out, count, sum, squares: sum_of_squares });
+        divisor = as_float(steps, count);
+        if let Type::Decimal { scale: scale @ 1.., .. } = of.ty {
+            let one = steps.constant(10f64.powi(2 * scale as i32).to_bits() as i64, float);
+            divisor = steps.float_arithmetic(Arithmetic::Multiply, divisor, one, float);
+        }
+    } else {
+        let fields = stored.read_all(steps, &State::Spread(states::as_float(of)), Bounds::ANY);
+        count = steps.add_bounded(facts.count_bounds(), |out| Step::Assume { out, value: fields[0] });
+        let divisor_here = as_float(steps, count);
+        // The average is this far from where the distances start.
+        let average = steps.float_arithmetic(Arithmetic::Divide, fields[2], divisor_here, float);
+        let product = steps.float_arithmetic(Arithmetic::Multiply, average, fields[2], float);
+        let rest = steps.float_arithmetic(Arithmetic::Subtract, fields[3], product, float);
+        // It can be a tiny bit below 0 because of rounding.
+        squares = steps.add(|out| Step::OfFloat { out, function: FloatFunction::Abs, value: rest, ty: float.stored() });
+        divisor = steps.constant(1f64.to_bits() as i64, float);
+    }
+    let values = if kind.of_sample { calculate(steps, Arithmetic::Subtract, count, 1) } else { count };
+    let values = as_float(steps, values);
+    divisor = steps.float_arithmetic(Arithmetic::Multiply, divisor, values, float);
+    let mut result = steps.float_arithmetic(Arithmetic::Divide, squares, divisor, float);
+    if kind.is_root {
+        result = steps.add(|out| Step::OfFloat { out, function: FloatFunction::SquareRoot, value: result, ty: float.stored() });
+    }
+    if !kind.of_sample && !query.can_be_empty(of, facts) {
+        return result;
+    }
+    let least = steps.constant(if kind.of_sample { 2 } else { 1 }, Type::Int64);
+    let is_enough = steps.compare(Comparison::Ge, count, least);
+    steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value: result, count: is_enough })
 }
 
 /// The sum of an expression. If that may not fit in 64 bits, it has two halves, as in `Step::Whole`.

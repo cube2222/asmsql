@@ -71,6 +71,14 @@ enum Source {
     Files(PathBuf),
     /// Several Parquet files in the same folder.
     Folder(PathBuf),
+    /// The same, but the query calls the tables by their names, and not with brackets.
+    Named(PathBuf),
+}
+
+/// The names of all Parquet files in a folder, with their paths.
+fn tables_in(folder: &Path) -> Vec<(String, PathBuf)> {
+    let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet"));
+    files.map(|file| (file.file_stem().unwrap().to_str().unwrap().to_string(), file)).collect()
 }
 
 impl Query {
@@ -78,6 +86,7 @@ impl Query {
     fn over_files(&self) -> String {
         match &self.source {
             Source::Memory(table) => self.sql.replace("{}", table),
+            Source::Named(_) => self.sql.clone(),
             Source::Files(path) => self.sql.replace("{}", &format!("'{}'", path.display())),
             Source::Folder(folder) => {
                 let mut parts = self.sql.split('{');
@@ -463,7 +472,18 @@ fn queries() -> Vec<Query> {
     join_queries(&mut queries);
     subquery_queries(&mut queries);
     set_queries(&mut queries);
+    tpcds_queries(&mut queries);
     queries
+}
+
+/// TPC-DS, whose 99 queries need nearly everything. Those that we can't run yet are left out.
+fn tpcds_queries(queries: &mut Vec<Query>) {
+    let source = Source::Named(data().join("tpcds/export"));
+    let all = include_str!("../../runtime/tests/queries/tpcds.sql").split("-- query ").skip(1);
+    for (number, sql) in all.map(|part| part.split_once('\n').expect("the number has its own line")) {
+        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        queries.push(Query { name: format!("tpcds, q{number}"), sql, source: source.clone() });
+    }
 }
 
 /// Files that are compressed with zstd, which are otherwise the same as others.
@@ -1013,6 +1033,7 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
         Source::Memory("lineitem") => (None, create_lineitem()),
         Source::Memory("floats") => (None, format!("CREATE TABLE floats AS SELECT * FROM '{}';\n", floats("duckdb_v1").display())),
         Source::Memory(_) => (Some(data().join("ints.db")), String::new()),
+        Source::Named(folder) => (None, tables_in(folder).iter().map(|(name, file)| format!("CREATE VIEW {name} AS SELECT * FROM '{}';\n", file.display())).collect()),
         Source::Files(_) | Source::Folder(_) => (None, String::new()),
     };
     let mut sql = query.over_files();
@@ -1037,6 +1058,7 @@ fn time_datafusion(query: &Query, warmups: usize) -> Option<Times> {
             };
             format!("CREATE TABLE {table} AS SELECT * FROM '{}/{file}.parquet';\n", data().display())
         }
+        Source::Named(folder) => tables_in(folder).iter().map(|(name, file)| format!("CREATE EXTERNAL TABLE {name} STORED AS PARQUET LOCATION '{}';\n", file.display())).collect(),
         Source::Files(_) | Source::Folder(_) => String::new(),
     };
     // It has no `//`, but its `/` does the same for whole numbers. Some functions have other names.
@@ -1077,8 +1099,14 @@ fn time_octosql(query: &Query) -> Option<f64> {
 /// Also returns how many runs were for warming up.
 fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let sql = query.over_files();
-    let run = || {
+    let tables = if let Source::Named(folder) = &query.source { tables_in(folder) } else { vec![] };
+    let mut run = || {
         let start = Instant::now();
+        // The others also open the files of a query again each time.
+        for (name, file) in tables.iter().filter(|(name, _)| sql.contains(name)) {
+            let table = engine.open(&[file]).unwrap();
+            engine.add(name, table);
+        }
         std::hint::black_box(engine.query(&sql).unwrap());
         start.elapsed().as_secs_f64()
     };
@@ -1090,7 +1118,7 @@ fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
 
 /// How many kernels a query needs in a new process, and how long it takes to generate them.
 fn compiling(query: &Query) -> String {
-    if let Source::Memory(_) = &query.source {
+    if let Source::Memory(_) | Source::Named(_) = &query.source {
         return "-".into();
     }
     let sql = query.over_files();
@@ -1193,6 +1221,12 @@ fn main() {
     if queries.iter().any(|q| matches!(q.source, Source::Memory("ints" | "keys"))) {
         memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));
     }
+    let named = queries.iter().find_map(|q| if let Source::Named(folder) = &q.source { Some(folder.clone()) } else { None });
+    for (name, file) in named.iter().flat_map(|folder| tables_in(folder)) {
+        let table = engine.open(&[&file]).unwrap();
+        engine.add(name, table);
+    }
+    queries.retain(|q| !matches!(q.source, Source::Named(_)) || engine.query(&q.sql).is_ok());
     println!("Best (median) of {RUNS} runs, in ms.\n");
     println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
     let mut last = None;
@@ -1200,7 +1234,7 @@ fn main() {
         let files = match &query.source {
             Source::Memory(_) => None,
             Source::Files(path) => Some(path.clone()),
-            Source::Folder(folder) => Some(folder.join("*.parquet")),
+            Source::Folder(folder) | Source::Named(folder) => Some(folder.join("*.parquet")),
         };
         if let Some(files) = files && last.as_ref() != Some(&files) && cfg!(target_os = "linux") {
             read_again(&files);

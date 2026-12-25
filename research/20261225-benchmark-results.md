@@ -45,6 +45,12 @@ The last four are standard benchmarks. Added up over all of their queries:
 
 Source: `cargo bench -p cli -- all`, in two parts, because the machine ran out of memory after 518 queries: tables in memory took 3.9 GB until the end, and DataFusion up to 7.4 GB for some joins. These tables are made last now.
 
+## On queries that we've never seen
+
+**We're not as far ahead there.** We tried 304 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), which a language model wrote for the data of TPC-H, TPC-DS and the Join Order Benchmark. 127 run, and we compared 108 with DuckDB: we're slower in 27 of them. The largest gaps are 5x. That was on a busy machine, so it's rough.
+
+The numbers, and what's missing, are in the [plan for an optimizer](20261225-optimizer-plan.md#on-queries-that-weve-never-seen). So the tables above are right, but they're about queries that we looked at while building.
+
 ## DuckDB, compiled for the CPU
 
 Kuba suggested this. The official DuckDB is built for [`armv8-a`](https://github.com/duckdb/duckdb/blob/v2.0.1/.github/workflows/Main.yml), so that it runs on every 64-bit ARM CPU, while DataFusion and our engine were always compiled for the local one. So [scripts/duckdb.sh](../scripts/duckdb.sh) builds it from source now, with everything else as in the official build: clang 21, `-O3`, link-time optimization and jemalloc.

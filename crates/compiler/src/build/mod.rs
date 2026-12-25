@@ -14,7 +14,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Value};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Type, Value};
 use facts::Facts;
 pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
@@ -162,6 +162,9 @@ struct Table<'a> {
     joined: Vec<JoinedColumn>,
     /// Whether the loops that are made now only get the rows that are left after these.
     after_filters: bool,
+    /// See [`Scan::first_filters`] and [`Scan::has_checks`].
+    first_filters: usize,
+    has_checks: bool,
 }
 
 impl Table<'_> {
@@ -192,6 +195,8 @@ impl Table<'_> {
             lookups: vec![],
             joined: vec![],
             after_filters: false,
+            first_filters: 0,
+            has_checks: false,
         };
         (table, [safe, others])
     }
@@ -215,6 +220,30 @@ impl Table<'_> {
         }
     }
 
+    /// Adds conditions that may fail for the rows that pass the filter so far, and calculations that the query fails for if they do.
+    fn check(&mut self, conditions: &[Expr], checks: &[Expr]) {
+        let known = self.bounds.clone();
+        let known = |number: usize| known[number];
+        let mut steps = Steps::default();
+        // Without any conditions, it keeps all rows.
+        let conditions = conditions.iter().cloned().reduce(Expr::and).unwrap_or(Expr::constant(1, Type::Boolean));
+        steps.keep(&conditions.simplified(&known), &mut |steps, input| self.input(steps, input, input.bounds(&known)));
+        for check in checks {
+            steps.expression(&check.simplified(&known), &mut |steps, input| self.input(steps, input, input.bounds(&known)));
+        }
+        self.has_checks = !checks.is_empty();
+        self.first_filters = self.filters.len() + self.has_checks as usize;
+        self.add_filter(steps, Input::Batch);
+        self.any_order = self.filters.len();
+    }
+
+    /// Adds more conditions to the filter, none of which can fail. The scan doesn't skip anything because of them.
+    fn filter_more(&mut self, more: Vec<Expr>) {
+        self.bounds = filter::narrow(&more, std::mem::take(&mut self.bounds));
+        self.filter.extend(more.iter().cloned());
+        self.make_filters(more, vec![]);
+    }
+
     fn make_filter(&mut self, predicates: &[Expr], known: &dyn Fn(usize) -> Bounds) {
         if predicates.is_empty() {
             return;
@@ -234,9 +263,9 @@ impl Table<'_> {
 
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
-        let Table { filter, columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, .. } = self;
-        let is_filtered = !filter.is_empty() || !lookups.is_empty();
-        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, best_first: None }
+        let Table { columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, first_filters, has_checks, .. } = self;
+        let is_filtered = !self.filter.is_empty() || !filters.is_empty() || !lookups.is_empty();
+        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, first_filters, has_checks, lookups, joined, enough: None, can_end_early: false, best_first: None }
     }
 
     /// Whether putting text together can fail, which happens before any pipeline that needs it.

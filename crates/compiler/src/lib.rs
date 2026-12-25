@@ -79,8 +79,10 @@ pub enum Error {
     OutOfRange,
     #[error("a number is divided by 0")]
     DivisionByZero,
-    #[error("cannot convert {0}")]
+    #[error("cannot convert {0}. `TRY_CAST` would give null instead")]
     NotConverted(String),
+    #[error("{0} isn't valid JSON. To compare a value in JSON with text, use `->>`")]
+    NotJson(String),
 }
 
 impl Error {

@@ -8,17 +8,18 @@ use crate::{Arithmetic, Bounds, Comparison, Expr, ExprKind, TextFunction, Type};
 pub fn equal_sides(condition: &Expr) -> Vec<[Expr; 2]> {
     match &condition.kind {
         ExprKind::Compare { op: Comparison::Eq, left, right } => vec![[(**left).clone(), (**right).clone()]],
+        // If it can fail, that has to be found out on its own.
+        ExprKind::Parsed { value, .. } => equal_sides(value),
         ExprKind::OfText { function: TextFunction::Equals(text), value } => vec![[(**value).clone(), Expr::text(text)]],
         ExprKind::Case { condition, then, otherwise } => {
             let case = |then: &Expr, otherwise: &Expr| Expr::case((**condition).clone(), then.clone(), otherwise.clone());
             // Null is never the same as anything.
             let null = Expr::null(Type::Text);
-            let is_null = |expr: &Expr| expr.kind == ExprKind::Null;
             let (first, second) = (equal_sides(then), equal_sides(otherwise));
-            if is_null(then) {
+            if is_never_true(then) {
                 return second.iter().flat_map(|[a, b]| [[a.clone(), case(&null, b)], [b.clone(), case(&null, a)]]).collect();
             }
-            if is_null(otherwise) {
+            if is_never_true(otherwise) {
                 return first.iter().flat_map(|[a, b]| [[a.clone(), case(b, &null)], [b.clone(), case(a, &null)]]).collect();
             }
             let mut found = vec![];
@@ -37,64 +38,164 @@ pub fn equal_sides(condition: &Expr) -> Vec<[Expr; 2]> {
     }
 }
 
-/// Something with the same numbers, but null where its calculation fails. Rows for which it does aren't the same as anything, so they have
-/// no match, and never cause an error. `None` if we can't tell which rows these are.
+/// Whether that's certain without looking at any values.
+fn is_never_true(condition: &Expr) -> bool {
+    match &condition.kind {
+        ExprKind::Null | ExprKind::Constant(0) => true,
+        ExprKind::Case { then, otherwise, .. } => is_never_true(then) && is_never_true(otherwise),
+        _ => false,
+    }
+}
+
+/// An expression that never fails, instead of one that can.
+struct Quiet {
+    /// The same numbers. They can have another type.
+    value: Expr,
+    /// Where the other one fails, unless that's nowhere.
+    fails: Option<Expr>,
+    /// Whether the value is null there.
+    is_null: bool,
+}
+
+impl Quiet {
+    /// `None` if we can't tell which rows it fails for. Calculations have 64 bits.
+    fn new(expr: &Expr) -> Option<Quiet> {
+        if !expr.is_fallible() {
+            return Some(Quiet { value: expr.clone(), fails: None, is_null: true });
+        }
+        let limits = Type::Int64.limits();
+        let number = |value: i64| Expr::constant(value, Type::Int64);
+        // Where a number is within some range. `None` if it always is.
+        let within = |value: &Expr, (min, max): (i128, i128)| {
+            let [min, max] = [min, max].map(|end| end.clamp(limits.min as i128, limits.max as i128) as i64);
+            let is_always = !value.is_fallible() && crate::Exact::from(value.bounds(&|_| Bounds::ANY)).fits(Bounds::new(min, max));
+            (!is_always).then(|| Expr::compare(Comparison::Ge, value.clone(), number(min)).and(Expr::compare(Comparison::Le, value.clone(), number(max))))
+        };
+        match &expr.kind {
+            ExprKind::Cast(value) => {
+                let Quiet { value, fails, is_null } = Quiet::new(value)?;
+                let Bounds { min, max, .. } = expr.ty.limits();
+                let outside = within(&value, (min as i128, max as i128)).map(Expr::negated);
+                Some(Quiet { value, is_null: is_null && outside.is_none(), fails: either(fails, outside) })
+            }
+            // Text and JSON that doesn't stand for a value of this type.
+            ExprKind::Parsed { value, error } if !error.is_fallible() => {
+                let Quiet { value, fails, .. } = Quiet::new(value)?;
+                let is = |op| Expr::compare(op, (**error).clone(), number(0));
+                let value = Expr::case(is(Comparison::Eq), value, Expr::null(expr.ty));
+                Some(Quiet { value, fails: either(fails, Some(is(Comparison::Ne))), is_null: true })
+            }
+            ExprKind::Case { condition, then, otherwise } => {
+                let [condition, then, otherwise] = [Quiet::new(condition)?, Quiet::new(then)?, Quiet::new(otherwise)?];
+                // Only what's picked can fail.
+                let (is_true, is_null) = (condition.value, condition.fails.is_none() && then.is_null && otherwise.is_null);
+                let is_not_true = is_true.clone().negated().or(is_true.clone().is_null());
+                let of_values = either(then.fails.map(|fails| is_true.clone().and(fails)), otherwise.fails.map(|fails| is_not_true.and(fails)));
+                Some(Quiet { value: Expr::case(is_true, then.value, otherwise.value), fails: either(condition.fails, of_values), is_null })
+            }
+            ExprKind::Arithmetic { op: op @ (Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply), left, right } => {
+                let [left, right] = [Quiet::new(left)?, Quiet::new(right)?];
+                let (fails, is_null) = (either(left.fails, right.fails), left.is_null && right.is_null);
+                let (left, right) = (left.value, right.value);
+                let result = Expr::arithmetic(*op, left.clone(), right.clone(), Type::Int64);
+                if !result.is_fallible() {
+                    return Some(Quiet { value: result, fails, is_null });
+                }
+                let (min, max) = (limits.min as i128, limits.max as i128);
+                let fits = match (&left.kind, &right.kind, op) {
+                    (_, &ExprKind::Constant(0), Arithmetic::Multiply) | (&ExprKind::Constant(0), _, Arithmetic::Multiply) => None,
+                    (_, &ExprKind::Constant(by), Arithmetic::Multiply) => within(&left, factors(by as i128, min, max)),
+                    (&ExprKind::Constant(by), _, Arithmetic::Multiply) => within(&right, factors(by as i128, min, max)),
+                    (_, &ExprKind::Constant(by), Arithmetic::Add) => within(&left, (min - by as i128, max - by as i128)),
+                    (&ExprKind::Constant(by), _, Arithmetic::Add) => within(&right, (min - by as i128, max - by as i128)),
+                    (_, &ExprKind::Constant(by), _) => within(&left, (min + by as i128, max + by as i128)),
+                    (&ExprKind::Constant(by), _, _) => within(&right, (by as i128 - max, by as i128 - min)),
+                    _ => return None,
+                };
+                let value = match &fits {
+                    Some(fits) => Expr::case(fits.clone(), result, Expr::null(Type::Int64)),
+                    None => result,
+                };
+                Some(Quiet { value, fails: either(fails, fits.map(Expr::negated)), is_null })
+            }
+            _ => {
+                let parts = expr.parts().into_iter().map(Quiet::new).collect::<Option<Vec<_>>>()?;
+                // What some of these become depends on the type of their parts.
+                if parts.iter().zip(expr.parts()).any(|(quiet, part)| quiet.value.ty != part.ty) {
+                    return None;
+                }
+                let is_strict = !matches!(expr.kind, ExprKind::And(..) | ExprKind::Or(..) | ExprKind::IsNull(_));
+                let is_null = is_strict && parts.iter().all(|part| part.is_null);
+                let mut values = parts.iter().map(|part| part.value.clone());
+                let value = expr.map_parts(|_| values.next().expect("it has as many parts"));
+                let fails = parts.into_iter().filter_map(|part| part.fails).reduce(Expr::or);
+                (!value.is_fallible()).then_some(Quiet { value, fails, is_null })
+            }
+        }
+    }
+}
+
+fn either(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
+    a.into_iter().chain(b).reduce(Expr::or)
+}
+
+/// A key with the same numbers, but it's null where the calculation fails. The query usually fails for these rows, see [`what_can_fail`].
+/// `None` if we can't tell which rows these are.
 pub fn without_failing(expr: &Expr) -> Option<Expr> {
+    let Quiet { value, fails, is_null } = Quiet::new(expr)?;
+    Some(match fails {
+        Some(fails) if !is_null => {
+            let null = Expr::null(value.ty);
+            Expr::case(fails, null, value)
+        }
+        _ => value,
+    })
+}
+
+/// Whether a condition is true, or can't be calculated. `None` if we can't tell for which rows that is.
+pub fn true_or_failing(condition: &Expr) -> Option<Expr> {
+    let Quiet { value, fails, .. } = Quiet::new(condition)?;
+    Some(either(Some(value), fails).expect("there's a value"))
+}
+
+/// What makes an expression fail that's one side of a condition about two tables. `None` if nothing does.
+///
+/// Calculations have 64 bits there, because most pairs of rows aren't in the result. And if a number only has to be changed so that both sides
+/// have the same unit, then one that's too large for that just isn't the same as any on the other side.
+pub fn what_can_fail(side: &Expr) -> Option<Expr> {
+    match &side.kind {
+        ExprKind::FloatOrder(value) => what_can_fail(value),
+        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(right.kind, ExprKind::Constant(_)) && has_other_unit(left.ty, side.ty) => what_can_fail(left),
+        _ => Some(with_64_bits(side)).filter(Expr::is_fallible),
+    }
+}
+
+/// Whether the same value is another number in the other type.
+fn has_other_unit(from: Type, to: Type) -> bool {
+    let is_day = |ty: Type| matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs);
+    from.scale() < to.scale() || is_day(from) && is_day(to) && from != to
+}
+
+fn with_64_bits(expr: &Expr) -> Expr {
     if !expr.is_fallible() {
-        return Some(expr.clone());
+        return expr.clone();
     }
-    let limits = Type::Int64.limits();
-    let number = |value: i64| Expr::constant(value, Type::Int64);
-    // Only where another number is within some range, or everywhere if that's all of them.
-    let within = |value: &Expr, (min, max): (i128, i128), result: Expr| {
-        let [min, max] = [min, max].map(|end| end.clamp(limits.min as i128, limits.max as i128) as i64);
-        if value.is_fallible() || !crate::Exact::from(value.bounds(&|_| Bounds::ANY)).fits(Bounds::new(min, max)) {
-            let condition = Expr::compare(Comparison::Ge, value.clone(), number(min)).and(Expr::compare(Comparison::Le, value.clone(), number(max)));
-            return Expr::case(condition, result, Expr::null(Type::Int64));
-        }
-        result
-    };
-    match &expr.kind {
-        // Its limits don't matter, because a number outside of them isn't the same as any other one.
-        ExprKind::Cast(value) => without_failing(value),
+    let kind = match &expr.kind {
+        ExprKind::Cast(value) => ExprKind::Cast(Box::new(with_64_bits(value))),
         ExprKind::Arithmetic { op: op @ (Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply), left, right } => {
-            let (left, right) = (without_failing(left)?, without_failing(right)?);
-            let result = Expr::arithmetic(*op, left.clone(), right.clone(), Type::Int64);
-            if !result.is_fallible() {
-                return Some(result);
-            }
-            let (min, max) = (limits.min as i128, limits.max as i128);
-            match (&left.kind, &right.kind, op) {
-                (_, &ExprKind::Constant(0), Arithmetic::Multiply) | (&ExprKind::Constant(0), _, Arithmetic::Multiply) => Some(result),
-                (_, &ExprKind::Constant(by), Arithmetic::Multiply) => Some(within(&left, factors(by as i128, min, max), result)),
-                (&ExprKind::Constant(by), _, Arithmetic::Multiply) => Some(within(&right, factors(by as i128, min, max), result)),
-                (_, &ExprKind::Constant(by), Arithmetic::Add) => Some(within(&left, (min - by as i128, max - by as i128), result)),
-                (&ExprKind::Constant(by), _, Arithmetic::Add) => Some(within(&right, (min - by as i128, max - by as i128), result)),
-                (_, &ExprKind::Constant(by), _) => Some(within(&left, (min + by as i128, max + by as i128), result)),
-                (&ExprKind::Constant(by), _, _) => Some(within(&right, (by as i128 - max, by as i128 - min), result)),
-                _ => None,
-            }
+            return Expr::arithmetic(*op, with_64_bits(left), with_64_bits(right), Type::Int64);
         }
-        _ => None,
-    }
+        _ => return expr.clone(),
+    };
+    Expr { ty: expr.ty, kind }
 }
 
 /// A comparison that calculates with 64 bits instead of 32 if it can fail otherwise. It's about pairs of rows, and most of them aren't in the
 /// result, so it's better if they can't fail. If that's not enough, it stays as it is.
 pub fn with_more_bits(condition: &Expr) -> Expr {
-    fn wide(expr: &Expr) -> Option<Expr> {
-        if !expr.is_fallible() {
-            return Some(expr.clone());
-        }
-        let expr = match &expr.kind {
-            ExprKind::Cast(value) => Expr { ty: expr.ty, kind: ExprKind::Cast(Box::new(wide(value)?)) },
-            ExprKind::Arithmetic { op: op @ (Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply), left, right } => Expr::arithmetic(*op, wide(left)?, wide(right)?, Type::Int64),
-            _ => return None,
-        };
-        (!expr.is_fallible()).then_some(expr)
-    }
     let ExprKind::Compare { op, left, right } = &condition.kind else { return condition.clone() };
-    wide(left).zip(wide(right)).map_or_else(|| condition.clone(), |(left, right)| Expr::compare(*op, left, right))
+    let wide = Expr::compare(*op, with_64_bits(left), with_64_bits(right));
+    if wide.is_fallible() { condition.clone() } else { wide }
 }
 
 /// The smallest and largest number whose product with another one is between these two.

@@ -39,9 +39,9 @@ const MANY: u64 = 1 << 62;
 pub fn kernel(JsonFunction { path, form }: &JsonFunction) -> Function {
     let mut texts = Texts::new(path);
     let value = match *form {
-        Form::Cast(ty) => return convert::kernel(texts, ty, false),
-        Form::Only(ty) if ty != Type::Text => return convert::kernel(texts, ty, true),
-        Form::Json | Form::Text | Form::Only(_) => texts.value(*form),
+        Form::Cast(ty) => return convert::kernel(texts, ty),
+        Form::Whole => return convert::kernel(texts, Type::Int64),
+        Form::Json | Form::Text => texts.value(*form),
         Form::Kind => texts.kind(),
         Form::Length => texts.count_values(),
     };
@@ -473,11 +473,7 @@ impl Texts {
         let (from, to): (Var<P>, Var<P>) = (f.variable(self.at.fixed()), f.uninitialized());
         let byte = f.ldrb(self.at, 0);
         f.branch_x_imm(byte, Cond::Eq, b'"' as usize, is_string);
-        if let Form::Only(_) = form {
-            f.jump(self.missing);
-        } else {
-            self.other_value(byte, form, [from, to], write);
-        }
+        self.other_value(byte, form, [from, to], write);
         self.f.place(is_string);
         self.string(form == Form::Json, [from, to]);
         let f = &mut self.f;

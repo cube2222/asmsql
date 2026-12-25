@@ -147,7 +147,7 @@ impl Estimates for Asked<'_, '_> {
 impl<'a> Asked<'_, 'a> {
     /// Whether it takes a sample to say something about these rows. If it's all of them, there's no need for that.
     fn is_missing(&self, Left { table, checked }: &Left) -> bool {
-        let is_all = checked.is_empty() && self.run.joins.tables[*table].filter.is_empty();
+        let is_all = checked.is_empty() && !self.run.joins.tables[*table].is_filtered();
         !is_all && self.run.rows_of(*table).is_none() && !self.samples.0.borrow().contains_key(table)
     }
 

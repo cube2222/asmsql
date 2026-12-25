@@ -44,9 +44,9 @@ pub enum Form {
     /// Another type, which isn't stored as text. Strings are converted as well, and null is as if there was no value. If something can't be
     /// converted, the second number of the result is the address of an [error](super::error_at), and otherwise 0.
     Cast(Type),
-    /// The same for comparing with this type. All values of another kind are as if there was no value, so this never fails. `VARCHAR` is for
-    /// strings, `DOUBLE` for all numbers, and `BIGINT` for whole numbers that fit.
-    Only(Type),
+    /// The whole number that a value is, however it's written, as `BIGINT`. All others are as if there was no value, and so are those with a
+    /// fraction, so this never fails. It's for comparing large numbers, which a float would round.
+    Whole,
     /// The name of its type.
     Kind,
     /// How many values an array has, and 0 for everything else.
@@ -89,8 +89,8 @@ impl JsonFunction {
         match self.form {
             Form::Json => Type::Json,
             Form::Text | Form::Kind => Type::Text,
-            Form::Cast(ty) | Form::Only(ty) => ty,
-            Form::Length => Type::Int64,
+            Form::Cast(ty) => ty,
+            Form::Whole | Form::Length => Type::Int64,
         }
     }
 

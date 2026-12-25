@@ -77,6 +77,8 @@ pub struct JoinOptions {
     pub always_sorts: bool,
     /// Whether aggregates over all pairs in a range may do without the pairs. See [`Running`](compiler::Running).
     pub running: bool,
+    /// Whether to first try it with [all conditions of single tables](compiler::Joins::filters_early) before the joins, even if they can fail.
+    pub filters_early: bool,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
@@ -90,6 +92,7 @@ impl Default for JoinOptions {
             filters: KeyFilters::Adaptive,
             always_sorts: false,
             running: true,
+            filters_early: true,
             hash_mask: u64::MAX,
         }
     }
@@ -157,7 +160,7 @@ impl Engine {
                 Some(table) => (table, run.mark(stage, table)?),
                 None => (stage.table, run.store(stage)?),
             };
-            if rows == 0 && joins.is_essential(table) {
+            if rows == 0 && joins.is_essential(table) && !joins.has_checks_left(&run.finished) {
                 // Then nothing has a match everywhere, whatever the other tables have.
                 return nothing();
             }
@@ -267,7 +270,7 @@ impl<'a> Run<'a> {
     /// Reads the table of a stage, from where it's stored if it's read again.
     fn scan<S: Sink + Send>(&self, stage: &Stage, scan: &Scan, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let is_impossible = |lookup: &compiler::Lookup| lookup.keeps == Keeps::Matched && find(&self.stored, lookup.table).index.keys == 0;
-        if scan.lookups.iter().any(is_impossible) {
+        if !scan.has_checks && scan.lookups.iter().any(is_impossible) {
             return Ok(vec![start()?]);
         }
         if !stage.again {

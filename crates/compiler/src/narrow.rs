@@ -26,7 +26,8 @@ impl Joins {
         let (subqueries, tables): (Vec<usize>, Vec<usize>) = (0..self.tables.len()).partition(|table| is_subquery(*table));
         let pairs = subqueries.iter().flat_map(|subquery| tables.iter().map(move |table| (*subquery, *table)));
         let narrowing = |(subquery, table): (usize, usize)| {
-            if !self.can_filter(table, subquery) {
+            // Errors in rows that nobody else needs count as well.
+            if !self.can_filter(table, subquery) || !self.tables[subquery].checks.is_empty() {
                 return None;
             }
             let keys: Vec<(Expr, Expr)> = self.keys.iter().filter_map(|key| Some((key.of.get(&table)?.clone(), key.of.get(&subquery)?.clone()))).collect();
@@ -128,7 +129,7 @@ mod tests {
             let (program, names) = program(&format!("SELECT a.x, (SELECT max(x) FROM b WHERE b.k = a.k) {rest}"));
             let plan = &program.queries[program.root].plan;
             let tables = plan.tables();
-            let narrowings = Joins::new(plan, !0).unwrap().unwrap().narrowings(&|table| matches!(tables[table].0, Origin::Query(_)));
+            let narrowings = Joins::new(plan, !0, true).unwrap().unwrap().narrowings(&|table| matches!(tables[table].0, Origin::Query(_)));
             let mut found: Vec<&str> = narrowings.iter().map(|narrowing| if let Origin::Table(number) = tables[narrowing.table].0 { &names[*number][..] } else { panic!("{narrowing:?}") }).collect();
             found.sort();
             found.join(" ")

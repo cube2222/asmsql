@@ -123,7 +123,7 @@ impl<'a> Execution<'a> {
         let (engine, mut plan, hash_mask) = (self.engine, plan.clone().with_separate_joins(), self.engine.options.groups.hash_mask);
         // What a join needs of its tables is known before they are.
         let has_results = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_) | Origin::Plan(_)));
-        let joins = if has_results { Joins::new(&plan, hash_mask)? } else { None };
+        let joins = if has_results { Joins::new(&plan, hash_mask, self.engine.options.joins.filters_early)? } else { None };
         let (mut filters, needed) = match &joins {
             Some(joins) => self.filters(program, &plan, joins)?,
             None => (HashMap::new(), HashMap::new()),
@@ -153,7 +153,18 @@ impl<'a> Execution<'a> {
             stored.push(table);
         }
         let tables: Vec<Arc<Table>> = stored.iter().map(|stored| stored.table.clone()).collect();
-        let rows = match Joins::new(&plan, hash_mask)? {
+        let joins = |filters_early: bool| Joins::new(&plan, hash_mask, filters_early);
+        let rows = match joins(engine.options.joins.filters_early)? {
+            Some(first) if first.filters_early && first.tables.iter().any(|table| !table.then.is_empty()) => {
+                // Its error must not stop the second try, which decides whether the row with it matters.
+                match engine.run_joins(&tables, &first, self.memory, &cancel.inner()) {
+                    Err(crate::Error::Compiler(error)) if error.is_about_row() => {
+                        let again = joins(false)?.expect("it's still a join");
+                        engine.run_joins(&tables, &again, self.memory, cancel)?
+                    }
+                    rows => rows?,
+                }
+            }
             Some(joins) => engine.run_joins(&tables, &joins, self.memory, cancel)?,
             None => engine.run_table(&tables[0], &Pipelines::new(&plan, hash_mask)?, self.memory, cancel)?,
         };
@@ -256,7 +267,7 @@ impl<'a> Execution<'a> {
 
     /// The result of a query as a table, given its plan, which can have more conditions.
     fn query(&self, program: &Program, query: &Query, plan: &Plan, schema: &Schema) -> Result<Stored<'a>> {
-        use compiler::Error::{DivisionByZero, OutOfRange, SeveralRows, SumOverflow};
+        use compiler::Error::{DivisionByZero, NotConverted, OutOfRange, SeveralRows, SumOverflow};
         let result = self.rows(program, plan).and_then(|rows| {
             let rows = match query.first_of_each {
                 Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
@@ -264,7 +275,7 @@ impl<'a> Execution<'a> {
             };
             self.as_table(rows, &query.outputs, schema)
         });
-        if let Err(crate::Error::Compiler(DivisionByZero | OutOfRange | SeveralRows | SumOverflow)) = &result
+        if let Err(crate::Error::Compiler(DivisionByZero | NotConverted(_) | OutOfRange | SeveralRows | SumOverflow)) = &result
             && self.failed.get().is_none()
         {
             // If there's one within this one, that one failed first.

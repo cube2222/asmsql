@@ -31,7 +31,7 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     let mut options = vec![("default".to_string(), default.clone(), Filtering::Adaptive)];
     let filtering = [Filtering::AnyOrder, Filtering::First, Filtering::Together];
     options.extend((0..5).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), ..default.clone() }, filtering[last % 3])));
-    options.extend((0..3).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), ..default.clone() }, filtering[i as usize])));
+    options.extend((0..3).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), filters_early: i != 1, ..default.clone() }, filtering[i as usize])));
     options.push(("always takes samples".into(), JoinOptions { sample_price: 0, ..default.clone() }, Filtering::First));
     for (i, (tables, filters)) in KINDS.into_iter().enumerate() {
         let joins = JoinOptions { rule: random_rule(seed + 3 + i as u64), tables, filters, ..default.clone() };
@@ -1101,14 +1101,103 @@ fn special_joins() {
     }
 }
 
-/// These differ from DuckDB, where a calculation that fails is an error for all rows that a join looks at.
+const ROWS: i64 = 3000;
+
+/// A row of `a` that can't be calculated, if there is one: its text isn't a number, and adding 1 to `x` or doubling it overflows. The column
+/// `k` has what the others should be, and `few` is -1 only there.
+fn with_a_bad_row(bad: Option<i64>) -> Vec<(&'static str, Vec<(&'static str, MemoryColumn)>)> {
+    let rows = 0..ROWS;
+    let is_bad = |row: i64| Some(row) == bad;
+    let texts: Vec<String> = rows.clone().map(|row| if is_bad(row) { "bad".into() } else { (row % 90).to_string() }).collect();
+    let numbers = |of: &dyn Fn(i64) -> i64| MemoryColumn::int64(&rows.clone().map(of).collect::<Vec<_>>());
+    vec![
+        ("a", vec![
+            ("row", numbers(&|row| row)), ("s", MemoryColumn::text(&texts.iter().map(Some).collect::<Vec<_>>())), ("x", numbers(&|row| if is_bad(row) { i64::MAX } else { row % 90 })),
+            ("k", MemoryColumn::nullable(Type::Int64, &rows.clone().map(|row| (!is_bad(row)).then_some(row % 90)).collect::<Vec<_>>())), ("few", numbers(&|row| if is_bad(row) { -1 } else { row % 7 })),
+        ]),
+        ("b", vec![("id", MemoryColumn::int64(&(0..60).chain(100..120).collect::<Vec<_>>()))]),
+        ("c", vec![("few", MemoryColumn::int64(&[0, 1, 2, 5]))]),
+        ("empty", vec![("few", MemoryColumn::int64(&[]))]),
+        ("bad_too", vec![("few", MemoryColumn::int64(&[-1, 0, 1, 2]))]),
+        ("d", vec![("few", MemoryColumn::int64(&[0, 1, 2, 5])), ("z", MemoryColumn::int64(&[1, 0, 1, 1]))]),
+    ]
+}
+
+fn joining_with(tables: &[(&'static str, Vec<(&'static str, MemoryColumn)>)]) -> Vec<(String, Engine)> {
+    let mut engines = joining_engines(5);
+    for (_, engine) in &mut engines {
+        for (name, columns) in tables {
+            engine.add(*name, MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
+        }
+    }
+    engines
+}
+
+/// A key that can't be calculated is an error for every row that passes the conditions of its own table, whatever is in the others.
 #[test]
-fn calculations_that_fail_have_no_match() {
-    let tables = [("a", vec![("k", MemoryColumn::int64(&[1, i64::MAX]))]), ("b", vec![("k", MemoryColumn::int64(&[2, i64::MIN]))])];
-    let one = |a: Option<i128>, b: Option<i128>| vec![a, b];
-    assert_eq!(run(&tables, "SELECT a.k, b.k FROM a JOIN b ON a.k + 1 = b.k").unwrap(), [one(Some(1), Some(2))]);
-    assert_eq!(run(&tables, "SELECT a.k, b.k FROM a LEFT JOIN b ON a.k + 1 = b.k").unwrap(), [one(Some(1), Some(2)), one(Some(i64::MAX as i128), None)]);
-    assert_eq!(run(&tables, "SELECT a.k, a.k FROM a ANTI JOIN b ON a.k * 2 = b.k").unwrap(), [one(Some(i64::MAX as i128), Some(i64::MAX as i128))]);
+fn keys_that_fail() {
+    for bad in [None, Some(0), Some(ROWS - 1)] {
+        for (name, engine) in joining_with(&with_a_bad_row(bad)) {
+            for (key, value) in [("s::BIGINT", "k"), ("s::INTEGER", "k"), ("x + 1", "k + 1"), ("x * 2 - 1", "k * 2 - 1"), ("(s::BIGINT)::DOUBLE", "k")] {
+                for sql in [
+                    "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id WHERE MORE", "SELECT count(*), sum(row) FROM a LEFT JOIN b ON id = KEY WHERE MORE", "SELECT count(*), sum(row) FROM b LEFT JOIN a ON KEY = id AND MORE",
+                    "SELECT count(*), sum(row) FROM a LEFT JOIN b ON KEY = id AND MORE", "SELECT count(*), sum(row), sum(id) FROM a FULL JOIN b ON KEY = id AND MORE", "SELECT count(*) FROM a SEMI JOIN b ON KEY = id WHERE MORE",
+                    "SELECT count(*) FROM a ANTI JOIN b ON KEY = id WHERE MORE", "SELECT count(*) FROM b ANTI JOIN a ON KEY = id AND MORE", "SELECT count(*) FROM a WHERE MORE AND KEY IN (SELECT id FROM b)",
+                    "SELECT count(*) FROM a WHERE KEY NOT IN (SELECT id FROM b) AND MORE", "SELECT count(*) FROM a WHERE MORE AND EXISTS (SELECT 1 FROM b WHERE id = KEY)", "SELECT count(*) FROM b WHERE id IN (SELECT KEY FROM a WHERE MORE)",
+                    // The bad row has no match in these, so an order could rule it out before anybody needs its key.
+                    "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id JOIN c ON a.few = c.few WHERE MORE", "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id JOIN empty ON a.few = empty.few WHERE MORE",
+                    "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id AND id > 1000 WHERE MORE", "SELECT count(*), sum(row) FROM a JOIN b ON KEY = id WHERE MORE AND a.few IN (SELECT few FROM c)",
+                ] {
+                    let run = |key: &str, more: &str| engine.query(&sql.replace("KEY", key).replace("MORE", more)).map(|result| rows(&result));
+                    let result = run(key, "row >= 0");
+                    match bad {
+                        None => assert_eq!(result.unwrap(), run(value, "row >= 0").unwrap(), "{sql} with {key}, {name}"),
+                        Some(bad) => {
+                            assert!(matches!(&result, Err(Error::Compiler(error)) if error.is_about_row()), "{sql} with {key}, {name}, and row {bad} is bad: {result:?}");
+                            // Its own table rules it out.
+                            for more in [format!("row <> {bad}"), "few >= 0".into()] {
+                                assert_eq!(run(key, &more).unwrap_or_else(|error| panic!("{sql} with {key} and {more}, {name}: {error}")), run(value, &more).unwrap(), "{sql} with {key} and {more}, {name}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Conditions of a single table only fail for rows that have a match everywhere, although they usually run first.
+#[test]
+fn conditions_that_fail() {
+    for bad in [None, Some(0), Some(ROWS - 1)] {
+        for (name, engine) in joining_with(&with_a_bad_row(bad)) {
+            for (condition, value) in [("s::BIGINT >= 10", "k >= 10"), ("x + 1 > 10", "k + 1 > 10"), ("NOT x * 3 < 60 OR row = 5", "NOT k * 3 < 60 OR row = 5"), ("s::BIGINT + x + 1 > 50", "k + k + 1 > 50")] {
+                for sql in [
+                    "SELECT count(*), sum(row) FROM a JOIN OTHER o ON a.few = o.few WHERE CONDITION", "SELECT count(*), sum(row) FROM OTHER o LEFT JOIN a ON a.few = o.few AND CONDITION",
+                    "SELECT count(*), sum(row) FROM a SEMI JOIN OTHER o ON a.few = o.few WHERE CONDITION", "SELECT count(*) FROM a WHERE CONDITION AND a.few IN (SELECT few FROM OTHER)",
+                    "SELECT count(*), sum(row) FROM a JOIN OTHER o ON a.few = o.few JOIN b ON row % 90 = id WHERE CONDITION", "SELECT count(*), sum(row) FROM a JOIN OTHER o USING (few) JOIN c USING (few) WHERE CONDITION",
+                    "SELECT row FROM a JOIN OTHER o ON a.few = o.few WHERE CONDITION ORDER BY row LIMIT 10",
+                    // There's a subquery that fails for a value that no row has if the other table doesn't.
+                    "SELECT count(*) FROM a JOIN OTHER o ON a.few = o.few WHERE CONDITION AND a.few <> 1 AND a.row >= (SELECT max(1 // z) FROM d WHERE d.few = a.few)",
+                ] {
+                    for (other, has_match) in [("c", false), ("empty", false), ("bad_too", true)] {
+                        let run = |condition: &str| engine.query(&sql.replace("OTHER", other).replace("CONDITION", condition)).map(|result| rows(&result));
+                        let context = || format!("{sql} with {condition} and {other}, {name}, and {bad:?} is bad");
+                        // The last join or the subquery rules it out in some of them.
+                        let is_ruled_out = sql.contains("JOIN c") || sql.contains("FROM d");
+                        match run(condition) {
+                            Ok(result) => {
+                                assert!(bad.is_none() || !has_match || is_ruled_out, "{} should fail", context());
+                                assert_eq!(result, run(value).unwrap(), "{}", context());
+                            }
+                            Err(Error::Compiler(error)) if error.is_about_row() => assert!(bad.is_some() && has_match && !is_ruled_out, "{}: {error}", context()),
+                            Err(error) => panic!("{}: {error}", context()),
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Text that a `CASE` picks can also be a key.

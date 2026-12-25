@@ -441,10 +441,11 @@ impl Generator<'_> {
                     let groups = from_fn(|g| {
                         let Group { lanes, valid } = values[value][g];
                         let mut calculator = self.calculator();
-                        let matters = calculator.both(active[g], valid);
+                        let error = values[error][g];
+                        let matters = calculator.both(active[g], error.valid);
                         let when = when.map(|when| calculator.mask(values[&when][g].lanes));
                         let matters = calculator.both(matters, when);
-                        let here = calculator.wide(values[error][g].lanes);
+                        let here = calculator.wide(error.lanes);
                         for here in calculator.wide_or_zero(here, matters) {
                             let is_error = calculator.f.cmtst_2d(here, here);
                             let any = calculator.f.select(is_error, here, errors.fixed());

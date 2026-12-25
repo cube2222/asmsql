@@ -112,7 +112,7 @@ pub fn group_table<T>(query: &Query, facts: &Facts, stored: &Stored, table: Tabl
         // Also those that aren't needed, because a sum that doesn't fit is an error for every group.
         let values = groups.column(&mut steps, number);
         if needed.contains(&number) {
-            columns.push((number, add_cells(&mut steps, &mut cells, ty, &values[..if ty == Type::Text { 2 } else { 1 }])));
+            columns.push((number, add_cells(&mut steps, &mut cells, ty, &values[..if ty.is_text() { 2 } else { 1 }])));
         }
     }
     if cells.is_empty() {
@@ -274,7 +274,7 @@ fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
             steps.add_bounded(bounds, |out| Step::Untag { out, value, tag, bit: nulls })
         };
         let first = read(key.field);
-        values.push([first, if key.expr.ty == Type::Text { read(key.field + 1) } else { first }]);
+        values.push([first, if key.expr.ty.is_text() { read(key.field + 1) } else { first }]);
     }
     let bounds = |number: usize| facts.bounds(&stored.keys[number].expr);
     let mut key = |key: &Expr| {
@@ -294,7 +294,7 @@ fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
 /// The value of an aggregate, or both of its numbers if it's text.
 fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, aggregate: &Aggregate) -> [Value; 2] {
     if let Aggregate::Min(value) | Aggregate::Max(value) = aggregate
-        && value.ty == Type::Text
+        && value.ty.is_text()
     {
         let state = State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) };
         let [first, rest, room] = stored.read_all(steps, &state, Bounds::ANY).try_into().expect("they have three fields");

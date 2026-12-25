@@ -4,7 +4,7 @@
 //! sorting work as for any other text, and none of them has to know how it's made.
 
 use super::{Table, numbers, steps::Steps};
-use crate::{Bounds, ColumnType, Concat, Expr, ExprKind, Input, Pipeline, PipelineColumn, Step, TextPart, Type, print::longest};
+use crate::{Bounds, ColumnType, Concat, Expr, ExprKind, Input, Pipeline, PipelineColumn, Step, TextPart, print::longest};
 use std::sync::Arc;
 
 impl Table<'_> {
@@ -29,7 +29,7 @@ impl Table<'_> {
             let is_optional = optional.is_some();
             part = optional.unwrap_or(part);
             let values: Vec<_> = numbers(part.clone()).iter().map(|number| steps.expression(number, &mut |steps, input| self.input(steps, input, input.bounds(&known)))).collect();
-            if part.ty != Type::Text {
+            if !part.ty.is_text() {
                 bytes += longest(part.ty);
                 made.push(TextPart::Number { value: values[0], ty: part.ty, optional: is_optional });
                 continue;
@@ -67,6 +67,7 @@ fn optional_number<'a>(part: &'a Expr, known: &dyn Fn(usize) -> Bounds) -> Optio
 fn alternatives(text: &Expr) -> Vec<&Expr> {
     match &text.kind {
         ExprKind::Case { then, otherwise, .. } => [alternatives(then), alternatives(otherwise)].concat(),
+        ExprKind::Parsed { value, .. } => alternatives(value),
         _ => vec![text],
     }
 }

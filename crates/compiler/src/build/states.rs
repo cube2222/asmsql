@@ -113,12 +113,12 @@ impl Stored {
             types.push((FieldType::Unsigned32, Merge::Same));
             types.len() - 1
         });
-        let hash = add(stored.iter().any(|key| key.ty == Type::Text));
+        let hash = add(stored.iter().any(|key| key.ty.is_text()));
         let count = states.iter().find(|state| never_zero.contains(state)).cloned();
         let tag = add(nullable > 0 || count.is_none());
         let mut add = |expr: Expr| {
             let field = types.len();
-            let ty = if expr.ty == Type::Text { &[FieldType::Int64; 2][..] } else { &[FieldType::from(facts.stored(&expr))] };
+            let ty = if expr.ty.is_text() { &[FieldType::Int64; 2][..] } else { &[FieldType::from(facts.stored(&expr))] };
             types.extend(ty.iter().map(|ty| (*ty, Merge::Same)));
             Key { expr, field }
         };
@@ -152,7 +152,7 @@ fn keep(states: Vec<State>, facts: &Facts, types: &mut Vec<(FieldType, Merge)>) 
 
 /// Where the first field of each text is.
 fn texts(keys: &[Key], states: &[Kept]) -> Vec<usize> {
-    let keys = keys.iter().filter(|key| key.expr.ty == Type::Text).map(|key| key.field);
+    let keys = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| key.field);
     let states = states.iter().filter(|kept| matches!(kept.state, State::ExtremeText { .. })).map(|kept| kept.fields.start);
     keys.chain(states).collect()
 }
@@ -281,7 +281,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             states.extend(sum.state(facts));
             states
         }
-        Aggregate::Min(value) | Aggregate::Max(value) if value.ty == Type::Text => {
+        Aggregate::Min(value) | Aggregate::Max(value) if value.ty.is_text() => {
             vec![State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) }]
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {

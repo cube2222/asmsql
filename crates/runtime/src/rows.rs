@@ -22,7 +22,7 @@ use crate::{
 };
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{GroupState, Order, Output, TEXT_SLACK, Text, Type};
+use compiler::{GroupState, Order, Output, TEXT_SLACK, Text};
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
@@ -186,7 +186,7 @@ pub struct Writer<'a> {
 impl<'a> Writer<'a> {
     pub fn new(shared: &'a Results<'a>) -> Self {
         let order = shared.query.order.as_ref();
-        let columns = shared.query.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value);
+        let columns = shared.query.columns.iter().filter(|column| column.ty.is_text()).map(|column| column.value);
         Writer {
             shared,
             width: order.map_or(shared.query.width, |order| order.words),
@@ -465,7 +465,7 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
 mod tests {
     use super::*;
     use crate::batch::{Filtering, Filters};
-    use compiler::{Column, Kind, Pipelines, Schema};
+    use compiler::{Column, Kind, Pipelines, Schema, Type};
 
     /// A batch where all values are the same.
     struct Repeated([i64; 8]);

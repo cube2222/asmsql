@@ -252,7 +252,7 @@ impl<'a, 'b> Batch<'a, 'b> {
         let FieldBuffers { values, valid, outputs, converted, .. } = &mut self.buffers.fields[number];
         let Converted { has_all, has_nulls, rows: count } = converted.expect("it was converted before");
         let values = ColumnBatch { values: values.as_ptr(), valid: if has_nulls { valid.as_ptr() } else { null() } };
-        if field.ty != Type::Text {
+        if !field.ty.is_text() {
             return Ok(values);
         }
         outputs.resize_with(field.outputs.len(), Default::default);
@@ -337,7 +337,7 @@ impl<'a, 'b> Batch<'a, 'b> {
             left = others;
         }
         unescaped.start(self.lines.bytes.len());
-        if ty == Type::Text && left > 0 {
+        if ty.is_text() && left > 0 {
             let texts = unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), count) };
             left = format.convert_texts(column, self.lines, places, &mut unusual[..left], texts, unescaped);
         }
@@ -358,7 +358,7 @@ impl<'a, 'b> Batch<'a, 'b> {
                 }
                 Err(broken) => return Err(origin.broken(broken)),
             };
-            if ty == Type::Text {
+            if ty.is_text() {
                 let text = Text::new(value);
                 to[..8].copy_from_slice(&text.first.to_le_bytes());
                 to[8..].copy_from_slice(&text.rest.to_le_bytes());

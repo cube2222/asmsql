@@ -1,7 +1,9 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, level::Level, subqueries::{self, Around}, tables::TableScope, types, unsupported};
-use crate::{Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Spread, Substring, TextFunction, Type, parse_text, text::cannot_convert};
+use super::{Columns, Output, dates, json, level::Level, subqueries::{self, Around}, tables::TableScope, types, unsupported};
+use crate::{
+    Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Spread, Substring, TextFunction, Type, json_values::Form, parse_text, text::cannot_convert,
+};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
     UnaryOperator,
@@ -51,8 +53,7 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         }
         let key = |value| self.keys.iter().position(|key| *key == value);
         let key = match expr {
-            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => {
-                let column = self.table.column(expr)?.expect("it's a column");
+            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) if let Some(column) = json::column(expr, &mut self.table)? => {
                 if column.kind == ExprKind::Unknown {
                     // It's from the query around this one, so it's the same for all rows.
                     return Ok(Some(column));
@@ -134,10 +135,12 @@ impl<'a> Scope<'a> for NoColumns<'a> {
 }
 
 pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    if let Some(column) = scope.column(expr)? {
+    if let Some(column) = json::column(expr, scope)? {
         return Ok(column);
     }
     match expr {
+        ast::Expr::CompoundIdentifier(names) => json::field(names, scope),
+        ast::Expr::CompoundFieldAccess { root, access_chain } => json::fields(expr, root, access_chain, scope),
         ast::Expr::Nested(inner) => expression(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
         ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type) => match constant(&string.value.value, Type::TimestampNs) {
@@ -207,7 +210,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             let ty = sql_type(data_type)?;
             match string(value) {
-                Some(text) if ty != Type::Text => constant(text, ty),
+                Some(text) if !ty.is_text() => constant(text, ty),
                 _ => types::cast(expression(value, scope)?, ty),
             }
         }
@@ -223,6 +226,8 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         _ => types::arithmetic(op, expression(left, scope)?, expression(right, scope)?),
     };
     let op = match op {
+        BinaryOperator::Arrow => return json::access(expr, left, right, Form::Json, scope),
+        BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
         BinaryOperator::Plus => return arithmetic(Arithmetic::Add),
         BinaryOperator::Minus => return arithmetic(Arithmetic::Subtract),
         BinaryOperator::Multiply => return arithmetic(Arithmetic::Multiply),
@@ -250,7 +255,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
 
 fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option<&ast::Expr>, ignores_case: bool, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
-    let Some(ast::Value::SingleQuotedString(pattern)) = string(pattern).filter(|_| value.ty == Type::Text) else { return unsupported(expr) };
+    let Some(ast::Value::SingleQuotedString(pattern)) = string(pattern).filter(|_| value.ty.is_text()) else { return unsupported(expr) };
     let escape = match escape {
         None => Some('\\'),
         Some(escape) => {
@@ -326,6 +331,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let regex = Regex::extract(pattern, group, options).or_else(|reason| invalid(pattern, reason))?;
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)
         }
+        ("json_extract" | "json_extract_path", [value, path]) => json::access(expr, value, path, Form::Json, scope),
+        ("json_extract_string" | "json_extract_path_text", [value, path]) => json::access(expr, value, path, Form::Text, scope),
         (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
@@ -375,7 +382,7 @@ fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &m
     if types::is_null(&value) {
         return Ok(Expr::null(function.ty()));
     }
-    if value.ty == Type::Text { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
+    if value.ty.is_text() { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
 }
 
 /// A timestamp from a whole number of units, each of which is this many of the type's.
@@ -545,7 +552,7 @@ pub fn integer(expr: &ast::Expr) -> Option<i128> {
     }
 }
 
-fn string(expr: &ast::Expr) -> Option<&ast::Value> {
+pub fn string(expr: &ast::Expr) -> Option<&ast::Value> {
     match expr {
         ast::Expr::Value(ast::ValueWithSpan { value: value @ ast::Value::SingleQuotedString(_), .. }) => Some(value),
         _ => None,
@@ -599,6 +606,7 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         // As in DuckDB, strings can have any length, even if the type has one.
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
         DataType::Text | DataType::String(_) => Ok(Type::Text),
+        DataType::JSON => Ok(Type::Json),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         _ if let Some(day) = day_type(ty) => Ok(day),

@@ -117,7 +117,8 @@ pub fn null_safe(condition: &Expr, is_nullable: &dyn Fn(usize) -> bool) -> Optio
         return Some(vec![if first.kind == ExprKind::Null { (**second).clone() } else { equality(sides) }]);
     }
     let same = |change: &dyn Fn(Expr) -> Expr| equality(sides.clone().map(change));
-    let empty = if sides[0].ty == Type::Text { Expr::text(b"") } else { Expr::constant(0, sides[0].ty) };
+    let ty = sides[0].ty;
+    let empty = if ty.is_text() { Expr::text(b"").as_text(ty) } else { Expr::constant(0, ty) };
     Some(vec![same(&Expr::is_null), same(&|side| Expr::case(side.clone().is_present(), side, empty.clone()))])
 }
 

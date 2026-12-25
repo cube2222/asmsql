@@ -134,7 +134,7 @@ impl Row<'_> {
                 }
                 Step::Parsed { out, value, error, when } => {
                     let matters = when.is_none_or(|when| values[&when] == Some(1));
-                    if let Some(error) = get(value).and(get(error)).filter(|error| matters && *error != 0) {
+                    if let Some(error) = get(error).filter(|error| matters && *error != 0) {
                         return Err(Error::NotConverted(unsafe { error_at(error as u64) }));
                     }
                     (out, get(value))

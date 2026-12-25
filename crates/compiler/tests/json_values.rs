@@ -1,0 +1,419 @@
+//! Compares the kernels for values in JSON with what the texts were made from, and with simple versions.
+
+use backend::{Function, Kernel, Pool};
+use compiler::{
+    JsonFunction, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type,
+    json_values::{Form, MISSING, Step, is_valid, path},
+    run_text,
+};
+use std::{ffi::c_void, ops::Range, ptr::null_mut};
+
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+        let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
+        z ^ z >> 31
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())].clone()
+    }
+}
+
+/// A value, and how it's written.
+struct Node {
+    text: String,
+    /// What it stands for without quotes. `None` for null.
+    plain: Option<String>,
+    values: Values,
+}
+
+enum Values {
+    None,
+    Array(Vec<Node>),
+    Object(Vec<(String, Node)>),
+}
+
+const KEYS: [&str; 16] = [
+    "a", "b", "key", "kex", "", "x y", "é", "key\"", "back\\slash", "a/b", "tab\t", "7 bytes", "a longer key", "one with 16 byte", "a key with more than 32 bytes in it", "😀",
+];
+
+fn space(random: &mut Random) -> &'static str {
+    random.pick(&["", "", "", "", "", "", " ", "  ", "\t", "\n  ", " \r\n"])
+}
+
+fn string(text: &str, escapes_all: bool, random: &mut Random) -> String {
+    let mut result = String::from("\"");
+    for char in text.chars() {
+        match char {
+            '"' | '\\' => result.extend(['\\', char]),
+            '\n' => result += "\\n",
+            '\t' => result += "\\t",
+            char if (char as u32) < 32 || escapes_all && random.below(3) == 0 => char.encode_utf16(&mut [0; 2]).iter().for_each(|unit| result += &format!("\\u{unit:04x}")),
+            char => result.push(char),
+        }
+    }
+    result + "\""
+}
+
+fn words(random: &mut Random) -> String {
+    let words = ["a", "key", "\"key\":", "{", "}", "]", "[", ",", ":", "\\", "\"", "\n", "é", "😀", "null", " ", "some more text", "\u{1}"];
+    let most = random.pick(&[2, 2, 5, 60]);
+    let count = random.below(most);
+    let mut word = || {
+        let of = if random.below(3) > 0 { &words[14..17] } else { &words };
+        random.pick(of)
+    };
+    (0..count).map(|_| word()).collect()
+}
+
+/// `escapes` says whether characters can be escaped that don't have to be.
+fn node(depth: usize, escapes: bool, random: &mut Random) -> Node {
+    let escapes_all = |random: &mut Random| escapes && random.below(6) == 0;
+    match random.below(if depth == 0 { 6 } else { 12 }) {
+        0 => Node { text: "null".into(), plain: None, values: Values::None },
+        1 | 2 => {
+            let plain = random.pick(&["1", "0", "-12.5", "1e10", "123456789012345678", "0.30000000000000004", "true", "false", "-1234567890.12345678901234567890E+100"]).to_string();
+            Node { text: plain.clone(), plain: Some(plain), values: Values::None }
+        }
+        3..6 => {
+            let plain = words(random);
+            let all = escapes_all(random);
+            Node { text: string(&plain, all, random), plain: Some(plain), values: Values::None }
+        }
+        kind => {
+            let most = random.pick(&[1, 3, 5, 5, 30]);
+            let count = random.below(most);
+            let mut parts = vec![];
+            let values = if kind % 2 == 0 {
+                let values: Vec<Node> = (0..count).map(|_| node(depth - 1, escapes, random)).collect();
+                parts.extend(values.iter().map(|value| value.text.clone()));
+                Values::Array(values)
+            } else {
+                let values: Vec<(String, Node)> = (0..count).map(|_| (random.pick(&KEYS).to_string(), node(depth - 1, escapes, random))).collect();
+                for (key, value) in &values {
+                    let all = escapes_all(random);
+                    parts.push(format!("{}{}:{}{}", string(key, all, random), space(random), space(random), value.text));
+                }
+                Values::Object(values)
+            };
+            let mut text = String::from(if kind % 2 == 0 { "[" } else { "{" }) + space(random);
+            for (i, part) in parts.iter().enumerate() {
+                text += &format!("{}{part}{}", if i > 0 { format!(",{}", space(random)) } else { String::new() }, space(random));
+            }
+            text += if kind % 2 == 0 { "]" } else { "}" };
+            Node { plain: Some(text.clone()), text, values }
+        }
+    }
+}
+
+impl Node {
+    fn get(&self, step: &Step) -> Option<&Node> {
+        match (step, &self.values) {
+            (Step::Key(key), Values::Object(values)) => values.iter().find(|(other, _)| **other == **key).map(|(_, value)| value),
+            (Step::Position(at), Values::Array(values)) => usize::try_from(if *at < 0 { at + values.len() as i64 } else { *at }).ok().and_then(|at| values.get(at)),
+            _ => None,
+        }
+    }
+
+    /// Whether a key comes twice, in different spellings. Then the usual one counts, and not the first one.
+    fn is_ambiguous(&self, step: &Step) -> bool {
+        let (Step::Key(key), Values::Object(values)) = (step, &self.values) else { return false };
+        values.iter().filter(|(other, _)| **other == **key).count() > 1 && self.text.contains("\\u")
+    }
+}
+
+/// A path that often leads somewhere in at least one of these.
+fn some_path(nodes: &[Node], random: &mut Random) -> Vec<Step> {
+    let (mut steps, mut current) = (vec![], Some(&nodes[random.below(nodes.len())]));
+    while random.below(5) > 0 && steps.len() < 6 {
+        let step = match current.map(|node| &node.values) {
+            Some(Values::Object(values)) if !values.is_empty() && random.below(8) > 0 => Step::Key(values[random.below(values.len())].0.as_str().into()),
+            Some(Values::Array(values)) if !values.is_empty() && random.below(8) > 0 => Step::Position(random.below(values.len()) as i64 - if random.below(3) == 0 { values.len() as i64 } else { 0 }),
+            _ if random.below(2) == 0 => Step::Key(random.pick(&KEYS).into()),
+            _ => Step::Position(random.below(7) as i64 - 3),
+        };
+        current = current.and_then(|node| node.get(&step));
+        steps.push(step);
+    }
+    steps
+}
+
+/// Strings, each at the end of its own memory, with something after it that looks like more of it.
+struct Views {
+    memory: Vec<Vec<u8>>,
+    views: Vec<Text>,
+}
+
+impl Views {
+    fn new(strings: &[Vec<u8>], random: &mut Random) -> Views {
+        let mut slack = |len: usize| random.pick(&[&b"\"a\":1,"[..], b"}", b"]", b"\"", b"\\", b"\n", b" ", b"{\"key\":", b"5", b",", b":"]).iter().cycle().take(len).copied().collect::<Vec<u8>>();
+        let memory: Vec<Vec<u8>> = strings.iter().map(|text| [&text[..], &slack(TEXT_SLACK)].concat()).collect();
+        let mut views: Vec<Text> = memory.iter().zip(strings).map(|(memory, text)| Text::new(&memory[..text.len()])).collect();
+        views.extend(slack(TEXT_SLACK).as_chunks::<16>().0.iter().map(|bytes| Text { first: u64::from_le_bytes(bytes[..8].try_into().unwrap()), rest: u64::from_le_bytes(bytes[8..].try_into().unwrap()) }));
+        Views { memory, views }
+    }
+
+    fn ranges(&self) -> Vec<Range<usize>> {
+        self.memory.iter().map(|memory| range(memory)).chain([range(&self.views)]).collect()
+    }
+}
+
+fn range<T>(of: &[T]) -> Range<usize> {
+    of.as_ptr() as usize..of.as_ptr() as usize + size_of_val(of)
+}
+
+/// A function with its kernel.
+struct Compiled {
+    function: TextFunction,
+    code: Function,
+    kernel: Kernel,
+}
+
+impl Compiled {
+    fn new(function: TextFunction) -> Compiled {
+        let code = function.generate();
+        let kernel = Kernel::new(&code.allocate(Pool::ALL));
+        Compiled { function, code, kernel }
+    }
+
+    /// Runs the kernel for all strings that are in there, and the interpreter as well, which checks what they read and write. Returns the two
+    /// numbers for each, with its string if it has one, and how many the kernel left out.
+    fn run(&self, strings: &[Vec<u8>], interpreted: bool, random: &mut Random) -> (Vec<(Text, Vec<u8>)>, usize) {
+        let views = Views::new(strings, random);
+        let run = |interpreted: bool| {
+            // Exactly as much as it says, with something in there from before.
+            let mut memory = vec![0xa5u8; self.function.work_size(strings.iter().map(Vec::len)).strings];
+            let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
+            let mut results = vec![Text { first: 7, rest: 7 }; strings.len()];
+            let mut left_out = 0;
+            if interpreted {
+                let ranges = [views.ranges(), self.function.memory(), vec![range(&results), range(&work), range(&memory)]].concat();
+                let mut start = 0;
+                while start < strings.len() {
+                    let arguments = [views.views[start..].as_ptr() as u64, (strings.len() - start) as u64, results[start..].as_mut_ptr() as u64, work.as_mut_ptr() as u64];
+                    let left = unsafe { self.code.interpret(&arguments, &ranges) } as usize;
+                    start = strings.len() - left;
+                    if left > 0 {
+                        unsafe { run_text(&self.function, leaves_all_out, || unreachable!("there's no other kernel"), &views.views[start..start + 1], results[start..].as_mut_ptr().cast(), &mut work[0]) };
+                        (start, left_out) = (start + 1, left_out + 1);
+                    }
+                }
+            } else {
+                unsafe { run_text(&self.function, self.kernel.function(), || unreachable!("there's no other kernel"), &views.views[..strings.len()], results.as_mut_ptr().cast(), &mut work[0]) };
+            }
+            assert!(range(&memory).contains(&(work[0].strings as usize)) || work[0].strings as usize == range(&memory).end);
+            let bytes = |text: Text| {
+                if text.has_address() {
+                    let bytes = text.rest as usize..text.rest as usize + text.len();
+                    // Without what comes after a text, because whoever uses the result needs some room after it as well.
+                    let texts = views.memory.iter().map(|memory| range(&memory[..memory.len() - TEXT_SLACK]));
+                    let known = texts.chain([range(&memory)]).any(|range| range.start <= bytes.start && bytes.end <= range.end);
+                    assert!(known, "{:?} has a result that's somewhere else", self.function);
+                }
+                unsafe { text.bytes().to_vec() }
+            };
+            let is_json = matches!(self.function, TextFunction::Json(_));
+            (results.into_iter().map(|text| (text, if is_json { bytes(text) } else { vec![] })).collect::<Vec<_>>(), left_out)
+        };
+        let compiled = run(false).0;
+        if !interpreted {
+            return (compiled, 0);
+        }
+        let (others, left_out) = run(true);
+        // Addresses can be different. If a text isn't valid, it matters whether the kernel did it, or the simple version because of the one before.
+        let same = |(text, bytes): &(Text, Vec<u8>)| (text.len(), bytes.clone(), if text.is_empty() { text.rest == 0 } else { false });
+        for ((a, b), string) in compiled.iter().zip(&others).zip(strings).filter(|(_, string)| is_valid(string)) {
+            assert_eq!(same(a), same(b), "{:?} of {} is different if it's interpreted", self.function, String::from_utf8_lossy(string));
+        }
+        (compiled, left_out)
+    }
+}
+
+/// A kernel that can't do anything.
+unsafe extern "C" fn leaves_all_out(_: *const Text, count: usize, _: *mut u8, _: *mut TextWork) -> usize {
+    count
+}
+
+fn result((text, bytes): &(Text, Vec<u8>)) -> Option<String> {
+    let is_missing = text.is_empty() && text.rest == MISSING;
+    assert!(text.has_address() || is_missing || *text == Text::new(bytes), "short strings have zeros after them");
+    (!is_missing).then(|| String::from_utf8(bytes.clone()).unwrap())
+}
+
+#[test]
+fn values_at_paths() {
+    let mut random = Random(1);
+    let (mut found, mut missing) = (0, 0);
+    for round in 0..1500 {
+        let escapes = round % 2 == 0;
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| node(random.pick(&[1, 2, 3, 5]), escapes, &mut random)).collect();
+        let strings: Vec<Vec<u8>> = nodes.iter().map(|node| format!("{}{}{}", space(&mut random), node.text, space(&mut random)).into_bytes()).collect();
+        let steps = some_path(&nodes, &mut random);
+        for form in [Form::Json, Form::Text] {
+            let function = JsonFunction { path: steps.clone().into(), form };
+            let compiled = Compiled::new(TextFunction::Json(function.clone()));
+            let (results, left_out) = compiled.run(&strings, round % 5 == 0, &mut random);
+            // Only these can be written in several ways that nobody expects.
+            let has_slash = steps.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
+            assert!(left_out == 0 || has_slash || strings.iter().any(|string| string.windows(2).any(|pair| pair == b"\\u")), "{function:?}");
+            for ((root, string), result) in nodes.iter().zip(&strings).zip(&results) {
+                let (mut node, mut is_ambiguous) = (Some(root), false);
+                for step in &steps {
+                    is_ambiguous |= node.is_some_and(|node| node.is_ambiguous(step));
+                    node = node.and_then(|node| node.get(step));
+                }
+                if is_ambiguous {
+                    continue;
+                }
+                let expected = node.and_then(|node| if form == Form::Json { Some(node.text.clone()) } else { node.plain.clone() });
+                let shown = String::from_utf8_lossy(string);
+                assert_eq!(self::result(result), expected, "{function:?} of {shown}");
+                assert_eq!(function.apply(string).map(|found| String::from_utf8(found).unwrap()), expected, "{function:?} of {shown}, the simple version");
+                (found, missing) = (found + expected.is_some() as usize, missing + expected.is_none() as usize);
+            }
+        }
+    }
+    assert!(found > 5000 && missing > 5000, "{found} and {missing}");
+}
+
+/// Long arrays and objects, where most of a block doesn't matter, and all lengths of keys.
+#[test]
+fn large_values() {
+    let mut random = Random(2);
+    for round in 0..60 {
+        let count = 1 + random.below(300);
+        let flat = random.below(2) == 0;
+        let values: Vec<String> = (0..count).map(|i| if flat || random.below(3) > 0 { i.to_string() } else { format!("[{i}, {{\"key\": [{i}]}}]") }).collect();
+        let array = format!("[{}]", values.join(random.pick(&[",", ", "]))).into_bytes();
+        for at in [0, 1, -1, count as i64 - 1, count as i64, -(count as i64), -(count as i64) - 1, random.below(count) as i64, -(random.below(count) as i64) - 1] {
+            let compiled = Compiled::new(TextFunction::Json(JsonFunction { path: [Step::Position(at)].into(), form: Form::Json }));
+            let (results, left_out) = compiled.run(std::slice::from_ref(&array), round % 10 == 0, &mut random);
+            let expected = usize::try_from(if at < 0 { at + count as i64 } else { at }).ok().and_then(|at| values.get(at)).cloned();
+            assert_eq!((result(&results[0]), left_out), (expected, 0), "at {at} of {count}");
+        }
+        let key: String = (0..random.below(150)).map(|_| random.pick(&['a', 'b', 'é', '"'])).collect();
+        let others: Vec<String> = (0..random.below(40)).map(|i| format!("{}: {{\"b\": {i}, {}: 1}}", string(&format!("{key}{i}"), false, &mut random), string(&key, false, &mut random))).collect();
+        let last = format!("{}: 7", string(&key, false, &mut random));
+        let object = format!("{{{}}}", others.iter().chain([&last]).cloned().collect::<Vec<_>>().join(",")).into_bytes();
+        let compiled = Compiled::new(TextFunction::Json(JsonFunction { path: [Step::Key(key.as_str().into())].into(), form: Form::Json }));
+        assert_eq!(result(&compiled.run(&[object], round % 10 == 0, &mut random).0[0]).as_deref(), Some("7"), "{key}");
+    }
+}
+
+/// Changes something somewhere.
+fn damage(text: &[u8], random: &mut Random) -> Vec<u8> {
+    let mut text = text.to_vec();
+    for _ in 0..1 + random.below(3) {
+        let at = random.below(text.len() + 1);
+        match random.below(6) {
+            0 | 1 => text.truncate(at),
+            2 if at < text.len() => _ = text.remove(at),
+            _ => {
+                let parts: [&[u8]; 20] = [b"\"", b"\\", b"{", b"}", b"[", b"]", b",", b":", b" ", b"0", b"-", b".", b"e", b"\\u", b"\\ud83d", b"\n", b"\0", b"null", b"\xff", b"true"];
+                let part = random.pick(&parts);
+                text.splice(at..at, part.iter().copied());
+            }
+        }
+    }
+    text
+}
+
+/// Texts that aren't valid. What comes out doesn't matter, but nothing else can be read or written.
+#[test]
+fn broken_texts() {
+    let mut random = Random(3);
+    for round in 0..1500 {
+        let nodes: Vec<Node> = (0..1 + random.below(12)).map(|_| node(random.pick(&[1, 2, 3]), true, &mut random)).collect();
+        let strings: Vec<Vec<u8>> = nodes.iter().map(|node| damage(node.text.as_bytes(), &mut random)).collect();
+        let function = JsonFunction { path: some_path(&nodes, &mut random).into(), form: random.pick(&[Form::Json, Form::Text]) };
+        Compiled::new(TextFunction::Json(function)).run(&strings, round % 2 == 0, &mut random);
+    }
+    // Without any structure at all.
+    for _ in 0..500 {
+        let any = |random: &mut Random| (0..random.below(200)).map(|_| random.pick(b"{{[[]}\"\"\"\\:,, u0a1\n")).collect();
+        let strings: Vec<Vec<u8>> = (0..10).map(|_| any(&mut random)).collect();
+        let step = |random: &mut Random| if random.below(2) == 0 { Step::Key(random.pick(&["a", "u0", "", "1"]).into()) } else { Step::Position(random.below(5) as i64 - 2) };
+        let steps: Vec<Step> = (0..random.below(4)).map(|_| step(&mut random)).collect();
+        let function = JsonFunction { path: steps.into(), form: random.pick(&[Form::Json, Form::Text]) };
+        Compiled::new(TextFunction::Json(function)).run(&strings, true, &mut random);
+        Compiled::new(TextFunction::Parse(Type::Json)).run(&strings, true, &mut random);
+    }
+}
+
+unsafe extern "C" {
+    fn mmap(address: *mut c_void, len: usize, protection: i32, flags: i32, file: i32, offset: i64) -> *mut c_void;
+    fn mprotect(address: *mut c_void, len: usize, protection: i32) -> i32;
+}
+
+/// The same as machine code, with texts right before memory that can't be read, apart from the bytes that have to be there.
+#[test]
+fn texts_at_the_end_of_memory() {
+    const PAGE: usize = 1 << 16;
+    const PRIVATE_ANONYMOUS: i32 = if cfg!(target_os = "macos") { 0x1002 } else { 0x22 };
+    let memory = unsafe { mmap(null_mut(), 2 * PAGE, 3, PRIVATE_ANONYMOUS, -1, 0) }.cast::<u8>();
+    assert_eq!(unsafe { mprotect(memory.add(PAGE).cast(), PAGE, 0) }, 0);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(memory, PAGE) };
+    let mut random = Random(4);
+    for _ in 0..400 {
+        let root = node(3, true, &mut random);
+        let steps = some_path(std::slice::from_ref(&root), &mut random);
+        let functions = [Form::Json, Form::Text].map(|form| TextFunction::Json(JsonFunction { path: steps.clone().into(), form }));
+        for function in functions.into_iter().chain([TextFunction::Parse(Type::Json)]) {
+            let compiled = Compiled::new(function);
+            for i in 0..20 {
+                let text = if i == 0 { root.text.clone().into_bytes() } else { damage(root.text.as_bytes(), &mut random) };
+                let after = random.pick(&[&b"\""[..], b"}", b"\\", b" ", b"{", b"a", b"7", b","]);
+                let start = PAGE - TEXT_SLACK - text.len();
+                bytes[start..][..text.len()].copy_from_slice(&text);
+                bytes[PAGE - TEXT_SLACK..].fill(after[0]);
+                // Longer than what's in the view itself, so that it has an address.
+                let views = [Text::new(&bytes[start..][..text.len()]); 5];
+                let mut new = vec![0u8; compiled.function.work_size([text.len()].into_iter()).strings];
+                let mut work = TextWork { strings: new.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
+                let mut results = [Text::default(); 1];
+                unsafe { run_text(&compiled.function, compiled.kernel.function::<TextFn>(), || unreachable!("there's no other kernel"), &views[..1], results.as_mut_ptr().cast(), &mut work) };
+            }
+        }
+    }
+}
+
+/// Casts of text, which have to find everything that isn't valid.
+#[test]
+fn checks() {
+    let mut random = Random(5);
+    let compiled = Compiled::new(TextFunction::Parse(Type::Json));
+    let (mut valid, mut invalid) = (0, 0);
+    for round in 0..1500 {
+        let nodes: Vec<Node> = (0..1 + random.below(30)).map(|_| node(random.pick(&[0, 1, 3, 5]), true, &mut random)).collect();
+        let is_damaged = round % 2 == 0;
+        let text = |node: &Node, random: &mut Random| if is_damaged { damage(node.text.as_bytes(), random) } else { format!("{}{}{}", space(random), node.text, space(random)).into_bytes() };
+        let strings: Vec<Vec<u8>> = nodes.iter().map(|node| text(node, &mut random)).collect();
+        let (results, left_out) = compiled.run(&strings, round % 5 == 0, &mut random);
+        assert!(is_damaged || left_out == 0, "the kernel can do all texts that are valid");
+        for (string, (result, _)) in strings.iter().zip(results) {
+            let shown = String::from_utf8_lossy(string);
+            assert_eq!(result.rest == 0, is_valid(string), "{shown}");
+            assert!(is_damaged || result.rest == 0, "{shown}");
+            (valid, invalid) = (valid + (result.rest == 0) as usize, invalid + (result.rest != 0) as usize);
+        }
+    }
+    assert!(valid > 5000 && invalid > 5000, "{valid} and {invalid}");
+    // Up to 64 brackets have a bit each.
+    let deep = |count: usize| [vec![b'['; count], vec![b']'; count]].concat();
+    let (results, left_out) = compiled.run(&[deep(1), deep(63), deep(64), deep(65), deep(5000)], true, &mut random);
+    assert!(results.iter().all(|(result, _)| result.rest == 0) && left_out == 2);
+}
+
+#[test]
+fn paths_are_steps() {
+    assert_eq!(path("$.a[1]").unwrap(), [Step::Key("a".into()), Step::Position(1)]);
+}

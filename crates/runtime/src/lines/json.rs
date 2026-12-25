@@ -60,7 +60,7 @@ enum Kind {
     /// Strings. If all of them are dates or timestamps, that's what the column has, and otherwise what the strings stand for.
     Strings(Type),
     /// Objects, lists, or a mix of several kinds. The column has the text of each value exactly as it is in the file, so
-    /// strings keep their quotes. This is meant to become a type of its own.
+    /// strings keep their quotes.
     Raw,
 }
 
@@ -104,7 +104,8 @@ impl Kind {
     fn ty(self) -> Type {
         match self {
             Kind::Plain(ty) | Kind::Strings(ty) => ty,
-            Kind::Nothing | Kind::Raw => Type::Text,
+            // Without any values, others may still come later, and could be anything.
+            Kind::Nothing | Kind::Raw => Type::Json,
         }
     }
 }

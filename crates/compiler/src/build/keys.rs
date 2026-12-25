@@ -1,7 +1,7 @@
 //! Makes the numbers by which rows of a stored table are found, both for these rows and for those that look them up.
 
 use super::{Table, filter::narrow, numbers, steps::Steps};
-use crate::{Bounds, Expr, Input, KeyRows, Pipeline, Step, Type};
+use crate::{Bounds, Expr, Input, KeyRows, Pipeline, Step};
 
 impl Table<'_> {
     /// Makes the numbers of a key. `known` is about the columns in the rows that it gets.
@@ -22,7 +22,7 @@ impl Table<'_> {
         let mut steps = Steps::default();
         let (mut cells, mut texts) = (vec![], vec![]);
         for part in parts {
-            texts.extend((part.ty == Type::Text).then_some(cells.len()));
+            texts.extend(part.ty.is_text().then_some(cells.len()));
             for number in numbers(part) {
                 let value = steps.expression(&number, &mut |steps, input| self.input(steps, input, input.bounds(&|number| known[number])));
                 cells.push(if steps.bounds(value).nullable { steps.add(|out| Step::OrZero { out, value }) } else { value });

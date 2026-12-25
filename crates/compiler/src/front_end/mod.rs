@@ -2,6 +2,7 @@
 
 pub(crate) mod dates;
 mod expression;
+mod json;
 mod level;
 mod statement;
 mod subqueries;
@@ -1188,7 +1189,6 @@ mod tests {
             "select sum(a) from ints group by grouping sets ((a), ())",
             "select sum(ints.a) from ints left join ints as b",
             "select sum(a) from ints as t (x, y)",
-            "select sum(main.ints.a) from ints",
             "select sum(a) from main.ints",
             "select * from (select * from ints)",
             "select sum(x) from (select * from ints) as t (x)",
@@ -1288,6 +1288,8 @@ mod tests {
             assert!(matches!(plan(sql), Err(Error::NotConverted(_))), "{sql}: {:?}", plan(sql));
         }
         assert!(matches!(plan("select sum(b) from ints"), Err(Error::UnknownColumn(_))));
+        // This could also be a field of a column with JSON.
+        assert!(matches!(plan("select sum(main.ints.a) from ints"), Err(Error::UnknownColumn(_))));
         assert!(matches!(plan("select sum(a from ints"), Err(Error::Syntax(_))));
         assert!(matches!(plan("select a + v from ints group by a"), Err(Error::NotGrouped(_))));
     }

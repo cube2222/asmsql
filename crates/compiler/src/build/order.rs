@@ -42,10 +42,10 @@ impl Packing {
         for &SortKey { ref expr, descending, nulls_first } in ending.sort {
             let expr = expr.simplified(bounds).ordered();
             // A key that comes again makes no difference, and neither does a constant string.
-            if keys.iter().any(|earlier| earlier.expr == expr) || expr.ty == Type::Text && matches!(expr.kind, ExprKind::Text(_) | ExprKind::Null) {
+            if keys.iter().any(|earlier| earlier.expr == expr) || expr.ty.is_text() && matches!(expr.kind, ExprKind::Text(_) | ExprKind::Null) {
                 continue;
             }
-            let (number, possible) = if expr.ty == Type::Text { first_bytes(&expr, &mut bits, bounds) } else { (expr.clone(), expr.bounds(bounds)) };
+            let (number, possible) = if expr.ty.is_text() { first_bytes(&expr, &mut bits, bounds) } else { (expr.clone(), expr.bounds(bounds)) };
             let pieces = pieces(possible, descending, nulls_first, &mut bits);
             let can_fail = expr.can_fail(bounds);
             keys.push(Key { expr, descending, number, pieces, can_fail });
@@ -58,7 +58,7 @@ impl Packing {
         let key_bits = bits;
         // Threads only look for the best rows once they have twice as many as needed.
         let keeps_best = ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
-        let strings = keys.iter().filter(|key| key.expr.ty == Type::Text).map(|key| (key.expr.clone(), 0)).collect();
+        let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
         let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, keeps_best };
         for number in ending.outputs.iter().flat_map(|output| numbers(output.simplified(bounds))) {
             for input in number.inputs() {
@@ -114,7 +114,7 @@ impl Packing {
 
     /// See [`Order::texts`](crate::Order::texts).
     pub fn texts(&self) -> Vec<KeyText> {
-        let texts = self.keys.iter().filter(|key| key.expr.ty == Type::Text);
+        let texts = self.keys.iter().filter(|key| key.expr.ty.is_text());
         texts.map(|key| KeyText { after: key.words(), at: self.string(&key.expr), descending: key.descending }).collect()
     }
 
@@ -148,7 +148,7 @@ impl Packing {
     }
 
     pub fn has_texts(&self) -> bool {
-        self.keys.iter().any(|key| key.expr.ty == Type::Text)
+        self.keys.iter().any(|key| key.expr.ty.is_text())
     }
 
     /// Skips rows in a loop over single rows if any part of the key shows that they aren't good enough.
@@ -159,7 +159,7 @@ impl Packing {
     }
 
     fn keep_best_with(&self, steps: &mut Steps, words: Vec<Value>, column: &mut ColumnStep) {
-        let texts = self.keys.iter().filter(|key| key.expr.ty == Type::Text);
+        let texts = self.keys.iter().filter(|key| key.expr.ty.is_text());
         let texts = texts.map(|key| BestText { after: key.words(), text: string(steps, &key.expr, column), descending: key.descending }).collect();
         steps.push(Step::KeepBest { words, texts });
     }
@@ -255,7 +255,7 @@ impl Key {
 fn text_of(input: &Expr) -> Option<&Expr> {
     match &input.kind {
         ExprKind::Rest(text) => Some(text),
-        _ => (input.ty == Type::Text || is_parsed(input)).then_some(input),
+        _ => (input.ty.is_text() || is_parsed(input)).then_some(input),
     }
 }
 

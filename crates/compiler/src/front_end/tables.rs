@@ -776,8 +776,8 @@ impl<'a> Scope<'a> for TableScope<'a> {
         let own = match expr {
             ast::Expr::Identifier(name) => self.named(name),
             ast::Expr::CompoundIdentifier(names) => {
-                let [table, name] = &names[..] else { return unsupported(expr) };
-                let column = self.table(table)?.and_then(|table| table.named(name));
+                // With more names, it can only be a field of a column.
+                let column = if let [table, name] = &names[..] { self.table(table)?.and_then(|table| table.named(name)) } else { None };
                 column.unwrap_or_else(|| Err(Error::UnknownColumn(expr.to_string())))
             }
             _ => return Ok(None),

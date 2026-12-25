@@ -392,8 +392,9 @@ impl Generator<'_> {
             Step::Parsed { out, value, error, when } => {
                 let text = get(value);
                 let when = when.as_ref().map(|when| get(when).number);
-                let present = both(f, text.present, when);
-                let here = self.or_zero(Scalar { number: get(error).number, present });
+                let error = get(error);
+                let present = both(f, error.present, when);
+                let here = self.or_zero(Scalar { number: error.number, present });
                 let (label, error) = self.failures.text.expect("something is converted");
                 self.f.set(error, here);
                 self.f.branch_not_zero(error, label);
@@ -659,7 +660,7 @@ impl Generator<'_> {
                 let present = present.map(|present| f.variable(present));
                 self.keep_values(&self.steps[number + 1..]);
                 let text = TextVars { first, rest: second, place };
-                let result = if function.ty() == Type::Text { function.emit_text(self.f, text)[*rest as usize] } else { function.emit(self.f, text) };
+                let result = if function.ty().is_text() { function.emit_text(self.f, text)[*rest as usize] } else { function.emit(self.f, text) };
                 (out, Scalar { number: result, present: present.map(|present| present.fixed()) })
             }
             Step::CompareTexts { out, op, left, right } => {

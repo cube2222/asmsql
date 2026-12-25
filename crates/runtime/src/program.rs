@@ -316,7 +316,7 @@ fn constant_table(Constants { rows, columns }: &Constants, schema: &Schema) -> M
         let number = |value: &Expr| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None };
         let text = |value: &Expr| if let ExprKind::Text(text) = &value.kind { Some(text.bytes().to_vec()) } else { None };
         let values = match column.ty {
-            Type::Text => MemoryColumn::text(&values.iter().map(text).collect::<Vec<_>>()),
+            ty if ty.is_text() => MemoryColumn::text_as(ty, &values.iter().map(text).collect::<Vec<_>>()),
             ty => MemoryColumn::nullable(ty, &values.iter().map(number).collect::<Vec<_>>()),
         };
         (column.name.clone(), values)

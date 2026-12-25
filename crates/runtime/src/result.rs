@@ -70,7 +70,7 @@ impl Rows {
         let is_same = |a: &[i64], b: &[i64]| same.iter().all(|OutputColumn { ty, value, present }| {
             let are_present = present.map_or([true; 2], |present| [a, b].map(|row| row[present] == 1));
             let text = |row: &[i64]| unsafe { (*row[*value..].as_ptr().cast::<Text>()).bytes() as *const [u8] };
-            are_present == [false; 2] || are_present == [true; 2] && if *ty == Type::Text { unsafe { *text(a) == *text(b) } } else { a[*value] == b[*value] }
+            are_present == [false; 2] || are_present == [true; 2] && if ty.is_text() { unsafe { *text(a) == *text(b) } } else { a[*value] == b[*value] }
         });
         let (mut kept, mut before, mut count) = (vec![], None, 0);
         let wanted = offset..most.map_or(usize::MAX, |most| offset.saturating_add(most));
@@ -100,7 +100,7 @@ impl Rows {
 
     /// Makes sure that the strings of the rows stay. They are among those of so many groups, whose memory is `texts`.
     pub(crate) fn keep_texts(self, groups: usize, texts: Vec<Vec<u8>>, memory: &QueryMemory) -> Result<Self> {
-        let is_text = |column: &&OutputColumn| column.ty == Type::Text;
+        let is_text = |column: &&OutputColumn| column.ty.is_text();
         // If that's most of them, it's better to take over the memory.
         if self.columns.iter().any(|column| is_text(&column)) && self.len() * 2 >= groups {
             return Ok(Rows { _texts: texts, ..self });
@@ -141,7 +141,7 @@ impl Rows {
             return None;
         }
         Some(match ty {
-            Type::Text => Expr::text(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }),
+            _ if ty.is_text() => Expr { ty, ..Expr::text(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }) },
             // Constants with 32 bits have a sign.
             _ if ty.stored() == ColumnType::Int32 => Expr::constant(row[value] as i32 as i64, ty),
             _ => Expr::constant(row[value], ty),
@@ -161,7 +161,7 @@ impl Rows {
         self.pieces.iter().flat_map(|piece| self.parts[piece.part][piece.numbers.clone()].chunks_exact(self.width)).map(|row| {
             let is_present = |column: &OutputColumn| column.present.is_none_or(|p| row[p] == 1);
             let value = |column: &OutputColumn| match column.ty {
-                Type::Text => Value::Text(unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() }),
+                Type::Text | Type::Json => Value::Text(unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() }),
                 ty => Value::new(row[column.value], ty),
             };
             self.columns.iter().map(move |column| is_present(column).then(|| value(column)))
@@ -199,7 +199,7 @@ impl Value<'_> {
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
-            Type::Text => panic!("text has two numbers"),
+            Type::Text | Type::Json => panic!("text has two numbers"),
         }
     }
 }

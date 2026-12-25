@@ -70,9 +70,12 @@ impl RandomTable {
 fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
     let digits = 1 + random.below(18) as u8;
     let decimal = Type::Decimal { digits, scale: random.below(digits as usize + 1) as u8 };
-    let ty = *random.pick(&[Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, Type::TimestampNs, decimal, decimal, Type::Text, Type::Text]);
-    let texts = if ty == Type::Text { random_texts(rows, random) } else { vec![] };
-    let (min, max) = if ty == Type::Text { (0, texts.len() as i64 - 1) } else { limits(ty) };
+    let ty = *random.pick(&[Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, Type::TimestampNs, decimal, decimal, Type::Text, Type::Text, Type::Json]);
+    let mut texts = if ty.is_text() { random_texts(rows, random) } else { vec![] };
+    if ty == Type::Json {
+        texts.iter_mut().for_each(|text| *text = format!("\"{}\"", text.replace('"', "\\\"")));
+    }
+    let (min, max) = if ty.is_text() { (0, texts.len() as i64 - 1) } else { limits(ty) };
     let most_bits = 1 + random.below(ty.stored().width().min(8) * 8);
     let limits = [min, min + 1, -1, 0, 1, max - 1, max].map(|limit| limit.clamp(min, max));
     let has_limits = random.below(4) == 0;
@@ -84,13 +87,13 @@ fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn 
         let number = |random: &mut Random| {
             let number = random.next() as i64 >> (64 - bits);
             match ty {
-                Type::Text => number.rem_euclid(max + 1),
+                _ if ty.is_text() => number.rem_euclid(max + 1),
                 _ if has_limits && random.below(3) == 0 => *random.pick(&limits),
                 _ => number.clamp(min, max),
             }
         };
         let few = [(); 5].map(|()| number(random));
-        let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(if ty == Type::Text { 2 } else { 20 })) as i64);
+        let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(if ty.is_text() { 2 } else { 20 })) as i64);
         let mut previous = few[0];
         let most = *random.pick(&[10, 300, 3000, 50_000]);
         for _ in 0..1 + random.below(most) {
@@ -233,6 +236,8 @@ fn check_table(seed: u64) {
     let ours = engine.query(&sorted).unwrap();
     assert!(cells(&ours).into_iter().eq(first), "{sorted}");
 
+    // JSON has tests of its own for everything else.
+    let columns: &[TestColumn] = &columns.iter().filter(|column| column.ty != Type::Json).cloned().collect::<Vec<_>>();
     let mut queries = queries(columns, "t", 2, seed);
     queries.extend(grouping_queries(columns, "t", 1, seed));
     let setup = create_table(columns, &directory.0);

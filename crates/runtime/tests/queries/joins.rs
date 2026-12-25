@@ -943,6 +943,20 @@ fn calculations_that_fail_have_no_match() {
     assert_eq!(run(&tables, "SELECT a.k, a.k FROM a ANTI JOIN b ON a.k * 2 = b.k").unwrap(), [one(Some(i64::MAX as i128), Some(i64::MAX as i128))]);
 }
 
+/// Text that a `CASE` picks can also be a key.
+#[test]
+fn keys_with_a_case() {
+    let column = |values: &[Option<&str>]| MemoryColumn::text(values);
+    let tables = [
+        ("a", vec![("i", MemoryColumn::int64(&[1, 2, 3, 4])), ("s", column(&[Some("x"), Some("a string that's longer"), None, Some("1")]))]),
+        ("b", vec![("i", MemoryColumn::int64(&[10, 20, 30, 40])), ("s", column(&[None, Some("1"), Some("a string that's longer"), Some("y")]))]),
+    ];
+    for sql in ["SELECT a.i, b.i FROM a JOIN b ON a.s = coalesce(b.s, 'x')", "SELECT a.i, c.i FROM a JOIN (SELECT i, coalesce(s, 'x') AS s FROM b) AS c USING (s)"] {
+        let numbers = |a, b| vec![Some(a), Some(b)];
+        assert_eq!(run(&tables, sql).unwrap(), [numbers(1, 10), numbers(2, 30), numbers(4, 20)], "{sql}");
+    }
+}
+
 #[test]
 fn unsupported_joins() {
     let tables = [("a", vec![("i", MemoryColumn::int64(&[1])), ("s", MemoryColumn::text(&[Some("1")]))]), ("b", vec![("i", MemoryColumn::int64(&[1])), ("x", MemoryColumn::int64(&[1]))])];

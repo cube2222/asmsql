@@ -20,7 +20,8 @@ fn before(f: &mut Builder, bits: Val<X>, place: Val<X>) -> Val<X> {
     f.and_x(bits, mask)
 }
 
-fn count(f: &mut Builder, bits: Val<X>) -> Val<X> {
+/// How many bits are set.
+pub fn count(f: &mut Builder, bits: Val<X>) -> Val<X> {
     let bits = f.fmov_d_x(bits);
     let counts = f.cnt_8b(bits);
     let count = f.uaddlv_16b(counts.cast());

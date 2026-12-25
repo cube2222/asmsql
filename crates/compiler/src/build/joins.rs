@@ -222,7 +222,7 @@ impl Joins {
         for key in self.keys.iter().filter(|key| key.of.contains_key(&table)) {
             let value = &key.of[&table];
             // Some files don't mention NaN in their statistics.
-            if value.ty == Type::Text || key.of.values().any(|value| matches!(value.kind, ExprKind::FloatOrder(_))) {
+            if value.ty.is_text() || key.of.values().any(|value| matches!(value.kind, ExprKind::FloatOrder(_))) {
                 continue;
             }
             let bounds = |table: &usize| key.of[table].bounds(&|column| self.tables[*table].schema.columns[column].bounds());

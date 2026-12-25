@@ -280,7 +280,7 @@ impl<S: Source> Builder<'_, S> {
     fn hash_of_row(&mut self, steps: &mut Steps) -> Value {
         let mut hashed = |key: &Key| {
             let expr = self.source.own(&key.expr);
-            if expr.ty != Type::Text {
+            if !expr.ty.is_text() {
                 return (self.source.expression(steps, &expr), self.facts.stored(&key.expr));
             }
             // Text has a hash of its own.

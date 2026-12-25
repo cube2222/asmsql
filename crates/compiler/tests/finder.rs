@@ -120,7 +120,12 @@ fn hashes(shape: &KeyShape, keys: &[i64], memory: &[Range<usize>], random: &mut 
 #[test]
 fn hash_tables() {
     let mut random = Random(2);
-    let strings: Vec<String> = (0..200).map(|i| "a string that can be long "[..random.below(26)].to_string() + &i.to_string()).collect();
+    // Some of them only differ in the middle.
+    let string = |i: usize, random: &mut Random| match i % 2 {
+        0 => "a string that can be long "[..random.below(26)].to_string() + &i.to_string(),
+        _ => format!("{}{i:03}{}", "a".repeat(17), "b".repeat(random.pick(&[16, 17, 50, 110]))),
+    };
+    let strings: Vec<String> = (0..200).map(|i| string(i, &mut random)).collect();
     // The same strings at two different addresses, with something after each one.
     let padded = [b'x', b'y'].map(|end| strings.iter().map(|string| [string.as_bytes(), &[end; TEXT_SLACK]].concat()).collect::<Vec<Vec<u8>>>());
     let text = |side: usize, i: usize| Text::new(&padded[side][i][..strings[i].len()]);

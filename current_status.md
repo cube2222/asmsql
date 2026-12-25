@@ -8,19 +8,11 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **The order,** as agreed with Kuba at about 12:30:
 
-1. **Get to a settled state.** The last agent, for JSON, properly finishes what it has in progress, however long that takes, and starts nothing new. The main session merges and tests that.
+1. **A settled state** is reached: all agents are done.
 2. **All tests, and then the careful benchmarks,** with no agent running: all of ClickBench and TPC-H, joins with the Join Order Benchmark, subqueries, `UNION`, distinct counts, functions, JSON and CSV, zstd. All numbers for these are rough so far, because the machine was never quiet. The first run of a query that needs much memory can take 2 to 4 times as long, so none of the queries should run only once. Before that, look at the whole list of queries in `cli/benches/engines.rs`, whether something new is missing. `cargo bench -p cli -- all` is fine for this, also if it takes long.
 3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions.
 
-**What's in progress:**
-
-| Agent, for `SendMessage` | Workspace | What it finishes |
-|---|---|---|
-| JSON, `af22dba75e16f3eea` | `json-type` | 60 mistakes on purpose, and a final report. The benchmarks wait for that, because it uses the CPU |
-
-**What's merged,** in the workspace `json`, where the main session works:
-
-- **Everything that's finished** is on `main` and on GitHub. The last full run was at 15:25, with 464 tests.
+**State:** all four agents finished at 15:40, and everything they built is merged. All tests are running on that for the last time, and then the benchmarks.
 
 **How to work:**
 
@@ -179,7 +171,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. **[Done](research/20261224-distinct-plan.md#results)** on 2026-12-24, together with `SELECT DISTINCT`, and `sum` and `avg` with `DISTINCT`.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
-- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. **[Done](research/20261225-subqueries-plan.md#all-other-subqueries-as-built)** on 2026-12-25, apart from a few rare kinds and a faster way for inequalities.
+- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. **[Done](research/20261225-subqueries-plan.md#all-other-subqueries-as-built)** on 2026-12-25, apart from a few rare kinds.
 
 **Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.
 
@@ -235,11 +227,15 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 10. JSON type
 
-- **A type for JSON values,** as in DuckDB. (Kuba, 2026-12-24) The value is still the text from the file.
-- **It replaces text for JSON columns** that are nested, or where the sample had several types, such as numbers and strings. Until then, these are plain text, in which strings keep their quotes.
-- **Getting values out,** such as with `->`, `->>` and casts.
+**[Done](research/20261225-json-type-plan.md)** on 2026-12-25: `->`, `->>`, paths, casts and comparisons.
 
-**Goals:** a query can work with a field that has several types without knowing how it's written in the file. In DuckDB, even comparing such a column with a number or a string [can fail](research/20261223-file-formats.md#unusual-files).
+### 11. `UNION`, `INTERSECT` and `EXCEPT`
+
+**[Done](research/20261225-union-plan.md#as-built)** on 2026-12-25.
+
+### 12. Window functions and `ROLLUP`
+
+**Next.** Kuba agreed to the [plan](research/20261225-windows-and-rollup-plan.md) on 2026-12-25.
 
 ## Where to find things
 
@@ -320,6 +316,7 @@ crates/compiler/            SQL → functions for the backend
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
   src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, `json/` for finding and checking JSON values, and `regex/` for regular expressions, from the pattern to the code
+  src/text/json.rs, json/       values in JSON: finding them, also several at once and right in a line (`find.rs`), turning them into other types (`convert.rs`), and checking text (`check.rs`)
   src/calendar.rs             functions of dates, such as the year or the start of a month
   src/print.rs                how values look as text
   src/interpret.rs            slow interpreter for pipelines

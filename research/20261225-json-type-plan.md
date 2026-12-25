@@ -2,7 +2,7 @@
 
 For [step 10](../current_status.md#10-json-type). Kuba asked for it on 2026-12-25, and decided that nested objects are always `JSON`, and don't get types for their fields.
 
-**Status:** two of three steps are built since 2026-12-25: [the type, and getting values out](#the-first-step-as-built), and [comparisons and casts](#the-second-step-as-built). The third one makes it faster. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** all three steps are built since 2026-12-25: [the type, and getting values out](#the-first-step-as-built), [comparisons and casts](#the-second-step-as-built), and [speed](#the-third-step-as-built). Kuba decided how [comparisons](#the-second-step-as-built) work, and that `->` comes before `::`. The other details are from Claude.
 
 ## What it's for
 
@@ -62,8 +62,10 @@ A value is still the text from the file, and is compared, grouped and returned a
 **Built** on 2026-12-25: casts from JSON to numbers, true and false, dates and timestamps, also as `TRY_CAST`, comparisons, `IN`, `BETWEEN`, `WHERE n->'flag'`, and `json_type`, `json_array_length`, `json_exists` and `json_valid`.
 
 - **No string in between:** a kernel finds the field and converts it right there.
-- **Comparisons go by what the value is.** So `n->'x' = 5` matches 5 and 5.0, but not `"5"`. A value of another kind gives null, so its row is left out. **That's being changed:** they'll mean the same as a cast, and fail if the value can't be a number, so that mistakes don't go unnoticed. (Kuba, 2026-12-25) `"5"` counts as 5 then, as in DuckDB.
-- **Comparing with text** will read the text as JSON. So `= '"abc"'` matches the string, `= '7'` only the number 7, and `= 'abc'` is an error that suggests `->>`. Today, `= 'abc'` matches the string. Kuba decided this because DuckDB 2.0.1 does it, which we tried, and PostgreSQL as well, which is only from Claude's memory. Two JSON values stay compared by how they're written, as in DuckDB. (Kuba)
+- **Comparing with a number, a boolean, a date or a timestamp means the same as a cast.** So `n->'x' > 5` fails if the value can't be a number, and the error shows the value and mentions `TRY_CAST`. `"5"` counts as 5, as in DuckDB. Missing fields and JSON's `null` give null. Kuba decided this, so that mistakes don't go unnoticed. At first, other kinds of values gave null.
+- **Comparing with text reads the text as JSON.** So `= '"abc"'` matches the string, `= '7'` only the number 7, and `= 'abc'` is an error that suggests `->>`. Kuba decided this because DuckDB and PostgreSQL do the same, which we [tried](20261223-sql-semantics.md#where-postgresql-quietly-returns-something-else).
+- **Two JSON values** are compared by how they're written, so 10 is smaller than 9, and spaces matter. DuckDB does that as well, but removes spaces when it reads a file. PostgreSQL compares `jsonb` by value. (Kuba)
+- **We cast to a float, and DuckDB to the type of the other side.** So `7.5 IN (7, 8)` is true there, because 7.5 becomes 8, and comparing 9007199254740993 with 5 is an error. (Claude)
 - **Numbers are compared as floats,** but exactly from 2^53 on.
 - **What others do with a value of another type.** We tried two of them on 2026-12-25, and read PostgreSQL's documentation:
   - **DuckDB 2.0.1** casts the value, and fails at the first one that can't be a number, such as `"abc"` or `[7]`. `"7"` counts as 7, and `true` as 1.
@@ -73,6 +75,22 @@ A value is still the text from the file, and is compared, grouped and returned a
 - **Halves** round to even numbers if a number is cast to a whole one, as when reading JSON files. Strings in JSON round like other text, away from 0. (Claude)
 - **Speed, a first look:** 14 queries on files of 100 MB take 4 to 14 times less CPU time than in DuckDB, on a busy machine.
 - **Numbers in JSON as keys of a join,** such as `n->'id' = t.id`, are normal keys now. Before, they went through all pairs of rows.
+
+## The third step, as built
+
+**Built** on 2026-12-25, for speed.
+
+- **Several paths into the same column share one kernel,** which goes through each object only once.
+- **In JSON files, it starts right in the line,** and stops as soon as it has everything. Before, the end of the whole column was found first.
+- **So if only some fields of a nested column are needed,** whatever is broken after the last one isn't noticed. That's the same rule as for the other [fields of a line](20261224-json-and-csv-plan.md#broken-lines).
+- **18 of 20 queries on synthetic files take 0.44 to 0.95 times as long as before,** and the other two the same. On the book reviews, which it wasn't tuned for, it's 0.93 and 0.94. Queries that don't look into JSON didn't get slower.
+
+## What's left
+
+- **Not supported:** wildcards in paths (`[*]`, `.*`), paths that aren't constant, slices such as `n[1:2]`, casts to JSON from anything but text, and calculating with JSON values without a cast.
+- **Details that may surprise:** (Claude) names of fields are case-sensitive. If one comes twice, the first one counts. `CASE` and `coalesce` with JSON and text return text. Numbers can't be cast to dates.
+- **Not measured:** memory, and JSON values in files on S3, which nobody has tried yet either.
+- **59 mistakes were put into the code on purpose.** 50 are noticed, nine of them only since there are new tests. Of the others, one can matter: two joins whose keys are the same text put together from numbers, which fails for some rows.
 
 ## Testing
 

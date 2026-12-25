@@ -2,6 +2,34 @@
 
 Last updated: 2026-12-24. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
 
+## Right now
+
+As of 2026-12-25, 00:30. This is for whoever continues this session. Remove what's done.
+
+**Running,** each in its own workspace in `local/workspaces/`:
+
+| Workspace | What the agent does |
+|---|---|
+| `joins` | [Tables and lookups](research/20261224-joins-plan.md#who-builds-what): bitmaps that count, generated kernels, Bloom filters, building in parallel. It also built the base |
+| `order` | The choice of the join order: samples, the rule, filters between tables, skipping row groups |
+| `distinct` | Simple subqueries in `FROM`, merged into the query around them (Q7, Q8 and Q9 of TPC-H). Also `count(a = 1)`, and nanoseconds plus intervals. It also built distinct counts |
+
+**Finished, but not merged:** the [check for broken lines in JSON](research/20261224-json-and-csv-plan.md#what-behaves-differently-since-then), in the workspace `json`. All 11 kinds that we tried are errors now. **It waits for Kuba,** because it can cost more than the 25 to 45% that he agreed to: a single field in the middle or at the end of short, dense lines takes 60 to 70% more CPU time. Most other queries take 3 to 45% more, and all are still at least 2.3x faster than the other engines.
+
+**Pending,** in this order:
+
+1. **The agent for the other kinds of joins:** outer, semi and anti joins, and conditions next to the keys. It starts once `joins` and `order` are merged, because all three change the same files. It should also get what's [missing in the base](research/20261224-joins-plan.md#the-base): keys whose calculation can fail, and joins in brackets.
+2. **The design for the other subqueries:** those with groups in `FROM`, and those in expressions, also if they refer to the query around them. TPC-H's other 11 queries need them (2, 4, 11, 13, 15 to 18, and 20 to 22). First read [Unnesting Arbitrary Queries](research/references.md#optimizing-queries) properly, of which we only know the abstract. Then write a detailed plan, which Kuba has to agree to before anything is built. The engine can group the result of another grouping already, and semi and anti joins come with the step above.
+3. **Careful benchmarks on a quiet machine,** once no agent is running: joins, distinct counts, all of ClickBench, and JSON with the check. All numbers for these are rough so far.
+4. **On the laptop,** which only Kuba can start: the M4 and the Graviton5 with 8 cores.
+
+**Good to know:**
+
+- **GitHub** has everything up to "Start on joins" (`73d362bb`). Pushing needs a yes from Kuba each time.
+- **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
+- **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
+- **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
+
 ## Where we are
 
 **The first three slices of the engine work.** It takes a SQL query over one table, turns it into ARM64 code, and runs it on all cores over tables in memory, and Parquet files that are local or on S3:

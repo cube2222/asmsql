@@ -1,14 +1,14 @@
 //! Tables in memory, for testing and for measuring queries without IO and decoding.
 
 use crate::{
-    Column, Result, Schema, Type,
+    Column, Result, Rows, Schema, Type,
     batch::{Columns, Results, TextKernels},
     sample,
     schedule::Stop,
     sink::{BATCH, Sink},
 };
-use compiler::{ColumnBatch, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
-use std::{ops::Range, ptr::null, slice::from_raw_parts, sync::Arc};
+use compiler::{ColumnBatch, ColumnType, OutputColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
+use std::{any::Any, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 const MORSEL: usize = 128 * 1024;
 
@@ -24,7 +24,7 @@ pub struct MemoryColumn {
     min: i64,
     max: i64,
     /// What the values point to, if they are strings.
-    _texts: Arc<Vec<u8>>,
+    _texts: Arc<dyn Any + Send + Sync>,
 }
 
 impl MemoryColumn {
@@ -38,7 +38,7 @@ impl MemoryColumn {
         let (min, max) = present.fold((i64::MAX, i64::MIN), range);
         // Without any values, all bounds are right.
         let (min, max) = if min > max { (0, 0) } else { (min, max) };
-        MemoryColumn { ty, rows, values, valid: None, min, max, _texts: Arc::default() }
+        MemoryColumn { ty, rows, values, valid: None, min, max, _texts: Arc::new(()) }
     }
 
     pub fn int32(values: &[i32]) -> Self {
@@ -110,6 +110,9 @@ unsafe impl Send for StoredValues {}
 unsafe impl Sync for StoredValues {}
 
 impl StoredValues {
+    /// For columns that nobody needs.
+    pub const NONE: StoredValues = StoredValues { values: ColumnBatch { values: null(), valid: null() }, width: 0 };
+
     /// Those from a row on, which has to be the first one of a batch.
     fn from(self, start: usize) -> ColumnBatch {
         let ColumnBatch { values, valid } = self.values;
@@ -117,25 +120,140 @@ impl StoredValues {
     }
 }
 
+/// How many rows of a result a thread moves to columns at once. A multiple of 64, so that no two of them write to the same byte.
+const MOVED: usize = 1 << 16;
+
+/// The part of a column that a thread writes, and what it finds out about the values.
+struct Part<'a> {
+    values: &'a mut [u8],
+    valid: &'a mut [u8],
+    /// Where the column is in the rows of the result.
+    from: &'a OutputColumn,
+    found: &'a mut Found,
+}
+
+#[derive(Clone, Copy)]
+struct Found {
+    min: i64,
+    max: i64,
+    has_nulls: bool,
+}
+
+impl Part<'_> {
+    /// Moves some rows of the result to this place.
+    fn fill(&mut self, at: usize, rows: &[i64], width: usize) {
+        let OutputColumn { ty, value, present } = *self.from;
+        let stored = ty.stored();
+        let is_present = |row: &[i64]| present.is_none_or(|present| row[present] == 1);
+        let values = &mut self.values[at * stored.width()..];
+        let rows = || rows.chunks_exact(width);
+        match stored {
+            ColumnType::Int32 => values.chunks_exact_mut(4).zip(rows()).for_each(|(to, row)| to.copy_from_slice(&(row[value] as i32).to_le_bytes())),
+            ColumnType::Int64 => values.chunks_exact_mut(8).zip(rows()).for_each(|(to, row)| to.copy_from_slice(&row[value].to_le_bytes())),
+            ColumnType::Text => values.chunks_exact_mut(16).zip(rows()).for_each(|(to, row)| {
+                to[..8].copy_from_slice(&row[value].to_le_bytes());
+                to[8..].copy_from_slice(&row[value + 1].to_le_bytes());
+            }),
+        }
+        if present.is_some() {
+            for (i, row) in rows().enumerate() {
+                self.valid[(at + i) / 8] |= (is_present(row) as u8) << ((at + i) % 8);
+                self.found.has_nulls |= !is_present(row);
+            }
+        }
+        if stored != ColumnType::Text {
+            for row in rows().filter(|row| is_present(row)) {
+                let number = if stored == ColumnType::Int32 { row[value] as i32 as i64 } else { row[value] };
+                let number = if ty.is_float() { float_order(number, stored) } else { number };
+                (self.found.min, self.found.max) = (self.found.min.min(number), self.found.max.max(number));
+            }
+        }
+    }
+}
+
 pub struct MemoryTable {
     names: Vec<String>,
-    columns: Vec<MemoryColumn>,
+    /// `None` for those that nobody needs.
+    columns: Vec<Option<MemoryColumn>>,
+    /// These are known for the others as well.
+    types: Vec<Type>,
     rows: usize,
 }
 
 impl MemoryTable {
+    /// The result of a query, which has some of these columns, with these numbers.
+    pub(crate) fn of_result(rows: Rows, outputs: &[usize], columns: &[Column], threads: usize) -> Self {
+        let (count, width) = (rows.len(), rows.width());
+        let of: Vec<&OutputColumn> = rows.columns().iter().take(outputs.len()).collect();
+        let mut values: Vec<Vec<u8>> = of.iter().map(|column| vec![0; count.next_multiple_of(ROWS_PER_STEP) * column.ty.stored().width() + TEXT_SLACK]).collect();
+        let mut valid: Vec<Vec<u8>> = of.iter().map(|_| vec![0; count.div_ceil(64) * 8]).collect();
+        let nothing = Found { min: i64::MAX, max: i64::MIN, has_nulls: false };
+        let mut found = vec![vec![nothing; count.div_ceil(MOVED)]; of.len()];
+        // Each task has a part of every column.
+        let mut tasks: Vec<Vec<Part>> = (0..count.div_ceil(MOVED)).map(|_| vec![]).collect();
+        for (((from, values), valid), found) in of.iter().zip(&mut values).zip(&mut valid).zip(&mut found) {
+            let parts = values.chunks_mut(MOVED * from.ty.stored().width()).zip(valid.chunks_mut(MOVED / 8)).zip(found);
+            for (task, ((values, valid), found)) in tasks.iter_mut().zip(parts) {
+                task.push(Part { values, valid, from, found });
+            }
+        }
+        let pieces: Vec<&[i64]> = rows.pieces().collect();
+        let starts: Vec<usize> = pieces.iter().scan(0, |next, piece| Some(std::mem::replace(next, *next + piece.len() / width))).collect();
+        let run = |number: usize, mut parts: Vec<Part>| {
+            let (mut row, end) = (number * MOVED, count.min((number + 1) * MOVED));
+            let mut piece = starts.partition_point(|start| *start <= row) - 1;
+            while row < end {
+                let from = row - starts[piece];
+                // Few enough that they stay in the cache until all columns have them.
+                let rows = (pieces[piece].len() / width - from).min(end - row).min(BATCH);
+                let part = &pieces[piece][from * width..(from + rows) * width];
+                parts.iter_mut().for_each(|column| column.fill(row - number * MOVED, part, width));
+                row += rows;
+                piece += (from + rows == pieces[piece].len() / width) as usize;
+            }
+        };
+        let threads = threads.min(tasks.len());
+        let tasks = Mutex::new(tasks.into_iter().enumerate());
+        let work = || while let Some((number, parts)) = { tasks.lock().unwrap().next() } { run(number, parts) };
+        std::thread::scope(|scope| {
+            (1..threads).for_each(|_| _ = scope.spawn(work));
+            work();
+        });
+        drop(tasks);
+        let types: Vec<Type> = of.iter().map(|column| column.ty).collect();
+        let texts = rows.into_texts();
+        let mut table = MemoryTable { names: columns.iter().map(|column| column.name.clone()).collect(), columns: vec![None; columns.len()], types: columns.iter().map(|column| column.ty).collect(), rows: count };
+        for ((((number, ty), values), valid), found) in outputs.iter().zip(types).zip(values).zip(valid).zip(found) {
+            let all = found.into_iter().fold(nothing, |a, b| Found { min: a.min.min(b.min), max: a.max.max(b.max), has_nulls: a.has_nulls || b.has_nulls });
+            let (min, max) = match ty {
+                Type::Text => Column::widest(ty),
+                // Without any values, all bounds are right.
+                _ if all.min > all.max => (0, 0),
+                _ => (all.min, all.max),
+            };
+            table.columns[*number] = Some(MemoryColumn { ty, rows: count, values, valid: all.has_nulls.then_some(valid), min, max, _texts: texts.clone() });
+        }
+        table
+    }
+
     pub fn new(columns: Vec<(String, MemoryColumn)>) -> Self {
-        let rows = columns.first().map_or(0, |(_, c)| c.rows);
+        Self::with_rows(columns.first().map_or(0, |(_, c)| c.rows), columns)
+    }
+
+    /// Without any columns, this is all that's known.
+    pub(crate) fn with_rows(rows: usize, columns: Vec<(String, MemoryColumn)>) -> Self {
         assert!(columns.iter().all(|(_, c)| c.rows == rows), "all columns have the same length");
-        let (names, columns) = columns.into_iter().unzip();
-        MemoryTable { names, columns, rows }
+        let types = columns.iter().map(|(_, column)| column.ty).collect();
+        let (names, columns) = columns.into_iter().map(|(name, column)| (name, Some(column))).unzip();
+        MemoryTable { names, columns, types, rows }
     }
 
     pub fn schema(&self) -> Schema {
-        let column = |(name, c): (&String, &MemoryColumn)| {
-            Column { name: name.clone(), ty: c.ty, nullable: c.valid.is_some(), min: c.min, max: c.max }
+        let column = |((name, ty), column): ((&String, &Type), &Option<MemoryColumn>)| match column {
+            Some(c) => Column { name: name.clone(), ty: c.ty, nullable: c.valid.is_some(), min: c.min, max: c.max },
+            None => Column::new(name.clone(), *ty, true),
         };
-        let columns = self.names.iter().zip(&self.columns).map(column).collect();
+        let columns = self.names.iter().zip(&self.types).zip(&self.columns).map(column).collect();
         Schema { most_rows: self.rows, estimated_rows: self.rows, columns, unsupported: vec![] }
     }
 
@@ -153,7 +271,7 @@ impl MemoryTable {
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.all()).collect();
+        let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.all())).collect();
         run(&stored, morsel, columns, sink, stop)
     }
 }

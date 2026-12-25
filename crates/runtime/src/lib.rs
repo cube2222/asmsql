@@ -12,6 +12,7 @@ mod memory;
 mod order;
 mod parquet;
 mod process;
+mod program;
 mod result;
 mod rows;
 mod s3;
@@ -41,8 +42,9 @@ pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use batch::{Batch, Filters, TableKernel, TextKernels};
-use compiler::{Kind, Pipelines, Scan};
+use compiler::{Kind, Pipelines, Scan, Statement};
 use limit::QueryMemory;
+use program::Execution;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
@@ -265,33 +267,21 @@ impl Engine {
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
-        let mut tables: Vec<(String, Arc<Table>)> = vec![];
-        let query = compiler::parse(sql, |name| {
-            // The same one can come several times.
-            let known = tables.iter().find(|(other, _)| other == name).map(|(_, table)| table.clone());
-            let table = known.map_or_else(|| self.table(name, cancel), Ok)?;
-            tables.push((name.into(), table.clone()));
-            Ok::<_, Error>(table.schema())
-        })?;
-        let tables: Vec<Arc<Table>> = tables.into_iter().map(|(_, table)| table).collect();
-        let hash_mask = self.options.groups.hash_mask;
-        let rows = match Joins::new(&query.plan, hash_mask)? {
-            Some(joins) => self.run_joins(&tables, &joins, cancel)?,
-            None => self.run_table(&tables[0], &Pipelines::new(&query.plan, hash_mask)?, cancel)?,
-        };
-        let rows = rows.with_constants(query.plan.constant_texts());
+        let statement = Statement::new(sql)?;
+        let tables = statement.tables().iter().map(|name| self.table(name, cancel)).collect::<Result<Vec<_>>>()?;
+        let (rows, names) = Execution::run(self, &statement, &tables, &QueryMemory::new(self.options.query_memory), cancel)?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
-        Ok(QueryResult { names: query.names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1) })
+        Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1) })
     }
 
     /// Runs a query over a single table.
-    fn run_table(&self, table: &Table, pipelines: &Pipelines, cancel: &Cancel) -> Result<Rows> {
+    fn run_table(&self, table: &Table, pipelines: &Pipelines, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         // Finding and converting fields is so expensive that everything else hardly matters.
         let is_expensive = matches!(table, Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
         let filtering = if is_expensive { Filtering::First } else { self.options.filtering };
         let input = WholeTable { engine: self, table, scan: &pipelines.scan };
-        self.run(&input, pipelines, filtering, &QueryMemory::new(self.options.query_memory), cancel)
+        self.run(&input, pipelines, filtering, memory, cancel)
     }
 
     /// Runs the pipelines of a query over all rows of the input.

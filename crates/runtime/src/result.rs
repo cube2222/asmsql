@@ -1,8 +1,8 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ConstantText, OutputColumn, Text, civil};
-use std::{fmt, ops::Range};
+use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, civil};
+use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
 pub struct QueryResult {
@@ -86,6 +86,40 @@ impl Rows {
             columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(rows, width, column.value) })?;
         }
         Ok(Rows { columns, width, parts, pieces, _texts: copies.into_chunks(), _constants })
+    }
+
+    /// Where the columns are in a row.
+    pub(crate) fn columns(&self) -> &[OutputColumn] {
+        &self.columns
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Some rows after each other, in order.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = &[i64]> {
+        self.pieces.iter().map(|piece| &self.parts[piece.part][piece.numbers.clone()])
+    }
+
+    /// What the strings of the rows need.
+    pub(crate) fn into_texts(self) -> Arc<dyn Any + Send + Sync> {
+        Arc::new((self._texts, self._constants))
+    }
+
+    /// The value in the first row and column as a constant. `None` if it's null, or if there's no row.
+    pub(crate) fn first_value(&self) -> Option<Expr> {
+        let row = self.pieces().find(|piece| !piece.is_empty())?;
+        let OutputColumn { ty, value, present } = self.columns[0];
+        if present.is_some_and(|present| row[present] == 0) {
+            return None;
+        }
+        Some(match ty {
+            Type::Text => Expr::text(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }),
+            // Constants with 32 bits have a sign.
+            _ if ty.stored() == ColumnType::Int32 => Expr::constant(row[value] as i32 as i64, ty),
+            _ => Expr::constant(row[value], ty),
+        })
     }
 
     pub fn len(&self) -> usize {

@@ -102,6 +102,7 @@ impl Steps {
             ExprKind::Constant(value) => self.constant(*value, expr.ty),
             ExprKind::Text(text) => self.text(text, false),
             ExprKind::Null => self.add_bounded(Bounds::NULL, |out| Step::Null { out }),
+            ExprKind::Unknown => unreachable!("it would have to run first"),
             ExprKind::Case { condition, then, otherwise } => {
                 let condition = self.condition(condition, column);
                 let exprs = [&**then, otherwise];

@@ -50,16 +50,13 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{ColumnBatch, ColumnSource, Finished, JoinRule, Joins, Keeps, LastStage, LinkKind, MarkingStage, Scan, Stage};
+use compiler::{ColumnSource, Finished, JoinRule, Joins, Keeps, LastStage, LinkKind, MarkingStage, Scan, Stage};
 use copies::Copies;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
-use std::{
-    ptr::null,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use store::Kept;
 use table::{Layout, StoredTable};
@@ -130,8 +127,7 @@ fn position(scan: &Scan, source: ColumnSource) -> usize {
 
 impl Engine {
     /// `tables` are in the order of the query.
-    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], joins: &Joins, cancel: &Cancel) -> Result<Rows> {
-        let memory = &QueryMemory::new(self.options.query_memory);
+    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], joins: &Joins, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let mut run = Run { engine: self, tables, joins, memory, cancel, finished: vec![], stored: vec![] };
         let nothing = || self.run(&NoRows, &joins.without_rows, self.options.filtering, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
@@ -259,7 +255,7 @@ impl<'a> Run<'a> {
             return self.engine.scan(&self.tables[stage.table], scan, Part::All, stop, start);
         }
         let table = find(&self.stored, stage.table);
-        let mut columns = vec![StoredValues { values: ColumnBatch { values: null(), valid: null() }, width: 0 }; self.joins.tables[stage.table].schema.columns.len()];
+        let mut columns = vec![StoredValues::NONE; self.joins.tables[stage.table].schema.columns.len()];
         for (number, column) in &table.columns {
             columns[*number] = StoredValues { values: column.all(), width: self.joins.tables[stage.table].schema.columns[*number].ty.stored().width() };
         }

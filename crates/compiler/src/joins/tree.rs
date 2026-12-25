@@ -63,7 +63,7 @@ impl Simplifier<'_> {
     fn can_be_null(&self, condition: &Expr) -> bool {
         let is_nullable = |column: usize| {
             let input = self.first.partition_point(|first| *first <= column) - 1;
-            let in_table = if let JoinInput::Table(schema) = &self.inputs[input] { schema.columns[column - self.first[input]].nullable } else { false };
+            let in_table = if let JoinInput::Table { schema, .. } = &self.inputs[input] { schema.columns[column - self.first[input]].nullable } else { false };
             in_table || self.missing.contains(&column)
         };
         condition.bounds(&|column| Bounds { nullable: is_nullable(column), ..Bounds::ANY }).nullable
@@ -75,10 +75,7 @@ impl Simplifier<'_> {
         // Whether there's a row says the same.
         let present = self.inputs.iter().zip(&self.first).filter(|(input, _)| matches!(input, JoinInput::Present(table) if missing.contains(&self.first[*table])));
         let present: BTreeSet<usize> = present.map(|(_, column)| *column).collect();
-        conditions.iter().any(|condition| {
-            let condition = condition.with_columns(&|column| present.contains(&column).then(|| Expr::constant(0, crate::Type::Boolean)));
-            condition.needs(&|column| missing.contains(&column))
-        })
+        conditions.iter().any(|condition| condition.needs(&|column| missing.contains(&column), &|column| present.contains(&column)))
     }
 
     /// `conditions` are true for all rows that something above needs.

@@ -269,6 +269,105 @@ fn join_query(sizes: &[Size], columns: &[&str], random: &mut Random) -> JoinQuer
     if random.below(4) == 0 { query.in_subquery(columns, random) } else { query }
 }
 
+/// Some tables that are joined in brackets, or without if they are all that there is.
+struct Joined {
+    sql: String,
+    /// The ones that can still be used after that.
+    names: Vec<String>,
+    /// About how many rows there are.
+    rows: f64,
+}
+
+/// Joins of all kinds, also in brackets, with any conditions. All of them have an equality.
+fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Random) -> Joined {
+    let table = |joins: usize, next: &mut usize, random: &mut Random| {
+        if joins > 0 && random.below(4) == 0 {
+            let Joined { sql, names, rows } = random_tree(sizes, 1 + random.below(joins), next, random);
+            return Joined { sql: format!("({sql})"), names, rows };
+        }
+        let number = random.below(sizes.len());
+        *next += 1;
+        let name = format!("x{}", *next - 1);
+        let source = if random.below(3) == 0 { table_or_subquery(NAMES[number], &COLUMNS, random) } else { NAMES[number].into() };
+        Joined { sql: format!("{source} AS {name}"), names: vec![name], rows: sizes[number].rows as f64 }
+    };
+    let mut all = table(joins, next, random);
+    for _ in 0..joins {
+        let other = table(joins - 1, next, random);
+        // Each row has about as many matches as there are rows with the same key. Some of them have more.
+        let different = sizes.iter().map(|size| size.different).min().unwrap() as f64;
+        let is_skewed = sizes.iter().any(|size| size.is_skewed);
+        let pairs = all.rows * other.rows * (1.0 / different + if is_skewed { 0.1 } else { 0.0 });
+        let kinds = ["SEMI JOIN", "ANTI JOIN", "JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"];
+        let kind = random.pick(if pairs < 20_000.0 { &kinds } else { &kinds[..2] });
+        let (left, right) = (random.pick(&all.names).clone(), random.pick(&other.names).clone());
+        let mut on = vec![];
+        for _ in 0..1 + random.below(5) / 4 {
+            let of = random.pick(&KEYS);
+            let (a, b) = (random.pick(of), random.pick(of));
+            on.push(match random.below(8) {
+                0 => format!("({left}.{a} = {right}.{b} OR ({left}.{a} IS NULL AND {right}.{b} IS NULL))"),
+                1 => format!("{right}.{b} = {left}.{a}"),
+                _ => format!("{left}.{a} = {right}.{b}"),
+            });
+        }
+        if random.below(2) == 0 {
+            let other = random.pick(&all.names);
+            on.push(match random.below(12) {
+                0 => format!("{left}.v < {right}.v"),
+                1 => format!("{left}.v % 3 = 0"),
+                2 => format!("{right}.v % 3 > 0"),
+                3 => format!("{left}.i <> {right}.i"),
+                4 => format!("{left}.s <= {right}.t"),
+                5 => format!("({left}.v < 100 OR {right}.n IS NULL)"),
+                6 => format!("{right}.s LIKE '%1%'"),
+                7 => format!("{left}.l + {right}.l <> 7"),
+                8 => format!("length(substring({left}.t, 3, 9)) <= length({right}.s)"),
+                9 => format!("{other}.v > {right}.v"),
+                10 => format!("{right}.n IS NULL"),
+                _ => format!("{left}.n IS NOT NULL"),
+            });
+        }
+        let is_plain = random.below(6) == 0 && all.names.len() == 1 && other.names.len() == 1;
+        let on = if is_plain { "USING (i)".into() } else { format!("ON {}", on.join(" AND ")) };
+        let keeps_right = *kind != "SEMI JOIN" && *kind != "ANTI JOIN";
+        all = Joined {
+            sql: format!("{} {kind} {} {on}", all.sql, other.sql),
+            names: if keeps_right { [all.names, other.names].concat() } else { all.names },
+            rows: if keeps_right { pairs.max(all.rows).max(other.rows) } else { all.rows },
+        };
+    }
+    all
+}
+
+/// A query with joins of all kinds.
+fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
+    let joins = 1 + random.below(3);
+    let Joined { sql, names, .. } = random_tree(sizes, joins, &mut 0, random);
+    let mut filters = vec![];
+    for _ in 0..random.below(5) / 2 {
+        let (a, b) = (random.pick(&names), random.pick(&names));
+        filters.push(match random.below(10) {
+            0 => format!("{a}.v < {}", random.below(2000)),
+            1 => format!("{a}.i IS NULL"),
+            2 => format!("{a}.s IS NOT NULL"),
+            3 => format!("coalesce({a}.i, 3) = 3"),
+            4 => format!("({a}.v IS NULL OR {b}.v < 1000)"),
+            5 => format!("({a}.s LIKE '%1%' OR {b}.n IS NULL)"),
+            6 => format!("{a}.v <= {b}.v"),
+            7 => format!("({a}.i > 3) IS NOT TRUE"),
+            8 => format!("{a}.l + {b}.l <> 7"),
+            _ => format!("CASE WHEN {a}.v IS NULL THEN {b}.i > 2 ELSE {a}.i < 9 END"),
+        });
+    }
+    let from = if filters.is_empty() { sql } else { format!("{sql} WHERE {}", filters.join(" AND ")) };
+    let functions = names.iter().flat_map(|name| [format!("substring({name}.s, 2, 20)"), format!("coalesce({name}.t, 'no text')"), format!("{name}.v IS NULL")]);
+    let functions: Vec<String> = functions.collect();
+    let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect::<Vec<String>>();
+    let columns = [of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), functions].concat();
+    JoinQuery { from, columns, numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) }
+}
+
 /// What to check: all rows in any order, rows in order, or that some rows are among all of them.
 enum Asked {
     AnyOrder(String),
@@ -348,6 +447,15 @@ impl Asked {
     }
 }
 
+/// Some joins need the result of others as a table of its own.
+fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
+    let sql = match asked {
+        Asked::AnyOrder(sql) | Asked::Some { sql, .. } => sql,
+        Asked::Sorted(query) => &query.sql,
+    };
+    matches!(engine.query(sql), Err(error) if error.to_string().contains("this combination of joins"))
+}
+
 /// Runs queries on all engines, each of them on one of several threads.
 fn check_all(engines: &[(String, Engine)], asked: &[Asked], expected: &[Vec<Row>]) {
     let next = AtomicUsize::new(0);
@@ -364,11 +472,20 @@ fn check_all(engines: &[(String, Engine)], asked: &[Asked], expected: &[Vec<Row>
     });
 }
 
-/// `JOIN_SEED` and `JOIN_SETS` are for longer hunts.
 #[test]
 fn random_joins() {
+    check_random("joins", 12, &|sizes, random| join_query(sizes, &COLUMNS, random));
+}
+
+#[test]
+fn random_joins_of_all_kinds() {
+    check_random("kinds", 12, &query_of_all_kinds);
+}
+
+/// `JOIN_SEED` and `JOIN_SETS` are for longer hunts.
+fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> JoinQuery) {
     let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
-    let (seed, sets) = (number("JOIN_SEED", 1), number("JOIN_SETS", 12));
+    let (seed, sets) = (number("JOIN_SEED", 1), number("JOIN_SETS", sets));
     let (mut rows, mut empty) = (0, 0);
     for seed in seed..seed + sets {
         let mut random = Random(seed);
@@ -378,10 +495,10 @@ fn random_joins() {
             sizes[random.below(NAMES.len())].rows = 0;
         }
         let tables: Vec<Vec<TestColumn>> = sizes.iter().map(|size| random_table(*size, &mut random)).collect();
-        let directory = Directory::new(&format!("joins-test-{seed}"));
+        let directory = Directory::new(&format!("{name}-test-{seed}"));
         let setup: String = NAMES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
         let asked: Vec<Asked> = (0..60).map(|_| {
-            let query = join_query(&sizes, &COLUMNS, &mut random);
+            let query = query(&sizes, &mut random);
             ask(&query, &mut random)
         }).collect();
         // The others take too long.
@@ -396,7 +513,9 @@ fn random_joins() {
         for (_, engine) in &mut engines {
             NAMES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
         }
-        println!("seed {seed}: {} queries over {:?}", asked.len(), sizes.iter().map(|size| (size.rows, size.different)).collect::<Vec<_>>());
+        let (possible, others): (Vec<_>, Vec<_>) = asked.into_iter().zip(expected).partition(|(asked, _)| !is_too_complicated(&engines[0].1, asked));
+        let (asked, expected): (Vec<Asked>, Vec<Vec<Row>>) = possible.into_iter().unzip();
+        println!("seed {seed}: {} queries without {} that aren't possible, over {:?}", asked.len(), others.len(), sizes.iter().map(|size| (size.rows, size.different)).collect::<Vec<_>>());
         check_all(&engines, &asked, &expected);
     }
     println!("{rows} rows, and {empty} queries without any");

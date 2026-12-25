@@ -26,6 +26,8 @@ pub struct StoredOrder {
     /// What rows have in place of null, if they are needed as well. It's larger than all of the numbers. Other joins with the same key still
     /// have to find these rows, but they are never in a range.
     pub null: Option<i64>,
+    /// Whether several rows with the same key can have the same number. That's only known once they are sorted.
+    pub has_ties: bool,
 }
 
 impl StoredOrder {
@@ -33,7 +35,7 @@ impl StoredOrder {
     pub(super) fn new(by: Expr, keeps_nulls: bool, known: &[Bounds]) -> Option<Self> {
         let bounds = by.bounds(&|column| known[column]);
         let null = if keeps_nulls && bounds.nullable { Some(bounds.max.checked_add(1)?) } else { None };
-        Some(StoredOrder { by, null })
+        Some(StoredOrder { by, null, has_ties: true })
     }
 
     pub(super) fn number(&self) -> Expr {
@@ -45,10 +47,10 @@ impl StoredOrder {
 }
 
 /// A condition about one end of a range: what a stored table is sorted by, plus the offset, compared with a value from other tables.
-struct End {
+pub(crate) struct End {
     condition: Expr,
     /// For the columns of the stored table.
-    order: Expr,
+    pub order: Expr,
     offset: i64,
     op: Comparison,
     /// For the columns of all inputs.
@@ -143,7 +145,7 @@ impl Joins {
     }
 
     /// If a condition says that a number of a table is larger or smaller than something else, what it says.
-    fn end(&self, condition: &Expr, table: usize) -> Option<End> {
+    pub(crate) fn end(&self, condition: &Expr, table: usize) -> Option<End> {
         let ExprKind::Compare { op, left, right } = &condition.kind else { return None };
         if matches!(op, Comparison::Eq | Comparison::Ne) || left.ty.is_text() || condition.is_fallible() || condition.has_concat() {
             return None;

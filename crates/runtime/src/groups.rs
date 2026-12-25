@@ -19,6 +19,8 @@
 //! Groups have the addresses of their strings. When a thread adds a group, it copies its strings to memory that stays
 //! until the result is there. After that, only the addresses move around.
 
+mod running;
+
 use crate::{
     Error, Options, Result,
     batch::{Batch, Columns, TableKernel},
@@ -31,7 +33,8 @@ use crate::{
     sort,
     text::GroupTexts,
 };
-use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, Layout, Next, Output, OverTable, Ways};
+use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, Layout, Next, Output, OverTable, RunningGroups, Ways};
+use running::complete_all;
 use std::{iter::empty, ops::Range, ptr::null_mut, sync::Mutex};
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
@@ -158,6 +161,8 @@ struct Shared<'a> {
     partition_groups: GroupKernel<'a>,
     merge: GroupKernel<'a>,
     next: Vec<NextKernel<'a>>,
+    /// If each group needs those before it.
+    running: Option<(GroupKernel<'a>, &'a RunningGroups)>,
 }
 
 /// See [`Next`].
@@ -184,6 +189,7 @@ impl<'a> Shared<'a> {
             partition_groups: GroupKernel::new(&grouping.partition_groups),
             merge: GroupKernel::new(&grouping.merge),
             next: grouping.next.iter().map(next).collect(),
+            running: grouping.running.as_ref().map(|running| (GroupKernel::new(&running.add), running)),
         }
     }
 
@@ -879,8 +885,8 @@ impl Middle<'_> {
     }
 }
 
-/// Merges what all threads have, and returns the result.
-pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<Rows> {
+/// Merges what all threads have, and returns the result. For `running`, see [`Input::running`](crate::Input::running).
+pub fn finish(shared: &Groups, workers: Vec<Worker>, running: &[u32], cancel: &Cancel) -> Result<Rows> {
     let (mut threads, writers): (Vec<Vec<Collector>>, Vec<Vec<Writer>>) = workers.into_iter().map(|worker| (worker.collectors, worker.writers)).unzip();
     // By value instead of by thread.
     let mut to_sort: Vec<Vec<Writer>> = shared.middles.iter().map(|_| vec![]).collect();
@@ -901,7 +907,7 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
                 threads = add_middles(shared, &mut to_sort, threads, cancel)?;
                 continue;
             }
-            let (results, count) = merge_all(stage, threads, &stop, || NextStage::new(stage, next), |next, number, table| next.add(number, &stage[number], table))?;
+            let (results, count) = complete_all(stage, threads, running, (&stop, cancel), || NextStage::new(stage, next), |next, number, table| next.add(number, &stage[number], table))?;
             all += count;
             threads = results.into_iter().map(|next| next.collectors).collect();
             threads = add_middles(shared, &mut to_sort, threads, cancel)?;
@@ -914,7 +920,7 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
         let take = |(target, offsets): &mut (Target, Vec<u32>), _, table: &Table| {
             (0..table.slots).step_by(BATCH).try_for_each(|start| shared.output(table, target, offsets, start, BATCH.min(table.slots - start)))
         };
-        let (targets, count) = merge_all(stage, threads, &stop, start, take)?;
+        let (targets, count) = complete_all(stage, threads, running, (&stop, cancel), start, take)?;
         let (mut writers, mut workers) = (vec![], vec![]);
         for (target, _) in targets {
             match target {

@@ -45,11 +45,6 @@ impl Joins {
         schema(&self.tables, &self.columns, &missing)
     }
 
-    /// The query after all joins, where the rows still have to pass some conditions.
-    pub(crate) fn plan_over(&self, schema: Schema, conditions: Vec<Expr>) -> Plan {
-        plan_over(&self.rest, schema, conditions.into_iter())
-    }
-
     /// Whether some tables belong together without any others.
     pub(super) fn are_connected(&self, tables: &[usize]) -> bool {
         are_connected(&self.keys, tables)
@@ -105,14 +100,16 @@ fn schema(tables: &[JoinTable], columns: &[ColumnOf], is_missing: &dyn Fn(usize)
             Column { nullable: column.nullable || is_missing(table), ..column.clone() }
         }
         ColumnOf::Present(table) => boolean(!is_missing(table), true),
-        ColumnOf::Mark(_) => boolean(false, true),
+        ColumnOf::Mark(_) | ColumnOf::Pair => boolean(false, true),
+        ColumnOf::Row(_) => Column { min: 0, max: i32::MAX as i64, ..Column::new("", Type::Int32, false) },
         ColumnOf::Nothing => boolean(false, false),
     };
     let columns = columns.iter().enumerate().map(column).collect();
     Schema { most_rows: most(|schema| schema.most_rows), estimated_rows: most(|schema| schema.estimated_rows), columns, unsupported: vec![] }
 }
 
-fn plan_over(rest: &Plan, schema: Schema, conditions: impl Iterator<Item = Expr>) -> Plan {
+/// What comes after the joins, as a query over a single table with these columns. Its rows still have to pass some conditions.
+pub fn plan_over(rest: &Plan, schema: Schema, conditions: impl Iterator<Item = Expr>) -> Plan {
     let mut plan = rest.clone();
     *plan.source_mut() = Plan::Scan { origin: Origin::Joined, schema }.filtered(conditions.reduce(Expr::and));
     plan
@@ -341,7 +338,7 @@ impl Split {
     fn tables_of(&self, expr: &Expr) -> Vec<usize> {
         let tables: BTreeSet<usize> = expr.column_numbers().into_iter().filter_map(|column| match self.columns[column] {
             ColumnOf::Table(table) | ColumnOf::Present(table) => Some(table),
-            ColumnOf::Mark(_) | ColumnOf::Nothing => None,
+            _ => None,
         }).collect();
         tables.into_iter().collect()
     }
@@ -462,7 +459,7 @@ impl Split {
         let without_rows = pipelines(&[&others[..], &late].concat())?;
         // Knowing more about the columns later can only mean that fewer of them are needed. Conditions may be checked before the end.
         let needed = pipelines(&late)?.scan.columns.iter().map(|column| column.number).collect();
-        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed })
+        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, running: None }.with_running())
     }
 
     /// Finds the keys of a link, and the tables that have them.
@@ -483,7 +480,7 @@ impl Split {
                 ColumnOf::Table(_) => continue,
                 ColumnOf::Present(table) => is_right(self, table),
                 ColumnOf::Mark(link) => links_around(&self.links, self.links[link].outer).contains(&number),
-                ColumnOf::Nothing => false,
+                _ => false,
             };
             return self.separate(&self.sides[number][is_on_right as usize]);
         }

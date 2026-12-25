@@ -52,7 +52,7 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{ColumnSource, Finished, JoinRule, Joins, Keeps, LastStage, LinkKind, MarkingStage, Scan, Stage};
+use compiler::{ColumnSource, Finished, JoinRule, Joins, Keeps, LastStage, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
 use copies::Copies;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
@@ -75,6 +75,8 @@ pub struct JoinOptions {
     pub filters: KeyFilters,
     /// Whether to sort rows with the same key if a condition is about a range, even if there are few of them.
     pub always_sorts: bool,
+    /// Whether aggregates over all pairs in a range may do without the pairs. See [`Running`](compiler::Running).
+    pub running: bool,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
@@ -87,6 +89,7 @@ impl Default for JoinOptions {
             tables: Tables::Adaptive,
             filters: KeyFilters::Adaptive,
             always_sorts: false,
+            running: true,
             hash_mask: u64::MAX,
         }
     }
@@ -144,7 +147,7 @@ impl Engine {
             debug_assert!(joins.is_valid(&run.finished, &stages), "{stages:?} after {:?}", run.finished);
             let stage = &stages[0];
             if stages.len() == 1 {
-                let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask)?;
+                let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask, self.options.joins.running)?;
                 return self.run(&LastTable { run: &run, stage, last: &last }, &last.pipelines, self.options.filtering, memory, cancel);
             }
             let (table, rows) = match stage.marks {
@@ -203,7 +206,7 @@ impl<'a> Run<'a> {
             stage: stage.clone(),
             rows: table.rows,
             most_matches: table.most_matches,
-            order: plan.order.clone().filter(|_| table.order().is_some()),
+            order: plan.order.clone().filter(|_| table.order().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, ..order }),
             lookup_time: table.index.guess(),
             key_values,
             columns,
@@ -292,17 +295,20 @@ struct LastTable<'a> {
 
 impl Input for LastTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        let (run, LastStage { scan, pipelines, rest_of, .. }) = (self.run, self.last);
+        let (run, LastStage { scan, pipelines, rest_of, running, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns);
         let copies = Copies::new(self.last, &functions, &run.stored, run.memory)?;
         let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
         let filters = run.filters(scan, &across, copies.reads())?;
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));
         let mut workers = run.scan(self.stage, scan, stop, &start)?;
-        if let (Some(table), Some(marks)) = (rest_of, &copies.marks)
-            && !stop.is_stopped()
-        {
-            let rows = marks.missing(find(&run.stored, *table));
+        // The rows that come after all others, and whether there's nothing to look up for them.
+        let rest = match (rest_of, &copies.marks, running) {
+            (Some(table), Some(marks), _) => Some((marks.missing(find(&run.stored, *table)), false)),
+            (.., Some(running)) => Some(((0..find(&run.stored, running.table).rows as u32).collect(), true)),
+            _ => None,
+        };
+        if let Some((rows, are_alone)) = rest.filter(|_| !stop.is_stopped()) {
             let next = copies.next_morsel();
             let parts = marks::parts(rows.len()).enumerate();
             let threads = run.engine.options.threads.min(parts.len()).max(1);
@@ -316,11 +322,17 @@ impl Input for LastTable<'_> {
                 if stop.is_stopped() {
                     return Ok(());
                 }
-                worker.add_without_match(next + number, rows[part].chunks(BATCH).map(|rows| rows.to_vec()))
+                worker.add_rest(next + number, rows[part].chunks(BATCH).map(|rows| rows.to_vec()), are_alone)
             })?;
             workers.append(&mut before.into_inner().unwrap());
         }
         Ok(workers.into_iter().map(|worker| worker.inner).collect())
+    }
+
+    fn running(&self) -> &[u32] {
+        let Some(running) = self.last.running else { return &[] };
+        let table = find(&self.run.stored, running.table);
+        &table.starts().expect("it's sorted")[..=table.no_match() as usize]
     }
 }
 

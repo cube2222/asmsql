@@ -141,9 +141,10 @@ fn sort<'m>(building: &Building<'_, 'm>, numbers: &List<u32>, keys: usize) -> Re
     // Each thread counts on its own, unless that takes much more memory than the rows.
     let groups = building.groups(building.threads.min(2 * building.rows / keys).max(1));
     let rows_of = |chunks: &[(usize, &Chunk)]| chunks[0].0..chunks.last().map_or(0, |(first, chunk)| first + chunk.rows);
-    let counts = groups.iter().map(|_| building.zeros::<u32>(keys)).collect::<Result<Vec<_>>>()?;
+    let counts = groups.iter().map(|_| building.list::<u32>(keys)).collect::<Result<Vec<_>>>()?;
     building.in_parallel(building.rows, groups.iter().zip(&counts), |(chunks, counts)| {
         let counts = unsafe { counts.part(0..keys) };
+        counts.fill(0);
         unsafe { numbers.read(rows_of(chunks)) }.iter().for_each(|number| counts[*number as usize] += 1);
     })?;
     let sum = |key: usize| counts.iter().map(|counts| unsafe { counts.get(key) }).sum::<u32>();
@@ -219,7 +220,7 @@ fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>) -> Result
         let (values, reservation) = unsafe { values.finish() };
         reservations.push(reservation);
         let valid = present.map(|present| {
-            let bits = building.zeros::<u8>(rows.div_ceil(64) * 8)?;
+            let bits = building.defaults::<u8>(rows.div_ceil(64) * 8)?;
             building.each_range(rows.div_ceil(8), |_, bytes| {
                 let present = unsafe { present.read(bytes.start * 8..(bytes.end * 8).min(rows)) };
                 for (bits, present) in unsafe { bits.part(bytes) }.iter_mut().zip(present.chunks(8)) {

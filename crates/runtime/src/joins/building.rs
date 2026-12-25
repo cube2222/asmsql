@@ -75,12 +75,11 @@ impl<'a, 'm> Building<'a, 'm> {
         Ok(List { start: values.as_mut_ptr(), values, len, reservation })
     }
 
-    /// The same with only zeros.
-    pub fn zeros<T: Copy + Default>(&self, len: usize) -> Result<List<'m, T>> {
-        let reservation = self.memory.reserve(len * size_of::<T>())?;
-        // For numbers, this gets memory that is zero already.
-        let mut values = vec![T::default(); len];
-        Ok(List { start: values.as_mut_ptr(), values, len, reservation })
+    /// The same, but they all are the default.
+    pub fn defaults<T: Copy + Default + Send + Sync>(&self, len: usize) -> Result<List<'m, T>> {
+        let list = self.list(len)?;
+        self.each_range(len, |_, range| unsafe { list.part(range) }.fill(T::default()))?;
+        Ok(list)
     }
 }
 

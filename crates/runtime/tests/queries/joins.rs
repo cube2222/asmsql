@@ -63,6 +63,15 @@ fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Random) -> V
     stages
 }
 
+/// Kinds of tables to force, and whether there's a filter in front of hash tables.
+const KINDS: [(Tables, KeyFilters); 5] = [
+    (Tables::Bitmaps, KeyFilters::Adaptive),
+    (Tables::Keys, KeyFilters::Never),
+    (Tables::Keys, KeyFilters::Always),
+    (Tables::Hashes, KeyFilters::Never),
+    (Tables::Hashes, KeyFilters::Always),
+];
+
 /// Engines that go through the tables in different orders. Rare cases happen all the time in some of them.
 fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     let default = JoinOptions::default();
@@ -70,12 +79,15 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     let filtering = [Filtering::AnyOrder, Filtering::First, Filtering::Together];
     options.extend((0..5).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), ..default.clone() }, filtering[last % 3])));
     options.extend((0..3).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), ..default.clone() }, filtering[i as usize])));
-    for (i, (tables, filters)) in [(Tables::Bitmaps, KeyFilters::Adaptive), (Tables::Hashes, KeyFilters::Never), (Tables::Hashes, KeyFilters::Always)].into_iter().enumerate() {
+    for (i, (tables, filters)) in KINDS.into_iter().enumerate() {
         let joins = JoinOptions { rule: random_rule(seed + 3 + i as u64), tables, filters, ..default.clone() };
         options.push((format!("{tables:?} with filters {filters:?}"), joins, Filtering::AnyOrder));
     }
     // Few different buckets, and hardly anything to tell keys apart by.
-    options.push(("bad hashes".into(), JoinOptions { hash_mask: 0xc000_0000_0000_0007, tables: Tables::Hashes, filters: KeyFilters::Always, ..default }, Filtering::AnyOrder));
+    for tables in [Tables::Keys, Tables::Hashes] {
+        let joins = JoinOptions { hash_mask: 0xc000_0000_0000_001f, tables, filters: KeyFilters::Always, ..default.clone() };
+        options.push((format!("{tables:?} with bad hashes"), joins, Filtering::AnyOrder));
+    }
     let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
     options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect()
 }

@@ -4,14 +4,17 @@
 //! because the CPU couldn't predict it. So a lookup takes about the same time for any share of matches. It also means that the CPU
 //! can wait for the memory of many keys at the same time.
 //!
-//! In a hash table, a key belongs to a bucket of [`BUCKET`] slots, or to the next one that isn't full. A kernel compares a part of
-//! its hash with all slots of a bucket at once, and only goes on with the few keys whose bucket is full. In the end, it compares
-//! the keys themselves, which are nearly always the same.
+//! In a hash table, a key belongs to a small bucket, or to the next one that isn't full. A kernel compares it with everything in a
+//! bucket at once, and only goes on with the few keys whose bucket is full. There are two kinds of hash tables:
+//!
+//! - If a key is a single number, buckets have the keys themselves. So most lookups only need a single cache line.
+//! - Otherwise, they have a part of the hash of each key. In the end, the keys themselves are compared, which are nearly always the
+//!   same.
 //!
 //! If several rows have the same key, another kernel makes a list of all of them.
 
 use crate::{SHORT_TEXT, generate::{active_lanes, branch_if_different}, hash::TextHash};
-use backend::{BitRange, Builder, Cond, Function, Label, Mask, P, S4, Val, Var, X};
+use backend::{BitRange, Builder, Cond, D2, Function, Label, Mask, P, S4, Val, Var, X};
 use std::mem::offset_of;
 
 /// What a key looks like, and how it's hashed.
@@ -38,6 +41,9 @@ pub enum KeyFinder {
     Slots(KeyShape),
     /// The same, but only for those that passed the filter.
     PassedSlots(KeyShape),
+    /// Looks up keys with a single number in a hash table that has these numbers, given their hashes.
+    Keys,
+    PassedKeys,
     /// Checks hashes with a Bloom filter, and makes a list of the keys that could be in the table. The words of the filter are in place
     /// of the slots.
     Filter,
@@ -63,9 +69,13 @@ pub struct KeyState {
     pub words: *const [u64; 2],
     /// The slots of a hash table, which are 0 if they are empty. Otherwise, the high half is the one of the hash, and the low half the
     /// number of the key plus 1. The slots of a bucket are filled from the first to the last one.
+    ///
+    /// For [`KeyFinder::Keys`], they are [`KeyBucket`]s.
     pub slots: *const u64,
-    /// The number of slots minus 1.
+    /// The number of slots minus 1, or how many 64-bit numbers all buckets have, minus 1.
     pub mask: u64,
+    /// A number that isn't a key of the table.
+    pub none: i64,
     /// The keys in the table, by their number.
     pub stored: *const i64,
     /// How many keys passed the filter. Their numbers are where those of found keys go later.
@@ -82,6 +92,24 @@ const FILTER_SHIFTS: [usize; 4] = [32, 38, 44, 50];
 
 /// How many slots a bucket has.
 pub const BUCKET: usize = 4;
+
+/// How many keys fit into a [`KeyBucket`].
+pub const KEYS_IN_BUCKET: usize = 5;
+
+/// A cache line with some keys and their numbers. The first ones come first.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyBucket {
+    /// Combined with [`KeyState::none`], so that they are 0 if there's nothing.
+    pub keys: [u64; KEYS_IN_BUCKET],
+    /// The number of the last key plus 1, and then those of the others.
+    pub last: u32,
+    pub unused: u32,
+    pub first: [u32; KEYS_IN_BUCKET - 1],
+}
+
+/// How many 64-bit numbers that is.
+const BUCKET_WORDS: usize = size_of::<KeyBucket>() / 8;
 
 /// Takes the state and the number of keys, which can't be 0. Returns how many of them were found, unless it only calculates hashes.
 pub type KeyFindFn = unsafe extern "C" fn(state: *mut KeyState, count: usize) -> u64;
@@ -107,6 +135,8 @@ impl KeyFinder {
             KeyFinder::Hash(shape) => hash(shape),
             KeyFinder::Slots(shape) => slots(shape, false),
             KeyFinder::PassedSlots(shape) => slots(shape, true),
+            KeyFinder::Keys => keys(false),
+            KeyFinder::PassedKeys => keys(true),
             KeyFinder::Filter => filter(),
         }
     }
@@ -434,27 +464,157 @@ fn filter() -> Function {
     f.finish()
 }
 
-/// The pointers and numbers for looking up keys in a hash table.
+/// What all hash tables have in common: a key looks at one bucket after the other, until it was found or there's an empty slot.
+struct Rounds {
+    state: Var<P>,
+    count: Var<X>,
+    hashes: Var<P>,
+    buckets: Var<P>,
+    /// How many 64-bit numbers a bucket has, and the bits that the first one of a bucket can have in its place.
+    size: usize,
+    mask: Var<X>,
+    matches: Var<P>,
+    found: Var<P>,
+}
+
+impl Rounds {
+    fn new(f: &mut Builder, state: Var<P>, count: Var<X>, size: usize) -> Rounds {
+        let [hashes, buckets, matches, found] = [offset_of!(KeyState, hashes), offset_of!(KeyState, slots), offset_of!(KeyState, matches), offset_of!(KeyState, found)]
+            .map(|field| pointer(f, state, field));
+        let mask = f.ldr_x(state, offset_of!(KeyState, mask));
+        let mask = f.sub_x_imm(mask, size - 1);
+        Rounds { state, count, hashes, buckets, size, mask: f.variable(mask), matches, found }
+    }
+
+    /// The bucket that comes some places after the first one for a key.
+    fn bucket(&self, f: &mut Builder, key: impl backend::Argument<backend::Index>, after: Option<Var<X>>) -> Val<P> {
+        let hash = f.ldr_x_at(self.hashes, key);
+        let first = after.map_or(hash, |after| f.add_x(hash, after));
+        let first = f.and_x(first, self.mask);
+        f.add_p_scaled(self.buckets, first, 3)
+    }
+
+    /// Finds the number of each key plus 1, or 0 if it's not in the table. `look` looks for a key in a bucket, and also returns the
+    /// last slot of that, which is 0 if it's empty. `filtered` is only for those that passed the filter.
+    fn run(&self, f: &mut Builder, filtered: bool, look: impl Fn(&mut Builder, Var<X>, Val<P>) -> [Val<X>; 2]) {
+        let Rounds { count, matches, found, .. } = *self;
+        // The list of keys that have to go on uses the memory for those that are found.
+        let (len, after, done) = (zero(f), zero(f), f.label());
+        let look = |f: &mut Builder, key: Var<X>, after: Option<Var<X>>| {
+            let bucket = self.bucket(f, key, after);
+            let [number, last] = look(f, key, bucket);
+            f.str_w_at(number, matches, key);
+            let none = f.constant::<X>(0);
+            let last = f.select_x(number, Cond::Eq, none, last, none);
+            let goes_on = f.compare_x_imm(last, Cond::Ne, 0);
+            append(f, found, len, key, goes_on);
+        };
+        if filtered {
+            let passed = f.ldr_x(self.state, offset_of!(KeyState, passed));
+            f.set(len, passed);
+            // Nothing is found so far.
+            let (row, left) = (f.get(matches), f.get(count));
+            let (row, left, none) = (f.variable(row), f.variable(left), f.constant::<S4>([0; 4]));
+            let start = f.place_here();
+            f.stp_q(none, none, row, 0);
+            advance(f, row, 8 * 4);
+            let fewer = f.sub_x_imm(left, 8);
+            f.set(left, fewer);
+            f.branch_x_imm(left, Cond::Gt, 0, start);
+            f.branch_zero(len, done);
+            count_up(f, len, |f, i| {
+                let key = f.ldr_w_at(found, i);
+                let bucket = self.bucket(f, key, None);
+                f.prefetch(bucket, 0);
+            });
+        } else {
+            // All keys look at their first bucket.
+            count_up(f, count, |f, key| look(f, key, None));
+            let next = f.constant::<X>(self.size as u64);
+            f.set(after, next);
+        }
+        let round = f.place_here();
+        f.branch_zero(len, done);
+        let before = f.get(len);
+        let (before, none) = (f.variable(before), f.mov_x_imm(0));
+        f.set(len, none);
+        count_up(f, before, |f, i| {
+            let key = f.ldr_w_at(found, i);
+            let key = f.variable(key);
+            look(f, key, Some(after));
+        });
+        let next = f.add_x_imm(after, self.size);
+        f.set(after, next);
+        f.jump(round);
+        f.place(done);
+    }
+
+    /// Makes the list of keys that were found, and returns how many there are. `is_certain` also changes their numbers to what they
+    /// are in the end.
+    fn compact(&self, f: &mut Builder, is_certain: bool) -> Val<X> {
+        let Rounds { count, matches, found, .. } = *self;
+        let end = f.add_p_scaled(matches, count, 2);
+        let none = f.constant::<S4>([0; 4]);
+        f.str_q(none, end, 0);
+        let (row, left) = (f.get(matches), f.get(count));
+        let (row, left) = (f.variable(row), f.variable(left));
+        let list = Appender::new(f, found);
+        let start = f.place_here();
+        let numbers = f.ldr_q(row, 0).cast::<S4>();
+        let exist = f.cmtst_4s(numbers, numbers);
+        if is_certain {
+            let one = f.constant::<S4>([1; 4]);
+            let numbers = f.sub_4s(numbers, one);
+            f.str_q(numbers, row, 0);
+        }
+        list.append(f, exist);
+        advance(f, row, 4 * 4);
+        let fewer = f.sub_x_imm(left, 4);
+        f.set(left, fewer);
+        f.branch_x_imm(left, Cond::Gt, 0, start);
+        list.len(f)
+    }
+}
+
+fn keys(filtered: bool) -> Function {
+    let mut f = Builder::new();
+    let (state, count) = (f.parameter::<P>(), f.parameter::<X>());
+    let rounds = Rounds::new(&mut f, state, count, BUCKET_WORDS);
+    let (keys, none) = (pointer(&mut f, state, offset_of!(KeyState, keys)), number(&mut f, state, offset_of!(KeyState, none)));
+    rounds.run(&mut f, filtered, |f, key, bucket| {
+        let key = f.ldr_x_at(keys, key);
+        let key = f.eor_x(key, none);
+        let key = f.dup_2d(key);
+        let ((a, b), (c, d)) = (f.ldp_q(bucket, 0), f.ldp_q(bucket, 32));
+        let [first, second, last] = [a, b, c].map(|keys| f.cmeq_2d(keys.cast::<D2>(), key));
+        // A key is there at most once, so all other numbers are 0 after this.
+        let first = f.uzp1_4s(first.cast(), second.cast());
+        let first = f.and::<S4>(first, d.cast::<S4>());
+        let last = f.dup_lane_2d(last, 0);
+        let last = f.and::<D2>(last, c.cast::<D2>());
+        let nothing = f.constant::<D2>([0; 2]);
+        let last = f.uzp2_2d(last, nothing);
+        let number = f.orr::<S4>(first, last.cast::<S4>());
+        let number = f.umaxv_4s(number);
+        [f.fmov_x_d(number), f.ldr_x(bucket, offset_of!(KeyBucket, keys) + (KEYS_IN_BUCKET - 1) * 8)]
+    });
+    let len = rounds.compact(&mut f, true);
+    f.ret(len);
+    f.finish()
+}
+
+/// The pointers and numbers for looking up keys in a hash table with parts of the hashes.
 struct Slots<'a> {
     shape: &'a KeyShape,
     hashes: Var<P>,
-    slots: Var<P>,
-    mask: Var<X>,
-    /// The first slot of each bucket has a number with these bits.
-    buckets: Var<X>,
     keys: Var<P>,
     /// As if there was a key before the first one, because slots have the number of the key plus 1.
     stored: Var<P>,
 }
 
 impl Slots<'_> {
-    /// Looks at all slots of a bucket. Returns the number of the key plus 1, or 0 if it's not there, and whether that's only
-    /// certain after looking at the next bucket. `after` is how many slots come before the bucket, starting with the first one.
-    fn look(&self, f: &mut Builder, key: Var<X>, after: Option<Var<X>>) -> (Val<X>, Val<X>) {
-        let hash = f.ldr_x_at(self.hashes, key);
-        let first = after.map_or(hash, |after| f.add_x(hash, after));
-        let first = f.and_x(first, self.buckets);
-        let bucket = f.add_p_scaled(self.slots, first, 3);
+    /// Finds the number of a key plus 1, going by its hash.
+    fn look(&self, f: &mut Builder, key: Var<X>, bucket: Val<P>) -> [Val<X>; 2] {
         let (a, b) = f.ldp_q(bucket, 0);
         let (numbers, hashes) = (f.uzp1_4s(a.cast(), b.cast()), f.uzp2_4s(a.cast(), b.cast()));
         // It's faster to load the hash again than to move it.
@@ -464,11 +624,7 @@ impl Slots<'_> {
         let numbers = f.and(numbers, same);
         // Now and then, two of them have the same part of the hash. One of these is as good as the other for now.
         let number = f.umaxv_4s(numbers);
-        let number = f.fmov_x_d(number);
-        let last = f.ldr_w(bucket, (BUCKET - 1) * 8);
-        let none = f.constant::<X>(0);
-        let last = f.select_x(number, Cond::Eq, none, last, none);
-        (number, f.compare_x_imm(last, Cond::Ne, 0))
+        [f.fmov_x_d(number), f.ldr_w(bucket, (BUCKET - 1) * 8)]
     }
 
     /// Gets the strings of keys in the table into the cache. Comparing strings takes so many instructions that the CPU wouldn't start
@@ -530,91 +686,19 @@ const REMOVED: u64 = u32::MAX as u64;
 fn slots(shape: &KeyShape, filtered: bool) -> Function {
     let mut f = Builder::new();
     let (state, count) = (f.parameter::<P>(), f.parameter::<X>());
-    let [keys, hashes, slots, matches, found, stored] = [
-        offset_of!(KeyState, keys),
-        offset_of!(KeyState, hashes),
-        offset_of!(KeyState, slots),
-        offset_of!(KeyState, matches),
-        offset_of!(KeyState, found),
-        offset_of!(KeyState, stored),
-    ]
-    .map(|field| pointer(&mut f, state, field));
+    let rounds = Rounds::new(&mut f, state, count, BUCKET);
+    let Rounds { hashes, buckets: slots, matches, found, .. } = rounds;
+    let [keys, stored] = [offset_of!(KeyState, keys), offset_of!(KeyState, stored)].map(|field| pointer(&mut f, state, field));
     let mask = number(&mut f, state, offset_of!(KeyState, mask));
-    let buckets = f.sub_x_imm(mask, BUCKET - 1);
-    let buckets = f.variable(buckets);
     let size = f.constant::<X>(shape.width as u64 * 8);
     let stored = f.sub_p(stored, size);
-    let table = Slots { shape, hashes, slots, mask, buckets, keys, stored: f.variable(stored) };
-
-    // The list of keys that have to go on uses the memory for those that are found.
-    let (len, after, compact) = (zero(&mut f), zero(&mut f), f.label());
-    if filtered {
-        let passed = f.ldr_x(state, offset_of!(KeyState, passed));
-        f.set(len, passed);
-        // Nothing is found so far.
-        let (row, left) = (f.get(matches), f.get(count));
-        let (row, left, none) = (f.variable(row), f.variable(left), f.constant::<S4>([0; 4]));
-        let start = f.place_here();
-        f.stp_q(none, none, row, 0);
-        advance(&mut f, row, 8 * 4);
-        let fewer = f.sub_x_imm(left, 8);
-        f.set(left, fewer);
-        f.branch_x_imm(left, Cond::Gt, 0, start);
-        f.branch_zero(len, compact);
-        count_up(&mut f, len, |f, i| {
-            let key = f.ldr_w_at(found, i);
-            let hash = f.ldr_x_at(hashes, key);
-            let bucket = f.and_x(hash, buckets);
-            let bucket = f.add_p_scaled(slots, bucket, 3);
-            f.prefetch(bucket, 0);
-        });
-    } else {
-        // All keys look at their first bucket.
-        count_up(&mut f, count, |f, key| {
-            let (number, goes_on) = table.look(f, key, None);
-            f.str_w_at(number, matches, key);
-            append(f, found, len, key, goes_on);
-        });
-        let next = f.constant::<X>(BUCKET as u64);
-        f.set(after, next);
-    }
-    let round = f.place_here();
-    f.branch_zero(len, compact);
-    let before = f.get(len);
-    let before = f.variable(before);
-    let none = f.mov_x_imm(0);
-    f.set(len, none);
-    count_up(&mut f, before, |f, i| {
-        let key = f.ldr_w_at(found, i);
-        let key = f.variable(key);
-        let (number, goes_on) = table.look(f, key, Some(after));
-        f.str_w_at(number, matches, key);
-        append(f, found, len, key, goes_on);
-    });
-    let next = f.add_x_imm(after, BUCKET);
-    f.set(after, next);
-    f.jump(round);
+    let table = Slots { shape, hashes, keys, stored: f.variable(stored) };
+    rounds.run(&mut f, filtered, |f, key, bucket| table.look(f, key, bucket));
 
     // Then only those with the same part of the hash are left.
-    f.place(compact);
-    let end = f.add_p_scaled(matches, count, 2);
-    let none = f.constant::<S4>([0; 4]);
-    f.str_q(none, end, 0);
-    let (row, left) = (f.get(matches), f.get(count));
-    let (row, left) = (f.variable(row), f.variable(left));
-    let list = Appender::new(&mut f, found);
-    let start = f.place_here();
-    let numbers = f.ldr_q(row, 0).cast::<S4>();
-    let exist = f.cmtst_4s(numbers, numbers);
-    list.append(&mut f, exist);
-    advance(&mut f, row, 4 * 4);
-    let fewer = f.sub_x_imm(left, 4);
-    f.set(left, fewer);
-    f.branch_x_imm(left, Cond::Gt, 0, start);
-    let len = list.len(&mut f);
+    let len = rounds.compact(&mut f, false);
     let (len, done) = (f.variable(len), f.label());
     f.branch_zero(len, done);
-
     if !shape.texts.is_empty() {
         table.prefetch_texts(&mut f, matches, found, len);
     }
@@ -655,11 +739,11 @@ fn slots(shape: &KeyShape, filtered: bool) -> Function {
     f.place(search);
     let hash = f.ldr_x_at(table.hashes, key);
     let hash = f.variable(hash);
-    let first = f.and_x(hash, table.buckets);
+    let first = f.and_x(hash, rounds.mask);
     let at = f.variable(first);
     let (step, gone) = (f.label(), f.label());
     let look = f.place_here();
-    let slot = f.ldr_x_at(table.slots, at);
+    let slot = f.ldr_x_at(slots, at);
     f.branch_zero(slot, gone);
     let low = f.ubfx_x(slot, BitRange { start: 0, len: 32 });
     f.set(other, low);
@@ -670,7 +754,7 @@ fn slots(shape: &KeyShape, filtered: bool) -> Function {
     f.jump(right);
     f.place(step);
     let next = f.add_x_imm(at, 1);
-    let next = f.and_x(next, table.mask);
+    let next = f.and_x(next, mask);
     f.set(at, next);
     f.jump(look);
     f.place(gone);

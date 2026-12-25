@@ -2,7 +2,7 @@
 //! what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{BUCKET, CopyFn, CopyState, KeyFindFn, KeyFinder, KeyShape, KeyState, SHORT_TEXT, TEXT_SLACK, Text, constants, copy_matches, filter_bits, hash_key};
+use compiler::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, SHORT_TEXT, TEXT_SLACK, Text, constants, copy_matches, filter_bits, hash_key};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -44,6 +44,7 @@ const STATE: KeyState = KeyState {
     words: null(),
     slots: null(),
     mask: 0,
+    none: 0,
     stored: null(),
     passed: 0,
 };
@@ -182,6 +183,50 @@ fn hash_tables() {
         let mut found = vec![None; count];
         passed[..len].iter().for_each(|number| found[*number as usize] = Some(matches[*number as usize]));
         assert_eq!(found, expected, "{shape:?} with {} of {different} after a filter", stored.len());
+    }
+}
+
+#[test]
+fn hash_tables_with_numbers() {
+    let mut random = Random(6);
+    for _ in 0..800 {
+        let shape = KeyShape { width: 1, texts: vec![], hash_mask: random.pick(&[u64::MAX, u64::MAX, 0x10, 0]) };
+        let spread = random.pick(&[1, -1, i64::MAX / 100, 1 << 32]);
+        let key = |random: &mut Random| random.below(150) as i64 * spread;
+        let stored: HashSet<i64> = (0..random.below(100)).map(|_| key(&mut random)).collect();
+        let stored: Vec<i64> = stored.into_iter().collect();
+        let none = (0..).map(|i| i * spread.wrapping_mul(3)).find(|key| !stored.contains(key)).unwrap();
+        let mut buckets = vec![KeyBucket::default(); (stored.len() / 3 + 1).next_power_of_two()];
+        let hashes = if stored.is_empty() { vec![] } else { hashes(&shape, &stored, &[], &mut random) };
+        let mask = buckets.len() * 8 - 1;
+        for (i, (key, hash)) in stored.iter().zip(hashes).enumerate() {
+            let mut at = (hash as usize & mask) / 8;
+            while buckets[at].keys[KEYS_IN_BUCKET - 1] != 0 {
+                at = (at + 1) % buckets.len();
+            }
+            let place = buckets[at].keys.iter().position(|key| *key == 0).unwrap();
+            buckets[at].keys[place] = (key ^ none) as u64;
+            let number = if place == KEYS_IN_BUCKET - 1 { &mut buckets[at].last } else { &mut buckets[at].first[place] };
+            *number = i as u32 + 1;
+        }
+        let count = 1 + random.below(60);
+        let keys: Vec<i64> = (0..count).map(|_| if random.below(10) == 0 { none } else { key(&mut random) }).collect();
+        let expected: Vec<Option<u32>> = keys.iter().map(|key| stored.iter().position(|other| other == key).map(|number| number as u32)).collect();
+        let mut state = KeyState { keys: keys.as_ptr(), slots: buckets.as_ptr().cast(), mask: mask as u64, none, ..STATE };
+        let memory = [range(&keys), range(&buckets)];
+        let finders = [KeyFinder::Hash(shape.clone()), KeyFinder::Keys];
+        assert_eq!(found(&mut state, &finders, count, &memory, &mut random), expected, "{} keys with {spread} between them", stored.len());
+
+        // Only some of them passed a filter.
+        let (mut matches, mut passed, mut hashes) = (vec![7u32; count + 8], vec![0u32; count + 8], self::hashes(&shape, &keys, &[], &mut random));
+        (state.matches, state.found, state.hashes) = (matches.as_mut_ptr(), passed.as_mut_ptr(), hashes.as_mut_ptr());
+        let which: Vec<u32> = (0..count as u32).filter(|_| random.below(2) == 0).collect();
+        passed[..which.len()].copy_from_slice(&which);
+        state.passed = which.len() as u64;
+        let memory = [&memory[..], &[range(&matches), range(&passed), range(&hashes)]].concat();
+        let len = run(&KeyFinder::PassedKeys, &mut state, count, &memory, &mut random);
+        let found: Vec<(u32, u32)> = passed[..len].iter().map(|number| (*number, matches[*number as usize])).collect();
+        assert_eq!(found, which.iter().filter_map(|number| Some((*number, expected[*number as usize]?))).collect::<Vec<_>>());
     }
 }
 

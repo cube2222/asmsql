@@ -10,7 +10,6 @@
 use crate::limit::{QueryMemory, Reservation};
 use compiler::filter_bits;
 use std::{
-    ops::Range,
     sync::{
         OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}},
@@ -29,7 +28,7 @@ pub enum KeyFilters {
 
 /// How many keys there have to be. With fewer, the whole table is in the cache.
 const ENOUGH_KEYS: usize = 1 << 16;
-/// How many keys a thread adds to the filter at once.
+/// About how many keys a thread adds to the filter at once.
 const PART: usize = 1 << 14;
 /// How many keys share a word, at most.
 const KEYS_PER_WORD: usize = 8;
@@ -69,8 +68,8 @@ impl<'a> KeyFilter<'a> {
     }
 
     /// The words of the filter, if it's there and should be used for the next batch. Before that, this may add a part of the keys to
-    /// it. `hash` returns the hashes of some keys.
-    pub fn get(&self, choice: &Choice, hash: impl Fn(Range<usize>, &[AtomicU64], &mut dyn FnMut(&[u64]))) -> Option<&[AtomicU64]> {
+    /// it. For that, `hash` gets the number of the part, how many there are, and the words, and passes on the hashes of these keys.
+    pub fn get(&self, choice: &Choice, hash: impl Fn(usize, usize, &[AtomicU64], &mut dyn FnMut(&[u64]))) -> Option<&[AtomicU64]> {
         self.reservation.as_ref()?;
         if self.when == KeyFilters::Adaptive && self.words.get().is_none() {
             let looked_up = self.looked_up.load(Relaxed);
@@ -80,9 +79,9 @@ impl<'a> KeyFilter<'a> {
         }
         let words = self.words.get_or_init(|| (0..words_for(self.keys)).map(|_| AtomicU64::new(0)).collect());
         while !self.is_ready() {
-            let first = self.next.fetch_add(1, Relaxed) * PART;
-            if first < self.keys {
-                hash(first..(first + PART).min(self.keys), words, &mut |hashes| {
+            let part = self.next.fetch_add(1, Relaxed);
+            if part < self.parts() {
+                hash(part, self.parts(), words, &mut |hashes| {
                     for hash in hashes {
                         words[*hash as usize & (words.len() - 1)].fetch_or(filter_bits(*hash), Relaxed);
                     }
@@ -97,7 +96,11 @@ impl<'a> KeyFilter<'a> {
     }
 
     fn is_ready(&self) -> bool {
-        self.finished.load(Acquire) == self.keys.div_ceil(PART)
+        self.finished.load(Acquire) == self.parts()
+    }
+
+    fn parts(&self) -> usize {
+        self.keys.div_ceil(PART)
     }
 
     /// Tells how long a batch took, and how many of its keys were found.

@@ -1,26 +1,43 @@
 # Current status
 
-Last updated: 2026-12-24. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
+Last updated: 2026-12-25. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
 
-## Right now
+## Right now: the action plan
 
-As of 2026-12-25, 01:30. This is for whoever continues this session. Remove what's done.
+**Kuba is away from 02:15 to about 10:15 on 2026-12-25** (UTC, the clock of the remote machine), and wants the work to go on without him. This is for whoever continues this session, also after a compaction. Keep the states up to date, and remove what's done once it's in the notes.
 
-**Running,** each in its own workspace in `local/workspaces/`:
+**What to do, in this order** (Kuba, 2026-12-25):
 
-| Workspace | What the agent does |
-|---|---|
-| `joins` | [Tables and lookups](research/20261224-joins-plan.md#who-builds-what): bitmaps that count, generated kernels, Bloom filters, building in parallel. It also built the base |
-| `order` | The choice of the join order: samples, the rule, filters between tables, skipping row groups |
+| | What | State |
+|---|---|---|
+| 1 | **Merge the running agents:** `joins` ([tables and lookups](research/20261224-joins-plan.md#who-builds-what)) and `order` (the choice of the join order) | Both are testing and measuring |
+| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Starts after 1, with an agent of its own |
+| 3 | **All other subqueries:** the column "Subqueries" there | Starts at the same time as 2, with another agent |
+| 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
+| 5 | **The [JSON type](#10-json-type)** | Needs a detailed plan |
+| 6 | **`UNION`** | Needs a detailed plan |
+| 7 | **`WITH`,** as far as it's still missing. Simple ones work, and those with groups or used several times come with 3 | |
+| 8 | **[zstd](#6-zstd)** in Parquet files | Needs a detailed plan |
+| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. All of them were still missing on 2026-12-25 | Needs a detailed plan |
 
-**Pending,** in this order:
+**How to work without Kuba:**
 
-1. **The agent for the other kinds of joins:** outer, semi and anti joins, and conditions next to the keys. It starts once `joins` and `order` are merged, because all three change the same files. It should also get what's [missing in the base](research/20261224-joins-plan.md#the-base): keys whose calculation can fail, and joins in brackets.
-2. **The other subqueries:** those with groups in `FROM`, and those in expressions, also if they refer to the query around them. TPC-H's other 11 queries need them (2, 4, 11, 13, 15 to 18, and 20 to 22). There's a [detailed plan](research/20261225-subqueries-plan.md) which Kuba agreed to on 2026-12-25. Two agents work on it [at the same time](research/20261225-subqueries-plan.md#who-builds-what), once `joins` and `order` are merged. The first of them is the one from step 1, which has more to build than what the plan for joins says.
-3. **Careful benchmarks on a quiet machine,** once no agent is running: joins, distinct counts, all of ClickBench, and JSON with the check. All numbers for these are rough so far.
-4. **On the laptop,** which only Kuba can start: the M4 and the Graviton5 with 8 cores.
+- **Don't wait for an agreement.** For 5 to 9, Kuba asked for the features, so write a detailed plan into the notes as usual, say in it that Kuba hasn't seen the details, and build it. Where there's a choice, check DuckDB and DataFusion, and pick what's reasonable.
+- **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
+- **Up to three agents at a time,** if they don't change the same files. 8 and 9 are independent of joins, so they can use a free place early. 4 needs a quiet machine.
+- **Questions that Kuba was asked at 02:15,** with what to do if there's no answer. Update this if there is one:
+  - May `main` be pushed after each merge that passes all tests? *Otherwise: no pushing.*
+  - zstd with a library, or our own decompressor? *Otherwise: first the usual C library, so that such files can be read. Then an agent tries our own one, which only goes in if whole queries get faster, as for Snappy.*
+  - Does `WITH` include `RECURSIVE`, and `UNION` also `INTERSECT` and `EXCEPT`? *Otherwise: `INTERSECT` and `EXCEPT` yes, as they are similar. `RECURSIVE` only at the very end.*
+  - Is a nested JSON object always a `JSON` value, or should fields get types of their own, as `STRUCT` in DuckDB? *Otherwise: always `JSON`, with `->`, `->>`, `a.b`, casts, and the most common functions.*
+- **What still needs Kuba,** also during this time: pushing, deleting workspace folders, changing `features.md`, and anything on the laptop or in AWS.
+- **If an agent goes quiet** for more than an hour, ask it how it's going. A reminder every hour (`CronList` shows it) makes sure that nothing gets stuck.
 
-**Good to know:**
+### For Kuba afterwards
+
+Nothing yet.
+
+### Good to know
 
 - **GitHub** has everything up to "Describe simple subqueries" (`39b8564c`). Pushing needs a yes from Kuba each time.
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.

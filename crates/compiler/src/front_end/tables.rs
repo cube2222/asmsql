@@ -11,18 +11,36 @@
 //! So nothing after the front end knows about them. What isn't used is never calculated, and can't fail.
 
 use super::{Clauses, Columns, Output, expression::{Scope, predicate}, types, unsupported};
-use crate::{Comparison, Error, Expr, Plan, Result, Schema};
+use crate::{Comparison, Error, Expr, JoinInput, JoinKind, JoinTree, Plan, Result, Schema, Type};
 use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, TableFactor};
-use std::{collections::BTreeSet, vec::IntoIter};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    vec::IntoIter,
+};
 
 /// What `FROM` says, before anything is known about the tables.
 pub struct FromClause<'a> {
-    sources: Vec<Source<'a>>,
-    /// The conditions of joins, each with the number of the source on its right side.
-    conditions: Vec<(usize, &'a JoinConstraint)>,
+    /// What's separated by commas.
+    parts: Vec<Joined<'a>>,
 }
 
-/// A table or a subquery.
+/// A table with others that are joined with it, one after the other.
+struct Joined<'a> {
+    first: Source<'a>,
+    joins: Vec<Join<'a>>,
+}
+
+struct Join<'a> {
+    /// `None` for inner ones.
+    kind: Option<JoinKind>,
+    /// Whether that's about the table on the right, as in `RIGHT JOIN`.
+    is_swapped: bool,
+    table: Source<'a>,
+    condition: &'a JoinConstraint,
+}
+
+/// A table, a subquery, or other joins in brackets.
 struct Source<'a> {
     of: SourceKind<'a>,
     name: TableName,
@@ -33,65 +51,152 @@ struct Source<'a> {
 enum SourceKind<'a> {
     Table(&'a str),
     Subquery(Clauses<'a>),
+    Joined(Box<Joined<'a>>),
 }
 
 impl<'a> FromClause<'a> {
     /// `named` are the subqueries that can be used by their names.
     pub fn new(from: &'a [ast::TableWithJoins], named: &[&'a ast::Cte]) -> Result<Self> {
-        let (mut sources, mut conditions) = (vec![], vec![]);
-        for ast::TableWithJoins { relation, joins } in from {
-            sources.push(Source::new(relation, named)?);
-            for join in joins {
-                sources.push(Source::new(&join.relation, named)?);
-                match &join.join_operator {
-                    JoinOperator::Join(on) | JoinOperator::Inner(on) | JoinOperator::CrossJoin(on) if !join.global => match on {
-                        JoinConstraint::On(_) | JoinConstraint::Using(_) => conditions.push((sources.len() - 1, on)),
-                        JoinConstraint::None => {}
-                        JoinConstraint::Natural | JoinConstraint::UsingAlias(..) => return unsupported(join),
-                    },
-                    _ => return unsupported(join),
-                }
-            }
-        }
-        if sources.is_empty() {
+        if from.is_empty() {
             return unsupported("a query without a table");
         }
-        Ok(FromClause { sources, conditions })
+        Ok(FromClause { parts: from.iter().map(|part| Joined::new(part, named)).collect::<Result<_>>()? })
     }
 
     /// The names of all tables, also of those in subqueries.
     pub fn tables(&self) -> Vec<&'a str> {
-        let tables = |source: &Source<'a>| match &source.of {
-            SourceKind::Table(name) => vec![*name],
-            SourceKind::Subquery(query) => query.from.tables(),
-        };
-        self.sources.iter().flat_map(tables).collect()
+        self.parts.iter().flat_map(|part| part.tables()).collect()
     }
 
-    /// Adds the tables and the conditions of joins to the input.
-    pub fn resolve(&self, input: &mut QueryInput) -> Result<Tables> {
-        let mut tables = self.sources.iter().map(|source| source.resolve(input)).collect::<Result<Vec<Table>>>()?;
-        for (number, condition) in &self.conditions {
-            let number = *number;
-            match condition {
-                JoinConstraint::On(condition) => input.filter(predicate(condition, &mut TableScope { tables: &tables[..=number] })?),
-                JoinConstraint::Using(columns) => {
-                    for column in columns {
-                        let [ObjectNamePart::Identifier(name)] = &column.0[..] else { return unsupported(column) };
-                        let [left, right] = [0..number, number..number + 1].map(|range| TableScope { tables: &tables[range] }.named(name));
-                        let column = tables[number].column(name);
-                        // The same name can come twice.
-                        if column.is_some_and(|column| tables[number].merged.contains(&column)) {
-                            continue;
-                        }
-                        input.filter(types::compare(Comparison::Eq, left?, right?)?);
-                        tables[number].merged.extend(column);
+    /// Adds the tables to the inputs.
+    pub fn resolve(&self, inputs: &mut Inputs) -> Result<Tables> {
+        let mut all: Option<Tables> = None;
+        for part in &self.parts {
+            all = Some(part.resolve(all, inputs)?);
+        }
+        Ok(all.expect("there's at least one"))
+    }
+}
+
+impl<'a> Joined<'a> {
+    fn new(ast::TableWithJoins { relation, joins }: &'a ast::TableWithJoins, named: &[&'a ast::Cte]) -> Result<Self> {
+        let joins = joins.iter().map(|join| Join::new(join, named)).collect::<Result<_>>()?;
+        Ok(Joined { first: Source::new(relation, named)?, joins })
+    }
+
+    fn tables(&self) -> Vec<&'a str> {
+        [&self.first].into_iter().chain(self.joins.iter().map(|join| &join.table)).flat_map(|source| source.tables()).collect()
+    }
+
+    /// `before` are those before it in `FROM`, which are combined with these.
+    fn resolve(&self, mut before: Option<Tables>, inputs: &mut Inputs) -> Result<Tables> {
+        let mut all = self.first.resolve(inputs)?;
+        for join in &self.joins {
+            let right = join.table.resolve(inputs)?;
+            all = join.resolve(&mut before, all, right, inputs)?;
+        }
+        Ok(match before {
+            Some(before) => before.with(all),
+            None => all,
+        })
+    }
+}
+
+impl<'a> Join<'a> {
+    fn new(join: &'a ast::Join, named: &[&'a ast::Cte]) -> Result<Self> {
+        let (kind, is_swapped, condition) = match &join.join_operator {
+            JoinOperator::Join(on) | JoinOperator::Inner(on) | JoinOperator::CrossJoin(on) => (None, false, on),
+            JoinOperator::Left(on) | JoinOperator::LeftOuter(on) => (Some(JoinKind::Left), false, on),
+            JoinOperator::Right(on) | JoinOperator::RightOuter(on) => (Some(JoinKind::Left), true, on),
+            JoinOperator::FullOuter(on) => (Some(JoinKind::Full), false, on),
+            JoinOperator::Semi(on) | JoinOperator::LeftSemi(on) => (Some(JoinKind::Semi), false, on),
+            JoinOperator::RightSemi(on) => (Some(JoinKind::Semi), true, on),
+            JoinOperator::Anti(on) | JoinOperator::LeftAnti(on) => (Some(JoinKind::Anti), false, on),
+            JoinOperator::RightAnti(on) => (Some(JoinKind::Anti), true, on),
+            _ => return unsupported(join),
+        };
+        let is_known = match condition {
+            JoinConstraint::On(_) | JoinConstraint::Using(_) | JoinConstraint::Natural => true,
+            JoinConstraint::None => kind.is_none(),
+            JoinConstraint::UsingAlias(..) => false,
+        };
+        if join.global || !is_known {
+            return unsupported(join);
+        }
+        Ok(Join { kind, is_swapped, table: Source::new(&join.relation, named)?, condition })
+    }
+
+    fn resolve(&self, before: &mut Option<Tables>, mut left: Tables, mut right: Tables, inputs: &mut Inputs) -> Result<Tables> {
+        // The pairs of columns that `USING` merges.
+        let mut merged: Vec<[(usize, usize); 2]> = vec![];
+        let mut on = None;
+        match self.condition {
+            JoinConstraint::On(condition) => {
+                let resolve = |left: &Tables, right: &Tables| predicate(condition, &mut left.clone().with(right.clone()).scope());
+                on = Some(match resolve(&left, &right) {
+                    // It's also possible to use the tables before that, as in DuckDB. This makes no difference for the rows, unless
+                    // all of the right side stay.
+                    Err(Error::UnknownColumn(_)) if before.is_some() && !self.is_swapped && self.kind != Some(JoinKind::Full) => {
+                        left = before.take().expect("it was there just now").with(left);
+                        resolve(&left, &right)?
+                    }
+                    condition => condition?,
+                });
+            }
+            JoinConstraint::Using(columns) => {
+                for column in columns {
+                    let [ObjectNamePart::Identifier(name)] = &column.0[..] else { return unsupported(column) };
+                    let pair = [left.find(name)?, right.find(name)?];
+                    // The same name can come twice.
+                    if !merged.contains(&pair) {
+                        merged.push(pair);
                     }
                 }
-                _ => unreachable!("the others have no condition"),
+            }
+            JoinConstraint::Natural => {
+                let names: Vec<Ident> = right.scope().all(None)?.supported.into_iter().map(|column| Ident::new(column.name)).collect();
+                for name in names {
+                    let known = left.find(&name);
+                    if !matches!(known, Err(Error::UnknownColumn(_))) {
+                        merged.push([known?, right.find(&name)?]);
+                    }
+                }
+                if merged.is_empty() {
+                    return unsupported("`NATURAL JOIN` of tables without a column that has the same name in both");
+                }
+            }
+            _ => {}
+        }
+        for [of_left, of_right] in &merged {
+            let equality = types::compare(Comparison::Eq, left.shown(*of_left), right.shown(*of_right))?;
+            on = Some(on.map_or(equality.clone(), |on| types::and(on, equality)));
+        }
+        let is_full = self.kind == Some(JoinKind::Full);
+        let has_both = !matches!(self.kind, Some(JoinKind::Semi | JoinKind::Anti));
+        if is_full || self.kind == Some(JoinKind::Left) {
+            for side in [&mut left, &mut right].into_iter().skip(!(is_full || self.is_swapped) as usize).take(1 + is_full as usize) {
+                side.can_be_missing(inputs);
             }
         }
-        Ok(Tables(tables))
+        for [of_left, of_right] in merged {
+            let (own, other) = (left.shown(of_left), right.shown(of_right));
+            if is_full {
+                left.tables[of_left.0].shown.insert(of_left.1, types::first_present(types::alternatives(vec![Some(own), Some(other)])?));
+            } else if self.is_swapped {
+                left.tables[of_left.0].shown.insert(of_left.1, other);
+            }
+            if has_both {
+                right.tables[of_right.0].merged.insert(of_right.1);
+            }
+        }
+        let Some(kind) = self.kind.clone() else { return Ok(left.with(right).filtered(on)) };
+        let tree = |left: &Tables, right: &Tables| JoinTree::Other { kind, left: Box::new(left.tree.clone()), right: Box::new(right.tree.clone()), on };
+        let tree = if self.is_swapped { tree(&right, &left) } else { tree(&left, &right) };
+        Ok(match (has_both, self.is_swapped) {
+            (true, _) => Tables { tree, ..left.with(right) },
+            (false, false) => Tables { tree, ..left },
+            (false, true) => Tables { tree, ..right },
+        })
     }
 }
 
@@ -100,6 +205,7 @@ impl<'a> Source<'a> {
         let (text, alias) = match table {
             TableFactor::Table { name, alias, .. } => (name.to_string(), alias),
             TableFactor::Derived { lateral: false, subquery, alias, .. } => (format!("({subquery})"), alias),
+            TableFactor::NestedJoin { table_with_joins, alias } => (format!("({table_with_joins})"), alias),
             _ => return unsupported(table),
         };
         // There can be many other parts, which would be in the text.
@@ -109,6 +215,7 @@ impl<'a> Source<'a> {
         let mut columns = alias.as_ref().map_or(Ok(vec![]), column_names)?;
         let (of, name) = match table {
             TableFactor::Derived { subquery, .. } => (SourceKind::Subquery(Clauses::new(subquery, named)?.of_rows()?), TableName::None),
+            TableFactor::NestedJoin { table_with_joins, .. } => (SourceKind::Joined(Box::new(Joined::new(table_with_joins, named)?)), TableName::None),
             TableFactor::Table { name, .. } => {
                 let [ObjectNamePart::Identifier(own)] = &name.0[..] else { return unsupported(name) };
                 match named.iter().rposition(|query| query.alias.name.value.eq_ignore_ascii_case(&own.value)) {
@@ -128,10 +235,26 @@ impl<'a> Source<'a> {
         Ok(Source { of, name, columns })
     }
 
-    fn resolve(&self, input: &mut QueryInput) -> Result<Table> {
-        let mut columns = match &self.of {
-            SourceKind::Table(_) => input.next_table(),
-            SourceKind::Subquery(query) => query.columns_of_rows(input)?,
+    fn tables(&self) -> Vec<&'a str> {
+        match &self.of {
+            SourceKind::Table(name) => vec![*name],
+            SourceKind::Subquery(query) => query.from.tables(),
+            SourceKind::Joined(joined) => joined.tables(),
+        }
+    }
+
+    fn resolve(&self, inputs: &mut Inputs) -> Result<Tables> {
+        let (mut columns, tree) = match &self.of {
+            SourceKind::Table(_) => inputs.next_table(),
+            SourceKind::Subquery(query) => query.columns_of_rows(inputs)?,
+            SourceKind::Joined(joined) => {
+                let tables = joined.resolve(None, inputs)?;
+                if let TableName::None = self.name {
+                    return Ok(tables);
+                }
+                // With a name for all of them, those that they had aren't there anymore.
+                (tables.scope().all(None)?, tables.tree)
+            }
         };
         if let (Some(name), Some(column)) = (self.columns.first(), columns.unsupported.first()) {
             return unsupported(format!("`{name}` and so on as names for columns, because of `{}`, {}", column.name, column.reason));
@@ -140,7 +263,7 @@ impl<'a> Source<'a> {
             return unsupported(format!("{} names for {} columns", self.columns.len(), columns.supported.len()));
         }
         columns.supported.iter_mut().zip(&self.columns).for_each(|(column, name)| column.name = name.clone());
-        Ok(Table { name: self.name.clone(), columns, merged: BTreeSet::new() })
+        Ok(Tables { tables: vec![Table { name: self.name.clone(), columns, merged: BTreeSet::new(), shown: BTreeMap::new() }], tree })
     }
 }
 
@@ -152,42 +275,78 @@ fn column_names(alias: &ast::TableAlias) -> Result<Vec<String>> {
     Ok(alias.columns.iter().map(|column| column.name.value.clone()).collect())
 }
 
-/// What a query gets its rows from: all of its tables, and what the rows have to pass before the query sees them. Both can come from
-/// subqueries.
-pub struct QueryInput {
+/// All tables that a query reads, also those of its subqueries. This gives numbers to their columns.
+pub struct Inputs {
     /// The ones that come next, in the order of the query.
     schemas: IntoIter<Schema>,
-    tables: Vec<Schema>,
-    filter: Option<Expr>,
+    inputs: Vec<JoinInput>,
 }
 
-impl QueryInput {
+impl Inputs {
     pub fn new(schemas: Vec<Schema>) -> Self {
-        QueryInput { schemas: schemas.into_iter(), tables: vec![], filter: None }
+        Inputs { schemas: schemas.into_iter(), inputs: vec![] }
     }
 
-    fn next_table(&mut self) -> Columns {
+    fn next_table(&mut self) -> (Columns, JoinTree) {
         let schema = self.schemas.next().expect("there's one for each table");
-        let first = self.tables.iter().map(|table| table.columns.len()).sum::<usize>();
-        let column = |(number, column): (usize, &crate::Column)| Output { expr: Expr::column(first + number, column.ty), name: column.name.clone() };
-        let columns = Columns { supported: schema.columns.iter().enumerate().map(column).collect(), unsupported: schema.unsupported.clone() };
-        self.tables.push(schema);
-        columns
+        let (input, columns) = self.add(JoinInput::Table(schema.clone()));
+        let column = |(number, column): (usize, &crate::Column)| Output { expr: Expr::column(number, column.ty), name: column.name.clone() };
+        let supported = columns.zip(&schema.columns).map(column).collect();
+        (Columns { supported, unsupported: schema.unsupported }, JoinTree::Table(input))
     }
 
-    /// Adds a condition to those before.
-    pub fn filter(&mut self, condition: Expr) {
-        self.filter = Some(match self.filter.take() {
-            Some(before) => types::and(before, condition),
-            None => condition,
+    /// Returns the number of the input, and those of its columns.
+    pub fn add(&mut self, input: JoinInput) -> (usize, Range<usize>) {
+        let first = self.inputs.iter().map(|input| input.width()).sum::<usize>();
+        let columns = first..first + input.width();
+        self.inputs.push(input);
+        (self.inputs.len() - 1, columns)
+    }
+
+    /// The numbers of all columns that belong to some tables.
+    fn columns_of(&self, tables: &[usize]) -> BTreeSet<usize> {
+        let mut first = 0;
+        let columns = self.inputs.iter().enumerate().map(|(number, input)| {
+            first += input.width();
+            (number, first - input.width()..first)
         });
+        columns.filter(|(number, _)| tables.contains(number)).flat_map(|(_, columns)| columns).collect()
+    }
+
+    /// The condition that a join of these has a row, although an outer join around it may not have found one.
+    fn presence(&mut self, tree: &JoinTree) -> Expr {
+        match tree {
+            JoinTree::Table(input) => Expr::column(self.add(JoinInput::Present(*input)).1.start, Type::Boolean),
+            JoinTree::Inner { parts, .. } => self.presence(&parts[0]),
+            JoinTree::Other { kind: JoinKind::Full, left, right, .. } => self.presence(left).or(self.presence(right)),
+            JoinTree::Other { left, .. } => self.presence(left),
+        }
     }
 
     /// The start of a plan.
-    pub fn into_plan(mut self) -> Plan {
-        let source = if self.tables.len() > 1 { Plan::Join { tables: self.tables } } else { Plan::Scan { schema: self.tables.remove(0) } };
-        source.filtered(self.filter)
+    pub fn into_plan(mut self, tree: JoinTree) -> Plan {
+        match (tree, &mut self.inputs[..]) {
+            (JoinTree::Table(_), [JoinInput::Table(schema)]) => Plan::Scan { schema: schema.clone() },
+            (JoinTree::Inner { on, .. }, [JoinInput::Table(schema)]) => Plan::Scan { schema: schema.clone() }.filtered(on),
+            (tree, _) => Plan::Join { inputs: self.inputs, tree },
+        }
     }
+}
+
+/// Combines rows in any way that the condition allows. The parts can be the same, and then become parts of this one.
+fn inner(parts: impl IntoIterator<Item = JoinTree>, on: Option<Expr>) -> JoinTree {
+    let (mut all, mut conditions) = (vec![], vec![]);
+    for part in parts {
+        match part {
+            JoinTree::Inner { parts, on } => {
+                all.extend(parts);
+                conditions.extend(on);
+            }
+            part => all.push(part),
+        }
+    }
+    conditions.extend(on);
+    JoinTree::Inner { parts: all, on: conditions.into_iter().reduce(types::and) }
 }
 
 /// What the columns of a table can be found by, apart from their own names.
@@ -213,13 +372,22 @@ impl TableName {
     }
 }
 
-pub struct Tables(Vec<Table>);
+/// Some tables, and how their rows are joined.
+#[derive(Clone)]
+pub struct Tables {
+    tables: Vec<Table>,
+    pub tree: JoinTree,
+}
 
+#[derive(Clone)]
 struct Table {
     name: TableName,
     columns: Columns,
     /// The columns that `USING` has merged with the ones of tables before this one.
     merged: BTreeSet<usize>,
+    /// What a name without a table stands for, if it's not only the column of this one, because rows can also come from the table that it
+    /// was merged with.
+    shown: BTreeMap<usize, Expr>,
 }
 
 impl Table {
@@ -235,11 +403,49 @@ impl Table {
         }
         self.column(name).map(|number| Ok(self.columns.supported[number].expr.clone()))
     }
+
+    fn shown(&self, column: usize) -> &Expr {
+        self.shown.get(&column).unwrap_or(&self.columns.supported[column].expr)
+    }
 }
 
 impl Tables {
     pub fn scope(&self) -> TableScope<'_> {
-        TableScope { tables: &self.0 }
+        TableScope { tables: &self.tables }
+    }
+
+    /// Every combination with the rows of others.
+    pub fn with(mut self, others: Tables) -> Tables {
+        self.tables.extend(others.tables);
+        Tables { tables: self.tables, tree: inner([self.tree, others.tree], None) }
+    }
+
+    /// Only the rows for which this is true.
+    pub fn filtered(self, condition: Option<Expr>) -> Tables {
+        if condition.is_none() { self } else { Tables { tree: inner([self.tree], condition), ..self } }
+    }
+
+    /// The number of the table and of its column that this name stands for.
+    fn find(&self, name: &Ident) -> Result<(usize, usize)> {
+        self.scope().named(name)?;
+        let found = self.tables.iter().enumerate().filter_map(|(number, table)| Some((number, table.column(name)?)));
+        let mut found = found.filter(|(number, column)| !self.tables[*number].merged.contains(column));
+        Ok(found.next().expect("it's known"))
+    }
+
+    fn shown(&self, (table, column): (usize, usize)) -> Expr {
+        self.tables[table].shown(column).clone()
+    }
+
+    /// An outer join may not find a match for these. Then all of their columns are null, whatever they're calculated from.
+    fn can_be_missing(&mut self, inputs: &mut Inputs) {
+        let own = inputs.columns_of(&self.tree.tables());
+        let mut presence = None;
+        let exprs = self.tables.iter_mut().flat_map(|table| table.columns.supported.iter_mut().map(|column| &mut column.expr).chain(table.shown.values_mut()));
+        for expr in exprs.filter(|expr| !expr.is_null_without(&|column| own.contains(&column))) {
+            let presence = presence.get_or_insert_with(|| inputs.presence(&self.tree)).clone();
+            *expr = Expr::case(presence, expr.clone(), Expr::null(expr.ty));
+        }
     }
 }
 
@@ -268,10 +474,15 @@ impl Scope for TableScope<'_> {
             None => self.tables,
         };
         let mut all = Columns::default();
-        for Table { columns, merged, .. } in tables {
-            let supported = columns.supported.iter().enumerate().filter(|(number, _)| table.is_some() || !merged.contains(number));
-            all.supported.extend(supported.map(|(_, column)| column.clone()));
-            all.unsupported.extend(columns.unsupported.iter().cloned());
+        for of in tables {
+            for (number, column) in of.columns.supported.iter().enumerate() {
+                if table.is_some() {
+                    all.supported.push(column.clone());
+                } else if !of.merged.contains(&number) {
+                    all.supported.push(Output { expr: of.shown(number).clone(), name: column.name.clone() });
+                }
+            }
+            all.unsupported.extend(of.columns.unsupported.iter().cloned());
         }
         Ok(all)
     }
@@ -280,7 +491,8 @@ impl Scope for TableScope<'_> {
 impl<'a> TableScope<'a> {
     pub fn named(&self, name: &Ident) -> Result<Expr> {
         let is_merged = |table: &Table| table.column(name).is_some_and(|column| table.merged.contains(&column));
-        let mut found = self.tables.iter().filter(|table| !is_merged(table)).filter_map(|table| table.named(name));
+        let shown = |table: &Table| Some(table.named(name)?.map(|expr| table.column(name).map_or(expr, |column| table.shown(column).clone())));
+        let mut found = self.tables.iter().filter(|table| !is_merged(table)).filter_map(shown);
         let column = found.next().unwrap_or_else(|| Err(Error::UnknownColumn(name.value.clone())));
         if found.next().is_some() { Err(Error::AmbiguousName(name.value.clone())) } else { column }
     }

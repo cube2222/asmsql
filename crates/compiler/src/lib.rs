@@ -15,6 +15,7 @@ mod hash;
 mod interpret;
 mod joins;
 mod lines;
+mod nulls;
 mod pipeline;
 mod plan;
 mod snappy;
@@ -39,7 +40,7 @@ pub use pipeline::{
     Pipelines, Scan, Select, Step, Totals, Value, Ways,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};

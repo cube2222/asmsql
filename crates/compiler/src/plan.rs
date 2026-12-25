@@ -166,9 +166,9 @@ pub struct UnsupportedColumn {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Plan {
     Scan { schema: Schema },
-    /// Every combination of rows from several tables. Its columns are those of the first one, then those of the second one, and
-    /// so on. All conditions are in the filter after it.
-    Join { tables: Vec<Schema> },
+    /// Combines the rows of several tables. Its columns are those of the first input, then those of the second one, and so on,
+    /// wherever these are in the tree. Conditions on its rows are part of the tree, and never in a filter after it.
+    Join { inputs: Vec<JoinInput>, tree: JoinTree },
     /// Keeps the rows for which the predicate is true, so neither false nor null.
     Filter { input: Box<Plan>, predicate: Expr },
     /// Makes a row for each distinct combination of the keys, or a single one if there are no keys.
@@ -178,6 +178,68 @@ pub enum Plan {
     /// Skips `offset` rows, and keeps at most `rows` of the others. If the input is sorted, the first ones.
     Limit { input: Box<Plan>, offset: usize, rows: Option<usize> },
     Project { input: Box<Plan>, columns: Vec<Expr> },
+}
+
+/// Something that has columns in a join.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinInput {
+    /// Each of these is in the tree once.
+    Table(Schema),
+    /// A column that's true if there's a row of a table, given the number of its input, and false if an outer join found no match for
+    /// it. For values of a table that wouldn't be null otherwise, such as constants of a subquery. It isn't in the tree.
+    Present(usize),
+    /// The column of a [`JoinKind::Mark`] or [`JoinKind::In`], which has the number of this input.
+    Match,
+}
+
+impl JoinInput {
+    /// How many columns it has.
+    pub fn width(&self) -> usize {
+        if let JoinInput::Table(schema) = self { schema.columns.len() } else { 1 }
+    }
+}
+
+/// How the tables of a query are joined. Conditions are about the columns of all inputs, but can only use those of the tables below.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinTree {
+    /// The number of the input.
+    Table(usize),
+    /// Every combination of rows for which the condition is true, or all of them if there's none. With a single part, it's a filter.
+    Inner { parts: Vec<JoinTree>, on: Option<Expr> },
+    /// The rows of the left side, and what's known from the right one. Two rows match if the condition is true, so neither false nor
+    /// null. Without one, all of them do.
+    Other { kind: JoinKind, left: Box<JoinTree>, right: Box<JoinTree>, on: Option<Expr> },
+}
+
+/// Which rows a join returns. If it's `Semi`, `Anti`, `Mark` or `In`, the columns of the right side can only be used in its condition.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinKind {
+    /// Each row with all of its matches, or with nulls in place of the right side if there's none.
+    Left,
+    /// The same, and also the rows of the right side without a match, with nulls in place of the left side.
+    Full,
+    /// Like `Left`, but a row with several matches is an error.
+    Single,
+    /// The rows with a match, each of them once.
+    Semi,
+    /// The rows without a match.
+    Anti,
+    /// All rows, each of them once. The column of this input says whether there's a match, and is never null.
+    Mark(usize),
+    /// The same for `x IN (SELECT y ...)`, with `x = y` as the value. The column is true if that's true for a match, and otherwise null
+    /// if it's null for one. If there's no match, it's false.
+    In(usize, Expr),
+}
+
+impl JoinTree {
+    /// The inputs that are tables, in the order in which they come.
+    pub fn tables(&self) -> Vec<usize> {
+        match self {
+            JoinTree::Table(input) => vec![*input],
+            JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.tables()).collect(),
+            JoinTree::Other { left, right, .. } => [left.tables(), right.tables()].concat(),
+        }
+    }
 }
 
 impl Plan {

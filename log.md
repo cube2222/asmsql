@@ -2,6 +2,22 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 19:40: all benchmarks
+
+**We're faster than both DuckDB and DataFusion in 591 of 608 queries,** about the same in 3, and slower in 14. On average, it's 2.5x. The [note](research/20261225-benchmark-results.md) has everything.
+
+| Added up | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| ClickBench, 43 queries | 5.05 s | 6.26 s | 1.36 s |
+| TPC-H, 22 | 0.81 s | 1.12 s | 0.46 s |
+| TPC-DS, 78 | 2.30 s | 4.52 s | 1.67 s |
+| Join Order Benchmark, 113 | 9.37 s | 94.98 s | 4.67 s |
+
+- **DuckDB is compiled for this CPU now,** as you suggested. It hardly matters: 2% on average. `x % 7` got 1.56x faster, `round` 1.27x slower.
+- **Slower are mostly queries of TPC-DS,** 11 of the 14. The worst is Q95, with 60 ms against 27. For five of the 14, there's an idea why, and six weren't looked at.
+- **Nothing older got slower** since last night, as far as this machine can show.
+- **The run was stopped once,** because the machine ran out of memory. The benchmark kept too much in memory itself, which is fixed.
+
 ## 15:25: keys of joins that fail cost nothing anymore
 
 - **`ON a.text::BIGINT = b.id`** is as fast as with `TRY_CAST`. In the case that was slow before, it takes 4.6 ms of CPU time instead of 76. A value that can't be cast is an error, but only for rows that we get to anyway, as Kuba decided. The others do the same. ([Details](research/20261224-joins-plan.md#all-kinds-of-joins-as-built))

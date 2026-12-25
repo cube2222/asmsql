@@ -483,7 +483,8 @@ fn tpcds_queries(queries: &mut Vec<Query>) {
     let source = Source::Named(data().join("tpcds/export"));
     let all = include_str!("../../runtime/tests/queries/tpcds.sql").split("-- query ").skip(1);
     for (number, sql) in all.map(|part| part.split_once('\n').expect("the number has its own line")) {
-        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Everything goes into one line, so comments have to go.
+        let sql = sql.lines().filter_map(|line| line.split("--").next()).flat_map(str::split_whitespace).collect::<Vec<_>>().join(" ");
         queries.push(Query { name: format!("tpcds, q{number}"), sql, source: source.clone() });
     }
 }
@@ -1231,19 +1232,13 @@ fn main() {
         parts => parts.split('|').any(|part| name.contains(part)),
     };
     let mut queries: Vec<Query> = queries().into_iter().filter(|q| wanted(&q.name)).collect();
+    // Tables in memory take several GB, and so does DataFusion for some joins. So these queries come last, and their
+    // tables are only made then.
+    queries.sort_by_key(|q| matches!(q.source, Source::Memory(_)));
     if let Some(Query { name, sql, source }) = queries.first() {
         queries.push(Query { name: format!("{name}, again"), sql: sql.clone(), source: source.clone() });
     }
     let mut engine = Engine::new(Options::default());
-    if queries.iter().any(|q| matches!(q.source, Source::Memory("lineitem"))) {
-        engine.add("lineitem", lineitem());
-    }
-    if queries.iter().any(|q| matches!(q.source, Source::Memory("floats"))) {
-        engine.add("floats", floats_in_memory());
-    }
-    if queries.iter().any(|q| matches!(q.source, Source::Memory("ints" | "keys"))) {
-        memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));
-    }
     let named: BTreeSet<PathBuf> = queries.iter().filter_map(|q| if let Source::Named(folder) = &q.source { Some(folder.clone()) } else { None }).collect();
     for (name, file) in named.iter().flat_map(|folder| tables_in(folder)) {
         let table = engine.open(&[&file]).unwrap();
@@ -1252,7 +1247,7 @@ fn main() {
     queries.retain(|q| !matches!(q.source, Source::Named(_)) || engine.query(&q.sql).is_ok());
     println!("Best (median) of {RUNS} runs, in ms.\n");
     println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
-    let mut last = None;
+    let (mut last, mut loaded) = (None, BTreeSet::new());
     for query in &queries {
         let files = match &query.source {
             Source::Memory(_) => None,
@@ -1262,6 +1257,16 @@ fn main() {
         if let Some(files) = files && last.as_ref() != Some(&files) && cfg!(target_os = "linux") {
             read_again(&files);
             last = Some(files);
+        }
+        if let Source::Memory(table) = query.source && loaded.insert(table) {
+            match table {
+                "lineitem" => engine.add(table, lineitem()),
+                "floats" => engine.add(table, floats_in_memory()),
+                _ => {
+                    memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));
+                    loaded.extend(["ints", "keys"]);
+                }
+            }
         }
         let pause = || std::thread::sleep(Duration::from_millis(300));
         pause();

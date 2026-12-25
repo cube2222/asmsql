@@ -8,11 +8,9 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **The order,** as agreed with Kuba at about 12:30:
 
-1. **A settled state** is reached: all agents are done.
-2. **All tests, and then the careful benchmarks,** with no agent running: all of ClickBench and TPC-H, joins with the Join Order Benchmark, subqueries, `UNION`, distinct counts, functions, JSON and CSV, zstd. All numbers for these are rough so far, because the machine was never quiet. The first run of a query that needs much memory can take 2 to 4 times as long, so none of the queries should run only once. Before that, look at the whole list of queries in `cli/benches/engines.rs`, whether something new is missing. `cargo bench -p cli -- all` is fine for this, also if it takes long.
-3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions.
-
-**State:** all four agents finished at 15:40, and everything they built is merged. All tests are running on that for the last time, and then the benchmarks.
+1. **A settled state:** done at 16:20. All agents had finished, and all 467 tests passed.
+2. **The careful benchmarks:** done at 19:30. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
+3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions. **This is next.**
 
 **How to work:**
 
@@ -38,6 +36,8 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
 - **Easy wins that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test. And a `UNION ALL` that's joined with a small table stores its rows first, which takes 205 ms of CPU time against 130 in DuckDB.
+- **Where we're slower than DuckDB or DataFusion,** in [14 of 608 queries](research/20261225-benchmark-results.md#where-were-slower), and why, as far as we know. The largest gaps are in TPC-DS, up to 2.2x. Nobody works on them yet.
+- **On the laptop,** the benchmarks need `scripts/duckdb.sh` once.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **To measure on the M4:** [some limits for joins and groups](research/20261224-joins-plan.md#whats-left) come from Graviton5, or are guesses.
 
@@ -84,6 +84,8 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After strings and floats | 31 | 2 |
 | After the [functions](research/20261224-functions-plan.md) | 35 | 2 |
 | Today, with [distinct counts](research/20261224-distinct-plan.md), [joins](research/20261224-joins-plan.md) and [subqueries](research/20261225-subqueries-plan.md) | 43 | 22 |
+
+**The newest results** for everything are from [2026-12-25](research/20261225-benchmark-results.md), on a Graviton5 with 4 cores.
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
 
@@ -255,7 +257,8 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | How grouping works, and how fast it is | [grouping results](research/20261223-grouping-results.md) |
 | The same for sorting and `LIMIT` | [sorting results](research/20261223-sorting-results.md) |
 | The same for calculations, conditions and aggregates | [expressions results](research/20261224-expressions-results.md) |
-| How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
+| **How fast everything is,** and where we're slower | [benchmark results](research/20261225-benchmark-results.md) |
+| How strings, floats, functions, JSON and CSV got fast | [their results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
 | Detailed plans for joins, and for distinct counts with their results | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
 | The detailed plan for subqueries | [subqueries](research/20261225-subqueries-plan.md) |
@@ -380,6 +383,7 @@ crates/cli/                 the `sqlasm` tool
   benches/orders.rs           how good the chosen order of joins is, compared with others
 
 scripts/linux_setup.sh      prepares a fresh Ubuntu machine for tests and benchmarks
+scripts/duckdb.sh           compiles DuckDB for the local CPU, for benchmarks
 scripts/s3_data.sh          fills a bucket with the files for the S3 benchmark
 scripts/test.sh             runs all tests
 scripts/compare/            compares the speed of two versions of the engine
@@ -693,7 +697,8 @@ Beyond what's in `clarifications.md`:
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
 - `local/tools/postgres/run.sh`: PostgreSQL 18.7, unpacked from Ubuntu's packages. `run.sh start`, then `run.sh "SELECT ..."`. `scripts/semantics/compare.py` compares small queries in all engines
 - `local/tools/bin/octosql`: OctoSQL 0.13.0, for benchmarks on JSON and CSV. Set `OCTOSQL_NO_TELEMETRY=1`, or it sends usage data
-- DuckDB 2.0.1 comes from Homebrew
+- DuckDB 2.0.1 comes from Homebrew, or from its website on Linux. The tests use that one
+- `local/tools/bin/duckdb`: the same version, compiled for this CPU by `scripts/duckdb.sh`, for benchmarks. It isn't on the laptop yet, and the script wasn't tried on macOS
 
 **Commands:**
 
@@ -702,7 +707,8 @@ cargo test                       # run it after every change. `scripts/test.sh` 
 scripts/compare/compare.py main  # some queries against an earlier version of the engine, taking turns
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name. `json,` and `csv,` also run OctoSQL
-cargo bench -p cli -- all        # everything, about 25 minutes. Rarely needed, see below
+cargo bench -p cli -- all        # everything, about an hour. Rarely needed, see below
+scripts/duckdb.sh                # compiles DuckDB for this CPU, which the benchmarks need. About 8 minutes
 
 # Files on S3, from a machine in the same region as the bucket. Takes several minutes.
 S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
@@ -710,7 +716,7 @@ S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
 
 **Later: larger benchmarks.** Nearly all of our queries take a few milliseconds. [Times grow evenly](research/20261223-graviton-results.md#with-25-times-as-many-rows) up to 500M rows, but Kuba suggested adding queries over something larger and different, such as the New York taxi dataset. (Kuba, 2026-12-24)
 
-**Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them only when a slice is finished, because that takes about 25 minutes by now. (Kuba, 2026-12-24)
+**Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them only when a slice is finished, because that takes about an hour by now. (Kuba, 2026-12-24)
 
 **Linux and Graviton5.** Copy the repository to an Ubuntu machine on ARM64, without `local/` and `target/`, and run `./scripts/linux_setup.sh` in it. After that, the same commands work. We have such a machine for a full benchmark now and then:
 

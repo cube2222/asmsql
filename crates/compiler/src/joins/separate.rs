@@ -198,11 +198,6 @@ impl JoinTree {
         self.tables().into_iter().collect::<BTreeSet<_>>() == *tables
     }
 
-    /// Whether it only filters the rows of another part. Such a filter can also be about other tables.
-    fn is_filter(&self) -> bool {
-        matches!(self, JoinTree::Inner { parts, .. } if parts.len() == 1)
-    }
-
     /// See [`Plan::with_rows`].
     fn add_rows(&mut self, inputs: &mut Vec<JoinInput>) {
         match self {
@@ -223,9 +218,9 @@ impl JoinTree {
         }
     }
 
-    /// The part with exactly these tables, without filters above all of them.
+    /// The part with exactly these tables.
     fn part(&self, tables: &BTreeSet<usize>) -> Option<&JoinTree> {
-        if self.is_of(tables) && !self.is_filter() {
+        if self.is_of(tables) {
             return Some(self);
         }
         match self {
@@ -237,7 +232,9 @@ impl JoinTree {
 
     /// Puts something else in place of that part.
     fn replace(&mut self, tables: &BTreeSet<usize>, other: &JoinTree) {
-        if self.is_of(tables) && !self.is_filter() {
+        // A filter above all of them stays, because it can be about other things as well.
+        let is_filter = matches!(self, JoinTree::Inner { parts, .. } if parts.len() == 1);
+        if self.is_of(tables) && !is_filter {
             *self = other.clone();
             return;
         }

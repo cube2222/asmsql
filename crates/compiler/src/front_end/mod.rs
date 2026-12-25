@@ -20,7 +20,7 @@ use std::ops::ControlFlow;
 use level::Level;
 use sets::Body;
 use std::{cell::RefCell, collections::BTreeSet};
-use subqueries::{Around, Carried, Context, FromValues, Outer, Part};
+use subqueries::{Around, Carried, Context, EarlyFilter, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
@@ -129,6 +129,22 @@ impl<'a> Clauses<'a> {
         self.select.selection.iter().flat_map(conjuncts).collect()
     }
 
+    /// The conditions that joins can already use for the tables that they have so far. With some outer joins, rows can also come without
+    /// these tables, so that all conditions have to wait.
+    fn early_filters(&self) -> Vec<EarlyFilter<'a>> {
+        if !self.from.always_has_first_tables() {
+            return vec![];
+        }
+        // A name without a table could also be a column of a table that comes later.
+        let is_outer = |name: &ast::Expr| match name {
+            ast::Expr::Identifier(_) => false,
+            ast::Expr::CompoundIdentifier(names) => !self.from.has_table(&names[0].value),
+            _ => true,
+        };
+        let filter = |condition: &'a ast::Expr| EarlyFilter { condition, outer: outside::names(condition).into_iter().filter(is_outer).collect() };
+        self.conditions().into_iter().filter(|condition| !has_subquery(*condition)).map(filter).collect()
+    }
+
     /// Keeps the rows that pass all conditions but these. The ones without a subquery come first, so that there are fewer rows for the
     /// others.
     fn filter(&self, tables: &Tables, around: Around, left_out: &BTreeSet<usize>) -> Result<()> {
@@ -144,7 +160,7 @@ impl<'a> Clauses<'a> {
 
     /// The columns of a subquery that is only about rows, for the query around it, and where its rows come from.
     fn columns_of_rows(&self, inputs: &mut Inputs, context: &Context, outer: Option<&dyn Outer>) -> Result<(Columns, JoinTree)> {
-        let around = Around { context, named: &self.named, outer, level: None };
+        let around = Around { context, named: &self.named, outer, level: None, filters: &self.early_filters() };
         let mut own = inputs.after();
         let tables = self.from.resolve(None, &mut own, around)?;
         let level = Level::new(own, tables.tree.clone());
@@ -172,7 +188,7 @@ impl<'a> Clauses<'a> {
         });
         let outer = values.as_ref().map(|values| values as &dyn Outer).or(outer);
         let start = |part| outer.inspect(|outer| outer.start(part));
-        let around = Around { context, named: &self.named, outer, level: None };
+        let around = Around { context, named: &self.named, outer, level: None, filters: &self.early_filters() };
         start(Part::Tables);
         let before = values.as_ref().map(|values| Tables::unnamed(JoinTree::Table(values.table)));
         let tables = self.from.resolve(before, &mut inputs, around)?.filtered(values.as_ref().and_then(|values| values.links()));

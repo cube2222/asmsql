@@ -1,8 +1,11 @@
 //! Subqueries that become a query of their own, and the names that they can use from the queries around them.
 
 use super::{Clauses, expression::Scope, unsupported};
-use crate::{Column, Error, Expr, ExprKind, First, Known, Plan, Query, Result, Schema, Source, SubqueryId, Type, Wanted};
-use sqlparser::ast;
+use crate::{Column, Expr, ExprKind, First, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use sqlparser::{
+    ast::{self, SetExpr},
+    tokenizer::Location,
+};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// What all queries of a statement have in common while they are resolved.
@@ -33,8 +36,21 @@ struct Look {
     types: Vec<Type>,
 }
 
+/// Goes by the place of the first `SELECT`, which stays the same if a part of the statement is copied.
 pub fn id(query: &ast::Query) -> SubqueryId {
-    std::ptr::from_ref(query).addr()
+    let mut body = &*query.body;
+    loop {
+        body = match body {
+            SetExpr::Select(select) => {
+                let Location { line, column } = select.select_token.0.span.start;
+                return (line as usize, column as usize);
+            }
+            SetExpr::SetOperation { left, .. } => left,
+            SetExpr::Query(query) => &query.body,
+            // Those in `FROM` stay as they are, and all others were turned into a `SELECT`.
+            _ => return (0, 0),
+        };
+    }
 }
 
 /// What a query can use apart from its own tables.
@@ -80,9 +96,9 @@ impl<'a> Context<'a> {
         (queries, first)
     }
 
-    pub fn table(&self, name: &str) -> (Source, &'a Schema) {
+    pub fn table(&self, name: &str) -> (Origin, &'a Schema) {
         let number = self.names.iter().position(|other| other == name).expect("all tables of the statement were found before");
-        (Source::Table(number), &self.schemas[number])
+        (Origin::Table(number), &self.schemas[number])
     }
 
     pub fn add(&self, query: Query) -> usize {
@@ -93,10 +109,10 @@ impl<'a> Context<'a> {
 
     /// A subquery in `FROM` that needs a query of its own. If it has a name from `WITH`, there's only one for all places where it's
     /// used.
-    pub fn table_of(&self, query: &ast::Query, clauses: &Clauses, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Source, Schema)> {
+    pub fn table_of(&self, query: &ast::Query, clauses: &Clauses, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
         let id = id(query);
         if let Some(schema) = self.known.results.get(&id) {
-            return Ok((Source::Known(id), schema.clone()));
+            return Ok((Origin::Known(id), schema.clone()));
         }
         let before = self.state.borrow().named.get(&id).copied();
         let number = match before {
@@ -112,7 +128,7 @@ impl<'a> Context<'a> {
                 number
             }
         };
-        Ok((Source::Query(number), self.state.borrow().queries[number].schema()))
+        Ok((Origin::Query(number), self.state.borrow().queries[number].schema()))
     }
 
     /// Finds out what a subquery is like, without keeping anything else of it.
@@ -154,17 +170,17 @@ impl<'a> Context<'a> {
         };
         let is_new = !self.state.borrow().is_looking && self.state.borrow().first.iter().all(|first| first.subquery != id);
         if is_new {
-            let Query { plan, sources, names, .. } = Clauses::new(query, scope.around().named)?.resolve(self, None)?;
+            let Query { plan, names, .. } = Clauses::new(query, scope.around().named)?.resolve(self, None)?;
             let query = match wanted {
-                Wanted::Value => Query::new(plan.with_at_most(2), sources, names),
+                Wanted::Value => Query::new(plan.with_at_most(2), names),
                 // Its columns don't matter.
                 Wanted::Exists => {
                     let Plan::Project { input, .. } = plan.with_at_most(1) else { unreachable!("the front end picks columns at the end") };
-                    Query::new(Plan::Project { input, columns: vec![Expr::constant(1, Type::Int32)] }, sources, vec!["1".into()])
+                    Query::new(Plan::Project { input, columns: vec![Expr::constant(1, Type::Int32)] }, vec!["1".into()])
                 }
             };
             let query = self.add(query);
-            self.state.borrow_mut().first.push(First { query, subquery: id, wanted });
+            self.state.borrow_mut().first.push(First { query, subquery: id, wanted, is_ready: false });
         }
         Ok(Expr::unknown(ty))
     }
@@ -184,11 +200,6 @@ pub fn value(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 }
 
 impl Query {
-    fn types(&self) -> Vec<Type> {
-        let Plan::Project { columns, .. } = &self.plan else { unreachable!("the front end picks columns at the end") };
-        columns.iter().map(|column| column.ty).collect()
-    }
-
     /// What's known about its result before it runs.
     pub fn schema(&self) -> Schema {
         let columns = self.names.iter().zip(self.types()).map(|(name, ty)| Column::new(name, ty, true)).collect();
@@ -208,11 +219,6 @@ impl Plan {
         };
         Plan::Project { input: Box::new(input), columns }
     }
-}
-
-/// Whether a name isn't one of a query's own.
-pub fn is_unknown<T>(result: &Result<T>) -> bool {
-    matches!(result, Err(Error::UnknownColumn(_)))
 }
 
 /// Whether a value is known without running anything.

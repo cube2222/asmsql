@@ -348,6 +348,9 @@ pub fn is_null(expr: &ast::Expr) -> bool {
 
 fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(text, scope)?;
+    if types::is_null(&value) {
+        return Ok(Expr::null(function.ty()));
+    }
     if value.ty == Type::Text { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
 }
 
@@ -365,6 +368,9 @@ fn certain(condition: Expr) -> Expr {
 /// An expression that is true or false.
 pub fn predicate(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let predicate = expression(expr, scope)?;
+    if types::is_null(&predicate) {
+        return Ok(Expr::null(Type::Boolean));
+    }
     if predicate.ty == Type::Boolean { Ok(predicate) } else { unsupported(format!("`{expr}` as a condition")) }
 }
 
@@ -372,6 +378,7 @@ pub fn not(predicate: Expr) -> Expr {
     match predicate.kind {
         ExprKind::Compare { op, left, right } => Expr::compare(op.negated(), *left, *right),
         ExprKind::Not(inner) => *inner,
+        ExprKind::Null => predicate,
         _ => predicate.negated(),
     }
 }
@@ -398,10 +405,12 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
 fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     match (side(left, scope)?, side(right, scope)?) {
         (Side::Value(left), Side::Value(right)) => types::compare(op, left, right),
+        (Side::Value(null), _) | (_, Side::Value(null)) if types::is_null(&null) => Ok(Expr::null(Type::Boolean)),
         (Side::Value(value), Side::Huge(number)) => types::against(op, value, number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), value, number, 0),
         (Side::Value(value), Side::String(expr, text)) if types::is_day(value.ty) => types::compare(op, value.clone(), day_next_to(expr, text, value.ty)?),
         (Side::Value(value), Side::String(expr, text)) if value.ty == Type::Text => types::compare(op, value, literal(expr, text)?),
+        (Side::String(expr, text), Side::String(other_expr, other)) => types::compare(op, literal(expr, text)?, literal(other_expr, other)?),
         (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Text => types::compare(op, literal(expr, text)?, value),
         (Side::String(expr, text), Side::Value(value)) if types::is_day(value.ty) => types::compare(op, day_next_to(expr, text, value.ty)?, value),
         (Side::Value(value), Side::String(expr, text)) if value.ty.is_float() => types::compare(op, value.clone(), float(expr, text, value.ty)?),
@@ -411,13 +420,30 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
 }
 
 fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
+    let (mut constants, mut others) = (vec![], vec![]);
+    for expr in list {
+        let is_constant = string(expr).is_some() || integer(expr).is_some() || types::constant(&expression(expr, scope)?).is_some();
+        if is_constant { constants.push(expr) } else { others.push(expr) }
+    }
+    let mut any = if constants.is_empty() { None } else { Some(one_of_constants(value, &constants, scope)?) };
+    for other in others {
+        let is_same = comparison(value, Comparison::Eq, other, scope)?;
+        any = Some(any.map_or(is_same.clone(), |any| any.or(is_same)));
+    }
+    Ok(any.expect("the list isn't empty"))
+}
+
+fn one_of_constants(value: &ast::Expr, list: &[&ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
+    if types::is_null(&value) {
+        return Ok(Expr::null(Type::Boolean));
+    }
     if value.ty == Type::Text {
         let text = |expr: &ast::Expr| match string(expr) {
             Some(ast::Value::SingleQuotedString(text)) => Ok(text.as_bytes().into()),
             _ => unsupported(format!("`{expr}` in a list for {}", value.ty)),
         };
-        let texts = list.iter().map(text).collect::<Result<Vec<_>>>()?;
+        let texts = list.iter().copied().map(text).collect::<Result<Vec<_>>>()?;
         return Ok(types::one_of_texts(value, texts));
     }
     if let Some(constants) = floats(&value, list, scope)? {
@@ -439,12 +465,12 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
             _ => not_supported(),
         }
     };
-    let constants = list.iter().map(constant).collect::<Result<Vec<_>>>()?;
+    let constants = list.iter().copied().map(constant).collect::<Result<Vec<_>>>()?;
     types::one_of(value, &constants.into_iter().flatten().collect::<Vec<_>>())
 }
 
 /// The constants of a list with numbers, if the value or one of them is a float.
-fn floats(value: &Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Option<Vec<Expr>>> {
+fn floats(value: &Expr, list: &[&ast::Expr], scope: &mut dyn Scope) -> Result<Option<Vec<Expr>>> {
     let mut constants = vec![];
     for expr in list {
         constants.push(match side(expr, scope)? {
@@ -463,6 +489,8 @@ fn literal(expr: &ast::Expr, value: &ast::Value) -> Result<Expr> {
     match value {
         ast::Value::Boolean(value) => Ok(Expr::constant(*value as i64, Type::Boolean)),
         ast::Value::SingleQuotedString(text) => Ok(Expr::text(text.as_bytes())),
+        // It fits everywhere, so its type only matters if there's nothing else.
+        ast::Value::Null => Ok(Expr::null(Type::Int32)),
         ast::Value::Number(text, false) => number(text).map_or_else(|| unsupported(format!("`{expr}` as a number with 64 bits")), Ok),
         _ => unsupported(expr),
     }

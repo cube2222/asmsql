@@ -49,7 +49,7 @@ impl Pipelines {
             (last_filter, input) = below_filter(rows);
         }
         queries.reverse();
-        let Plan::Scan { schema } = input else { unreachable!("the front end starts with a table") };
+        let Plan::Scan { schema, .. } = input else { unreachable!("the front end starts with a table") };
 
         // If only the different values of the whole table matter, rows without one don't, unless the filter fails for them.
         let can_fail = last_filter.is_some_and(|filter| filter.can_fail(&|number| schema.columns[number].bounds()));

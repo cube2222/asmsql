@@ -1,6 +1,6 @@
 //! What a query computes, with resolved columns and known types.
 
-use crate::{ConstantText, TextFunction, TextRange, calendar::{self, DateFunction}, front_end::compare_texts};
+use crate::{ConstantText, Origin, TextFunction, TextRange, calendar::{self, DateFunction}, front_end::compare_texts};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -165,10 +165,10 @@ pub struct UnsupportedColumn {
 /// project. Most of them are optional. Expressions refer to the columns of the operator's input.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Plan {
-    Scan { schema: Schema },
-    /// Every combination of rows from several tables. Its columns are those of the first one, then those of the second one, and
-    /// so on. All conditions are in the filter after it.
-    Join { tables: Vec<Schema> },
+    Scan { origin: Origin, schema: Schema },
+    /// Combines the rows of several tables. Its columns are those of the first input, then those of the second one, and so on,
+    /// wherever these are in the tree. Conditions on its rows are part of the tree, and never in a filter after it.
+    Join { inputs: Vec<JoinInput>, tree: JoinTree },
     /// Keeps the rows for which the predicate is true, so neither false nor null.
     Filter { input: Box<Plan>, predicate: Expr },
     /// Makes a row for each distinct combination of the keys, or a single one if there are no keys.
@@ -178,6 +178,86 @@ pub enum Plan {
     /// Skips `offset` rows, and keeps at most `rows` of the others. If the input is sorted, the first ones.
     Limit { input: Box<Plan>, offset: usize, rows: Option<usize> },
     Project { input: Box<Plan>, columns: Vec<Expr> },
+}
+
+/// Something that has columns in a join.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinInput {
+    /// Each of these is in the tree once.
+    Table { origin: Origin, schema: Schema },
+    /// A column that's true if there's a row of a table, given the number of its input, and false if an outer join found no match for
+    /// it. For values of a table that wouldn't be null otherwise, such as constants of a subquery. It isn't in the tree.
+    Present(usize),
+    /// The column of a [`JoinKind::Mark`] or [`JoinKind::In`], which has the number of this input.
+    Match,
+}
+
+impl JoinInput {
+    /// How many columns it has.
+    pub fn width(&self) -> usize {
+        if let JoinInput::Table { schema, .. } = self { schema.columns.len() } else { 1 }
+    }
+}
+
+/// How the tables of a query are joined. Conditions are about the columns of all inputs, but can only use those of the tables below.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinTree {
+    /// The number of the input.
+    Table(usize),
+    /// Every combination of rows for which the condition is true, or all of them if there's none. With a single part, it's a filter.
+    Inner { parts: Vec<JoinTree>, on: Option<Expr> },
+    /// The rows of the left side, and what's known from the right one. Two rows match if the condition is true, so neither false nor
+    /// null. Without one, all of them do.
+    Other { kind: JoinKind, left: Box<JoinTree>, right: Box<JoinTree>, on: Option<Expr> },
+}
+
+/// Which rows a join returns. If it's `Semi`, `Anti`, `Mark` or `In`, the columns of the right side can only be used in its condition.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinKind {
+    /// Each row with all of its matches, or with nulls in place of the right side if there's none.
+    Left,
+    /// The same, and also the rows of the right side without a match, with nulls in place of the left side.
+    Full,
+    /// Like `Left`, but a row with several matches is an error.
+    Single,
+    /// The rows with a match, each of them once.
+    Semi,
+    /// The rows without a match.
+    Anti,
+    /// All rows, each of them once. The column of this input says whether there's a match, and is never null.
+    Mark(usize),
+    /// The same for `x IN (SELECT y ...)`, with `x = y` as the value. The column is true if that's true for a match, and otherwise null
+    /// if it's null for one. If there's no match, it's false.
+    In(usize, Expr),
+}
+
+impl JoinTree {
+    /// The inputs that are tables, in the order in which they come.
+    pub fn tables(&self) -> Vec<usize> {
+        match self {
+            JoinTree::Table(input) => vec![*input],
+            JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.tables()).collect(),
+            JoinTree::Other { left, right, .. } => [left.tables(), right.tables()].concat(),
+        }
+    }
+
+    /// The conditions of all joins, and the values of `IN`.
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            JoinTree::Table(_) => vec![],
+            JoinTree::Inner { parts, on } => parts.iter().flat_map(|part| part.exprs()).chain(on).collect(),
+            JoinTree::Other { kind, left, right, on } => {
+                let value = if let JoinKind::In(_, value) = kind { Some(value) } else { None };
+                [left.exprs(), right.exprs(), on.iter().chain(value).collect()].concat()
+            }
+        }
+    }
+
+    /// Only the rows for which this is true as well.
+    pub fn filtered(self, condition: Expr) -> JoinTree {
+        let (parts, on) = if let JoinTree::Inner { parts, on } = self { (parts, on) } else { (vec![self], None) };
+        JoinTree::Inner { parts, on: on.into_iter().chain([condition]).reduce(Expr::and) }
+    }
 }
 
 impl Plan {
@@ -198,16 +278,37 @@ impl Plan {
 
     /// The same with a filter.
     pub fn filtered(self, predicate: Option<Expr>) -> Plan {
-        match predicate {
-            Some(predicate) => Plan::Filter { input: Box::new(self), predicate },
-            None => self,
+        match (self, predicate) {
+            (Plan::Join { inputs, tree }, Some(predicate)) => Plan::Join { inputs, tree: tree.filtered(predicate) },
+            (input, Some(predicate)) => Plan::Filter { input: Box::new(input), predicate },
+            (input, None) => input,
         }
     }
 
-    /// The expressions of all operators.
+    /// Where the rows of its tables come from, and what these are like.
+    pub fn tables(&self) -> Vec<(&Origin, &Schema)> {
+        match self.source() {
+            Plan::Scan { origin, schema } => vec![(origin, schema)],
+            Plan::Join { inputs, .. } => inputs.iter().filter_map(|input| if let JoinInput::Table { origin, schema } = input { Some((origin, schema)) } else { None }).collect(),
+            _ => unreachable!("it starts with tables"),
+        }
+    }
+
+    pub fn tables_mut(&mut self) -> Vec<(&mut Origin, &mut Schema)> {
+        match self.source_mut() {
+            Plan::Scan { origin, schema } => vec![(origin, schema)],
+            Plan::Join { inputs, .. } => {
+                inputs.iter_mut().filter_map(|input| if let JoinInput::Table { origin, schema } = input { Some((origin, schema)) } else { None }).collect()
+            }
+            _ => unreachable!("it starts with tables"),
+        }
+    }
+
+    /// The expressions of all operators, including the conditions of joins.
     pub fn exprs(&self) -> Vec<&Expr> {
         let (input, own): (&Plan, Vec<&Expr>) = match self {
-            Plan::Scan { .. } | Plan::Join { .. } => return vec![],
+            Plan::Scan { .. } => return vec![],
+            Plan::Join { tree, .. } => return tree.exprs(),
             Plan::Filter { input, predicate } => (input, vec![predicate]),
             Plan::Aggregate { input, keys, aggregates } => (input, keys.iter().chain(aggregates.iter().filter_map(Aggregate::value)).collect()),
             Plan::Sort { input, keys } => (input, keys.iter().map(|key| &key.expr).collect()),
@@ -568,6 +669,16 @@ impl Expr {
         };
         let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict());
         !is_known && (self.can_fail_itself(&any) || self.parts().iter().any(|part| part.is_fallible()))
+    }
+
+    /// A condition where only what makes it true matters, so that a null is the same as false.
+    pub fn as_filter(&self) -> Expr {
+        match &self.kind {
+            ExprKind::Null => Expr::constant(0, Type::Boolean),
+            ExprKind::And(left, right) => left.as_filter().and(right.as_filter()),
+            ExprKind::Or(left, right) => left.as_filter().or(right.as_filter()),
+            _ => self.clone(),
+        }
     }
 
     /// Replaces whatever is certain, given the columns of its input. Whether a query fails must not depend on

@@ -1,18 +1,17 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
 use super::{Clauses, subqueries::{Context, id}, unsupported};
-use crate::{Error, Known, Program, Query, Result, Schema, SubqueryId};
+use crate::{Error, Known, Origin, Program, Query, Result, Schema, SubqueryId};
 use dialect::QueryDialect;
 use sqlparser::{
     ast::{self, ObjectNamePart, SetExpr, Visit, VisitMut, Visitor, VisitorMut},
     parser::{Parser, ParserError},
-    tokenizer::{Token, TokenWithSpan, Tokenizer},
+    tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
 };
 use std::{collections::HashMap, ops::ControlFlow};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
 pub struct Statement {
-    /// In a box, because subqueries are told apart by their addresses.
     query: Box<ast::Query>,
     tables: Vec<String>,
 }
@@ -21,10 +20,9 @@ impl Statement {
     pub fn new(sql: &str) -> Result<Statement> {
         let mut statements = statements(sql)?;
         let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
-        _ = query.visit(&mut OnlySelects { in_from: vec![] });
-        let mut names = TableNames::default();
-        _ = query.visit(&mut names);
-        Ok(Statement { query, tables: names.found })
+        _ = VisitMut::visit(&mut query, &mut OnlySelects::default());
+        let tables = TableNames::of(&query);
+        Ok(Statement { query, tables })
     }
 
     /// The names of all tables, each of them once.
@@ -49,7 +47,7 @@ pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::resu
     let schemas = statement.tables.iter().map(|name| &name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
     let mut program = statement.program(&schemas, &Known::default())?;
     let query = program.queries.swap_remove(program.root);
-    let is_only = program.first.is_empty() && !query.sources.iter().any(|source| matches!(source, crate::Source::Query(_)));
+    let is_only = program.first.is_empty() && !query.plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_)));
     if is_only { Ok(query) } else { Ok(unsupported("subqueries that have to run on their own")?) }
 }
 
@@ -84,9 +82,16 @@ fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError
 }
 
 /// Turns everything that isn't a `SELECT` into one. So `VALUES (1), (2) LIMIT 1` becomes `SELECT * FROM (VALUES (1), (2)) LIMIT 1`.
+#[derive(Default)]
 struct OnlySelects {
-    /// The subqueries of `FROM` that are only a list of values, which stay as they are.
-    in_from: Vec<SubqueryId>,
+    /// The addresses of subqueries in `FROM` that are only a list of values, which stay as they are.
+    in_from: Vec<usize>,
+    /// How many were added.
+    added: u64,
+}
+
+fn address(query: &ast::Query) -> usize {
+    std::ptr::from_ref(query).addr()
 }
 
 impl VisitorMut for OnlySelects {
@@ -96,7 +101,7 @@ impl VisitorMut for OnlySelects {
         if let ast::TableFactor::Derived { subquery, .. } = table
             && matches!(&*subquery.body, SetExpr::Values(values) if values.to_string() == subquery.to_string())
         {
-            self.in_from.push(id(subquery));
+            self.in_from.push(address(subquery));
         }
         ControlFlow::Continue(())
     }
@@ -107,11 +112,14 @@ impl VisitorMut for OnlySelects {
         {
             *query = (**inner).clone();
         }
-        if matches!(*query.body, SetExpr::Values(_) | SetExpr::Query(_)) && !self.in_from.contains(&id(query)) {
+        if matches!(*query.body, SetExpr::Values(_) | SetExpr::Query(_)) && !self.in_from.contains(&address(query)) {
             let mut all = statements("SELECT * FROM (SELECT 1)").expect("it's valid");
             let Some(ast::Statement::Query(mut all)) = all.pop() else { unreachable!("it's a query") };
             std::mem::swap(&mut all.body, &mut query.body);
             let SetExpr::Select(select) = &mut *query.body else { unreachable!("it's a `SELECT`") };
+            // A place that nothing else has, because lines start at 1.
+            self.added += 1;
+            select.select_token.0.span.start = Location { line: 0, column: self.added };
             let ast::TableFactor::Derived { subquery, .. } = &mut select.from[0].relation else { unreachable!("it's a subquery") };
             *subquery = all;
         }
@@ -119,41 +127,77 @@ impl VisitorMut for OnlySelects {
     }
 }
 
-/// The names in `FROM` that aren't those of subqueries in `WITH`.
+/// Finds the tables that a query reads, also in its subqueries. What's in `WITH` only counts if something uses it.
 #[derive(Default)]
 struct TableNames {
-    found: Vec<String>,
-    /// The subqueries that can be used in each of the queries around the current place.
-    named: Vec<Vec<String>>,
-    /// The same for the ones in `WITH`, which can only use those before them.
-    in_with: HashMap<SubqueryId, Vec<String>>,
+    /// What's used by each subquery in `WITH`, and by the whole query, including the subqueries in it that have no name.
+    used: HashMap<SubqueryId, Vec<Used>>,
+    /// Those around the current place.
+    around: Vec<SubqueryId>,
+    /// The names that each of the queries around the current place can use, with their subqueries.
+    named: Vec<Vec<(String, SubqueryId)>>,
+    /// The same for the subqueries in `WITH`, which can only use those before them.
+    in_with: HashMap<SubqueryId, Vec<(String, SubqueryId)>>,
+}
+
+#[derive(Clone)]
+enum Used {
+    Table(String),
+    Subquery(SubqueryId),
+}
+
+impl TableNames {
+    /// Each of them once.
+    fn of(query: &ast::Query) -> Vec<String> {
+        let mut names = TableNames::default();
+        _ = Visit::visit(query, &mut names);
+        let (mut found, mut next) = (vec![], vec![id(query)]);
+        while let Some(subquery) = next.pop() {
+            // A subquery can be used several times.
+            for used in names.used.remove(&subquery).unwrap_or_default() {
+                match used {
+                    Used::Table(name) if !found.contains(&name) => found.push(name),
+                    Used::Table(_) => {}
+                    Used::Subquery(subquery) => next.push(subquery),
+                }
+            }
+        }
+        found
+    }
 }
 
 impl Visitor for TableNames {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
-        let mut named = self.in_with.remove(&id(query)).unwrap_or_else(|| self.named.last().cloned().unwrap_or_default());
+        let before = self.in_with.remove(&id(query));
+        if before.is_some() || self.around.is_empty() {
+            self.around.push(id(query));
+        }
+        let mut named = before.unwrap_or_else(|| self.named.last().cloned().unwrap_or_default());
         for ast::Cte { alias, query, .. } in query.with.iter().flat_map(|with| &with.cte_tables) {
             self.in_with.insert(id(query), named.clone());
-            named.push(alias.name.value.to_lowercase());
+            named.push((alias.name.value.to_lowercase(), id(query)));
         }
         self.named.push(named);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+    fn post_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
         self.named.pop();
+        self.around.pop_if(|around| *around == id(query));
         ControlFlow::Continue(())
     }
 
     fn pre_visit_relation(&mut self, name: &ast::ObjectName) -> ControlFlow<()> {
         // Others aren't supported.
-        if let [ObjectNamePart::Identifier(name)] = &name.0[..] {
-            let is_subquery = self.named.last().is_some_and(|named| named.contains(&name.value.to_lowercase()));
-            if !is_subquery && !self.found.contains(&name.value) {
-                self.found.push(name.value.clone());
-            }
+        if let ([ObjectNamePart::Identifier(name)], Some(around)) = (&name.0[..], self.around.last()) {
+            let mut named = self.named.last().into_iter().flatten().rev();
+            let used = match named.find(|(other, _)| *other == name.value.to_lowercase()) {
+                Some((_, subquery)) => Used::Subquery(*subquery),
+                None => Used::Table(name.value.clone()),
+            };
+            self.used.entry(*around).or_default().push(used);
         }
         ControlFlow::Continue(())
     }

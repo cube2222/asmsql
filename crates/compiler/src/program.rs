@@ -11,14 +11,15 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. This finds out which of them can do
 //! without storing their result, and which columns nobody needs.
 
-use crate::{Expr, ExprKind, Plan, Schema, SortKey};
+use crate::{Expr, ExprKind, JoinInput, Plan, Schema, SortKey, Type};
 use std::{
     collections::{BTreeSet, HashMap},
+    ops::Range,
     sync::Arc,
 };
 
-/// What tells subqueries apart: the address of one in the parsed statement, which doesn't move.
-pub type SubqueryId = usize;
+/// What tells subqueries apart: where they are in the statement, as a line and a column.
+pub type SubqueryId = (usize, usize);
 
 #[derive(Debug, PartialEq)]
 pub struct Program {
@@ -33,8 +34,6 @@ pub struct Program {
 #[derive(Debug, PartialEq)]
 pub struct Query {
     pub plan: Plan,
-    /// Where the rows of its tables come from.
-    pub sources: Vec<Source>,
     /// The names of its columns, also of those that nobody needs.
     pub names: Vec<String>,
     /// Which of these its plan really makes.
@@ -43,16 +42,21 @@ pub struct Query {
     pub shared: Option<SubqueryId>,
 }
 
+/// Where the rows of a table come from.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Source {
+pub enum Origin {
     /// By its number in the statement.
     Table(usize),
-    /// The result of another query, by its number.
+    /// The result of another query in the program, by its number.
     Query(usize),
-    /// One from an earlier program.
+    /// The result of a plan that nothing else needs. It runs first, and its rows are stored.
+    Plan(Box<Plan>),
+    /// A result from an earlier program.
     Known(SubqueryId),
     /// Rows that are a part of the statement.
     Constants(Arc<Constants>),
+    /// The rows that a join returns, for what comes after it. They only exist while it runs.
+    Joined,
 }
 
 /// The rows of `VALUES`. A query without a table has a single one without columns.
@@ -69,6 +73,8 @@ pub struct First {
     pub query: usize,
     pub subquery: SubqueryId,
     pub wanted: Wanted,
+    /// Whether it doesn't need the value of another one.
+    pub is_ready: bool,
 }
 
 /// What a query is needed for.
@@ -90,38 +96,48 @@ pub struct Known {
 }
 
 impl Query {
-    pub fn new(plan: Plan, sources: Vec<Source>, names: Vec<String>) -> Self {
-        Query { plan, sources, outputs: (0..names.len()).collect(), names, shared: None }
+    pub fn new(plan: Plan, names: Vec<String>) -> Self {
+        Query { plan, outputs: (0..names.len()).collect(), names, shared: None }
+    }
+
+    /// Of the columns that its plan makes.
+    pub fn types(&self) -> Vec<Type> {
+        let Plan::Project { columns, .. } = &self.plan else { unreachable!("the front end picks columns at the end") };
+        columns.iter().map(|column| column.ty).collect()
     }
 
     /// Whether everything is known that it needs, apart from the results of other queries.
     fn is_complete(&self) -> bool {
-        self.plan.exprs().iter().all(|expr| expr.find(|part| part.kind == ExprKind::Unknown).is_empty())
+        let is_known = |expr: &Expr| expr.find(|part| part.kind == ExprKind::Unknown).is_empty();
+        let are_known = |(origin, _): &(&Origin, &Schema)| if let Origin::Constants(rows) = origin { rows.columns.iter().flatten().all(is_known) } else { true };
+        self.plan.exprs().into_iter().all(is_known) && self.plan.tables().iter().all(are_known)
     }
 }
 
 impl Program {
     /// `queries` can have some that aren't needed.
     pub fn new(mut queries: Vec<Query>, root: usize, first: Vec<First>) -> Self {
-        let uses = |queries: &[Query]| {
-            let mut uses = vec![0; queries.len()];
-            queries.iter().flat_map(|query| &query.sources).for_each(|source| if let Source::Query(number) = source { uses[*number] += 1 });
-            uses
-        };
-        let counts = uses(&queries);
+        let mut uses = vec![0; queries.len()];
+        for (origin, _) in queries.iter().flat_map(|query| query.plan.tables()) {
+            if let Origin::Query(number) = origin {
+                uses[*number] += 1;
+            }
+        }
         for number in 0..queries.len() {
-            let [Source::Query(inner)] = queries[number].sources[..] else { continue };
+            let Plan::Scan { origin: Origin::Query(inner), .. } = *queries[number].plan.source() else { continue };
             // What several ones read is only calculated once.
-            if counts[inner] == 1
+            if uses[inner] == 1
                 && queries[inner].shared.is_none()
                 && let Some(plan) = queries[number].plan.over(&queries[inner].plan)
             {
                 queries[number].plan = plan;
-                queries[number].sources = queries[inner].sources.clone();
             }
         }
         let mut program = Program { queries, root, first };
         program.remove_unused();
+        for number in 0..program.first.len() {
+            program.first[number].is_ready = program.can_run(program.first[number].query);
+        }
         program
     }
 
@@ -133,48 +149,40 @@ impl Program {
         }
         for number in (0..self.queries.len()).rev() {
             let query = &mut self.queries[number];
-            let Some(outputs) = used[number].take() else {
-                // It's never asked for.
-                query.sources.clear();
-                continue;
-            };
+            // Nothing asks for the others.
+            let Some(outputs) = used[number].take() else { continue };
             let columns = query.plan.keep_columns(&outputs);
             query.outputs = outputs.into_iter().collect();
-            let mut first = 0;
-            for (source, schema) in query.sources.iter().zip(query.plan.schemas()) {
-                let range = first..first + schema.columns.len();
-                first = range.end;
-                if let Source::Query(number) = source {
-                    used[*number].get_or_insert_default().extend(columns.range(range.clone()).map(|column| column - range.start));
-                }
+            for (number, range) in query.plan.queries() {
+                used[number].get_or_insert_default().extend(columns.range(range.clone()).map(|column| column - range.start));
             }
         }
     }
 
-    /// Whether a query can run, together with all others that it needs.
-    pub fn can_run(&self, number: usize) -> bool {
+    /// Whether everything is known for a query, and for all others that it needs.
+    fn can_run(&self, number: usize) -> bool {
         let query = &self.queries[number];
-        let needed = |source: &Source| if let Source::Query(number) = source { self.can_run(*number) } else { true };
-        query.is_complete() && query.sources.iter().all(needed)
+        let needed = |origin: &Origin| if let Origin::Query(number) = origin { self.can_run(*number) } else { true };
+        query.is_complete() && query.plan.tables().into_iter().all(|(origin, _)| needed(origin))
     }
 }
 
 impl Plan {
-    /// The tables that it reads.
-    pub fn schemas(&self) -> &[Schema] {
-        match self.source() {
-            Plan::Scan { schema } => std::slice::from_ref(schema),
-            Plan::Join { tables } => tables,
-            _ => unreachable!("it starts with tables"),
-        }
-    }
-
-    pub fn schemas_mut(&mut self) -> &mut [Schema] {
-        match self.source_mut() {
-            Plan::Scan { schema } => std::slice::from_mut(schema),
-            Plan::Join { tables } => tables,
-            _ => unreachable!("it starts with tables"),
-        }
+    /// The queries whose results it reads, each with the numbers of its columns.
+    fn queries(&self) -> Vec<(usize, Range<usize>)> {
+        let widths: Vec<usize> = match self.source() {
+            Plan::Join { inputs, .. } => inputs.iter().map(|input| input.width()).collect(),
+            _ => self.tables().iter().map(|(_, schema)| schema.columns.len()).collect(),
+        };
+        let starts = widths.iter().scan(0, |next, width| Some(std::mem::replace(next, *next + width)));
+        let ranges: Vec<Range<usize>> = starts.zip(&widths).map(|(start, width)| start..start + width).collect();
+        let origin = |number: usize| match self.source() {
+            Plan::Scan { origin, .. } => Some(origin),
+            Plan::Join { inputs, .. } if let JoinInput::Table { origin, .. } = &inputs[number] => Some(origin),
+            _ => None,
+        };
+        let query = |(number, range)| if let Some(Origin::Query(query)) = origin(number) { Some((*query, range)) } else { None };
+        ranges.into_iter().enumerate().filter_map(query).collect()
     }
 
     /// What's below an operator that isn't the start.
@@ -290,6 +298,10 @@ impl Plan {
         let numbers = |exprs: &[Expr]| exprs.iter().flat_map(|expr| expr.column_numbers()).collect();
         let (renumbered, needed) = input.keep_needed(numbers(columns));
         columns.iter_mut().for_each(|column| *column = renumbered(column));
+        if columns.is_empty() {
+            // Then only the number of rows matters, but a row can't be empty.
+            columns.push(Expr::constant(1, Type::Int32));
+        }
         needed
     }
 
@@ -298,7 +310,11 @@ impl Plan {
     #[allow(clippy::type_complexity)]
     fn keep_needed(&mut self, mut needed: BTreeSet<usize>) -> (Box<dyn Fn(&Expr) -> Expr>, BTreeSet<usize>) {
         match self {
-            Plan::Scan { .. } | Plan::Join { .. } => (Box::new(Expr::clone), needed),
+            Plan::Scan { .. } => (Box::new(Expr::clone), needed),
+            Plan::Join { tree, .. } => {
+                needed.extend(tree.exprs().iter().flat_map(|expr| expr.column_numbers()));
+                (Box::new(Expr::clone), needed)
+            }
             Plan::Limit { input, .. } => input.keep_needed(needed),
             Plan::Filter { input, predicate } => {
                 needed.extend(predicate.column_numbers());

@@ -107,8 +107,7 @@ fn find<'s, 'a>(stored: &'s Stored<'a>, table: usize) -> &'s StoredTable<'a> {
 
 impl Engine {
     /// `tables` are in the order of the query.
-    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], joins: &Joins, cancel: &Cancel) -> Result<Rows> {
-        let memory = &QueryMemory::new(self.options.query_memory);
+    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], joins: &Joins, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let mut run = Run { engine: self, tables, joins, memory, cancel, finished: vec![], stored: vec![] };
         let nothing = || self.run(&NoRows, &joins.without_rows, self.options.filtering, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {

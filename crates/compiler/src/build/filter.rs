@@ -10,7 +10,7 @@ pub fn conjuncts(predicate: &Expr, input: &dyn Fn(usize) -> Bounds) -> [Vec<Expr
     let (others, safe): (Vec<&Expr>, Vec<&Expr>) = predicate.conjuncts().into_iter().partition(|expr| expr.is_fallible());
     // This can split them further, but which ones come first must not depend on statistics.
     let simplified = |all: Vec<&Expr>| -> Vec<Expr> {
-        let all = all.into_iter().flat_map(|expr| expr.simplified(input).conjuncts().into_iter().cloned().collect::<Vec<_>>());
+        let all = all.into_iter().flat_map(|expr| expr.as_filter().simplified(input).conjuncts().into_iter().cloned().collect::<Vec<_>>());
         all.filter(|expr| expr.kind != ExprKind::Constant(1)).collect()
     };
     [simplified(safe), simplified(others)]

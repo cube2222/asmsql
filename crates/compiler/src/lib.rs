@@ -15,6 +15,7 @@ mod hash;
 mod interpret;
 mod joins;
 mod lines;
+mod nulls;
 mod pipeline;
 mod plan;
 mod program;
@@ -40,10 +41,10 @@ pub use pipeline::{
     Pipelines, Scan, Select, Step, Totals, Value, Ways,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
     conversion_can_fail, converted, float_order, from_float_order,
 };
-pub use program::{Constants, First, Known, Program, Query, Source, SubqueryId, Wanted};
+pub use program::{Constants, First, Known, Origin, Program, Query, SubqueryId, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{
@@ -62,6 +63,8 @@ pub enum Error {
     AmbiguousName(String),
     #[error("column `{0}` is neither in `GROUP BY` nor in an aggregate")]
     NotGrouped(String),
+    #[error("a subquery that's used as a value has more than one row")]
+    SeveralRows,
     #[error("the result of a sum doesn't fit in 64 bits")]
     SumOverflow,
     #[error("the result of a calculation or a cast is out of range for its type")]

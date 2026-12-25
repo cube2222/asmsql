@@ -25,7 +25,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 - **`main` and GitHub** are at 4d7e1116, where 445 tests passed.
 - **`b62deb47`** makes `LATERAL` with a `LIMIT` need much less memory. 447 tests passed, but these queries take 50% more CPU time, so it isn't on `main`. The subquery agent looks for better values, and sends a small commit on top.
-- **`845fcee1`,** right after it, has the [new rules for comparing JSON](clarifications.md#json-and-csv), and errors in the keys of joins. All tests are running on it since 13:28.
+- **`c559bbf5`** has all of this on top: the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians. **Two tests in `slow_storage` fail there every time,** since the JSON rules: queries with `ORDER BY` and `LIMIT` read more row groups than they have to. The JSON agent is fixing that, and changes keys of joins that can fail, so that they don't stop anything from being skipped.
 - **`slow_storage::a_limit_stops_reading`** can fail now and then, until the fix from the functions agent is in.
 
 **How to work:**

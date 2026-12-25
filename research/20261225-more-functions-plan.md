@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25: joining strings with `||`, `upper` and `lower`, `round` and `abs`, and `median` and `stddev`. The other functions are in the [plan from the day before](20261224-functions-plan.md).
 
-**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done, and so are `upper`, `lower`, `||`, `concat`, casts to and from text, `stddev`, the variance and `median`. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** all of it is done since 2026-12-25. The details are from Claude, and Kuba hasn't commented on them. More functions come with [`string_agg`](20261225-string-agg-plan.md#the-other-functions).
 
 ## What they do
 

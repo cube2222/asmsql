@@ -1,6 +1,6 @@
 # Query optimizer
 
-What we know so far about the optimizer. There's no separate one yet: [what exists](#what-exists) is spread over several parts of the compiler. The order of joins has its own [plan](20261224-joins-plan.md), and there's a [proposed plan](20261225-optimizer-plan.md) for all the rest.
+What we know so far about the optimizer. There's no separate one yet: [what exists](#what-exists) is spread over several parts of the compiler. The order of joins has its own [plan](20261224-joins-plan.md), and there's a [plan](20261225-optimizer-plan.md) for all the rest, which Kuba agreed to on 2026-12-25.
 
 **How to read this:** *Plan* is what we agreed on, and *Loose ideas* are things we might try, with no commitment. *Facts* have a source. Decisions are in [clarifications.md](../clarifications.md).
 
@@ -28,7 +28,7 @@ What we know so far about the optimizer. There's no separate one yet: [what exis
 | Around a subquery with groups | 1.6 | 1.5 | 8 |
 | On one key of a join, for the other table | 3.2 | 2.7 | 7 |
 
-- **The first two are missing.** An agent has them on its list.
+- **The first two are missing.** They come with step 2 of the [plan](20261225-optimizer-plan.md#steps).
 - **These work as well:** through `UNION ALL`, `UNION`, `DISTINCT`, a `WITH` that's used once, below a `LEFT JOIN`, and what all parts of an `OR` have in common.
 
 ## Unused fields are never read
@@ -89,7 +89,9 @@ These would also be up to the optimizer, and are mostly loose ideas:
 
 ## Open questions
 
-- May we remove an unused field whose calculation could fail, as in `SELECT a FROM (SELECT a, 1 / b AS x FROM t)`? The query then succeeds where it would have failed.
 - Which optimizations need to compare costs, and which are always an improvement?
-- How much time may optimizing take, given that many queries finish in a few milliseconds?
-- How do we estimate costs for raw files without statistics?
+
+**Answered since then:**
+
+- **An unused field whose calculation could fail may be removed,** as in `SELECT a FROM (SELECT a, 1 // b AS x FROM t)`. Errors may disappear because of an optimization. (Kuba, 2026-12-25)
+- **How long optimizing may take,** and what replaces estimates for files without statistics, is in the [plan](20261225-optimizer-plan.md#how-long-planning-may-take).

@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, filters, calculations, aggregates with or without groups, sorting, limits, and since 2026-12-24 inner [joins](20261224-joins-plan.md#the-base). See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), of [sorting](20261223-sorting-results.md), and of [expressions](20261224-expressions-results.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, filters, calculations, aggregates with or without groups, sorting, limits, all kinds of [joins](20261224-joins-plan.md), and [subqueries](20261225-subqueries-plan.md). See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), of [sorting](20261223-sorting-results.md), and of [expressions](20261224-expressions-results.md).
 
 **How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 

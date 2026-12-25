@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). The first steps of [windows](#windows-as-built) and [`ROLLUP`](#rollup-as-built) are done. The design is from Claude, unless it says something else.
+**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). [`ROLLUP`](#rollup-as-built) is done, and so is the first step of [windows](#windows-as-built). The design is from Claude, unless it says something else.
 
 ## In short
 

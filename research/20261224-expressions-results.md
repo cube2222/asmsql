@@ -91,4 +91,5 @@ These add to the [ones for sorting and limits](20261223-sorting-results.md#rules
 ## Open questions
 
 - Without statistics, as in JSON and CSV, nearly everything needs a check. Would it help to first try 32 bits, and to fall back if that fails?
-- Both other engines check `HAVING` conditions on keys before grouping, which is faster. For us, sums of groups that `HAVING` removes would then no longer fail. Do we want that?
+
+**Answered since then:** both other engines check `HAVING` conditions on keys before grouping, which is faster. For us, sums of groups that `HAVING` removes would then no longer fail. That's fine (Kuba, 2026-12-25), and comes with the [optimizer](20261225-optimizer-plan.md#what-follows-from-them).

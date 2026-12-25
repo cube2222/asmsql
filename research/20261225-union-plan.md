@@ -92,7 +92,7 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 | Joined with 1M rows | 200 | 201 | 300 | 43 |
 | Joins on both sides, then `UNION ALL` | 264 | 136 | 206 | 40 |
 
-**What to do about a joined `UNION ALL`:** each side could be the last stage of a join, and all of them pass their rows on to the same groups. Nobody has started on that.
+**What to do about a joined `UNION ALL`:** each side could be the last stage of a join, and all of them pass their rows on to the same groups. An agent has built that, and is testing it since the evening of 2026-12-25.
 
 **What didn't help:**
 

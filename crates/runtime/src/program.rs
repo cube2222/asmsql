@@ -5,12 +5,34 @@ use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     limit::{QueryMemory, Reservation},
 };
-use compiler::{Constants, Expr, ExprKind, First, FirstOfEach, Joins, Known, Origin, Pipelines, Plan, Program, Query, Schema, Statement, SubqueryId, Wanted};
+use compiler::{Constants, Expr, ExprKind, First, FirstOfEach, Joins, Known, Narrowing, Origin, Pipelines, Plan, Program, Query, Schema, Statement, SubqueryId, Wanted};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
+
+/// How subqueries run that depend on the query around them. Anything but the default is only for tests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubqueryOptions {
+    pub filters: SubqueryFilters,
+    /// Whether they always run for just the values that the outer rows have, instead of all of their own keys.
+    pub only_outer_values: bool,
+}
+
+/// Whether tables of the outer query filter a subquery that has the same key.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SubqueryFilters {
+    Never,
+    /// If a table has a condition that leaves few of its rows, and isn't larger than the tables of the subquery.
+    #[default]
+    Adaptive,
+    Always,
+}
+
+/// A table filters a subquery if at most one in this many of its rows are left. If more of the keys are needed, reading them again
+/// costs more than it saves.
+const FEW: usize = 3;
 
 /// A statement while it runs.
 pub struct Execution<'a> {
@@ -18,13 +40,32 @@ pub struct Execution<'a> {
     /// The tables of the statement.
     tables: &'a [Arc<Table>],
     memory: &'a QueryMemory,
-    cancel: &'a Cancel,
+    /// For the current program, which ends as soon as something in it fails.
+    cancel: RefCell<Cancel>,
     /// Results that can be needed by a later program.
     shared: RefCell<HashMap<SubqueryId, Stored<'a>>>,
     /// Those that several queries of this program read, by the number of the query, with how many of these haven't run yet.
     several: RefCell<HashMap<usize, (Stored<'a>, usize)>>,
     /// A subquery that failed, but maybe for no reason.
     failed: Cell<Option<SubqueryId>>,
+    /// How many queries are running that others wait for. Tells the tables apart that filter them.
+    depth: Cell<usize>,
+}
+
+/// What's needed of a table.
+#[derive(Clone, Copy)]
+struct Needed<'n, 'a> {
+    /// Only rows for which these are true.
+    conditions: &'n [Expr],
+    /// If it's the result of a subquery, only what has a match in these.
+    matches: Option<&'n Vec<Match<'a>>>,
+}
+
+/// Something that has to be the same in another table.
+struct Match<'a> {
+    table: Stored<'a>,
+    /// First about that table, and then about the one that needs the match.
+    keys: Vec<(Expr, Expr)>,
 }
 
 /// The result of a query as a table.
@@ -37,16 +78,19 @@ struct Stored<'a> {
 impl<'a> Execution<'a> {
     /// Returns the rows of the statement, and the names of their columns.
     pub fn run(engine: &'a Engine, statement: &Statement, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &'a Cancel) -> Result<(Rows, Vec<String>)> {
-        let execution = Execution { engine, tables, memory, cancel, shared: RefCell::default(), several: RefCell::default(), failed: Cell::default() };
+        let execution = Execution { engine, tables, memory, cancel: cancel.inner().into(), shared: RefCell::default(), several: RefCell::default(), failed: Cell::default(), depth: Cell::default() };
         let schemas: Vec<Schema> = tables.iter().map(|table| table.schema()).collect();
-        let mut known = Known::default();
+        let mut known = Known { all_failed: engine.options.subqueries.only_outer_values, ..Known::default() };
         loop {
             let result = execution.run_program(statement, &schemas, &mut known);
             match (result, execution.failed.take()) {
                 (Ok(Some(result)), _) => return Ok(result),
                 (Ok(None), _) => {}
                 // Then it only runs for what the query around it needs.
-                (Err(_), Some(subquery)) => _ = known.failed.insert(subquery),
+                (Err(_), Some(subquery)) => {
+                    known.failed.insert(subquery);
+                    execution.cancel.replace(cancel.inner());
+                }
                 (Err(error), None) => return Err(error),
             }
         }
@@ -71,29 +115,72 @@ impl<'a> Execution<'a> {
 
     /// Runs a plan, which can read the results of others in the program. These run first.
     pub fn rows(&self, program: &Program, plan: &Plan) -> Result<Rows> {
+        let cancel = &self.cancel.borrow().clone();
         let (engine, mut plan, hash_mask) = (self.engine, plan.clone().with_separate_joins(), self.engine.options.groups.hash_mask);
-        let mut stored = vec![];
         // What a join needs of its tables is known before they are.
         let has_results = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_) | Origin::Plan(_)));
         let joins = if has_results { Joins::new(&plan, hash_mask)? } else { None };
+        let (mut filters, needed) = match &joins {
+            Some(joins) => self.filters(program, &plan, joins)?,
+            None => (HashMap::new(), HashMap::new()),
+        };
+        let mut stored = vec![];
         for (number, (origin, schema)) in plan.tables_mut().into_iter().enumerate() {
             let conditions = joins.as_ref().map_or(&[][..], |joins| &joins.tables[number].filter);
-            stored.push(self.table(program, origin, schema, conditions)?);
-            if !matches!(origin, Origin::Table(_)) {
-                // Now, everything is known about it.
-                *schema = stored.last().expect("it was just added").table.schema();
+            let (table, is_known) = match filters.remove(&number) {
+                Some(table) => (table, false),
+                None => (self.table(program, origin, schema, Needed { conditions, matches: needed.get(&number) })?, matches!(origin, Origin::Table(_))),
+            };
+            if !is_known {
+                *schema = table.table.schema();
             }
+            stored.push(table);
         }
         let tables: Vec<Arc<Table>> = stored.iter().map(|stored| stored.table.clone()).collect();
         let rows = match Joins::new(&plan, hash_mask)? {
-            Some(joins) => engine.run_joins(&tables, &joins, self.memory, self.cancel)?,
-            None => engine.run_table(&tables[0], &Pipelines::new(&plan, hash_mask)?, self.memory, self.cancel)?,
+            Some(joins) => engine.run_joins(&tables, &joins, self.memory, cancel)?,
+            None => engine.run_table(&tables[0], &Pipelines::new(&plan, hash_mask)?, self.memory, cancel)?,
         };
         Ok(rows.with_constants(plan.constant_texts()))
     }
 
-    /// Only the rows are needed for which some conditions are true.
-    fn table(&self, program: &Program, origin: &Origin, schema: &Schema, conditions: &[Expr]) -> Result<Stored<'a>> {
+    /// Reads the tables of a join that filter its subqueries, and returns them, together with what each subquery is filtered by. Both
+    /// have the number of their table.
+    fn filters(&self, program: &Program, plan: &Plan, joins: &Joins) -> Result<(HashMap<usize, Stored<'a>>, HashMap<usize, Vec<Match<'a>>>)> {
+        let mode = self.engine.options.subqueries.filters;
+        let tables = plan.tables();
+        let is_subquery = |number: usize| match tables[number].0 {
+            Origin::Query(query) => program.queries[*query].uses == 1 && program.queries[*query].shared.is_none(),
+            _ => false,
+        };
+        let (mut filters, mut needed): (HashMap<usize, Stored>, HashMap<usize, Vec<Match>>) = (HashMap::new(), HashMap::new());
+        let mut tried = HashSet::new();
+        for Narrowing { table, subquery, keys } in joins.narrowings(&is_subquery) {
+            let (Origin::Table(_), Origin::Query(query)) = (tables[table].0, tables[subquery].0) else { continue };
+            let (origin, schema) = (tables[table].0, tables[table].1);
+            let (rows, conditions) = (schema.estimated_rows, &joins.tables[table].filter);
+            let is_worth_it = !conditions.is_empty() && rows <= rows_read(program, &program.queries[*query].plan);
+            if mode == SubqueryFilters::Never || mode == SubqueryFilters::Adaptive && !is_worth_it {
+                continue;
+            }
+            if tried.insert(table) {
+                let first = joins.tables[table].first;
+                let columns: Vec<usize> = plan.needed_columns().range(first..first + schema.columns.len()).map(|column| column - first).collect();
+                let most = (mode == SubqueryFilters::Adaptive).then_some(rows / FEW + 1);
+                let rows = self.rows(program, &Plan::some_rows(origin.clone(), schema.clone(), conditions, &columns, most))?;
+                if most.is_none_or(|most| rows.len() < most) {
+                    filters.insert(table, self.as_table(rows, &columns, schema)?);
+                }
+            }
+            if let Some(filter) = filters.get(&table) {
+                needed.entry(subquery).or_default().push(Match { table: filter.clone(), keys });
+            }
+        }
+        Ok((filters, needed))
+    }
+
+    fn table(&self, program: &Program, origin: &Origin, schema: &Schema, needed: Needed<'_, 'a>) -> Result<Stored<'a>> {
+        let Needed { conditions, matches } = needed;
         let from = |table: Arc<Table>| -> Result<Stored<'a>> { Ok(Stored { table, _reservation: Arc::new(self.memory.reserve(0)?) }) };
         match origin {
             Origin::Table(number) => from(self.tables[*number].clone()),
@@ -109,11 +196,8 @@ impl<'a> Execution<'a> {
                     entry.get_mut().1 -= 1;
                     return Ok(if entry.get().1 == 0 { entry.remove().0 } else { entry.get().0.clone() });
                 }
-                if query.shared.is_none() && query.uses == 1 && query.first_of_each.is_none() {
-                    // Its plan only has some of the columns.
-                    let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
-                    let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.map_columns(&position)).collect();
-                    return self.query(program, query, &query.plan.with_conditions(&conditions), schema);
+                if query.shared.is_none() && query.uses == 1 {
+                    return self.query_with_matches(program, query, schema, conditions, matches.map_or(&[], |matches| matches));
                 }
                 let stored = self.query(program, query, &query.plan, schema)?;
                 match query.shared {
@@ -125,6 +209,33 @@ impl<'a> Execution<'a> {
             }
             Origin::Joined => unreachable!("a join reads its own tables"),
         }
+    }
+
+    /// Runs a query that nothing else needs, so that it only has to return some rows.
+    fn query_with_matches(&self, program: &Program, query: &Query, schema: &Schema, conditions: &[Expr], matches: &[Match<'a>]) -> Result<Stored<'a>> {
+        // Its plan only has some of the columns.
+        let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
+        // If only the first rows count for each value that it carries, all others have to stay until then.
+        let mut plan = match query.first_of_each {
+            Some(_) => query.plan.clone(),
+            None => query.plan.with_conditions(&conditions.iter().map(|condition| condition.map_columns(&position)).collect::<Vec<_>>()),
+        };
+        let carried = query.first_of_each.map_or(0, |FirstOfEach { columns, .. }| query.names.len() - columns);
+        let depth = self.depth.get();
+        let id = |number: usize| (usize::MAX - depth, number);
+        for (number, Match { table, keys }) in matches.iter().enumerate() {
+            let keys = keys.iter().filter(|(_, own)| own.column_numbers().iter().all(|column| *column >= carried));
+            let keys: Vec<(Expr, Expr)> = keys.map(|(outer, own)| (outer.clone(), own.map_columns(&position))).collect();
+            if let Some(filtered) = plan.with_matches(Origin::Known(id(number)), table.table.schema(), &keys) {
+                plan = filtered;
+                self.shared.borrow_mut().insert(id(number), table.clone());
+            }
+        }
+        self.depth.set(depth + 1);
+        let result = self.query(program, query, &plan, schema);
+        self.depth.set(depth);
+        (0..matches.len()).for_each(|number| _ = self.shared.borrow_mut().remove(&id(number)));
+        result
     }
 
     /// The result of a query as a table, given its plan, which can have more conditions.
@@ -157,6 +268,16 @@ impl<'a> Execution<'a> {
         let table = MemoryTable::of_result(rows, outputs, &schema.columns, self.engine.options.threads);
         Ok(Stored { table: Arc::new(table.into()), _reservation: Arc::new(reservation) })
     }
+}
+
+/// How many rows the largest table has that a plan reads.
+fn rows_read(program: &Program, plan: &Plan) -> usize {
+    let rows = |(origin, schema): (&Origin, &Schema)| match origin {
+        Origin::Query(number) => rows_read(program, &program.queries[*number].plan),
+        Origin::Plan(plan) => rows_read(program, plan),
+        _ => schema.estimated_rows,
+    };
+    plan.tables().into_iter().map(rows).max().unwrap_or(0)
 }
 
 /// What a subquery stands for, given its first rows.

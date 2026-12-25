@@ -211,7 +211,7 @@ impl Joining<'_, '_> {
 
     /// Makes a query for it, whose result is a table. Returns its columns, and what has to be true for its rows to match the outer ones.
     fn table(&self, only_aggregates: bool, scope: &mut dyn Scope) -> Result<(Vec<Expr>, Inputs, JoinTree, Option<Expr>)> {
-        let (carried, on) = match self.own_keys(only_aggregates).filter(|_| !self.context.known.failed.contains(&self.id)) {
+        let (carried, on) = match self.own_keys(only_aggregates).filter(|_| !self.has_failed()) {
             Some(keys) => self.with_own_keys(keys, scope)?,
             None => self.with_outer_values(scope)?,
         };
@@ -230,6 +230,12 @@ impl Joining<'_, '_> {
         };
         let on = on.into_iter().zip(keys).map(same).collect::<Result<Vec<Expr>>>()?.into_iter().reduce(types::and);
         Ok((columns.into_iter().map(|column| column.expr).collect(), inputs, tree, on))
+    }
+
+    /// Whether it can't run for all of its own keys.
+    fn has_failed(&self) -> bool {
+        let known = self.context.known;
+        !self.look.outer.is_empty() && (known.all_failed || known.failed.contains(&self.id))
     }
 
     /// Whether its tables can become a part of the join.

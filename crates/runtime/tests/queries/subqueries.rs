@@ -1,8 +1,8 @@
 //! Subqueries of all kinds, compared with DuckDB. Random ones are nested up to five levels deep, in every place where an expression
 //! can be.
 
-use crate::{common::*, joins::{compare_real, tpch_query}, memory::table};
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type};
+use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, orders::random_rule};
+use runtime::{Engine, JoinOptions, MemoryColumn, MemoryTable, Options, SubqueryFilters, SubqueryOptions, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -328,6 +328,19 @@ struct From {
     names: Vec<Named>,
 }
 
+/// Engines that run subqueries in different ways: with and without a filter from the query around them, and for all keys or just for the
+/// values that the outer rows have. They also read tables in different orders.
+fn all_ways(seed: u64) -> Vec<Engine> {
+    let default = SubqueryOptions::default();
+    let options = [
+        (default, JoinOptions::default()),
+        (SubqueryOptions { filters: SubqueryFilters::Never, ..default }, JoinOptions::default()),
+        (SubqueryOptions { filters: SubqueryFilters::Always, ..default }, JoinOptions { rule: random_rule(seed), ..Default::default() }),
+        (SubqueryOptions { only_outer_values: true, ..default }, JoinOptions { rule: random_rule(seed + 1), ..Default::default() }),
+    ];
+    options.into_iter().enumerate().map(|(i, (subqueries, joins))| Engine::new(Options { threads: 1 + i % 3, subqueries, joins, ..Default::default() })).collect()
+}
+
 /// How queries did.
 #[derive(Default)]
 struct Outcome {
@@ -343,7 +356,8 @@ struct Outcome {
 /// Runs queries on all engines, and compares them with DuckDB.
 fn compare(setup: &str, engines: &[Engine], queries: &[String], outcome: &mut Outcome) {
     for (query, expected) in queries.iter().zip(results(setup, queries)) {
-        for engine in engines {
+        for (way, engine) in engines.iter().enumerate() {
+            let named = format!("{query} -- way {way}");
             match (&expected, engine.query(query)) {
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::Unsupported(reason)))) => {
                     let (count, shortest) = outcome.unsupported.entry(reason).or_insert((0, query.clone()));
@@ -352,7 +366,7 @@ fn compare(setup: &str, engines: &[Engine], queries: &[String], outcome: &mut Ou
                         *shortest = query.clone();
                     }
                 }
-                (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(query, ours, rows))) {
+                (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(&named, ours, rows))) {
                     Ok(()) => outcome.same += 1,
                     Err(error) => outcome.wrong.push(error.downcast_ref::<String>().cloned().unwrap_or_default()),
                 },
@@ -366,7 +380,7 @@ fn compare(setup: &str, engines: &[Engine], queries: &[String], outcome: &mut Ou
     }
 }
 
-/// For looking at a single query, with the tables of `SUBQUERY_SEED`: prints our rows and DuckDB's for each of the lines in
+/// For looking at a single query, with the tables of `SUBQUERY_SEED`, and one of the [`all_ways`] in `SUBQUERY_WAY`: prints our rows and DuckDB's for each of the lines in
 /// `SUBQUERY_SQL`.
 #[test]
 #[ignore]
@@ -376,8 +390,11 @@ fn try_queries() {
     let tables = random_tables(&mut Random(seed));
     let directory = Directory::new("subqueries-try");
     let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-    let mut engine = engine();
-    TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
+    let mut engines = all_ways(seed);
+    for engine in &mut engines {
+        TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
+    }
+    let engine = &engines[std::env::var("SUBQUERY_WAY").map_or(0, |way| way.parse().unwrap())];
     for (query, expected) in queries.iter().zip(results(&setup, &queries)) {
         let sorted = |mut rows: Vec<Row>| {
             rows.sort();
@@ -397,7 +414,7 @@ fn random_subqueries(correlated: Correlated) {
         let tables = random_tables(&mut random);
         let directory = Directory::new(&format!("subqueries-test-{correlated:?}-{seed}"));
         let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-        let mut engines = vec![engine(), Engine::new(Options { threads: 1, ..Default::default() })];
+        let mut engines = all_ways(seed);
         for engine in &mut engines {
             TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
         }
@@ -432,9 +449,11 @@ fn compare_fixed(name: &str, queries: &[&str]) {
         let tables = random_tables(&mut Random(seed));
         let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
         let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-        let mut engine = engine();
-        TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
-        compare(&setup, &[engine], &queries, &mut outcome);
+        let mut engines = all_ways(seed);
+        for engine in &mut engines {
+            TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
+        }
+        compare(&setup, &engines, &queries, &mut outcome);
     }
     let Outcome { unsupported, only_fails_in_duckdb, wrong, .. } = outcome;
     assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), wrong[0]);
@@ -469,6 +488,27 @@ fn values_in_all_places() {
         "SELECT EXISTS (SELECT * FROM b LIMIT 0), EXISTS (SELECT count(*) FROM b WHERE false), EXISTS (SELECT x FROM b ORDER BY x OFFSET 3)",
         "SELECT CASE WHEN EXISTS (SELECT 1 FROM b WHERE k = 100) THEN 1 ELSE 0 END, count(*) FROM a",
     ]);
+}
+
+/// Several subqueries and tables that all have the same key. Only some of them say which rows of the others are needed.
+#[test]
+fn with_the_same_key() {
+    let value = "(SELECT count(*) FROM b WHERE b.k = a.k)";
+    let others = ["EXISTS (SELECT * FROM c WHERE c.k = a.k)", "NOT EXISTS (SELECT * FROM c WHERE c.k = a.k)", "a.k IN (SELECT k FROM c)", "(SELECT count(*) FROM c WHERE c.k = a.k) > 1"];
+    let mut queries = vec![];
+    for other in others {
+        queries.push(format!("SELECT id, {value}, {other} FROM a"));
+        queries.push(format!("SELECT id, {value} FROM a WHERE {other}"));
+        queries.push(format!("SELECT id, {value} FROM a WHERE {other} OR x > 5"));
+        queries.push(format!("SELECT id FROM a WHERE x > {value} AND {other}"));
+    }
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+        queries.push(format!("SELECT a.id, d.id, {value} FROM a {join} d ON a.k = d.k"));
+        queries.push(format!("SELECT a.id, d.id, {value} FROM a {join} d ON a.k = d.k AND d.x > 5 WHERE a.x > 0"));
+        queries.push(format!("SELECT a.id, s.n FROM a {join} (SELECT k, count(*) AS n FROM b GROUP BY k) AS s ON a.k = s.k AND a.x > 5"));
+        queries.push(format!("SELECT a.id, d.id, s.n FROM a {join} (SELECT k, count(*) AS n FROM b GROUP BY k) AS s ON a.k = s.k LEFT JOIN d ON d.k = a.k AND d.x > 5"));
+    }
+    compare_fixed("the same key", &queries.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 /// All that connects these with the query around them are equalities.

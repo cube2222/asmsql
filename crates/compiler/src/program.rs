@@ -111,6 +111,8 @@ pub struct Known {
     pub results: HashMap<SubqueryId, Schema>,
     /// Those that failed when they ran for all of their keys. They only run for the ones that outer rows have then.
     pub failed: HashSet<SubqueryId>,
+    /// Whether all of them should do that. For tests.
+    pub all_failed: bool,
 }
 
 impl Query {
@@ -357,7 +359,7 @@ impl Plan {
 
     /// Removes the columns of the result that aren't among these, and all aggregates that aren't needed anymore. Returns which columns
     /// of the tables still are.
-    fn keep_columns(&mut self, outputs: &BTreeSet<usize>) -> BTreeSet<usize> {
+    pub(crate) fn keep_columns(&mut self, outputs: &BTreeSet<usize>) -> BTreeSet<usize> {
         let Plan::Project { input, columns } = self else { unreachable!("the front end picks columns at the end") };
         let mut number = 0;
         columns.retain(|_| {

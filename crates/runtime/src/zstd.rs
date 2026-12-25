@@ -124,16 +124,28 @@ pub mod tests {
     };
 
     /// Decompresses a page in all ways. Returns the sizes of its pieces.
-    fn check(page: &[u8], expected: &[u8], name: &str) -> Vec<usize> {
-        let (_guard, page) = Guarded::at_end(page, 64);
-        let room = || Guarded::new(expected.len() + SLACK);
-        let out = room();
+    fn check(data: &[u8], expected: &[u8], name: &str) -> Vec<usize> {
+        // Nothing after the padding can be read, and nothing after the slack can be written.
+        let (_guard, page) = Guarded::at_end(data, 64);
+        let (_out_guard, out) = Guarded::at_end(expected, SLACK);
+        let out = out.as_ptr().cast_mut();
         unsafe {
-            decompress(page, out.start(), expected.len());
-            assert!(from_raw_parts(out.start(), expected.len()) == expected, "{name}");
+            out.write_bytes(0xee, expected.len());
+            decompress(page, out, expected.len());
+            assert!(from_raw_parts(out, expected.len()) == expected, "{name}");
+        }
+        // The same for what comes before them. The smallest header of a page has more than this.
+        const BEFORE: usize = 16;
+        let start = Guarded::new(BEFORE + data.len() + 64);
+        let out = Guarded::new(expected.len() + SLACK);
+        unsafe {
+            let page = start.start().add(BEFORE);
+            page.copy_from_nonoverlapping(data.as_ptr(), data.len());
+            decompress(from_raw_parts(page, data.len()), out.start(), expected.len());
+            assert!(from_raw_parts(out.start(), expected.len()) == expected, "{name}, at the start");
         }
         let in_pieces = |first_step: usize| {
-            let out = room();
+            let out = Guarded::new(expected.len() + SLACK);
             let pieces = unsafe { Pieces::new(page, out.start(), expected.len(), first_step) };
             let (all, sizes): (Vec<&[u8]>, Vec<usize>) = pieces.map(|(Piece::InPlace(bytes) | Piece::Buffered(bytes))| (bytes, bytes.len())).unzip();
             assert!(all.concat() == expected, "{name}, in pieces with a first step of {first_step}");
@@ -142,6 +154,41 @@ pub mod tests {
         in_pieces(100);
         in_pieces(usize::MAX);
         in_pieces(FIRST_STEP)
+    }
+
+    /// Several pages at once, of any size.
+    #[test]
+    fn several_pages() {
+        let mut random = Random(3);
+        for i in 0..200 {
+            let pages: Vec<(Vec<u8>, Vec<u8>)> = (0..1 + random.below(6))
+                .map(|_| {
+                    let most = [10, 5000, 300_000][random.below(3)];
+                    let len = random.below(most);
+                    let sample = samples(len).swap_remove(random.below(7));
+                    (compress(&sample, &mut |n| random.below(n)), sample)
+                })
+                .collect();
+            let guarded: Vec<_> = pages.iter().map(|(page, sample)| (Guarded::at_end(page, 64), Guarded::at_end(sample, SLACK))).collect();
+            let task = |((_, page), (_, out)): &((_, &'static [u8]), (_, &'static [u8]))| {
+                unsafe { out.as_ptr().cast_mut().write_bytes(0xee, out.len()) };
+                Task::new(page, out.as_ptr().cast_mut(), out.len())
+            };
+            unsafe { finish(&mut guarded.iter().map(task).collect::<Vec<_>>()) };
+            assert!(pages.iter().zip(&guarded).all(|((_, sample), (_, (_, out)))| sample == out), "pages {i}");
+        }
+    }
+
+    /// The highest levels have the longest matches and the most different tables.
+    #[test]
+    fn all_levels() {
+        for (i, sample) in samples(300_000).into_iter().enumerate() {
+            for level in (-7..=22).chain([-100]) {
+                let mut page = vec![0; zstd_safe::compress_bound(sample.len())];
+                let len = zstd_safe::compress(&mut page[..], &sample, level).unwrap();
+                check(&page[..len], &sample, &format!("sample {i} at level {level}"));
+            }
+        }
     }
 
     #[test]

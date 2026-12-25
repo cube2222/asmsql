@@ -82,6 +82,7 @@ Source: `cargo bench -p cli -- "distinct, "`
 **What's different from the plan:**
 
 - **Without a key, there's sometimes still a second grouping:** if other aggregates are calculated as well, or if the value can be null. If all aggregates are about the same value, its nulls are filtered out before, so that this isn't needed.
+  - **There was a bug in that at first:** if the filter of the query failed for such a row, the query succeeded instead of failing. Now nulls are only filtered out early if the filter can't fail. (Fixed on 2026-12-25)
 - **`SELECT DISTINCT ... LIMIT 10` stops reading** once it has enough groups, and so does `GROUP BY` without aggregates. It doesn't if a row could fail.
 - **Finding out which slots of a table are used,** without a branch for each, made all kinds of `GROUP BY` faster. With only different keys, it took 56 instead of 73 ms of CPU time.
 

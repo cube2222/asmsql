@@ -12,7 +12,6 @@ As of 2026-12-25, 01:00. This is for whoever continues this session. Remove what
 |---|---|
 | `joins` | [Tables and lookups](research/20261224-joins-plan.md#who-builds-what): bitmaps that count, generated kernels, Bloom filters, building in parallel. It also built the base |
 | `order` | The choice of the join order: samples, the rule, filters between tables, skipping row groups |
-| `distinct` | Simple subqueries in `FROM`, merged into the query around them (Q7, Q8 and Q9 of TPC-H). Also `count(a = 1)`, and nanoseconds plus intervals. It also built distinct counts |
 
 **Pending,** in this order:
 
@@ -65,8 +64,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After the third slice | 13 | 1 |
 | After strings and floats | 31 | 2 |
 | After the [functions](research/20261224-functions-plan.md) | 35 | 2 |
-| Today, with [distinct counts](research/20261224-distinct-plan.md) and simple joins | 43 | 8 |
-| After the rest of [joins](research/20261224-joins-plan.md) | 43 | 11 |
+| Today, with [distinct counts](research/20261224-distinct-plan.md), inner [joins](research/20261224-joins-plan.md) and simple subqueries | 43 | 11 |
 | After subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
@@ -141,7 +139,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB, but they aren't fast yet. **Running now:** one agent makes [tables and lookups](research/20261224-joins-plan.md#who-builds-what) fast, one builds the choice of the order, and one the simple [subqueries in `FROM`](research/20261224-joins-plan.md#choices). Outer, semi and anti joins come after that, because they change the same files.
+**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB, but they aren't fast yet. **Running now:** one agent makes [tables and lookups](research/20261224-joins-plan.md#who-builds-what) fast, and one builds the choice of the order. [Simple subqueries](research/20261224-joins-plan.md#simple-subqueries) in `FROM` are done since 2026-12-25. Outer, semi and anti joins come after that, because they change the same files.
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.
@@ -155,7 +153,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. **[Done](research/20261224-distinct-plan.md#results)** on 2026-12-24, together with `SELECT DISTINCT`, and `sum` and `avg` with `DISTINCT`.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
-- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle all of these is in a [suggested plan](research/20261225-subqueries-plan.md), which Kuba hasn't agreed to yet.
+- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them, and [three of these run](research/20261224-joins-plan.md#simple-subqueries) since 2026-12-25. How to handle the others is in a [suggested plan](research/20261225-subqueries-plan.md), which Kuba hasn't agreed to yet.
 
 **Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.
 
@@ -271,7 +269,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/mod.rs        SQL → plan. Rejects everything that isn't supported
   src/front_end/expression.rs   expressions: names, constants, aggregates
   src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
-  src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, and finding columns by their names
+  src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
   src/joins/                  queries over several tables: splitting their conditions, and the rule that decides which table is read when
   src/build/mod.rs            plan → pipelines

@@ -274,7 +274,7 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 
 **Where both engines agree, we do the same:** null never matches, `NaN` matches `NaN`, and 0 matches -0. `SELECT *` has the columns of all tables, but those in `USING` only once. A name that exists in two tables is an error. (Tried on 2026-12-24 with DuckDB 2.0.1 and DataFusion 56.0.0)
 
-**11 of TPC-H's 22 queries will run:** 1, 3, 5 to 10, 12, 14 and 19. Three of them need simple [subqueries in `FROM`](#choices).
+**11 of TPC-H's 22 queries run** since 2026-12-25: 1, 3, 5 to 10, 12, 14 and 19. Three of them need [simple subqueries](#simple-subqueries).
 
 ## The base
 
@@ -314,10 +314,20 @@ Source: `cargo bench -p cli -- "joins,"`
 
 - **Keys whose calculation or conversion can fail,** such as `a.x + 1 = b.y`, or a `BIGINT` with a `DECIMAL(18, 3)`. DuckDB and DataFusion can do these.
 - **`NATURAL JOIN`,** and joins in brackets.
+- **Text from `CASE` or `coalesce` as a key,** such as `a.s = coalesce(b.s, 'x')`. Each value of a `CASE` is compared on its own, so it isn't an equality anymore. The error then says that there's no condition with an equality, which is confusing.
 - **Conditions on one table that can fail** are only checked at the end, so they don't make a stored table smaller.
 - **Stages run one after the other,** and one thread builds each hash table.
 
 **Where a query could have more than 2^32 rows after joining,** and has groups, it's built for that many, and fails if there really are more. Multiplying the most matches of all tables often gives a far too high number, so it doesn't fail right away.
+
+## Simple subqueries
+
+**Built** on 2026-12-25. Subqueries in `FROM` that only choose, calculate and filter rows are [merged into the query around them](#choices), also over several levels, with joins inside, and next to other tables. Their columns are simply expressions over the tables, which go wherever the names are used. So nothing after the front end knows about them, and unused columns are never read or calculated.
+
+- **`WITH` works in the same way.** If a name is used several times, its tables are read as often.
+- **Names for columns,** as in `FROM (SELECT ...) AS s (a, b)`, also work for tables.
+- **Everything else in a subquery is an error so far:** groups, `DISTINCT`, `ORDER BY` and `LIMIT`. There's a [suggested plan](20261225-subqueries-plan.md) for these.
+- **TPC-H's Q7, Q8 and Q9** run as they are in the benchmark, and give the same results as in DuckDB with any table as the last one.
 
 ## Who builds what
 
@@ -343,7 +353,7 @@ Source: `cargo bench -p cli -- "joins,"`
 
 1. **Agreed: the approach itself,** which means choosing the last table with samples and real numbers, instead of a classical optimizer that searches through all orders with estimates. The [optimizer note](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) had planned "a proper way to choose the join order", and this would be it.
 2. **Agreed: no promised order of rows for joins** without `ORDER BY`. Otherwise, we couldn't choose the last table freely. DuckDB returned a different order in each of three runs.
-3. **Agreed: simple subqueries in `FROM`,** without groups or limits, are merged into the query around them. It's a small addition, and Q7, Q8 and Q9 will then run as well.
+3. **Agreed: simple subqueries in `FROM`,** without groups or limits, are merged into the query around them. It's a small addition, and Q7, Q8 and Q9 then run as well. [Built](#simple-subqueries).
 4. **Agreed: the Join Order Benchmark** as another indicator besides TPC-H. It has 113 queries over real movie data with 21 tables, up to 17 joins, and columns that depend on each other. TPC-H's data is too even to show bad estimates. The data is 3.6 GB as CSV, and [CWI](https://event.cwi.nl/da/job/imdb.tgz) still offers it. The queries are on [GitHub](https://github.com/gregrahn/join-order-benchmark).
 
 ## Loose ideas

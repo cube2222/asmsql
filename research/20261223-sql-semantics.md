@@ -131,6 +131,7 @@ The scripts for this weren't kept.
 
 - **Regular expressions follow RE2** otherwise, which is what DuckDB uses. Another exception is `\B`, which never matches in the middle of a character. In RE2 it does, and then DuckDB fails, because half a character isn't valid text.
 - **Timestamps in UTC** are read as plain ones.
+- **An interval with several parts,** such as months and days: only the final result has to be in range, as in DuckDB.
 
 Tried with DuckDB 2.0.1 and DataFusion 56.0.0, partly by the agent that built it. The scripts weren't kept.
 
@@ -195,7 +196,13 @@ They agree that a name in two tables is an error, also in `ORDER BY x` after `SE
 
 ### Subqueries
 
-What the two do with 52 small queries is in the [plan for subqueries](20261225-subqueries-plan.md#what-the-other-two-do). They return the same values for everything that both can run, but DuckDB can run more.
+For [simple ones in `FROM`](20261224-joins-plan.md#simple-subqueries), tried on 2026-12-25 by the agent that built them:
+
+- **Two columns with the same name** in a subquery: the first one is meant, as in both.
+- **`FROM t AS s (a, b)`** with fewer names than columns: the others keep their names, as in DuckDB. DataFusion rejects it.
+- **The name of a column in the result** has no quotes, as in DuckDB, so `SELECT "IsMobile"` is called `IsMobile`.
+
+What the two do with 52 other small queries is in the [plan for subqueries](20261225-subqueries-plan.md#what-the-other-two-do). They return the same values for everything that both can run, but DuckDB can run more.
 
 ## They agree
 

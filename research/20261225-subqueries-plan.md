@@ -4,7 +4,7 @@ For the last part of [step 4](../current_status.md#4-distinct-counts-functions-a
 
 **Status: a suggestion from Claude.** Kuba hasn't agreed to anything here yet. What's to decide is at the [end](#choices).
 
-Simple subqueries in `FROM`, which only choose, calculate and filter rows, will be [merged into the query around them](20261224-joins-plan.md#choices), and an agent is building that right now. This plan is about all others.
+Simple subqueries in `FROM`, which only choose, calculate and filter rows, are [merged into the query around them](20261224-joins-plan.md#simple-subqueries) already. This plan is about all others.
 
 ## In short
 

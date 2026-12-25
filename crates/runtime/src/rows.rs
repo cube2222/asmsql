@@ -51,8 +51,8 @@ pub struct Results<'a> {
     failed: Mutex<Option<Error>>,
     /// Whether strings stay until there's a result, so that writers don't have to copy them.
     strings_stay: bool,
-    /// The fewest numbers that a writer has before it looks for rows to leave out, see [`Writer::leave_out_at`].
-    fewest: usize,
+    /// How many numbers all writers have together, if they leave out rows.
+    collected: AtomicUsize,
 }
 
 impl<'a> Results<'a> {
@@ -82,7 +82,7 @@ impl<'a> Results<'a> {
             can_stop: !query.can_fail,
             failed: Mutex::new(None),
             strings_stay,
-            fewest: LARGEST_CHUNK,
+            collected: AtomicUsize::new(0),
         }
     }
 
@@ -168,6 +168,10 @@ const SMALL_PIECE: usize = 1 << 12;
 /// The largest size of a new chunk, in numbers, unless a single batch needs more.
 const LARGEST_CHUNK: usize = 1 << 17;
 
+/// Once all writers together have this many numbers, they look for rows to leave out. Sorting all rows at the end, with all threads, is faster.
+/// So this is only for keeping queries from needing more and more memory.
+const MANY: usize = (256 << 20) / 8;
+
 /// A thread's end of the result.
 pub struct Writer<'a> {
     shared: &'a Results<'a>,
@@ -175,7 +179,7 @@ pub struct Writer<'a> {
     width: usize,
     /// Only one if just the best rows are needed.
     chunks: Vec<Chunk<'a>>,
-    /// If only the first rows of each group are needed: with how many numbers it leaves out all others that it has so far.
+    /// If only the first rows of each group are needed: with how many numbers it's worth it to look for others.
     leave_out_at: usize,
     was_worth_it: bool,
     /// How many numbers were added since the last piece started.
@@ -200,7 +204,7 @@ impl<'a> Writer<'a> {
             shared,
             width: order.map_or(shared.query.width, |order| order.words),
             chunks: vec![],
-            leave_out_at: if order.is_some_and(|order| order.first_of_each.is_some()) { shared.fewest } else { usize::MAX },
+            leave_out_at: if order.is_some_and(|order| order.first_of_each.is_some()) { LARGEST_CHUNK } else { usize::MAX },
             was_worth_it: true,
             in_piece: 0,
             morsel: 0,
@@ -262,7 +266,7 @@ impl<'a> Writer<'a> {
         } else if let Some(order) = &self.shared.query.order
             && let Some(of) = order.first_of_each
             && self.leave_out_at < usize::MAX
-            && self.chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>() >= self.leave_out_at
+            && self.has_to_leave_out(new)
         {
             self.leave_out_others(order, of)?;
         } else {
@@ -271,11 +275,22 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn count_numbers(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.numbers.len()).sum()
+    }
+
+    /// Whether rows have to be left out, given how many numbers were just added.
+    fn has_to_leave_out(&self, new: usize) -> bool {
+        let all = self.shared.collected.fetch_add(new, Relaxed) + new;
+        (all >= MANY || self.shared.memory.is_scarce()) && self.count_numbers() >= self.leave_out_at
+    }
+
     /// Only keeps the first rows of each group. The strings of the last rows don't have a copy yet.
     fn leave_out_others(&mut self, order: &Order, of: FirstOfGroups) -> Result<()> {
-        let before = self.chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>();
+        let before = self.count_numbers();
         let kept = sort::firsts(self.shared, order, of, std::mem::take(&mut self.chunks))?;
         let left = kept.numbers.len();
+        self.shared.collected.fetch_sub(before - left, Relaxed);
         self.chunks.push(kept);
         self.in_piece = left;
         self.replace_texts(left)?;
@@ -283,7 +298,7 @@ impl<'a> Writer<'a> {
         // wasn't worth it twice in a row, it won't be.
         let is_worth_it = left <= before / 4 * 3;
         self.leave_out_at = match (is_worth_it, self.was_worth_it) {
-            (true, _) => (2 * left).max(self.shared.fewest),
+            (true, _) => LARGEST_CHUNK.max(2 * left),
             (false, true) => 4 * before,
             (false, false) => usize::MAX,
         };

@@ -89,7 +89,8 @@ impl<'r> Rows<'r> {
         self.numbers.len() / self.size()
     }
 
-    fn row(&self, number: usize) -> &'r [i64] {
+    /// Only as long as the part exists, which this can't know about pointers.
+    fn row(&self, number: usize) -> &[i64] {
         let own = &self.numbers[number * self.size()..][..self.size()];
         if self.are_pairs { unsafe { std::slice::from_raw_parts(own[1] as *const i64, self.words) } } else { own }
     }
@@ -128,7 +129,7 @@ fn middle(count: usize) -> Range<usize> {
 
 /// Some neighboring rows of a group, which is all that its part has of it.
 enum Piece {
-    /// They are sorted, as what is moved for each row.
+    /// Copies of them, in order. Pointers wouldn't do, because parts that are too large are split again, into memory that only exists for that long.
     Sorted(Vec<i64>),
     /// All rows of a task, by its number.
     Task { number: usize, rows: usize },
@@ -158,7 +159,6 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
     let groups = &Groups { middle: middle_of, order };
     let (words, kernel) = (order.words, &GroupKernel::new(&order.output));
     let are_pairs = words > compiler::MOST_WORDS_TO_MOVE;
-    let size = if are_pairs { 2 } else { words };
     // Turns some rows, or pairs, into rows of the result.
     let result = |numbers: &[i64]| -> Result<Vec<i64>> {
         let sorted = if are_pairs { Sorted::Pairs(numbers) } else { Sorted::Rows(numbers) };
@@ -188,7 +188,7 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
             while at < rows.len() {
                 let end = rows.end_of_group(at, groups);
                 if at == 0 || end == rows.len() {
-                    edges.push(Edge { place: (start.max(place), at), row: rows.row(at).to_vec(), piece: Piece::Sorted(rows.some(at..end).to_vec()) });
+                    edges.push(Edge { place: (start.max(place), at), row: rows.row(at).to_vec(), piece: Piece::Sorted((at..end).flat_map(|row| rows.row(row)).copied().collect()) });
                 } else {
                     let middle = middle(end - at);
                     wanted.extend_from_slice(rows.some(at + middle.start..at + middle.end));
@@ -219,17 +219,16 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
             let mut last: Option<Vec<i64>> = None;
             for edge in group.iter_mut() {
                 let Piece::Sorted(numbers) = &mut edge.piece else { unreachable!("all of them are sorted") };
-                let row = |numbers: &[i64], number: usize| Rows { numbers, words, are_pairs }.row(number).to_vec();
-                if last.as_ref().is_some_and(|last| groups.same_value(last, &row(numbers, 0))) {
-                    numbers.drain(..size);
+                if last.as_ref().is_some_and(|last| groups.same_value(last, &numbers[..words])) {
+                    numbers.drain(..words);
                 }
                 if !numbers.is_empty() {
-                    last = Some(row(numbers, numbers.len() / size - 1));
+                    last = Some(numbers[numbers.len() - words..].to_vec());
                 }
             }
         }
         let count = |edge: &Edge| match &edge.piece {
-            Piece::Sorted(numbers) => numbers.len() / size,
+            Piece::Sorted(numbers) => numbers.len() / words,
             Piece::Task { rows, .. } => *rows,
         };
         let middle = middle(group.iter().map(count).sum());
@@ -239,7 +238,9 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
             let here = middle.start.clamp(start, end) - start..middle.end.clamp(start, end) - start;
             match &edge.piece {
                 _ if here.is_empty() => {}
-                Piece::Sorted(numbers) => wanted.extend_from_slice(&numbers[here.start * size..here.end * size]),
+                Piece::Sorted(numbers) => for row in numbers[here.start * words..here.end * words].chunks_exact(words) {
+                    if are_pairs { wanted.extend([row[0], row.as_ptr() as i64]) } else { wanted.extend_from_slice(row) }
+                },
                 Piece::Task { number, .. } => in_tasks.push((*number, here)),
             }
             start = end;

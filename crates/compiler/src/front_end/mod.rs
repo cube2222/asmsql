@@ -5,15 +5,15 @@ mod expression;
 mod tables;
 mod types;
 
-use crate::{Error, Expr, ExprKind, Plan, Result, Schema, SortKey, Type};
+use crate::{Error, Expr, ExprKind, Plan, Result, Schema, SortKey, Type, UnsupportedColumn};
+use dialect::QueryDialect;
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
 use sqlparser::{
     ast::{self, SelectItem, SetExpr, Statement},
-    dialect::DuckDbDialect,
     parser::{Parser, ParserError},
     tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
-use tables::{FromClause, TableScope, Tables};
+use tables::{FromClause, QueryInput, TableScope, Tables};
 
 #[derive(Debug, PartialEq)]
 pub struct Query {
@@ -26,18 +26,27 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(Error::Unsupported(what.to_string()))
 }
 
-/// `schema_of` looks up a table by name. It's called for each table in `FROM`, in order.
+/// `schema_of` looks up a table by name. It's called for each table in `FROM`, in order, also in subqueries.
 pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
     let statements = statements(sql).map_err(Error::from)?;
-    let query = Clauses::new(statements)?;
-    let from = FromClause::new(&query.select.from)?;
-    let schemas = from.tables.iter().map(|table| &table.name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
-    let (tables, joined) = from.resolve(schemas)?;
-    Ok(query.resolve(tables, joined)?)
+    let [Statement::Query(query)] = &statements[..] else { return Ok(unsupported("anything but a single query")?) };
+    let query = Clauses::new(query, &[])?;
+    let schemas = query.from.tables().into_iter().map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
+    Ok(query.resolve(schemas)?)
+}
+
+/// In a module of its own, because the macro needs the usual `Result`.
+mod dialect {
+    use sqlparser::{derive_dialect, dialect::DuckDbDialect};
+
+    derive_dialect!(QueryDialect, DuckDbDialect, preserve_type_id = true, overrides = {
+        // Otherwise, `count(a = 1)` is a function with an argument that's called `a`. DuckDB itself doesn't have that either.
+        supports_named_fn_args_with_eq_operator = false,
+    });
 }
 
 fn statements(sql: &str) -> std::result::Result<Vec<Statement>, ParserError> {
-    let tokens = Tokenizer::new(&DuckDbDialect {}, sql).tokenize_with_location()?;
+    let tokens = Tokenizer::new(&QueryDialect::new(), sql).tokenize_with_location()?;
     // The parser doesn't know this type in front of a string, but it knows another name for it.
     let is_name = |token: &Token| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("timestamp_ns"));
     let mut result = vec![];
@@ -50,37 +59,44 @@ fn statements(sql: &str) -> std::result::Result<Vec<Statement>, ParserError> {
             result.push(token.clone());
         }
     }
-    Parser::new(&DuckDbDialect {}).with_tokens_with_locations(result).parse_statements()
+    Parser::new(&QueryDialect::new()).with_tokens_with_locations(result).parse_statements()
 }
 
 /// The parts of a query that are supported.
-struct Clauses {
-    select: ast::Select,
-    order_by: Option<ast::OrderByKind>,
-    limit: Option<ast::Expr>,
-    offset: Option<ast::Expr>,
+struct Clauses<'a> {
+    select: &'a ast::Select,
+    from: FromClause<'a>,
+    order_by: Option<&'a ast::OrderByKind>,
+    limit: Option<&'a ast::Expr>,
+    offset: Option<&'a ast::Expr>,
 }
 
 /// A column of the result.
+#[derive(Clone)]
 struct Output {
     expr: Expr,
     name: String,
 }
 
-impl Clauses {
-    /// Checks that the query has no other parts.
-    fn new(mut statements: Vec<Statement>) -> Result<Clauses> {
-        let (Some(Statement::Query(query)), true) = (statements.pop(), statements.is_empty()) else {
-            return unsupported("anything but a single query");
-        };
+/// The columns of a table or a subquery. Some may not be supported, which only matters if they are used.
+#[derive(Default)]
+struct Columns {
+    supported: Vec<Output>,
+    unsupported: Vec<UnsupportedColumn>,
+}
+
+impl<'a> Clauses<'a> {
+    /// Checks that the query has no other parts. `named` are the subqueries from `WITH` around it.
+    fn new(query: &'a ast::Query, named: &[&'a ast::Cte]) -> Result<Clauses<'a>> {
         let text = query.to_string();
-        let ast::Query { body, order_by, limit_clause, .. } = *query;
-        let SetExpr::Select(select) = *body else { return unsupported(text) };
-        let order_by = order_by.map(|order_by| order_by.kind);
+        let ast::Query { with, body, order_by, limit_clause, .. } = query;
+        let SetExpr::Select(select) = &**body else { return unsupported(text) };
+        let order_by = order_by.as_ref().map(|order_by| &order_by.kind);
         let (limit, offset) = match limit_clause {
-            Some(ast::LimitClause::LimitOffset { limit, offset, .. }) => (limit, offset.map(|offset| offset.value)),
+            Some(ast::LimitClause::LimitOffset { limit, offset, .. }) => (limit.as_ref(), offset.as_ref().map(|offset| &offset.value)),
             _ => (None, None),
         };
+        let own: Vec<&ast::Cte> = with.iter().flat_map(|with| &with.cte_tables).collect();
 
         // A query can have dozens of other clauses. Rebuilding it from the parts we look at finds all of
         // them, including future ones.
@@ -88,10 +104,12 @@ impl Clauses {
         let items = list(select.projection.iter().map(|i| i.to_string()).collect());
         let from = list(select.from.iter().map(|f| f.to_string()).collect());
         let filter = select.selection.as_ref().map_or(String::new(), |s| format!(" WHERE {s}"));
-        let keys = list(keys(&select)?.iter().map(|k| k.to_string()).collect());
+        let with = list(own.iter().map(|query| format!("{} AS ({})", query.alias, query.query)).collect());
+        let with = if own.is_empty() { with } else { format!("WITH {with} ") };
+        let keys = list(keys(select)?.iter().map(|k| k.to_string()).collect());
         let group_by = if keys.is_empty() { keys } else { format!(" GROUP BY {keys}") };
         let having = select.having.as_ref().map_or(String::new(), |h| format!(" HAVING {h}"));
-        let order = match &order_by {
+        let order = match order_by {
             Some(ast::OrderByKind::Expressions(keys)) => {
                 format!(" ORDER BY {}", list(keys.iter().map(|key| format!("{}{}", key.expr, key.options)).collect()))
             }
@@ -101,19 +119,59 @@ impl Clauses {
         let distinct = if let Some(ast::Distinct::Distinct) = select.distinct { "DISTINCT " } else { "" };
         let first = limit.as_ref().map_or(String::new(), |limit| format!(" LIMIT {limit}"));
         let skip = offset.as_ref().map_or(String::new(), |offset| format!(" OFFSET {offset}"));
-        if text != format!("SELECT {distinct}{items} FROM {from}{filter}{group_by}{having}{order}{first}{skip}") {
+        if text != format!("{with}SELECT {distinct}{items} FROM {from}{filter}{group_by}{having}{order}{first}{skip}") {
             return unsupported(format!("a clause in `{text}`"));
         }
-        Ok(Clauses { select: *select, order_by, limit, offset })
+        let name = |query: &ast::Cte| query.alias.name.value.to_lowercase();
+        if let Some(twice) = own.iter().enumerate().find(|(i, query)| own[..*i].iter().any(|other| name(other) == name(query))) {
+            return unsupported(format!("two subqueries with the name `{}`", twice.1.alias.name));
+        }
+        let from = FromClause::new(&select.from, &[named, &own].concat())?;
+        Ok(Clauses { select, from, order_by, limit, offset })
     }
 
-    /// `joined` are the conditions of all joins.
-    fn resolve(&self, tables: Tables, joined: Option<Expr>) -> Result<Query> {
+    /// Checks that it can be merged into the query around it, because it only chooses, calculates and filters rows. Everything else
+    /// needs a stage of its own.
+    fn of_rows(self) -> Result<Self> {
+        let others = [
+            ("DISTINCT", self.select.distinct.is_some()),
+            ("GROUP BY", !keys(self.select)?.is_empty()),
+            ("HAVING", self.select.having.is_some()),
+            ("ORDER BY", self.order_by.is_some()),
+            ("LIMIT", self.limit.is_some()),
+            ("OFFSET", self.offset.is_some()),
+        ];
+        match others.iter().find(|(_, is_used)| *is_used) {
+            Some((clause, _)) => unsupported(format!("`{clause}` in a subquery")),
+            None => Ok(self),
+        }
+    }
+
+    /// Adds the tables and all conditions to the input.
+    fn tables(&self, input: &mut QueryInput) -> Result<Tables> {
+        let tables = self.from.resolve(input)?;
+        if let Some(filter) = &self.select.selection {
+            input.filter(predicate(filter, &mut tables.scope())?);
+        }
+        Ok(tables)
+    }
+
+    /// The columns of a subquery, for the query around it.
+    fn columns_of_rows(&self, input: &mut QueryInput) -> Result<Columns> {
+        let tables = self.tables(input)?;
+        let (columns, error) = self.columns(&mut tables.scope());
+        let Some(error) = error else { return Ok(columns) };
+        let mut groups = GroupScope { table: tables.scope(), keys: vec![], aggregates: vec![] };
+        self.columns(&mut groups);
+        if groups.aggregates.is_empty() { Err(error) } else { unsupported("aggregates in a subquery") }
+    }
+
+    fn resolve(&self, schemas: Vec<Schema>) -> Result<Query> {
+        let mut input = QueryInput::new(schemas);
+        let tables = self.tables(&mut input)?;
         let mut table = tables.scope();
-        let filter = self.select.selection.as_ref().map(|filter| predicate(filter, &mut table)).transpose()?;
-        let filter = joined.into_iter().chain(filter).reduce(types::and);
         let mut grouped = vec![];
-        for key in keys(&self.select)? {
+        for key in keys(self.select)? {
             let key = expression(self.grouped_by(key, &table)?, &mut table)?;
             if !grouped.contains(&key) {
                 grouped.push(key);
@@ -125,7 +183,7 @@ impl Clauses {
         let is_grouped = !groups.keys.is_empty() || self.select.having.is_some();
         let of_rows = if is_grouped { None } else { Some(self.outputs(&mut table)) };
         let (input, (outputs, sort)) = match of_rows {
-            Some(Ok(result)) => (tables.into_plan().filtered(filter), result),
+            Some(Ok(result)) => (input.into_plan(), result),
             other => {
                 let result = match (self.outputs(&mut groups), other) {
                     // It has no groups after all, so there was something else that failed before.
@@ -135,8 +193,7 @@ impl Clauses {
                 let mut scope = AliasScope { input: &mut groups, outputs: &result.0, alias_first: false };
                 let having = self.select.having.as_ref().map(|having| predicate(having, &mut scope)).transpose()?;
                 let GroupScope { keys, aggregates, .. } = groups;
-                let input = Box::new(tables.into_plan().filtered(filter));
-                (Plan::Aggregate { input, keys, aggregates }.filtered(having), result)
+                (Plan::Aggregate { input: Box::new(input.into_plan()), keys, aggregates }.filtered(having), result)
             }
         };
         let (input, outputs, sort) = if self.select.distinct.is_some() { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
@@ -147,7 +204,7 @@ impl Clauses {
     }
 
     /// What a key in `GROUP BY` stands for, which can also be an alias or the position of a column in the result.
-    fn grouped_by<'a>(&'a self, key: &'a ast::Expr, table: &TableScope) -> Result<&'a ast::Expr> {
+    fn grouped_by(&self, key: &'a ast::Expr, table: &TableScope) -> Result<&'a ast::Expr> {
         let items = &self.select.projection;
         let item = match key {
             ast::Expr::Identifier(name) if matches!(table.named(name), Err(Error::UnknownColumn(_))) => {
@@ -166,17 +223,26 @@ impl Clauses {
         }
     }
 
-    /// The columns of the result, and what it's sorted by.
-    fn outputs(&self, scope: &mut dyn Scope) -> Result<(Vec<Output>, Vec<SortKey>)> {
-        // Looks at all of them before failing, so that the scope knows about all aggregates.
-        let (mut outputs, mut error) = (vec![], None);
+    /// The columns of the result, as far as they are possible, and the first error. Looks at all of them, so that the scope then knows
+    /// about all aggregates.
+    fn columns(&self, scope: &mut dyn Scope) -> (Columns, Option<Error>) {
+        let (mut columns, mut error) = (Columns::default(), None);
         for item in &self.select.projection {
             match output(item, scope) {
-                Ok(all) => outputs.extend(all),
+                Ok(more) => {
+                    columns.supported.extend(more.supported);
+                    columns.unsupported.extend(more.unsupported);
+                }
                 Err(first) => error = error.or(Some(first)),
             }
         }
-        let sort: Result<Vec<SortKey>> = match &self.order_by {
+        (columns, error)
+    }
+
+    /// The columns of the result, and what it's sorted by.
+    fn outputs(&self, scope: &mut dyn Scope) -> Result<(Vec<Output>, Vec<SortKey>)> {
+        let (Columns { supported: outputs, unsupported: others }, error) = self.columns(scope);
+        let sort: Result<Vec<SortKey>> = match self.order_by {
             Some(ast::OrderByKind::Expressions(keys)) => {
                 let mut scope = AliasScope { input: scope, outputs: &outputs, alias_first: true };
                 keys.iter().map(|key| sort_key(sorted_by(&key.expr, &mut scope)?, &key.options)).collect()
@@ -185,6 +251,10 @@ impl Clauses {
             None => Ok(vec![]),
         };
         error.map_or(Ok(()), Err)?;
+        // Leaving them out would be a wrong result.
+        if let Some(column) = others.first() {
+            return unsupported(format!("column `{}`, {}", column.name, column.reason));
+        }
         Ok((outputs, sort?))
     }
 
@@ -192,8 +262,8 @@ impl Clauses {
         if self.limit.is_none() && self.offset.is_none() {
             return Ok(input);
         }
-        let rows = |expr: &Option<ast::Expr>| expr.as_ref().map_or(Ok(None), number_of_rows);
-        Ok(Plan::Limit { input: Box::new(input), offset: rows(&self.offset)?.unwrap_or(0), rows: rows(&self.limit)? })
+        let rows = |expr: Option<&ast::Expr>| expr.map_or(Ok(None), number_of_rows);
+        Ok(Plan::Limit { input: Box::new(input), offset: rows(self.offset)?.unwrap_or(0), rows: rows(self.limit)? })
     }
 }
 
@@ -264,9 +334,10 @@ fn keys(select: &ast::Select) -> Result<&[ast::Expr]> {
     }
 }
 
-fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Vec<Output>> {
+fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
     let (expr, name) = match item {
-        SelectItem::UnnamedExpr(expr @ ast::Expr::CompoundIdentifier(names)) => (expr, names.last().expect("it has a name").to_string()),
+        SelectItem::UnnamedExpr(expr @ ast::Expr::Identifier(name)) => (expr, name.value.clone()),
+        SelectItem::UnnamedExpr(expr @ ast::Expr::CompoundIdentifier(names)) => (expr, names.last().expect("it has a name").value.clone()),
         SelectItem::UnnamedExpr(expr) => (expr, expr.to_string()),
         SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
         SelectItem::Wildcard(_) if item.to_string() == "*" => return scope.all(None),
@@ -276,7 +347,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Vec<Output>> {
         }
         _ => return unsupported(item),
     };
-    Ok(vec![Output { expr: expression(expr, scope)?, name }])
+    Ok(Columns { supported: vec![Output { expr: expression(expr, scope)?, name }], unsupported: vec![] })
 }
 
 #[cfg(test)]
@@ -603,6 +674,16 @@ mod tests {
         let timestamp = |number| Expr::constant(number, Type::Timestamp);
         assert_eq!(constant("(timestamp '1970-02-28 10:00' + interval '1 month -2 days 90 minutes')"), timestamp(84 * DAY + DAY / 48 * 23));
         assert_eq!(constant("('1970-01-02T00:00:01.5'::timestamp - interval 1 second)"), timestamp(DAY + 500_000));
+        // After the months, it's out of range for nanoseconds, or on another day.
+        let nanos = |text: &str| Expr::constant(dates::timestamp_ns(text).unwrap(), Type::TimestampNs);
+        for (sql, expected) in [
+            ("'2261-05-20' + interval '1 year -40 days 5 hours'", "2262-04-10 05:00:00"),
+            ("'1678-09-20 23:00:00' - interval '1 year -5 hours'", "1677-09-21 04:00:00"),
+            ("'1970-01-31 23:00:00' + interval '1 month 5 hours'", "1970-03-01 04:00:00"),
+            ("'1970-01-31 01:00:00' + interval '1 month -5 hours'", "1970-02-27 20:00:00"),
+        ] {
+            assert_eq!(constant(&format!("(timestamp_ns {sql})")), nanos(expected), "{sql}");
+        }
         assert_eq!(constant("(date '1970-01-02' + interval '1' hour)"), timestamp(DAY + DAY / 24));
         assert_eq!(constant("make_timestamp(-1)::date"), Expr::constant(-1, Type::Date));
         assert_eq!(constant("epoch_ms(-1)"), timestamp(-1000));
@@ -818,7 +899,69 @@ mod tests {
         assert_eq!(filter("a join b using (k) join c using (k)"), filter("a, b, c where a.k = b.k and a.k = c.k"));
     }
 
-    /// Nothing may be ignored silently, because that would give wrong results.
+    /// The parser could take the first word for the name of an argument.
+    #[test]
+    fn equality_as_an_argument() {
+        for (sql, with_parentheses) in [
+            ("count(a = 1)", "count((a = 1))"),
+            ("count(a = 1 and v = 2 or a = v)", "count((a = 1 and v = 2 or a = v))"),
+            ("count(distinct a = v)", "count(distinct (a = v))"),
+            ("max(coalesce(a = v, a = 5))", "max(coalesce((a = v), (a = 5)))"),
+        ] {
+            let [ours, expected] = [sql, with_parentheses].map(|sql| plan(&format!("select {sql} from ints")).unwrap().plan);
+            assert_eq!(ours, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn subqueries() {
+        let same = |sql: &str, merged: &str| assert_eq!(plan(sql).unwrap(), plan(merged).unwrap(), "{sql}");
+        same("select x, sum(y) from (select a as x, v * 2 as y from ints where a > 5) as s where y < 10 group by x", "select a as x, sum(v * 2) as \"sum(y)\" from ints where a > 5 and v * 2 < 10 group by a");
+        same("select s.a, S.V as v from (select * from ints) as s", "select a, v from ints");
+        same("select s.* from (select v, a from ints) s", "select v, a from ints");
+        same("select * from (select * from (select a + 1 as a from ints where a > 1) where a > 2) where a > 3", "select a + 1 as a from ints where a > 1 and a + 1 > 2 and a + 1 > 3");
+        same("select x, v from (select a, v, d from ints) as s (x)", "select a as x, v from ints");
+        same("select x, y from (select v, a from ints) as s (x, y)", "select v as x, a as y from ints");
+        same("select a from (select a, v, a > 5 as big from ints) where big order by v limit 5", "select a from ints where a > 5 order by v limit 5");
+        same("select distinct x from (select a % 5 as x from ints)", "select distinct a % 5 as x from ints");
+        same("select \"a + 1\" from (select a + 1 from ints)", "select a + 1 from ints");
+        // Several columns can have the same name, and the first one is meant.
+        same("select x from (select a as x, v as x from ints)", "select a as x from ints");
+        // Whether something is a key is about what it's calculated from.
+        assert!(matches!(plan("select x from (select a + 1 as x, a as y from ints) group by y"), Err(Error::NotGrouped(_))));
+        for sql in ["select ints.a from (select a from ints)", "select ints.a from (select a from ints) as s", "select a from (select a as x from ints)", "select v from (select a from ints)", "select a from (select a, v from ints) as s (x)"] {
+            assert!(matches!(plan(sql), Err(Error::UnknownColumn(_))), "{sql}: {:?}", plan(sql));
+        }
+
+        // With names.
+        same("with s as (select a from ints where a > 5) select sum(a) from S", "select sum(a) from ints where a > 5");
+        same("with s (x) as (select a, v from ints) select t.x, t.v from s as t", "select a as x, v from ints");
+        same("with s (x, y) as (select a, v from ints) select z, y from s as t (z)", "select a as z, v as y from ints");
+        same("with s as (select a + 1 as a from ints), t as (select a * 2 as a from s) select a from t", "select (a + 1) * 2 as a from ints");
+        // One with the name of a table hides it, but not from itself.
+        same("with ints as (select a + 1 as a from ints) select a from ints", "select a + 1 as a from ints");
+        same("with s as (select a + 1 as a from ints) select a from (with s as (select a * 2 as a from s) select a from s)", "select (a + 1) * 2 as a from ints");
+        // Nothing has to be known about those that aren't used.
+        same("with s as (select nothing from nowhere) select a from ints", "select a from ints");
+        assert!(matches!(plan("with s as (select a from ints) select ints.a from s"), Err(Error::UnknownColumn(_))));
+    }
+
+    #[test]
+    fn subqueries_and_joins() {
+        let same = |sql: &str, merged: &str| assert_eq!(joined(sql).unwrap(), joined(merged).unwrap(), "{sql}");
+        same("select s.k, y from (select * from a where x > 1) as s join b on s.k = b.k", "select a.k, y from a, b where a.x > 1 and a.k = b.k");
+        same("select z, y from c, (select a.k, y from a join b using (k)) as s where s.k = c.k", "select z, y from c, a, b where a.k = b.k and a.k = c.k");
+        same("select * from a join (select k, y from b) as s using (k)", "select a.k, a.x, y from a, b where a.k = b.k");
+        same("select * from (select y, k from b) as s join a using (k) join c using (k)", "select b.y, b.k, a.x, z from b, a, c where b.k = a.k and b.k = c.k");
+        same("select s.*, t.x from (select x, k from a) as s, (select x, k from a) as t where s.k = t.k", "select s.x, s.k, t.x from a as s, a as t where s.k = t.k");
+        same("with s as (select x, k from a) select p.x, q.k from s as p join s as q using (k)", "select p.x, q.k from a as p, a as q where p.k = q.k");
+        // The first one of two with the same name.
+        same("select k from (select * from a, b where a.k = b.k)", "select a.k from a, b where a.k = b.k");
+        assert!(matches!(joined("select k from (select k from a) as s, (select k from b) as t"), Err(Error::AmbiguousName(_))));
+        // A subquery can't see the tables next to it.
+        assert!(matches!(joined("select a.k from a, (select b.k from b where a.k = b.k) as s"), Err(Error::UnknownColumn(_))));
+    }
+
     #[test]
     fn regular_expressions_of_a_word_are_patterns() {
         let filter = |sql: &str| format!("{:?}", plan(sql).unwrap());
@@ -827,6 +970,7 @@ mod tests {
         }
     }
 
+    /// Nothing may be ignored silently, because that would give wrong results.
     #[test]
     fn unsupported_queries_fail() {
         for sql in [
@@ -883,8 +1027,31 @@ mod tests {
             "select sum(a) from ints as t (x, y)",
             "select sum(main.ints.a) from ints",
             "select sum(a) from main.ints",
-            "select sum(a) from (select * from ints)",
-            "with t as (select 1) select sum(a) from ints",
+            "select * from (select * from ints)",
+            "select sum(x) from (select * from ints) as t (x)",
+            "select sum(url) from (select * from ints)",
+            "select sum(a) from (select a, url from ints)",
+            "select sum(a) from (select a from ints) as t (a, v)",
+            "select sum(a) from (select distinct a from ints)",
+            "select sum(a) from (select a from ints group by a)",
+            "select sum(a) from (select a from ints having a > 1)",
+            "select sum(a) from (select a from ints order by a)",
+            "select sum(a) from (select a from ints limit 5)",
+            "select sum(a) from (select a from ints offset 5)",
+            "select sum(a) from (select sum(a) as a from ints)",
+            "select sum(a) from (select a from ints union all select a from ints)",
+            "select sum(a) from (select 1 as a)",
+            "select sum(a) from lateral (select a from ints)",
+            "select sum(a) from ((select a from ints))",
+            "select sum(a) from (from ints)",
+            "select sum(a) from ints where a in (select a from ints)",
+            "select sum(a) from ints where a = (select max(a) from ints)",
+            "with t as (select 1 as a) select sum(a) from t",
+            "with recursive t as (select a from ints) select sum(a) from t",
+            "with t as materialized (select a from ints) select sum(a) from t",
+            "with t as (select a from ints), T as (select a from ints) select sum(a) from t",
+            "select count(a := 1) from ints",
+            "select count(a => 1) from ints",
             "select sum(a) from ints union all select sum(a) from ints",
             "select sum(a) from ints where a",
             "select sum(a) from ints where a and a > 1",

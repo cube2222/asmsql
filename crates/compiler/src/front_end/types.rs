@@ -366,25 +366,32 @@ pub fn start_of(name: &str, value: Expr) -> Result<Expr> {
     })
 }
 
-/// A date or timestamp plus an interval. A date stays one, unless the interval has a time.
+/// A date or timestamp plus an interval. A date stays one, unless the interval has a time. Only the result has to be in range, and not
+/// what it would be after just the months.
 pub fn moved(value: Expr, interval: Interval) -> Option<Expr> {
     let value = if interval.micros != 0 && value.ty == Type::Date { timestamp(value) } else { value };
     let (ty, day) = (value.ty, length_of_day(value.ty)?);
-    let with_months = match interval.months {
-        0 => value,
-        _ => {
-            let moved = of_date(interval.add_months()?, date(value.clone()));
-            if ty == Type::Date { moved } else {
-                // Counted from noon, because the first timestamp in nanoseconds is after midnight.
-                let half_days = with_constant(Arithmetic::Add, with_constant(Arithmetic::Multiply, moved, 2, Type::Int64), 1, Type::Int64);
-                let time = with_constant(Arithmetic::Subtract, with_constant(Arithmetic::Modulo, value, day, Type::Int64), day / 2, Type::Int64);
-                calculation(Arithmetic::Add, from_units(half_days, day / 2, ty), time, ty)
-            }
-        }
-    };
+    let more = |value: Expr, more: i64, ty: Type| if more == 0 { value } else { with_constant(Arithmetic::Add, value, more, ty) };
     let micros = interval.micros.checked_mul(if ty == Type::TimestampNs { 1000 } else { 1 })?;
-    let more = interval.days.checked_mul(day)?.checked_add(micros)?;
-    Some(if more == 0 { with_months } else { with_constant(Arithmetic::Add, with_months, more, ty) })
+    if interval.months == 0 {
+        return Some(more(value, interval.days.checked_mul(day)?.checked_add(micros)?, ty));
+    }
+    let with_months = of_date(interval.add_months()?, date(value.clone()));
+    if ty == Type::Date {
+        return Some(more(with_months, interval.days, ty));
+    }
+    let (days, rest) = (interval.days + micros.div_euclid(day), micros.rem_euclid(day));
+    let mut date = more(with_months, days, Type::Int64);
+    let mut time = with_constant(Arithmetic::Modulo, value, day, Type::Int64);
+    if rest != 0 {
+        // It can be on the next day.
+        time = more(time, rest, Type::Int64);
+        date = calculation(Arithmetic::Add, date, with_constant(Arithmetic::Floor, time.clone(), day, Type::Int64), Type::Int64);
+        time = with_constant(Arithmetic::Modulo, time, day, Type::Int64);
+    }
+    // Counted from noon, because the first timestamp in nanoseconds is after midnight.
+    let half_days = more(with_constant(Arithmetic::Multiply, date, 2, Type::Int64), 1, Type::Int64);
+    Some(calculation(Arithmetic::Add, from_units(half_days, day / 2, ty), more(time, -day / 2, Type::Int64), ty))
 }
 
 /// The number divided by a power of 10. Rounds to the closest number, or to the one further away from 0 in the middle.

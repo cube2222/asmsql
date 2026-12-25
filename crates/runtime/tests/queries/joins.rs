@@ -151,7 +151,51 @@ struct JoinQuery {
     all: Vec<String>,
 }
 
-fn join_query(sizes: &[Size], random: &mut Random) -> JoinQuery {
+/// The columns of [`random_table`].
+const COLUMNS: [&str; 13] = ["i", "l", "m", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"];
+
+impl JoinQuery {
+    /// The same with the whole join in a subquery, which gives all of its columns other names.
+    fn in_subquery(self, columns: &[&str], random: &mut Random) -> JoinQuery {
+        let tables: Vec<String> = (0..6).map(|i| format!("x{i}")).filter(|table| self.from.contains(&format!(" AS {table}"))).collect();
+        let named = |sql: &String| tables.iter().fold(sql.clone(), |sql, table| sql.replace(&format!("{table}."), &format!("q.{table}_")));
+        let all = tables.iter().flat_map(|table| columns.iter().map(move |column| (table, column)));
+        let from = if random.below(2) == 0 {
+            let list: Vec<String> = all.map(|(table, column)| format!("{table}.{column} AS {table}_{column}")).collect();
+            format!("(SELECT {} FROM {}) AS q", list.join(", "), self.from)
+        } else {
+            let (values, names): (Vec<String>, Vec<String>) = all.map(|(table, column)| (format!("{table}.{column}"), format!("{table}_{column}"))).unzip();
+            format!("(SELECT {} FROM {}) AS q ({})", values.join(", "), self.from, names.join(", "))
+        };
+        let list = |list: &[String]| list.iter().map(named).collect();
+        JoinQuery { from, columns: list(&self.columns), numbers: list(&self.numbers), all: list(&self.all) }
+    }
+}
+
+/// A table, or a subquery with the same columns. In some of them, columns are calculated from others.
+fn table_or_subquery(table: &str, columns: &[&str], random: &mut Random) -> String {
+    match random.below(8) {
+        0 => format!("(SELECT * FROM {table})"),
+        1 => format!("(SELECT * FROM {table} WHERE v % 5 <> {})", random.below(5)),
+        2 | 3 => {
+            let calculated = |column: &&str| match *column {
+                // These have the same type.
+                "l" if random.below(2) == 0 => "m AS l".into(),
+                "m" if random.below(2) == 0 => "l AS m".into(),
+                // Not a `CASE`, because we compare each of its values, and then it can't be a key.
+                "s" => random.pick(&["s", "t AS s", "substring(t, 1, 28) AS s", "regexp_replace(s, 'start', 'end') AS s"]).to_string(),
+                "i" if random.below(2) == 0 => "CASE WHEN v % 4 = 0 THEN 3 ELSE i END AS i".into(),
+                other => other.to_string(),
+            };
+            let list: Vec<String> = columns.iter().rev().map(calculated).collect();
+            let filter = random.pick(&["", " WHERE s <> 'key 3'", " WHERE n IS NOT NULL"]);
+            format!("(SELECT {} FROM {table}{filter})", list.join(", "))
+        }
+        _ => table.into(),
+    }
+}
+
+fn join_query(sizes: &[Size], columns: &[&str], random: &mut Random) -> JoinQuery {
     // Tables whose combinations would be far too many are left out.
     let mut tables: Vec<usize> = vec![random.below(sizes.len())];
     let mut expected = sizes[tables[0]].rows as f64;
@@ -224,7 +268,7 @@ fn join_query(sizes: &[Size], random: &mut Random) -> JoinQuery {
     let mut from = String::new();
     let uses_on = random.below(2) == 0;
     for (i, table) in tables.iter().enumerate() {
-        let table = format!("{} AS {}", NAMES[*table], names[i]);
+        let table = format!("{} AS {}", table_or_subquery(NAMES[*table], columns, random), names[i]);
         from += &match i {
             0 => table,
             _ if uses_on => format!(" JOIN {table} ON {}", on[i].join(" AND ")),
@@ -249,8 +293,9 @@ fn join_query(sizes: &[Size], random: &mut Random) -> JoinQuery {
     });
     let functions: Vec<String> = functions.collect();
     let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect::<Vec<String>>();
-    let columns = [of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), functions].concat();
-    JoinQuery { from, columns, numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) }
+    let printed = [of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), functions].concat();
+    let query = JoinQuery { from, columns: printed, numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) };
+    if random.below(4) == 0 { query.in_subquery(columns, random) } else { query }
 }
 
 /// What to check: all rows in any order, rows in order, or that some rows are among all of them.
@@ -365,7 +410,7 @@ fn random_joins() {
         let directory = Directory::new(&format!("joins-test-{seed}"));
         let setup: String = NAMES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
         let asked: Vec<Asked> = (0..60).map(|_| {
-            let query = join_query(&sizes, &mut random);
+            let query = join_query(&sizes, &COLUMNS, &mut random);
             ask(&query, &mut random)
         }).collect();
         // The others take too long.
@@ -411,9 +456,11 @@ fn joins_over_all_sources() {
         setup += &format!("COPY {name} TO '{}';\nCOPY {name} TO '{}';\n", path(name, "csv"), path(name, "json"));
     }
     let sizes = [size(3000), size(900), size(300)];
-    let asked: Vec<(JoinQuery, u64)> = (0..60).map(|_| (join_query(&sizes, &mut random), random.next())).collect();
     // The other types aren't in all of the files.
-    let is_possible = |sql: &str| ![".g", ".money", ".price"].iter().any(|column| sql.contains(column));
+    let others = ["g", "money", "price"];
+    let columns: Vec<&str> = COLUMNS.into_iter().filter(|column| !others.contains(column)).collect();
+    let asked: Vec<(JoinQuery, u64)> = (0..60).map(|_| (join_query(&sizes, &columns, &mut random), random.next())).collect();
+    let is_possible = |sql: &str| !others.iter().any(|column| sql.contains(&format!(".{column}")) || sql.contains(&format!("_{column}")));
     let asked: Vec<Asked> = asked.iter().map(|(query, seed)| ask(query, &mut Random(*seed))).filter(|asked| is_possible(asked.all())).collect();
     assert!(asked.len() > 10, "only {} queries", asked.len());
     let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
@@ -531,6 +578,8 @@ fn rows_without_a_match_never_fail() {
         (format!("SELECT x // y {from}"), vec![5, 6]),
         (format!("SELECT max(x + a.k * 2) {from} GROUP BY x"), vec![7, 10]),
         (format!("SELECT x {from} AND 100 // y > a.k + c.j ORDER BY x * 3"), vec![5, 6]),
+        ("SELECT z FROM (SELECT k, x + 1 AS z FROM a) AS a, b, c WHERE a.k = b.k AND b.j = c.j".into(), vec![6, 7]),
+        ("SELECT z FROM (SELECT x // y AS z, j FROM a JOIN b USING (k)) AS s JOIN c USING (j)".into(), vec![5, 6]),
     ] {
         let expected: Vec<Vec<Option<i128>>> = expected.into_iter().map(|number| vec![Some(number)]).collect();
         assert_eq!(run(&tables(&[10, 20]), &sql).unwrap(), expected, "{sql}");
@@ -592,6 +641,9 @@ fn unsupported_joins() {
         ("SELECT a.i FROM a, b WHERE a.i = 1 AND b.i = 1", equality),
         ("SELECT a.i FROM a, b WHERE a.i = b.i OR a.s = b.s", equality),
         ("SELECT a.i FROM a, b, b AS c WHERE a.i = b.i", equality),
+        // Each value of a `CASE` is compared on its own, so this isn't an equality anymore.
+        ("SELECT a.i FROM a JOIN b ON a.s = coalesce(b.s, 'x')", equality),
+        ("SELECT a.i FROM a JOIN (SELECT coalesce(s, 'x') AS s FROM b) AS c USING (s)", equality),
         ("SELECT a.i FROM a JOIN b ON a.m = b.i", "joining DECIMAL(15, 2) with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.i + 1 = b.i", "joining BIGINT with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.s = b.i", "comparing VARCHAR with BIGINT"),

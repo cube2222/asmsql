@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Output, dates, tables::TableScope, types, unsupported};
+use super::{Columns, Output, dates, tables::TableScope, types, unsupported};
 use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
@@ -13,7 +13,7 @@ pub trait Scope {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>>;
 
     /// What `*` stands for, or the same for a single table.
-    fn all(&self, _table: Option<&Ident>) -> Result<Vec<Output>> {
+    fn all(&self, _table: Option<&Ident>) -> Result<Columns> {
         unsupported("`*` without a table")
     }
 }
@@ -52,12 +52,13 @@ impl Scope for GroupScope<'_> {
         Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
     }
 
-    fn all(&self, table: Option<&Ident>) -> Result<Vec<Output>> {
+    fn all(&self, table: Option<&Ident>) -> Result<Columns> {
         let key = |output: Output| {
             let number = self.keys.iter().position(|key| *key == output.expr).ok_or_else(|| Error::NotGrouped(output.name.clone()))?;
             Ok(Output { expr: Expr::column(number, output.expr.ty), ..output })
         };
-        self.table.all(table)?.into_iter().map(key).collect()
+        let Columns { supported, unsupported } = self.table.all(table)?;
+        Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported })
     }
 }
 

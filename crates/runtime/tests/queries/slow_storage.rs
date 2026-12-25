@@ -194,6 +194,9 @@ fn a_limit_stops_reading() {
     // Without a filter, it knows how many row groups it needs.
     assert_eq!(run("SELECT a, v FROM t LIMIT 10"), (10, 2));
     assert_eq!(run("SELECT v FROM t LIMIT 2048"), (2048, 1));
+    // A subquery only reads what is used.
+    assert_eq!(run("SELECT v FROM (SELECT *, a + 1 AS b FROM t) LIMIT 2048"), (2048, 1));
+    assert_eq!(run("SELECT b FROM (SELECT *, a + 1 AS b FROM t) LIMIT 2048"), (2048, 1));
     assert_eq!(run("SELECT v FROM t LIMIT 1 OFFSET 2048"), (1, 2));
     assert_eq!(run(&format!("SELECT a FROM t LIMIT 5 OFFSET {ROWS}")), (0, ROWS.div_ceil(2048)));
     // Otherwise, it starts with a row group for each of the 3 threads.

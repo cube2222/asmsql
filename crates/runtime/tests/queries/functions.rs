@@ -218,6 +218,25 @@ fn casting_text() {
     assert_eq!(wrong("SELECT CAST('x' AS INT) FROM t WHERE FALSE"), "'x' to INTEGER");
 }
 
+/// The text of an error has to stay until the rows are sorted, although the memory for a batch is used again and again.
+#[test]
+fn errors_of_sorted_rows() {
+    let rows = 20_000;
+    let texts: Vec<Option<String>> = (0..rows).map(|n| Some(format!("wrong {n}"))).collect();
+    let columns = [("s", MemoryColumn::text(&texts)), ("n", MemoryColumn::int64(&(0..rows).collect::<Vec<_>>()))];
+    for (sql, row) in [("n", 0), ("n DESC", rows - 1), ("n LIMIT 1", 0), ("n % 7919, n LIMIT 2", 0), ("abs(n - 5000), n LIMIT 3", 5000)] {
+        match column(&columns, &format!("SELECT CAST(s AS INT) FROM t ORDER BY {sql}")) {
+            // Without a limit, it can be the error of any row.
+            Err(Error::Compiler(compiler::Error::NotConverted(error))) if sql.contains("LIMIT") => assert_eq!(error, format!("'wrong {row}' to INTEGER"), "{sql}"),
+            Err(Error::Compiler(compiler::Error::NotConverted(error))) => {
+                let number = error.strip_prefix("'wrong ").and_then(|error| error.strip_suffix("' to INTEGER")).and_then(|number| number.parse::<i64>().ok());
+                assert!(number.is_some_and(|number| (0..rows).contains(&number)), "{sql}: {error}");
+            }
+            result => panic!("{sql}: {result:?}"),
+        }
+    }
+}
+
 const SPREADS: [&str; 4] = ["stddev", "stddev_pop", "variance", "var_pop"];
 
 /// What these are for whole numbers, each of which stands for `unit`. The sums are exact.

@@ -1,43 +1,73 @@
 # Where SQL engines disagree
 
-How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore the standard, and what we do. We tried everything here on 2026-12-23 with DuckDB 2.0.1 and DataFusion 56.0.0, and the part on [floats and text](#floats-and-text) on the day after.
+How PostgreSQL, DuckDB and DataFusion behave where SQL leaves room, or where engines ignore the standard, and what we do. We tried everything here on 2026-12-23 with DuckDB 2.0.1 and DataFusion 56.0.0, the part on [floats and text](#floats-and-text) on the day after, and PostgreSQL 18.7 on 2026-12-25, with the locale `C.UTF-8`. `scripts/semantics/compare.py` runs most of these cases in all of them.
 
-**The rule** is in the [decisions](../clarifications.md#benchmarks-and-correctness): check both. If they agree, that's a good reason to do the same. If they don't, we pick what's more reasonable, or something of our own. (Kuba) Since 2026-12-25, PostgreSQL is the gold standard for what queries mean, because Kuba has used it the most. The tables here don't have it yet.
+**The rule** is in the [decisions](../clarifications.md#benchmarks-and-correctness): check both. If they agree, that's a good reason to do the same. If they don't, we pick what's more reasonable, or something of our own. (Kuba) Since 2026-12-25, PostgreSQL is the gold standard for what queries mean, because Kuba has used it the most.
 
 Where another engine is simply wrong, it's in the [list of bugs](other_engine_bugs.md).
 
+## Where PostgreSQL quietly returns something else
+
+These run in PostgreSQL and in our engine, but with another result, so a query that's moved from there could go wrong unnoticed. **Kuba decides whether any of them should change.** The ones with a decision already are at the end.
+
+| | PostgreSQL | Ours | Like ours |
+|---|---|---|---|
+| `SELECT -x AS x ... ORDER BY x + 0`: the alias or the column | Column | Alias | DataFusion |
+| `SELECT x FROM t` where `x` is a `FLOAT`, `x = 0.1` | Never true | True for 0.1 | DuckDB |
+| `round(2.5)` for a float | 2 | 3 | Both |
+| `substring('hello' FROM -1 FOR 4)` | `he`, as positions before the start count | `o`, as -1 is the last character | DuckDB |
+| `'2024-01-31 10:00:00+02:00'::TIMESTAMP` | 10:00, without the zone | 08:00, in UTC | DataFusion |
+| `upper('ß')` | `ß` with this locale | `ẞ` | DuckDB |
+| JSON: `10 < 9`, and `1 = 1.0` | False and true, by value | True and false, as they're written | DuckDB. Kuba decided this |
+| JSON: `2.5::INTEGER` | 3 | 2 | DuckDB |
+| `5 / 2` | 2 | 2.5 | DuckDB. Kuba keeps ours |
+| `ORDER BY x DESC`, nulls | First | Last | DuckDB. Kuba keeps ours |
+
+**Where PostgreSQL fails and we return something:**
+
+- **Dividing by zero,** also with floats, and floats that get too large. We return infinity or `NaN`. Kuba keeps ours for `1 / 0`.
+- **`'2.5'::INTEGER`** from text. We round to 3, as DuckDB does.
+- **JSON values of another type in a cast:** strings such as `"7"` and `true` can't be cast to numbers there. We return 7 and 1, as DuckDB does.
+- **A name that's ambiguous:** `SELECT x FROM (SELECT 1 AS x, 2 AS x)`. We take the first one, as DuckDB does.
+- **A failing cast in `WHERE`** for a row that has no match in a join. All three others fail, although DuckDB only does for some data. We don't, as the join is a condition that removes the row.
+- **`n->>'x'::INTEGER`,** because `::` comes first there. Kuba keeps ours.
+
+**Where we fail and PostgreSQL returns something:** a sum of `BIGINT` that doesn't fit into 64 bits, `24:00` as a time, the difference of two timestamps, `LIMIT 1.7`, and `substring` with positions that aren't constant.
+
+Source: `scripts/semantics/compare.py`
+
 ## They differ
 
-| | DuckDB | DataFusion | Ours |
-|---|---|---|---|
-| `ORDER BY x`, nulls | Last | Last | Last |
-| `ORDER BY x DESC`, nulls | Last | First | Last |
-| `INTEGER + INTEGER` that overflows | Error | Wraps around | Error |
-| `sum` of integers that doesn't fit in 64 bits | Returns 128 bits | Wraps around | Error |
-| `avg` of a decimal | 64-bit float | Decimal with four more digits after the point | 64-bit float |
-| Type of `1.5` | Decimal | 64-bit float | Decimal |
-| Type of an `INTEGER` column `+ 1` | `INTEGER` | 64 bits | `INTEGER` |
-| `DECIMAL(15, 2)` times itself | Decimal with 18 digits | Decimal with 31 digits | 18 digits, as we have no larger ones |
-| `DATE + INTERVAL '1' MONTH` | Timestamp | Date | Date |
-| `CAST(15901 AS DATE)` | Not supported | `2013-07-15` | `2013-07-15` |
-| Byte columns without a label | `BLOB`. `LIKE` fails | Binary. `LIKE` works | Text |
-| `5 / 2` | 2.5 | 2 | 2.5 |
-| `1 / 0` with integers or decimals | Infinity | Error | Infinity |
-| Type of a decimal divided by a decimal | 64-bit float | Decimal with six digits after the point | 64-bit float |
-| `5 // 2` | 2 | Not supported | 2 |
-| `1 // 0` | Error | Not supported | Error |
-| Name of both an alias and a column, in an `ORDER BY` expression such as `x + 1` | Column | Alias | Alias |
-| The same in `HAVING` | Alias | Column | Column |
-| Sorting `-0.0` and `0.0` | Equal | `-0.0` first | Equal |
-| `ORDER BY -1` | Error | Ignored | Error |
-| A calculation overflows in a row that another condition rules out | Sometimes an error | Wraps around | Never an error |
-| `sum(x + 5)` | Exact in some cases | 64 bits | Exact |
-| A date plus a `BIGINT`, or a date as a number | Not supported | Works | Works |
-| `sum` of true and false | Counts what's true | Not supported | Counts what's true |
-| Rows without `ORDER BY`, also with a filter or `LIMIT` | Always in the order of the file | Any, and different from run to run | Order of the file |
-| Comparing true or false with a number, `WHERE` with a number | Works | Not supported | Not supported |
-| `LIMIT 1.7`, `LIMIT '1'` | Works | Error | Error |
-| `ORDER BY ALL`, results with two columns of the same name | Works | Error | Works |
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `ORDER BY x`, nulls | Last | Last | Last | Last |
+| `ORDER BY x DESC`, nulls | First | Last | First | Last |
+| `INTEGER + INTEGER` that overflows | Error | Error | Wraps around | Error |
+| `sum` of integers that doesn't fit in 64 bits | Returns `numeric`, which has no limit | Returns 128 bits | Wraps around | Error |
+| `avg` of a decimal | `numeric`, with 16 digits | 64-bit float | Decimal with four more digits after the point | 64-bit float |
+| Type of `1.5` | Decimal | Decimal | 64-bit float | Decimal |
+| Type of an `INTEGER` column `+ 1` | `INTEGER` | `INTEGER` | 64 bits | `INTEGER` |
+| `DECIMAL(15, 2)` times itself | `numeric`, with all digits | Decimal with 18 digits | Decimal with 31 digits | 18 digits, as we have no larger ones |
+| `DATE + INTERVAL '1' MONTH` | Timestamp | Timestamp | Date | Date |
+| `CAST(15901 AS DATE)` | Not supported | Not supported | `2013-07-15` | `2013-07-15` |
+| Byte columns without a label | - | `BLOB`. `LIKE` fails | Binary. `LIKE` works | Text |
+| `5 / 2` | 2 | 2.5 | 2 | 2.5 |
+| `1 / 0` with integers or decimals | Error, also with floats | Infinity | Error | Infinity |
+| Type of a decimal divided by a decimal | `numeric`, with at least 16 digits | 64-bit float | Decimal with six digits after the point | 64-bit float |
+| `5 // 2` | Not supported | 2 | Not supported | 2 |
+| `1 // 0` | Not supported | Error | Not supported | Error |
+| Name of both an alias and a column, in an `ORDER BY` expression such as `x + 1` | Column | Column | Alias | Alias |
+| The same in `HAVING` | Column | Column if it's grouped, otherwise the alias | Column | Column |
+| Sorting `-0.0` and `0.0` | Equal | Equal | `-0.0` first | Equal |
+| `ORDER BY -1` | Error | Error | Ignored | Error |
+| A calculation overflows in a row that another condition rules out | Sometimes an error | Sometimes an error | Wraps around | Never an error |
+| `sum(x + 5)` | Error, if any `x + 5` overflows | Exact in some cases | 64 bits | Exact |
+| A date plus a `BIGINT`, or a date as a number | Not supported | Not supported | Works | Works |
+| `sum` of true and false | Not supported | Counts what's true | Not supported | Counts what's true |
+| Rows without `ORDER BY`, also with a filter or `LIMIT` | Not tested | Always in the order of the file | Any, and different from run to run | Order of the file |
+| Comparing true or false with a number, `WHERE` with a number | Not supported | Works | Not supported | Not supported |
+| `LIMIT 1.7`, `LIMIT '1'` | Works | Works | Error | Error |
+| `ORDER BY ALL`, results with two columns of the same name | Names work, `ALL` doesn't | Works | Error | Works |
 
 Why we chose what we did, where it isn't obvious:
 
@@ -65,24 +95,24 @@ Why we chose what we did, where it isn't obvious:
 
 **Plan,** as part of [strings and floats](20261224-strings-and-floats-plan.md). Claude suggested what we do here, and Kuba agreed to it on 2026-12-24. The rows about `ILIKE` and `ESCAPE` came later that day, and Kuba left the choice for `ILIKE` to Claude. All of it is built.
 
-| | DuckDB | DataFusion | Ours |
-|---|---|---|---|
-| Type of a `FLOAT` column `+ 1.5` | `FLOAT` | `DOUBLE` | `FLOAT` |
-| `f = 0.1` for a `FLOAT` with 0.1 | True | False | True |
-| How a group of -0 and 0 is printed | -0.0, which came first in our test | 0.0 | 0.0 |
-| Casting 2.5 and 1.5 to whole numbers | 2 and 2 | 2 and 1 | 2 and 2 |
-| `CAST(1e300 AS FLOAT)` | Error | Infinity | Error |
-| `7.5::DOUBLE // 2` | 3.75 | Not supported | Not supported |
-| `0.3 / 0.1`, both decimals | 2.9999999999999996 | Decimal | 3.0 |
-| `'a%b' LIKE 'a\%b'` | False | True | True |
-| A pattern that ends with its `ESCAPE` character | Error | Only supports `\` | Error |
-| `ESCAPE ''` | Nothing is escaped | Error | Nothing is escaped |
-| `'İ' ILIKE 'i'` | True | False | True |
-| `'ς' ILIKE 'Σ'`, `'ſ' ILIKE 's'` | False | True | False |
-| `WHERE x > 100`, `NaN` in a file from PyArrow | Can miss it | Can miss it | Can miss it |
-| `WHERE x < 100`, the same file | Can return it | Never returns it | Never returns it |
-| `max(x)`, the same file | Can miss it | Misses it without a filter | Finds it |
-| `ORDER BY x DESC LIMIT n`, the same file | Can miss it | Can miss it | Finds it |
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Type of a `FLOAT` column `+ 1.5` | `DOUBLE` | `FLOAT` | `DOUBLE` | `FLOAT` |
+| `f = 0.1` for a `FLOAT` with 0.1 | False | True | False | True |
+| How a group of -0 and 0 is printed | -0, which came first | -0.0, which came first in our test | 0.0 | 0.0 |
+| Casting 2.5 and 1.5 to whole numbers | 2 and 2 | 2 and 2 | 2 and 1 | 2 and 2 |
+| `CAST(1e300 AS FLOAT)` | Error | Error | Infinity | Error |
+| `7.5::DOUBLE // 2` | Not supported | 3.75 | Not supported | Not supported |
+| `0.3 / 0.1`, both decimals | 3.0000000000000000, a decimal | 2.9999999999999996 | Decimal | 3.0 |
+| `'a%b' LIKE 'a\%b'` | True | False | True | True |
+| A pattern that ends with its `ESCAPE` character | Error | Error | Only supports `\` | Error |
+| `ESCAPE ''` | Nothing is escaped | Nothing is escaped | Error | Nothing is escaped |
+| `'İ' ILIKE 'i'` | True | True | False | True |
+| `'ς' ILIKE 'Σ'`, `'ſ' ILIKE 's'` | False | False | True | False |
+| `WHERE x > 100`, `NaN` in a file from PyArrow | - | Can miss it | Can miss it | Can miss it |
+| `WHERE x < 100`, the same file | - | Can return it | Never returns it | Never returns it |
+| `max(x)`, the same file | - | Can miss it | Misses it without a filter | Finds it |
+| `ORDER BY x DESC LIMIT n`, the same file | - | Can miss it | Can miss it | Finds it |
 
 - **`f = 0.1`:** no `FLOAT` is exactly 0.1, so DataFusion never finds any. In DuckDB, the constant becomes a `FLOAT` as well. This is only about decimals such as `0.1`. A literal such as `1e-1` is a `DOUBLE`, so `f = 1e-1` compares with that and finds nothing, in all three. (Claude)
 - **Casts round to the closest number,** and to the even one in the middle, instead of cutting off the digits.
@@ -115,19 +145,19 @@ The scripts for this weren't kept.
 
 **Built** on 2026-12-24, as part of the [functions](20261224-functions-plan.md). Kuba decided on nanoseconds, `\w` and missing groups, and agreed to what `substring` does with a start before the string. Claude chose the rest, and Kuba has seen the main ones.
 
-| | DuckDB | DataFusion | Ours |
-|---|---|---|---|
-| Type of `extract` | 64 bits | 32 bits | 64 bits |
-| A date plus an interval of hours | Timestamp | Date, without the time | Timestamp |
-| Timestamps with nanoseconds in Parquet | Kept | Kept | Kept, in a [type of their own](#nanoseconds) |
-| Constants for timestamps with a time zone, or `24:00` | Works | Not tested | Error |
-| `substring` with a negative length | What's before the start | Error | Error |
-| `substring` with positions that aren't constant | Works | Works | Not supported |
-| `CASE` with text and numbers | Converts the numbers | Not tested | Error |
-| Type of `CASE` with `1` and `1.5` | Decimal | 64-bit float | Decimal |
-| `\w` in regular expressions | Only ASCII | Unicode | [Unicode](#letters-in-regular-expressions) |
-| `regexp_extract` for a group that the pattern doesn't have | `''` | Not tested | Error |
-| `regexp_extract` for a group that matched nothing | `''` | Not tested | `''` |
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Type of `extract` | `numeric` | 64 bits | 32 bits | 64 bits |
+| A date plus an interval of hours | Timestamp | Timestamp | Date, without the time | Timestamp |
+| Timestamps with nanoseconds in Parquet | - | Kept | Kept | Kept, in a [type of their own](#nanoseconds) |
+| Constants for timestamps with a time zone, or `24:00` | Works, and ignores the time zone | Works | Not tested | Error |
+| `substring` with a negative length | Error | What's before the start | Error | Error |
+| `substring` with positions that aren't constant | Works | Works | Works | Not supported |
+| `CASE` with text and numbers | Error | Converts the numbers | Not tested | Error |
+| Type of `CASE` with `1` and `1.5` | Decimal | Decimal | 64-bit float | Decimal |
+| `\w` in regular expressions | Unicode here. [Depends on the locale](#letters-in-regular-expressions) | Only ASCII | Unicode | [Unicode](#letters-in-regular-expressions) |
+| `regexp_extract` for a group that the pattern doesn't have | No such function | `''` | Not tested | Error |
+| `regexp_extract` for a group that matched nothing | No such function | `''` | Not tested | `''` |
 
 - **Regular expressions follow RE2** otherwise, which is what DuckDB uses. Another exception is `\B`, which never matches in the middle of a character. In RE2 it does, and then DuckDB fails, because half a character isn't valid text.
 - **Timestamps in UTC** are read as plain ones.
@@ -173,24 +203,24 @@ We tried DuckDB, DataFusion, Python, and Go through OctoSQL. The others are from
 
 Tried on 2026-12-24, while building [distinct counts](20261224-distinct-plan.md):
 
-| | DuckDB | DataFusion | Ours |
-|---|---|---|---|
-| `SELECT DISTINCT a ... ORDER BY b` | Picks one of the possible rows | Error | Error |
-| `SELECT DISTINCT a + 1 ... ORDER BY a + 1` | Works | Error | Works |
-| `COUNT(DISTINCT x)` with only nulls | 0 | 0 | 0 |
-| `SELECT DISTINCT x` with several nulls | One null | One null | One null |
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `SELECT DISTINCT a ... ORDER BY b` | Error | Picks one of the possible rows | Error | Error |
+| `SELECT DISTINCT a + 1 ... ORDER BY a + 1` | Works | Works | Error | Works |
+| `COUNT(DISTINCT x)` with only nulls | 0 | 0 | 0 | 0 |
+| `SELECT DISTINCT x` with several nulls | One null | One null | One null | One null |
 
 ### Joins
 
 Tried on 2026-12-24, while building the base for [joins](20261224-joins-plan.md#the-base). Claude chose what we do:
 
-| | DuckDB | DataFusion | Ours |
-|---|---|---|---|
-| Name of a table that is just `'dir/a.parquet'` | `a` | `"dir/a.parquet"` | Both |
-| `FROM a, b JOIN c ON a.k = c.k` | Works | Error | Works |
-| `JOIN b` without `ON` | Error | Works | Works, if `WHERE` has the equality |
-| The same table twice without names of their own | Error once its name is used | Always an error | Error once its name is used |
-| A row without a match, whose calculation fails | Error | Not tested | Never an error |
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Name of a table that is just `'dir/a.parquet'` | - | `a` | `"dir/a.parquet"` | Both |
+| `FROM a, b JOIN c ON a.k = c.k` | Error | Works | Error | Works |
+| `JOIN b` without `ON` | Error | Error | Works | Works, if `WHERE` has the equality |
+| The same table twice without names of their own | Always an error | Error once its name is used | Always an error | Error once its name is used |
+| A row without a match, whose calculation fails | Error | Error | Not tested | Never an error |
 
 **Since 2026-12-25,** the third row is history: `JOIN b` without any condition works and returns all combinations, as in DataFusion.
 

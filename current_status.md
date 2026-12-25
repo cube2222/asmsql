@@ -4,7 +4,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ## Right now: the action plan
 
-**Kuba was away from 02:15 to about 10:15 on 2026-12-25** (UTC, the clock of the remote machine), and wanted the work to go on in the meantime. It still does, but since 10:15, each push needs a yes again. This is for whoever continues this session, also after a compaction. Keep the states up to date, and remove what's done once it's in the notes.
+**Kuba is away again since about 11:55 on 2026-12-25** (UTC, the clock of the remote machine), for a couple of hours. **First, get to a settled state:** all agents properly finish what is in progress, however long that takes, but start nothing new. Then all tests and the benchmarks run with nothing else going on. (Kuba) This is for whoever continues this session, also after a compaction. Keep the states up to date, and remove what's done once it's in the notes.
 
 **What to do, in this order** (Kuba, 2026-12-25):
 
@@ -16,6 +16,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | 5 | **The [JSON type](#10-json-type)** | [Two of three steps](research/20261225-json-type-plan.md#the-second-step-as-built) are merged. The third one, for speed, is being built in the workspace `json-type` |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Being built in the workspace `distinct`. The first step stores the rows of each side, and the second one avoids that for `UNION ALL` |
 | 7 | **`WITH RECURSIVE`** | On hold. (Kuba, 2026-12-25) There's no plan for it yet. All other kinds of `WITH` work |
+| 10 | **A detailed plan for window functions and `ROLLUP`,** which the last 21 of TPC-DS's 99 queries need | Only the plan, with questions. **Kuba wants to check it before anything is built** |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | All [work](research/20261225-more-functions-plan.md). They're faster than in both others, apart from two ties with DataFusion: `median` with 100 groups, and `TRY_CAST` from text. Casts from text can also get faster. The agent does that after 6 |
 
 **How to work without Kuba:**
@@ -27,11 +28,12 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **Every build and larger test goes through `local/heavy.sh`,** with its full path, also those of the main session: `/home/ubuntu/sql-asm-compiler/local/heavy.sh cargo test -j 2 ...`. Only three of them run at the same time, plus one of the main session with `MAIN=1`. Without that, the machine ran out of memory with five agents, and nothing moved from 05:33 to 06:25.
 - **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, and `af22dba75e16f3eea` for the JSON type. The two for joins from before are finished.
 - **What Kuba decided** on 2026-12-25, before leaving:
-  - **`main` could be pushed** from time to time until 10:15, after merges that pass all tests. Now, each push needs a yes again.
+  - **`main` can be pushed** now and then, after merges that pass all tests. It's a private repository that nobody relies on yet, so there's no need to worry too much about it. (Kuba, about 11:55)
   - **zstd:** first with the usual C library, so that such files can be read. Then an agent tries a decompressor of our own, which only goes in if whole queries get faster, as for Snappy.
   - **`INTERSECT` and `EXCEPT`** come together with `UNION`. `WITH RECURSIVE` only at the very end.
   - **Nested JSON objects are always `JSON`,** and their fields don't get types of their own. So there are `->`, `->>`, `a.b`, casts, and the most common functions.
-- **What still needs Kuba,** also during this time: deleting workspace folders, changing `features.md`, and anything on the laptop or in AWS.
+- **What still needs Kuba,** also during this time: deleting workspace folders, anything on the laptop or in AWS, and `features.md`, which stays as it is for now.
+- **Kuba looked at four differences from PostgreSQL and keeps ours:** `5 / 2` is 2.5, `1 / 0` is infinity, nulls come last also with `DESC`, and `n->>'x'::INTEGER` casts the field.
 - **If an agent goes quiet** for more than an hour, ask it how it's going.
 
 ### For Kuba afterwards
@@ -40,6 +42,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **Decided on 2026-12-25:** (Kuba) `n->>'x'::INTEGER` casts the field. A cast or calculation that fails in a join condition is an error, and so is comparing JSON with a number if the value can't be one. Comparing it with text reads the text as JSON, as in DuckDB. The JSON agent is building all of that.
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
 - **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files.
+- **PostgreSQL compared with ours:** a [list of what quietly differs](research/20261223-sql-semantics.md#where-postgresql-quietly-returns-something-else), with ten small things. The one that Claude would change is `ORDER BY x + 0`, where `x` is both an alias and a column: PostgreSQL and DuckDB take the column, and we take the alias.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
@@ -49,7 +52,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### Good to know
 
-- **GitHub** has everything up to aggregates with an inequality, and the second step of the JSON type. Pushing needs a yes from Kuba each time.
+- **GitHub** has everything up to aggregates with an inequality, and the second step of the JSON type. Pushing is fine now and then.
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
@@ -383,6 +386,7 @@ scripts/s3_data.sh          fills a bucket with the files for the S3 benchmark
 scripts/test.sh             runs all tests
 scripts/compare/            compares the speed of two versions of the engine
 scripts/regex/              compares our regular expressions with RE2
+scripts/semantics/          compares what small queries return in PostgreSQL, DuckDB, DataFusion and ours
 poc/                        the prototype, a separate workspace with its own README
 research/                   notes, see the table above
 local/                      data and tools, not checked in
@@ -689,6 +693,7 @@ Beyond what's in `clarifications.md`:
 - `local/data/strings`: strings of different lengths and encodings, with the scripts that measured them
 - `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.9 GB)
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
+- `local/tools/postgres/run.sh`: PostgreSQL 18.7, unpacked from Ubuntu's packages. `run.sh start`, then `run.sh "SELECT ..."`. `scripts/semantics/compare.py` compares small queries in all engines
 - `local/tools/bin/octosql`: OctoSQL 0.13.0, for benchmarks on JSON and CSV. Set `OCTOSQL_NO_TELEMETRY=1`, or it sends usage data
 - DuckDB 2.0.1 comes from Homebrew
 

@@ -225,7 +225,7 @@ impl Generator<'_> {
             let alias = self.alias();
             let (sql, kinds) = self.rows(&[&[first.names.clone()], scopes].concat(), depth - 1);
             let list = (0..kinds.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
-            let (join, on) = self.pick(&[(",", ""), (", LATERAL", ""), ("JOIN LATERAL", " ON true"), ("LEFT JOIN LATERAL", " ON true")]);
+            let (join, on) = self.random.pick(&[(",", ""), (", LATERAL", ""), ("JOIN LATERAL", " ON true"), ("LEFT JOIN LATERAL", " ON true")]);
             first.sql = format!("{} {join} ({sql}) AS {alias} ({list}){on}", first.sql);
             first.names.extend(kinds.iter().enumerate().map(|(i, kind)| (format!("{alias}.c{i}"), *kind)));
         }
@@ -650,6 +650,11 @@ fn aggregates_of_the_outer_query() {
         "SELECT k FROM a GROUP BY k HAVING count(*) IN (SELECT b.m + min(a.m) FROM b)",
         "SELECT k FROM a GROUP BY k ORDER BY (SELECT sum(a.x)) NULLS LAST, k LIMIT 3",
         "SELECT k, (SELECT x FROM b WHERE b.k < count(a.x) ORDER BY x DESC NULLS LAST, id LIMIT 1) FROM a GROUP BY k",
+        // With a subquery in it, which is also about the outer query, or not.
+        "SELECT id, (SELECT max(CASE WHEN a.x NOT IN (SELECT c.x FROM c WHERE c.k = b.k) THEN 1 ELSE 0 END) FROM b) FROM a",
+        "SELECT id, (SELECT max((SELECT count(*) FROM c WHERE c.k = a.k)) FROM b) FROM a",
+        "SELECT (SELECT max(a.x + (SELECT count(*) FROM c WHERE c.k = a.k)) FROM b WHERE b.id = 0) FROM a",
+        "SELECT (SELECT max(a.x + (SELECT count(*) FROM c)) FROM b WHERE b.id = 0) FROM a",
         // Two levels further out, and one in between.
         "SELECT (SELECT (SELECT max(a.x) FROM c WHERE c.id = 0) FROM b WHERE b.id = 0) FROM a",
         "SELECT k, (SELECT max((SELECT count(*) FROM c WHERE c.x < b.x AND c.m < max(a.m))) FROM b) FROM a GROUP BY k",
@@ -733,6 +738,9 @@ fn tables_that_use_the_ones_before() {
     }
     queries.extend([
         "SELECT a.id, s.n, t.x FROM a, (SELECT max(b.x) AS n FROM b WHERE b.k = a.k) AS s, (SELECT min(c.x) AS x FROM c WHERE c.k = a.k AND c.x < s.n) AS t".into(),
+        "SELECT a.id, t.x FROM a, LATERAL (SELECT b.x FROM b WHERE b.k = a.k AND b.x IN (SELECT max(x) FROM c WHERE c.k = b.k GROUP BY m)) AS t".into(),
+        "SELECT a.id, t.n FROM a, LATERAL (SELECT b.x + a.x + (SELECT count(*) FROM c WHERE c.k = b.k AND c.x < b.x) AS n FROM b WHERE b.k = a.k) AS t".into(),
+        "SELECT a.id, t.x FROM a, LATERAL (SELECT b.x, s.y FROM b, LATERAL (SELECT c.y FROM c WHERE c.k = b.k AND c.x < a.x) AS s WHERE b.m = a.m) AS t".into(),
         "SELECT a.id, t.n FROM a, LATERAL (SELECT s.n FROM (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s) AS t".into(),
         "SELECT a.id, s.x, t.y FROM a, LATERAL (SELECT a.x + 1 AS x) AS s, LATERAL (SELECT s.x * 2 AS y) AS t".into(),
         "SELECT a.k, sum(s.n) FROM a, LATERAL (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s GROUP BY a.k HAVING sum(s.n) > 2".into(),
@@ -791,6 +799,9 @@ fn connected_by_equalities() {
         "SELECT id, EXISTS (SELECT * FROM b WHERE b.k = a.k AND a.x < b.y), EXISTS (SELECT * FROM b WHERE b.k = a.k) FROM a",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE k IS NOT NULL)",
+        "SELECT id, x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM c)) FROM a",
+        "SELECT id FROM a WHERE x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM c WHERE y NOT IN (SELECT m FROM d)))",
+        "SELECT id FROM a WHERE (x, m) NOT IN (SELECT 5, m FROM b WHERE b.x IS NULL OR b.x NOT IN (SELECT y FROM c))",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE false)",
         "SELECT id FROM a WHERE k IN (SELECT m FROM b WHERE b.k = a.k)",
         "SELECT id FROM a WHERE x NOT IN (SELECT x FROM b WHERE b.k = a.k)",

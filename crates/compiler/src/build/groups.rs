@@ -182,6 +182,7 @@ impl Aggregate {
             Aggregate::Count(value) => Aggregate::Count(column(value)),
             Aggregate::Sum(value) => Aggregate::Sum(column(value)),
             Aggregate::Average(value) => Aggregate::Average(column(value)),
+            Aggregate::Spread { of, kind } => Aggregate::Spread { of: column(of), kind: *kind },
             _ => unreachable!("it makes no difference for the others"),
         }
     }
@@ -347,6 +348,13 @@ impl<S: Source> Builder<'_, S> {
                 all.expect("something can be null")
             }
             State::Sum(expr) | State::FloatSum(expr) => self.value_or_zero(steps, expr),
+            State::Spread(expr) => {
+                let value = self.value(steps, expr);
+                let nullable = self.facts.bounds(expr).nullable;
+                let count = if nullable { steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value }) } else { steps.constant(1, Type::Int64) };
+                let zero = steps.constant(0, Type::Int64);
+                return Some(vec![count, or_zero(steps, value, nullable), zero, zero]);
+            }
             State::Halves(expr) => {
                 let value = self.value_or_zero(steps, expr);
                 return Some(vec![steps.add(|out| Step::Low { out, value }), steps.add(|out| Step::High { out, value })]);
@@ -394,9 +402,15 @@ impl Stored {
             let value = values.try_into().expect("they have three fields");
             return steps.push(Step::RaiseText { field: kept.fields.start, value, largest });
         }
+        if let Merge::Spread = self.layout.fields[kept.fields.start].merge {
+            let [count, start, sum, squares] = values.try_into().expect("they have four fields");
+            // Those of a single row have no distance from where they start.
+            let is_row = [sum, squares].iter().all(|value| steps.bounds(*value) == Bounds::constant(0));
+            return steps.push(Step::MergeSpread { field: kept.fields.start, count, start, sums: (!is_row).then_some([sum, squares]) });
+        }
         for (field, value) in kept.fields.clone().zip(values) {
             steps.push(match self.layout.fields[field].merge {
-                Merge::Same | Merge::Text { .. } | Merge::Rest => unreachable!("keys aren't merged, and text is handled above"),
+                Merge::Same | Merge::Text { .. } | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("keys aren't merged, and the others are handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
                 Merge::AddFloats => Step::AddFloat { field, value },

@@ -43,10 +43,10 @@ pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, 
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Concat, Field, FieldType, FirstKey, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeEnd, RangeFilter, RowFilter, Scan, Select, Step, TextPart, Totals, Value, Ways,
+    Pipelines, RangeEnd, RangeFilter, RowFilter, Scan, Select, Step, TextPart, Totals, Value, Ways, merged_spread,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use narrow::Narrowing;

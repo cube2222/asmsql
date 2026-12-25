@@ -10,7 +10,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::{self, GroupTexts},
 };
-use compiler::{GroupState, Merge, Output, Totals};
+use compiler::{GroupState, Merge, Output, Totals, merged_spread};
 use std::cmp::Ordering;
 
 /// The code of a query, which all threads share.
@@ -34,6 +34,8 @@ pub struct Worker<'a> {
     kernels: &'a Kernels<'a>,
     batch: Batch<'a>,
     state: Vec<i64>,
+    /// Where the spreads are that don't know yet what's close to their values, see [`Merge::Spread`].
+    without_start: Vec<usize>,
     /// How many rows it has seen.
     rows: usize,
     /// The same for all states before. They never overflow. Texts stay in the state.
@@ -48,7 +50,8 @@ impl<'a> Worker<'a> {
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
         let numbers = if kernels.texts.is_some() { vec![0; BATCH + 8] } else { vec![] };
-        Worker { query, kernels, batch, state: vec![0; fields], rows: 0, totals: vec![0; fields], texts: GroupTexts::new(layout, memory), numbers }
+        let without_start = (0..fields).filter(|field| layout.fields[*field].merge == Merge::Spread).collect();
+        Worker { query, kernels, batch, state: vec![0; fields], without_start, rows: 0, totals: vec![0; fields], texts: GroupTexts::new(layout, memory), numbers }
     }
 
     /// How many rows of the state have passed the filter.
@@ -60,12 +63,45 @@ impl<'a> Worker<'a> {
     fn finish_state(&mut self) {
         self.rows = 0;
         let fields = &self.query.rows.layout.fields;
-        for ((total, slot), field) in self.totals.iter_mut().zip(&mut self.state).zip(fields) {
-            if let Merge::Text { .. } | Merge::Rest = field.merge {
-                continue;
+        for (at, field) in fields.iter().enumerate() {
+            match field.merge {
+                Merge::Text { .. } | Merge::Rest | Merge::OfSpread => {}
+                Merge::Spread => {
+                    merge_spread(&mut self.totals[at..at + 4], &self.state[at..at + 4].iter().map(|field| *field as i128).collect::<Vec<_>>());
+                    // The next values are measured from the same number.
+                    [0, 2, 3].iter().for_each(|field| self.state[at + field] = 0);
+                }
+                how => merge(&mut self.totals[at], widen(std::mem::take(&mut self.state[at]), how), how),
             }
-            merge(total, widen(std::mem::take(slot), field.merge), field.merge);
         }
+    }
+
+    /// Runs the code for aggregates that aren't text.
+    ///
+    /// # Safety
+    /// See [`Sink::batch`].
+    unsafe fn aggregate(&mut self, columns: &mut dyn Columns) -> Result<()> {
+        self.kernels.aggregates.iter().try_for_each(|kernel| unsafe { self.batch.run(columns, kernel, self.state.as_mut_ptr()) })
+    }
+
+    /// The same for the first batches. Once there are values, their average is a good number to measure all others from, but these have to
+    /// be measured again.
+    ///
+    /// # Safety
+    /// See [`Sink::batch`].
+    unsafe fn aggregate_first(&mut self, columns: &mut dyn Columns) -> Result<()> {
+        let mut before = self.state.clone();
+        unsafe { self.aggregate(columns)? };
+        let with_values = self.without_start.extract_if(.., |at| self.state[*at] > 0);
+        let starts: Vec<usize> = with_values.collect();
+        if starts.is_empty() {
+            return Ok(());
+        }
+        for at in starts {
+            before[at + 1] = (f64::from_bits(self.state[at + 2] as u64) / self.state[at] as f64).to_bits() as i64;
+        }
+        self.state = before;
+        unsafe { self.aggregate(columns) }
     }
 }
 
@@ -73,8 +109,10 @@ impl Sink for Worker<'_> {
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let before = self.passed();
         if unsafe { self.batch.start(columns, rows, &NO_STATE)? } > 0 {
-            for kernel in &self.kernels.aggregates {
-                unsafe { self.batch.run(columns, kernel, self.state.as_mut_ptr())? };
+            if self.without_start.is_empty() {
+                unsafe { self.aggregate(columns)? };
+            } else {
+                unsafe { self.aggregate_first(columns)? };
             }
             if let Some(kernel) = &self.kernels.texts {
                 let mut state = GroupState { slots: self.state.as_mut_ptr().cast(), rows: self.numbers.as_mut_ptr(), ..NO_STATE };
@@ -103,14 +141,14 @@ fn widen(part: i64, how: Merge) -> i128 {
     match how {
         Merge::Same | Merge::Add => part as i128,
         Merge::Max | Merge::AddFloats => part as u64 as i128,
-        Merge::Text { .. } | Merge::Rest => unreachable!("texts are merged separately"),
+        Merge::Text { .. } | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("these are merged separately"),
     }
 }
 
 /// The opposite.
 fn narrow(total: i128, how: Merge) -> i64 {
     match how {
-        Merge::Same | Merge::Add => total.try_into().expect("even the largest sum has a small high half"),
+        Merge::Same | Merge::Add | Merge::Spread | Merge::OfSpread => total.try_into().expect("even the largest sum has a small high half"),
         Merge::Max | Merge::AddFloats => total as u64 as i64,
         // They are taken over from the texts.
         Merge::Text { .. } | Merge::Rest => 0,
@@ -119,11 +157,17 @@ fn narrow(total: i128, how: Merge) -> i64 {
 
 fn merge(total: &mut i128, part: i128, how: Merge) {
     match how {
-        Merge::Same | Merge::Text { .. } | Merge::Rest => {}
+        Merge::Same | Merge::Text { .. } | Merge::Rest | Merge::Spread | Merge::OfSpread => {}
         Merge::Add => *total += part,
         Merge::Max => *total = part.max(*total),
         Merge::AddFloats => *total = (f64::from_bits(*total as u64) + f64::from_bits(part as u64)).to_bits() as i128,
     }
+}
+
+/// Merges the four numbers of a [`Merge::Spread`].
+fn merge_spread(totals: &mut [i128], more: &[i128]) {
+    let [fields, more] = [&*totals, more].map(|fields| std::array::from_fn(|i| fields[i] as i64));
+    totals.copy_from_slice(&merged_spread(fields, more).map(i128::from));
 }
 
 /// The query's only row, or none if a filter or `OFFSET` removes it.
@@ -134,8 +178,11 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
     for worker in workers {
         merge_texts(&mut best_texts, &worker.state, query);
         texts.append(&mut worker.texts.into_chunks());
-        for ((total, part), field) in totals.iter_mut().zip(worker.totals).zip(&layout.fields) {
-            merge(total, part, field.merge);
+        for (at, field) in layout.fields.iter().enumerate() {
+            match field.merge {
+                Merge::Spread => merge_spread(&mut totals[at..at + 4], &worker.totals[at..at + 4]),
+                how => merge(&mut totals[at], worker.totals[at], how),
+            }
         }
     }
     for &[low, high] in &query.halves {

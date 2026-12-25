@@ -10,8 +10,8 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 | | What | State |
 |---|---|---|
-| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Running in the workspace `order`. The agent first defines how a plan describes them, which has to be passed on to the agent for 3 |
-| 3 | **All other subqueries:** the column "Subqueries" there | Running in the workspace `joins`. Both report after each step, and each step is merged on its own. The first one, [subqueries on their own](research/20261225-subqueries-plan.md#subqueries-on-their-own-as-built), is done. The second one needs the agent for 2 to be merged first |
+| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. The agent in the workspace `order` makes range joins faster and tests more. After that: a single inequality for aggregates, once the general method of 3 is there |
+| 3 | **All other subqueries:** the column "Subqueries" there | Running in the workspace `joins`. Both report after each step, and each step is merged on its own. The first one, [subqueries on their own](research/20261225-subqueries-plan.md#subqueries-on-their-own-as-built), is done. The second one, which all of TPC-H needs, is being tested |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
 | 5 | **The [JSON type](#10-json-type)** | Running in the workspace `json-type`, with this [plan](research/20261225-json-type-plan.md) |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
@@ -40,11 +40,12 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
+- **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32. That's because an error would depend on the order of the join.
 - **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
 
 ### Good to know
 
-- **GitHub** has everything up to subqueries on their own. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
+- **GitHub** has everything up to all kinds of joins, casts from text, and zstd. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
@@ -86,7 +87,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After the third slice | 13 | 1 |
 | After strings and floats | 31 | 2 |
 | After the [functions](research/20261224-functions-plan.md) | 35 | 2 |
-| Today, with [distinct counts](research/20261224-distinct-plan.md), inner [joins](research/20261224-joins-plan.md) and subqueries that don't depend on others | 43 | 13 |
+| Today, with [distinct counts](research/20261224-distinct-plan.md), inner [joins](research/20261224-joins-plan.md) and subqueries that don't depend on others | 43 | 14 |
 | After subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).

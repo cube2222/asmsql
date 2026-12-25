@@ -126,7 +126,7 @@ impl<'a> Clauses<'a> {
         around.outer.inspect(|outer| outer.start(Part::Conditions));
         let level = around.level.expect("the tables are known");
         let conditions = self.conditions().into_iter().enumerate().filter(|(number, _)| !left_out.contains(number)).map(|(_, condition)| condition);
-        let (others, first): (Vec<&ast::Expr>, Vec<&ast::Expr>) = conditions.partition(|condition| has_subquery(condition));
+        let (others, first): (Vec<&ast::Expr>, Vec<&ast::Expr>) = conditions.partition(|condition| has_subquery(*condition));
         first.into_iter().chain(others).try_for_each(|condition| {
             level.filter(predicate(condition, &mut tables.scope(around))?);
             Ok(())
@@ -334,7 +334,7 @@ fn outputs_of(clauses: &Clauses, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
     }
 }
 
-fn has_subquery(expr: &ast::Expr) -> bool {
+fn has_subquery(part: &impl Visit) -> bool {
     struct FindSubquery;
     impl Visitor for FindSubquery {
         type Break = ();
@@ -343,7 +343,7 @@ fn has_subquery(expr: &ast::Expr) -> bool {
             ControlFlow::Break(())
         }
     }
-    expr.visit(&mut FindSubquery).is_break()
+    part.visit(&mut FindSubquery).is_break()
 }
 
 /// Only keeps different rows of the result, which are the groups if all of its columns are keys.

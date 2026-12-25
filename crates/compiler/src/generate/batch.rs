@@ -82,6 +82,8 @@ struct Generator<'a> {
     buffer: Option<Buffer>,
     /// The first word of the largest row that's good enough, in all lanes.
     bound: Option<Var<D2>>,
+    /// What was in some slots before, in both lanes.
+    slots: BTreeMap<usize, Var<D2>>,
     /// See [`Calculator::zeros`].
     zeros: Option<Var<S4>>,
     /// Of texts that can't be converted: one address in each lane, or 0.
@@ -98,11 +100,19 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             columns.insert(number, Column { values, valid, ty: column.ty });
         }
     }
-    let mut g = Generator { body, f, known: Known::default(), columns, totals: vec![], buffer: None, bound: None, zeros: None, errors: None, few_pass };
+    let mut g = Generator { body, f, known: Known::default(), columns, totals: vec![], buffer: None, bound: None, slots: BTreeMap::new(), zeros: None, errors: None, few_pass };
     if body.steps.iter().any(|s| matches!(s, Step::Buffer { .. })) {
         g.start_buffer(parameters.state);
     } else {
         g.start_totals();
+    }
+    for step in &body.steps {
+        if let Step::Slot { slot, .. } = *step {
+            let (state, offset) = address(g.f, parameters.state, slot * 8);
+            let before = g.f.ldr_x(state, offset);
+            let before = g.f.dup_2d(before);
+            g.slots.insert(slot, g.f.variable(before));
+        }
     }
     if body.steps.iter().any(|s| matches!(s, Step::KeepBest { .. })) {
         let bound = g.f.ldr_p(parameters.state, offset_of!(GroupState, bound));
@@ -527,6 +537,10 @@ impl Generator<'_> {
                         self.sum_floats(g, group.lanes, active, *slot);
                     }
                     continue;
+                }
+                Step::Slot { out, slot } => {
+                    let lanes = Lanes::Wide([self.slots[slot].fixed(); 2]);
+                    (out, [Group { lanes, valid: None }; GROUPS])
                 }
                 Step::Extreme { value, slot, .. } => {
                     for (g, group) in values[value].into_iter().enumerate() {

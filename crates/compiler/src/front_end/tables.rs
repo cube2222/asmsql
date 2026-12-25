@@ -962,11 +962,21 @@ impl<'a> Scope<'a> for TableScope<'a> {
 }
 
 impl<'a> TableScope<'a> {
-    /// An aggregate that is only about the query around this one belongs there, as in standard SQL.
+    /// An aggregate that is only about the query around this one belongs there, as in standard SQL. If there's a subquery in it, that one
+    /// mustn't need anything from here either.
     pub fn check_place(&self, aggregate: &ast::Function) -> Result<()> {
-        let names = names(&ast::Expr::Function(aggregate.clone()));
-        let is_outside = !names.is_empty() && names.iter().all(|name| self.is_outer(name));
-        if is_outside { Err(outside::found(aggregate, self.around.context)) } else { Ok(()) }
+        let whole = ast::Expr::Function(aggregate.clone());
+        let are_outer = |names: &[ast::Expr]| !names.is_empty() && names.iter().all(|name| self.is_outer(name));
+        if !are_outer(&names(&whole)) {
+            return Ok(());
+        }
+        let context = self.around.context;
+        for subquery in subqueries::within(&whole) {
+            if context.names_in(&subquery, &mut self.clone())?.iter().any(|name| !self.is_outer(name)) {
+                return Ok(());
+            }
+        }
+        Err(outside::found(aggregate, context))
     }
 
     /// Whether a name isn't one of these tables' columns, but could be one of the query around this one.

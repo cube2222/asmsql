@@ -438,7 +438,8 @@ The M4, whose caches are different, and S3. Some limits, such as the 100 numbers
 - **If one part has to run first,** such as for `a LEFT JOIN b JOIN c ON coalesce(b.y, a.y) = c.y`, it becomes a query of its own, whose result is a table.
 - **Without an equality,** all rows have the same key. If a key has at least 8 rows on average, they are sorted by one of the ranges, and a binary search finds which ones can match. A kernel checks the other conditions.
 - **Tests:** 51 joins that are difficult for some reason, in all orders, and random ones with up to 9 tables in 17 orders each, all against DuckDB. For `IN` with nulls, every combination.
-- **What's missing:** the memory for marks, 4 bytes per row, doesn't count towards the limit of a query yet.
+- **Conditions about several tables calculate with 64 bits,** so `a.i + 1 >= b.i` can't overflow for 32-bit integers. They're about pairs of rows, and most of these aren't in the result, so an error would depend on how the join runs. That's how it is in DuckDB, which fails for some of them and not for others.
+- **Null in a range:** if a stored table is sorted by a range, rows with null there stay with their key, with a number above the largest value. Other joins with the same key still have to find them.
 
 **How fast they are,** best times in ms, measured by the agent that built them, on a busy Graviton5 with 4 cores. The same query differed by up to 1.8x between two runs, so anything up to about 1.3x could be a tie:
 

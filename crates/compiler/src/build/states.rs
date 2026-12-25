@@ -13,6 +13,8 @@ pub enum State {
     Sum(Expr),
     /// The sum of floats with 64 bits. The last digits depend on the order in which they are added.
     FloatSum(Expr),
+    /// How far floats with 64 bits are from their average, see [`Merge::Spread`].
+    Spread(Expr),
     /// The sum of the low halves of the values and the one of the high halves, for a sum that might not fit in 64 bits.
     Halves(Expr),
     /// The largest or smallest value, as its distance from [`Extreme::start`]. For floats, that's about their order.
@@ -209,6 +211,7 @@ impl State {
             State::Sum(_) => vec![(FieldType::Int64, Merge::Add)],
             State::FloatSum(_) => vec![(FieldType::Int64, Merge::AddFloats)],
             State::Halves(_) => vec![(FieldType::Int64, Merge::Add); 2],
+            State::Spread(_) => [Merge::Spread, Merge::OfSpread, Merge::OfSpread, Merge::OfSpread].map(|merge| (FieldType::Int64, merge)).to_vec(),
             State::Extreme { value, largest } => {
                 let is_small = Extreme::new(facts.bounds(value), *largest).distance <= u32::MAX as u64;
                 vec![(unsigned(is_small), Merge::Max)]
@@ -222,7 +225,7 @@ impl State {
         match self {
             State::Rows => vec![],
             State::Values(exprs) => exprs.iter().collect(),
-            State::Sum(value) | State::FloatSum(value) | State::Halves(value) => vec![value],
+            State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Spread(value) => vec![value],
             State::Extreme { value, .. } | State::ExtremeText { value, .. } => vec![value],
         }
     }
@@ -289,8 +292,45 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             states.push(State::Extreme { value: value.clone(), largest });
             states
         }
+        Aggregate::Spread { of, .. } => match Centered::of(of, facts) {
+            Some(Centered { value, square }) => {
+                let sums = [value, square].into_iter().filter_map(|value| Sum::of(&value, facts).state(facts));
+                [State::count(of, facts)].into_iter().chain(sums).collect()
+            }
+            None => vec![State::Spread(as_float(of))],
+        },
         Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
     }
+}
+
+/// Whole numbers whose squares can be added up exactly. If they are large, a constant is subtracted first, so that they are around 0.
+pub struct Centered {
+    pub value: Expr,
+    pub square: Expr,
+}
+
+impl Centered {
+    /// `None` for floats, and if the squares could be too large. For decimals, this is about the numbers without the point.
+    pub fn of(expr: &Expr, facts: &Facts) -> Option<Centered> {
+        // Then the sums of less than 2^32 squares fit in 94 bits, and still do after multiplying them with the count.
+        const LARGEST: i64 = 1 << 31;
+        if expr.ty.is_float() || !has_few_rows(facts) {
+            return None;
+        }
+        let Bounds { min, max, .. } = facts.bounds(expr);
+        let is_small = |by: i64| min as i128 - by as i128 >= -LARGEST as i128 && max as i128 - by as i128 <= LARGEST as i128;
+        let middle = ((min as i128 + max as i128) >> 1) as i64;
+        let by = [0, middle].into_iter().find(|by| is_small(*by))?;
+        let mut value = expr.clone().cast(Type::Int64);
+        if by != 0 {
+            value = Expr::arithmetic(Arithmetic::Subtract, value, Expr::constant(by, Type::Int64), Type::Int64);
+        }
+        Some(Centered { square: Expr::arithmetic(Arithmetic::Multiply, value.clone(), value.clone(), Type::Int64), value })
+    }
+}
+
+pub fn as_float(expr: &Expr) -> Expr {
+    if expr.ty == Type::Float64 { expr.clone() } else { expr.clone().convert(Type::Float64) }
 }
 
 impl Sum {

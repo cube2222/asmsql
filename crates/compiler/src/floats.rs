@@ -13,6 +13,7 @@ pub enum FloatFunction {
     /// The closest whole number that isn't larger, or isn't smaller.
     Floor,
     Ceil,
+    SquareRoot,
 }
 
 /// The largest power of ten that is a float.
@@ -32,6 +33,8 @@ impl FloatFunction {
             FloatFunction::Round(digits) => or_nan64(rounded(float, digits), &[bits]),
             FloatFunction::Floor => or_nan64(float.floor(), &[bits]),
             FloatFunction::Ceil => or_nan64(float.ceil(), &[bits]),
+            // As exact as if it was calculated with 32 bits, if it's rounded to that.
+            FloatFunction::SquareRoot => or_nan64(float.sqrt(), &[bits]),
         };
         if is_narrow { narrowed(result) as i32 as i64 } else { result as i64 }
     }

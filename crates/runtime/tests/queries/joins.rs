@@ -753,7 +753,8 @@ fn rows_without_a_match_never_fail() {
     for (sql, expected) in [
         (format!("SELECT x + 1 {from}"), vec![6, 7]),
         (format!("SELECT x {from} AND x + a.k > 5"), vec![5, 6]),
-        (format!("SELECT x {from} AND x * 2 > y"), vec![5, 6]),
+        // Conditions about several tables use 64 bits, so it takes more than a 32-bit integer can have.
+        (format!("SELECT x {from} AND x * 5000000000 > y"), vec![5, 6]),
         (format!("SELECT x // y {from}"), vec![5, 6]),
         (format!("SELECT max(x + a.k * 2) {from} GROUP BY x"), vec![7, 10]),
         (format!("SELECT x {from} AND 100 // y > a.k + c.j ORDER BY x * 3"), vec![5, 6]),

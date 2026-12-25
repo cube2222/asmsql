@@ -2,6 +2,14 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 08:01: the joins are right, and everything is pushed
+
+- **Three wrong results in the new joins are fixed.** Besides the one with `EXISTS`, there were two where outer joins lost rows in special cases. All three were found by random tests, which got a lot harder: 1,439 random queries pass, each in 17 different orders, compared with DuckDB.
+- **None of these was ever on GitHub.** Now everything is: all kinds of joins, casts from text, and our own zstd.
+- **14 of TPC-H's 22 queries run,** with Q13 as the newest one. In the subquery agent's version, it's all 22, and 59 of TPC-DS's 99. That comes next.
+- **Something to look at:** `ON a.x * 2 > b.y` calculates with 64 bits now, so it doesn't overflow like other calculations with 32-bit integers. An error would depend on the order of the join. A test had to change for that.
+- **Next to merge:** `stddev` and the variance, which are done. `median` is being tested.
+
 ## 07:28: our own zstd is in
 
 **Whole queries on zstd files take 1.34 times less CPU time than with the C library,** and none takes more. That holds at all compression levels that were tried, and for files from DuckDB and PyArrow.

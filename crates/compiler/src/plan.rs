@@ -1323,6 +1323,14 @@ impl TextCondition {
     }
 }
 
+/// The variance, or its square root, which is the standard deviation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spread {
+    /// Whether the values are only some of those that it should be about. Then it's a bit larger, and there have to be two of them.
+    pub of_sample: bool,
+    pub is_root: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Aggregate {
     CountRows,
@@ -1333,7 +1341,9 @@ pub enum Aggregate {
     Average(Expr),
     Min(Expr),
     Max(Expr),
-    /// A count, a sum or an average where each value only counts once.
+    /// How far the values are from their average. That's a float with 64 bits, and null if there are too few values.
+    Spread { of: Expr, kind: Spread },
+    /// A count, a sum, an average or a spread where each value only counts once.
     Distinct(Box<Aggregate>),
 }
 
@@ -1344,7 +1354,7 @@ impl Aggregate {
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
-            Aggregate::Average(_) => Type::Float64,
+            Aggregate::Average(_) | Aggregate::Spread { .. } => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) => value.ty,
         }
     }
@@ -1354,6 +1364,7 @@ impl Aggregate {
         match self {
             Aggregate::CountRows => None,
             Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) => Some(value),
+            Aggregate::Spread { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
         }
     }
@@ -1365,6 +1376,7 @@ impl Aggregate {
             Aggregate::Count(value) => Aggregate::Count(change(value)),
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
+            Aggregate::Spread { of, kind } => Aggregate::Spread { of: change(of), kind: *kind },
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
             Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),

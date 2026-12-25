@@ -12,6 +12,7 @@ mod subqueries;
 mod tables;
 mod types;
 mod values;
+mod windows;
 
 use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
@@ -24,6 +25,7 @@ use sets::Body;
 use std::{cell::RefCell, collections::BTreeSet};
 use subqueries::{Around, Carried, Context, EarlyFilter, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
+use windows::has_window;
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(Error::Unsupported(outside::without_marks(what.to_string())))
@@ -79,6 +81,7 @@ impl<'a> Clauses<'a> {
         let group_by = GroupBy::new(select)?;
         let keys = if group_by.is_there { format!(" {}", select.group_by) } else { String::new() };
         let having = select.having.as_ref().map_or(String::new(), |h| format!(" HAVING {h}"));
+        let qualify = select.qualify.as_ref().map_or(String::new(), |q| format!(" QUALIFY {q}"));
         let order = match order_by {
             Some(ast::OrderByKind::Expressions(keys)) => {
                 format!(" ORDER BY {}", list(keys.iter().map(|key| format!("{}{}", key.expr, key.options)).collect()))
@@ -90,7 +93,7 @@ impl<'a> Clauses<'a> {
         let first = limit.as_ref().map_or(String::new(), |limit| format!(" LIMIT {limit}"));
         let skip = offset.as_ref().map_or(String::new(), |offset| format!(" OFFSET {offset}"));
         let from = if from.is_empty() { from } else { format!(" FROM {from}") };
-        if text != format!("{with}SELECT {distinct}{items}{from}{filter}{keys}{having}{order}{first}{skip}") {
+        if text != format!("{with}SELECT {distinct}{items}{from}{filter}{keys}{having}{qualify}{order}{first}{skip}") {
             return unsupported(format!("a clause in `{text}`"));
         }
         let name = |query: &ast::Cte| query.alias.name.value.to_lowercase();
@@ -104,7 +107,7 @@ impl<'a> Clauses<'a> {
     /// Whether it can be merged into the query around it, because it only chooses, calculates and filters rows. Everything else needs
     /// a query of its own.
     fn is_only_about_rows(&self) -> bool {
-        !self.is_grouped() && self.select.distinct.is_none() && self.order_by.is_none() && self.limit.is_none() && self.offset.is_none()
+        !self.is_grouped() && !self.has_windows() && self.select.distinct.is_none() && self.order_by.is_none() && self.limit.is_none() && self.offset.is_none()
     }
 
     /// Whether there's a subquery in `SELECT` or `WHERE`. To join it, the rows here may have to be stored. That isn't possible anymore if
@@ -123,11 +126,12 @@ impl<'a> Clauses<'a> {
         self.is_grouped() && self.group_by.is_total()
     }
 
-    /// The aggregates in `SELECT`, `HAVING` and `ORDER BY`, each of them once.
+    /// The aggregates in `SELECT`, `HAVING`, `QUALIFY` and `ORDER BY`, each of them once.
     fn aggregates(&self) -> Vec<ast::Expr> {
         let mut aggregates = outside::FindAggregates::default();
         _ = self.select.projection.visit(&mut aggregates);
         _ = self.select.having.visit(&mut aggregates);
+        _ = self.select.qualify.visit(&mut aggregates);
         _ = self.order_by.map(|keys| keys.visit(&mut aggregates));
         aggregates.found
     }
@@ -160,10 +164,7 @@ impl<'a> Clauses<'a> {
         let level = around.level.expect("the tables are known");
         let conditions = self.conditions().into_iter().enumerate().filter(|(number, _)| !left_out.contains(number)).map(|(_, condition)| condition);
         let (others, first): (Vec<&ast::Expr>, Vec<&ast::Expr>) = conditions.partition(|condition| has_subquery(*condition));
-        first.into_iter().chain(others).try_for_each(|condition| {
-            level.filter(predicate(condition, &mut tables.scope(around))?);
-            Ok(())
-        })
+        keep(level, &[first, others].concat(), &mut tables.scope(around))
     }
 
     /// The columns of a subquery that is only about rows, for the query around it, and where its rows come from.
@@ -231,13 +232,15 @@ impl<'a> Clauses<'a> {
             let (outputs, sort) = if carried.only_aggregates {
                 (aggregates.into_iter().enumerate().map(|(number, expr)| Output { expr, name: number.to_string() }).collect(), vec![])
             } else {
-                self.results_of_groups(&mut groups, &of_groups)?
+                self.results_of_groups(&mut groups, &of_groups, &own)?
             };
             assert_eq!(groups.types().len(), count, "all aggregates were found before");
             (of_groups.plan(context), outputs, sort, own)
         } else {
             start(Part::Results);
+            self.add_windows(&mut table, &level, &own)?;
             let (outputs, sort) = self.outputs(&mut table)?;
+            self.qualify(&mut table, &level, &outputs)?;
             (level.plan(context), outputs, sort, own)
         };
         let count = own.len();
@@ -265,7 +268,7 @@ impl<'a> Clauses<'a> {
     }
 
     /// The columns of the result, and what it's sorted by, for the groups that pass `HAVING`.
-    fn results_of_groups(&self, groups: &mut GroupScope, level: &Level) -> Result<(Vec<Output>, Vec<SortKey>)> {
+    fn results_of_groups(&self, groups: &mut GroupScope, level: &Level, own: &[Expr]) -> Result<(Vec<Output>, Vec<SortKey>)> {
         // As for `WHERE`, but a name can also be one of the result, and those aren't known yet.
         let mut others = vec![];
         for condition in self.select.having.iter().flat_map(conjuncts) {
@@ -278,11 +281,21 @@ impl<'a> Clauses<'a> {
                 passes => level.filter(passes?),
             }
         }
-        let (outputs, sort) = self.outputs(groups)?;
-        for condition in others {
-            level.filter(predicate(condition, &mut AliasScope { input: groups, outputs: &outputs, alias_first: false })?);
+        if !others.is_empty() {
+            // Window functions only see the groups that are left, so their values aren't known yet.
+            let outputs = self.columns_where(groups, &|item| !has_window(item))?.supported;
+            keep(level, &others, &mut AliasScope { input: groups, outputs: &outputs, alias_first: false })?;
         }
+        self.add_windows(groups, level, own)?;
+        let (outputs, sort) = self.outputs(groups)?;
+        self.qualify(groups, level, &outputs)?;
         Ok((outputs, sort))
+    }
+
+    /// Only keeps the rows that pass `QUALIFY`, which is a filter on window functions.
+    fn qualify(&self, scope: &mut dyn Scope, level: &Level, outputs: &[Output]) -> Result<()> {
+        let conditions: Vec<&ast::Expr> = self.select.qualify.iter().flat_map(conjuncts).collect();
+        keep(level, &conditions, &mut AliasScope { input: scope, outputs, alias_first: false })
     }
 
     /// What a key in `GROUP BY` stands for, which can also be an alias or the position of a column in the result.
@@ -307,8 +320,13 @@ impl<'a> Clauses<'a> {
 
     /// The columns of the result.
     fn columns(&self, scope: &mut dyn Scope) -> Result<Columns> {
+        self.columns_where(scope, &|_| true)
+    }
+
+    /// Only those of some items in `SELECT`.
+    fn columns_where(&self, scope: &mut dyn Scope, is_wanted: &dyn Fn(&SelectItem) -> bool) -> Result<Columns> {
         let mut columns = Columns::default();
-        for item in &self.select.projection {
+        for item in self.select.projection.iter().filter(|item| is_wanted(item)) {
             let more = output(item, scope)?;
             columns.supported.extend(more.supported);
             columns.unsupported.extend(more.unsupported);
@@ -352,6 +370,14 @@ fn conjuncts(condition: &ast::Expr) -> Vec<&ast::Expr> {
         ast::Expr::Nested(inner) => conjuncts(inner),
         _ => vec![condition],
     }
+}
+
+/// Only the rows for which all of these are true.
+fn keep(level: &Level, conditions: &[&ast::Expr], scope: &mut dyn Scope) -> Result<()> {
+    conditions.iter().try_for_each(|condition| {
+        level.filter(predicate(condition, scope)?);
+        Ok(())
+    })
 }
 
 /// The values of the result's columns, all of which have to be supported.
@@ -1154,12 +1180,11 @@ mod tests {
             "select all a from ints",
             "select count(distinct *) from ints",
             "select count(distinct a, v) from ints",
-            "select count(distinct a) filter (where a > 1) from ints",
             "select count(distinct a order by a) from ints",
             "select sum(distinct d) from ints",
             "select length(distinct name) from ints",
-            "select sum(a) filter (where a > 1) from ints",
-            "select sum(a) over () from ints",
+            "select sum(a) filter (where a) from ints",
+            "select sum(a) within group (order by a) from ints",
             "select sum(a, v) from ints",
             "select sum(sum(a)) from ints",
             "select median(a, 2) from ints",

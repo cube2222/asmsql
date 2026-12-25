@@ -379,6 +379,14 @@ impl Plan {
         }
     }
 
+    /// The numbers of these among the inputs of the join, if there is one.
+    pub fn numbers_of_tables(&self) -> Vec<usize> {
+        match self.source() {
+            Plan::Join { inputs, .. } => inputs.iter().enumerate().filter(|(_, input)| matches!(input, JoinInput::Table { .. })).map(|(number, _)| number).collect(),
+            _ => vec![0],
+        }
+    }
+
     pub fn tables_mut(&mut self) -> Vec<(&mut Origin, &mut Schema)> {
         match self.source_mut() {
             Plan::Scan { origin, schema } => vec![(origin, schema)],

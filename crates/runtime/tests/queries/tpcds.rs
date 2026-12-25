@@ -6,7 +6,7 @@ use runtime::{Engine, Options};
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// What some queries need that we don't have, and their numbers. The first thing counts that we don't support in each of them.
-const MISSING: [(&str, &[usize]); 1] = [("window functions", &[12, 20, 36, 44, 47, 49, 51, 53, 57, 63, 67, 70, 86, 89, 98])];
+const MISSING: [(&str, &[usize]); 1] = [("window functions", &[36, 44, 47, 49, 51, 57, 67, 70, 86])];
 
 fn queries() -> Vec<(usize, &'static str)> {
     let parts = include_str!("tpcds.sql").split("-- query ").skip(1);

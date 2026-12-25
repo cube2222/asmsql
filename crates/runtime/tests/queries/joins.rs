@@ -992,7 +992,7 @@ fn data() -> std::path::PathBuf {
 
 /// Runs queries with every table as the last one, or only in the usual order. A random one can leave out keys, and then have billions of
 /// rows.
-fn compare_real(queries: &[(String, String)], in_all_orders: bool) {
+pub fn compare_real(queries: &[(String, String)], in_all_orders: bool) {
     let sql: Vec<String> = queries.iter().map(|(_, sql)| sql.clone()).collect();
     let expected = expected("", &sql);
     let engines: Vec<(String, Engine)> = joining_engines(1).into_iter().filter(|(name, _)| name == "default" || in_all_orders && name.starts_with("table")).collect();
@@ -1012,18 +1012,19 @@ fn compare_real(queries: &[(String, String)], in_all_orders: bool) {
     });
 }
 
-/// The benchmark uses the same files.
+/// A query of TPC-H with its name. The benchmark uses the same files.
+pub fn tpch_query(number: usize) -> (String, String) {
+    let folder = data().join("tpch/tables");
+    let mut sql = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../cli/benches/tpch/q{number:02}.sql"))).unwrap();
+    for table in ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"] {
+        sql = sql.replace(&format!("{{{table}}}"), &format!("'{}/{table}.parquet'", folder.display()));
+    }
+    (format!("Q{number}"), sql)
+}
+
 #[test]
 fn tpch_joins() {
-    let folder = data().join("tpch/tables");
-    let query = |number: usize| {
-        let mut sql = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../cli/benches/tpch/q{number:02}.sql"))).unwrap();
-        for table in ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"] {
-            sql = sql.replace(&format!("{{{table}}}"), &format!("'{}/{table}.parquet'", folder.display()));
-        }
-        (format!("Q{number}"), sql)
-    };
-    compare_real(&[3, 5, 7, 8, 9, 10, 12, 14, 19].map(query), true);
+    compare_real(&[3, 5, 7, 8, 9, 10, 12, 14, 19].map(tpch_query), true);
 }
 
 /// Queries of TPC-H that need other kinds of joins, written by hand.

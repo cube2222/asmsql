@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, subqueries::{self, Around}, tables::TableScope, types, unsupported};
+use super::{Columns, Output, dates, level::Level, subqueries::{self, Around}, tables::TableScope, types, unsupported};
 use crate::{Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Spread, Substring, TextFunction, Type, parse_text, text::cannot_convert};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
@@ -27,11 +27,13 @@ pub struct GroupScope<'a> {
     pub table: TableScope<'a>,
     pub keys: Vec<Expr>,
     pub aggregates: Vec<Aggregate>,
+    /// The groups, once all of their aggregates are known.
+    pub level: Option<&'a Level>,
 }
 
 impl<'a> Scope<'a> for GroupScope<'a> {
     fn around(&self) -> Around<'a> {
-        self.table.around()
+        Around { level: self.level, ..self.table.around() }
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
@@ -57,8 +59,12 @@ impl<'a> Scope<'a> for GroupScope<'a> {
                 }
                 Some(key(column).ok_or_else(|| Error::NotGrouped(expr.to_string()))?)
             }
-            // Contains aggregates if this fails. Constants stay constants, also if one is a key.
-            _ => expression(expr, &mut self.table).ok().filter(|value| types::constant(value).is_none()).and_then(key),
+            // Contains aggregates if this fails.
+            _ => match expression(expr, &mut self.table).ok().and_then(|value| Some((key(value.clone())?, value))) {
+                // Constants stay constants, also if one is a key.
+                Some((_, value)) if types::constant(&value).is_some() => return Ok(Some(value)),
+                found => found.map(|(number, _)| number),
+            },
         };
         Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
     }
@@ -189,7 +195,9 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Floor { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, false),
         ast::Expr::Ceil { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, true),
         ast::Expr::Function(function) => self::function(expr, function, scope),
-        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } => subqueries::value(expr, scope),
+        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::In { target: InTarget::Subquery(_), .. } | ast::Expr::AnyOp { .. } | ast::Expr::AllOp { .. } => {
+            subqueries::value(expr, scope)
+        }
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
         ast::Expr::IsTrue(value) => Ok(certain(predicate(value, scope)?)),
@@ -632,6 +640,14 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
         return unsupported(expr);
     }
     let name = name.to_lowercase();
+    // In standard SQL, it's then about the rows of that query, and not about those of the subquery.
+    if let FunctionArgExpr::Expr(value) = argument
+        && let names = subqueries::names(value)
+        && !names.is_empty()
+        && names.iter().all(|name| table.is_outer(name))
+    {
+        return unsupported(format!("`{expr}` in a subquery, which is only about the query around it"));
+    }
     let value = match argument {
         FunctionArgExpr::Wildcard if name == "count" && !is_distinct => return Ok(Aggregate::CountRows),
         FunctionArgExpr::Expr(value) => expression(value, table),

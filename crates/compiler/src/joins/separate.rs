@@ -40,7 +40,7 @@ impl Plan {
         let change = |expr: &Expr, is_tree: bool| expr.with_columns(&|column| match found.iter().find(|(of, _)| *of == column) {
             Some((_, nulls)) => {
                 let boolean = |number: usize| Expr::column(number, Type::Boolean);
-                let is_unknown = nulls.iter().map(|null| boolean(*null)).reduce(Expr::or).expect("there's at least one");
+                let Some(is_unknown) = nulls.iter().map(|null| boolean(*null)).reduce(Expr::or) else { return boolean(column) };
                 let otherwise = Expr::case(is_unknown, Expr::null(Type::Boolean), Expr::constant(0, Type::Boolean));
                 Expr::case(boolean(column), Expr::constant(1, Type::Boolean), otherwise)
             }
@@ -189,9 +189,14 @@ impl JoinTree {
         self.tables().into_iter().collect::<BTreeSet<_>>() == *tables
     }
 
-    /// The part with exactly these tables.
+    /// Whether it only filters the rows of another part. Such a filter can also be about other tables.
+    fn is_filter(&self) -> bool {
+        matches!(self, JoinTree::Inner { parts, .. } if parts.len() == 1)
+    }
+
+    /// The part with exactly these tables, without filters above all of them.
     fn part(&self, tables: &BTreeSet<usize>) -> Option<&JoinTree> {
-        if self.is_of(tables) {
+        if self.is_of(tables) && !self.is_filter() {
             return Some(self);
         }
         match self {
@@ -203,9 +208,7 @@ impl JoinTree {
 
     /// Puts something else in place of that part.
     fn replace(&mut self, tables: &BTreeSet<usize>, other: &JoinTree) {
-        // A filter above all of them stays, because it can be about other things as well.
-        let is_filter = matches!(self, JoinTree::Inner { parts, .. } if parts.len() == 1);
-        if self.is_of(tables) && !is_filter {
+        if self.is_of(tables) && !self.is_filter() {
             *self = other.clone();
             return;
         }

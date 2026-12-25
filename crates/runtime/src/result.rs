@@ -62,6 +62,32 @@ impl Rows {
         Rows { parts, ..self }
     }
 
+    /// Rows that have the same values in the last columns come after each other. For each of these, this skips some of them, and keeps
+    /// at most this many of the others.
+    pub(crate) fn first_of_each(mut self, columns: usize, offset: usize, most: Option<usize>) -> Self {
+        let Rows { columns: all, width, parts, pieces, .. } = &self;
+        let same = &all[all.len() - columns..];
+        let is_same = |a: &[i64], b: &[i64]| same.iter().all(|OutputColumn { ty, value, present }| {
+            let are_present = present.map_or([true; 2], |present| [a, b].map(|row| row[present] == 1));
+            let text = |row: &[i64]| unsafe { (*row[*value..].as_ptr().cast::<Text>()).bytes() as *const [u8] };
+            are_present == [false; 2] || are_present == [true; 2] && if *ty == Type::Text { unsafe { *text(a) == *text(b) } } else { a[*value] == b[*value] }
+        });
+        let (mut kept, mut before, mut count) = (vec![], None, 0);
+        let wanted = offset..most.map_or(usize::MAX, |most| offset.saturating_add(most));
+        for Piece { part, numbers } in pieces {
+            for start in numbers.clone().step_by(*width) {
+                let row = &parts[*part][start..start + width];
+                count = if before.is_some_and(|before| is_same(before, row)) { count + 1 } else { 0 };
+                before = Some(row);
+                if wanted.contains(&count) {
+                    kept.push(Piece { part: *part, numbers: start..start + width });
+                }
+            }
+        }
+        self.pieces = kept;
+        self
+    }
+
     /// The same rows in another order.
     pub(crate) fn in_order(self, pieces: Vec<Piece>) -> Self {
         Rows { pieces, ..self }

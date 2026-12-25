@@ -340,6 +340,46 @@ fn join_queries(queries: &mut Vec<Query>) {
     }
 }
 
+/// TPC-H's other queries, and synthetic ones where the outer query needs a different share of what a subquery could calculate.
+fn subquery_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, folder: PathBuf| {
+        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        queries.push(Query { name: format!("subqueries, {name}"), sql, source: Source::Folder(folder) });
+    };
+    for (name, sql) in [
+        ("tpch q2", include_str!("tpch/q02.sql")),
+        ("tpch q4", include_str!("tpch/q04.sql")),
+        ("tpch q11", include_str!("tpch/q11.sql")),
+        ("tpch q13", include_str!("tpch/q13.sql")),
+        ("tpch q15", include_str!("tpch/q15.sql")),
+        ("tpch q16", include_str!("tpch/q16.sql")),
+        ("tpch q17", include_str!("tpch/q17.sql")),
+        ("tpch q18", include_str!("tpch/q18.sql")),
+        ("tpch q20", include_str!("tpch/q20.sql")),
+        ("tpch q21", include_str!("tpch/q21.sql")),
+        ("tpch q22", include_str!("tpch/q22.sql")),
+    ] {
+        add(name, sql, data().join("tpch/tables"));
+    }
+    for (keys, outer, inner) in [("numbers", "id", "medium_id"), ("wide keys", "wide", "wide"), ("text keys", "name", "name")] {
+        for share in [1, 100, 300, 500, 1000] {
+            let sql = format!("SELECT count(*), sum(w) FROM {{medium}} m WHERE m.w < {share} AND m.w < (SELECT avg(l.v) FROM {{large}} l WHERE l.{inner} = m.{outer})");
+            add(&format!("{keys}, {} of 1000 needed", share), &sql, joined());
+        }
+    }
+    for (name, sql) in [
+        ("exists", "SELECT count(*) FROM {medium} m WHERE EXISTS (SELECT * FROM {large} l WHERE l.medium_id = m.id AND l.v > 900)"),
+        ("not exists, few", "SELECT count(*) FROM {medium} m WHERE m.w < 10 AND NOT EXISTS (SELECT * FROM {large} l WHERE l.medium_id = m.id)"),
+        ("in, groups", "SELECT sum(w) FROM {medium} WHERE id IN (SELECT medium_id FROM {large} GROUP BY medium_id HAVING count(*) > 15)"),
+        ("a single value", "SELECT sum(v), count(*) FROM {large} WHERE a < (SELECT avg(a) FROM {large})"),
+        ("groups in from", "SELECT n, count(*) FROM (SELECT medium_id, count(*) AS n FROM {large} GROUP BY medium_id) AS s GROUP BY n"),
+        ("groups in a join", "SELECT sum(w * n) FROM {medium} m JOIN (SELECT medium_id, count(*) AS n FROM {large} GROUP BY medium_id) AS s ON s.medium_id = m.id"),
+        ("used twice", "WITH s AS (SELECT medium_id, sum(v) AS n FROM {large} GROUP BY medium_id) SELECT medium_id, n FROM s WHERE n = (SELECT max(n) FROM s)"),
+    ] {
+        add(name, sql, joined());
+    }
+}
+
 fn queries() -> Vec<Query> {
     let query = |name: String, sql: &str, source| Query { name, sql: sql.into(), source };
     let filter = "SELECT sum(v), count(*) FROM {} WHERE a < 500000";
@@ -393,6 +433,7 @@ fn queries() -> Vec<Query> {
     clickbench_queries(&mut queries);
     line_queries(&mut queries);
     join_queries(&mut queries);
+    subquery_queries(&mut queries);
     queries
 }
 

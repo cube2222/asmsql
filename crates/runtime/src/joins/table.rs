@@ -18,7 +18,7 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Bounds, Column, ColumnBatch, ColumnType, KeyRows, ROWS_PER_STEP, TEXT_SLACK, float_order};
+use compiler::{Bounds, Column, ColumnBatch, ColumnType, End, KeyRows, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
 use std::ptr::null;
 
 pub struct StoredTable<'a> {
@@ -29,8 +29,8 @@ pub struct StoredTable<'a> {
     pub columns: Vec<(usize, StoredColumn)>,
     pub matches: Vec<(usize, StoredColumn)>,
     pub index: Index<'a>,
-    /// The smallest and largest value of each number in the keys.
-    key_ranges: Vec<Option<(i64, i64)>>,
+    /// What's known about the values at each place in the keys.
+    key_values: Vec<Option<KeyValues>>,
     /// See [`Places::starts`].
     starts: Option<Vec<u32>>,
     /// What keys and columns have the addresses of.
@@ -60,6 +60,31 @@ pub fn size_of_values(rows: usize, ty: ColumnType) -> usize {
     rows.next_multiple_of(ROWS_PER_STEP) * ty.width() + TEXT_SLACK
 }
 
+/// With up to this many rows, others get to know all keys, to find out which row groups they need.
+const FEW_KEYS: usize = 10_000;
+
+fn key_values(building: &Building, key: &KeyRows, at: usize) -> Option<KeyValues> {
+    let keys = || building.chunks.iter().flat_map(|(_, chunk)| chunk.keys.chunks_exact(key.width));
+    let are_few = building.rows <= FEW_KEYS;
+    if key.texts.contains(&at) {
+        // The strings stay for as long as the table.
+        let bytes = |key: &[i64]| {
+            let text = Text { first: key[at] as u64, rest: key[at + 1] as u64 };
+            unsafe { text.bytes() }.to_vec()
+        };
+        let (min, max) = are_few.then(|| Some((keys().map(bytes).min()?, keys().map(bytes).max()?))).flatten()?;
+        return Some(KeyValues::Texts(TextRange { from: Some(End::new(&min, true)), to: Some(End::new(&max, true)) }));
+    }
+    let (min, max) = building.key_range(at)?;
+    let all = are_few.then(|| {
+        let mut all: Vec<i64> = keys().map(|key| key[at]).collect();
+        all.sort_unstable();
+        all.dedup();
+        all.into()
+    });
+    Some(KeyValues::Numbers { min, max, all })
+}
+
 impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
     pub fn new(parts: Vec<Rows<'a>>, key: &KeyRows, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
@@ -68,7 +93,7 @@ impl<'a> StoredTable<'a> {
         if rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
-        let key_ranges = (0..key.width).map(|at| building.key_range(at)).collect();
+        let key_values = (0..key.width).map(|at| key_values(&building, key, at)).collect();
         let (index, Places { of_rows, starts, most_matches }) = Index::new(&building, key, &options.joins)?;
         let (columns, mut reservations) = gather(&building, of_rows.as_ref())?;
         let starts = starts.map(|starts| {
@@ -84,7 +109,7 @@ impl<'a> StoredTable<'a> {
             }
         }
         let texts = parts.into_iter().map(|part| part.texts).collect();
-        Ok(StoredTable { rows, most_matches, columns: own, matches, index, key_ranges, starts, _texts: texts, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, columns: own, matches, index, key_values, starts, _texts: texts, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -92,9 +117,8 @@ impl<'a> StoredTable<'a> {
     ///
     /// # Safety
     /// The strings of the keys have to be there.
-    #[allow(dead_code)]
     pub unsafe fn look_up(&self, keys: &[i64], mut found: impl FnMut(usize, u32)) {
-        let (mut batch, width) = (Found::default(), self.key_ranges.len());
+        let (mut batch, width) = (Found::default(), self.key_values.len());
         // Some kernels overwrite what comes after the keys.
         let mut own: Vec<i64> = Vec::with_capacity(BATCH * width + ROWS_PER_STEP);
         for (number, keys) in keys.chunks(BATCH * width).enumerate() {
@@ -105,10 +129,9 @@ impl<'a> StoredTable<'a> {
         }
     }
 
-    /// The smallest and largest number at a place in the keys. For a part of a string, that means nothing.
-    #[allow(dead_code)]
-    pub fn key_range(&self, at: usize) -> Option<(i64, i64)> {
-        self.key_ranges[at]
+    /// What's known about the values at a place in the keys, where either a number or a string starts.
+    pub fn key_values(&self, at: usize) -> Option<KeyValues> {
+        self.key_values[at].clone()
     }
 
     pub fn is_unique(&self) -> bool {
@@ -259,7 +282,7 @@ mod tests {
                 let shape = KeyRows { pipeline: Pipeline::default(), can_be_null: false, width, texts: vec![] };
                 let table = StoredTable::new(rows, &shape, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
-                assert_eq!(table.key_range(width - 1), Some((0, 9999 * spread)));
+                assert!(matches!(table.key_values(width - 1), Some(KeyValues::Numbers { min: 0, max, all: None }) if max == 9999 * spread));
                 let keys: Vec<i64> = (5000..15_000).chain(0..5000).flat_map(key).collect();
                 let (mut found, mut numbers) = (vec![], vec![]);
                 let add = |key, number| {

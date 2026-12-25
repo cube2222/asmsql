@@ -2,7 +2,7 @@
 
 use super::thrift::{Field, Reader};
 use crate::{ColumnType, Error, Result, Type};
-use compiler::{Column, Condition, TextCondition, TimeUnit, float_order};
+use compiler::{Column, Condition, KeyCondition, TextCondition, TimeUnit, float_order};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -464,6 +464,12 @@ impl RowGroup {
         nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
     }
 
+    /// The same for the keys of another table.
+    pub fn can_match_key(&self, condition: &KeyCondition, leaf: usize) -> bool {
+        let Statistics { min, max, nulls, .. } = self.chunks[leaf].statistics;
+        nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
+    }
+
     /// Bounds for the values of a column, or `None` if there are only nulls.
     pub fn values(&self, leaf: usize, ty: Type) -> Option<(i64, i64)> {
         let Statistics { min, max, nulls, .. } = self.chunks[leaf].statistics;
@@ -527,6 +533,8 @@ pub struct Page<'a> {
     pub data: &'a [u8],
     pub snappy: bool,
     pub uncompressed_len: usize,
+    /// Whether probably only the start of it is needed.
+    pub is_sampled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -591,8 +599,8 @@ impl<'a> Page<'a> {
             0 if optional && body.level_encoding != 3 => {
                 return Err(Error::File("the old encoding of definition levels is not supported".into()));
             }
-            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, snappy, uncompressed_len },
-            2 => Page { kind: PageKind::Dictionary, values, data, snappy, uncompressed_len },
+            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, snappy, uncompressed_len, is_sampled: false },
+            2 => Page { kind: PageKind::Dictionary, values, data, snappy, uncompressed_len, is_sampled: false },
             3 => {
                 let (levels, data) = data.split_at(body.levels_len as usize);
                 Page {
@@ -602,6 +610,7 @@ impl<'a> Page<'a> {
                     // parquet-java doesn't compress pages without values, but doesn't say so.
                     snappy: snappy && body.is_compressed && !data.is_empty(),
                     uncompressed_len: uncompressed_len - levels.len(),
+                    is_sampled: false,
                 }
             }
             _ => return Ok(None),

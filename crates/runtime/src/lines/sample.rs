@@ -1,10 +1,12 @@
-//! Reads the first rows of a table, to find out its columns.
+//! Reads the first rows of a table, to find out its columns. And some lines from many places, to find out what the rows are like.
 
-use super::{LineFile, search::count};
+use super::{Format, LineFile, Marks, marks, search::count};
 use crate::{
     Error, Result,
-    storage::{BoxFuture, Bytes, End, Storage},
+    sample::{PLACES, pick},
+    storage::{BoxFuture, Bytes, End, InMemory, Storage},
 };
+use futures_util::future::try_join_all;
 use compiler::LINES_SLACK;
 use std::{io, ops::Range, sync::Arc};
 use tokio::task::JoinSet;
@@ -147,4 +149,40 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize) -> Resul
     }
     bytes.resize(bytes.len() + LINES_SLACK, 0);
     Ok(Sample { name: storage.name(), bytes: Arc::new(bytes), is_whole, lines })
+}
+
+/// How many lines to read in each of many places, and how many bytes that may take.
+const LINES_IN_PLACE: usize = 64;
+const PLACE: Range<usize> = 4 << 10..64 << 10;
+
+/// The most files with such places.
+const PLACES_IN_FILES: usize = 16;
+
+/// Makes small files of lines from many places. Each of them starts like the one that it's from, because the first line can say where
+/// the columns are.
+pub async fn lines(files: &[LineFile], density: Density, format: &Arc<dyn Format>) -> Result<Vec<LineFile>> {
+    let size = density.bytes(LINES_IN_PLACE).clamp(PLACE.start, PLACE.end) as u64;
+    let files: Vec<&LineFile> = pick(files.len(), PLACES_IN_FILES).map(|i| &files[i]).collect();
+    let places = PLACES.div_ceil(files.len());
+    try_join_all(files.into_iter().map(|file| lines_of(file, places, size, format))).await
+}
+
+async fn lines_of(LineFile { storage, size }: &LineFile, places: usize, len: u64, format: &Arc<dyn Format>) -> Result<LineFile> {
+    let more = pick((*size / len) as usize, places).filter(|i| *i > 0).map(|i| i as u64 * len);
+    let ranges = [0].into_iter().chain(more).map(|start| start..(*size).min(start + len));
+    let pieces = storage.read(ranges.map(|range| (range.clone(), vec![0; (range.end - range.start) as usize + LINES_SLACK])).collect()).await;
+    let pieces = pieces.map_err(|source| Error::Io { name: storage.name(), source })?;
+    let mut bytes = vec![];
+    for (i, piece) in pieces.iter().enumerate() {
+        let piece = &piece[..piece.len() - LINES_SLACK];
+        let is_break = |byte: &u8| *byte == b'\n';
+        let start = if i == 0 { Some(0) } else { piece.iter().position(is_break).map(|at| at + 1) };
+        let (Some(start), Some(end)) = (start, piece.iter().rposition(is_break)) else { continue };
+        let lines = &piece[start..end + 1];
+        // In CSV, it could also start or end in the middle of a value in quotes, and then the next lines would be wrong as well.
+        if !lines.is_empty() && format.explore(lines, &[], &mut Marks::default()).is_none_or(|ends| ends[marks::START.0 as usize] == marks::START) {
+            bytes.extend(lines);
+        }
+    }
+    Ok(LineFile { size: bytes.len() as u64, storage: Arc::new(InMemory::new(storage.name(), bytes, LINES_SLACK)) })
 }

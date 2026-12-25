@@ -3,10 +3,12 @@
 mod common;
 mod csv;
 mod expressions;
+mod join_order;
 mod joins;
 mod json;
 mod lines;
 mod memory;
+mod orders;
 mod parquet;
 mod parquet_writer;
 mod random_files;

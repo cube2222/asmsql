@@ -43,7 +43,7 @@
 //!
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, TextCondition, TextFunction, Type, conversion_can_fail};
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, KeyCondition, TextCondition, TextFunction, Type, conversion_can_fail};
 use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
@@ -62,6 +62,7 @@ pub struct Scan {
     /// them to skip parts of the table.
     pub conditions: Vec<Condition>,
     pub text_conditions: Vec<TextCondition>,
+    pub key_conditions: Vec<KeyCondition>,
     /// Whether rows of the table have to pass a filter, or need a match in another table.
     pub is_filtered: bool,
     /// Finds the rows that are needed. Each of these puts some of its rows into the buffer, and the next one only
@@ -72,6 +73,8 @@ pub struct Scan {
     pub any_order: usize,
     /// These are filters as well, which can also run in any order. Only for queries with joins.
     pub lookups: Vec<Lookup>,
+    /// What the last filters need of the tables in which rows were looked up. The positions of these come after all lookups.
+    pub joined: Vec<JoinedColumn>,
     /// If set, only this many of the first rows of the table matter, also for errors.
     pub enough: Option<usize>,
     /// Whether the query probably doesn't need all of the table.
@@ -81,12 +84,51 @@ pub struct Scan {
     pub best_first: Option<(FirstKey, usize)>,
 }
 
+impl Scan {
+    /// The positions of the columns that filters and lookups need, as far as they are from the table itself.
+    pub fn read_by_filters(&self) -> BTreeSet<usize> {
+        let pipelines = self.filters.iter().chain(self.lookups.iter().map(|lookup| &lookup.key.pipeline));
+        pipelines.flat_map(|pipeline| pipeline.reads()).flat_map(|position| self.read_for(position)).collect()
+    }
+
+    fn read_for(&self, position: usize) -> Vec<usize> {
+        let comparison = match self.columns.get(position) {
+            Some(PipelineColumn { comparison: None, .. }) => return vec![position],
+            Some(PipelineColumn { comparison, .. }) => comparison.map(|(_, sides)| sides),
+            None => match position.checked_sub(self.columns.len() + self.lookups.len()).map(|number| &self.joined[number].value) {
+                Some(JoinedValue::Comparison(_, sides)) => Some(*sides),
+                _ => None,
+            },
+        };
+        comparison.iter().flatten().flat_map(|side| self.read_for(*side)).collect()
+    }
+}
+
 /// Only keeps the rows that have a match in a table that was stored before. Which rows these are can be asked for like a
 /// column, whose position is the one after all columns of the scan, plus the number of the lookup.
 #[derive(Debug)]
 pub struct Lookup {
     pub table: usize,
     pub key: KeyRows,
+}
+
+/// A value for each row that isn't only from the table that is scanned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinedColumn {
+    pub value: JoinedValue,
+    pub ty: ColumnType,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinedValue {
+    /// A column of a stored table, or the result if these functions are applied to its text, one after the other. `rows` is the
+    /// position of the matching rows: a lookup, or the next one of these.
+    Column { rows: usize, table: usize, column: usize, functions: Vec<TextFunction> },
+    /// The row that matches in another table, which a stored table remembers.
+    Match { rows: usize, table: usize, other: usize },
+    /// How two columns with text compare, given their positions. See [`PipelineColumn::comparison`].
+    Comparison(Comparison, [usize; 2]),
 }
 
 /// Makes a row with numbers for the key of each row. Two keys are the same if all of their numbers are, or their strings.
@@ -386,6 +428,13 @@ pub struct PipelineColumn {
     pub comparison: Option<(Comparison, [usize; 2])>,
     pub ty: ColumnType,
     pub nullable: bool,
+}
+
+impl PipelineColumn {
+    /// Something that isn't read from the table, so that only its type matters.
+    pub fn plain(ty: ColumnType, nullable: bool) -> Self {
+        PipelineColumn { number: 0, function: None, of: None, comparison: None, ty, nullable }
+    }
 }
 
 /// How a group is laid out in memory, in hash tables as well as in partitions.

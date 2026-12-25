@@ -1,10 +1,19 @@
 //! Pipelines for queries with joins. See [`Joins`].
 
-use super::{Table, filter::narrow};
+use super::{Table, filter::{column, conditions, narrow}};
 use crate::{
-    Bounds, Column, Comparison, Error, Expr, Finished, Joins, KeyRows, Lookup, PipelineColumn, Pipelines, Result, Scan, Schema, Stage,
+    Bounds, Column, Comparison, Error, Expr, ExprKind, Finished, Joins, KeyCondition, KeyRows, KeyValues, Lookup, PipelineColumn, Pipelines, Result,
+    Scan, Schema, Stage, TextCondition,
 };
-use std::collections::BTreeSet;
+
+/// Reads some rows of a table, to find out how many of them are needed.
+#[derive(Debug)]
+pub struct SampledTable {
+    /// Without lookups. But it can already skip what can't have a match in tables that are finished.
+    pub scan: Scan,
+    /// For each key that the table has: its number, and what others find it by.
+    pub keys: Vec<(usize, KeyRows)>,
+}
 
 /// Reads a table whose rows are stored.
 #[derive(Debug)]
@@ -57,6 +66,8 @@ impl Joins {
         let key = table.key_rows(&keys, &known);
         let needed = self.needed_later(stage, finished).into_iter();
         let columns = needed.map(|number| (number, table.column(&Expr::column(number, schema.columns[number].ty)))).collect();
+        let joined = self.joined_schema(stage, finished, &table, 1);
+        self.add_checks(&mut table, stage, finished, &joined);
         StoredStage { scan: table.scan(), key, columns }
     }
 
@@ -66,7 +77,7 @@ impl Joins {
         let mut table = self.scan_with_lookups(stage, finished, vec![]);
         let build = |most_rows: usize| {
             let schema = self.joined_schema(stage, finished, &table, most_rows);
-            Pipelines::new(&self.plan_over(schema, self.left_out(stage, finished)), hash_mask)
+            Pipelines::new(&self.plan_over(schema, self.left_for_the_end(stage, finished)), hash_mask)
         };
         let possible = self.most_rows(stage, finished);
         let (pipelines, most_rows) = match build(possible) {
@@ -85,6 +96,8 @@ impl Joins {
             }
         };
         let sources = (0..columns.len()).map(source).collect();
+        let joined = self.joined_schema(stage, finished, &table, 1);
+        self.add_checks(&mut table, stage, finished, &joined);
         // Row groups can still be skipped by a key of this table.
         let best_first = pipelines.scan.best_first.clone().filter(|(key, _)| self.owner(key.column) == stage.table);
         let best_first = best_first.map(|(key, needed)| (crate::FirstKey { column: key.column - first, ..key }, needed));
@@ -92,60 +105,75 @@ impl Joins {
         Ok(LastStage { scan, pipelines, sources, most_rows })
     }
 
+    /// Only says which parts of a table can be skipped, but reads nothing. `checked` are finished tables in which its rows are going to
+    /// be looked up.
+    pub fn skipping(&self, table: usize, checked: &[usize], finished: &[Finished]) -> Scan {
+        let of = &self.tables[table];
+        let (mut scan, _) = Table::known(&of.schema, of.filter.iter().cloned().reduce(Expr::and).as_ref());
+        checked.iter().for_each(|other| self.know_match(&mut scan, table, find(*other, finished)));
+        scan.scan()
+    }
+
+    /// Reads some rows of a table, with the same `checked`.
+    pub fn sampled(&self, table: usize, checked: &[usize], finished: &[Finished]) -> SampledTable {
+        let mut scan = self.filtered(table, vec![]);
+        // Only the filter has run when the keys are made.
+        let known = scan.bounds.clone();
+        let keys = self.keys_of(table).into_iter().map(|key| (key, scan.key_rows(&[&self.keys[key].of[&table]], &known))).collect();
+        checked.iter().for_each(|other| self.know_match(&mut scan, table, find(*other, finished)));
+        SampledTable { scan: scan.scan(), keys }
+    }
+
     /// Starts with the filters of a stage. Its rows also have to pass some more conditions, which can't fail.
     fn scan_with_lookups(&self, stage: &Stage, finished: &[Finished], conditions: Vec<Expr>) -> Table<'_> {
-        let of = &self.tables[stage.table];
-        let filter = of.filter.iter().cloned().chain(conditions).reduce(Expr::and);
-        let mut table = Table::new(&of.schema, filter.as_ref());
+        let mut table = self.filtered(stage.table, conditions);
         // They can run before the filter, which may be what rules out null.
-        let known: Vec<Bounds> = of.schema.columns.iter().map(|column| column.bounds()).collect();
-        for &other in &stage.lookups {
-            let key: Vec<&Expr> = stage_of(other, finished).keys.iter().map(|key| &self.keys[*key].of[&stage.table]).collect();
+        let known: Vec<Bounds> = table.schema.columns.iter().map(|column| column.bounds()).collect();
+        for &other in stage.lookups.iter().chain(&stage.filters) {
+            let finished = find(other, finished);
+            let key: Vec<&Expr> = finished.stage.keys.iter().map(|key| &self.keys[*key].of[&stage.table]).collect();
             let key = table.key_rows(&key, &known);
             table.lookups.push(Lookup { table: other, key });
-            // No other rows are left after this.
-            let present: Vec<Expr> = stage_of(other, finished).keys.iter().map(|key| self.keys[*key].of[&stage.table].clone().is_present()).collect();
-            table.bounds = narrow(&present, std::mem::take(&mut table.bounds));
+            self.know_match(&mut table, stage.table, finished);
         }
         table
     }
 
-    /// How many tables have a key, and are connected with this one by lookups with that key, going by those below it.
-    fn connected(&self, key: usize, stage: &Stage, finished: &[Finished]) -> usize {
-        let below = stage.lookups.iter().map(|table| stage_of(*table, finished)).filter(|other| other.keys.contains(&key));
-        1 + below.map(|other| self.connected(key, other, finished)).sum::<usize>()
+    /// Starts with the filters of a table.
+    fn filtered(&self, table: usize, more: Vec<Expr>) -> Table<'_> {
+        let of = &self.tables[table];
+        Table::new(&of.schema, of.filter.iter().cloned().chain(more).reduce(Expr::and).as_ref())
     }
 
-    /// The columns that something needs after the stage: the rest of the query, or comparing a key that no lookup has compared.
-    fn needed_later(&self, stage: &Stage, finished: &[Finished]) -> BTreeSet<usize> {
-        let first = self.tables[stage.table].first;
-        let range = first..first + self.tables[stage.table].schema.columns.len();
-        let mut needed: BTreeSet<usize> = self.needed.range(range).map(|column| column - first).collect();
-        for key in &self.keys_of(stage.table) - &stage.keys {
-            if self.connected(key, stage, finished) < self.keys[key].of.len() {
-                needed.append(&mut self.keys[key].of[&stage.table].column_numbers());
+    /// Adds what's known about rows of a table that have a match in a finished one. The scan can skip some of the others.
+    fn know_match(&self, scan: &mut Table, table: usize, Finished { stage, key_values, .. }: &Finished) {
+        for key in &stage.keys {
+            let value = &self.keys[*key].of[&table];
+            let mut known = vec![value.clone().is_present()];
+            match key_values.get(key) {
+                Some(KeyValues::Numbers { min, max, all }) => {
+                    let compare = |op, limit: i64| Expr::compare(op, value.clone(), Expr::constant(limit, value.ty));
+                    let range = [compare(Comparison::Ge, *min), compare(Comparison::Le, *max)];
+                    // Some files don't mention NaN in their statistics.
+                    if !matches!(value.kind, ExprKind::FloatOrder(_)) || *max <= value.ty.stored().infinity() {
+                        scan.conditions.extend(conditions(&range, &|number| scan.schema.columns[number].bounds()));
+                        scan.key_conditions.extend(column(value).zip(all.clone()).map(|(column, numbers)| KeyCondition { column, numbers }));
+                    }
+                    known.extend(range);
+                }
+                Some(KeyValues::Texts(range)) if let ExprKind::Column(column) = value.kind => {
+                    scan.text_conditions.push(TextCondition { column, range: range.clone(), negated: false });
+                }
+                _ => {}
             }
+            scan.bounds = narrow(&known, std::mem::take(&mut scan.bounds));
         }
-        needed
-    }
-
-    /// Conditions for the keys that no lookup has compared, because the joins form a cycle. Tables that are connected by lookups
-    /// with a key have the same one, so only the last one of these has to be compared.
-    fn left_out(&self, last: &Stage, finished: &[Finished]) -> Vec<Expr> {
-        let stages = || finished.iter().map(|finished| &finished.stage).chain([last]);
-        let mut conditions = vec![];
-        for (number, key) in self.keys.iter().enumerate() {
-            let ends = stages().filter(|stage| key.of.contains_key(&stage.table) && !stage.keys.contains(&number));
-            let ends: Vec<Expr> = ends.map(|stage| self.among_all(stage.table, &key.of[&stage.table])).collect();
-            conditions.extend(ends[1..].iter().map(|other| Expr::compare(Comparison::Eq, ends[0].clone(), other.clone())));
-        }
-        conditions
     }
 
     /// The most rows that a row of a stage can turn into, once those of all tables below it are copied.
     fn most_copies(&self, stage: &Stage, finished: &[Finished]) -> usize {
         let copies = stage.lookups.iter().map(|table| {
-            let other = finished.iter().find(|finished| finished.stage.table == *table).expect("it was stored before");
+            let other = find(*table, finished);
             other.most_matches.saturating_mul(self.most_copies(&other.stage, finished))
         });
         copies.fold(1, usize::saturating_mul)
@@ -171,8 +199,8 @@ impl Joins {
     }
 }
 
-fn stage_of(table: usize, finished: &[Finished]) -> &Stage {
-    &finished.iter().find(|finished| finished.stage.table == table).expect("it was stored before").stage
+pub(super) fn find(table: usize, finished: &[Finished]) -> &Finished {
+    finished.iter().find(|finished| finished.stage.table == table).expect("it was stored before")
 }
 
 impl Table<'_> {

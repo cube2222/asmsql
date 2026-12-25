@@ -1,67 +1,19 @@
 //! Queries over several tables, compared with DuckDB. The tables are read in all kinds of orders, which mustn't make a difference.
 
-use crate::{common::*, memory::table};
+use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, Filtering, Finished, JoinOptions, JoinRule, Joins, KeyFilters, MemoryColumn, MemoryTable, Options, Stage, Tables, Type};
+use runtime::{Cancel, Engine, Error, Filtering, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 
 // ---- Orders ----
-
-fn with_last(last: usize) -> JoinRule {
-    Arc::new(move |joins, finished| joins.smallest_first(finished, Some(last % joins.tables.len())))
-}
-
-/// Any stages that are possible, and other ones each time that it's asked.
-fn random_rule(seed: u64) -> JoinRule {
-    let random = Mutex::new(Random(seed));
-    Arc::new(move |joins, finished| random_stages(joins, finished, &mut random.lock().unwrap()))
-}
-
-fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Random) -> Vec<Stage> {
-    let mut left: Vec<usize> = (0..joins.tables.len()).filter(|table| finished.iter().all(|finished| finished.stage.table != *table)).collect();
-    let is_looked_up = |table: usize| finished.iter().any(|finished| finished.stage.lookups.contains(&table));
-    let waiting = finished.iter().map(|finished| &finished.stage).filter(|stage| !is_looked_up(stage.table));
-    let mut waiting: Vec<(usize, BTreeSet<usize>)> = waiting.map(|stage| (stage.table, stage.keys.clone())).collect();
-    let mut stages = vec![];
-    let shared = |a: usize, b: usize| &joins.keys_of(a) & &joins.keys_of(b);
-    let are_connected = |tables: &[usize]| {
-        let mut reached = vec![tables[0]];
-        while let Some(next) = tables.iter().find(|table| !reached.contains(table) && reached.iter().any(|other| !shared(**table, *other).is_empty())) {
-            reached.push(*next);
-        }
-        reached.len() == tables.len()
-    };
-    while left.len() > 1 {
-        let table = *random.pick(&left);
-        let others: Vec<usize> = left.iter().copied().filter(|other| *other != table).collect();
-        if !are_connected(&others) {
-            continue;
-        }
-        let parents: Vec<usize> = others.iter().copied().filter(|other| !shared(table, *other).is_empty()).collect();
-        let all: Vec<usize> = shared(table, *random.pick(&parents)).into_iter().collect();
-        // Leaves out some of the keys now and then, which have to be compared at the end.
-        let first = *random.pick(&all);
-        let keys: BTreeSet<usize> = all.iter().copied().filter(|key| *key == first || random.below(4) > 0).collect();
-        let lookups = waiting.extract_if(.., |(_, keys)| {
-            let has_others = others.iter().any(|other| keys.is_subset(&joins.keys_of(*other)));
-            keys.is_subset(&joins.keys_of(table)) && (!has_others || random.below(2) == 0)
-        });
-        let lookups = lookups.map(|(table, _)| table).collect();
-        stages.push(Stage { table, lookups, keys: keys.clone() });
-        waiting.push((table, keys));
-        left = others;
-    }
-    stages.push(Stage { table: left[0], lookups: waiting.into_iter().map(|(table, _)| table).collect(), keys: BTreeSet::new() });
-    stages
-}
 
 /// Kinds of tables to force, and whether there's a filter in front of hash tables.
 const KINDS: [(Tables, KeyFilters); 5] = [
@@ -79,6 +31,7 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     let filtering = [Filtering::AnyOrder, Filtering::First, Filtering::Together];
     options.extend((0..5).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), ..default.clone() }, filtering[last % 3])));
     options.extend((0..3).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), ..default.clone() }, filtering[i as usize])));
+    options.push(("always takes samples".into(), JoinOptions { sample_price: 0, ..default.clone() }, Filtering::First));
     for (i, (tables, filters)) in KINDS.into_iter().enumerate() {
         let joins = JoinOptions { rule: random_rule(seed + 3 + i as u64), tables, filters, ..default.clone() };
         options.push((format!("{tables:?} with filters {filters:?}"), joins, Filtering::AnyOrder));
@@ -274,11 +227,13 @@ fn join_query(sizes: &[Size], columns: &[&str], random: &mut Random) -> JoinQuer
         });
     }
     let (first, second) = (random.pick(&names).clone(), random.pick(&names).clone());
-    filters.extend(match random.below(8) {
+    filters.extend(match random.below(9) {
         0 => Some(format!("{first}.v < {second}.v")),
         1 => Some(format!("({first}.i < 5 OR {second}.i > 7)")),
         2 => Some(format!("{first}.s <= {second}.t")),
         3 => Some(format!("{first}.l + {second}.l <> 7")),
+        4 => Some(format!("length(substring({first}.t, 3, 9)) <= length({second}.s)")),
+        5 => Some(format!("({first}.s LIKE '%1%' OR {second}.n IS NULL OR substring(substring({second}.t, 2), 2, 3) = 'y 1')")),
         _ => None,
     });
     let mut from = String::new();

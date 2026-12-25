@@ -32,15 +32,17 @@ impl<'a> Content<'a> {
         Content { at: data.as_ptr(), left: data.len(), literal: &[], pieces: None, joint: std::ptr::null_mut() }
     }
 
+    /// See [`Pieces::new`] for `first_step`.
+    ///
     /// # Safety
     /// The buffer must not be used for anything else while the content is.
-    pub unsafe fn snappy(data: &'a [u8], uncompressed_len: usize, buffer: &mut Vec<u8>) -> Self {
+    pub unsafe fn snappy(data: &'a [u8], uncompressed_len: usize, first_step: usize, buffer: &mut Vec<u8>) -> Self {
         let len = JOINT + uncompressed_len + SLACK;
         if buffer.len() < len {
             buffer.resize(len, 0);
         }
         let joint = buffer.as_mut_ptr();
-        let pieces = unsafe { Pieces::new(data, joint.add(JOINT)) };
+        let pieces = unsafe { Pieces::new(data, joint.add(JOINT), first_step) };
         Content { at: joint, left: 0, literal: &[], pieces: Some(pieces), joint }
     }
 
@@ -209,7 +211,8 @@ mod tests {
         for _ in 0..1000 {
             let (page, output) = random_page(&mut random);
             let (_guard, page) = Guarded::at_end(&page, PADDING);
-            check(unsafe { Content::snappy(page, output.len(), &mut buffer) }, &output, &mut random);
+            let first_step = [100, 5000, usize::MAX][random.below(3)];
+            check(unsafe { Content::snappy(page, output.len(), first_step, &mut buffer) }, &output, &mut random);
             let (_guard, output) = Guarded::at_end(&output, PADDING);
             check(Content::uncompressed(output), output, &mut random);
         }

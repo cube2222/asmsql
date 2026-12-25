@@ -287,7 +287,7 @@ mod tests {
             let len = page.len();
             page.resize(len + PADDING, 0xff);
             let mut buffer = vec![];
-            let content = unsafe { Content::snappy(&page[..len], data.len(), &mut buffer) };
+            let content = unsafe { Content::snappy(&page[..len], data.len(), usize::MAX, &mut buffer) };
             let (mut read, mut buffers) = (Strings::new(Encoding::DeltaLength, content), StringBuffers::default());
             assert_eq!(read.count(), strings.len());
 

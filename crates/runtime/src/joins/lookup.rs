@@ -1,11 +1,12 @@
 //! Looks up the rows of a batch in a stored table.
 
-use super::{index::Found, table::StoredTable};
+use super::{LOOKED_UP, index::Found, table::StoredTable};
 use crate::{
     Result,
     sink::{BATCH, BatchKernel, NO_STATE},
 };
 use compiler::{ColumnBatch, GroupState, KeyRows, ROWS_PER_STEP};
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Generated code that makes the numbers for the keys of a batch.
 pub struct KeyKernel<'a> {
@@ -73,20 +74,20 @@ impl<'a> Lookup<'a> {
 
     /// Finds out which of the rows that are left have a match. `columns` only has these, and `left` has their numbers in the batch,
     /// unless it's all of them. Writes the positions of the ones with a match among them to `numbers`, and returns how many there
-    /// are.
+    /// are. `needs_matches` says whether something needs to know which keys match.
     ///
     /// # Safety
     /// See [`KeyKernel::run`].
-    pub unsafe fn run(&self, columns: &mut [ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], buffers: &mut LookupBuffers) -> Result<usize> {
+    pub unsafe fn run(&self, columns: &mut [ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], needs_matches: bool, buffers: &mut LookupBuffers) -> Result<usize> {
+        LOOKED_UP.fetch_add(count, Relaxed);
         let LookupBuffers { keys, found, matches } = buffers;
         unsafe { self.key.run(columns, count, numbers, keys)? };
         let kept = unsafe { self.table.index.find(keys, keys.len() / self.key.rows.width, found) };
         matches.resize(BATCH + ROWS_PER_STEP, 0);
-        let is_needed = self.table.is_needed();
         if !self.key.rows.can_be_null && left.is_none() {
             // Keys have the numbers of their rows.
             numbers[..kept].copy_from_slice(&found.keys[..kept]);
-            if is_needed {
+            if needs_matches {
                 std::mem::swap(matches, &mut found.matches);
             }
             return Ok(kept);
@@ -95,7 +96,7 @@ impl<'a> Lookup<'a> {
             // That's never before the place that is overwritten.
             let position = if self.key.rows.can_be_null { numbers[*key as usize] } else { *key };
             numbers[i] = position;
-            if is_needed {
+            if needs_matches {
                 matches[left.map_or(position, |left| left[position as usize]) as usize] = found.matches[*key as usize];
             }
         }

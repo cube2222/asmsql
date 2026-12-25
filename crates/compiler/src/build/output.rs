@@ -14,10 +14,9 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
 
 /// The same for rows that also pass this condition. The filter of the table has nothing to do with it. Also returns how they are packed.
 fn of_some_rows(ending: &Ending, condition: Option<&Expr>, table: &mut Table) -> (Select, Option<Packing>) {
-    let passing = table.bounds.clone();
-    let bounds = |number: usize| passing[number];
-    let filter_can_fail = table.filter.iter().any(|expr| expr.can_fail(&|number| table.schema.columns[number].bounds()));
-    let packing = Packing::new(ending, table.schema.estimated_rows, filter_can_fail, &bounds);
+    let passing = table.facts();
+    let bounds = |number: usize| passing.bounds[number];
+    let packing = Packing::new(ending, passing.estimated_rows, table.filter_can_fail(), &bounds);
     let best = packing.as_ref().filter(|packing| packing.keeps_best);
     if let Some(best) = best {
         let mut steps = Steps::default();

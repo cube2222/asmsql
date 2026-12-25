@@ -249,14 +249,32 @@ fn a_limit_stops_reading() {
     for sql in ["SELECT DISTINCT a FROM t ORDER BY a LIMIT 7", "SELECT a FROM t GROUP BY a HAVING a > 5 LIMIT 7", "SELECT DISTINCT count(*) FROM t GROUP BY v LIMIT 1", "SELECT DISTINCT a // (1 + a - a % 1000) FROM t LIMIT 7"] {
         assert_eq!(run(sql).1, ROWS.div_ceil(2048), "{sql}");
     }
+    // With several tables, the later ones aren't even started if the first one has enough rows.
+    let all = ROWS.div_ceil(2048);
+    assert_eq!(run("SELECT a, v FROM t UNION ALL SELECT v, a FROM t LIMIT 10"), (10, 2));
+    assert_eq!(run("SELECT a FROM t UNION ALL SELECT v FROM t UNION ALL SELECT a FROM t LIMIT 2048"), (2048, 1));
+    let (rows, reads) = run(&format!("SELECT a FROM t UNION ALL SELECT v FROM t LIMIT 5 OFFSET {ROWS}"));
+    assert!(rows == 5 && reads <= all + 2 * 3, "{reads} reads for {rows} rows");
+    assert_eq!(run("SELECT count(*), sum(a) FROM (SELECT a FROM t UNION ALL SELECT v FROM t) AS u"), (1, 2 * all));
+    let (rows, reads) = run("SELECT x FROM (SELECT v AS x, a FROM t UNION ALL SELECT a, v FROM t) AS u WHERE a < 500 LIMIT 10");
+    assert!(rows == 10 && reads <= 2 * 3, "{reads} reads for {rows} rows");
+    let (rows, reads) = run("SELECT a FROM t UNION SELECT a FROM t LIMIT 7");
+    assert!(rows == 7 && reads < all / 2, "{reads} reads for {rows} rows");
 }
 
 /// Row groups arrive in any order, and three threads take them.
 #[test]
 fn rows_come_in_the_order_of_the_file() {
     let (engine, _) = setup(Duration::from_millis(5), Fails::Never, 1 << 30);
-    for filter in ["", "WHERE a < 500", "WHERE a = 7"] {
-        let sql = format!("SELECT v, a FROM t {filter}");
+    let queries = [
+        "SELECT v, a FROM t",
+        "SELECT v, a FROM t WHERE a < 500",
+        "SELECT v, a FROM t WHERE a = 7",
+        "SELECT v, a FROM t WHERE a < 100 UNION ALL SELECT a, v FROM t WHERE a > 900",
+        "SELECT * FROM (SELECT v, a FROM t WHERE a = 7 UNION ALL SELECT v, a FROM t UNION ALL SELECT v + 1, a FROM t WHERE a = 7) AS u WHERE a < 500",
+    ];
+    for sql in queries {
+        let sql = sql.to_string();
         let all = results(&format!("CREATE VIEW t AS {};\n", table()), std::slice::from_ref(&sql)).remove(0).unwrap();
         assert!(cells(&engine.query(&sql).unwrap()) == all, "{sql}");
         for (limit, offset) in [(1, 0), (10, 0), (10, 100), (3000, 0), (5000, 20_000), (100_000, 50_000)] {

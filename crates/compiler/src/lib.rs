@@ -27,7 +27,7 @@ mod sort;
 mod text;
 pub mod zstd;
 
-pub use build::{CopiedLink, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, StoredOrder, StoredStage};
+pub use build::{CopiedLink, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Side, StoredOrder, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};

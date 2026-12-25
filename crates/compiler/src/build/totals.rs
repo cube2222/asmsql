@@ -10,7 +10,7 @@ const PER_LOOP: usize = 16;
 
 pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let facts = table.facts();
-    let stored = Stored::total(query, &facts, !table.filter.is_empty());
+    let stored = Stored::total(query, &facts, table.has_filter());
     let (mut loops, mut room): (Vec<Vec<&Kept>>, usize) = (vec![], 0);
     let (texts, numbers): (Vec<&Kept>, Vec<&Kept>) = stored.states.iter().partition(|kept| matches!(kept.state, State::ExtremeText { .. }));
     for kept in numbers {

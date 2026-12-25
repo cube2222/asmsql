@@ -23,8 +23,8 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **What's merged,** in the workspace `json`, where the main session works:
 
-- **`fc427c37`** is `main` and on GitHub since 12:31, with `UNION` and all that. 442 tests passed.
-- **`f2ccadbf`,** right after it: names in `ORDER BY x + 0` mean the column, `LATERAL` for fewer rows, and tests for gaps that breaking the code has shown. All tests are running on it since 12:33. `slow_storage::a_limit_stops_reading` can fail there now and then, until the fix from the functions agent is in.
+- **Everything that's reported as ready** is on `main` and on GitHub. The last full run was at 12:59, with 445 tests.
+- **`slow_storage::a_limit_stops_reading`** can fail now and then, until the fix from the functions agent is in.
 
 **How to work:**
 
@@ -54,7 +54,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 ### Good to know
 
-- **GitHub** has everything up to `UNION`, `INTERSECT` and `EXCEPT`.
+- **GitHub** has everything up to `UNION`, and `LATERAL` with fewer rows.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 

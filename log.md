@@ -2,6 +2,14 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 12:59: `LATERAL` with fewer rows, and tests for the gaps
+
+- **`LATERAL` and subqueries in `ON` only run for rows that pass the outer `WHERE`,** also if a condition uses a query further out. A random query with three levels went from 4.2 to 0.8 s.
+- **`LATERAL` works within brackets** after other tables.
+- **Tests for seven gaps.** The subquery agent had put 58 mistakes into its code on purpose, and seven that matter weren't noticed. One of them was this morning's bug with `NOT IN`. All seven are noticed now.
+- **`ORDER BY x + 0` takes the column,** if `x` is also an alias, as in PostgreSQL.
+- **All 445 tests pass, and it's pushed.**
+
 ## 12:32: `UNION`, `INTERSECT` and `EXCEPT`
 
 - **All three work,** also with `ALL`, `BY NAME`, in subqueries, and with 1,000 sides. **78 of TPC-DS's 99 queries run now,** 17 more than before. The other 21 need window functions or `ROLLUP`.

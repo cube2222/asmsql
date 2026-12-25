@@ -1,6 +1,6 @@
 //! Other orders to read the tables of a join in than the usual one. The benchmark for orders uses them as well.
 
-use runtime::{Estimates, Finished, JoinRule, Joins, Link, Progress, Stage};
+use runtime::{Finished, JoinRule, Joins, Link, Progress, Stage};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
@@ -12,10 +12,24 @@ pub fn with_last(last: usize) -> JoinRule {
     Arc::new(move |joins, finished, estimates| joins.smallest_first(finished, Some(last % joins.tables.len()), estimates))
 }
 
-/// Any stages that are possible, and other ones each time that it's asked.
+/// Any stages that are possible. If there are few tables, they are other ones each time that it's asked.
 pub fn random_rule(seed: u64) -> JoinRule {
-    Arc::new(move |joins, finished, estimates| random_stages(joins, finished, &mut Choices(hash(&(seed, finished.len()))), estimates))
+    Arc::new(move |joins, finished, estimates| {
+        let changes = joins.tables.len() <= FEW_TABLES;
+        let stages = if changes { random_stages(joins, finished, &mut Choices(hash(&(seed, finished.len())))) } else { None };
+        // It always finds the same ones from the start on, so these go on with what's finished.
+        let from_start = || random_stages(joins, &[], &mut Choices(hash(&seed))).filter(|stages| finished.iter().zip(stages).all(|(finished, stage)| finished.stage == *stage));
+        let stages = stages.or_else(|| Some(from_start()?.split_off(finished.len()))).unwrap_or_else(|| joins.smallest_first(finished, None, estimates));
+        // To find out in which order a query fails.
+        if std::env::var_os("JOIN_STAGES").is_some() {
+            println!("after {} stages: {stages:?}", finished.len());
+        }
+        stages
+    })
 }
+
+/// With this many tables, there's nearly always a way to finish from anywhere, and it doesn't take long to find it.
+const FEW_TABLES: usize = 5;
 
 fn hash(value: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -37,30 +51,24 @@ impl Choices {
 }
 
 /// Goes from one possible stage to the next until all tables are joined. If that's not possible from somewhere, it starts again. With
-/// many tables, it may not find any way, and then takes the usual one.
-fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices, estimates: &dyn Estimates) -> Vec<Stage> {
+/// many tables, it may not find any way.
+fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices) -> Option<Vec<Stage>> {
     let start = Progress::new(joins, finished);
-    for _ in 0..50 {
+    let tries = if joins.tables.len() <= FEW_TABLES { 1000 } else { 50 };
+    (0..tries).find_map(|_| {
         let (mut progress, mut stages) = (start.clone(), vec![]);
         while !progress.is_done() && stages.len() < 3 * joins.tables.len() {
             let tries = (0..100).map(|_| random_stage(joins, &progress, random));
-            let possible = tries.filter_map(|stage| {
+            let mut possible = tries.filter_map(|stage| {
                 let mut after = progress.clone();
                 (after.add(&stage) && (after.is_done() || can_go_on(joins, &after))).then_some((stage, after))
             });
-            let Some((stage, after)) = possible.into_iter().next() else { break };
+            let (stage, after) = possible.next()?;
             stages.push(stage);
             progress = after;
         }
-        if progress.is_done() {
-            // To find out in which order a query fails.
-            if std::env::var_os("JOIN_STAGES").is_some() {
-                println!("after {} stages: {stages:?}", finished.len());
-            }
-            return stages;
-        }
-    }
-    joins.smallest_first(finished, None, estimates)
+        progress.is_done().then_some(stages)
+    })
 }
 
 /// Whether something could still look up each of the tables that are stored. That doesn't have to be possible at the same time.

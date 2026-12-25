@@ -50,9 +50,12 @@ impl Joins {
         plan_over(&self.rest, schema, conditions.into_iter())
     }
 
-    /// Whether some tables belong together without any others.
-    pub(super) fn are_connected(&self, tables: &[usize]) -> bool {
-        are_connected(&self.keys, tables)
+    /// Whether all tables that one of them is connected with stay connected without it. A constant doesn't count, because all pairs of rows
+    /// share it.
+    pub(super) fn are_connected_without(&self, table: usize, others: &[usize]) -> bool {
+        let keys = self.keys.iter().filter(|key| !key.is_constant);
+        let around: Vec<usize> = reached(keys.clone(), table, others).into_iter().filter(|other| *other != table).collect();
+        are_connected(keys, &around)
     }
 
     /// The links that a side is on the right of, from the inside out.
@@ -118,18 +121,24 @@ fn plan_over(rest: &Plan, schema: Schema, conditions: impl Iterator<Item = Expr>
     plan
 }
 
-/// Going from table to table by the keys that they share.
-fn are_connected(keys: &[JoinKey], tables: &[usize]) -> bool {
-    let mut reached = BTreeSet::from_iter(tables.first().copied());
+/// The tables that one of them can reach, going from table to table by the keys that they share.
+fn reached<'k>(keys: impl Iterator<Item = &'k JoinKey> + Clone, from: usize, tables: &[usize]) -> BTreeSet<usize> {
+    let mut reached = BTreeSet::from([from]);
     loop {
         let before = reached.len();
-        for key in keys.iter().filter(|key| reached.iter().any(|table| key.of.contains_key(table))).collect::<Vec<_>>() {
-            reached.extend(tables.iter().filter(|table| key.of.contains_key(table)));
+        for key in keys.clone() {
+            if reached.iter().any(|table| key.of.contains_key(table)) {
+                reached.extend(tables.iter().filter(|table| key.of.contains_key(table)));
+            }
         }
         if reached.len() == before {
-            return before == tables.len();
+            return reached;
         }
     }
+}
+
+fn are_connected<'k>(keys: impl Iterator<Item = &'k JoinKey> + Clone, tables: &[usize]) -> bool {
+    tables.first().is_none_or(|first| reached(keys, *first, tables).len() == tables.len())
 }
 
 /// Why a tree can't be split.
@@ -657,7 +666,7 @@ impl Split {
     /// joins mustn't form a cycle.
     fn check_side(&self, side: Side, keys: &mut Vec<JoinKey>) -> Splitting<()> {
         let mut left = self.of_side(side);
-        if !are_connected(keys, &left) {
+        if !are_connected(keys.iter(), &left) {
             // Tables of other sides may connect them, but only once these are joined.
             let is_of_others = |tables: &&BTreeSet<usize>| {
                 let own: Vec<usize> = tables.iter().map(|input| self.numbers[input]).collect();

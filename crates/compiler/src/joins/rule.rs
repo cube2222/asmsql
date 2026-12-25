@@ -110,28 +110,32 @@ impl Joins {
     /// All stages that are left. `last` is a table that has to be the last one, whatever its size is, if that's possible.
     ///
     /// Only the first stage uses estimates, and the others go by the sizes of whole tables. Nobody knows yet how many rows the tables
-    /// before them are going to have, and the rule is asked again then.
+    /// before them are going to have, and the rule is asked again then. There should always be a way. If the rule doesn't find one, the
+    /// stages aren't valid.
     pub fn smallest_first(&self, finished: &[Finished], last: Option<usize>, estimates: &dyn Estimates) -> Vec<Stage> {
         let mut progress = Progress::new(self, finished);
         let mut stages = vec![];
         while !progress.is_done() {
             let stage = if stages.is_empty() { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last) };
-            let is_possible = progress.add(&stage);
-            debug_assert!(is_possible && stages.len() < 5 * self.tables.len(), "{stage:?} after {stages:?} and {:?}, for {}", finished.iter().map(|finished| &finished.stage).collect::<Vec<_>>(), self.shape());
-            stages.push(stage);
+            let is_possible = stages.len() < 5 * self.tables.len() && stage.as_ref().is_some_and(|stage| progress.add(stage));
+            debug_assert!(is_possible, "{stage:?} after {stages:?} and {:?}, for {}", finished.iter().map(|finished| &finished.stage).collect::<Vec<_>>(), self.shape());
+            stages.extend(stage);
+            if !is_possible {
+                break;
+            }
         }
         stages
     }
 
     /// The candidate with the fewest rows left.
-    fn next(&self, progress: &Progress, last: Option<usize>, finished: &[Finished], estimates: &dyn Estimates) -> Stage {
+    fn next(&self, progress: &Progress, last: Option<usize>, finished: &[Finished], estimates: &dyn Estimates) -> Option<Stage> {
         let (mut candidates, others) = self.candidates(progress, last);
         let mut best = self.without_reading(&candidates, estimates);
         if best.is_none() {
             candidates.extend(few_per_key(others, candidates.is_empty(), estimates));
             best = self.without_reading(&candidates, estimates);
         }
-        let best = best.unwrap_or_else(|| {
+        let best = best.or_else(|| {
             let left: Vec<Left> = candidates.iter().map(Candidate::left).collect();
             let then: Vec<Left> = candidates.iter().filter_map(|candidate| Some(Left { table: candidate.then?, checked: vec![] })).collect();
             let rows = estimates.about(&[&left[..], &then].concat());
@@ -143,10 +147,10 @@ impl Joins {
                 rows + estimates.reading_texts(left, *rows) + after
             };
             let costs: Vec<f64> = candidates.iter().zip(&left).zip(rows).map(cost).collect();
-            (0..costs.len()).min_by(|a, b| costs[*a].total_cmp(&costs[*b])).expect("there are some")
+            (0..costs.len()).min_by(|a, b| costs[*a].total_cmp(&costs[*b]))
         });
-        let next = candidates.swap_remove(best);
-        Stage { filters: self.worth_it(&next, finished, estimates), ..next.stage }
+        let next = candidates.swap_remove(best?);
+        Some(Stage { filters: self.worth_it(&next, finished, estimates), ..next.stage })
     }
 
     /// The position of the best candidate if there's only one, or if a wrong choice can't cost more than finding out which one is the
@@ -161,12 +165,12 @@ impl Joins {
     }
 
     /// The same without any estimates.
-    fn guess(&self, progress: &Progress, last: Option<usize>) -> Stage {
+    fn guess(&self, progress: &Progress, last: Option<usize>) -> Option<Stage> {
         let (ready, others) = self.candidates(progress, last);
         let candidates = if ready.is_empty() { others } else { ready };
         let rows = |candidate: &Candidate| self.tables[candidate.stage.table].schema.estimated_rows;
         let best = candidates.into_iter().min_by_key(|candidate| (candidate.then.is_some(), rows(candidate), Reverse(candidate.stage.keys.len())));
-        Stage { filters: vec![], ..best.expect("there are always some").stage }
+        Some(Stage { filters: vec![], ..best?.stage })
     }
 
     /// The tables that can come next. First those whose keys are all in a single other table, so that its rows can be looked up from
@@ -177,6 +181,8 @@ impl Joins {
         let again = progress.waiting.iter().copied().filter(|table| progress.is_marked(*table) || !progress.own_links(self, *table).is_empty());
         let left: Vec<usize> = progress.left.iter().copied().chain(again).collect::<BTreeSet<_>>().into_iter().collect();
         let (mut ready, mut with_less) = (vec![], vec![]);
+        // Rows that only one side of a full join has don't have these keys, so nothing can be compared later.
+        let has_full = self.links.iter().any(|link| link.kind == LinkKind::Full);
         let candidate = |table: usize, keys: BTreeSet<usize>| self.candidate(table, keys, None, &left, progress);
         for &table in &left {
             let side = self.tables[table].side;
@@ -199,7 +205,7 @@ impl Joins {
                     continue;
                 } else if others.iter().any(|other| shared.is_subset(&self.keys_of(*other))) {
                     ready.push(candidate(table, shared));
-                } else if side.is_none() && self.are_connected(&others) {
+                } else if side.is_none() && !has_full && self.are_connected_without(table, &others) {
                     let ways: BTreeSet<BTreeSet<usize>> = others.iter().map(|other| self.shared(table, [*other])).filter(|keys| !keys.is_empty()).collect();
                     with_less.extend(ways.into_iter().map(|keys| candidate(table, keys)));
                 }

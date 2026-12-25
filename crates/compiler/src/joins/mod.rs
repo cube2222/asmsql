@@ -478,18 +478,29 @@ mod tests {
             (state >> 33) as usize % n
         };
         let (mut marks, mut rests, mut again) = (0, 0, 0);
-        for _ in 0..3000 {
+        for _ in 0..10_000 {
             // With many tables, several of them can often do the same join, and some stages can be in the way of others.
             let count = if below(2) == 0 { 2 + below(3) } else { 5 + below(4) };
             let mut others: Vec<&str> = sizes.iter().map(|(name, _)| *name).collect();
             let names: Vec<&str> = (0..count).map(|_| others.swap_remove(below(others.len()))).collect();
             let mut from = names[0].to_string();
             let mut visible = vec![names[0]];
-            for name in &names[1..] {
-                let kind = ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"][below(6)];
+            // Often a full join at the end, after several inner ones, because more has to be done before that. All others run on their own.
+            let ends_with_full = below(3) == 0;
+            for (number, name) in names.iter().enumerate().skip(1) {
+                let kind = match below(12) {
+                    _ if ends_with_full && number == count - 1 => "FULL JOIN",
+                    0..4 => "JOIN",
+                    4..6 => "LEFT JOIN",
+                    6 => "RIGHT JOIN",
+                    7 => "FULL JOIN",
+                    8..10 => "SEMI JOIN",
+                    _ => "ANTI JOIN",
+                };
                 let other = visible[below(visible.len())];
                 let more = ["", "", " AND {a}.z < {b}.z", " AND {b}.y > 5", " AND {a}.y = {b}.z"][below(5)].replace("{a}", other).replace("{b}", name);
-                let op = if below(4) == 0 { "<" } else { "=" };
+                // Without an equality, all tables on the left get a constant as a key.
+                let op = if below(if kind.contains("SEMI") || kind.contains("ANTI") { 2 } else { 6 }) == 0 { "<" } else { "=" };
                 from = format!("{from} {kind} {name} ON {other}.{} {op} {name}.{}{more}", ["x", "y"][below(2)], ["x", "y"][below(2)]);
                 if !kind.contains("SEMI") && !kind.contains("ANTI") {
                     visible.push(name);

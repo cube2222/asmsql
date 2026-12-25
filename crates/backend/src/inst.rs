@@ -778,10 +778,19 @@ instructions! { cpu;
         "fdiv v{d}.4s, v{n}.4s, v{m}.4s" [0x6e20fc00 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n / m) }
     fdiv_2d(n: D2, m: D2) -> (d: D2)
         "fdiv v{d}.2d, v{n}.2d, v{m}.2d" [0x6e60fc00 | m << 16 | n << 5 | d] { floats64(n, m, |n, m| n / m) }
-    /// `n * m`, but with the sign changed, and without rounding before it's added to `a`.
+    /// `n * m`, without rounding before it's added to `a`.
+    fmla_2d(a: D2, n: D2, m: D2) -> (d: D2 = a)
+        "fmla v{d}.2d, v{n}.2d, v{m}.2d" [0x4e60cc00 | m << 16 | n << 5 | d]
+        { from_fn(|i| floats::multiply_add(a[i], n[i], m[i])) }
+    /// The same, but with the sign of `n * m` changed.
     fmls_2d(a: D2, n: D2, m: D2) -> (d: D2 = a)
         "fmls v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee0cc00 | m << 16 | n << 5 | d]
         { from_fn(|i| floats::multiply_subtract(a[i], n[i], m[i])) }
+    /// NaN if one of the two is, and -0 is smaller than 0.
+    fmin_2d(n: D2, m: D2) -> (d: D2)
+        "fmin v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee0f400 | m << 16 | n << 5 | d] { from_fn(|i| floats::smaller(n[i], m[i])) }
+    fmax_2d(n: D2, m: D2) -> (d: D2)
+        "fmax v{d}.2d, v{n}.2d, v{m}.2d" [0x4e60f400 | m << 16 | n << 5 | d] { from_fn(|i| floats::larger(n[i], m[i])) }
     /// The sum of both lanes.
     faddp_d(n: D2) -> (d: D) "faddp d{d}, v{n}.2d" [0x7e70d800 | n << 5 | d] { floats::or_nan64(float(n[0]) + float(n[1]), &n) }
     /// The remainder of `n / m` with the sign of `n`, like `%` in Rust. It's exact, but NaN if `n / m` is too large for a

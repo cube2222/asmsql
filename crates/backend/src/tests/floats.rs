@@ -4,7 +4,7 @@ use super::Random;
 use crate::{allocate::Pool, func::Builder, jit::Kernel, operand::{D2, P, S4}};
 
 /// Each one that has special cases for some numbers.
-const RESULTS: usize = 12;
+const RESULTS: usize = 15;
 
 #[test]
 fn many_floats() {
@@ -15,6 +15,9 @@ fn many_floats() {
     let results: [_; RESULTS] = [
         f.remainder_2d(n, m),
         f.fmls_2d(a, n, m),
+        f.fmla_2d(a, n, m),
+        f.fmin_2d(n, m),
+        f.fmax_2d(n, m),
         f.fadd_2d(n, m),
         f.fmul_2d(n, m),
         f.fdiv_2d(n, m),

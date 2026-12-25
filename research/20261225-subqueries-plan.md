@@ -332,11 +332,36 @@ Subqueries within subqueries are part of every step for the second agent, as far
 
 On synthetic data, it's up to 3 times less if 0.1% of the keys are needed, and about the same from 30% on.
 
-**What isn't supported yet,** with a clear error. DuckDB can do all three, and they're being added:
+**Added later on the same day,** because DuckDB can do them as well:
 
 - a subquery in `ON` of a `FULL JOIN` that is about both sides
 - a `FULL JOIN` within a subquery whose condition uses the outer query
-- an aggregate that's only about the outer query, such as `(SELECT sum(a.x) FROM b)`
+- an aggregate that's only about the outer query, such as `(SELECT sum(a.x) FROM b)`. As in standard SQL, it belongs to that query
+- a subquery without a table that uses the outer query, such as `(SELECT a.x)`
+
+**A wrong result, fixed on the same day:** `NOT IN` within another `NOT IN` lost rows if there were nulls. To know about nulls, the outer one gets a copy of its subquery, and what's known about nulls in there wasn't copied.
+
+**The 11 new TPC-H queries against the other two,** in ms of CPU time for one run on all cores. It's from a busy Graviton5 with 4 cores, the best of 4 to 9 rounds taking turns, and without the time that DuckDB and DataFusion take to start:
+
+| | Ours | DuckDB | DataFusion | Less than the better one |
+|---|---|---|---|---|
+| Q2 | 19 | 40 | 49 | 2.1x |
+| Q4 | 57 | 78 | 89 | 1.4x |
+| Q11 | 15 | 31 | 33 | 2.1x |
+| Q13 | 75 | 276 | 200 | 2.7x |
+| Q15 | 32 | 80 | 156 | 2.5x |
+| Q16 | 23 | 40 | 38 | 1.7x |
+| Q17 | 81 | 157 | 421 | 1.9x |
+| Q18 | 115 | 219 | 408 | 1.9x |
+| Q20 | 46 | 109 | 148 | 2.4x |
+| Q21 | 165 | 240 | 332 | 1.5x |
+| Q22 | 18 | 42 | 37 | 2.1x |
+
+By elapsed time, ten of them were 1.1 to 2.1 times faster, and Q4 wasn't measured. That's what people notice, but it says less on a busy machine.
+
+**Queries without subqueries didn't get slower.** TPC-H's Q6 takes 29.4 ms of CPU time on a single core, and took 29.9 before. Planning takes 2.5 to 8 µs longer.
+
+**Still open:** `LATERAL` with a `LIMIT` for each outer row takes too much memory. It stores and sorts all pairs, and conditions of the outer query run after that. With 5,000 rows on both sides, that's 520 MB, where DuckDB takes 84. Both are being changed: conditions run first, and threads drop rows that can't be among the first ones while they collect them.
 
 `LATERAL` on the right of a `RIGHT JOIN` or `FULL JOIN` doesn't work in DuckDB either.
 
@@ -379,4 +404,5 @@ Kuba agreed to all of these on 2026-12-25:
 From Claude, without any commitment:
 
 - **Reading a table once for several subqueries.** Q9 of TPC-DS has 15 single values from the same table, and Q21 of TPC-H reads `lineitem` three times.
+- **The latest row before a point in time,** without going through all pairs. For `s.id < t.id ORDER BY s.id DESC LIMIT 2`, the stored rows of a key are sorted by `s.id` already. So each outer row only has to copy the last two of its range. That's only good if the inner table is the smaller one, because it has to be stored and sorted. If it's larger, such as all prices for a few trades, the outer rows can be stored instead, and each inner row is only added to the first one that it counts for, as for sums with an inequality. That needs an aggregate for the row with the largest value. Kuba hasn't seen this idea yet.
 - **Using the outer rows for the subquery:** Q17 reads the same rows of `lineitem` twice, once for the average and once to compare with it.

@@ -363,6 +363,11 @@ struct Partitions<'a> {
 // The pointers are to memory that it owns.
 unsafe impl Send for Partitions<'_> {}
 
+/// How much room a new partition has, given the size of a group. That's a batch at least, and the same again.
+fn first_chunk(size: usize) -> usize {
+    2 * BATCH * size
+}
+
 impl<'a> Partitions<'a> {
     fn new(skip: usize, bits: usize) -> Self {
         let none = || vec![null_mut(); 1 << bits];
@@ -386,7 +391,7 @@ impl<'a> Partitions<'a> {
             self.close(p);
             // Starts small, for queries with few groups.
             let chunks = &mut self.chunks[p];
-            let capacity = (BATCH * size * 2) << chunks.len().min(3);
+            let capacity = first_chunk(size) << chunks.len().min(3);
             let reservation = memory.reserve(capacity)?;
             let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: 0, _reservation: reservation };
             self.next[p] = chunk.memory.as_mut_ptr().cast();
@@ -477,6 +482,8 @@ struct Collector<'a> {
     /// How many rows are in the table's groups.
     rows: usize,
     texts: GroupTexts<'a>,
+    /// The largest size of the table, in bytes.
+    table_size: usize,
     /// How large the partitions have to be before they are merged early, in bytes.
     merge_at: usize,
 }
@@ -486,7 +493,7 @@ impl<'a> Collector<'a> {
         let table = shared.table(START_SLOTS)?;
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let texts = GroupTexts::new(shared.layout(), shared.memory);
-        Ok(Collector { shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, texts, merge_at: shared.options.groups.table_size })
+        Ok(Collector { shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, texts, table_size: shared.options.groups.table_size, merge_at: shared.options.groups.table_size })
     }
 
     /// Adds at most this many rows. `run` does it with one of the kernels, and returns how many there were.
@@ -532,7 +539,7 @@ impl<'a> Collector<'a> {
     /// Makes room in the table, or decides not to use it for a while.
     fn full(&mut self) -> Result<()> {
         let options = &self.shared.options.groups;
-        if self.table.bytes() * 2 <= options.table_size {
+        if self.table.bytes() * 2 <= self.table_size {
             return self.shared.grow(&mut self.table, Part::ALL);
         }
         let Collector { shared, table, .. } = self;

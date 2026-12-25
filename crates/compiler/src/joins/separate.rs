@@ -239,7 +239,7 @@ impl JoinTree {
                 let mut tree = JoinTree::Other { kind: JoinKind::Mark(input), left, right: right.clone(), on: with(value) };
                 let mut columns = vec![];
                 for null in nulls.into_iter().filter(|null| !matches!(null.kind, ExprKind::Constant(0))) {
-                    let (right, on) = right.copied(inputs, &with(null).expect("it's the condition"));
+                    let (right, on) = right.copied(inputs, found, &with(null).expect("it's the condition"));
                     columns.push(inputs.iter().map(|input| input.width()).sum());
                     inputs.push(JoinInput::Match);
                     tree = JoinTree::Other { kind: JoinKind::Mark(inputs.len() - 1), left: Box::new(tree), right: Box::new(right), on: Some(on) };
@@ -250,8 +250,9 @@ impl JoinTree {
         }
     }
 
-    /// The same tables again, with inputs of their own. Also returns a condition that is about these instead.
-    fn copied(&self, inputs: &mut Vec<JoinInput>, condition: &Expr) -> (JoinTree, Expr) {
+    /// The same tables again, with inputs of their own. Also returns a condition that is about these instead. What was found about them
+    /// is also true for the new ones.
+    fn copied(&self, inputs: &mut Vec<JoinInput>, found: &mut Vec<(usize, Vec<usize>)>, condition: &Expr) -> (JoinTree, Expr) {
         let (tables, matches) = (self.tables(), self.matches());
         let is_own = |input: usize| tables.contains(&input) || matches.contains(&input) || matches!(inputs[input], JoinInput::Present(table) if tables.contains(&table));
         let own: Vec<usize> = (0..inputs.len()).filter(|input| is_own(*input)).collect();
@@ -269,6 +270,9 @@ impl JoinTree {
             inputs.push(copy);
         }
         let column = |number: usize| columns.iter().find(|(from, _)| *from == number).map_or(number, |(_, to)| *to);
+        let is_copied = |number: usize| columns.iter().any(|(from, _)| *from == number);
+        let again: Vec<_> = found.iter().filter(|(of, _)| is_copied(*of)).map(|(of, nulls)| (column(*of), nulls.iter().map(|null| column(*null)).collect())).collect();
+        found.extend(again);
         let change = |expr: &Expr| expr.map_columns(&column);
         (self.changed(&|input| new(input).expect("it's one of these"), &change), change(condition))
     }

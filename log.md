@@ -2,6 +2,30 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 10:58: fast ranges, a faster median, and a fix (not pushed yet)
+
+- **Joins with a range are fast now,** such as `l.v BETWEEN s.id AND s.id + 2`: 18.6 s of CPU time before, 0.27 s now, and 12.1 s in DuckDB. On the five queries that were measured, we take 1.9 to 46 times less than DuckDB. ([Numbers](research/20261224-joins-plan.md#faster-ranges))
+- **The crash in the order of joins is fixed,** and so is one for subqueries over three levels, where the innermost one uses both others. Both are still on GitHub, where such a query fails, but never returns something wrong.
+- **The median of a whole column** takes 24 ms of CPU time for 10M floats, against 67 in DataFusion and 289 in DuckDB.
+- **All 429 tests pass.** I only merge locally since 10:15, because each push needs your OK again.
+
+**What's coming:**
+
+- **Sums with an inequality,** which is in the next test run. With 1M rows and 5,000 outer ones, it went from 3.2 s to 29 ms, and DuckDB takes 15.5 s.
+- **Comparisons and casts for JSON** are built, but I found wrong values with `ORDER BY` when I tried them by hand. The fix is being tested.
+- **`UNION`, `INTERSECT` and `EXCEPT`** are being built.
+- **Two queries that take too much memory:** `GROUP BY` over a join with very many pairs, and `LATERAL` with a `LIMIT`. Both are being worked on.
+
+## 10:12: `median`, and a wrong result that's fixed
+
+- **`NOT IN` within another `NOT IN` lost rows if there were nulls.** For example, `SELECT count(*) FROM e WHERE x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM e))` counted 155 instead of 200 rows. It was on GitHub since 08:48, when `NOT IN` with a subquery came. The subquery agent found it with random queries, and it's fixed now.
+- **`median` works,** also with `DISTINCT` and in groups, with 1.9 to 14 times less CPU time than in DuckDB on 8M rows. **One case is still too slow:** over a whole column of 10M floats, DataFusion takes 67 ms, and we take 200 to 400. The functions agent has that down to 24 ms, which comes with one of the next merges.
+- **The last few kinds of subqueries work,** such as `(SELECT sum(a.x) FROM b)`, where the sum belongs to the outer query.
+- **All 11 new TPC-H queries are faster than in both others:** they take 1.4 to 2.7 times less CPU time than the better of DuckDB and DataFusion. ([Numbers](research/20261225-subqueries-plan.md#all-other-subqueries-as-built))
+- **TPC-H's Q6 didn't get slower after all.** On a single core, the old and the new version take the same time. The 30% were from the busy machine.
+- **The faster range joins have to wait.** My full test run found that a query can crash while its order of joins is chosen, if it has a semi join without an equality and a `FULL JOIN` after several inner joins. GitHub has that bug as well since 08:01, but it's rare, and it's never a wrong result. The fix is there, and goes through all tests next.
+- **Also next:** comparisons and casts for JSON, such as `n->'x' > 5`, with 4 to 14 times less CPU time than DuckDB on 14 queries. And sums with an inequality, such as `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`: with 1M rows and 5,000 outer ones, a first version takes 29 ms, and DuckDB 15.5 s.
+
 ## 09:11: a type for JSON, step 1 of 3
 
 - **Nested JSON has a type of its own now,** and you can get values out: `n->'x'`, `n->>'x'`, `n.x.y`, `n['x']`, `n->'$.list[1]'`, in any depth. It works in filters, groups, joins and subqueries.

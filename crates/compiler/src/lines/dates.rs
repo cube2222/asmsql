@@ -1,6 +1,6 @@
 //! Dates such as `1994-01-31`, and timestamps such as `1994-01-31 10:20:30.5`, in microseconds or nanoseconds.
 
-use super::{InLines, Source, nibbles};
+use super::{InLines, OfValues, Source, nibbles};
 use crate::{
     Type,
     calendar::{DAY, MINUTE},

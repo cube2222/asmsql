@@ -1,6 +1,7 @@
 //! Simple versions of the kernels in Rust. They go from one value to the next, and everything they see has to be valid.
 
-use super::{Form, JsonFunction, Step};
+use super::{super::unreadable, Form, Found, JsonFunction, Step, convert::{converted, same_kind}};
+use crate::Type;
 
 /// Whether a text is a single value in JSON, with nothing but spaces around it.
 ///
@@ -13,10 +14,43 @@ pub fn is_valid(text: &[u8]) -> bool {
     }
 }
 
-/// The value at a path. `None` if there's none, or if something before it is broken.
-pub fn find(text: &[u8], JsonFunction { path, form }: &JsonFunction) -> Option<Vec<u8>> {
+/// What a function makes of a text. If something before the value is broken, that's nothing.
+pub fn find(text: &[u8], JsonFunction { path, form }: &JsonFunction) -> Found {
+    let Some(value) = value_at(text, path) else { return Found::Nothing };
+    let number = |number: Option<i64>| number.map_or(Found::Nothing, Found::Number);
+    let (is_null, is_string) = (value == b"null", value[0] == b'"');
+    match *form {
+        Form::Json => Found::Text(value.to_vec()),
+        Form::Text | Form::Cast(_) if is_null => Found::Nothing,
+        Form::Text | Form::Only(Type::Text) if is_string => Found::Text(unescaped(&value[1..value.len() - 1])),
+        Form::Text => Found::Text(value.to_vec()),
+        Form::Only(Type::Text) => Found::Nothing,
+        Form::Only(ty) => number(same_kind(value, ty)),
+        Form::Cast(ty) => converted(value, ty).map_or_else(|| Found::Wrong(unreadable(value, ty)), Found::Number),
+        Form::Kind => Found::Text(kind(value).into()),
+        Form::Length => number(if value[0] == b'[' { Parser { text: value, at: 0 }.count_values() } else { Some(0) }),
+    }
+}
+
+/// The name of the type that DuckDB would give to a value.
+fn kind(value: &[u8]) -> &'static str {
+    match value[0] {
+        b'n' => "NULL",
+        b't' | b'f' => "BOOLEAN",
+        b'"' => "VARCHAR",
+        b'[' => "ARRAY",
+        b'{' => "OBJECT",
+        _ => {
+            let text = str::from_utf8(value).expect("it's a number");
+            if text.parse::<u64>().is_ok() { "UBIGINT" } else if text.parse::<i64>().is_ok() { "BIGINT" } else { "DOUBLE" }
+        }
+    }
+}
+
+/// The text of the value at a path. `None` if there's none.
+fn value_at<'a>(text: &'a [u8], path: &[Step]) -> Option<&'a [u8]> {
     let mut parser = Parser { text, at: 0 };
-    for step in &**path {
+    for step in path {
         match step {
             Step::Key(key) => parser.enter_object(key)?,
             Step::Position(position @ 0..) => parser.enter_array(*position)?,
@@ -29,12 +63,7 @@ pub fn find(text: &[u8], JsonFunction { path, form }: &JsonFunction) -> Option<V
     parser.skip_spaces();
     let start = parser.at;
     parser.skip_value()?;
-    let value = &text[start..parser.at];
-    match form {
-        Form::Text if value == b"null" => None,
-        Form::Text if value[0] == b'"' => Some(unescaped(&value[1..value.len() - 1])),
-        _ => Some(value.to_vec()),
-    }
+    Some(&text[start..parser.at])
 }
 
 struct Parser<'a> {
@@ -205,7 +234,7 @@ impl Parser<'_> {
 }
 
 /// What the characters of a valid string stand for. A half of a character that takes two of them becomes `U+FFFD`.
-fn unescaped(text: &[u8]) -> Vec<u8> {
+pub fn unescaped(text: &[u8]) -> Vec<u8> {
     let (mut result, mut at) = (vec![], 0);
     while at < text.len() {
         let byte = text[at];
@@ -282,8 +311,9 @@ mod tests {
             ("$[0]", None, None),
             ("$.x.y", None, None),
         ] {
-            let find = |form| find(text.as_bytes(), &JsonFunction { path: path(at).unwrap().into(), form }).map(|found| String::from_utf8(found).unwrap());
-            assert_eq!((find(Form::Json).as_deref(), find(Form::Text).as_deref()), (json, plain), "{at}");
+            let find = |form| find(text.as_bytes(), &JsonFunction { path: path(at).unwrap().into(), form });
+            let expected = |text: Option<&str>| text.map_or(Found::Nothing, |text| Found::Text(text.into()));
+            assert_eq!((find(Form::Json), find(Form::Text)), (expected(json), expected(plain)), "{at}");
         }
     }
 }

@@ -1,11 +1,11 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{dates::Interval, unsupported};
+use super::{dates::Interval, json, unsupported};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, Pattern, Result, TextFunction, TextList, Type,
+    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, JsonFunction, Pattern, Result, TextFunction, TextList, Type,
     calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
-    from_float_order, parse_text, plan::power_of_ten, text::cannot_convert,
+    from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::cannot_convert,
 };
 use std::{cmp::Ordering, sync::Arc};
 
@@ -275,6 +275,7 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
         (Json, Text) => Ok(value.as_text(ty)),
+        (Json, to) if can_parse(to) => Ok(Expr::json(json_cast(to), value)),
         (Text, Json) if let ExprKind::Text(text) = &value.kind => match parse_text(text.bytes(), ty) {
             Some(_) => Ok(value.as_text(ty)),
             None => Err(Error::NotConverted(cannot_convert(text.bytes(), ty))),
@@ -290,12 +291,17 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
+        (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
         (from, to) => {
             let is_fallible = value.is_fallible();
             let cast = cast(value, to)?;
             if cast.is_fallible() && !is_fallible { unsupported(format!("`TRY_CAST` from {from} to {to}")) } else { Ok(cast) }
         }
     }
+}
+
+fn json_cast(ty: Type) -> JsonFunction {
+    JsonFunction { path: [].into(), form: Form::Cast(ty) }
 }
 
 /// Powers of 10 above that don't fit in 64 bits.
@@ -630,6 +636,12 @@ fn converted(value: Expr, ty: Type) -> Expr {
 pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
     if is_null(&left) || is_null(&right) {
         return Ok(Expr::null(Type::Boolean));
+    }
+    match (left.ty, right.ty) {
+        (Type::Json, Type::Json) => {}
+        (Type::Json, _) => return json::compare(op, left, right),
+        (_, Type::Json) => return json::compare(op.swapped(), right, left),
+        _ => {}
     }
     if let Some(ty) = common_float(left.ty, right.ty) {
         return Ok(match (constant(&left), constant(&right)) {

@@ -7,7 +7,7 @@ use crate::{
     sink::BATCH,
     sort::NO_SORT_STATE,
 };
-use compiler::{GroupState, Layout, Merge, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom};
+use compiler::{GroupState, Layout, Merge, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom, json_values::MISSING};
 use std::{cmp::Ordering, ptr::null_mut};
 
 /// Copies of strings. They never move.
@@ -118,9 +118,9 @@ impl<'a> Texts<'a> {
     /// The same for the errors of texts that couldn't be converted.
     ///
     /// # Safety
-    /// There has to be an [error](compiler::error_at) at each address, unless it's 0.
+    /// There has to be an [error](compiler::error_at) at each address, unless it's 0, or stands for a value in JSON that isn't there.
     pub unsafe fn keep_errors(&mut self, rows: &mut [i64], words: usize, at: usize) -> Result<()> {
-        for error in rows.iter_mut().skip(at).step_by(words).filter(|error| **error != 0) {
+        for error in rows.iter_mut().skip(at).step_by(words).filter(|error| !matches!(**error as u64, 0 | MISSING)) {
             let bytes = unsafe { compiler::error_bytes(*error as u64) };
             let to = self.allocate(0, bytes.len())?;
             unsafe { to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };

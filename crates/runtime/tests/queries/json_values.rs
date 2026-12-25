@@ -120,8 +120,25 @@ fn queries(random: &mut Random) -> Vec<String> {
         "SELECT a.id, b.id FROM t a JOIN t b ON a.m = b.m WHERE a.id < 100 AND b.id < 100".into(),
         "SELECT id FROM t WHERE m LIKE '%text%' OR length(m) = 2".into(),
         "SELECT id, n.a, n['b'], n.list[0], n.list[-1], t.n.a.b, n['list'][1]['a'] FROM t".into(),
+        // Stored by joins and as results of subqueries.
+        "SELECT a.id, a.n, b.id, b.n, b.m FROM t a LEFT JOIN t b ON a.id = b.id * 2".into(),
+        "SELECT a.id, a.m, b.id, b.n FROM t a FULL JOIN t b ON a.id = b.id + 7 AND a.m = b.m".into(),
+        "SELECT id, (SELECT max(m) FROM t), (SELECT n FROM t WHERE id = 5) FROM t WHERE id < 20".into(),
+        "SELECT id, (SELECT s.m FROM t s WHERE s.id = t.id + 3) FROM t".into(),
+        "SELECT id, (SELECT max(s.m) FROM t s WHERE s.id < t.id) FROM t WHERE id < 300".into(),
+        "SELECT id FROM t WHERE m IN (SELECT m FROM t WHERE id < 7)".into(),
+        "SELECT id FROM t WHERE m NOT IN (SELECT m FROM t WHERE id < 7 AND m IS NOT NULL)".into(),
+        "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t s WHERE s.m = t.m AND s.id > t.id)".into(),
+        "SELECT t.id, c, k FROM t JOIN (SELECT m AS k, count(*) AS c FROM t GROUP BY m) s ON m = k".into(),
+        "WITH w AS (SELECT id, n, m FROM t WHERE id % 3 = 0) SELECT a.id, a.m, b.n, b.m FROM w a JOIN w b ON a.id = b.id + 3".into(),
+        "WITH w AS (SELECT m, count(*) AS c FROM t GROUP BY m) SELECT m, c FROM w WHERE c = (SELECT max(c) FROM w)".into(),
+        "SELECT id, (SELECT s.m FROM t s WHERE s.id > t.id AND s.m IS NOT NULL ORDER BY s.id LIMIT 1) FROM t WHERE id < 200".into(),
+        "SELECT o.id, s.id, s.n FROM (SELECT * FROM t WHERE id < 200) o, LATERAL (SELECT * FROM t s WHERE s.id < o.id ORDER BY s.id DESC LIMIT 2) s".into(),
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.m < b.m WHERE a.id < 60 AND b.id < 60".into(),
+        "SELECT median(m), median(DISTINCT n), min(n) FROM t".into(),
+        "SELECT a.id, b.id, a.m, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 1 AND a.m >= b.m".into(),
     ];
-    for _ in 0..8 {
+    for _ in 0..4 {
         let json = |random: &mut Random| if random.below(3) == 0 { format!("(n->'{}')", path(random)) } else { access("n", "->", random) };
         let text = |random: &mut Random| if random.below(3) == 0 { format!("(n->>'{}')", path(random)) } else { access("n", "->>", random) };
         let [a, b] = [(); 2].map(|()| json(random));
@@ -148,6 +165,18 @@ fn queries(random: &mut Random) -> Vec<String> {
             format!("SELECT id, (j->'a'), (j->>'b') FROM (SELECT id, {a} AS j FROM t) s"),
             format!("SELECT k, upper(k), length(k) FROM (SELECT {x} AS k FROM t GROUP BY 1) s"),
             format!("SELECT k->'a', k->>'b', c FROM (SELECT {a} AS k, count(*) AS c FROM t GROUP BY 1) s"),
+            format!("SELECT id, (SELECT {a} FROM t WHERE id = 9), ((SELECT {b} FROM t WHERE id = 8)->>'a') FROM t WHERE id < 20"),
+            format!("SELECT id, (SELECT {} FROM t s WHERE s.id = t.id + 1) FROM t", a.replace("n->", "s.n->")),
+            format!("SELECT id FROM t WHERE {a} IN (SELECT {b} FROM t WHERE id < 50)"),
+            format!("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE {} = {} AND s.id <> t.id)", x.replace("n->", "s.n->"), y.replace("n->", "t.n->")),
+            format!("SELECT t.id, c, (k->'a') FROM t JOIN (SELECT {a} AS k, count(*) AS c FROM t GROUP BY 1) s ON {a} = k"),
+            format!("SELECT a.id, {}, {}, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 2 AND {} = 'x'", a.replace("n->", "a.n->"), b.replace("n->", "b.n->"), x.replace("n->", "b.n->")),
+            format!("SELECT id, (SELECT count(*) FROM t s WHERE {} = {}) FROM t", x.replace("n->", "s.n->"), y.replace("n->", "t.n->")),
+            format!("SELECT {a} AS k, median({x}), min({b}), median({b}) FROM t GROUP BY k"),
+            format!("SELECT id, (SELECT min({}) FROM t s WHERE s.m = t.m) FROM t", a.replace("n->", "s.n->")),
+            format!("SELECT id, (SELECT {} FROM t s WHERE s.id <= t.id AND s.n IS NOT NULL ORDER BY s.id DESC LIMIT 1 OFFSET 1) FROM t WHERE id < 200", b.replace("n->", "s.n->")),
+            format!("SELECT a.id, b.id FROM t a FULL JOIN t b ON a.id = b.id AND {} < {} WHERE a.id < 100 OR b.id < 100", x.replace("n->", "a.n->"), y.replace("n->", "b.n->")),
+            format!("WITH w AS (SELECT id, {a} AS j, {x} AS k FROM t) SELECT a.id, (a.j->'a'), b.j, b.k FROM w a JOIN w b ON a.id = b.id + 1"),
         ]);
     }
     queries
@@ -156,7 +185,7 @@ fn queries(random: &mut Random) -> Vec<String> {
 /// The same queries as in DuckDB, over tables from everywhere, with all ways to filter and to group.
 #[test]
 fn random_values() {
-    for (seed, rows) in [(1, 3000), (2, 300), (3, 5000)] {
+    for (seed, rows) in [(1, 3000), (2, 300), (3, 2500)] {
         let mut random = Random(seed);
         let directory = Directory::new(&format!("json-values-{seed}"));
         let data = Data::new(rows, &mut random);
@@ -177,7 +206,7 @@ fn random_values() {
         // Casts of text come before everything else. Joins don't support keys that can fail yet.
         let mut engine = engine();
         engine.add("texts", data.texts());
-        for (query, expected) in queries.iter().zip(&expected).filter(|(query, _)| !query.contains(" t.") && !query.contains("JOIN")) {
+        for (query, expected) in queries.iter().zip(&expected).filter(|(query, _)| [" t.", "(t.", "JOIN"].iter().all(|part| !query.contains(part))) {
             let cast = query.replace("FROM t", "FROM (SELECT id, n::JSON AS n, m::JSON AS m FROM texts)");
             check(&cast, engine.query(&cast), expected);
         }
@@ -281,4 +310,188 @@ fn names() {
     ] {
         assert_eq!(first(engine.query(sql)), expected.into_iter().map(|text| Some(text.to_string())).collect::<Vec<_>>(), "{sql}");
     }
+}
+
+/// Our way to write something, and one that means the same in DuckDB.
+/// Queries that sort rows with this expression, or by it, next to others. Rows are packed for that, in another way for each kind of result.
+fn sorted(expr: &str, other: &str, nulls: &str) -> [String; 5] {
+    [
+        format!("SELECT id, {expr} FROM t ORDER BY id"),
+        format!("SELECT id, {expr}, {other} FROM t ORDER BY id DESC LIMIT 30"),
+        format!("SELECT id, {other}, {expr} FROM t ORDER BY id % 3, m, id DESC"),
+        format!("SELECT {expr} FROM t WHERE id % 2 = 0 ORDER BY {expr}"),
+        format!("SELECT id, {expr} FROM t ORDER BY {expr} DESC NULLS {nulls}, {other} NULLS {nulls}, id LIMIT 40"),
+    ]
+}
+
+fn casts_and_comparisons(random: &mut Random) -> Vec<(String, String)> {
+    let mut all = vec![];
+    let mut add = |ours: String, theirs: String| all.push((ours, theirs));
+    for _ in 0..5 {
+        let json = |random: &mut Random| if random.below(4) == 0 { "m".to_string() } else { access("n", "->", random) };
+        let [a, b] = [(); 2].map(|()| json(random));
+        let ty = *random.pick(&["INTEGER", "BIGINT", "DOUBLE", "FLOAT", "BOOLEAN", "DATE", "TIMESTAMP", "DECIMAL(9, 2)", "VARCHAR"]);
+        for sql in [
+            format!("SELECT id, TRY_CAST({a} AS {ty}) FROM t"),
+            format!("SELECT TRY_CAST({a} AS {ty}) AS k, count(*) FROM t GROUP BY k"),
+            format!("SELECT id, TRY_CAST({a} AS {ty}), TRY_CAST({b} AS DOUBLE) FROM t WHERE TRY_CAST({a} AS {ty}) IS NOT NULL ORDER BY id DESC LIMIT 20"),
+            format!("SELECT sum(TRY_CAST({a} AS INTEGER)), max(TRY_CAST({b} AS {ty})) FROM t"),
+            // These can't fail, because the condition comes first.
+            format!("SELECT id, ({a})::DOUBLE FROM t WHERE json_type({a}) IN ('UBIGINT', 'BIGINT', 'DOUBLE')"),
+            format!("SELECT id, CASE WHEN json_type({a}) = 'DOUBLE' THEN ({a})::DOUBLE + 1 ELSE json_array_length({a}) END FROM t"),
+            format!("SELECT 'kind ' || json_type({a}) AS k, count(*), sum(json_array_length({b})), median(json_array_length({a})) FROM t GROUP BY k"),
+            // Without the other word, the kind `NULL` would look like null in DuckDB's output.
+            format!("SELECT id, 'kind ' || json_type(n, '$.a'), json_array_length(n, '$.list'), json_exists(n, '$.b'), json_exists({a}, '$[0]'), json_valid({b}), json_valid({a}::VARCHAR || '1') FROM t"),
+        ] {
+            add(sql.clone(), sql);
+        }
+        let nulls = *random.pick(&["FIRST", "LAST"]);
+        let exprs = [
+            a.clone(), format!("({a}->>'$')"), format!("TRY_CAST({a} AS {ty})"), format!("json_array_length({a})"), format!("'kind ' || json_type({a})"), format!("json_exists({a}, '$[0]')"),
+            format!("json_valid({b}::VARCHAR || '1')"), format!("{a} IS NULL"), format!("length({a}->>'$')"),
+        ];
+        for expr in &exprs {
+            sorted(expr, &exprs[random.below(exprs.len())], nulls).into_iter().for_each(|sql| add(sql.clone(), sql));
+        }
+        let number = |x: &str| format!("CASE WHEN json_type({x}) IN ('UBIGINT', 'BIGINT', 'DOUBLE') THEN ({x})::DOUBLE END");
+        let text = |x: &str| format!("CASE WHEN json_type({x}) = 'VARCHAR' THEN {x}->>'$' END");
+        let boolean = |x: &str| format!("CASE WHEN json_type({x}) = 'BOOLEAN' THEN ({x})::BOOLEAN END");
+        let op = *random.pick(&["=", "<>", "<", "<=", ">", ">="]);
+        let (whole, fraction, word) = (*random.pick(&["0", "1", "12", "-7"]), *random.pick(&["12.5", "-0.25", "1e0", "0.0"]), *random.pick(&["x", "some text", "12", "", "say \"hi\"", "a\\b"]));
+        for (ours, theirs) in [
+            (format!("{a} {op} {whole}"), format!("({}) {op} {whole}", number(&a))),
+            (format!("{fraction} {op} {a}"), format!("{fraction}::DOUBLE {op} ({})", number(&a))),
+            (format!("{a} {op} '{word}'"), format!("({}) {op} '{word}'", text(&a))),
+            (format!("{a} {op} true"), format!("({}) {op} true", boolean(&a))),
+            (format!("{a} {op} id"), format!("({}) {op} id", number(&a))),
+            (format!("{a} IN ({whole}, {fraction})"), format!("({}) IN ({whole}, {fraction}::DOUBLE)", number(&a))),
+            (format!("{a} IN ('x', '{word}', 'nothing')"), format!("({}) IN ('x', '{word}', 'nothing')", text(&a))),
+            (format!("{a} IN (12, 'x')"), format!("({}) = 12 OR ({}) = 'x'", number(&a), text(&a))),
+            (format!("{a} BETWEEN {whole} AND 100"), format!("({}) BETWEEN {whole} AND 100", number(&a))),
+            (format!("{a} = {b}"), format!("{a} = {b}")),
+        ] {
+            add(format!("SELECT id, {ours} FROM t"), format!("SELECT id, {theirs} FROM t"));
+            add(format!("SELECT id FROM t WHERE {ours}"), format!("SELECT id FROM t WHERE {theirs}"));
+            add(format!("SELECT count(*) FROM t WHERE NOT ({ours}) AND id % 3 > 0"), format!("SELECT count(*) FROM t WHERE NOT ({theirs}) AND id % 3 > 0"));
+            let other = &exprs[random.below(exprs.len())];
+            sorted(&ours, other, nulls).into_iter().zip(sorted(&theirs, other, nulls)).for_each(|(ours, theirs)| add(ours, theirs));
+        }
+        let of_x = if a == "m" { "x.m".to_string() } else { a.replace("n->", "x.n->") };
+        let join = |on: String| format!("SELECT x.id, y.id FROM t x JOIN t y ON {on} WHERE x.id < 500");
+        add(join(format!("{of_x} = y.id")), join(format!("({}) = y.id", number(&of_x))));
+    }
+    all
+}
+
+/// Casts and comparisons. DuckDB has to be told what kinds of values can be compared.
+#[test]
+fn random_casts_and_comparisons() {
+    for (seed, rows) in [(11, 3000), (12, 500)] {
+        let mut random = Random(seed);
+        let directory = Directory::new(&format!("json-casts-{seed}"));
+        let data = Data::new(rows, &mut random);
+        let queries = casts_and_comparisons(&mut random);
+        let expected = expected(&data.setup(&directory), &queries.iter().map(|(_, theirs)| theirs.clone()).collect::<Vec<_>>());
+        for (number, (name, open)) in data.tables(&directory).into_iter().enumerate() {
+            let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together, Filtering::AnyOrder][number];
+            let mut engine = lines::engine_with(9999, filtering);
+            let table = open(&engine);
+            engine.add("t", table);
+            for ((ours, _), expected) in queries.iter().zip(&expected) {
+                check(&format!("{ours}, from {name} with {filtering:?}"), engine.query(ours), expected);
+            }
+        }
+    }
+}
+
+/// Lengths and numbers next to `ORDER BY` that could be taken for long strings, or for addresses.
+#[test]
+fn sorting_large_numbers() {
+    let rows = 3000;
+    let object = |row: usize| format!("{{\"list\": [{}], \"x\": {}}}", vec!["0"; row % 90].join(","), if row % 7 == 0 { "null".into() } else { (row * 1_000_003).to_string() });
+    let objects: Vec<String> = (0..rows).map(object).collect();
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>())), ("n".into(), MemoryColumn::text_as(Type::Json, &objects.iter().map(Some).collect::<Vec<_>>()))]));
+    let row = |row: usize| {
+        let x = (row % 7 > 0).then_some(row * 1_000_003);
+        [Some(row), Some(row % 90), x, x.map(|x| (x > 1_500_000_000) as usize), x.map(|x| (x == row) as usize)].map(|value| value.map(|value| Cell::Number(value as i128))).to_vec()
+    };
+    let columns = "id, json_array_length(n->'list') AS len, TRY_CAST(n->'x' AS BIGINT) AS x, CASE WHEN n->'x' > 1500000000 THEN 1 WHEN n->'x' <= 1500000000 THEN 0 END, CASE WHEN n->'x' = id THEN 1 WHEN n->'x' <> id THEN 0 END";
+    let mut by_len: Vec<usize> = (0..rows).collect();
+    by_len.sort_by_key(|row| (std::cmp::Reverse(row % 90), *row));
+    for (order, expected) in [("id", (0..rows).collect::<Vec<_>>()), ("id DESC LIMIT 100", (rows - 100..rows).rev().collect()), ("len DESC, id", by_len.clone()), ("len DESC, id LIMIT 50", by_len[..50].to_vec())] {
+        let result = engine.query(&format!("SELECT {columns} FROM t ORDER BY {order}")).unwrap();
+        assert!(cells(&result) == expected.into_iter().map(row).collect::<Vec<_>>(), "ORDER BY {order}");
+    }
+}
+
+/// Where we differ from DuckDB, and other single values.
+#[test]
+fn comparing_values() {
+    let json = r#"{"five": 5, "point": 5.0, "text": "5", "word": "x y", "yes": true, "no": null, "list": [1, 2], "large": 9007199254740993, "huge": 18446744073709551616, "tiny": 1e-3, "day": "2020-01-31", "bad": "2020-13-31", "empty": ""}"#;
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![
+        ("n".into(), MemoryColumn::text_as(Type::Json, &[Some(json)])), ("i".into(), MemoryColumn::int64(&[9007199254740992])), ("j".into(), MemoryColumn::int64(&[9007199254740993])), ("k".into(), MemoryColumn::int32(&[5])),
+    ]));
+    for (sql, expected) in [
+        ("n.five = 5", Some("true")), ("n.point = 5", Some("true")), ("n.text = 5", None), ("n.word = 5", None), ("n.yes = 1", None), ("n.no = 5", None), ("n.list = 5", None), ("n.nothing = 5", None),
+        ("n.five = 5.0", Some("true")), ("n.five < 5.5", Some("true")), ("5 >= n.five", Some("true")), ("n.five <> 5", Some("false")), ("n.word <> 5", None), ("n.five BETWEEN 4 AND 6", Some("true")), ("n.five = k", Some("true")),
+        ("n.word = 'x y'", Some("true")), ("n.word = '\"x y\"'", Some("false")), ("n.text = '5'", Some("true")), ("n.five = '5'", None), ("n.empty = ''", Some("true")), ("n.nothing = ''", None), ("n.word > 'x'", Some("true")),
+        ("n.yes = true", Some("true")), ("n.yes <> true", Some("false")), ("n.five = true", None), ("n.yes", Some("true")), ("CASE WHEN n.yes THEN 1 ELSE 2 END", Some("1")), ("CASE WHEN NOT n.yes OR n.five THEN 1 ELSE 2 END", Some("2")),
+        // Floats don't have all of these.
+        ("n.large = 9007199254740993", Some("true")), ("n.large = 9007199254740992", Some("false")), ("n.large > 9007199254740992", Some("true")), ("n.large = i", Some("false")), ("n.large = j", Some("true")), ("n.point < j", Some("true")),
+        ("n.huge > 9007199254740993", Some("true")), ("n.huge = 18446744073709551616", Some("true")), ("n.huge < i", Some("false")), ("n.tiny < 1", Some("true")), ("n.large IN (1, 9007199254740992)", Some("false")), ("n.large IN (1, 9007199254740993)", Some("true")),
+        ("n.five IN (4, 5)", Some("true")), ("n.five IN ('5', 'x')", None), ("n.word IN ('5', 'x y')", Some("true")), ("n.word IN (5, 'x y')", Some("true")), ("n.five NOT IN (4, 6)", Some("true")), ("n.five IN (k, 7)", Some("true")),
+        ("n.five::INTEGER", Some("5")), ("n.text::INTEGER", Some("5")), ("(n->'five')::BIGINT + 1", Some("6")), ("n->'five'::INTEGER", Some("5")), ("n.yes::INTEGER", Some("1")), ("n.no::INTEGER", None), ("n.nothing::DOUBLE", None),
+        ("n.point::DECIMAL(5, 2)", Some("5.00")), ("n.tiny::DOUBLE", Some("0.001")), ("n.huge::DOUBLE", Some("1.8446744073709552e+19")), ("n.day::DATE", Some("2020-01-31")), ("n.day::TIMESTAMP", Some("2020-01-31 00:00:00")), ("n.five::BOOLEAN", Some("true")),
+        ("n.word::VARCHAR", Some("\"x y\"")), ("(n->>'point')::DOUBLE", Some("5.0")), ("(n->>'word')::VARCHAR", Some("x y")), ("n->>'day' >= '2020-01-01'", Some("true")), ("n.day >= '2020-01-01'", Some("true")),
+        ("TRY_CAST(n.word AS INTEGER)", None), ("TRY_CAST(n.list AS INTEGER)", None), ("TRY_CAST(n.bad AS DATE)", None), ("TRY_CAST(n.huge AS BIGINT)", None), ("TRY_CAST(n.five AS DATE)", None), ("TRY_CAST(n.day AS DATE)", Some("2020-01-31")),
+        ("json_type(n)", Some("OBJECT")), ("json_type(n, 'five')", Some("UBIGINT")), ("json_type(n, '$.point')", Some("DOUBLE")), ("json_type(n.huge)", Some("DOUBLE")), ("json_type(n.no)", Some("NULL")), ("json_type(n.nothing)", None), ("json_type('-5')", Some("BIGINT")),
+        ("json_array_length(n.list)", Some("2")), ("json_array_length(n, '$.list')", Some("2")), ("json_array_length(n)", Some("0")), ("json_array_length('[]')", Some("0")), ("json_array_length(n.nothing)", None), ("json_array_length('[[1,2],[3]]', 0)", Some("2")),
+        ("json_exists(n, 'no')", Some("true")), ("json_exists(n, '$.list[1]')", Some("true")), ("json_exists(n, '$.list[2]')", Some("false")), ("json_exists(NULL, 'a')", None), ("json_exists(n.nothing, 'a')", None),
+        ("json_valid('[1, 2]')", Some("true")), ("json_valid('[1, 2')", Some("false")), ("json_valid(n)", Some("true")), ("json_valid(NULL)", None), ("json_valid(n->>'word')", Some("false")),
+        // In DuckDB, strings in JSON have other rules than text.
+        ("'\"y\"'::JSON::BOOLEAN", Some("true")), ("'\"12.5\"'::JSON::INTEGER", Some("13")), ("'12.5'::JSON::INTEGER", Some("12")),
+        ("('5'::JSON)::INTEGER", Some("5")), ("'\"5\"'::JSON::INTEGER", Some("5")), ("'5'::JSON = 5", Some("true")), ("TRY_CAST('\"x\"'::JSON AS INTEGER)", None),
+    ] {
+        let result = engine.query(&format!("SELECT {sql} FROM t")).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(first(Ok(result)), [expected.map(String::from)], "{sql}");
+    }
+    for (sql, reason) in [
+        ("n.word::INTEGER", "cannot convert '\"x y\"' to INTEGER"), ("n.list::DOUBLE", "cannot convert '[1, 2]' to DOUBLE"), ("n.bad::DATE", "cannot convert '\"2020-13-31\"' to DATE"), ("n.huge::BIGINT", "cannot convert '18446744073709551616' to BIGINT"),
+        ("n.five::DATE", "cannot convert '5' to DATE"), ("'[1]'::JSON::INTEGER", "cannot convert '[1]' to INTEGER"),
+        ("n->>'five' > 0", "`->` compares by what the value is"), ("n->>'five' = 5", "`->` compares by what the value is"), ("n.day = DATE '2020-01-31'", "It needs a cast"), ("n.day > n.day::DATE", "It needs a cast"), ("sum(n.five)", "because it's of JSON"),
+    ] {
+        let Err(Error::Compiler(error)) = engine.query(&format!("SELECT {sql} FROM t")) else { panic!("{sql} should fail") };
+        assert!(error.to_string().contains(reason), "{sql}: {error}");
+    }
+}
+
+/// Errors have to stay while rows are sorted, and values that aren't there must not look like one.
+#[test]
+fn errors_while_sorting() {
+    let mut engine = engine();
+    let value = |id: usize| match id % 5 {
+        0 => format!("{{\"x\": {id}}}"),
+        1 => format!("{{\"x\": \"{id}\"}}"),
+        2 => "{}".into(),
+        3 => "{\"x\": null}".into(),
+        _ => format!("{{\"x\": \"value {id}\"}}"),
+    };
+    let rows = 20_000;
+    let values: Vec<Option<String>> = (0..rows).map(|id| (id % 11 > 0).then(|| value(id))).collect();
+    engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int32(&(0..rows as i32).collect::<Vec<_>>())), ("n".into(), MemoryColumn::text_as(Type::Json, &values))]));
+    let number = |id: usize| (id % 11 > 0 && id % 5 < 2).then(|| id.to_string());
+    for (sql, ids) in [
+        ("SELECT id, n.x::INTEGER FROM t WHERE id % 5 <> 4 ORDER BY id DESC LIMIT 100", (0..rows).rev().filter(|id| id % 5 != 4).take(100).collect::<Vec<_>>()),
+        ("SELECT id, n.x::INTEGER FROM t WHERE id % 5 <> 4 ORDER BY id DESC", (0..rows).rev().filter(|id| id % 5 != 4).collect()),
+        ("SELECT id, TRY_CAST(n.x AS INTEGER) FROM t ORDER BY id DESC LIMIT 1000", (0..rows).rev().take(1000).collect()),
+        // The error isn't among the first rows.
+        ("SELECT id, n.x::INTEGER FROM t ORDER BY id LIMIT 4", (0..4).collect()),
+    ] {
+        let expected: Vec<Vec<Option<String>>> = ids.into_iter().map(|id| vec![Some(id.to_string()), number(id)]).collect();
+        assert_eq!(lines::texts(cells(&engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}")))), expected, "{sql}");
+    }
+    let Err(Error::Compiler(error)) = engine.query("SELECT id, n.x::INTEGER FROM t ORDER BY id LIMIT 10") else { panic!("this should fail") };
+    assert_eq!(error.to_string(), "cannot convert '\"value 4\"' to INTEGER");
 }

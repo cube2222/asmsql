@@ -16,6 +16,7 @@ use super::{
     AliasScope, Clauses, Columns, NoColumns, Output,
     expression::{Scope, expression, not, predicate},
     level::Level,
+    outside::{is_name, known, name_outside, names, seen_from_outside},
     tables::Inputs,
     outputs_of, types, unsupported,
 };
@@ -183,7 +184,7 @@ fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
     if context.is_looking() {
         // Names that weren't looked up just now, because the subquery was known already.
         outer.inspect(|outer| outer.nest(true));
-        let names = look.outer.iter().try_for_each(|used| scope.column(&used.name).map(|_| ()));
+        let names = look.outer.iter().try_for_each(|used| scope.column(&name_outside(&used.name, context)?).map(|_| ()));
         outer.inspect(|outer| outer.nest(false));
         return names.map(|()| Expr::unknown(ty));
     }
@@ -310,19 +311,25 @@ impl Joining<'_, '_> {
         let outer = Direct(RefCell::new(scope));
         let around = Around { context, named: &clauses.named, outer: Some(&outer), level: None };
         let mut inputs = level.next_inputs();
-        let tables = clauses.from.resolve(None, &mut inputs, around)?;
+        let mut tables = clauses.from.resolve(None, &mut inputs, around)?;
+        // Without tables, it has a single row.
+        let is_row = tables.tree.tables().is_empty();
+        tables.with_input(&mut inputs);
         let own = Level::new(inputs, tables.tree.clone());
         let around = Around { level: Some(&own), ..around };
-        let mut on: Vec<Expr> = vec![];
+        let (mut on, mut filters): (Vec<Expr>, Vec<Expr>) = (vec![], vec![]);
         for condition in clauses.conditions() {
-            let of_both = look.uses(condition);
-            let condition = predicate(condition, &mut tables.scope(around))?;
-            if of_both { on.push(condition) } else { own.filter(condition) }
+            if look.uses(condition) { &mut on } else { &mut filters }.push(predicate(condition, &mut tables.scope(around))?);
         }
         let columns = match asked {
             Asked::Exists => vec![],
             _ => outputs_of(clauses, &mut tables.scope(around))?,
         };
+        if is_row && own.is_only_table() {
+            // Nothing has to be joined for that.
+            return only_row(asked, columns, filters.into_iter().chain(on).reduce(types::and));
+        }
+        filters.into_iter().for_each(|condition| own.filter(condition));
         let on = on.into_iter().reduce(types::and);
         let (inputs, tree) = own.into_parts();
         Ok(match asked {
@@ -369,14 +376,16 @@ impl Joining<'_, '_> {
     }
 
     fn with_own_keys<'k>(&self, keys: Vec<(usize, &'k ast::Expr, &'k ast::Expr)>, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Connection>)> {
-        let on = keys.iter().map(|(_, _, outer)| expression(outer, scope).map(Connection::Equality)).collect::<Result<_>>()?;
+        let on = keys.iter().map(|(_, _, outer)| expression(&seen_from_outside(outer), scope).map(Connection::Equality)).collect::<Result<_>>()?;
         let carried = Carried { left_out: keys.iter().map(|(number, ..)| *number).collect(), own: keys.iter().map(|(_, own, _)| *own).collect(), ..Carried::default() };
         Ok((carried, on))
     }
 
     /// Stores the outer rows, and finds the different values that they have.
     fn with_outer_values<'k>(&self, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Connection>)> {
-        let names = self.look.outer.iter().map(|used| Ok((used.name.clone(), scope.column(&used.name)?.expect("it's a name")))).collect::<Result<Vec<_>>>()?;
+        let value = |used: &Used| known(&used.name, scope.column(&seen_from_outside(&used.name))?);
+        let names = self.look.outer.iter().map(value).collect::<Result<Vec<_>>>()?;
+        let names = self.look.outer.iter().map(|used| used.name.clone()).zip(names).collect();
         let (values, exprs) = self.level.values(self.context, names);
         Ok((Carried { outer: Some(values), ..Carried::default() }, exprs.into_iter().map(Connection::Value).collect()))
     }
@@ -455,7 +464,7 @@ impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
         }
         match expr {
             // Its own columns are only there within aggregates.
-            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => match self.outer.column(expr) {
+            _ if is_name(expr) => match self.outer.column(&seen_from_outside(expr)) {
                 Err(Error::UnknownColumn(name)) => Err(Error::NotGrouped(name)),
                 column => column,
             },
@@ -492,40 +501,14 @@ impl Look {
 
     /// Whether an expression needs anything from outside.
     fn uses(&self, expr: &ast::Expr) -> bool {
-        names(expr).iter().any(|name| self.is_outer(name))
+        // `n.x` can also be a field of a column with JSON.
+        let column = |name: &ast::Expr| match name {
+            ast::Expr::CompoundIdentifier(names) if names.len() > 2 => Some(ast::Expr::CompoundIdentifier(names[..2].to_vec())),
+            _ => None,
+        };
+        let first = |name: &ast::Expr| if let ast::Expr::CompoundIdentifier(names) = name { Some(ast::Expr::Identifier(names[0].clone())) } else { None };
+        names(expr).iter().any(|name| self.is_outer(name) || column(name).iter().chain(&first(name)).any(|name| self.is_outer(name)))
     }
-}
-
-/// The names of columns in an expression, but not those in its subqueries.
-pub fn names(expr: &ast::Expr) -> Vec<ast::Expr> {
-    #[derive(Default)]
-    struct Names {
-        subqueries: usize,
-        found: Vec<ast::Expr>,
-    }
-    impl Visitor for Names {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-            self.subqueries += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-            self.subqueries -= 1;
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-            if self.subqueries == 0 && matches!(expr, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)) {
-                self.found.push(expr.clone());
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let mut names = Names::default();
-    _ = expr.visit(&mut names);
-    names.found
 }
 
 /// The parts of a query, in the order in which they are resolved.
@@ -551,6 +534,11 @@ pub trait Outer {
 
     /// The input that has the values of the outer rows, if they are a table.
     fn table(&self) -> Option<usize> {
+        None
+    }
+
+    /// These values, and the columns that they are.
+    fn values(&self) -> Option<(&Values, &[Expr])> {
         None
     }
 
@@ -580,7 +568,9 @@ struct Recorder<'s, 'a> {
 
 impl Outer for Recorder<'_, '_> {
     fn column(&self, name: &ast::Expr) -> Result<Expr> {
-        let column = self.scope.borrow_mut().column(name)?.expect("it's a name");
+        let mut scope = self.scope.borrow_mut();
+        let outside = name_outside(name, scope.around().context)?;
+        let column = known(name, scope.column(&outside)?)?;
         let (part, is_nested) = (self.part.get(), self.nested.get() > 0);
         let mut used = self.used.borrow_mut();
         let known = used.iter().position(|other| other.name == *name).unwrap_or_else(|| {
@@ -608,7 +598,49 @@ struct Direct<'s, 'a>(RefCell<&'s mut dyn Scope<'a>>);
 
 impl Outer for Direct<'_, '_> {
     fn column(&self, name: &ast::Expr) -> Result<Expr> {
-        self.0.borrow_mut().column(name).map(|column| column.expect("it's a name"))
+        let mut scope = self.0.borrow_mut();
+        let outside = name_outside(name, scope.around().context)?;
+        known(name, scope.column(&outside)?)
+    }
+}
+
+/// For a subquery in `FROM`, whose names from outside can only be about the query around the one that it's in.
+pub struct Further<'a> {
+    pub outer: &'a dyn Outer,
+    pub context: &'a Context<'a>,
+}
+
+impl Outer for Further<'_> {
+    fn column(&self, name: &ast::Expr) -> Result<Expr> {
+        self.outer.column(&name_outside(name, self.context)?)
+    }
+
+    fn start(&self, part: Part) {
+        self.outer.start(part);
+    }
+
+    fn nest(&self, starts: bool) {
+        self.outer.nest(starts);
+    }
+
+    fn table(&self) -> Option<usize> {
+        self.outer.table()
+    }
+
+    fn values(&self) -> Option<(&Values, &[Expr])> {
+        self.outer.values()
+    }
+
+    fn link(&self, condition: Expr) {
+        self.outer.link(condition);
+    }
+
+    fn links(&self) -> Option<Expr> {
+        self.outer.links()
+    }
+
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
+        self.outer.some_values(context, names)
     }
 }
 
@@ -629,6 +661,10 @@ impl Outer for FromValues<'_> {
 
     fn table(&self) -> Option<usize> {
         Some(self.table)
+    }
+
+    fn values(&self) -> Option<(&Values, &[Expr])> {
+        Some((self.values, &self.columns))
     }
 
     fn link(&self, condition: Expr) {
@@ -665,6 +701,8 @@ struct State {
     looks: HashMap<SubqueryId, Rc<Look>>,
     /// Whether a subquery is just looked at, so that everything that's made for it goes away again.
     is_looking: bool,
+    /// The place of an aggregate that belongs to a query further out than it says so far.
+    outside: Option<Location>,
 }
 
 /// Goes by the place of the first `SELECT`, which stays the same if a part of the statement is copied.
@@ -704,6 +742,14 @@ impl<'a> Context<'a> {
     pub fn into_queries(self) -> (Vec<Query>, Vec<First>) {
         let State { queries, first, .. } = self.state.into_inner();
         (queries, first)
+    }
+
+    pub fn is_outside(&self, aggregate: Location) {
+        self.state.borrow_mut().outside.get_or_insert(aggregate);
+    }
+
+    pub fn found_outside(&self) -> Option<Location> {
+        self.state.borrow().outside
     }
 
     pub fn table(&self, name: &str) -> (Origin, &'a Schema) {
@@ -753,7 +799,7 @@ impl<'a> Context<'a> {
     pub fn dependent_table(&self, query: &ast::Query, clauses: &Clauses, inputs: &mut Inputs, around: Around) -> Result<(Columns, JoinTree)> {
         let outer = around.outer.expect("it depends on something");
         let look = self.look(query, clauses, &mut NoColumns(around))?;
-        let names = look.outer.iter().map(|used| Ok((used.name.clone(), outer.column(&used.name)?))).collect::<Result<Vec<_>>>()?;
+        let names = look.outer.iter().map(|used| Ok((used.name.clone(), outer.column(&seen_from_outside(&used.name))?))).collect::<Result<Vec<_>>>()?;
         let (values, exprs) = outer.some_values(self, names);
         let (columns, tree, on) = self.joined_with(query, clauses, &look, values, exprs, inputs)?;
         outer.link(on);
@@ -762,7 +808,12 @@ impl<'a> Context<'a> {
 
     /// The names that a subquery in `FROM` uses from the tables before it, or from the query around these.
     pub fn names_from(&self, query: &ast::Query, clauses: &Clauses, scope: &mut dyn Scope) -> Result<Vec<ast::Expr>> {
-        Ok(self.look(query, clauses, scope)?.outer.iter().map(|used| used.name.clone()).collect())
+        let names: Vec<ast::Expr> = self.look(query, clauses, scope)?.outer.iter().map(|used| seen_from_outside(&used.name)).collect();
+        if self.is_looking() {
+            // If the subquery was known already, nobody has asked for them just now.
+            names.iter().try_for_each(|name| scope.column(name).map(|_| ()))?;
+        }
+        Ok(names)
     }
 
     /// A subquery in `FROM` that uses the tables before it. The scope is theirs, and the level has their rows. If all joins are inner
@@ -775,11 +826,11 @@ impl<'a> Context<'a> {
             let (columns, tree) = inputs.add_table(Origin::Joined, schema);
             return Ok((inputs, columns, tree, None));
         }
-        if can_merge && clauses.is_only_about_rows()? && clauses.from.is_inner() && look.outer.iter().all(|used| !used.elsewhere) {
+        if can_merge && !clauses.has_subqueries() && clauses.is_only_about_rows()? && clauses.from.is_inner() && look.outer.iter().all(|used| !used.elsewhere) {
             let (columns, tree) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
             return Ok((inputs, columns, tree, None));
         }
-        let names = look.outer.iter().map(|used| Ok((used.name.clone(), scope.column(&used.name)?.expect("it's a name")))).collect::<Result<Vec<_>>>()?;
+        let names = look.outer.iter().map(|used| Ok((used.name.clone(), known(&used.name, scope.column(&seen_from_outside(&used.name))?)?))).collect::<Result<Vec<_>>>()?;
         let (values, exprs) = level.values(self, names);
         // The rows before it may have been stored just now.
         let mut inputs = level.next_inputs();

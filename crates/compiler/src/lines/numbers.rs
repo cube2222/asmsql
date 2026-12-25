@@ -226,8 +226,8 @@ pub fn decimals<S: Source>(digits: u8, scale: u8) -> Function {
     let count_nibbles = f.lsl_x(count, 2);
     let number = combine(f, characters, count_nibbles);
 
-    // Without a point, there are 0 after it.
-    let after_point = f.sub_x(count, first);
+    // Without a point, there are 0 after it. If it's right after these characters, the value is unusual, but this must not be negative.
+    let after_point = f.sub_or_zero_x(count, first);
     let scale = f.constant::<X>(scale as u64);
     let (missing, too_many) = (f.sub_or_zero_x(scale, after_point), f.sub_or_zero_x(after_point, scale));
     let powers = f.constant::<P>(POWERS.as_ptr() as u64);

@@ -16,12 +16,11 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 | Agent, for `SendMessage` | Workspace | What it finishes |
 |---|---|---|
-| JSON, `af22dba75e16f3eea` | `json-type` | [Keys of joins that can fail](clarifications.md#code-generation) only do so for rows that we get to anyway. After that, 56 mistakes on purpose, and a final report |
+| JSON, `af22dba75e16f3eea` | `json-type` | 60 mistakes on purpose, and a final report. The benchmarks wait for that, because it uses the CPU |
 
 **What's merged,** in the workspace `json`, where the main session works:
 
-- **Everything that's reported as ready** is on `main` and on GitHub. The last full run was at 14:56, with 462 tests.
-- **`a88dbe6a`** from the JSON agent comes next.
+- **Everything that's finished** is on `main` and on GitHub. The last full run was at 15:25, with 464 tests.
 
 **How to work:**
 

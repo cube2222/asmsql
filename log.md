@@ -2,6 +2,12 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 15:25: keys of joins that fail cost nothing anymore
+
+- **`ON a.text::BIGINT = b.id`** is as fast as with `TRY_CAST`. In the case that was slow before, it takes 4.6 ms of CPU time instead of 76. A value that can't be cast is an error, but only for rows that we get to anyway, as Kuba decided. The others do the same. ([Details](research/20261224-joins-plan.md#all-kinds-of-joins-as-built))
+- **All 464 tests pass, and it's pushed.**
+- **Next:** the last report of the agent for JSON, and then the benchmarks.
+
 ## 14:56: three agents are done, and nearly everything is in
 
 - **Comparing JSON follows DuckDB and PostgreSQL now.** `n->'x' > 5` fails if the value can't be a number, and `n->'x' = 'abc'` says to use `->>`. Joins on a number in JSON, such as `n->'id' = t.id`, are normal joins and don't go through all pairs anymore.

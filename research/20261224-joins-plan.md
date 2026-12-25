@@ -439,7 +439,7 @@ The M4, whose caches are different, and S3. Some limits, such as the 100 numbers
 - **Without an equality,** all rows have the same key. If a key has at least 8 rows on average, they are sorted by one of the ranges, and a binary search finds which ones can match. A kernel checks the other conditions.
 - **Tests:** 51 joins that are difficult for some reason, in all orders, and random ones with up to 9 tables in 17 orders each, all against DuckDB. For `IN` with nulls, every combination.
 - **Conditions about several tables calculate with 64 bits,** so `a.i + 1 >= b.i` can't overflow for 32-bit integers. They're about pairs of rows, and most of these aren't in the result, so an error would depend on how the join runs. That's how it is in DuckDB, which fails for some of them and not for others.
-- **A cast or calculation that fails in the key of a join is an error, but only for rows that we get to anyway.** (Kuba) Checking every row was built first, and then nothing could be skipped anymore: a join with a second one that lets us skip most row groups took 74 ms of CPU time, against 6 with `TRY_CAST`. So whether a query fails can depend on the plan. That's how it is in the others as well, which we tried on 2026-12-25 with 200,000 rows, one of which has a text that isn't a number:
+- **A cast or calculation that fails in the key of a join is an error, but only for rows that we get to anyway.** (Kuba) Checking every row was built first, and then nothing could be skipped anymore: a join with a second one that lets us skip most row groups took 76 ms of CPU time. Now it's 4.6, the same as with `TRY_CAST`. So whether a query fails can depend on the plan, but not on threads, with one exception: with a `LIMIT`, one of them can find a bad row while another one has enough already. That's how it is in the others as well, which we tried on 2026-12-25 with 200,000 rows, one of which has a text that isn't a number:
 
   | | PostgreSQL 18.7 | DuckDB 2.0.1 | DataFusion 56 |
   |---|---|---|---|
@@ -449,6 +449,7 @@ The M4, whose caches are different, and S3. Some limits, such as the 100 numbers
   | A condition on its own table rules it out | Works | Works | Works |
   | `LIMIT 10`, with the bad row further back | Works | Works | Works |
 
+- **Every condition of a left join can cause an error:** `LEFT JOIN b ON a.kind = 1 AND a.s::BIGINT = b.id` also fails for a bad `s` where `kind` isn't 1, because such a condition doesn't remove rows of `a`. `CASE WHEN a.kind = 1 THEN a.s::BIGINT END = b.id` works.
 - **Conditions in `WHERE` about a single table run early, but only fail for rows that have a match everywhere.** The query first assumes that nothing fails. If something does, the join runs once more, with these conditions after all joins, and that decides. So nothing is slower as long as nothing fails.
 - **Null in a range:** if a stored table is sorted by a range, rows with null there stay with their key, with a number above the largest value. Other joins with the same key still have to find them.
 
@@ -499,6 +500,7 @@ From the last report of the agent that built all kinds of joins, on 2026-12-25:
 - **Reading doesn't stop** once all rows are marked.
 - **Not measured:** ranges with text as another key, and stored tables that are larger than the caches.
 - **91 mistakes were put into the code on purpose,** and 82 are noticed. Six of the others can't change a result, and three only matter in cases that are hard to test, such as more than 4 billion rows. None of the gaps hid a real bug.
+- **26 more mistakes on purpose never ran,** in the older code for stored tables: nulls and strings in stored columns, places of rows, the Bloom filter while it's being built, memory, copies of matches, and skipping by the ranges of whole tables. The list is gone, so it has to be made again.
 
 **Limits to check on the M4,** because they were only measured on Graviton5, or are guesses:
 

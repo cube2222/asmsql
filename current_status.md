@@ -4,56 +4,57 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ## Right now: the action plan
 
-**Kuba is away again since about 11:55 on 2026-12-25** (UTC, the clock of the remote machine), for a couple of hours. **First, get to a settled state:** all agents properly finish what is in progress, however long that takes, but start nothing new. Then all tests and the benchmarks run with nothing else going on. (Kuba) This is for whoever continues this session, also after a compaction. Keep the states up to date, and remove what's done once it's in the notes.
+This is for whoever continues this session, also after a compaction. Kuba comes and goes, and the work goes on in the meantime. Keep the states up to date, and remove what's done once it's in the notes. All times are in UTC, on 2026-12-25.
 
-**What to do, in this order** (Kuba, 2026-12-25):
+**The order,** as agreed with Kuba at about 12:30:
 
-| | What | State |
+1. **Get to a settled state.** The four agents properly finish what they have in progress, however long that takes, and start nothing new. The main session merges and tests that.
+2. **All tests, and then the careful benchmarks,** with no agent running: all of ClickBench and TPC-H, joins with the Join Order Benchmark, subqueries, `UNION`, distinct counts, functions, JSON and CSV, zstd. All numbers for these are rough so far, because the machine was never quiet. Before that, look at the whole list of queries in `cli/benches/engines.rs`, whether something new is missing. `cargo bench -p cli -- all` is fine for this, also if it takes long.
+3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions.
+
+**What's in progress:**
+
+| Agent, for `SendMessage` | Workspace | What it finishes |
 |---|---|---|
-| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. [Ranges](research/20261224-joins-plan.md#faster-ranges) are fast as well. So are [sums and other aggregates with a single inequality](research/20261225-subqueries-plan.md#a-single-inequality-as-built). The agent in the workspace `order` works on `GROUP BY` with too little memory, and then breaks the code on purpose |
-| 3 | **All other subqueries:** the column "Subqueries" there | [Merged](research/20261225-subqueries-plan.md#all-other-subqueries-as-built). So are the last few kinds. The agent in the workspace `joins` breaks the code on purpose, and compares it with the other engines |
-| 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
-| 5 | **The [JSON type](#10-json-type)** | [Two of three steps](research/20261225-json-type-plan.md#the-second-step-as-built) are merged. The third one, for speed, is being built in the workspace `json-type` |
-| 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Being built in the workspace `distinct`. The first step stores the rows of each side, and the second one avoids that for `UNION ALL` |
-| 7 | **`WITH RECURSIVE`** | On hold. (Kuba, 2026-12-25) There's no plan for it yet. All other kinds of `WITH` work |
-| 10 | **A [detailed plan](research/20261225-windows-and-rollup-plan.md) for window functions and `ROLLUP`,** which the last 21 of TPC-DS's 99 queries need | Written, with four questions. **Kuba wants to check it before anything is built** |
-| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | All [work](research/20261225-more-functions-plan.md). They're faster than in both others, apart from two ties with DataFusion: `median` with 100 groups, and `TRY_CAST` from text. Casts from text can also get faster. The agent does that after 6 |
+| Joins, `a272ebc4908c3f4ce` | `order` | Breaking the code on purpose in 91 places, then a final report |
+| Subqueries, `a1ee625d0bf8738d8` | `joins` | `LATERAL` with a `LIMIT` drops rows while it collects them, then compare it with DuckDB, and a final report |
+| Functions, `a66a822ad4802c3fa` | `distinct` | `INTERSECT` and `EXCEPT` with a small side, and a fix for a `LIMIT` over a `UNION ALL` that reads too far. Then faster casts from text, `median` with 100 groups, the benchmark queries, and a final report |
+| JSON, `af22dba75e16f3eea` | `json-type` | [What Kuba decided](clarifications.md#json-and-csv) about comparisons and errors in join conditions. Then the speed of paths, the benchmark queries, and a final report |
 
-**How to work without Kuba:**
+**What's merged but not on `main` yet,** in the workspace `json`, where the main session works:
 
-- **Don't wait for an agreement.** For 5 to 9, Kuba asked for the features, so write a detailed plan into the notes as usual, say in it that Kuba hasn't seen the details, and build it. Where there's a choice, check DuckDB and DataFusion, and pick what's reasonable.
-- **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first, and push it with `main`. Kuba looks at it from time to time. (Kuba)
-- **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
-- **At most four agents at a time,** if they don't change the same files. 4 needs a quiet machine.
-- **Every build and larger test goes through `local/heavy.sh`,** with its full path, also those of the main session: `/home/ubuntu/sql-asm-compiler/local/heavy.sh cargo test -j 2 ...`. Only three of them run at the same time, plus one of the main session with `MAIN=1`. Without that, the machine ran out of memory with five agents, and nothing moved from 05:33 to 06:25.
-- **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, and `af22dba75e16f3eea` for the JSON type. The two for joins from before are finished.
-- **What Kuba decided** on 2026-12-25, before leaving:
-  - **`main` can be pushed** now and then, after merges that pass all tests. It's a private repository that nobody relies on yet, so there's no need to worry too much about it. (Kuba, about 11:55)
-  - **zstd:** first with the usual C library, so that such files can be read. Then an agent tries a decompressor of our own, which only goes in if whole queries get faster, as for Snappy.
-  - **`INTERSECT` and `EXCEPT`** come together with `UNION`. `WITH RECURSIVE` only at the very end.
-  - **Nested JSON objects are always `JSON`,** and their fields don't get types of their own. So there are `->`, `->>`, `a.b`, casts, and the most common functions.
-- **What still needs Kuba,** also during this time: deleting workspace folders, anything on the laptop or in AWS, and `features.md`, which stays as it is for now.
-- **Kuba looked at four differences from PostgreSQL and keeps ours:** `5 / 2` is 2.5, `1 / 0` is infinity, nulls come last also with `DESC`, and `n->>'x'::INTEGER` casts the field.
+- **`fc427c37`** has `UNION`, `INTERSECT` and `EXCEPT`, groups that are merged early if memory gets scarce, and a fix for `5 IN (SELECT ...)` without a table. All tests are running on it since 12:06. `slow_storage::a_limit_stops_reading` can fail there now and then, until the fix from the functions agent is in.
+- **`f2ccadbf`,** right after it: names in `ORDER BY x + 0` mean the column, `LATERAL` for fewer rows, and tests for gaps that breaking the code has shown. It compiles, and needs a full test run.
+
+**How to work:**
+
+- **Merging:** make a merge commit of the newest state and the agent's commit (`jj new <newest> <commit> -m "Merge ..."`), resolve, compile, `jj new`, and then run all tests: `RUST_TEST_THREADS=3 MAIN=1 /home/ubuntu/sql-asm-compiler/local/heavy.sh scripts/test.sh`, with `CARGO_INCREMENTAL=0`, in the background. Look for what one side assumes and the other one changes, and try some queries by hand against DuckDB. Then write the notes and the [log](log.md), and move `main`.
+- **Several finished pieces can go into one test run,** because it takes 20 minutes. Tell the agents the new base.
+- **`main` can be pushed** now and then, after merges that pass all tests. It's a private repository that nobody relies on yet, so there's no need to worry too much. (Kuba)
+- **The main folder** should show the newest notes, because Kuba reads them there, and they're loaded from there after a compaction. So after each commit with notes, run `jj -R /home/ubuntu/sql-asm-compiler new <commit>`. No work happens in that folder.
+- **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first. (Kuba)
+- **Where a choice is open,** check PostgreSQL first, which is the [gold standard](clarifications.md#benchmarks-and-correctness), and DuckDB and DataFusion. `scripts/semantics/compare.py` does that. Then pick what's reasonable, and add it to the list below.
+- **Every build and larger test goes through `local/heavy.sh`,** with its full path. Three of them run at the same time, plus one of the main session with `MAIN=1`. Without that, the machine ran out of memory in the morning. At most four agents at a time.
+- **The disk fills up quickly.** Look at `df -h` before a full run, and clean the own `target/debug` if there's less than about 15 GB.
 - **If an agent goes quiet** for more than an hour, ask it how it's going.
+- **What needs Kuba:** deleting workspace folders, anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.
+- **On hold:** `WITH RECURSIVE`. There's no plan for it yet. (Kuba)
 
 ### For Kuba afterwards
 
-- **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have more choices that nobody agreed to yet. They're marked with "(Claude)".
-- **Decided on 2026-12-25:** (Kuba) `n->>'x'::INTEGER` casts the field. A cast or calculation that fails in a join condition is an error, and so is comparing JSON with a number if the value can't be one. Comparing it with text reads the text as JSON, as in DuckDB. The JSON agent is building all of that.
+- **Choices that nobody agreed to yet** are marked with "(Claude)" in the plans for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md).
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
-- **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files.
-- **PostgreSQL compared with ours:** a [list of what quietly differs](research/20261223-sql-semantics.md#where-postgresql-quietly-returns-something-else), with nine small things.
-- **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
-- **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
+- **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. PostgreSQL has an error there as well. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files. PostgreSQL rounds them away from 0.
+- **PostgreSQL compared with ours:** a [list of what quietly differs](research/20261223-sql-semantics.md#where-postgresql-quietly-returns-something-else), with nine small things. Kuba has decided on `5 / 2`, `1 / 0`, nulls with `DESC`, and `->>` before `::`, which all stay.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
-- **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32. That's because an error would depend on the order of the join.
-- **`GROUP BY` over a join with very many pairs can run out of memory,** even if there are few groups in the end. For example, a sum with an inequality over 1M rows, for 20,000 outer rows with 20 keys, needs more than our limit of 8 GB, while DuckDB takes 6.8 s. The agent for joins fixes this case first, and then the general one.
+- **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
+- **Easy wins that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test. And a `UNION ALL` that's joined with a small table stores its rows first, which takes 205 ms of CPU time against 130 in DuckDB.
+- **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
 
 ### Good to know
 
-- **GitHub** has everything up to aggregates with an inequality, and the second step of the JSON type. Pushing is fine now and then.
-- **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
+- **GitHub** has everything up to aggregates with an inequality, and the second step of the JSON type.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 

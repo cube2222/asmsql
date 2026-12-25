@@ -1,8 +1,8 @@
 # Window functions and `ROLLUP`: detailed plan
 
-Kuba asked for this plan on 2026-12-25, and wants to check it before anything is built.
+Kuba asked for this plan on 2026-12-25.
 
-**Status:** waiting for Kuba. Nothing here is agreed or built yet. The [questions](#questions-for-kuba) are at the end. The design is from Claude, unless it says something else.
+**Status:** Kuba answered all [questions](#choices) on 2026-12-25. It's built once everything else is finished, tested and benchmarked. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -175,7 +175,7 @@ Two agents, because the parts hardly overlap:
 | **1** | The front end, whole partitions as a grouping with a join, `QUALIFY`, and named windows | `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping()`, simply as several groupings with `UNION ALL` |
 | **2** | Ranks, `lag` and the like, and aggregates up to the current row, over sorted rows | Each level from the one before |
 | **3** | Sliding frames | Distinct counts and medians |
-| **4** | Only the best rows of each partition | |
+| **4** | Only the best rows of each partition, and `EXCLUDE` | |
 
 All of TPC-DS should run after the second step of windows, and the first one of `ROLLUP`.
 
@@ -195,11 +195,13 @@ All of TPC-DS should run after the second step of windows, and the first one of 
 
 ## Not included
 
-`EXCLUDE` in frames, frames whose size depends on the row, and `median` or `DISTINCT` in sliding frames. They'd get a clear error. None of them is in TPC-DS.
+Frames whose size depends on the row, and `median` or `DISTINCT` in sliding frames. They'd get a clear error. None of them is in TPC-DS. Of the others, only DuckDB has the first one, and PostgreSQL has none of them.
 
-## Questions for Kuba
+## Choices
 
-1. **Is this the right scope?** It has all ranking functions, `lag` and the like, aggregates over whole partitions, up to the current row, and over sliding frames with `ROWS`, `RANGE` and `GROUPS`. Also `QUALIFY`, named windows, `IGNORE NULLS`, and `FILTER (WHERE ...)`, which we don't have for normal aggregates either.
-2. **Should `row_number()` always give the same numbers** if several rows have the same key? SQL doesn't promise it, and with several threads, the numbers can change from run to run. So `QUALIFY row_number() ... = 1` could return another row each time. We could go by the place in the file, as we do for rows without an `ORDER BY`. That makes the rows a bit larger, and so sorting a bit slower. **Claude would do that,** if it costs less than about 10%.
+Kuba agreed to all of these on 2026-12-25:
 
-**Answered on 2026-12-25:** a running sum that doesn't fit into 64 bits is an error, even if a later row would fit again. And two agents build this, one for each part. (Kuba)
+1. **The scope:** all ranking functions, `lag` and the like, and aggregates over whole partitions, up to the current row, and over sliding frames with `ROWS`, `RANGE` and `GROUPS`. Also `QUALIFY`, named windows, `IGNORE NULLS`, `DISTINCT` over whole partitions, and `FILTER (WHERE ...)`, which we don't have for normal aggregates either. `EXCLUDE` comes last. With that, we have everything from the [table above](#what-they-mean) that PostgreSQL has.
+2. **`row_number()` goes by the place in the file** if several rows have the same key, so that a query always returns the same. None of the others does that. It makes the sorted rows a bit larger, so it's only done if that costs less than about 10%.
+3. **A running sum that doesn't fit into 64 bits** is an error, even if a later row would fit again.
+4. **Two agents** build this, one for each part.

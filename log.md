@@ -2,6 +2,19 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 14:56: three agents are done, and nearly everything is in
+
+- **Comparing JSON follows DuckDB and PostgreSQL now.** `n->'x' > 5` fails if the value can't be a number, and `n->'x' = 'abc'` says to use `->>`. Joins on a number in JSON, such as `n->'id' = t.id`, are normal joins and don't go through all pairs anymore.
+- **Paths into JSON are up to twice as fast** if a query needs several fields of the same object. In JSON files, reading stops as soon as it has them.
+- **`INTERSECT` and `EXCEPT` with a small side** take 33 ms of CPU time instead of 300, against 75 in DataFusion.
+- **`median` with 100 groups** takes 45 ms instead of 121, and `TRY_CAST` from text 27 instead of 42. Both were ties with DataFusion before.
+- **`LATERAL` with a `LIMIT` for each outer row** doesn't run out of memory anymore, and is faster than DuckDB on all seven queries that were measured.
+- **About 180 mistakes were put into the code on purpose,** for joins, subqueries and functions. Tests cover nearly all of the ones that matter now.
+- **Two bugs in DuckDB, and one in both DuckDB and DataFusion,** are new in our [list](research/other_engine_bugs.md).
+- **All 462 tests pass, and it's pushed.**
+
+**What's left:** the agent for JSON changes when keys of joins fail, as Kuba decided. After that, the benchmarks run on a quiet machine.
+
 ## 12:59: `LATERAL` with fewer rows, and tests for the gaps
 
 - **`LATERAL` and subqueries in `ON` only run for rows that pass the outer `WHERE`,** also if a condition uses a query further out. A random query with three levels went from 4.2 to 0.8 s.

@@ -20,8 +20,8 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **What's merged,** in the workspace `json`, where the main session works:
 
-- **`main` and GitHub** are at 4d7e1116, where 445 tests passed.
-- **`575eb8f7`** has everything else: `LATERAL` with a `LIMIT` that doesn't run out of memory, the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians, and new queries for the benchmark. All tests are running on it since 14:42. If they pass, it goes to `main`.
+- **Everything that's reported as ready** is on `main` and on GitHub. The last full run was at 14:56, with 462 tests.
+- **`a88dbe6a`** from the JSON agent comes next.
 
 **How to work:**
 
@@ -52,7 +52,6 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 ### Good to know
 
-- **GitHub** has everything up to `UNION`, and `LATERAL` with fewer rows.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/faults`, which puts mistakes into the code of subqueries and joins, one at a time with a single build. `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 

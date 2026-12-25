@@ -12,7 +12,7 @@
 //! of their own, whose result is a table for the query around it.
 
 use super::{
-    Clauses, Columns, Output, conjuncts, has_subquery,
+    Body, Columns, Output, conjuncts, has_subquery,
     expression::{Scope, is_aggregate, predicate},
     level::Level,
     outside::{self, is_name, names},
@@ -69,7 +69,7 @@ enum SourceKind<'a> {
     Table(&'a str),
     Subquery {
         query: &'a ast::Query,
-        clauses: Clauses<'a>,
+        body: Body<'a>,
         /// Whether it's one from `WITH`.
         is_named: bool,
     },
@@ -525,7 +525,7 @@ impl<'a> Source<'a> {
             TableFactor::Derived { subquery, .. } => {
                 let of = match &*subquery.body {
                     SetExpr::Values(values) if subquery.to_string() == values.to_string() => SourceKind::Rows(Rows::new(values)?),
-                    _ => SourceKind::Subquery { query: subquery, clauses: Clauses::new(subquery, named)?, is_named: false },
+                    _ => SourceKind::Subquery { query: subquery, body: Body::new(subquery, named)?, is_named: false },
                 };
                 (of, TableName::None)
             }
@@ -537,8 +537,8 @@ impl<'a> Source<'a> {
                         let ast::Cte { alias, query, .. } = named[number];
                         columns.extend(column_names(alias)?.into_iter().skip(columns.len()));
                         // It can use the ones before it, but not itself.
-                        let clauses = Clauses::new(query, &named[..number])?;
-                        (SourceKind::Subquery { query, clauses, is_named: true }, TableName::Alias(alias.name.value.clone()))
+                        let body = Body::new(query, &named[..number])?;
+                        (SourceKind::Subquery { query, body, is_named: true }, TableName::Alias(alias.name.value.clone()))
                     }
                     None => (SourceKind::Table(&own.value), TableName::Table(own.value.clone())),
                 }
@@ -566,14 +566,14 @@ impl<'a> Source<'a> {
                 inputs.add_table(origin, schema.clone())
             }
             // One that depends on the query around it can only be merged if nothing keeps rows without a match.
-            SourceKind::Subquery { query, clauses, .. }
-                if !(is_inner && clauses.is_only_about_rows()? && clauses.from.is_inner() && !clauses.has_subqueries()) && context.depends(query, clauses, around)? =>
+            SourceKind::Subquery { query, body, .. }
+                if !(is_inner && body.about_rows()?.is_some_and(|clauses| clauses.from.is_inner() && !clauses.has_subqueries())) && context.depends(query, body, around)? =>
             {
-                context.dependent_table(query, clauses, inputs, around)?
+                context.dependent_table(query, body, inputs, around)?
             }
-            SourceKind::Subquery { clauses, .. } if clauses.is_only_about_rows()? => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
-            SourceKind::Subquery { query, clauses, is_named } => nested(&mut || {
-                let (origin, schema) = context.table_of(query, clauses, *is_named, outer)?;
+            SourceKind::Subquery { body, .. } if let Some(clauses) = body.about_rows()? => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
+            SourceKind::Subquery { query, body, is_named } => nested(&mut || {
+                let (origin, schema) = context.table_of(query, body, *is_named, outer)?;
                 Ok(inputs.add_table(origin, schema))
             })?,
             SourceKind::Rows(rows) => rows.resolve(inputs, around)?,
@@ -593,10 +593,10 @@ impl<'a> Source<'a> {
     /// A subquery can use the tables before it, which are these. Then it's joined with them right here. Otherwise, nothing happens.
     /// `filters` are conditions that rows have to pass, in addition to those of the whole query.
     fn lateral(&self, left: &Tables, filters: &[&ast::Expr], inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Option<Lateral>> {
-        let SourceKind::Subquery { query, clauses, is_named: false } = &self.of else { return Ok(None) };
+        let SourceKind::Subquery { query, body, is_named: false } = &self.of else { return Ok(None) };
         let context = around.context;
         around.outer.inspect(|outer| outer.nest(true));
-        let names = context.names_from(query, clauses, &mut left.scope(around));
+        let names = context.names_from(query, body, &mut left.scope(around));
         around.outer.inspect(|outer| outer.nest(false));
         let names = names?;
         if !names.iter().any(|name| left.scope(around).has(name)) {
@@ -608,7 +608,7 @@ impl<'a> Source<'a> {
             return unsupported("a subquery within brackets in `FROM` that uses the tables before it, and also the query around it");
         }
         let level = if is_part { Level::of_part(inputs, left.tree.clone()) } else { Level::new(std::mem::take(inputs), left.tree.clone()) };
-        let (more, columns, tree, on) = context.lateral(query, clauses, is_inner, &level, left.early_filter(filters, around)?, &mut left.scope(around))?;
+        let (more, columns, tree, on) = context.lateral(query, body, is_inner, &level, left.early_filter(filters, around)?, &mut left.scope(around))?;
         let (own, left_tree) = level.into_parts();
         *inputs = own;
         inputs.append(more);

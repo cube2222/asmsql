@@ -88,7 +88,7 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 
 - **It's worse if the first value is a huge outlier:** up to 2e-5, with 1e15 among values around 0.
 - **Squares that are too large for a float** give `NaN` or infinity, and not an error. (Claude)
-- **Slower than DuckDB with very many groups:** with 1M groups, it takes 899 ms of CPU time against 676. That's still open.
+- **Speed:** with 1M groups, it takes 192 ms of CPU time, against 702 in DuckDB and 784 in DataFusion. An earlier measurement said 899, but was too short.
 
 **`median` needs all values of a group.** There are two ways:
 
@@ -101,7 +101,7 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **Next to other aggregates,** the medians are joined with them by their keys, as several distinct counts are.
 - **The median of something about groups,** such as `median(c)` over `SELECT count(*) AS c ... GROUP BY k`, runs as two queries, and the first result is stored.
 - **A first look at the speed,** on 8M rows: 1.9 to 14 times less CPU time than DuckDB for `median`, and 2.5 to 20 times less for `stddev`.
-- **A tie with DataFusion:** `median` with 100 groups, 131 against 129 ms.
+- **A tie with DataFusion:** `median` with 100 groups, 125 against 127 ms, where DuckDB takes 318. `TRY_CAST` from text to numbers as well, with 38 against 39, and 87 in DuckDB.
 - **The median of a whole table** doesn't sort all rows. Two numbers from a sample of 16,384 rows are almost certainly on both sides of the middle. One pass counts the rows below them and copies the few in between, and only these are sorted. For 10M floats, that takes 24 ms of CPU time, against 67 in DataFusion and 289 in DuckDB. It isn't used with `DISTINCT`, or for values that don't fit in 64 bits, such as text.
 
 ## Testing

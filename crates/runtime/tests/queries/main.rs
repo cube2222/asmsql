@@ -19,6 +19,7 @@ mod random_zstd;
 mod real_files;
 mod s3;
 mod s3_server;
+mod sets;
 mod slow_storage;
 mod subqueries;
 mod text;

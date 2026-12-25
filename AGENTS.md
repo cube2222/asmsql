@@ -22,6 +22,8 @@ There's also some relevant papers in ./research/papers, though don't overfocus o
 
 Also, note the current state of our project as well as additional learnings I bring you in @current_status.md
 
+The main agent always keeps the current action plan at the top of current_status.md, and updates it right away whenever something changes: when we decide something, when work starts, finishes or gets stuck, and when the order changes. It says what's running right now and who does it, what comes next and in which order, and what's waiting for me. It should be enough to continue from there after a compaction, or in a new session. Other agents don't edit that file.
+
 As part of the project, make sure to write idiomatic and reasonably well-structured code. Use tests, esp. end-to-end or integration tests (they give me the most trust).
 
 ## Agent-Written Notes

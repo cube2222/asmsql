@@ -1,8 +1,35 @@
 # Query optimizer
 
-What we know so far about the optimizer that the engine will eventually need. There's no general one yet, and building one isn't planned for now. What exists since 2026-12-24 is for [joins](20261224-joins-plan.md): moving conditions to their tables, and a rule for the order.
+What we know so far about the optimizer. There's no separate one yet: [what exists](#what-exists) is spread over several parts of the compiler. The order of joins has its own [plan](20261224-joins-plan.md).
 
 **How to read this:** *Plan* is what we agreed on, and *Loose ideas* are things we might try, with no commitment. *Facts* have a source. Decisions are in [clarifications.md](../clarifications.md).
+
+## What exists
+
+**Checked on 2026-12-25,** in the code and with queries.
+
+| What | Where in `crates/compiler/src` |
+|---|---|
+| Merging simple subqueries into the query around them | `front_end/tables.rs`, `program.rs` |
+| Moving filters into subqueries that can't be merged | `program.rs` |
+| Removing columns that nobody needs, from the end of a statement backwards | `program.rs` |
+| Filtering a subquery by the keys of a table outside | `narrow.rs` |
+| Outer joins that can be inner ones, and semi joins written in other ways | `joins/tree.rs` |
+| Moving conditions to single tables, and what follows from them for others | `joins/split.rs`, `joins/implied.rs` |
+| The order of joins, while the query runs | `joins/rule.rs` |
+| Skipping parts of files, and bounds of values | `build/filter.rs` |
+
+**Which filters are moved down.** Each query was compared with the same one filtered by hand, on TPC-H at scale 1, in ms on a busy Graviton5:
+
+| | As written | By hand | DuckDB, as written |
+|---|---|---|---|
+| A filter on a key in `HAVING` | 53 | 3 | 4 |
+| On a `WITH` with groups that's used twice | 65 | 4 | 3 |
+| Around a subquery with groups | 1.6 | 1.5 | 8 |
+| On one key of a join, for the other table | 3.2 | 2.7 | 7 |
+
+- **The first two are missing.** An agent has them on its list.
+- **These work as well:** through `UNION ALL`, `UNION`, `DISTINCT`, a `WITH` that's used once, below a `LEFT JOIN`, and what all parts of an `OR` have in common.
 
 ## Unused fields are never read
 
@@ -12,7 +39,7 @@ What we know so far about the optimizer that the engine will eventually need. Th
 
 **For joins,** the columns that the rest of the query needs are collected first, and each table only reads its own part of them, together with its keys and conditions. (`needed` in `crates/compiler/src/joins/mod.rs`)
 
-This won't be enough for subqueries that can't be merged into the query around them, or `SELECT *` in the middle of a plan. The columns that a scan needs then depend on operators far away from it.
+**For subqueries** that can't be merged, `remove_unused` in `crates/compiler/src/program.rs` goes backwards from the result of the statement, and only keeps the columns that a later query needs. So `SELECT *` in the middle of a statement doesn't read everything. (since 2026-12-25)
 
 ### How OctoSQL does it
 

@@ -250,7 +250,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | Operators, mostly loose ideas | [operators architecture](research/20261223-operators-architecture.md) |
 | Code emission, IR, register allocation, what the compiler papers say | [compiling queries](research/20261223-compiling-queries.md) |
 | Scheduling, async IO, decompression | [execution and IO](research/20261223-execution-and-io.md) |
-| Optimizer, of which only the part for joins exists | [query optimizer](research/20261223-query-optimizer.md) |
+| Optimizer: what exists, spread over the compiler, and what's open | [query optimizer](research/20261223-query-optimizer.md) |
 | How DuckDB and DataFusion behave, and what we do | [SQL semantics](research/20261223-sql-semantics.md) |
 | Parquet, JSON and CSV facts | [file formats](research/20261223-file-formats.md) |
 | The engine | `crates/`, with its [files](#project-layout) and [architecture](#architecture) below |

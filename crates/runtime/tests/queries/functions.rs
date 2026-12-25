@@ -489,6 +489,10 @@ fn unusual_medians() {
         ("SELECT median(a.n * b.n) FROM t AS a, t AS b WHERE a.n < 4 AND b.n < 4 AND a.n = b.n", "4.0"),
         ("SELECT stddev(n) || ' ' || median(n) || ' ' || median(DISTINCT n) || ' ' || avg(n) FROM t WHERE n < 4", "1.0 2.0 2.0 2.0"),
         ("SELECT median(CAST(s AS INT)) FROM t WHERE s = 'x'", "NULL"),
+        // Subqueries that depend on the row around them group by its values.
+        ("SELECT (SELECT median(b.n) FROM t AS b WHERE b.n <= a.n) FROM t AS a WHERE a.n < 5 ORDER BY a.n", "1.0;1.5;2.0;2.5"),
+        ("SELECT (SELECT stddev(b.n) FROM t AS b WHERE b.n = a.n) FROM t AS a WHERE a.n > 3 ORDER BY a.n", "NULL;0.0;0.0"),
+        ("SELECT a.n FROM t AS a WHERE a.n < 5 AND a.n > (SELECT median(b.n) + 1 FROM t AS b WHERE b.n < 5) ORDER BY a.n", "4"),
     ] {
         assert_eq!(list(sql).unwrap(), expected.replace("e18", "e+18").replace("e308", "e+308"), "{sql}");
     }

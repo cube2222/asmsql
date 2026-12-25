@@ -181,6 +181,17 @@ fn inspecting() {
         assert_eq!(state.larger, keys.windows(2).filter(|w| w[1] > w[0]).count() as u64, "seed {seed}");
         assert_eq!(state.previous, *keys.last().unwrap());
 
+        let one = |random: &mut Random| if first.is_empty() || random.below(4) == 0 { random.next() >> random.below(64) } else { first[random.below(first.len())] };
+        let (a, b) = (one(random), one(random));
+        let (least, largest) = (a.min(b), a.max(b));
+        let mut kept = vec![0; first.len() + 1];
+        let mut state = SortState { least, largest, smaller: 5, output: kept.as_mut_ptr(), ..STATE };
+        run(Sorter::KeepBetween, &first, 1, &mut state, &[range(&kept)], random);
+        let expected: Vec<u64> = first.iter().copied().filter(|word| (least..=largest).contains(word)).collect();
+        assert_eq!(unsafe { state.output.offset_from(kept.as_ptr()) } as usize, expected.len(), "seed {seed}");
+        assert_eq!(kept[..expected.len()], expected, "seed {seed}");
+        assert_eq!(state.smaller, 5 + first.iter().filter(|word| **word < least).count() as u64, "seed {seed}");
+
         let mut pairs = vec![0; 2 * first.len()];
         let mut state = SortState { output: pairs.as_mut_ptr(), ..STATE };
         run(Sorter::Refer { words }, &rows, words, &mut state, &[range(&pairs)], random);

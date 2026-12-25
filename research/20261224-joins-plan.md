@@ -164,7 +164,7 @@ A row usually has to be looked up in several tables, and one without a match is 
 
 - **It's the [order of filters](20261223-operators-architecture.md#strings) that we have already.** Threads measure how long each lookup takes and how many rows it removes. The one that removes the most rows for its time comes first, together with the other filters on the table. That also accounts for lookups in large tables being slower, because they miss the cache.
 - **It goes for every table that's read,** and not only for the last one.
-- **It starts with a guess from the sample,** where the share of matches in each finished table is known already.
+- **It starts with a guess from the sample,** where the share of matches in each finished table is known already. (Not [built](#whats-left) yet)
 
 Three things are different from normal filters:
 
@@ -286,7 +286,7 @@ SQL → conditions are split → the rule makes stages → pipelines for the nex
 ```
 
 - **The rule is a plain function.** It gets what the query needs of its tables, and what's known about those that are finished, and returns a list of stages. A stage says which table is read, which stored ones it looks up, and by which keys it will be found later. The engine runs any valid list, and the tests pass in random ones.
-- **The rule for now** goes by the sizes of whole tables, without samples or filters.
+- **The rule** went by the sizes of whole tables at first. Now it uses [samples](#the-order-as-built).
 - **A lookup is one of the filters of a batch,** so it's a part of the adaptive order already.
 - **A match is only the number of a row,** and stored tables keep such numbers for the tables below them. So nothing is copied before the last table, and then only the columns that something asks for.
 - **The code for the last table** is generated once all others are finished, with the exact smallest and largest values of the stored columns, and the most matches per key.
@@ -316,9 +316,53 @@ Source: `cargo bench -p cli -- "joins,"`
 - **`NATURAL JOIN`,** and joins in brackets.
 - **Text from `CASE` or `coalesce` as a key,** such as `a.s = coalesce(b.s, 'x')`. Each value of a `CASE` is compared on its own, so it isn't an equality anymore. The error then says that there's no condition with an equality, which is confusing.
 - **Conditions on one table that can fail** are only checked at the end, so they don't make a stored table smaller.
-- **Stages run one after the other,** and one thread builds each hash table.
+- **Stages run one after the other.** Reading small tables at the same time would save about 0.1 to 0.5 ms for each of them. (Estimated)
 
 **Where a query could have more than 2^32 rows after joining,** and has groups, it's built for that many, and fails if there really are more. Multiplying the most matches of all tables often gives a far too high number, so it doesn't fail right away.
+
+## The order, as built
+
+**Built** on 2026-12-25, with samples, filters between tables, and row groups that are skipped. It does what's [planned](#which-table-comes-last), with a few additions.
+
+### How good it is
+
+**Against DuckDB, on the Join Order Benchmark:** 16.9 instead of 22.8 seconds for all 113 queries. We're faster on 97 of them, and take 0.73 of the time for the median query. The slowest ones compared with DuckDB are 16a (1.56 times as long), 8d and 17f. All results are the same. We store 31M rows there, and DuckDB 91M.
+
+**Against the best order that we found,** by trying every table as the last one, and 12 random orders per query:
+
+| | Queries | Ours / best, all together | Median | 9 of 10 below | Over 1.5x |
+|---|---|---|---|---|---|
+| TPC-H | 9 | 1,037 / 965 ms | 1.06 | 1.14 | 0 |
+| Synthetic | 24 | 2,904 / 2,433 ms | 1.04 | 1.88 | 5 |
+| Join Order Benchmark | 113 | 22,621 / 20,604 ms | 1.10 | 1.42 | 8 |
+
+**So the [goal](#goals) of at most 1.5x isn't met for 13 of 146 queries:**
+
+- **4 synthetic ones,** where storing 3M rows took less time than looking them up. By rows, our orders are nearly the best ones there. This was with the slow lookups of the base, so it has to be measured again.
+- **5 short ones,** with at most 22 ms of work, where most of the difference is the time for samples. The worst is 5b, with 9.0 instead of 3.0 ms.
+- **4 with hardly any rows left,** where a sample can't tell the last tables apart.
+
+These are CPU times of all threads, measured by the agent that built it on a busy Graviton5 with 4 cores, because the elapsed times jumped around. Source: `cargo bench -p cli --bench orders -- tpch`, and the same with `job`
+
+### How it works
+
+- **A sample has 64 places with 256 rows each,** from 3 to 16 row groups. The real filters run on it, and about 4,096 keys of the rows that pass are looked up in finished tables. The same query always gets the same estimates.
+- **It's only taken if it can pay off:** if the smallest table that could be next has more rows than could be stored in that time. That's 50,000 rows for each table to sample. For remote files it's 2.5M, which is a guess.
+- **A sample takes** about 1 ms of CPU time for numbers in DuckDB's files, 5 for PyArrow's `lineitem` with its large pages, and 1.3 to 3 for text, JSON and CSV. In both benchmarks, that's about 4% of the work.
+- **Finished tables filter others** if that removes at least 15% of the rows, also if something else looks them up in the end.
+- **Row groups are skipped** by the smallest and largest key of a finished table. If it has at most 10,000 rows, all of its keys are compared with the row groups. That took one query from 15 to 6 ms.
+- **Conditions about several tables,** such as `a.x < b.y`, are checked right after the lookups, if each row has only one match there. Otherwise they still wait until all matches are copied.
+- **Queries without joins** take as long as before, within 1%.
+
+### What didn't help
+
+- **Counting how long a table takes to read,** by its size or for slow filters such as `LIKE`. The latter made one query 3 times slower. What helps a bit is to read a table later if the result needs its strings: 2% in total, and up to 40% with few rows.
+
+### What's left
+
+- **The order of lookups doesn't start with a guess** from the sample yet, but only adapts while the query runs.
+- **Nothing was measured on S3,** where a query first has to wait for the samples.
+- **Reading several tables at the same time,** and fetching the next ones early.
 
 ## Simple subqueries
 

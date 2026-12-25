@@ -10,16 +10,16 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 | | What | State |
 |---|---|---|
-| 1 | **Merge the running agents:** `joins` ([tables and lookups](research/20261224-joins-plan.md#who-builds-what)) and `order` (the choice of the join order) | Both are testing and measuring |
+| 1 | **Merge the running agents:** `joins` ([tables and lookups](research/20261224-joins-plan.md#who-builds-what)) and `order` (the choice of the join order) | `order` is [done](research/20261224-joins-plan.md#the-order-as-built) and being merged. `joins` is testing and measuring |
 | 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Starts after 1, with an agent of its own |
 | 3 | **All other subqueries:** the column "Subqueries" there | Starts at the same time as 2, with another agent |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
-| 5 | **The [JSON type](#10-json-type)** | Needs a detailed plan |
+| 5 | **The [JSON type](#10-json-type)** | Has a [detailed plan](research/20261225-json-type-plan.md). Needs the casts from 9 |
 | 6 | **`UNION`** | Needs a detailed plan |
 | 7 | **`WITH`,** as far as it's still missing. Simple ones work, and those with groups or used several times come with 3 | |
-| 8 | **[zstd](#6-zstd)** in Parquet files | Needs a detailed plan |
-| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. All of them were still missing on 2026-12-25 | Needs a detailed plan |
-| 10 | **Queries without a table,** such as `SELECT 42` | Small. Subqueries without a table, such as in `LATERAL`, need the same |
+| 8 | **[zstd](#6-zstd)** in Parquet files | Running in the workspace `json`, with this [plan](research/20261225-zstd-plan.md). The agent says when the step with the library is done, so that it can be merged early |
+| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
+| 10 | **Queries without a table,** such as `SELECT 42` | Goes to the agent for 3, because subqueries need the same, such as in `LATERAL` |
 
 **How to work without Kuba:**
 
@@ -289,7 +289,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
-  src/joins/                  queries over several tables: splitting their conditions, and the rule that decides which table is read when
+  src/joins/                  queries over several tables: splitting their conditions, finding what else follows from them (`implied.rs`), and the rule that decides which table is read when
   src/build/mod.rs            plan → pipelines
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
   src/build/steps.rs            the steps of a loop, from expressions
@@ -297,7 +297,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups, also for groups of groups. `facts.rs` is what's known about the rows that are grouped
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
-  src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys
+  src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
   src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, and `regex/` for regular expressions, from the pattern to the code
@@ -334,25 +334,27 @@ crates/runtime/             everything around generated code: files, threads, me
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
-  src/joins/                  runs joins: storing rows (`store.rs`), the hash table (`table.rs`), looking up (`lookup.rs`), and copying matches (`copies.rs`)
+  src/joins/                  runs joins: storing rows (`store.rs`), the hash table (`table.rs`), looking up (`lookup.rs`), copying matches (`copies.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
   src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings
   src/text.rs                 copies of strings that outlive the pages they are from
   src/limit.rs                the memory limit of a query
+  src/sample.rs               which rows of a table to look at, if a few of them should tell what it's like
   src/result.rs               the rows of a result, and their values with types
   src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
   tests/queries/text.rs       random conditions on strings, and filters in any order
   tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
-  tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark
+  tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool
   benches/engines.rs          the benchmark against DuckDB and DataFusion
   benches/s3.rs               the same for files on S3, and against downloading them first
+  benches/orders.rs           how good the chosen order of joins is, compared with others
 
 scripts/linux_setup.sh      prepares a fresh Ubuntu machine for tests and benchmarks
 scripts/s3_data.sh          fills a bucket with the files for the S3 benchmark

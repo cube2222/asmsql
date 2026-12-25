@@ -10,7 +10,10 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 - **Casts from text work,** also as `TRY_CAST`. The error names the value that couldn't be converted.
 - **One bug found while merging:** a kernel for decimals could read 32 bytes before its own table, for text with exactly 16 digits before the point. Results were right, but it could have crashed. It's fixed.
 
-It isn't pushed yet, because one test still fails. The mistake is in the test, which sometimes can't make up another order for a join of nine tables, and its fix is nearly done.
+**It isn't pushed yet, for two reasons:**
+
+- **A wrong result in the new joins,** which the subquery agent's random tests found. If a table is marked by two joins with the same key, and one of them also has a range, rows with null there can lose their match in the other one. For example, with two `EXISTS` in the same `SELECT`. The fix is being tested.
+- **One test fails,** but that's a mistake in the test, which sometimes can't make up another order for a join of nine tables.
 
 ## 06:26: an hour lost
 

@@ -22,7 +22,7 @@ const RUNS: usize = 3;
 /// Larger results aren't compared, apart from their number of rows.
 const MOST_ROWS: usize = 100_000;
 
-const QUERY_MEMORY: usize = 4 << 30;
+const QUERY_MEMORY: usize = 3 << 30;
 
 fn main() {
     use_large_regions();

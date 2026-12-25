@@ -78,7 +78,7 @@ class DuckDB:
         os.set_blocking(self.process.stdout.fileno(), False)
         tables = (repo / "local/data" / folders[self.name]).glob("*.parquet")
         views = "".join(f"CREATE VIEW {file.stem} AS SELECT * FROM '{file.resolve()}';\n" for file in tables)
-        self.ask(f"SET memory_limit = '6GB';\n{views}.mode csv\n.headers off\n.nullvalue NULL\n", 20)
+        self.ask(f"SET memory_limit = '4GB';\n{views}.mode csv\n.headers off\n.nullvalue NULL\n", 20)
 
     def ask(self, text, seconds):
         """What it prints, or `None` if that takes too long."""

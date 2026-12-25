@@ -17,11 +17,11 @@ use super::{
     level::Level,
     outside::{self, is_name, names},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
-    types, unsupported,
+    types, unsupported, walk::walk_mut,
     values::Rows,
 };
 use crate::{Column, Comparison, Constants, Error, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type};
-use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, VisitMut, VisitorMut};
+use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, VisitorMut};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, Range},
@@ -1043,7 +1043,7 @@ impl<'a> TableScope<'a> {
             }
         }
         let mut expr = expr.clone();
-        _ = VisitMut::visit(&mut expr, &mut Places(self));
+        _ = walk_mut(&mut expr, &mut Places(self));
         expr
     }
 

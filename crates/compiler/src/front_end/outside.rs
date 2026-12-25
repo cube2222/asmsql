@@ -8,10 +8,10 @@
 //! the whole statement is resolved again. There's one mark for each query that it's further out. For the subquery, it's then a name like
 //! the one of a column.
 
-use super::{expression::{is_aggregate, is_grouping}, subqueries::Context, unsupported};
+use super::{expression::{is_aggregate, is_grouping}, subqueries::Context, unsupported, walk::{walk, walk_mut}};
 use crate::{Error, Result};
 use sqlparser::{
-    ast::{self, Ident, ObjectNamePart, SetExpr, Visit, VisitMut, Visitor, VisitorMut},
+    ast::{self, Ident, ObjectNamePart, SetExpr, Visitor, VisitorMut},
     tokenizer::Location,
 };
 use std::ops::ControlFlow;
@@ -60,7 +60,7 @@ pub fn seen_from_outside(expr: &ast::Expr) -> ast::Expr {
         }
     }
     let mut expr = expr.clone();
-    _ = VisitMut::visit(&mut expr, &mut OneLess);
+    _ = walk_mut(&mut expr, &mut OneLess);
     expr
 }
 
@@ -88,7 +88,7 @@ pub fn mark(query: &mut ast::Query, at: Location) {
             ControlFlow::Continue(())
         }
     }
-    _ = VisitMut::visit(query, &mut Marker(at));
+    _ = walk_mut(query, &mut Marker(at));
 }
 
 /// For texts that people see.
@@ -170,7 +170,7 @@ pub fn names(expr: &ast::Expr) -> Vec<ast::Expr> {
         }
     }
     let mut names = Names::default();
-    _ = expr.visit(&mut names);
+    _ = walk(expr, &mut names);
     names.found
 }
 

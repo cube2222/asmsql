@@ -15,24 +15,28 @@ use super::{
     expression::{Scope, aggregate_value, aggregates, expression, is_aggregate},
     level::Level,
     unsupported,
+    walk::{walk, walk_mut},
 };
 use crate::{Aggregate, Error, Expr, Result};
-use sqlparser::ast::{self, NamedWindowExpr, SetExpr, Visit, VisitMut, Visitor, VisitorMut, WindowFrameBound, WindowSpec, WindowType};
+use sqlparser::ast::{self, NamedWindowExpr, SetExpr, Visit, Visitor, VisitorMut, WindowFrameBound, WindowSpec, WindowType};
 use std::ops::ControlFlow;
 
 // ---- Names from `WINDOW` ----
 
 /// Puts what the names from `WINDOW` stand for in their place, also in all subqueries.
 pub fn without_names(query: &mut ast::Query) -> Result<()> {
-    struct EachQuery;
+    struct EachQuery(Result<()>);
     impl VisitorMut for EachQuery {
-        type Break = Error;
+        type Break = ();
 
-        fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<Error> {
-            replace_names(query).map_or_else(ControlFlow::Break, ControlFlow::Continue)
+        fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
+            self.0 = replace_names(query);
+            if self.0.is_err() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         }
     }
-    VisitMut::visit(query, &mut EachQuery).break_value().map_or(Ok(()), Err)
+    let mut each = EachQuery(Ok(()));
+    _ = walk_mut(query, &mut each);
+    each.0
 }
 
 /// The same for a single query without its subqueries.
@@ -47,8 +51,10 @@ fn replace_names(query: &mut ast::Query) -> Result<()> {
         }
         names.known.push((name, window));
     }
-    let results = [VisitMut::visit(&mut select.projection, &mut names), VisitMut::visit(&mut select.qualify, &mut names), VisitMut::visit(&mut query.order_by, &mut names)];
-    results.into_iter().find_map(ControlFlow::break_value).map_or(Ok(()), Err)
+    _ = walk_mut(&mut select.projection, &mut names);
+    _ = walk_mut(&mut select.qualify, &mut names);
+    _ = walk_mut(&mut query.order_by, &mut names);
+    names.error.map_or(Ok(()), Err)
 }
 
 #[derive(Default)]
@@ -56,6 +62,8 @@ struct Names {
     known: Vec<(ast::Ident, WindowSpec)>,
     /// How many subqueries it's in.
     subqueries: usize,
+    /// The first one.
+    error: Option<Error>,
 }
 
 impl Names {
@@ -77,19 +85,19 @@ impl Names {
 }
 
 impl VisitorMut for Names {
-    type Break = Error;
+    type Break = ();
 
-    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<Error> {
+    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
         self.subqueries += 1;
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<Error> {
+    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
         self.subqueries -= 1;
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<Error> {
+    fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
         if let ast::Expr::Function(ast::Function { over: Some(over), .. }) = expr
             && self.subqueries == 0
         {
@@ -99,7 +107,10 @@ impl VisitorMut for Names {
             };
             match window {
                 Ok(window) => *over = WindowType::WindowSpec(window),
-                Err(error) => return ControlFlow::Break(error),
+                Err(error) => {
+                    self.error.get_or_insert(error);
+                    return ControlFlow::Break(());
+                }
             }
         }
         ControlFlow::Continue(())
@@ -157,7 +168,7 @@ impl Visitor for FindWindows {
 
 pub fn has_window(part: &impl Visit) -> bool {
     let mut windows = FindWindows::default();
-    _ = part.visit(&mut windows);
+    _ = walk(part, &mut windows);
     !windows.found.is_empty()
 }
 
@@ -206,9 +217,9 @@ impl Clauses<'_> {
 
     fn windows(&self) -> Vec<ast::Expr> {
         let mut windows = FindWindows::default();
-        _ = self.select.projection.visit(&mut windows);
-        _ = self.select.qualify.visit(&mut windows);
-        _ = self.order_by.map(|keys| keys.visit(&mut windows));
+        _ = walk(&self.select.projection, &mut windows);
+        _ = walk(&self.select.qualify, &mut windows);
+        _ = self.order_by.map(|keys| walk(keys, &mut windows));
         windows.found
     }
 

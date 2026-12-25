@@ -1,9 +1,9 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported, windows};
+use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Query, Result, Schema, SubqueryId};
 use sqlparser::{
-    ast::{self, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visit, VisitMut, Visitor, VisitorMut},
+    ast::{self, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
@@ -20,7 +20,7 @@ impl Statement {
     pub fn new(sql: &str) -> Result<Statement> {
         let mut statements = statements(sql)?;
         let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
-        _ = VisitMut::visit(&mut query, &mut OnlySelects::default());
+        _ = walk_mut(&mut query, &mut OnlySelects::default());
         windows::without_names(&mut query)?;
         let tables = TableNames::of(&query);
         Ok(Statement { query, tables })
@@ -295,7 +295,7 @@ impl TableNames {
     /// Each of them once.
     fn of(query: &ast::Query) -> Vec<String> {
         let mut names = TableNames::default();
-        _ = Visit::visit(query, &mut names);
+        _ = walk(query, &mut names);
         let (mut found, mut next) = (vec![], vec![id(query)]);
         while let Some(subquery) = next.pop() {
             // A subquery can be used several times.

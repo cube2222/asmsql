@@ -1,13 +1,31 @@
 #!/bin/bash
 # Runs all tests, with the slow ones at the same time as the others, and prints what failed.
+#
+# To run only some of them, always use `--workspace` as well, such as `cargo test --workspace --test queries -- joins::`. With `-p`, cargo
+# may choose other features for some packages, and then it compiles nearly everything again.
 cd "$(dirname "$0")/.."
-cargo test --workspace --no-run --quiet || exit 1
-logs=target/test-logs
-rm -rf $logs; mkdir -p $logs
-run() { name=$1; shift; cargo test "$@" --no-fail-fast > $logs/$name.txt 2>&1 || touch $logs/failed; }
-run small -p backend -p compiler -p cli & run lib -p runtime --lib & run queries -p runtime --test queries & wait
-grep -h "^test result: " $logs/*.txt | grep -v " 0 passed"
-[ ! -e $logs/failed ] && exit
-grep -h -A12 "^---- " $logs/*.txt | cut -c1-900
+logs=$PWD/target/test-logs
+rm -rf "$logs"; mkdir -p "$logs"
+# Each line is the folder of a crate, the name of a test program, and its path.
+programs=$(cargo test --workspace --no-run --quiet --message-format=json-render-diagnostics | python3 -c '
+import json, os, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("executable") and message["profile"]["test"]:
+        print(os.path.dirname(message["manifest_path"]), message["target"]["name"], message["executable"])
+')
+[ -n "$programs" ] || exit 1
+run() {
+  while read -r folder name program; do
+    (cd "$folder" && "$program") >> "$logs/$1.txt" 2>&1 || touch "$logs/failed"
+  done
+}
+grep " queries " <<< "$programs" | run queries &
+grep "/runtime runtime " <<< "$programs" | run lib &
+grep -v " queries \|/runtime runtime " <<< "$programs" | run small &
+wait
+grep -h "^test result: " "$logs"/*.txt | grep -v " 0 passed"
+[ ! -e "$logs/failed" ] && exit
+grep -h -A12 "^---- " "$logs"/*.txt | cut -c1-900
 echo "The whole output is in $logs."
 exit 1

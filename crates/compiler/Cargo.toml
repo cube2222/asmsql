@@ -6,7 +6,8 @@ edition.workspace = true
 [dependencies]
 backend = { path = "../backend" }
 # Only its lists of characters, such as those of `\w`. It has no dependencies.
-regex-syntax = { version = "0.8.12", default-features = false, features = ["std", "unicode-bool", "unicode-gencat", "unicode-perl", "unicode-script"] }
+# With its default features, because another package turns these on anyway. Otherwise, everything is compiled a second time for `-p`.
+regex-syntax = "0.8.12"
 sqlparser = { version = "0.64.0", features = ["visitor"] }
 stacker = "0.1"
 thiserror = "2.0.21"

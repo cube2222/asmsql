@@ -12,4 +12,8 @@ debug = 1
 
 # Tests decompress a lot of data. Debug assertions stay on.
 [profile.dev]
+# Without the rest of the debug info, and with fewer parts for each crate, builds take about half of the CPU time. Many of them run at the
+# same time here, so that matters more than how parallel a single one is.
+debug = "line-tables-only"
+codegen-units = 4
 opt-level = 2

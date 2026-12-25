@@ -12,6 +12,7 @@ mod subqueries;
 mod tables;
 mod types;
 mod values;
+mod walk;
 mod windows;
 
 use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
@@ -25,6 +26,7 @@ use sets::Body;
 use std::{cell::RefCell, collections::BTreeSet};
 use subqueries::{Around, Carried, Context, EarlyFilter, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
+use walk::walk;
 use windows::has_window;
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
@@ -129,10 +131,10 @@ impl<'a> Clauses<'a> {
     /// The aggregates in `SELECT`, `HAVING`, `QUALIFY` and `ORDER BY`, each of them once.
     fn aggregates(&self) -> Vec<ast::Expr> {
         let mut aggregates = outside::FindAggregates::default();
-        _ = self.select.projection.visit(&mut aggregates);
-        _ = self.select.having.visit(&mut aggregates);
-        _ = self.select.qualify.visit(&mut aggregates);
-        _ = self.order_by.map(|keys| keys.visit(&mut aggregates));
+        _ = walk(&self.select.projection, &mut aggregates);
+        _ = walk(&self.select.having, &mut aggregates);
+        _ = walk(&self.select.qualify, &mut aggregates);
+        _ = self.order_by.map(|keys| walk(keys, &mut aggregates));
         aggregates.found
     }
 
@@ -398,7 +400,7 @@ fn has_subquery(part: &impl Visit) -> bool {
             ControlFlow::Break(())
         }
     }
-    part.visit(&mut FindSubquery).is_break()
+    walk(part, &mut FindSubquery).is_break()
 }
 
 /// Only keeps different rows of the result, which are the groups if all of its columns are keys.

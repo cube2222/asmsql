@@ -18,11 +18,11 @@ use super::{
     level::Level,
     outside::{is_name, known, name_outside, names, seen_from_outside},
     tables::Inputs,
-    outputs_of, types, unsupported,
+    outputs_of, types, unsupported, walk::walk,
 };
 use crate::{Comparison, Error, Expr, ExprKind, First, JoinKind, JoinTree, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
-    ast::{self, InTarget, SetExpr, Visit, Visitor},
+    ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
 };
 use std::{
@@ -111,7 +111,7 @@ pub fn within(expr: &ast::Expr) -> Vec<ast::Expr> {
         }
     }
     let mut within = Within::default();
-    _ = expr.visit(&mut within);
+    _ = walk(expr, &mut within);
     within.found
 }
 

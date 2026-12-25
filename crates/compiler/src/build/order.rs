@@ -17,6 +17,8 @@ pub struct Packing {
     /// [parsed](TextFunction::Parse) are among them, because they also have two numbers.
     strings: Vec<(Expr, usize)>,
     pub words: usize,
+    /// How many bits all keys take up to this one, and how many of them are text.
+    ends: Vec<(usize, usize)>,
     /// See [`Order::keeps_best`](crate::Order::keeps_best).
     pub keeps_best: bool,
 }
@@ -39,7 +41,10 @@ impl Packing {
     pub fn new(ending: &Ending, rows: usize, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = 0;
         let mut keys: Vec<Key> = vec![];
-        for &SortKey { ref expr, descending, nulls_first } in ending.sort {
+        let mut ends = vec![];
+        for (number, &SortKey { ref expr, descending, nulls_first }) in ending.sort.iter().enumerate() {
+            let last = |keys: &[Key], bits: usize| (bits, keys.iter().filter(|key| key.expr.ty.is_text()).count());
+            ends.extend((number > 0).then(|| last(&keys, bits)));
             let expr = expr.simplified(bounds).ordered();
             // A key that comes again makes no difference, and neither does a constant string.
             if keys.iter().any(|earlier| earlier.expr == expr) || expr.ty.is_text() && matches!(expr.kind, ExprKind::Text(_) | ExprKind::Null) {
@@ -50,6 +55,7 @@ impl Packing {
             let can_fail = expr.can_fail(bounds);
             keys.push(Key { expr, descending, number, pieces, can_fail });
         }
+        ends.push((bits, keys.iter().filter(|key| key.expr.ty.is_text()).count()));
         // Neither does one that's the same for all rows. But errors count for all rows if there's an order, and only
         // the statistics know that there is none.
         if keys.iter().any(|key| can_fail || key.can_fail) {
@@ -59,8 +65,11 @@ impl Packing {
         // Threads only look for the best rows once they have twice as many as needed.
         let keeps_best = ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
         let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
-        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, keeps_best };
+        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best };
         for number in ending.outputs.iter().flat_map(|output| numbers(output.simplified(bounds))) {
+            if packing.is_key(&number) {
+                continue;
+            }
             for input in number.inputs() {
                 packing.add(input, bounds, &mut bits);
             }
@@ -71,6 +80,11 @@ impl Packing {
             packing.words += 2;
         }
         (key_bits > 0).then_some(packing)
+    }
+
+    /// Whether it's exactly what the rows are sorted by, so that it doesn't have to be calculated again. Text isn't a single number.
+    pub fn is_key(&self, number: &Expr) -> bool {
+        !number.ty.is_text() && self.keys.iter().any(|key| key.expr == *number)
     }
 
     /// Makes room for something that the result needs, unless it's there already.
@@ -105,6 +119,11 @@ impl Packing {
     /// See [`Order::strings`](crate::Order::strings).
     pub fn strings(&self) -> Vec<usize> {
         self.strings.iter().filter(|(string, _)| !is_parsed(string)).map(|(_, at)| *at).collect()
+    }
+
+    /// How many of the first bits and texts of a row belong to these first keys.
+    pub fn end(&self, keys: usize) -> (usize, usize) {
+        keys.checked_sub(1).map_or((0, 0), |last| self.ends[last])
     }
 
     /// See [`Order::errors`](crate::Order::errors).

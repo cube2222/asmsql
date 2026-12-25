@@ -135,6 +135,7 @@ fn queries(random: &mut Random) -> Vec<String> {
         "SELECT id, (SELECT s.m FROM t s WHERE s.id > t.id AND s.m IS NOT NULL ORDER BY s.id LIMIT 1) FROM t WHERE id < 200".into(),
         "SELECT t.id, s.id, s.n FROM t, LATERAL (SELECT * FROM t s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 2) s WHERE t.id < 200".into(),
         "SELECT a.id, b.id FROM t a JOIN t b ON a.m < b.m WHERE a.id < 60 AND b.id < 60".into(),
+        "SELECT median(m), median(DISTINCT n), min(n) FROM t".into(),
         "SELECT a.id, b.id, a.m, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 1 AND a.m >= b.m".into(),
     ];
     for _ in 0..8 {
@@ -171,6 +172,7 @@ fn queries(random: &mut Random) -> Vec<String> {
             format!("SELECT t.id, c, (k->'a') FROM t JOIN (SELECT {a} AS k, count(*) AS c FROM t GROUP BY 1) s ON {a} = k"),
             format!("SELECT a.id, {}, {}, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 2 AND {} = 'x'", a.replace("n->", "a.n->"), b.replace("n->", "b.n->"), x.replace("n->", "b.n->")),
             format!("SELECT id, (SELECT count(*) FROM t s WHERE {} = {}) FROM t", x.replace("n->", "s.n->"), y.replace("n->", "t.n->")),
+            format!("SELECT {a} AS k, median({x}), min({b}), median({b}) FROM t GROUP BY k"),
             format!("SELECT id, (SELECT min({}) FROM t s WHERE s.m = t.m) FROM t", a.replace("n->", "s.n->")),
             format!("SELECT id, (SELECT {} FROM t s WHERE s.id <= t.id AND s.n IS NOT NULL ORDER BY s.id DESC LIMIT 1 OFFSET 1) FROM t WHERE id < 200", b.replace("n->", "s.n->")),
             format!("SELECT a.id, b.id FROM t a FULL JOIN t b ON a.id = b.id AND {} < {} WHERE a.id < 100 OR b.id < 100", x.replace("n->", "a.n->"), y.replace("n->", "b.n->")),
@@ -326,7 +328,7 @@ fn casts_and_comparisons(random: &mut Random) -> Vec<(String, String)> {
             // These can't fail, because the condition comes first.
             format!("SELECT id, ({a})::DOUBLE FROM t WHERE json_type({a}) IN ('UBIGINT', 'BIGINT', 'DOUBLE')"),
             format!("SELECT id, CASE WHEN json_type({a}) = 'DOUBLE' THEN ({a})::DOUBLE + 1 ELSE json_array_length({a}) END FROM t"),
-            format!("SELECT 'kind ' || json_type({a}) AS k, count(*), sum(json_array_length({b})) FROM t GROUP BY k"),
+            format!("SELECT 'kind ' || json_type({a}) AS k, count(*), sum(json_array_length({b})), median(json_array_length({a})) FROM t GROUP BY k"),
             // Without the other word, the kind `NULL` would look like null in DuckDB's output.
             format!("SELECT id, 'kind ' || json_type(n, '$.a'), json_array_length(n, '$.list'), json_exists(n, '$.b'), json_exists({a}, '$[0]'), json_valid({b}), json_valid({a}::VARCHAR || '1') FROM t"),
         ] {

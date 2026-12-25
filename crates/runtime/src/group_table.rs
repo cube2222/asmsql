@@ -94,20 +94,31 @@ impl Buffers {
     /// The groups and the state have to be what the kernel needs. This only adds where the rows go.
     pub unsafe fn read<'b>(&'b mut self, reader: &'b Reader, kernel: &GroupKernel, groups: *const u8, count: usize, state: GroupState) -> Result<GroupBatch<'b>> {
         debug_assert!(count <= BATCH);
-        let (Buffers { numbers, columns, results }, Reader { places, width, functions, .. }) = (self, reader);
+        let Buffers { numbers, columns, results } = self;
         numbers.clear();
-        numbers.reserve(count * width);
+        numbers.reserve(count * reader.width);
         let mut state = GroupState { output: numbers.as_mut_ptr(), ..state };
         unsafe {
             kernel.run(groups, count, &mut state)?;
             numbers.set_len(state.output.offset_from(numbers.as_ptr()) as usize);
         }
-        columns.resize_with(places.last().map_or(0, |(number, _)| number + 1), Column::default);
-        results.resize_with(functions.columns.len(), Results::default);
-        results.iter_mut().for_each(Results::start_batch);
-        places.iter().filter(|_| !numbers.is_empty()).for_each(|(number, place)| columns[*number].fill(numbers, *width, place));
-        Ok(GroupBatch { functions, columns, results, rows: numbers.len() / width })
+        Ok(split(reader, numbers, columns, results))
     }
+
+    /// The same for rows that are there already.
+    pub fn of_rows<'b>(&'b mut self, reader: &'b Reader, rows: &[i64]) -> GroupBatch<'b> {
+        split(reader, rows, &mut self.columns, &mut self.results)
+    }
+}
+
+/// Makes columns of some rows.
+fn split<'b>(reader: &'b Reader, numbers: &[i64], columns: &'b mut Vec<Column>, results: &'b mut Vec<Results>) -> GroupBatch<'b> {
+    let Reader { places, width, functions, .. } = reader;
+    columns.resize_with(places.last().map_or(0, |(number, _)| number + 1), Column::default);
+    results.resize_with(functions.columns.len(), Results::default);
+    results.iter_mut().for_each(Results::start_batch);
+    places.iter().filter(|_| !numbers.is_empty()).for_each(|(number, place)| columns[*number].fill(numbers, *width, place));
+    GroupBatch { functions, columns, results, rows: numbers.len() / width }
 }
 
 impl Columns for GroupBatch<'_> {

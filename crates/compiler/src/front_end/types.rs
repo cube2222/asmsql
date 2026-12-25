@@ -355,6 +355,51 @@ pub fn or(left: Expr, right: Expr) -> Expr {
     left.or(right)
 }
 
+// ---- Medians ----
+
+/// Whether there can be a median between two values of this type.
+pub fn has_middle(ty: Type) -> bool {
+    is_number(ty) || ty.is_float() || is_day(ty)
+}
+
+/// The median, given the two values in the middle, of which the first one isn't larger. They are the same if there's only one. Of types
+/// without anything in between, there's only the smaller one.
+///
+/// As in DuckDB, the result is a float for whole numbers, and a timestamp for dates. It's also a float for decimals.
+pub fn median(lower: Expr, upper: Option<Expr>) -> Expr {
+    let Some(upper) = upper else { return lower };
+    let ty = lower.ty;
+    let both = || [lower.clone(), upper.clone()];
+    let whole = |value: Expr| value.cast(Type::Int64);
+    let number = |number: i64| Expr::constant(number, Type::Int64);
+    let add = |[left, right]: [Expr; 2]| Expr::arithmetic(Arithmetic::Add, left, right, Type::Int64);
+    match ty {
+        // Their sum always fits, so the result is only rounded once.
+        Type::Int32 | Type::Decimal { .. } => {
+            let sum = add(both().map(whole));
+            let sum = if ty == Type::Int32 { sum } else { sum.cast(Type::Decimal { digits: 19, scale: scale(ty) }) };
+            Expr::float_arithmetic(Arithmetic::Divide, sum.convert(Type::Float64), Expr::constant(2f64.to_bits() as i64, Type::Float64))
+        }
+        Type::Date | Type::Timestamp | Type::TimestampNs => {
+            // Always rounded down. The sum of two timestamps may not fit, but that of their halves does.
+            let to = if ty == Type::TimestampNs { ty } else { Type::Timestamp };
+            let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day }).map(whole);
+            let halves = add(moments.clone().map(|moment| Expr::arithmetic(Arithmetic::Floor, moment, number(2), Type::Int64)));
+            let rests = add(moments.map(|moment| Expr::arithmetic(Arithmetic::Modulo, moment, number(2), Type::Int64)));
+            add([halves, Expr::arithmetic(Arithmetic::Floor, rests, number(2), Type::Int64)]).cast(to)
+        }
+        _ => {
+            // Without calculating anything if there's only one, so that it stays exactly the same.
+            let to = if ty == Type::Float32 { ty } else { Type::Float64 };
+            let half = Expr::constant(if to == Type::Float32 { 0.5f32.to_bits() as i64 } else { 0.5f64.to_bits() as i64 }, to);
+            let floats = both().map(|value| if ty == Type::Int64 { value.convert(to) } else { value });
+            let [left, right] = floats.clone().map(|value| Expr::float_arithmetic(Arithmetic::Multiply, value, half.clone()));
+            let [lower, _] = floats;
+            Expr::case(Expr::compare(Comparison::Eq, both()[0].clone().ordered(), both()[1].clone().ordered()), lower, Expr::float_arithmetic(Arithmetic::Add, left, right))
+        }
+    }
+}
+
 // ---- Dates and timestamps ----
 
 /// A day in the unit of a type. `None` if it's not about days.

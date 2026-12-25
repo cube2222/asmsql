@@ -103,6 +103,11 @@ impl Level {
         Expr::column(columns.start, Type::Boolean)
     }
 
+    /// Whether nothing has been joined with a table.
+    pub fn is_only_table(&self) -> bool {
+        self.tree.borrow().tables().len() == 1
+    }
+
     /// A column that says whether there's a row of a table that was joined.
     pub fn presence(&self, tree: &JoinTree) -> Expr {
         self.inputs.borrow_mut().presence(tree)

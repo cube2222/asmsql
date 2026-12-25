@@ -298,6 +298,8 @@ pub struct Totals {
 pub struct Grouped {
     /// From batches of the table to each grouping of the first stage.
     pub scan: Vec<Ways<OverTable>>,
+    /// For medians: more rows of the second stage, which are also from the table.
+    pub middles: Vec<Middle>,
     /// Each stage gets its rows from the one before. Its groupings all get the same rows, and those of a single stage can work
     /// at the same time. The last one only has one.
     pub stages: Vec<Vec<Grouping>>,
@@ -308,6 +310,21 @@ pub struct Grouped {
     /// If it's set, these are rows of this table instead.
     pub table: Option<Box<GroupTable<OverTable>>>,
     pub output: Output,
+}
+
+/// The rows in the middle of each group. All rows of the table are sorted by the keys of the groups, and then by a value. Only one or two rows
+/// of each group are left after that, and these go to the grouping of the second stage.
+#[derive(Debug)]
+pub struct Middle {
+    /// Makes the rows, and sorts them. Without an order, all of them have the same value, and it doesn't matter which ones are left.
+    pub select: Select,
+    /// How many of the first bits of a row belong to the group, and how many of the first keys that are text.
+    pub group_bits: usize,
+    pub group_texts: usize,
+    /// Whether each value only counts once.
+    pub is_distinct: bool,
+    /// The rows that are left, and adds them to the grouping.
+    pub table: GroupTable<Ways<OverTable>>,
 }
 
 /// Complete groups as a table, whose columns are the keys and aggregates. Some functions of text need that, because they are calculated
@@ -1070,7 +1087,8 @@ impl fmt::Display for Pipelines {
                     let own = [("partition groups", &grouping.partition_groups), ("merge", &grouping.merge)];
                     own.into_iter().chain(grouping.next.iter().flat_map(Next::named))
                 });
-                (g.scan.iter().flat_map(Ways::named).collect(), groupings.chain([("rows", &g.rows)]).collect(), &g.output)
+                let middles = g.middles.iter().map(|middle| ("rows to sort", &middle.select.rows));
+                (g.scan.iter().flat_map(Ways::named).chain(middles).collect(), groupings.chain([("rows", &g.rows)]).collect(), &g.output)
             }
         };
         self.scan.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;

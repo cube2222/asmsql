@@ -485,7 +485,7 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
 
 /// The table, usually with a filter.
 fn scan(table: &mut Expressions, schema: &Schema) -> Plan {
-    let input = Plan::Scan { schema: schema.clone() };
+    let input = Plan::Scan { origin: Origin::Table(0), schema: schema.clone() };
     if table.random.chance(20) {
         return input;
     }

@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, subqueries::{self, Around}, tables::TableScope, types, unsupported};
+use super::{Columns, Output, dates, level::Level, subqueries::{self, Around}, tables::TableScope, types, unsupported};
 use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
@@ -27,11 +27,13 @@ pub struct GroupScope<'a> {
     pub table: TableScope<'a>,
     pub keys: Vec<Expr>,
     pub aggregates: Vec<Aggregate>,
+    /// The groups, once all of their aggregates are known.
+    pub level: Option<&'a Level>,
 }
 
 impl<'a> Scope<'a> for GroupScope<'a> {
     fn around(&self) -> Around<'a> {
-        self.table.around()
+        Around { level: self.level, ..self.table.around() }
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
@@ -187,7 +189,9 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             of_text(expr, TextFunction::Substring(Substring::new(start, len)), text, scope)
         }
         ast::Expr::Function(function) => self::function(expr, function, scope),
-        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } => subqueries::value(expr, scope),
+        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::In { target: InTarget::Subquery(_), .. } | ast::Expr::AnyOp { .. } | ast::Expr::AllOp { .. } => {
+            subqueries::value(expr, scope)
+        }
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
         ast::Expr::IsTrue(value) => Ok(certain(predicate(value, scope)?)),

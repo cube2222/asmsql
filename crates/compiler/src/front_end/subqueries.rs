@@ -1,12 +1,526 @@
-//! Subqueries that become a query of their own, and the names that they can use from the queries around them.
+//! Subqueries in expressions, and the names that they can use from the queries around them.
+//!
+//! One that doesn't use any becomes a constant. All others are joined with the rows of the query around them, see [`Level`]. There
+//! are three ways to do that, and the first one that's possible is taken:
+//!
+//! 1. **Its tables become a part of the join,** if it only chooses, calculates and filters rows: `EXISTS (SELECT * FROM b WHERE b.k = a.k)`
+//!    is a join with `b` that only says whether there's a match.
+//! 2. **It's grouped by its own keys,** if all that connects it are equalities: `(SELECT max(y) FROM b WHERE b.k = a.k)` is a join with
+//!    `SELECT k, max(y) FROM b GROUP BY k`.
+//! 3. **It runs for all different values that the outer rows have.** This always works. The outer rows are stored first, the values are
+//!    one more table of the subquery, and everything in there is grouped by them.
+//!
+//! In the last two, whatever comes after the aggregates is calculated in the query around it.
 
-use super::{Clauses, expression::Scope, unsupported};
-use crate::{Expr, ExprKind, First, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use super::{
+    AliasScope, Clauses, Columns, Output,
+    expression::{Scope, expression, not, predicate},
+    level::Level,
+    outputs_of, types, unsupported,
+};
+use crate::{Comparison, Error, Expr, ExprKind, First, JoinKind, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
-    ast::{self, SetExpr},
+    ast::{self, InTarget, SetExpr, Visit, Visitor},
     tokenizer::Location,
 };
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap},
+    ops::ControlFlow,
+    rc::Rc,
+};
+
+/// What's asked about a subquery.
+enum Asked {
+    /// The value of its only row.
+    Value,
+    /// Whether there's a row.
+    Exists,
+    /// Whether this holds for some row, for these values and its columns.
+    Any(Vec<Expr>, Comparison),
+}
+
+/// The value of an expression that has a subquery next to an operator, or is one.
+pub fn value(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    match expr {
+        ast::Expr::Subquery(query) => of(query, Asked::Value, scope),
+        ast::Expr::Exists { subquery, negated } => {
+            let exists = of(subquery, Asked::Exists, scope)?;
+            Ok(if *negated { not(exists) } else { exists })
+        }
+        ast::Expr::In { expr: value, target: InTarget::Subquery(query), negated, global: false } => {
+            let is_in = any(value, Comparison::Eq, query, scope)?;
+            Ok(if *negated { not(is_in) } else { is_in })
+        }
+        ast::Expr::AnyOp { left, compare_op, right, .. } if let (Some(op), Some(query)) = (comparison(compare_op), subquery(right)) => any(left, op, query, scope),
+        // It holds for all rows if the opposite doesn't for any of them.
+        ast::Expr::AllOp { left, compare_op, right } if let (Some(op), Some(query)) = (comparison(compare_op), subquery(right)) => {
+            Ok(not(any(left, op.negated(), query, scope)?))
+        }
+        _ => unsupported(expr),
+    }
+}
+
+fn subquery(expr: &ast::Expr) -> Option<&ast::Query> {
+    match expr {
+        ast::Expr::Subquery(query) => Some(query),
+        ast::Expr::Nested(inner) => subquery(inner),
+        _ => None,
+    }
+}
+
+fn comparison(op: &ast::BinaryOperator) -> Option<Comparison> {
+    match op {
+        ast::BinaryOperator::Eq => Some(Comparison::Eq),
+        ast::BinaryOperator::NotEq => Some(Comparison::Ne),
+        ast::BinaryOperator::Lt => Some(Comparison::Lt),
+        ast::BinaryOperator::LtEq => Some(Comparison::Le),
+        ast::BinaryOperator::Gt => Some(Comparison::Gt),
+        ast::BinaryOperator::GtEq => Some(Comparison::Ge),
+        _ => None,
+    }
+}
+
+/// The left side can also be several values in brackets.
+fn any(left: &ast::Expr, op: Comparison, query: &ast::Query, scope: &mut dyn Scope) -> Result<Expr> {
+    let values = match left {
+        ast::Expr::Tuple(values) if op == Comparison::Eq => values.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?,
+        value => vec![expression(value, scope)?],
+    };
+    of(query, Asked::Any(values, op), scope)
+}
+
+/// What a subquery stands for.
+fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
+    let Around { context, level, outer, .. } = scope.around();
+    if let Some(value) = level.and_then(|level| level.known(id(query))) {
+        return Ok(value);
+    }
+    if let Some(value) = context.known.values.get(&id(query)) {
+        return Ok(value.clone());
+    }
+    // Whatever it uses is used by a subquery of this query, and not by the query itself.
+    outer.inspect(|outer| outer.nest(true));
+    let look = context.look(query, scope);
+    outer.inspect(|outer| outer.nest(false));
+    let look = look?;
+    let ty = match &asked {
+        Asked::Exists | Asked::Any(..) => Type::Boolean,
+        Asked::Value => look.types.first().copied().unwrap_or(Type::Boolean),
+    };
+    let columns = match &asked {
+        Asked::Exists => look.types.len(),
+        Asked::Value => 1,
+        Asked::Any(values, _) => values.len(),
+    };
+    if look.types.len() != columns {
+        let what = if columns == 1 { "a value".into() } else { format!("{columns} values") };
+        return unsupported(format!("a subquery with {} columns as {what}", look.types.len()));
+    }
+    if look.outer.is_empty() {
+        match asked {
+            Asked::Value => return context.constant(query, Wanted::Value, ty, scope),
+            Asked::Exists => return context.constant(query, Wanted::Exists, ty, scope),
+            Asked::Any(..) => {}
+        }
+    }
+    if context.is_looking() {
+        // Names that weren't looked up just now, because the subquery was known already.
+        outer.inspect(|outer| outer.nest(true));
+        let names = look.outer.iter().try_for_each(|used| scope.column(&used.name).map(|_| ()));
+        outer.inspect(|outer| outer.nest(false));
+        return names.map(|()| Expr::unknown(ty));
+    }
+    let Some(level) = level.filter(|level| !level.is_closed()) else {
+        return unsupported("a subquery here that depends on the query around it, or one in `IN`");
+    };
+    let clauses = Clauses::new(query, scope.around().named)?;
+    let value = Joining { context, level, look: &look, clauses: &clauses, id: id(query) }.join(asked, scope)?;
+    level.remember(id(query), value.clone());
+    Ok(value)
+}
+
+/// A subquery that's about to be joined with the rows of the query around it.
+struct Joining<'s, 'a> {
+    context: &'s Context<'s>,
+    level: &'s Level,
+    look: &'s Look,
+    clauses: &'s Clauses<'a>,
+    id: SubqueryId,
+}
+
+/// What a subquery that has a query of its own returns, apart from its own columns, so that its rows can be matched with the outer
+/// ones.
+#[derive(Default)]
+pub struct Carried<'a> {
+    /// The positions of conditions in its `WHERE` that connect it with the query around it. They are left out.
+    pub left_out: BTreeSet<usize>,
+    /// The side of each of them that is about its own tables. The rows are grouped by these.
+    pub own: Vec<&'a ast::Expr>,
+    /// The different values that the outer rows have.
+    pub outer: Option<Values>,
+    /// Whether the columns are the aggregates of the only group, and not what's calculated from them.
+    pub only_aggregates: bool,
+}
+
+/// All different values that some rows have for the names that a subquery uses.
+pub struct Values {
+    /// The query that returns them.
+    pub query: usize,
+    pub types: Vec<Type>,
+    /// Which column each of the names is.
+    pub names: Vec<(ast::Expr, usize)>,
+}
+
+impl Joining<'_, '_> {
+    fn join(&self, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
+        if self.can_merge(&asked) {
+            return self.merged(asked, scope);
+        }
+        let is_single = self.clauses.is_grouped()? && super::keys(self.clauses.select)?.is_empty() && !self.look.outer.is_empty();
+        let (carried, on) = match self.own_keys(is_single).filter(|_| !self.context.known.failed.contains(&self.id)) {
+            Some(keys) => self.with_own_keys(keys, scope)?,
+            None => self.with_outer_values(scope)?,
+        };
+        let query = self.clauses.resolve(self.context, None, &Carried { only_aggregates: is_single, ..carried })?;
+        let mut inputs = self.level.next_inputs();
+        let schema = query.schema();
+        let number = self.context.add(query);
+        let (Columns { supported: mut columns, .. }, tree) = inputs.add_table(Origin::Query(number), schema);
+        let keys = columns.split_off(columns.len() - on.len());
+        // Null is one of the values that the outer rows have.
+        let same = |(outer, own): (Connection, Output)| match outer {
+            Connection::Equality(outer) => types::compare(Comparison::Eq, outer, own.expr),
+            Connection::Value(outer) => Ok(types::same_or_null(outer, own.expr)),
+        };
+        let on = on.into_iter().zip(keys).map(same).collect::<Result<Vec<Expr>>>()?.into_iter().reduce(types::and);
+        let columns: Vec<Expr> = columns.into_iter().map(|column| column.expr).collect();
+        if is_single {
+            self.level.join(JoinKind::Left, inputs, tree, on);
+            return self.of_only_group(asked, &columns, scope);
+        }
+        Ok(match asked {
+            Asked::Value => {
+                self.level.join(JoinKind::Single, inputs, tree, on);
+                columns.into_iter().next().expect("it has a column")
+            }
+            Asked::Exists => self.level.mark(JoinKind::Mark, inputs, tree, on),
+            Asked::Any(values, op) => {
+                let holds = compare_all(values, op, columns)?;
+                self.level.mark(|input| JoinKind::In(input, holds), inputs, tree, on)
+            }
+        })
+    }
+
+    /// Whether its tables can become a part of the join.
+    fn can_merge(&self, asked: &Asked) -> bool {
+        let Clauses { select, limit, offset, .. } = self.clauses;
+        let is_about_rows = self.clauses.is_grouped().is_ok_and(|is_grouped| !is_grouped) && limit.is_none() && offset.is_none();
+        // If it's the same row twice, that only matters for a value.
+        let is_possible = is_about_rows && (select.distinct.is_none() || !matches!(asked, Asked::Value));
+        is_possible && self.look.outer.iter().all(|used| !used.elsewhere)
+    }
+
+    fn merged(&self, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
+        let Joining { context, level, look, clauses, .. } = *self;
+        let outer = Direct(RefCell::new(scope));
+        let around = Around { context, named: &clauses.named, outer: Some(&outer), level: None };
+        let mut inputs = level.next_inputs();
+        let tables = clauses.from.resolve(&mut inputs, around)?;
+        let own = Level::new(inputs, tables.tree.clone());
+        let around = Around { level: Some(&own), ..around };
+        let mut on: Vec<Expr> = vec![];
+        for condition in clauses.conditions() {
+            let of_both = look.uses(condition);
+            let condition = predicate(condition, &mut tables.scope(around))?;
+            if of_both { on.push(condition) } else { own.filter(condition) }
+        }
+        let columns = match asked {
+            Asked::Exists => vec![],
+            _ => outputs_of(clauses, &mut tables.scope(around))?,
+        };
+        let on = on.into_iter().reduce(types::and);
+        let (inputs, tree) = own.into_parts();
+        Ok(match asked {
+            Asked::Exists => level.mark(JoinKind::Mark, inputs, tree, on),
+            Asked::Any(values, op) => {
+                let holds = compare_all(values, op, columns)?;
+                level.mark(|input| JoinKind::In(input, holds), inputs, tree, on)
+            }
+            Asked::Value => {
+                let value = columns.into_iter().next().expect("it has a column");
+                let own = inputs.columns_of(&tree.tables());
+                level.join(JoinKind::Single, inputs, tree.clone(), on);
+                // Without a match, it's null, whatever it's calculated from.
+                if value.is_null_without(&|column| own.contains(&column)) { value } else {
+                    let ty = value.ty;
+                    Expr::case(level.presence(&tree), value, Expr::null(ty))
+                }
+            }
+        })
+    }
+
+    /// The conditions that connect it with the query around it, if all of them are equalities between something of its own and
+    /// something from outside: their positions in `WHERE`, and both sides.
+    fn own_keys(&self, is_single: bool) -> Option<Vec<(usize, &ast::Expr, &ast::Expr)>> {
+        let (look, clauses) = (self.look, self.clauses);
+        if look.outer.is_empty() {
+            return Some(vec![]);
+        }
+        // The best rows would have to be found for each key.
+        let has_limit = !is_single && (clauses.limit.is_some() || clauses.offset.is_some());
+        let is_possible = |used: &Used| !used.elsewhere && (is_single || !used.in_results);
+        if has_limit || !look.outer.iter().all(is_possible) {
+            return None;
+        }
+        let mut keys = vec![];
+        for (number, condition) in clauses.conditions().into_iter().enumerate().filter(|(_, condition)| look.uses(condition)) {
+            let ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } = condition else { return None };
+            let sides = [left, right].map(|side| (look.uses(side), names(side).iter().any(|name| !look.is_outer(name))));
+            keys.push(match sides {
+                [(true, false), (false, true)] => (number, &**right, &**left),
+                [(false, true), (true, false)] => (number, &**left, &**right),
+                _ => return None,
+            });
+        }
+        Some(keys)
+    }
+
+    fn with_own_keys<'k>(&self, keys: Vec<(usize, &'k ast::Expr, &'k ast::Expr)>, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Connection>)> {
+        let on = keys.iter().map(|(_, _, outer)| expression(outer, scope).map(Connection::Equality)).collect::<Result<_>>()?;
+        let carried = Carried { left_out: keys.iter().map(|(number, ..)| *number).collect(), own: keys.iter().map(|(_, own, _)| *own).collect(), ..Carried::default() };
+        Ok((carried, on))
+    }
+
+    /// Stores the outer rows, and finds the different values that they have.
+    fn with_outer_values<'k>(&self, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Connection>)> {
+        let names = self.look.outer.iter().map(|used| Ok((used.name.clone(), scope.column(&used.name)?.expect("it's a name")))).collect::<Result<Vec<_>>>()?;
+        let (values, exprs) = self.level.values(self.context, names);
+        Ok((Carried { outer: Some(values), ..Carried::default() }, exprs.into_iter().map(Connection::Value).collect()))
+    }
+
+    /// If there are aggregates but no groups, there's always a row, also if nothing matches. The query around it calculates what comes
+    /// after the aggregates, and can use its own columns for that.
+    fn of_only_group(&self, asked: Asked, aggregates: &[Expr], scope: &mut dyn Scope) -> Result<Expr> {
+        let clauses = self.clauses;
+        let known = clauses.aggregates().into_iter().zip(aggregates).map(|(aggregate, value)| {
+            // The count of nothing is 0, and all others are null.
+            let value = if is_count(&aggregate) { types::first_present(vec![value.clone(), Expr::constant(0, value.ty)]) } else { value.clone() };
+            (aggregate, value)
+        });
+        let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named };
+        let columns = if let (Asked::Exists, None) = (&asked, &clauses.select.having) { Columns::default() } else { clauses.columns(&mut scope)? };
+        let mut exists = match &clauses.select.having {
+            Some(having) => Some(predicate(having, &mut AliasScope { input: &mut scope, outputs: &columns.supported, alias_first: false })?),
+            None => None,
+        };
+        let (offset, rows) = clauses.numbers_of_rows(scope.around())?;
+        if offset > 0 || rows == Some(0) {
+            exists = Some(Expr::constant(0, Type::Boolean));
+        }
+        let columns = columns.supported.into_iter().map(|column| column.expr).collect();
+        let no = || Expr::constant(0, Type::Boolean);
+        let (value, otherwise) = match asked {
+            Asked::Exists => (Expr::constant(1, Type::Boolean), no()),
+            Asked::Any(values, op) => (compare_all(values, op, columns)?, no()),
+            Asked::Value => {
+                let value = columns.into_iter().next().expect("it has a column");
+                let ty = value.ty;
+                (value, Expr::null(ty))
+            }
+        };
+        Ok(match exists {
+            Some(exists) => Expr::case(exists, value, otherwise),
+            None => value,
+        })
+    }
+}
+
+/// How a column that a subquery carries has to match the outer rows.
+enum Connection {
+    /// It's equal to this.
+    Equality(Expr),
+    /// The same, or both are null.
+    Value(Expr),
+}
+
+fn compare_all(values: Vec<Expr>, op: Comparison, columns: Vec<Expr>) -> Result<Expr> {
+    let all = values.into_iter().zip(columns).map(|(value, column)| types::compare(op, value, column)).collect::<Result<Vec<Expr>>>()?;
+    Ok(all.into_iter().reduce(types::and).expect("there's at least one"))
+}
+
+fn is_count(aggregate: &ast::Expr) -> bool {
+    matches!(aggregate, ast::Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("count"))
+}
+
+/// What comes after the aggregates of a subquery with a single group, in the query around it.
+struct OnlyGroup<'s, 'a, 'b> {
+    aggregates: Vec<(ast::Expr, Expr)>,
+    outer: &'s mut dyn Scope<'a>,
+    named: &'b [&'b ast::Cte],
+}
+
+impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
+    fn around(&self) -> Around<'b> {
+        Around { named: self.named, ..self.outer.around() }
+    }
+
+    fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
+        if let Some((_, value)) = self.aggregates.iter().find(|(aggregate, _)| aggregate == expr) {
+            return Ok(Some(value.clone()));
+        }
+        match expr {
+            // Its own columns are only there within aggregates.
+            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => match self.outer.column(expr) {
+                Err(Error::UnknownColumn(name)) => Err(Error::NotGrouped(name)),
+                column => column,
+            },
+            _ => Ok(None),
+        }
+    }
+}
+
+// ---- What's known about a subquery before it's joined ----
+
+/// What a subquery is like from outside.
+struct Look {
+    /// The names that it uses from the queries around it.
+    outer: Vec<Used>,
+    /// The types of its columns.
+    types: Vec<Type>,
+}
+
+/// A name from outside.
+#[derive(Clone)]
+struct Used {
+    name: ast::Expr,
+    /// Whether it's used after the aggregates, or after `WHERE` if there are none.
+    in_results: bool,
+    /// Whether it's used anywhere else but there and in `WHERE`, or by a subquery within this one.
+    elsewhere: bool,
+}
+
+impl Look {
+    fn is_outer(&self, name: &ast::Expr) -> bool {
+        self.outer.iter().any(|used| used.name == *name)
+    }
+
+    /// Whether an expression needs anything from outside.
+    fn uses(&self, expr: &ast::Expr) -> bool {
+        names(expr).iter().any(|name| self.is_outer(name))
+    }
+}
+
+/// The names of columns in an expression, but not those in its subqueries.
+fn names(expr: &ast::Expr) -> Vec<ast::Expr> {
+    #[derive(Default)]
+    struct Names {
+        subqueries: usize,
+        found: Vec<ast::Expr>,
+    }
+    impl Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.subqueries += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.subqueries -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if self.subqueries == 0 && matches!(expr, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)) {
+                self.found.push(expr.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names::default();
+    _ = expr.visit(&mut names);
+    names.found
+}
+
+/// The parts of a query, in the order in which they are resolved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Tables,
+    Conditions,
+    /// The keys of groups, and what aggregates are about.
+    Groups,
+    Results,
+}
+
+/// The query around a subquery.
+pub trait Outer {
+    /// What a name means there.
+    fn column(&self, name: &ast::Expr) -> Result<Expr>;
+
+    /// What comes next. This matters while a subquery is only looked at.
+    fn start(&self, _part: Part) {}
+
+    /// Whether the names that come now are used by a subquery within the subquery.
+    fn nest(&self, _starts: bool) {}
+}
+
+/// Remembers which names a subquery uses.
+struct Recorder<'s, 'a> {
+    scope: RefCell<&'s mut dyn Scope<'a>>,
+    used: RefCell<Vec<Used>>,
+    part: Cell<Part>,
+    nested: Cell<usize>,
+}
+
+impl Outer for Recorder<'_, '_> {
+    fn column(&self, name: &ast::Expr) -> Result<Expr> {
+        let column = self.scope.borrow_mut().column(name)?.expect("it's a name");
+        let (part, is_nested) = (self.part.get(), self.nested.get() > 0);
+        let mut used = self.used.borrow_mut();
+        let known = used.iter().position(|other| other.name == *name).unwrap_or_else(|| {
+            used.push(Used { name: name.clone(), in_results: false, elsewhere: false });
+            used.len() - 1
+        });
+        used[known].in_results |= part == Part::Results;
+        used[known].elsewhere |= is_nested || matches!(part, Part::Tables | Part::Groups);
+        Ok(Expr::unknown(column.ty))
+    }
+
+    fn start(&self, part: Part) {
+        if self.nested.get() == 0 {
+            self.part.set(part);
+        }
+    }
+
+    fn nest(&self, starts: bool) {
+        self.nested.set(if starts { self.nested.get() + 1 } else { self.nested.get() - 1 });
+    }
+}
+
+/// Uses the columns of the query around it as they are, because both are joined.
+struct Direct<'s, 'a>(RefCell<&'s mut dyn Scope<'a>>);
+
+impl Outer for Direct<'_, '_> {
+    fn column(&self, name: &ast::Expr) -> Result<Expr> {
+        self.0.borrow_mut().column(name).map(|column| column.expect("it's a name"))
+    }
+}
+
+/// Uses the values that the outer rows have, which are a table of the subquery.
+pub struct FromValues<'a> {
+    pub values: &'a Values,
+    pub columns: Vec<Expr>,
+}
+
+impl Outer for FromValues<'_> {
+    fn column(&self, name: &ast::Expr) -> Result<Expr> {
+        let found = self.values.names.iter().find(|(other, _)| other == name);
+        found.map(|(_, number)| self.columns[*number].clone()).ok_or_else(|| Error::UnknownColumn(name.to_string()))
+    }
+}
+
+// ---- What all queries of a statement share ----
 
 /// What all queries of a statement have in common while they are resolved.
 pub struct Context<'a> {
@@ -26,14 +540,6 @@ struct State {
     looks: HashMap<SubqueryId, Rc<Look>>,
     /// Whether a subquery is just looked at, so that everything that's made for it goes away again.
     is_looking: bool,
-}
-
-/// What a subquery is like from outside.
-struct Look {
-    /// The names that it uses from the queries around it.
-    outer: Vec<ast::Expr>,
-    /// The types of its columns.
-    types: Vec<Type>,
 }
 
 /// Goes by the place of the first `SELECT`, which stays the same if a part of the statement is copied.
@@ -60,29 +566,8 @@ pub struct Around<'a> {
     /// The subqueries from `WITH`.
     pub named: &'a [&'a ast::Cte],
     pub outer: Option<&'a dyn Outer>,
-}
-
-/// The query around a subquery.
-pub trait Outer {
-    /// What a name means there.
-    fn column(&self, name: &ast::Expr) -> Result<Expr>;
-}
-
-/// Remembers which names a subquery uses.
-struct Recorder<'s, 'a> {
-    scope: RefCell<&'s mut dyn Scope<'a>>,
-    used: RefCell<Vec<ast::Expr>>,
-}
-
-impl Outer for Recorder<'_, '_> {
-    fn column(&self, name: &ast::Expr) -> Result<Expr> {
-        let column = self.scope.borrow_mut().column(name)?.expect("it's a name");
-        let mut used = self.used.borrow_mut();
-        if !used.contains(name) {
-            used.push(name.clone());
-        }
-        Ok(Expr::unknown(column.ty))
-    }
+    /// The rows that an expression is about, if subqueries can be joined with them.
+    pub level: Option<&'a Level>,
 }
 
 impl<'a> Context<'a> {
@@ -121,7 +606,7 @@ impl<'a> Context<'a> {
                 number
             }
             None => {
-                let number = self.add(clauses.resolve(self, outer)?);
+                let number = self.add(clauses.resolve(self, outer, &Carried::default())?);
                 if is_named {
                     self.state.borrow_mut().named.insert(id, number);
                 }
@@ -141,8 +626,8 @@ impl<'a> Context<'a> {
             let state = &mut *self.state.borrow_mut();
             (std::mem::replace(&mut state.is_looking, true), state.queries.len(), state.first.len())
         };
-        let recorder = Recorder { scope: RefCell::new(scope), used: RefCell::default() };
-        let resolved = Clauses::new(query, around.named).and_then(|clauses| clauses.resolve(self, Some(&recorder)));
+        let recorder = Recorder { scope: RefCell::new(scope), used: RefCell::default(), part: Cell::new(Part::Tables), nested: Cell::new(0) };
+        let resolved = Clauses::new(query, around.named).and_then(|clauses| clauses.resolve(self, Some(&recorder), &Carried::default()));
         let state = &mut *self.state.borrow_mut();
         state.is_looking = was_looking;
         state.queries.truncate(queries);
@@ -153,24 +638,20 @@ impl<'a> Context<'a> {
         Ok(look)
     }
 
-    /// The value of a subquery that doesn't depend on the query around it.
-    fn constant(&self, query: &ast::Query, wanted: Wanted, scope: &mut dyn Scope) -> Result<Expr> {
+    fn is_looking(&self) -> bool {
+        self.state.borrow().is_looking
+    }
+
+    pub fn schema_of(&self, query: usize) -> Schema {
+        self.state.borrow().queries[query].schema()
+    }
+
+    /// A subquery that doesn't depend on the query around it. It has to run before the rest is compiled.
+    fn constant(&self, query: &ast::Query, wanted: Wanted, ty: Type, scope: &mut dyn Scope) -> Result<Expr> {
         let id = id(query);
-        if let Some(value) = self.known.values.get(&id) {
-            return Ok(value.clone());
-        }
-        let look = self.look(query, scope)?;
-        if let Some(name) = look.outer.first() {
-            return unsupported(format!("a subquery that uses `{name}` of the query around it"));
-        }
-        let ty = match (wanted, &look.types[..]) {
-            (Wanted::Exists, _) => Type::Boolean,
-            (Wanted::Value, [ty]) => *ty,
-            (Wanted::Value, types) => return unsupported(format!("a subquery with {} columns as a value", types.len())),
-        };
-        let is_new = !self.state.borrow().is_looking && self.state.borrow().first.iter().all(|first| first.subquery != id);
+        let is_new = !self.is_looking() && self.state.borrow().first.iter().all(|first| first.subquery != id);
         if is_new {
-            let Query { plan, names, .. } = Clauses::new(query, scope.around().named)?.resolve(self, None)?;
+            let Query { plan, names, .. } = Clauses::new(query, scope.around().named)?.resolve(self, None, &Carried::default())?;
             let query = match wanted {
                 Wanted::Value => Query::new(plan.with_at_most(2), names),
                 // Its columns don't matter.
@@ -183,19 +664,6 @@ impl<'a> Context<'a> {
             self.state.borrow_mut().first.push(First { query, subquery: id, wanted, is_ready: false });
         }
         Ok(Expr::unknown(ty))
-    }
-}
-
-/// The value of an expression that is a subquery.
-pub fn value(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let context = scope.around().context;
-    match expr {
-        ast::Expr::Subquery(query) => context.constant(query, Wanted::Value, scope),
-        ast::Expr::Exists { subquery, negated } => {
-            let exists = context.constant(subquery, Wanted::Exists, scope)?;
-            Ok(if *negated { super::expression::not(exists) } else { exists })
-        }
-        _ => unsupported(expr),
     }
 }
 

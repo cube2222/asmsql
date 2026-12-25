@@ -220,6 +220,13 @@ pub enum JoinTree {
     Other { kind: JoinKind, left: Box<JoinTree>, right: Box<JoinTree>, on: Option<Expr> },
 }
 
+/// A single row without columns.
+impl Default for JoinTree {
+    fn default() -> Self {
+        JoinTree::Inner { parts: vec![], on: None }
+    }
+}
+
 /// Which rows a join returns. If it's `Semi`, `Anti`, `Mark` or `In`, the columns of the right side can only be used in its condition.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinKind {
@@ -247,6 +254,24 @@ impl JoinTree {
             JoinTree::Table(input) => vec![*input],
             JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.tables()).collect(),
             JoinTree::Other { left, right, .. } => [left.tables(), right.tables()].concat(),
+        }
+    }
+
+    /// The same tree where inputs and columns have other numbers.
+    pub fn renumbered(self, input: &dyn Fn(usize) -> usize, column: &dyn Fn(usize) -> usize) -> JoinTree {
+        let of = |expr: Expr| expr.map_columns(column);
+        match self {
+            JoinTree::Table(number) => JoinTree::Table(input(number)),
+            JoinTree::Inner { parts, on } => JoinTree::Inner { parts: parts.into_iter().map(|part| part.renumbered(input, column)).collect(), on: on.map(of) },
+            JoinTree::Other { kind, left, right, on } => {
+                let kind = match kind {
+                    JoinKind::Mark(number) => JoinKind::Mark(input(number)),
+                    JoinKind::In(number, value) => JoinKind::In(input(number), of(value)),
+                    kind => kind,
+                };
+                let [left, right] = [left, right].map(|side| Box::new(side.renumbered(input, column)));
+                JoinTree::Other { kind, left, right, on: on.map(of) }
+            }
         }
     }
 

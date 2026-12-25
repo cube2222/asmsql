@@ -244,16 +244,23 @@ impl<'a> Source<'a> {
 
     fn resolve(&self, inputs: &mut Inputs, around: Around) -> Result<Tables> {
         let Around { context, outer, .. } = around;
+        // What a subquery uses isn't used by the query that it's in.
+        let nested = |resolve: &mut dyn FnMut() -> Result<(Columns, JoinTree)>| {
+            outer.inspect(|outer| outer.nest(true));
+            let result = resolve();
+            outer.inspect(|outer| outer.nest(false));
+            result
+        };
         let (mut columns, tree) = match &self.of {
             SourceKind::Table(name) => {
                 let (origin, schema) = context.table(name);
                 inputs.add_table(origin, schema.clone())
             }
-            SourceKind::Subquery { clauses, .. } if clauses.is_only_about_rows()? => clauses.columns_of_rows(inputs, context, outer)?,
-            SourceKind::Subquery { query, clauses, is_named } => {
+            SourceKind::Subquery { clauses, .. } if clauses.is_only_about_rows()? => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
+            SourceKind::Subquery { query, clauses, is_named } => nested(&mut || {
                 let (origin, schema) = context.table_of(query, clauses, *is_named, outer)?;
-                inputs.add_table(origin, schema)
-            }
+                Ok(inputs.add_table(origin, schema))
+            })?,
             SourceKind::Rows(rows) => rows.resolve(inputs, around)?,
             SourceKind::Joined(joined) => {
                 let tables = joined.resolve(None, inputs, around)?;
@@ -285,7 +292,11 @@ fn column_names(alias: &ast::TableAlias) -> Result<Vec<String>> {
 
 /// All tables that a query reads, also those of its subqueries. This gives numbers to their columns.
 #[derive(Default)]
-pub struct Inputs(Vec<JoinInput>);
+pub struct Inputs {
+    inputs: Vec<JoinInput>,
+    /// The numbers of the first input and of its first column. They aren't 0 if these come after others.
+    first: (usize, usize),
+}
 
 impl Inputs {
     /// Returns its columns, and a tree with nothing else.
@@ -303,26 +314,66 @@ impl Inputs {
         self.add_table(Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), schema).1
     }
 
+    /// Without any yet.
+    pub fn starting_at(first: (usize, usize)) -> Self {
+        Inputs { inputs: vec![], first }
+    }
+
+    pub fn first(&self) -> (usize, usize) {
+        self.first
+    }
+
+    pub fn len(&self) -> usize {
+        self.inputs.len()
+    }
+
+    fn next(&self) -> (usize, usize) {
+        (self.first.0 + self.inputs.len(), self.first.1 + self.inputs.iter().map(|input| input.width()).sum::<usize>())
+    }
+
+    /// For more of them, whose columns get the numbers after these.
+    pub fn after(&self) -> Self {
+        Inputs::starting_at(self.next())
+    }
+
+    /// Adds the ones that come after these.
+    pub fn append(&mut self, more: Inputs) {
+        assert_eq!(more.first, self.next(), "nothing was added in between");
+        self.inputs.extend(more.inputs);
+    }
+
+    /// Of all columns.
+    pub fn types(&self) -> Vec<Type> {
+        let of = |input: &JoinInput| if let JoinInput::Table { schema, .. } = input { schema.columns.iter().map(|column| column.ty).collect() } else { vec![Type::Boolean] };
+        self.inputs.iter().flat_map(of).collect()
+    }
+
+    /// Of the first table, where its rows come from. Returns the types of its columns.
+    pub fn set_origin(&mut self, new: impl FnOnce(&[Type]) -> Origin) {
+        let Some(JoinInput::Table { origin, schema }) = self.inputs.first_mut() else { unreachable!("it starts with a table") };
+        *origin = new(&schema.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
+    }
+
     /// Returns the number of the input, and those of its columns.
     pub fn add(&mut self, input: JoinInput) -> (usize, Range<usize>) {
-        let first = self.0.iter().map(|input| input.width()).sum::<usize>();
+        let (number, first) = self.next();
         let columns = first..first + input.width();
-        self.0.push(input);
-        (self.0.len() - 1, columns)
+        self.inputs.push(input);
+        (number, columns)
     }
 
     /// The numbers of all columns that belong to some tables.
-    fn columns_of(&self, tables: &[usize]) -> BTreeSet<usize> {
-        let mut first = 0;
-        let columns = self.0.iter().enumerate().map(|(number, input)| {
+    pub fn columns_of(&self, tables: &[usize]) -> BTreeSet<usize> {
+        let (first_number, mut first) = self.first;
+        let columns = self.inputs.iter().enumerate().map(|(number, input)| {
             first += input.width();
-            (number, first - input.width()..first)
+            (first_number + number, first - input.width()..first)
         });
         columns.filter(|(number, _)| tables.contains(number)).flat_map(|(_, columns)| columns).collect()
     }
 
     /// The condition that a join of these has a row, although an outer join around it may not have found one.
-    fn presence(&mut self, tree: &JoinTree) -> Expr {
+    pub fn presence(&mut self, tree: &JoinTree) -> Expr {
         match tree {
             JoinTree::Table(input) => Expr::column(self.add(JoinInput::Present(*input)).1.start, Type::Boolean),
             JoinTree::Inner { parts, .. } => self.presence(&parts[0]),
@@ -333,20 +384,25 @@ impl Inputs {
 
     /// The start of a plan.
     pub fn into_plan(mut self, mut tree: JoinTree) -> Plan {
-        if self.0.is_empty() {
+        if self.inputs.is_empty() {
             let row = self.add_row();
             tree = inner([row, tree], None);
         }
-        match (tree, &mut self.0[..]) {
+        if self.first != (0, 0) {
+            let (input, column) = self.first;
+            tree = tree.renumbered(&|number| number - input, &|number| number - column);
+            self.inputs.iter_mut().for_each(|other| if let JoinInput::Present(number) = other { *number -= input });
+        }
+        match (tree, &mut self.inputs[..]) {
             (JoinTree::Table(_), [JoinInput::Table { origin, schema }]) => Plan::Scan { origin: origin.clone(), schema: schema.clone() },
             (JoinTree::Inner { on, .. }, [JoinInput::Table { origin, schema }]) => Plan::Scan { origin: origin.clone(), schema: schema.clone() }.filtered(on),
-            (tree, _) => Plan::Join { inputs: self.0, tree },
+            (tree, _) => Plan::Join { inputs: self.inputs, tree },
         }
     }
 }
 
 /// Combines rows in any way that the condition allows. The parts can be the same, and then become parts of this one.
-fn inner(parts: impl IntoIterator<Item = JoinTree>, on: Option<Expr>) -> JoinTree {
+pub fn inner(parts: impl IntoIterator<Item = JoinTree>, on: Option<Expr>) -> JoinTree {
     let (mut all, mut conditions) = (vec![], vec![]);
     for part in parts {
         match part {

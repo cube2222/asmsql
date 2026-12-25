@@ -13,7 +13,7 @@
 
 use crate::{Expr, ExprKind, JoinInput, Plan, Schema, SortKey, Type};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::Arc,
 };
@@ -93,6 +93,8 @@ pub struct Known {
     pub values: HashMap<SubqueryId, Expr>,
     /// Results that are still there, with the columns that these have.
     pub results: HashMap<SubqueryId, Schema>,
+    /// Those that failed when they ran for all of their keys. They only run for the ones that outer rows have then.
+    pub failed: HashSet<SubqueryId>,
 }
 
 impl Query {

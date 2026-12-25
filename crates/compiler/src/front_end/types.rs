@@ -627,6 +627,12 @@ pub fn first_present(values: Vec<Expr>) -> Expr {
     values.into_iter().rev().reduce(first).unwrap_or(Expr::null(Type::Int32))
 }
 
+/// Whether two values are the same, where null is the same as null.
+pub fn same_or_null(left: Expr, right: Expr) -> Expr {
+    let are_null = left.clone().is_null().and(right.clone().is_null());
+    compare(Comparison::Eq, left, right).expect("they have the same type").or(are_null)
+}
+
 /// Both conditions. If they are about the order of the same text, they become a single one.
 pub fn and(left: Expr, right: Expr) -> Expr {
     let range = |expr: &Expr| match &expr.kind {

@@ -2,17 +2,29 @@
 
 For the last part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries). Kuba asked for this plan on 2026-12-25.
 
-**Status: a suggestion from Claude.** Kuba hasn't agreed to anything here yet. What's to decide is at the [end](#choices).
+**Status on 2026-12-25:** a suggestion from Claude, which Kuba has answered in part. It should be done properly right away, with support for everything that DuckDB can do. (Kuba) So this is the second version, which covers that. What's agreed and what's still open is at the [end](#choices).
 
 Simple subqueries in `FROM`, which only choose, calculate and filter rows, are [merged into the query around them](20261224-joins-plan.md#simple-subqueries) already. This plan is about all others.
 
 ## In short
 
-- **A subquery becomes a table.** It runs before the query around it needs it, and its result is stored like one of the small tables of a join. Nothing ever runs once per row.
+- **A subquery becomes a table.** It's calculated for all outer rows at once, and then joined with them.
 - **If it's a single value that doesn't depend on the outer query,** it becomes a constant. The rest is only compiled after that, so it's as fast as if someone had typed the number.
-- **If it does depend on the outer query,** what connects the two becomes the key of a join.
-- **Tables of the outer query that are finished filter the subquery,** as they do for each other in [joins](20261224-joins-plan.md#tried-on-real-data). So it only calculates what's needed.
-- **No optimizer has to compare costs for that.** Our joins decide between two stages, when real numbers are known, and a subquery is one more stage.
+- **If it's connected by an equality,** that becomes the key of the join. Tables of the outer query that are finished can filter it.
+- **For all others, there's a general method** that always works. It first collects the different values that the outer rows have.
+- **No optimizer has to compare costs.** Our joins decide between two stages, when real numbers are known, and a subquery is one more stage.
+
+### Why not once per row
+
+Taken literally, a subquery that depends on the outer query is calculated again for each outer row. In TPC-H's Q4, that would mean looking for lines of an order in all of `lineitem`, 57,218 times:
+
+```sql
+SELECT ... FROM orders WHERE ... AND EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
+```
+
+As a join, `lineitem` is read once, and each row is looked up in a table of all these orders. The result is the same. Several databases do the first if they don't find a way to do the second. We don't plan to have that at all, because the general method always finds one.
+
+**One case for later** is an external database that's too large to read, where Kuba wants [separate lookups](20261223-operators-architecture.md#subqueries-and-lateral-joins). The general method fits that as well: it knows all the different values, which could then be sent in batches.
 
 ## What queries need
 
@@ -27,7 +39,7 @@ All subqueries in TPC-H, and in TPC-DS as a second opinion, because its queries 
 | One of these within an `OR` | - | 10, 35, 45 |
 | In `FROM` with groups, or `WITH` | 13, 15 | More than half of them |
 
-- **All that depend on the outer query have an equality with it,** such as `l_partkey = p_partkey`. Only `EXISTS` has other conditions next to it, always a `<>`, in Q21 of TPC-H, and in 16 and 94 of TPC-DS.
+- **All that depend on the outer query have an equality with it,** such as `l_partkey = p_partkey`. Only `EXISTS` has other conditions next to it, always a `<>`, in Q21 of TPC-H, and in 16 and 94 of TPC-DS. So for everything beyond that, we need test queries of our own.
 - **After this, all of TPC-H runs.** Of TPC-DS, it's at most 61 of 99 queries. The others also need window functions, `UNION` or `ROLLUP`.
 
 Sources: `tpch_queries()` and `tpcds_queries()` in DuckDB 2.0.1, sorted by a script and by reading them
@@ -42,7 +54,15 @@ Until now, we only knew the abstract of the first one. It has two follow-ups by 
 - **Subqueries within subqueries can go wrong** if they're handled from the inside out. The values of all levels are then combined with each other. Umbra ran out of 120 GB of memory for one such query, and needed 33 ms after a change. ([Neumann 2025](https://dl.gi.de/items/b9df4765-d1b0-4267-a77c-4ce4ab0ee62d), sections 2.3 and 5) This doesn't happen with the shortcut (our conclusion), because the values from outside aren't joined.
 - **Two more kinds of joins are needed:** one that returns whether there's a match instead of removing rows, for `EXISTS` within an `OR`, and one that fails if there are several matches. ([Neumann, Leis and Kemper 2017](https://dl.gi.de/items/c5f7c49f-1572-490e-976a-cc4292519bdd), sections 3.2 and 3.3)
 
-**DuckDB uses the method from 2015,** according to the paper from 2025. DataFusion can't run some of these queries ([tried](#what-the-other-two-do)).
+### Who can do what
+
+| | Turns into joins | Otherwise |
+|---|---|---|
+| CockroachDB, SQL Server | Most, with a list of rules for rewriting | Once per row (CockroachDB calls that an apply join) |
+| Materialize | Nearly everything, with the general method, which they found on their own | An error, as their engine can't run anything once per row |
+| Umbra, DuckDB | Nearly everything, with the general method | Not known to us. In DuckDB, we didn't find a case |
+
+Kuba remembered something about CockroachDB and turning any subquery into a join. That's probably an [article by one of Materialize's developers](https://scattered-thoughts.net/writing/materialize-decorrelation) from 2021, which compares them. According to it, both CockroachDB and SQL Server get stuck with some queries that have `DISTINCT`, groups, or several rows for a single value. The fix is the same as in the paper from 2015: keep the different values of the outer rows, and join with them at the end. That DuckDB and Umbra use this method is from the paper from 2025.
 
 ## How it works
 
@@ -77,7 +97,7 @@ WHERE p_partkey = l_partkey AND p_brand = 'Brand#23' AND p_container = 'MED BOX'
 - **Only aggregates are calculated inside.** Everything around them, such as `0.2 *`, moves to the outer query. There, it can also use columns of both.
 - **From here on, it's an ordinary join** of three tables with the same key.
 
-**If a subquery is in another one,** the innermost goes first. A condition that refers to a query even further out just moves up by one level, and is then a condition of the query in between.
+**If a subquery is in another one,** they're turned into joins from the outside in, as in the paper from 2025. So when it's the inner one's turn, the rows of the one in between are known, together with the values from further out.
 
 ### Only what's needed
 
@@ -119,7 +139,7 @@ And with synthetic data, for a subquery that groups 10M rows by 1M keys, if the 
 
 Best of 12 runs for the first table, and of 36 for the second one, for whole processes that start in 1.6 ms. Measured on a busy Graviton5 with 4 cores and an unfinished version of the new lookups, so these are rough. The scripts weren't kept.
 
-**So the rule needs one addition:** a subquery waits for another table only if nothing in it [can fail](#what-has-to-be-right), and if all of this is true. Otherwise, it runs right away.
+**So the rule needs one addition:** a subquery waits for another table only if all of this is true. Otherwise, it runs right away.
 
 1. They share a key, so the table can filter it.
 2. At most about a third of that table's rows are left, after its own conditions and other tables.
@@ -130,6 +150,50 @@ In Q18, no table has any conditions, so the subquery runs first. Then its 57 ord
 - **The numbers for that are the ones that the rule [has anyway](20261224-joins-plan.md#which-table-comes-last):** footers, samples, and finished tables. How many groups a subquery is going to have isn't needed, which is good, because that's hard to know before.
 - **The filter is only there for speed,** so it can be turned off while the subquery runs if it removes too little, like the [Bloom filter](20261224-joins-plan.md#the-tables) in front of a hash table.
 
+### The general method
+
+The shortcut only works if every value from outside is equal to something inside. This one also needs `o.y`:
+
+```sql
+SELECT id, (SELECT sum(t.x) FROM t WHERE t.k = o.k AND t.y < o.y) FROM o WHERE ...
+```
+
+1. **Store the outer rows,** after all of their other conditions and joins.
+2. **Collect the different values** that the subquery needs from them, here pairs of `k` and `y`. They become a small table.
+3. **Join the subquery's tables with it,** and group by these values.
+4. **Join the result with the stored outer rows.** Here, null has to match null, because a null is one of the different values.
+
+- **It never calculates anything twice,** and nothing that no row needs.
+- **It's slower than the shortcut,** because the outer rows have to be stored, even if they are the largest table. So it's only for queries that need it.
+- **It needs little that's new:** reading stored rows again, distinct values, groups and joins. The first one comes [below](#matches-in-both-directions).
+- **`ORDER BY` with `LIMIT` for each outer row** works in the same way. The best rows are kept for each of these values, instead of for the whole query.
+
+### Without an equality
+
+**DuckDB can run these, but slowly,** because it goes through all pairs of rows. We can't yet, because our joins need an equality. In ms, for 1M rows in the subquery's table, whole processes that take 68 ms to start:
+
+| Subquery | Outer rows | DuckDB | The way below, also in DuckDB |
+|---|---|---|---|
+| `sum(v) ... WHERE t.a <= o.a` | 1,000 | 2,744 | - |
+| The same | 5,000 | Over 8,000 | 130, for `sum`, `count`, `min` and `max` together |
+| With `t.g = o.g` as well | 5,000 | 136 | - |
+| `EXISTS (... WHERE t.a > o.a AND ...)` | 5,000 | Over 8,000 | - |
+
+**So with a single inequality, we don't go through pairs:** (Claude's idea, checked with DuckDB on 1M rows, with the same results)
+
+1. Sort the different values from outside.
+2. For each row of the subquery's table, find its place among them. For `t.a <= o.a`, that's the first value that's large enough.
+3. Group by that place, as usual.
+4. Go through the places in order, and add each one to the next. What's there at the end is the sum for every value.
+
+Only the few values from outside are sorted, and the large table is read once. It works for all aggregates whose groups can be merged, which ours can, and together with equalities. Such queries are common, for example for running totals or the latest price before a point in time.
+
+**`EXISTS` with a single comparison** is even simpler. There's a row with `t.a > o.a` if the largest `a` is larger. So it only needs the largest or smallest value for each key, or both for `<>`. That also covers Q21, and 16 and 94 of TPC-DS.
+
+**Everything else goes through pairs,** such as two inequalities on different columns, or `OR` between a value from inside and one from outside. The smaller side is stored, and sorted by one of the inequalities if there is one. Then each row of the other side only has to be compared with a part of it, which is found with a binary search. DuckDB has [special joins](https://duckdb.org/2022/05/27/iejoin) for two inequalities, which are 20 to 30 times as fast as all pairs. We can look at that later.
+
+This is for all joins, and not only for subqueries. So `a JOIN b ON a.x < b.x` and joins without any condition will work as well.
+
 ### Matches in both directions
 
 **For a semi join, either side can be the small one:**
@@ -137,7 +201,7 @@ In Q18, no table has any conditions, so the subquery runs first. Then its 57 ord
 - **The subquery is smaller,** as in Q16 with its 4 suppliers. It's stored, and the outer rows are looked up in it. That's a filter like any other.
 - **The outer query is smaller,** as in Q4: 57,218 orders are left, but the subquery has 3.8M rows. Then the orders are stored, and the subquery's rows are looked up in them, and **mark** the ones that they find. After that, the query goes on with the orders that are marked, or for an anti join, with the others.
 
-Marking takes one bit for each different key, because that's what a lookup finds. If there are other conditions, such as `<>` in Q21, it takes one for each row.
+Marking takes one bit for each different key, because that's what a lookup finds. If there are other conditions, it takes one for each row.
 
 **Q21 as an example,** with suppliers who were the only one to deliver late in an order. `lineitem` is in there three times:
 
@@ -147,6 +211,8 @@ Marking takes one bit for each different key, because that's what a lookup finds
 4. Read it a third time, and mark those with another supplier who was late as well.
 5. Read `orders`, and look up the stored rows that have the first mark, but not the second one.
 
+Steps 3 and 4 only have to know the smallest and largest supplier of each order, as [above](#without-an-equality).
+
 **This needs one new ability: reading a stored table again,** as if it was a file. Outer joins need it as well, for rows without a match, and so does a `WITH` that's used twice.
 
 ## What has to be right
@@ -154,22 +220,30 @@ Marking takes one bit for each different key, because that's what a lookup finds
 - **`count` of nothing is 0.** A key without any rows isn't in the subquery's table at all. So the join has to return 0 for `count`, and null for everything else. The first published rules got this wrong, which became known as the count bug. ([Neumann 2025](https://dl.gi.de/items/b9df4765-d1b0-4267-a77c-4ce4ab0ee62d), section 6)
 - **`NOT IN` with a null.** If there's a null in the list, no row passes, and a row with a null only passes if the list is empty. For a subquery that runs first, both are known before the rest is compiled, so it costs nothing. If it depends on the outer query, it's an anti join with the condition `y = x OR y IS NULL OR x IS NULL`.
 - **`IN` as a value** can also be null, and not only true or false.
-- **Errors in groups that nobody needs.** With a filter, the subquery doesn't calculate them, and without, it does. Whether a query fails mustn't depend on such decisions. So errors in a subquery always count, as if it ran on its own, and it's only filtered by outer tables if nothing in it can fail. That's similar to sums of groups today, which count even if `HAVING` would remove the group.
-  - **The price:** in files without statistics, such as JSON and CSV, nearly every sum could fail. So subqueries over these don't get the filter.
+- **Errors in groups that nobody needs.** Say the subquery sums up sales for each part, and the sum of part 7 is too large. If the outer query is only about red parts, and part 7 is blue, nobody asked for its sum. Taken literally, it would never be calculated. But if the subquery runs for all parts at once, it is.
+  - **Only errors count that an outer row needs,** as for [conditions](20261224-expressions-results.md#rules-for-errors). Otherwise, it would depend on our choices for speed whether a query fails.
+  - **How:** if a subquery fails, it runs again with the general method, so only for values that outer rows really have. Only if that fails as well, the query does. So queries that don't fail pay nothing for this.
+  - **The other two aren't consistent here.** DuckDB fails, but not if there's also a condition such as `k < 50`, which it can move into the subquery. ([Bugs](other_engine_bugs.md#errors-that-no-row-needs))
 - **A single value with several rows** is an error. If it doesn't depend on the outer query, that's always the case, even if no row needs the value. Both other engines do the same.
 
 ### What the other two do
 
-**DuckDB 2.0.1 and DataFusion 56.0.0 return the same values for everything that both can run,** so we do the same. We tried 52 small queries on 2026-12-25, with nulls, empty results and several matches. The differences:
+**DuckDB 2.0.1 and DataFusion 56.0.0 return the same values for everything that both can run,** so we do the same. We tried 52 small queries in both on 2026-12-25, with nulls, empty results and several matches. DataFusion rejects many of them:
 
-| | DuckDB | DataFusion | Suggested for us |
-|---|---|---|---|
-| A single value for each row, without an aggregate | Works, fails if there are several | Error | Works, as in DuckDB |
-| `ORDER BY ... LIMIT 1` for each outer row | Works | Error | [An error for now](#what-stays-an-error) |
-| A single value, connected by `t.k < o.k`, alone or next to an equality | Works | Error | An error for now |
-| In `ORDER BY`, or in an aggregate such as `sum((SELECT ...))` | Works | Error | Works |
-| `FROM a, (SELECT ... WHERE x = a.x)` without `LATERAL` | Works | Error | Works, and with `LATERAL` as well |
-| `SELECT * FROM (SELECT ... ORDER BY x)` | Sorted | Not sorted | Sorted, see [choices](#choices) |
+- single values without an aggregate, or without an equality
+- `ORDER BY ... LIMIT 1` for each outer row
+- subqueries in `ORDER BY`, or in an aggregate such as `sum((SELECT ...))`
+- `FROM a, (SELECT ... WHERE x = a.x)` without the word `LATERAL`
+
+**DuckDB is the goal, so we tried 40 kinds of subqueries there.** It runs all but `(k, x) = (SELECT k, y ...)`. With this plan, we'd run 35 of the other 39:
+
+| | |
+|---|---|
+| **Connected by** | Equalities, inequalities, `<>`, `OR`, two levels up, and values from outside within an aggregate or `GROUP BY` |
+| **As** | A value, `EXISTS`, `IN`, also with tuples, `> ALL`, `<= ANY`, and `LATERAL`, also with `LEFT JOIN` |
+| **With** | `DISTINCT`, groups, `ORDER BY` with `LIMIT` and `OFFSET`, `WITH`, and other subqueries |
+| **In** | `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, aggregates, `CASE`, and `ON` of all joins |
+| **Not these four** | `UNION`, window functions, `WITH RECURSIVE` and arrays. We don't have them at all yet. When they come, the same method works for them, with the outer values as one more key |
 
 The scripts for this weren't kept.
 
@@ -184,29 +258,25 @@ The scripts for this weren't kept.
 - **Unused columns** are never calculated, also in a `WITH`, which gets the columns that any of its uses needs.
 - **Memory** of stored results counts towards the limit of the query, and is given back after the last use.
 
-## What stays an error
-
-- **Joins without any equality,** as [before](20261224-joins-plan.md#sql). That includes subqueries whose only connection is something like `t.x < o.x`.
-- **A single value with an equality and other conditions,** such as `t.k = o.k AND t.y < o.y`. This needs the general method from the paper: storing the outer rows, collecting their different values, joining those with the subquery, and joining the result with the stored rows. Everything for that is there after this plan, but no query of the two benchmarks needs it.
-- **`ORDER BY` with `LIMIT` for each outer row.** This needs the best rows of each group, which is a kind of aggregate that we don't have.
-- **`WITH RECURSIVE`, `UNION`, window functions,** and `x > ALL (...)`.
-
 ## Who builds what
 
-1. **The kinds of joins first,** which come next [anyway](20261224-joins-plan.md#who-builds-what). For subqueries, that agent needs more on its list than what's in the plan for joins:
-   - semi and anti joins in both directions, with marks
-   - other conditions next to the key, checked for each match until one fits
-   - whether there's a match, as a column
-   - failing if there are several matches
-   - reading a stored table again
-2. **Subqueries on their own,** by a second agent that can start at the same time: names across levels, results as tables, constants, groups and limits in `FROM`, and `WITH`. It mostly changes the front end and how a query is run, and the first one mostly the joins themselves. Once both are done, Q11, 13, 15, 16 and 18 run.
-3. **Subqueries that depend on the outer query,** after that: finding the keys, waiting for the right tables, and errors in groups. Then Q2, 4, 17, 20, 21 and 22 run as well.
+**Two agents at the same time,** once the running ones are merged. (Agreed) One mostly changes the joins themselves, and the other one the front end and how a query is run:
+
+| | Joins | Subqueries |
+|---|---|---|
+| **1** | **Kinds of joins,** which come next [anyway](20261224-joins-plan.md#who-builds-what): outer, semi and anti joins, in both directions and with marks. Other conditions next to the key. Whether there's a match, as a column. Failing if there are several. Null that matches null. Reading a stored table again | **On their own:** names across levels, results as tables, constants, groups and limits in `FROM`, and `WITH` |
+| **2** | **Joins without an equality,** by going through pairs, and with binary search | **With an equality:** finding the keys, and waiting for the right tables. Then all of TPC-H runs |
+| **3** | **A single inequality** for aggregates | **The general method,** and running again after an error |
+| **4** | | **The rest:** the best rows for each outer row, `ALL` and `ANY`, and subqueries in `ON` of outer joins |
+
+Each step is merged on its own. Step 2 for subqueries needs step 1 for joins, and step 3 needs step 2.
 
 ## Testing
 
 - **Random queries against DuckDB,** with all kinds from the table above, up to three levels deep, with nulls, empty tables, and keys without a match.
-- **Every subquery runs both ways,** alone and filtered by the outer tables, and semi joins in both directions. The results have to be the same, and so do the errors.
-- **TPC-DS as a test for correct results,** if Kuba agrees. Its queries look different from ours, and DuckDB generates the data.
+- **Every subquery runs in all possible ways:** alone, filtered by the outer tables, and with the general method, and semi joins in both directions. The results have to be the same, and so do the errors.
+- **The 35 kinds** from [above](#what-the-other-two-do), each on random data.
+- **TPC-DS as a test for correct results.** (Agreed) Its queries look different from ours, and DuckDB generates the data. Kuba asked not to focus on transactional workloads. TPC-DS hardly has any: its 99 queries are for reports and analysis. Only a separate part, which we leave out, inserts and deletes rows. ([Specification](https://www.tpc.org/tpc_documents_current_versions/pdf/tpc-ds_v2.8.0.pdf), sections 0.1 and 1.1)
 
 ## Goals
 
@@ -217,24 +287,30 @@ The scripts for this weren't kept.
   | DuckDB | 26 | 44 | 21 | 108 | 35 | 24 | 76 | 89 | 48 | 113 | 32 |
   | DataFusion | 51 | 58 | 32 | 119 | 103 | 30 | 253 | 214 | 91 | 217 | 31 |
 
+- **Everything that DuckDB can do with subqueries,** as far as we have the feature at all. (Kuba)
+- **Without an equality,** we're also faster than DuckDB, and with a single inequality, the time doesn't grow with the number of pairs.
 - **Running a subquery the way that the rule chose** takes at most 1.5 times as long as the better one, also on synthetic data with any share of needed keys.
 - **Queries without subqueries don't get slower.**
 
 ## Choices
 
-For Kuba to decide:
+**Agreed** with Kuba on 2026-12-25:
 
-1. **The approach:** subqueries become tables and constants, and the rule for joins decides when each one runs. There's no fallback that runs a subquery for each row, so what we can't transform is an error.
-2. **Leaving out the general method** from the paper for now, because no query in the two benchmarks needs it. The alternative is a fourth step right after the others.
-3. **Errors in a subquery always count,** also in groups that the outer query doesn't need. The alternative is to only count those that a row really uses, as for conditions. That would be friendlier, but every calculation in a subquery would have to remember for each group whether it failed.
-4. **`SELECT * FROM (SELECT ... ORDER BY x)` returns sorted rows,** as in DuckDB, if the outer query only filters and calculates. With joins or groups in between, the order is lost. DataFusion ignores the `ORDER BY`.
-5. **TPC-DS as a test,** and maybe as a benchmark later. The data takes 371 MB at the smallest size.
-6. **Two agents at the same time** for the first two steps, once the running ones are merged.
+1. **The general method is included from the start,** and so is everything that DuckDB supports. Claude had suggested leaving it out at first.
+2. **`SELECT * FROM (SELECT ... ORDER BY x)` returns sorted rows,** as in DuckDB, if the outer query only filters and calculates. With joins or groups in between, the order is lost. DataFusion ignores the `ORDER BY`.
+3. **TPC-DS as a test** for correct results. The data takes 371 MB at the smallest size.
+4. **Two agents at the same time,** once the running ones are merged.
+
+**Chosen by Claude,** as Kuba had no strong opinion: only [errors that an outer row needs](#what-has-to-be-right) count. At first, Claude suggested that all errors in a subquery count, because that's simpler. With the general method, the better rule is easy as well.
+
+**Still open:**
+
+1. **The approach as a whole,** which Kuba had questions about: subqueries always become joins, and there's no fallback that runs them [once per row](#why-not-once-per-row).
+2. **The way for a [single inequality](#without-an-equality),** which is new in this version.
 
 ## Loose ideas
 
 From Claude, without any commitment:
 
 - **Reading a table once for several subqueries.** Q9 of TPC-DS has 15 single values from the same table, and Q21 of TPC-H reads `lineitem` three times.
-- **Grouping instead of `<>`:** whether an order has another supplier can be seen from its smallest and largest one. So Q21 wouldn't have to compare any pairs.
 - **Using the outer rows for the subquery:** Q17 reads the same rows of `lineitem` twice, once for the average and once to compare with it.

@@ -61,6 +61,11 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Across the files of a pattern, or the objects of a bucket, no order is promised. They happen to be sorted by name today, but that can go if it costs speed.
 - Joins promise no order without `ORDER BY`, so that they can start with any table.
 - With only a `LIMIT`, an error counts if its row comes before the last one that's needed.
+- If a subquery in `FROM` has an `ORDER BY`, its order stays, as long as the query around it only filters and calculates.
+
+## Subqueries
+
+- Everything that DuckDB can do with subqueries should work, as far as we have the feature at all. That includes those that are only connected with the outer query by an inequality.
 
 ## JSON and CSV
 
@@ -82,4 +87,5 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Performance is compared with the latest versions of both DuckDB and DataFusion.
 - In-memory sources are used to benchmark operators without IO or decoding.
 - Where SQL leaves room, we check what both DuckDB and DataFusion do. If they agree, that's a good reason to do the same. If they don't, we pick the more reasonable one, or something of our own. The [note on semantics](research/20261223-sql-semantics.md) lists what we found and chose.
+- The queries of TPC-DS are used as well, to test whether results are right. The focus is on analytical queries, so its part that changes data is left out.
 - End-to-end tests check results for equivalence with other engines, starting with DuckDB. Where we chose to behave differently, the tests say so.

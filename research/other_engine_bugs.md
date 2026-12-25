@@ -59,13 +59,22 @@ SELECT count(*) FROM (SELECT TIMESTAMP_NS '2024-01-01 00:00:00' AS t) WHERE t < 
 
 The answer is clear without converting anything. DataFusion fails as well.
 
+### Errors that no row needs
+
+```sql
+WITH i(k, y) AS (VALUES (1, 10), (99, 0)), o(k) AS (VALUES (1), (2))
+SELECT k, (SELECT sum(100 // y) FROM i WHERE i.k = o.k) AS s FROM o;  -- Division by zero
+```
+
+No row of `o` has 99, so nothing has to be divided by 0. With `WHERE k < 50` at the end, which changes nothing, it works. DataFusion fails with both (with `/`, as it has no `//`). It's debatable whether that's a bug, but at least the condition shouldn't matter. (Found on 2026-12-25)
+
 ### Parquet files with differences that are too wide
 
 For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](20261223-file-formats.md#delta-packed-integers), found on 2026-12-23)
 
 ## DataFusion
 
-- **`NaN` in files from PyArrow,** and **nanoseconds compared with the year 3000,** both as above.
+- **`NaN` in files from PyArrow,** **nanoseconds compared with the year 3000,** and **errors that no row needs,** all as above.
 
 ## Libraries that write Parquet files
 

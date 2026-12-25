@@ -270,7 +270,7 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 - **Other conditions next to the keys,** such as `a.x = b.x AND a.y < b.y`.
 - **Conditions in an `OR`** that imply something for a single table are used there as well. Q7 and Q19 need that.
 
-**What stays an error for now:** joins without any equality, and joining a number with text, which the other two convert.
+**What stays an error for now:** joins without any equality, which come with the [subqueries](20261225-subqueries-plan.md#without-an-equality), and joining a number with text, which the other two convert.
 
 **Where both engines agree, we do the same:** null never matches, `NaN` matches `NaN`, and 0 matches -0. `SELECT *` has the columns of all tables, but those in `USING` only once. A name that exists in two tables is an error. (Tried on 2026-12-24 with DuckDB 2.0.1 and DataFusion 56.0.0)
 
@@ -326,7 +326,7 @@ Source: `cargo bench -p cli -- "joins,"`
 
 - **`WITH` works in the same way.** If a name is used several times, its tables are read as often.
 - **Names for columns,** as in `FROM (SELECT ...) AS s (a, b)`, also work for tables.
-- **Everything else in a subquery is an error so far:** groups, `DISTINCT`, `ORDER BY` and `LIMIT`. There's a [suggested plan](20261225-subqueries-plan.md) for these.
+- **Everything else in a subquery is an error so far:** groups, `DISTINCT`, `ORDER BY` and `LIMIT`. There's a [plan](20261225-subqueries-plan.md) for these.
 - **TPC-H's Q7, Q8 and Q9** run as they are in the benchmark, and give the same results as in DuckDB with any table as the last one.
 
 ## Who builds what
@@ -359,6 +359,9 @@ Source: `cargo bench -p cli -- "joins,"`
 ## Loose ideas
 
 **Racing all tables:** (Kuba, 2026-12-25) build all of them at the same time. The last one that's still running becomes the one that's read at the end, and all that finished before are looked up. So nothing has to be estimated.
+
+- **A variant from Claude:** only race the tables that could be stored next, and always continue with the one that has kept the fewest rows so far. The first one to finish is then the smallest after filtering, and not the fastest to read. The others have stored at most about as many rows by then, and these go through the lookups first when their table is read to its end.
+- **When it could help:** if samples are weak, such as for very rare matches, or with files on S3, where threads would be waiting anyway.
 
 From Claude, without any commitment:
 

@@ -78,12 +78,15 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     value.filter(|value| ty.limits().contains(*value as i128))
 }
 
-/// What the kernel leaves out.
-pub fn parse_unusual(texts: &[Text], ty: Type, results: *mut u8, work: &mut TextWork) {
+/// What the kernel leaves out. `explains` says whether errors have a text. Otherwise, they only aren't 0.
+pub fn parse_unusual(texts: &[Text], ty: Type, explains: bool, results: *mut u8, work: &mut TextWork) {
     for (number, text) in texts.iter().enumerate() {
         let text = unsafe { text.bytes() };
         let result = parse(text, ty).map_or_else(
             || {
+                if !explains {
+                    return [0, 1];
+                }
                 let error = error(text, ty);
                 let place = work.strings;
                 unsafe {
@@ -98,14 +101,14 @@ pub fn parse_unusual(texts: &[Text], ty: Type, results: *mut u8, work: &mut Text
     }
 }
 
-pub fn work_size(lens: impl Iterator<Item = usize>) -> WorkSize {
-    WorkSize { strings: lens.map(|len| 3 * len.min(MOST_SHOWN) + AROUND).sum(), ..WorkSize::default() }
+pub fn work_size(lens: impl Iterator<Item = usize>, explains: bool) -> WorkSize {
+    WorkSize { strings: if explains { lens.map(|len| 3 * len.min(MOST_SHOWN) + AROUND).sum() } else { 0 }, ..WorkSize::default() }
 }
 
 /// See [`TextFn`](super::TextFn). Stops at the first string that isn't written in the usual way.
 pub fn kernel(ty: Type) -> Function {
     match ty {
-        Type::Int32 | Type::Int64 => numbers::integers::<InTexts>(ty),
+        Type::Int32 | Type::Int64 => integers(ty),
         Type::Float32 | Type::Float64 => numbers::floats::<InTexts>(ty),
         Type::Decimal { digits, scale } => {
             let (mut texts, at) = InTexts::new();
@@ -206,6 +209,20 @@ impl Source for InTexts {
         self.f.branch_zero(is_usual, self.unusual);
         self.advance();
     }
+}
+
+/// Some programs write all numbers with a point, such as `12.0`.
+fn integers(ty: Type) -> Function {
+    let (mut texts, at) = InTexts::new();
+    let f = &mut texts.f;
+    let (at, with_point) = (f.variable(at), f.label());
+    let unusual = std::mem::replace(&mut texts.unusual, with_point);
+    numbers::integer(&mut texts, at.fixed(), ty);
+    texts.unusual = unusual;
+    texts.f.place(with_point);
+    // With 10 digits, a number may not fit in 32 bits.
+    numbers::decimal(&mut texts, at.fixed(), if ty == Type::Int32 { 9 } else { 18 }, 0);
+    texts.into_function()
 }
 
 /// A date alone is usual for timestamps, and the other way around.

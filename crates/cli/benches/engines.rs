@@ -520,6 +520,7 @@ fn function_queries(queries: &mut Vec<Query>) {
     }
     for (name, sql) in [
         ("text to whole numbers", "SELECT sum(CAST(whole AS BIGINT)) FROM {}"),
+        ("text with a point to whole numbers", "SELECT sum(CAST(price AS BIGINT)) FROM {}"),
         ("text to decimals", "SELECT sum(CAST(price AS DECIMAL(15, 2))) FROM {}"),
         ("text to floats", "SELECT sum(CAST(exact AS DOUBLE)) FROM {}"),
         ("text to dates", "SELECT max(CAST(day AS DATE)) FROM {}"),

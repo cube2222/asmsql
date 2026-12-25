@@ -590,7 +590,7 @@ impl Expr {
                 Found::Number(_) => number(0),
                 Found::Wrong(error) => Expr::text(&error).rest(),
             },
-            (ExprKind::Text(text), TextFunction::Parse(ty)) => match parse_text(text.bytes(), *ty) {
+            (ExprKind::Text(text), TextFunction::Parse { ty, .. }) => match parse_text(text.bytes(), *ty) {
                 Some(_) => number(0),
                 // This is always long enough to have an address.
                 None => Expr::text(&unreadable(text.bytes(), *ty)).rest(),
@@ -655,7 +655,7 @@ impl Expr {
     fn as_second_of_text(&self) -> Option<(&TextFunction, &Expr)> {
         let ExprKind::Rest(of) = &self.kind else { return None };
         match &of.kind {
-            ExprKind::OfText { function: function @ (TextFunction::Parse(_) | TextFunction::Json(_)), value } => Some((function, value)),
+            ExprKind::OfText { function: function @ (TextFunction::Parse { .. } | TextFunction::Json(_)), value } => Some((function, value)),
             _ => None,
         }
     }
@@ -667,29 +667,29 @@ impl Expr {
 
     /// The value that a text stands for, as another type. Fails if it doesn't stand for one.
     pub fn parsed(text: Expr, ty: Type) -> Expr {
-        let error = Expr::parse_error(text.clone(), ty);
-        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::parsed_value(text, ty)), error: Box::new(error) } }
+        let error = Expr::parse_error(text.clone(), ty, true);
+        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::parsed_value(text, ty, true)), error: Box::new(error) } }
     }
 
     /// Any value if it doesn't.
-    fn parsed_value(text: Expr, ty: Type) -> Expr {
+    fn parsed_value(text: Expr, ty: Type, explains: bool) -> Expr {
         // JSON stays as it is, so it's only checked.
-        if ty == Type::Json { text.as_text(ty) } else { Expr::of_text(TextFunction::Parse(ty), text) }
+        if ty == Type::Json { text.as_text(ty) } else { Expr::of_text(TextFunction::Parse { ty, explains }, text) }
     }
 
     /// The same, but null instead of a failure.
     pub fn parsed_or_null(text: Expr, ty: Type) -> Expr {
-        Expr::case(Expr::can_be_parsed(text.clone(), ty), Expr::parsed_value(text, ty), Expr::null(ty))
+        Expr::case(Expr::can_be_parsed(text.clone(), ty), Expr::parsed_value(text, ty, false), Expr::null(ty))
     }
 
     /// Whether a text stands for a value of this type.
     pub fn can_be_parsed(text: Expr, ty: Type) -> Expr {
-        Expr::compare(Comparison::Eq, Expr::parse_error(text, ty), Expr::constant(0, Type::Int64))
+        Expr::compare(Comparison::Eq, Expr::parse_error(text, ty, false), Expr::constant(0, Type::Int64))
     }
 
-    /// 0 if a text stands for a value of this type, and otherwise the address of an error.
-    fn parse_error(text: Expr, ty: Type) -> Expr {
-        Expr::second_of_text(TextFunction::Parse(ty), text)
+    /// 0 if a text stands for a value of this type, and otherwise the address of an error, or any other number if nobody reads that.
+    fn parse_error(text: Expr, ty: Type, explains: bool) -> Expr {
+        Expr::second_of_text(TextFunction::Parse { ty, explains }, text)
     }
 
     /// Puts constants next to each other together, and leaves out what makes no difference.

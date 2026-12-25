@@ -581,7 +581,7 @@ struct Data {
 
 impl Data {
     fn new(rows: Vec<Option<[i64; 2]>>, column: &PipelineColumn, random: &mut Random) -> Data {
-        let (ty, is_parsed) = (column.ty, matches!(column.function, Some(TextFunction::Parse(_))));
+        let (ty, is_parsed) = (column.ty, matches!(column.function, Some(TextFunction::Parse { .. })));
         let is_text = ty == ColumnType::Text && !is_parsed;
         // Nothing may depend on what's in place of nulls or after the end.
         let mut values = vec![0xab];
@@ -648,8 +648,8 @@ impl Batch {
                     numbers(*TEXTS.1.iter().find(|text| unsafe { text.bytes() } == result).unwrap())
                 }
                 // Hardly any of the texts stands for a value, so this uses others. They only have to be the same wherever they are needed.
-                (Some(TextFunction::Parse(_)), _) if random.chance(errors) => [0, ERROR.as_ptr() as i64],
-                (Some(TextFunction::Parse(ty)), _) => {
+                (Some(TextFunction::Parse { .. }), _) if random.chance(errors) => [0, ERROR.as_ptr() as i64],
+                (Some(TextFunction::Parse { ty, .. }), _) => {
                     let Bounds { min, max, .. } = ty.limits();
                     [random.between(min, max), 0]
                 }

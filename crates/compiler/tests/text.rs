@@ -403,6 +403,9 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
     let digits = |random: &mut Random, most: usize| (0..1 + random.below(most)).map(|_| char::from(b'0' + random.below(10) as u8)).collect::<String>();
     let sign = |random: &mut Random| if random.below(3) == 0 { "-" } else { "" };
     let mut text = match ty {
+        // Also with a point, as some programs write them.
+        Type::Int32 if random.below(4) == 0 => format!("{}{}.{}", sign(random), random.below(100_000_000), ["", "0", "00", "5", "49"][random.below(5)]),
+        Type::Int64 if random.below(4) == 0 => format!("{}{}.{}", sign(random), random.next() >> 24 >> random.below(39), ["", "0", "5"][random.below(3)]),
         Type::Int32 => format!("{}{}", sign(random), random.next() as u32 >> (1 + random.below(31))),
         Type::Int64 => format!("{}{}", sign(random), random.next() >> (1 + random.below(63))),
         Type::Decimal { digits, scale } => {
@@ -454,7 +457,7 @@ fn casts() {
     ];
     let mut random = Random(13);
     for ty in types {
-        let function = TextFunction::Parse(ty);
+        let function = TextFunction::Parse { ty, explains: true };
         let code = function.generate();
         let kernel = Kernel::new(&code.allocate(Pool::ALL));
         let (mut converted, mut failed) = (0, 0);
@@ -478,6 +481,13 @@ fn casts() {
                 }
                 (converted, failed) = (converted + result.is_some() as usize, failed + result.is_none() as usize);
             }
+            // The errors can be in other places, or have no text.
+            let known = |results: &[[u64; 2]]| results.iter().map(|[value, error]| (*value, *error != 0)).collect::<Vec<_>>();
+            let (silent, mut others) = (TextFunction::Parse { ty, explains: false }, vec![[7u64; 2]; strings.len()]);
+            assert_eq!(silent.work_size(strings.iter().map(Vec::len)).strings, 0);
+            let mut nothing = TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() };
+            unsafe { run_text(&silent, kernel.function(), || unreachable!("there's no other kernel"), texts, others.as_mut_ptr().cast(), &mut nothing) };
+            assert_eq!(known(&others), known(&results));
             // The kernel on its own, starting anywhere.
             let start = random.below(strings.len());
             let mut own = vec![[7u64; 2]; strings.len()];
@@ -495,8 +505,6 @@ fn casts() {
                 assert_eq!(run(true), left);
             }
             let done = strings.len() - start - left;
-            // The errors can be in other places.
-            let known = |results: &[[u64; 2]]| results.iter().map(|[value, error]| (*value, *error != 0)).collect::<Vec<_>>();
             assert_eq!(known(&own[..done]), known(&results[start..start + done]));
             // Floats with 32 bits can seem to be exactly between two of them, and what comes after the end can look like a part of the time.
             let is_unusual = |number: usize| match ty {

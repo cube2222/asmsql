@@ -407,7 +407,7 @@ fn broken_texts() {
         let steps: Vec<Step> = (0..random.below(4)).map(|_| step(&mut random)).collect();
         let function = JsonFunction { path: steps.into(), form: random.pick(&FORMS) };
         Compiled::new(TextFunction::Json(function)).found(&strings, true, &mut random);
-        Compiled::new(TextFunction::Parse(Type::Json)).run(&strings, true, &mut random, |_, result| result.rest == 0);
+        Compiled::new(TextFunction::Parse { ty: Type::Json, explains: true }).run(&strings, true, &mut random, |_, result| result.rest == 0);
     }
 }
 
@@ -429,7 +429,7 @@ fn texts_at_the_end_of_memory() {
         let root = node(3, true, &mut random);
         let steps = some_path(std::slice::from_ref(&root), &mut random);
         let functions = FORMS.map(|form| TextFunction::Json(JsonFunction { path: steps.clone().into(), form }));
-        for function in functions.into_iter().chain([TextFunction::Parse(Type::Json)]) {
+        for function in functions.into_iter().chain([TextFunction::Parse { ty: Type::Json, explains: true }]) {
             let compiled = Compiled::new(function);
             for i in 0..20 {
                 let text = if i == 0 { root.text.clone().into_bytes() } else { damage(root.text.as_bytes(), &mut random) };
@@ -452,7 +452,7 @@ fn texts_at_the_end_of_memory() {
 #[test]
 fn checks() {
     let mut random = Random(5);
-    let compiled = Compiled::new(TextFunction::Parse(Type::Json));
+    let compiled = Compiled::new(TextFunction::Parse { ty: Type::Json, explains: true });
     let (mut valid, mut invalid) = (0, 0);
     for round in 0..1500 {
         let nodes: Vec<Node> = (0..1 + random.below(30)).map(|_| node(random.pick(&[0, 1, 3, 5]), true, &mut random)).collect();

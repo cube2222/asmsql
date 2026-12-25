@@ -1,7 +1,7 @@
 //! Tables in Parquet files.
 
 mod column;
-mod content;
+pub mod content;
 mod metadata;
 mod runs;
 mod strings;

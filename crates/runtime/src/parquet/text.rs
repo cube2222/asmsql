@@ -431,7 +431,7 @@ mod tests {
     /// A page without compression, and with something after it. The second part of its kind are the levels.
     fn page<'a>(kind: PageKind<'a>, values: usize, data: &'a [u8]) -> Page<'a> {
         let data = &data[..data.len() - PADDING];
-        Page { kind, values, data, uncompressed_len: data.len(), snappy: false, is_sampled: false }
+        Page { kind, values, data, uncompressed_len: data.len(), codec: None, is_sampled: false }
     }
 
     /// How many rows it has, which of them to read if it isn't all, and what's there. Nulls are `None`.

@@ -201,7 +201,9 @@ fn samples_of_all_kinds_of_files() {
     }
     let copy = |(rows, group): &(usize, usize)| {
         let select = format!("SELECT range::INTEGER i, (hash(range) % 100)::INTEGER v, CASE WHEN range % 3 > 0 THEN 'text ' || range % 1000 END s FROM range({rows})");
-        format!("COPY ({select}) TO '{}' (ROW_GROUP_SIZE {group});\n", path(*rows, *group))
+        // Both of them can be decompressed in steps.
+        let codec = if rows / 1000 % 2 == 0 { "snappy" } else { "zstd" };
+        format!("COPY ({select}) TO '{}' (ROW_GROUP_SIZE {group}, COMPRESSION {codec});\n", path(*rows, *group))
     };
     duckdb(&files.iter().map(copy).collect::<String>());
     let (rule, said) = asking();

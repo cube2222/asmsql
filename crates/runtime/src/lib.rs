@@ -23,6 +23,7 @@ mod sort;
 mod storage;
 mod text;
 mod totals;
+mod zstd;
 
 pub use batch::Filtering;
 pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Schema, Stage, Type};

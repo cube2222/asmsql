@@ -4,6 +4,9 @@
 //! that are finished. So the largest one comes last, which is never stored. It has to be one whose rows can be looked up from a
 //! single other table.
 //!
+//! There's one exception: strings that are only needed for the rows that are left. A few thousand of these can be in all pages of a
+//! table, which then have to be decompressed. If other tables remove most of the rows first, that's not necessary.
+//!
 //! Every table is read once in any order. So what a wrong choice costs is mostly to store rows that something else could have
 //! removed before, or that don't have to be stored at all. That's at most as much as storing the whole table, and if this takes less
 //! time than finding out more, the rule doesn't ask.
@@ -28,6 +31,10 @@ pub trait Estimates {
 
     /// How many rows could be stored in the time that this takes. That's 0 if nothing has to be read anymore.
     fn price(&self, left: &[Left]) -> usize;
+
+    /// How many rows could be stored in the time that it takes to read the strings that are only needed for these rows, if there are
+    /// about this many.
+    fn reading_texts(&self, left: &Left, rows: f64) -> f64;
 
     /// About how many rows of a table that pass its filter have the same key. This may have to read something as well.
     fn rows_per_key(&self, table: usize, keys: &BTreeSet<usize>) -> f64;
@@ -83,14 +90,14 @@ impl Progress {
 impl Joins {
     /// All stages that are left. `last` is a table that has to be the last one, whatever its size is.
     ///
-    /// Only the first stage uses estimates that cost something. Nobody knows yet how many rows the tables before the others are going
-    /// to have.
+    /// Only the first stage uses estimates, and the others go by the sizes of whole tables. Nobody knows yet how many rows the tables
+    /// before them are going to have, and the rule is asked again then.
     pub fn smallest_first(&self, finished: &[Finished], last: Option<usize>, estimates: &dyn Estimates) -> Vec<Stage> {
         let left = (0..self.tables.len()).filter(|table| finished.iter().all(|finished| finished.stage.table != *table)).collect();
         let mut progress = Progress { stages: finished.iter().map(|finished| finished.stage.clone()).collect(), left };
         while !progress.left.is_empty() {
             let is_next = progress.stages.len() == finished.len();
-            let Candidate { table, keys, lookups, filters, .. } = if is_next { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last, estimates) };
+            let Candidate { table, keys, lookups, filters, .. } = if is_next { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last) };
             progress.left.retain(|other| *other != table);
             progress.stages.push(Stage { table, lookups, filters, keys });
         }
@@ -99,32 +106,36 @@ impl Joins {
 
     /// The candidate with the fewest rows left.
     fn next(&self, progress: &Progress, last: Option<usize>, finished: &[Finished], estimates: &dyn Estimates) -> Candidate {
-        let (ready, others) = self.candidates(progress, last);
-        let mut candidates = ready;
-        if !others.is_empty() {
-            // Many rows with the same key are only acceptable if there's no other way.
-            let others: Vec<(f64, Candidate)> = others.into_iter().map(|other| (estimates.rows_per_key(other.table, &other.keys), other)).collect();
-            let fewest = others.iter().map(|(rows, _)| *rows).fold(f64::INFINITY, f64::min);
-            let most = if candidates.is_empty() { fewest.max(FEW_PER_KEY) } else { FEW_PER_KEY };
-            candidates.extend(others.into_iter().filter(|(rows, _)| *rows <= most).map(|(_, other)| other));
+        let (mut candidates, others) = self.candidates(progress, last);
+        let mut best = self.without_reading(&candidates, estimates);
+        if best.is_none() {
+            candidates.extend(few_per_key(others, candidates.is_empty(), estimates));
+            best = self.without_reading(&candidates, estimates);
         }
-        candidates.sort_by_cached_key(|candidate| (estimates.most(&candidate.left()), Reverse(candidate.keys.len())));
-        let left: Vec<Left> = candidates.iter().map(|candidate| candidate.left()).collect();
-        let mut best = 0;
-        if left.len() > 1 && estimates.most(&left[0]) > estimates.price(&left) {
-            let rows = estimates.about(&left);
-            best = (0..rows.len()).min_by(|a, b| rows[*a].total_cmp(&rows[*b])).expect("there are some");
-        }
+        let best = best.unwrap_or_else(|| {
+            let left: Vec<Left> = candidates.iter().map(Candidate::left).collect();
+            let costs: Vec<f64> = left.iter().zip(estimates.about(&left)).map(|(left, rows)| rows + estimates.reading_texts(left, rows)).collect();
+            (0..costs.len()).min_by(|a, b| costs[*a].total_cmp(&costs[*b])).expect("there are some")
+        });
         let mut next = candidates.swap_remove(best);
         next.filters = self.worth_it(&next, finished, estimates);
         next
     }
 
-    /// The same without asking for anything that costs something.
-    fn guess(&self, progress: &Progress, last: Option<usize>, estimates: &dyn Estimates) -> Candidate {
+    /// The position of the best candidate if there's only one, or if a wrong choice can't cost more than finding out which one is the
+    /// best.
+    fn without_reading(&self, candidates: &[Candidate], estimates: &dyn Estimates) -> Option<usize> {
+        let left: Vec<Left> = candidates.iter().map(Candidate::left).collect();
+        let most: Vec<usize> = left.iter().map(|left| estimates.most(left)).collect();
+        let smallest = (0..left.len()).min_by_key(|i| (most[*i], Reverse(candidates[*i].keys.len())))?;
+        (left.len() == 1 || most[smallest] <= estimates.price(&left)).then_some(smallest)
+    }
+
+    /// The same without any estimates.
+    fn guess(&self, progress: &Progress, last: Option<usize>) -> Candidate {
         let (ready, others) = self.candidates(progress, last);
         let candidates = if ready.is_empty() { others } else { ready };
-        let best = candidates.into_iter().min_by_key(|candidate| (estimates.most(&Left { table: candidate.table, checked: vec![] }), Reverse(candidate.keys.len())));
+        let best = candidates.into_iter().min_by_key(|candidate| (self.tables[candidate.table].schema.estimated_rows, Reverse(candidate.keys.len())));
         Candidate { filters: vec![], ..best.expect("there are always some") }
     }
 
@@ -194,6 +205,13 @@ impl Joins {
         }
         checked.split_off(lookups.len())
     }
+}
+
+/// Of the candidates that leave out a key, the ones whose rows don't share the others too often. If there's nothing else, the best ones.
+fn few_per_key(candidates: Vec<Candidate>, are_all: bool, estimates: &dyn Estimates) -> impl Iterator<Item = Candidate> {
+    let rows: Vec<f64> = candidates.iter().map(|candidate| estimates.rows_per_key(candidate.table, &candidate.keys)).collect();
+    let fewest = if are_all { rows.iter().copied().fold(f64::INFINITY, f64::min) } else { 0.0 };
+    candidates.into_iter().zip(rows).filter(move |(_, rows)| *rows <= fewest.max(FEW_PER_KEY)).map(|(candidate, _)| candidate)
 }
 
 /// How long it roughly takes to look up a row, compared with other tables. Every column has to be read, and tables that don't fit in the

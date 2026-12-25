@@ -12,10 +12,10 @@ pub const PLACES: usize = 64;
 pub const ROWS: usize = 256;
 
 /// The most and the fewest row groups that are looked at, unless there are fewer.
-const PARTS: Range<usize> = 4..16;
+const PARTS: Range<usize> = 3..16;
 
 /// About how many bytes a sample may read, if that's enough for the fewest row groups.
-const BYTES: usize = 8 << 20;
+const BYTES: usize = 4 << 20;
 
 /// The fewest places that are far apart. If there are fewer row groups than this, some places are in the middle of them.
 const FAR_APART: usize = 8;
@@ -72,6 +72,6 @@ mod tests {
         assert_eq!(pick(3, 16).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(pick(100, 4).collect::<Vec<_>>(), [12, 37, 62, 87]);
         assert_eq!(pick(0, 4).count(), 0);
-        assert_eq!([0, 80 << 20, 1 << 30].map(|bytes| parts(100, bytes).count()), [16, 10, 4]);
+        assert_eq!([0, 40 << 20, 1 << 30].map(|bytes| parts(100, bytes).count()), [16, 10, 3]);
     }
 }

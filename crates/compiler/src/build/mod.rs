@@ -143,14 +143,34 @@ struct Table<'a> {
 
 impl Table<'_> {
     fn new<'a>(schema: &'a Schema, filter: Option<&Expr>) -> Table<'a> {
+        let (mut table, [safe, others]) = Table::known(schema, filter);
+        table.make_filters(safe, others);
+        table
+    }
+
+    /// Without any pipelines, but with everything that the scan has to know. Also returns the filter in two parts, see
+    /// [`filter::conjuncts`].
+    fn known<'a>(schema: &'a Schema, filter: Option<&Expr>) -> (Table<'a>, [Vec<Expr>; 2]) {
         let before = |number: usize| schema.columns[number].bounds();
         let [safe, others] = filter.map_or_else(Default::default, |filter| filter::conjuncts(filter, &before));
         let filter = [&safe[..], &others].concat();
         let (conditions, text_conditions) = (filter::conditions(&filter, &before), filter::text_conditions(&filter, &before));
         let bounds = filter::narrow(&filter, schema.columns.iter().map(|column| column.bounds()).collect());
-        let mut table = Table { schema, filter, conditions, text_conditions, key_conditions: vec![], bounds, columns: vec![], filters: vec![], any_order: 0, lookups: vec![], joined: vec![], after_filters: false };
-        table.make_filters(safe, others);
-        table
+        let table = Table {
+            schema,
+            filter,
+            conditions,
+            text_conditions,
+            key_conditions: vec![],
+            bounds,
+            columns: vec![],
+            filters: vec![],
+            any_order: 0,
+            lookups: vec![],
+            joined: vec![],
+            after_filters: false,
+        };
+        (table, [safe, others])
     }
 
     /// Makes one pipeline for all conditions on numbers, one for each that needs text, and a last one for those that can

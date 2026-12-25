@@ -2,7 +2,7 @@
 //! for orders.
 
 use crate::{common::*, memory::table, orders::with_last};
-use runtime::{Engine, Estimates, Finished, JoinOptions, JoinRule, Joins, Left, LineFormat, LocalFile, Options, Stage, Storage, Type};
+use runtime::{Engine, Estimates, Finished, JoinOptions, JoinRule, Joins, Left, LineFormat, LocalFile, Options, Stage, Storage, Table, Type};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -126,6 +126,9 @@ fn estimates_are_close() {
         setup += &format!("COPY {name} TO '{}' (ROW_GROUP_SIZE 20480);\n", path(name, "parquet"));
         setup += &format!("COPY {name} TO '{}';\nCOPY {name} TO '{}';\n", path(name, "csv"), path(name, "json"));
     }
+    // The second one has its columns in another order.
+    setup += &format!("COPY (FROM large WHERE day < 120) TO '{}';\n", path("large_1", "csv"));
+    setup += &format!("COPY (SELECT kind, w, v, b, a, day FROM large WHERE day >= 120) TO '{}';\n", path("large_2", "csv"));
     let conditions = [
         ("large.v < 30", "small_a.part = 3"),
         ("large.v < 30 AND large.w < 3", "small_a.part < 5"),
@@ -146,17 +149,20 @@ fn estimates_are_close() {
         counts.push(format!("SELECT count(*) {from} AND {of_large} AND {of_small}"));
     }
     let counts: Vec<f64> = results(&setup, &counts).into_iter().map(|rows| rows.unwrap()[0][0].as_ref().unwrap().number() as f64).collect();
-    for ending in ["memory", "parquet", "csv", "json"] {
+    for ending in ["memory", "parquet", "csv", "json", "two of csv"] {
         let (rule, said) = asking();
         let mut engine = engine_with(rule, 0);
         for (name, columns) in &tables {
-            let file = || Arc::new(LocalFile::open(path(name, ending)).unwrap()) as Arc<dyn Storage>;
-            match ending {
-                "memory" => engine.add(*name, table(columns)),
-                "parquet" => engine.add(*name, engine.open(&[path(name, ending)]).unwrap()),
-                "csv" => engine.add(*name, engine.open_lines(LineFormat::Csv { delimiter: None }, vec![file()]).unwrap()),
-                _ => engine.add(*name, engine.open_lines(LineFormat::Json, vec![file()]).unwrap()),
-            }
+            let file = |path: String| Arc::new(LocalFile::open(path).unwrap()) as Arc<dyn Storage>;
+            let csv = |files| engine.open_lines(LineFormat::Csv { delimiter: None }, files).unwrap();
+            let table: Table = match ending {
+                "memory" => table(columns).into(),
+                "parquet" => engine.open(&[path(name, ending)]).unwrap().into(),
+                "json" => engine.open_lines(LineFormat::Json, vec![file(path(name, ending))]).unwrap().into(),
+                "two of csv" if *name == "large" => csv(vec![file(path("large_1", "csv")), file(path("large_2", "csv"))]).into(),
+                _ => csv(vec![file(path(name, "csv"))]).into(),
+            };
+            engine.add(*name, table);
         }
         for ((of_large, of_small), counts) in conditions.iter().zip(counts.chunks(2)) {
             let mut before = vec![];

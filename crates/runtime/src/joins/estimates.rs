@@ -12,7 +12,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, KeyRows, Left, ROWS_PER_STEP, SampledTable, Scan, Text};
+use compiler::{Estimates, KeyRows, Left, ROWS_PER_STEP, SampledTable, Text};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
@@ -24,6 +24,10 @@ const KEPT: usize = 4096;
 
 /// How many times as long a sample takes if the files are somewhere else.
 const REMOTE: usize = 50;
+
+/// How many bytes of compressed strings can be read in the time that it takes to store a row. In the Join Order Benchmark, anything from
+/// 100 to 1600 was about the same, and better than not looking at the strings at all.
+const BYTES_PER_ROW: f64 = 400.0;
 
 /// If nothing was found, that doesn't mean that there's nothing.
 const NOTHING: f64 = 0.5;
@@ -82,7 +86,10 @@ impl Keys {
 impl Estimates for Asked<'_, '_> {
     fn most(&self, Left { table, checked }: &Left) -> usize {
         let Run { tables, joins, finished, .. } = self.run;
-        rows_to_read(&tables[*table], &joins.sampled(*table, checked, finished).scan)
+        match &*tables[*table] {
+            Table::Parquet(parquet) => parquet.needed_rows(&joins.skipping(*table, checked, finished)),
+            _ => joins.tables[*table].schema.estimated_rows,
+        }
     }
 
     fn about(&self, left: &[Left]) -> Vec<f64> {
@@ -100,6 +107,17 @@ impl Estimates for Asked<'_, '_> {
         // Those that are somewhere else are read at the same time.
         let times = if missing().any(|is_remote| is_remote) { REMOTE } else { missing().count() };
         times * self.run.engine.options.joins.sample_price
+    }
+
+    fn reading_texts(&self, Left { table, checked }: &Left, rows: f64) -> f64 {
+        let Run { tables, joins, finished, .. } = self.run;
+        let (texts, Table::Parquet(parquet)) = (joins.texts_after_filter(*table), &*tables[*table]) else { return 0.0 };
+        if texts.is_empty() {
+            return 0.0;
+        }
+        let (parts, bytes) = parquet.needed_size(&joins.skipping(*table, checked, finished), &texts);
+        // A page is always decompressed as a whole, however few of its strings are needed.
+        bytes as f64 * (rows / parts.max(1) as f64).min(1.0) / BYTES_PER_ROW
     }
 
     fn rows_per_key(&self, table: usize, keys: &BTreeSet<usize>) -> f64 {
@@ -168,16 +186,11 @@ impl<'a> Run<'a> {
         };
         let workers = read();
         watch.abort();
-        let of = rows_to_read(&self.tables[table], scan);
+        let of = match &*self.tables[table] {
+            Table::Parquet(parquet) => parquet.needed_rows(scan),
+            _ => self.joins.tables[table].schema.estimated_rows,
+        };
         Ok(Sample::new(of, workers?.into_iter().map(|worker| worker.found).collect(), keys))
-    }
-}
-
-/// How many rows of a table a scan can't leave out.
-fn rows_to_read(table: &Table, scan: &Scan) -> usize {
-    match table {
-        Table::Parquet(table) => table.needed_rows(scan),
-        table => table.schema().estimated_rows,
     }
 }
 

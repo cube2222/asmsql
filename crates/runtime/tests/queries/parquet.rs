@@ -1,7 +1,7 @@
 //! Whole queries over Parquet files from different writers, compared with DuckDB.
 
 use crate::common::*;
-use runtime::Type;
+use runtime::{MemoryColumn, MemoryTable, Type};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -214,6 +214,12 @@ fn nan_that_is_not_in_the_footer() {
             assert_eq!(values("SELECT x FROM t ORDER BY x DESC")[..600], sorted);
             assert_eq!(values("SELECT max(x) FROM t"), ["nan"]);
             assert_eq!(values("SELECT x FROM t GROUP BY x ORDER BY x"), ["1.0", "2.0", "3.0", "10.0", "50.0", "150.0", "200.0", "nan"]);
+            // The keys of another table must not skip them either.
+            for (keys, expected) in [(vec![f64::NAN], "251"), (vec![f64::NAN, 50.0], "751"), (vec![50.0, 60.0], "500"), (vec![4.0], "0")] {
+                let keys: Vec<i64> = keys.iter().map(|key| key.to_bits() as i64).collect();
+                engine.add("keys", MemoryTable::new(vec![("key".into(), MemoryColumn::typed(Type::Float64, &keys))]));
+                assert_eq!(engine.query("SELECT count(*) FROM t JOIN keys ON x = key").unwrap().rows.iter().next().unwrap().next().unwrap().unwrap().to_string(), expected);
+            }
         }
     }
 }

@@ -4,9 +4,13 @@
 //! cargo bench -p cli --bench orders                  # all queries: TPC-H, the Join Order Benchmark, and synthetic ones
 //! cargo bench -p cli --bench orders -- tpch job/1    # only those with one of these in their name
 //! ORDERS=50 cargo bench -p cli --bench orders        # tries 50 random orders for each query, instead of 12
+//! ORDERS=0 cargo bench -p cli --bench orders         # tries no others, which takes far less time
 //! ```
 //!
 //! It tries every table as the last one, and some random orders. Those that take much longer than the usual one are stopped.
+//!
+//! All of this takes a while. If others measure something on the same machine, set `LOCK` to the path of the file that everyone locks
+//! with `flock`. Then it's only held for one query at a time, with all of its orders.
 
 #[path = "../../runtime/tests/queries/orders.rs"]
 mod orders;
@@ -15,6 +19,7 @@ use orders::{random_rule, with_last};
 use runtime::{Cancel, Engine, JoinOptions, JoinRule, JoinedRows, Options, Stage, use_large_regions};
 use std::{
     fs,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -91,7 +96,9 @@ const TABLES: [(&str, &str); 6] = [
     ("days", "SELECT i::INTEGER \"day\", (i // 365)::INTEGER \"year\", (i % 7)::INTEGER weekday FROM range(3650) t(i)"),
 ];
 
-const SYNTHETIC: [(&str, &str); 22] = [
+const SYNTHETIC: [(&str, &str); 24] = [
+    ("small tables", "SELECT count(*) FROM {c} c, {days} d WHERE c.id = d.\"day\""),
+    ("four small tables", "SELECT count(*) FROM {a} a, {c} c, {days} d, {c} c2 WHERE a.size = c.id AND c.\"group\" = d.\"day\" AND a.kind = c2.id AND a.id < 5000 AND c2.\"group\" < 5"),
     ("no filter", "SELECT sum(v), sum(price) FROM {facts} f, {b} b, {c} c WHERE f.b = b.id AND f.c = c.id"),
     ("common keys", "SELECT sum(v), sum(w) FROM {facts} f, {b} b, {a} a, {others} o WHERE f.b = b.id AND f.a = a.id AND o.id = f.id AND b.price < 20 AND a.kind < 50"),
     ("rare keys", "SELECT sum(v), sum(w) FROM {facts} f, {b} b, {a} a, {others} o WHERE f.b = b.id AND f.a = a.id AND o.id = f.id AND b.price > 9900 AND a.kind < 50"),
@@ -221,6 +228,15 @@ fn work() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
+/// Waits for its turn, which ends when the file is dropped.
+fn take_turn(lock: &str) -> fs::File {
+    // Whoever is waiting should get it first.
+    std::thread::sleep(Duration::from_millis(500));
+    let file = fs::File::open(lock).expect("the file for the lock exists");
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    file
+}
+
 /// The same stages again.
 fn fixed(stages: Vec<Stage>) -> JoinRule {
     Arc::new(move |_, finished, _| stages[finished.len()..].to_vec())
@@ -238,12 +254,15 @@ fn main() {
 
     let mut results = vec![];
     println!("query\tms\twithout estimates\tbest\tratio\twork ms\twithout estimates\tbest\tratio\tstored\tlooked up\tratio\tof\tour order\tbest order\tfewest rows");
+    let lock = std::env::var("LOCK").ok();
     for Query { name, sql } in &queries {
+        let _turn = lock.as_ref().map(|lock| take_turn(lock));
         let long = Duration::from_secs(20);
         // The first run also reads the files into memory.
         let ours = (0..2).map(|_| switch.run(&engine, sql, &usual, long).expect("the usual order takes less than 20 seconds")).min_by_key(|run| run.time).unwrap();
         let mut others: Vec<Run> = vec![];
-        let rules = (0..ours.stages.len()).map(with_last).chain((0..random).map(random_rule));
+        let tables = if random > 0 { ours.stages.len() } else { 0 };
+        let rules = (0..tables).map(with_last).chain((0..random).map(random_rule));
         for rule in rules {
             let best = others.iter().map(|run| run.time).fold(ours.time, Duration::min);
             others.extend(switch.run(&engine, sql, &rule, best * 2 + Duration::from_millis(20)));

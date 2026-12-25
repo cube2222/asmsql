@@ -620,6 +620,24 @@ fn samples_of_remote_tables() {
 }
 
 #[test]
+fn samples_can_be_cancelled() {
+    let joins = JoinOptions { sample_price: 0, ..Default::default() };
+    let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+    let files = ["t", "other"].map(|name| add_file(&mut engine, name, &table(), Duration::from_millis(500), Fails::Never));
+    let cancel = Cancel::new();
+    let result = std::thread::scope(|scope| {
+        let query = scope.spawn(|| engine.query_with("SELECT count(*) FROM t JOIN other USING (a) WHERE t.v % 7 = 1 AND other.v % 1000 = 1", &cancel));
+        wait_until("taking samples", || files.iter().all(|file| file.0.reads.load(SeqCst) > 10));
+        cancel.cancel();
+        query.join().unwrap()
+    });
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    wait_until("dropping the reads", || files.iter().all(|file| file.0.reads.load(SeqCst) == 0));
+    // Two are for the footer, and the others are for the samples.
+    assert!(files.iter().all(|file| file.0.started.load(SeqCst) <= 2 + 2 * 16), "it went on");
+}
+
+#[test]
 fn a_limit_stops_reading_joined_tables() {
     let (engine, [large, small]) = setup_joins(Duration::from_millis(5), Fails::Never);
     for sql in ["SELECT v, s FROM t JOIN small USING (a) LIMIT 10", "SELECT v, s FROM t JOIN small USING (a) WHERE n = 5 LIMIT 100"] {

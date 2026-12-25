@@ -105,7 +105,16 @@ impl Joins {
         Ok(LastStage { scan, pipelines, sources, most_rows })
     }
 
-    /// Reads some rows of a table. `checked` are finished tables in which its rows are going to be looked up.
+    /// Only says which parts of a table can be skipped, but reads nothing. `checked` are finished tables in which its rows are going to
+    /// be looked up.
+    pub fn skipping(&self, table: usize, checked: &[usize], finished: &[Finished]) -> Scan {
+        let of = &self.tables[table];
+        let (mut scan, _) = Table::known(&of.schema, of.filter.iter().cloned().reduce(Expr::and).as_ref());
+        checked.iter().for_each(|other| self.know_match(&mut scan, table, find(*other, finished)));
+        scan.scan()
+    }
+
+    /// Reads some rows of a table, with the same `checked`.
     pub fn sampled(&self, table: usize, checked: &[usize], finished: &[Finished]) -> SampledTable {
         let mut scan = self.filtered(table, vec![]);
         // Only the filter has run when the keys are made.

@@ -21,7 +21,7 @@ mod split;
 
 pub use rule::{Estimates, Left};
 
-use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange};
+use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange, Type};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -105,6 +105,15 @@ impl Joins {
         (0..self.keys.len()).filter(|key| self.keys[*key].of.contains_key(&table)).collect()
     }
 
+    /// The columns of a table with text that its filter doesn't need, but something after it does.
+    pub fn texts_after_filter(&self, table: usize) -> BTreeSet<usize> {
+        let JoinTable { schema, first, filter } = &self.tables[table];
+        let needed = self.needed.iter().copied().chain(self.others.iter().flat_map(|condition| condition.column_numbers()));
+        let of_table = needed.filter(|column| self.owner(*column) == table).map(|column| column - first);
+        let is_filtered = |column: usize| filter.iter().any(|condition| condition.column_numbers().contains(&column));
+        of_table.filter(|column| schema.columns[*column].ty == Type::Text && !is_filtered(*column)).collect()
+    }
+
     /// The keys that a table has together with at least one of these.
     fn shared(&self, table: usize, others: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
         let of_others: BTreeSet<usize> = others.into_iter().filter(|other| *other != table).flat_map(|other| self.keys_of(other)).collect();
@@ -140,7 +149,7 @@ impl Joins {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, ColumnSource, Error, JoinedValue, Type};
+    use crate::{Column, ColumnSource, Error, JoinedValue};
 
     /// Tables with these names and numbers of rows. They have the whole numbers `x`, `y` and `z`, and `x` can be null.
     fn joins(from: &str, rows: &[(&str, usize)]) -> Joins {
@@ -167,6 +176,10 @@ mod tests {
 
         fn price(&self, _: &[Left]) -> usize {
             usize::MAX
+        }
+
+        fn reading_texts(&self, _: &Left, _: f64) -> f64 {
+            0.0
         }
 
         fn rows_per_key(&self, _: usize, _: &BTreeSet<usize>) -> f64 {
@@ -334,6 +347,18 @@ mod tests {
             vec![stage(0, &[], &[]), stage(1, &[0], &[1]), stage(2, &[1], &[])],
         ] {
             assert!(!joins.is_valid(&[], &stages), "{stages:?}");
+        }
+        // In the first list, `a` can't filter `c` without its key, and nothing can filter by a table that isn't stored yet, twice by the
+        // same one, or by one that it looks up anyway.
+        for (at, filter, is_valid) in [(0, vec![], true), (2, vec![0], false), (0, vec![1], false), (1, vec![0], false), (2, vec![1], false)] {
+            let mut stages = vec![stage(0, &[], &[0]), stage(1, &[0], &[1]), stage(2, &[1], &[])];
+            stages[at].filters = filter;
+            assert_eq!(joins.is_valid(&[], &stages), is_valid, "{stages:?}");
+        }
+        let same = self::joins("a, b, c, d WHERE a.x = b.x AND a.x = c.x AND c.y = d.y", &[("a", 1), ("b", 2), ("c", 3), ("d", 4)]);
+        for (filters, is_valid) in [(vec![], true), (vec![0], true), (vec![0, 0], false)] {
+            let stages = [stage(0, &[], &[0]), stage(1, &[0], &[0]), Stage { filters, ..stage(2, &[1], &[1]) }, stage(3, &[2], &[])];
+            assert_eq!(same.is_valid(&[], &stages), is_valid, "{stages:?}");
         }
     }
 }

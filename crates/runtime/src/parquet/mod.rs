@@ -23,6 +23,7 @@ use content::PADDING;
 use metadata::{Metadata, Physical, RowGroup, TAIL, footer_len};
 use std::{
     cmp::Reverse,
+    collections::BTreeSet,
     ops::Range,
     sync::{
         Arc,
@@ -210,6 +211,14 @@ impl ParquetTable {
     /// How many rows there are in the row groups that a scan can't leave out.
     pub(crate) fn needed_rows(&self, scan: &Scan) -> usize {
         self.needed(scan).map(|(file, group)| self.files[file].metadata.row_groups[group].rows).sum()
+    }
+
+    /// How many of these row groups there are, and how many bytes some columns have in them.
+    pub(crate) fn needed_size(&self, scan: &Scan, columns: &BTreeSet<usize>) -> (usize, u64) {
+        self.needed(scan).fold((0, 0), |(count, bytes), (file, group)| {
+            let ranges = columns.iter().map(|column| self.files[file].metadata.row_groups[group].range(self.columns[*column].files[file].leaf));
+            (count + 1, bytes + ranges.map(|range| range.end - range.start).sum::<u64>())
+        })
     }
 
     /// Only keeps some of the rows, from many places.

@@ -316,6 +316,31 @@ mod tests {
         }
     }
 
+    /// The same sizes, but asking for them costs nothing, and all keys are different. So the rule also looks at ways that leave out a key.
+    struct Samples<'a>(&'a Joins);
+
+    impl Estimates for Samples<'_> {
+        fn most(&self, _: &Left) -> usize {
+            usize::MAX
+        }
+
+        fn about(&self, left: &[Left]) -> Vec<f64> {
+            left.iter().map(|left| self.0.tables[left.table].schema.estimated_rows as f64).collect()
+        }
+
+        fn price(&self, _: &[Left]) -> usize {
+            0
+        }
+
+        fn reading_texts(&self, _: &Left, _: f64) -> f64 {
+            0.0
+        }
+
+        fn rows_per_key(&self, _: usize, _: &BTreeSet<usize>) -> f64 {
+            1.0
+        }
+    }
+
     fn stages(joins: &Joins, last: Option<usize>) -> Vec<(usize, Vec<usize>, Vec<usize>)> {
         let stages = joins.smallest_first(&[], last, &Sizes(joins));
         assert!(joins.is_valid(&[], &stages), "{stages:?}");
@@ -482,8 +507,9 @@ mod tests {
     /// how many have to add rows without a match at the end, and how many read a table again.
     fn all_stages(joins: &Joins, last: Option<usize>, below: &mut dyn FnMut(usize) -> usize, context: &str) -> [usize; 3] {
         let (mut done, mut marks, mut again) = (vec![], 0, 0);
+        let estimates: &dyn Estimates = if below(2) == 0 { &Sizes(joins) } else { &Samples(joins) };
         loop {
-            let stages = joins.smallest_first(&done, last, &Sizes(joins));
+            let stages = joins.smallest_first(&done, last, estimates);
             assert!(joins.is_valid(&done, &stages), "{context}: {stages:?} after {done:?}");
             again += stages[0].again as usize;
             if let [stage] = &stages[..] {
@@ -531,12 +557,10 @@ mod tests {
         let from = "a JOIN b ON a.x = b.x JOIN c ON b.y = c.y SEMI JOIN d ON a.z < d.z";
         for sizes in [[1000, 10, 1000, 5], [1000, 10, 500, 2000], [10, 1000, 20, 5], [500, 100, 10, 50], [10, 10, 10, 10]] {
             let joins = joins(from, &[("a", sizes[0]), ("b", sizes[1]), ("c", sizes[2]), ("d", sizes[3])]);
-            let stages = joins.smallest_first(&[], None, &Sizes(&joins));
-            for stage in stages.iter().filter(|stage| stage.table < 3 && !stage.keys.is_empty()) {
-                let has_key = |key: &usize| !joins.keys[*key].is_constant;
-                // Unless it's about to be marked by the other side.
-                let is_for_semi_join = joins.links.iter().any(|link| link.keys == stage.keys && link.left.contains(&stage.table));
-                assert!(stage.keys.iter().any(has_key) || is_for_semi_join && stages.iter().any(|other| other.marks == Some(stage.table)), "{sizes:?}: {stages:?}");
+            // `b` is between the other two. If it was the first one of them, these would only have the constant in common.
+            for estimates in [&Sizes(&joins) as &dyn Estimates, &Samples(&joins)] {
+                let stages = joins.smallest_first(&[], None, estimates);
+                assert_ne!(stages.iter().map(|stage| stage.table).find(|table| *table < 3), Some(1), "{sizes:?}: {stages:?}");
             }
         }
     }

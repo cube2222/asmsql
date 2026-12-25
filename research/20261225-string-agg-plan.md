@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25, after [SQLStorm](20261225-optimizer-plan.md#how-we-dont-overfit) had shown that they're missing.
 
-**Status:** proposed, with four [questions](#questions). It's built after window functions and `ROLLUP`, and before cleanups and the optimizer. (Kuba) The design is from Claude.
+**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). It's built after window functions and `ROLLUP`, and before cleanups and the optimizer. The design is from Claude.
 
 ## What queries use
 
@@ -51,8 +51,18 @@ Tried on 2026-12-25 with PostgreSQL 18.7, DuckDB 2.0.1 and DataFusion 56.0.0:
 - **`concat_ws`** leaves out nulls, but not empty strings.
 - **`greatest(1, NULL, 3)`** is 3.
 - **`mod(-7, 3)`** is -1, as for `%`.
-- **`sqrt(-1)`** is an error in PostgreSQL and DataFusion, and `NaN` in DuckDB. **`ln(0)`** is an error in PostgreSQL, and minus infinity in the others.
 - **`initcap`** doesn't exist in DuckDB.
+
+**Math without a real result:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `sqrt(-1)` | Error | `NaN` | Error | Error |
+| `ln(-1)` | Error | `NaN` | `NaN` | Error |
+| `power(-8, 0.5)` | Error | `NaN` | `NaN` | Error |
+| `ln(0)` | Error | -Infinity | -Infinity | -Infinity |
+| `power(0, -1)` | Error | Infinity | Error | Infinity |
+
 
 ## How `string_agg` works
 
@@ -60,9 +70,9 @@ It's similar to a [`median`](20261225-more-functions-plan.md#how-they-work): all
 
 1. **The rows are sorted by group,** and within it by what the order asks for. We have that for medians, and window functions are getting a pass over sorted rows that starts again with each partition.
 2. **The pass first adds up the lengths** of a group, and then copies the texts and separators into one piece of memory. So nothing ever has to grow.
-3. **With `DISTINCT`,** the rows are first grouped by the key and the text, as for [distinct counts](20261224-distinct-plan.md#how-it-works). Then each text is only sorted and copied once.
+3. **With `DISTINCT`,** the rows are first grouped by the key and the text, as for [distinct counts](20261224-distinct-plan.md#how-it-works), together with the first place where each text comes. Then each one is only sorted, by that place, and copied once.
 
-- **Without `ORDER BY`,** the place in the file is the order, as for [`row_number()`](20261225-windows-and-rollup-plan.md#choices). After a join, there's no such order, so any is fine.
+- **Without `ORDER BY`,** the place in the file is the order, also with `DISTINCT`, as for [`row_number()`](20261225-windows-and-rollup-plan.md#choices). After a join, there's no such order, so any is fine.
 - **Generated code does the copying.** It's the same as for [`||`](20261225-more-functions-plan.md#how-they-work), and most texts are short.
 - **An alternative to measure:** each thread keeps a list for each group, and they're put together at the end. For few large groups, that could be faster than sorting.
 - **Memory:** a result can be as large as all of its texts, and counts towards the limit of the query.
@@ -86,7 +96,7 @@ All of them become [generated code](../clarifications.md#code-generation), witho
 
 ## Not included
 
-- **`array_agg`,** because we have no type for lists.
+- **`array_agg`,** because we have no type for lists. Both come after the optimizer, at the same time as `WITH RECURSIVE`. (Kuba)
 - **`LIKE` with a pattern from a column.** Our kernels are generated for one pattern. `x ILIKE '%' || y || '%'` is the usual form, and could become a search for `y` one day.
 - **Sorting by languages,** for `DISTINCT` and `ORDER BY` inside. Texts are compared by their bytes, as everywhere.
 
@@ -106,9 +116,11 @@ One agent, in two steps: the functions first, because they're independent of eve
 - **`string_agg(DISTINCT ...)`** takes at most twice as long as `count(DISTINCT ...)` over the same column, if the texts are short.
 - **All open queries of SQLStorm run** that don't need `WITH RECURSIVE`, lists, or something as rare.
 
-## Questions
+## Choices
 
-1. **`string_agg(DISTINCT x, ', ')` without an order:** I'd sort them, as PostgreSQL does. Then the result is always the same. DuckDB and DataFusion return another order.
-2. **`string_agg` of a number, or without a separator:** I'd allow numbers, as DuckDB and DataFusion do, because it can only mean one thing. Without a separator, I'd make it an error, as PostgreSQL and DataFusion do.
-3. **`sqrt(-1)` and `ln(0)`:** I'd make `sqrt` and `ln` of a negative number an error, as PostgreSQL does, so that mistakes don't go unnoticed. `ln(0)` would be minus infinity, which fits to our `1 / 0`.
-4. **Is the list of functions right?** I left out everything that nothing asks for so far, such as `md5` and `to_char`.
+Kuba decided on 2026-12-25:
+
+1. **`string_agg(DISTINCT x, ', ')` without an order** puts the texts in the order in which they first come, as DuckDB did in our test. PostgreSQL sorts them.
+2. **Numbers are allowed,** as in DuckDB and DataFusion. In PostgreSQL, they need a cast first. **A missing separator is an error,** as in PostgreSQL and DataFusion. DuckDB takes a comma.
+3. **Math without a real result is an error,** and an infinite one is infinity, as for our `1 / 0`.
+4. **The list of functions** is fine as it is.

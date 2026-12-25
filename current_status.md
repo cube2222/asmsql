@@ -10,13 +10,19 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 1. **A settled state:** done at 16:20. All agents had finished, and all 467 tests passed.
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
-3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions. **Both started at 19:00,** in the workspaces `order` (windows) and `distinct` (`ROLLUP`), which were free.
-4. **The [14 queries where we're slower](research/20261225-benchmark-results.md#where-were-slower),** at the same time, with a third agent in the workspace `joins`. Only what helps in general, not just for TPC-DS. (Kuba, 19:00) It leaves everything that rewrites plans to the optimizer, and has parked what it had for that in commit `54e91c44`.
-5. **SQLStorm as a test and benchmark:** `scripts/sqlstorm.py` works. A careful run waits for a quiet machine, because it needs a lot of memory.
-6. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent, once 3 is done. Kuba agreed to the plan. (order from Kuba, 20:30)
-7. **[Cleanups](research/20261225-codebase-review.md):** the review is done, and Kuba chooses from its list. Items 1 to 3 make builds much cheaper and are small, so they should come first, before everything else. Items 4 to 6 belong to the first step of the optimizer.
-8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan at about 19:50. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
+3. **Faster builds, now:** the first three items of the [review](research/20261225-codebase-review.md#worth-it-now), by the main session, in the workspace `json-type`. Kuba agreed at 21:05. All agents wait for builds, so this comes before everything else.
+4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
+   - **Windows** (workspace `order`): whole partitions are done, and their tests are running on the merge. Next are ranks and running totals (step 2), then `rn = 1` and `<= 10` (step 4), and sliding frames last (step 3).
+   - **`ROLLUP`** (workspace `distinct`): the slow version is merged. Next is making each level from the one before.
+5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
+   - Joining a `UNION ALL` without storing it, and reading small tables at the same time: written, and waiting for their tests.
+   - Then grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.
+6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
+7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent, once 4 is done. Kuba agreed to the plan.
+8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
+
+**SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.
 
 **How to work:**
 
@@ -35,7 +41,6 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 ### For Kuba afterwards
 
-- **The [review of the codebase](research/20261225-codebase-review.md)** has a list of cleanups to choose from.
 - **Choices that nobody agreed to yet** are marked with "(Claude)" in the plans for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md).
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
 - **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. PostgreSQL has an error there as well. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files. PostgreSQL rounds them away from 0.

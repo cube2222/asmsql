@@ -269,7 +269,7 @@ So all of them are something for a night, now and then, mostly to check results.
 | | What | Why in this order |
 |---|---|---|
 | **0** | A script that runs SQLStorm and compares results and times with DuckDB | Shows what matters, before anything is built |
-| **1** | The new structure, with facts and needs, and with what sources can do. Everything that exists moves there, and nothing gets faster | The largest risk, so without anything new |
+| **1** | The new structure, with facts and needs, and with what sources can do. Everything that exists moves there, and nothing gets faster. Items 4 to 6 of the [review](20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step) belong to it | The largest risk, so without anything new |
 | **2** | Which rows are needed: `WITH`, `HAVING`, sides of a `UNION ALL` | There's an experiment that works |
 | **3** | Duplicates, unique and decided columns | Needs the structure |
 | **4** | Planning again after each part, with everything that was learned, and a record of all decisions | Today that only exists for joins |

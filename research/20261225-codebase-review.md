@@ -2,7 +2,7 @@
 
 Kuba asked on 2026-12-25 whether cleanups are worth it before the [optimizer](20261225-optimizer-plan.md), if they make later work a lot faster. An agent read and measured for that, without changing anything.
 
-**Status:** a list for Kuba to choose from. Nothing is decided or built yet. All suggestions are from Claude. "Measured" is CPU time on a busy Graviton5, once for each case.
+**Status:** Kuba agreed on 2026-12-25 to build items 1 to 3 right away, and items 4 to 6 as a part of the optimizer's first step. The others are open. All suggestions are from Claude. "Measured" is CPU time on a busy Graviton5, once for each case.
 
 **In short: the code is in good shape,** and the time goes into builds. Three small changes should cut that to about a third.
 

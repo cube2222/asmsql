@@ -200,6 +200,25 @@ pub mod tests {
         }
     }
 
+    /// The number of sequences is stored in another way if there are more than 32,511 of them.
+    #[test]
+    fn many_sequences() {
+        let mut random = Random(5);
+        for count in [127, 128, 32_511, 32_512, 40_000] {
+            let mut data: Vec<u8> = (0..500).map(|_| random.below(256) as u8).collect();
+            let mut sequences = vec![];
+            for i in 0..count {
+                let distance = 3 + random.below(200);
+                data.extend_from_within(data.len() - distance..data.len() - distance + 3);
+                sequences.push(random_zstd::sequence(distance, if i == 0 { 500 } else { 0 }, 3));
+            }
+            sequences.push(random_zstd::sequence(0, 0, 0));
+            let page = random_zstd::with_matches(&data, &sequences, &mut |n| random.below(n));
+            assert!(page.len() < data.len(), "it should be compressed");
+            check(&page, &data, &format!("{count} sequences"));
+        }
+    }
+
     /// The highest levels have the longest matches and the most different tables.
     #[test]
     fn all_levels() {

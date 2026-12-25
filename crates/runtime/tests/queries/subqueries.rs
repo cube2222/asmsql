@@ -511,6 +511,45 @@ fn with_the_same_key() {
     compare_fixed("the same key", &queries.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
+/// Subqueries in `FROM` that use the tables before them, with the word for that or without.
+#[test]
+fn tables_that_use_the_ones_before() {
+    let subqueries = [
+        "SELECT * FROM b WHERE b.k = a.k",
+        "SELECT b.id, b.x + a.x AS x FROM b WHERE b.k = a.k AND b.x > a.x",
+        "SELECT max(x) AS x, count(*) AS id FROM b WHERE b.k = a.k",
+        "SELECT x, count(*) AS id FROM b WHERE b.k = a.k GROUP BY x",
+        "SELECT DISTINCT x, a.m AS id FROM b WHERE b.k = a.k",
+        "SELECT x, id FROM b WHERE b.k = a.k ORDER BY x DESC NULLS LAST, id LIMIT 2",
+        "SELECT a.x + 1 AS x, a.id + 2 AS id",
+        "SELECT b.id, c.x FROM b LEFT JOIN c ON b.m = c.m WHERE b.k = a.k",
+        "SELECT id, x FROM b WHERE b.k = a.k AND EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.k = a.k)",
+        "SELECT id, x FROM (SELECT * FROM b WHERE b.k = a.k) AS t WHERE x > a.x",
+    ];
+    let mut queries = vec![];
+    for of in subqueries {
+        queries.extend([
+            format!("SELECT a.id, s.x, s.id FROM a, LATERAL ({of}) AS s"),
+            format!("SELECT a.id, s.x, s.id FROM a, ({of}) AS s WHERE s.x > 3"),
+            format!("SELECT a.id, s.x, s.id FROM a CROSS JOIN LATERAL ({of}) AS s"),
+            format!("SELECT a.id, s.x, s.id FROM a JOIN LATERAL ({of}) AS s ON s.x < a.x"),
+            format!("SELECT a.id, s.x, s.id FROM a LEFT JOIN LATERAL ({of}) AS s ON true"),
+            format!("SELECT a.id, s.x, s.id FROM a LEFT JOIN ({of}) AS s ON s.x > 3 WHERE a.x > 0"),
+            format!("SELECT a.id, d.id, s.x, s.id FROM d LEFT JOIN a ON a.id = d.k LEFT JOIN LATERAL ({of}) AS s ON true"),
+            format!("SELECT a.id, d.id, s.x FROM a, LATERAL ({of}) AS s LEFT JOIN d ON d.k = s.x"),
+            format!("SELECT id, (SELECT sum(s.x) FROM c, LATERAL ({of}) AS s WHERE c.m = a.m) FROM a"),
+        ]);
+    }
+    queries.extend([
+        "SELECT a.id, s.n, t.x FROM a, (SELECT max(b.x) AS n FROM b WHERE b.k = a.k) AS s, (SELECT min(c.x) AS x FROM c WHERE c.k = a.k AND c.x < s.n) AS t".into(),
+        "SELECT a.id, t.n FROM a, LATERAL (SELECT s.n FROM (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s) AS t".into(),
+        "SELECT a.id, s.x, t.y FROM a, LATERAL (SELECT a.x + 1 AS x) AS s, LATERAL (SELECT s.x * 2 AS y) AS t".into(),
+        "SELECT a.k, sum(s.n) FROM a, LATERAL (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s GROUP BY a.k HAVING sum(s.n) > 2".into(),
+        "SELECT a.id, s.id FROM a JOIN c ON a.k = c.k, LATERAL (SELECT id FROM b WHERE b.k = c.k AND b.m = a.m) AS s".into(),
+    ]);
+    compare_fixed("lateral", &queries.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
 /// All that connects these with the query around them are equalities.
 #[test]
 fn connected_by_equalities() {

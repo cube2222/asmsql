@@ -412,8 +412,9 @@ impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
 struct Look {
     /// The names that it uses from the queries around it.
     outer: Vec<Used>,
-    /// The types of its columns.
+    /// The types of its columns, and their names.
     types: Vec<Type>,
+    names: Vec<String>,
 }
 
 /// A name from outside.
@@ -696,13 +697,48 @@ impl<'a> Context<'a> {
         let look = self.look(query, clauses, &mut NoColumns(around))?;
         let names = look.outer.iter().map(|used| Ok((used.name.clone(), outer.column(&used.name)?))).collect::<Result<Vec<_>>>()?;
         let (values, exprs) = outer.some_values(self, names);
+        let (columns, tree, on) = self.joined_with(query, clauses, &look, values, exprs, inputs)?;
+        outer.link(on);
+        Ok((columns, tree))
+    }
+
+    /// The names that a subquery in `FROM` uses from the tables before it, or from the query around these.
+    pub fn names_from(&self, query: &ast::Query, clauses: &Clauses, scope: &mut dyn Scope) -> Result<Vec<ast::Expr>> {
+        Ok(self.look(query, clauses, scope)?.outer.iter().map(|used| used.name.clone()).collect())
+    }
+
+    /// A subquery in `FROM` that uses the tables before it. The scope is theirs, and the level has their rows. If all joins are inner
+    /// ones, `can_merge` is set. Also returns what has to be true for its rows to match.
+    pub fn lateral(&self, query: &ast::Query, clauses: &Clauses, can_merge: bool, level: &Level, scope: &mut dyn Scope) -> Result<(Inputs, Columns, JoinTree, Option<Expr>)> {
+        let look = self.look(query, clauses, scope)?;
+        let mut inputs = level.next_inputs();
+        if self.is_looking() {
+            let schema = Schema::unknown(look.names.iter().cloned().zip(look.types.iter().copied()));
+            let (columns, tree) = inputs.add_table(Origin::Joined, schema);
+            return Ok((inputs, columns, tree, None));
+        }
+        if can_merge && clauses.is_only_about_rows()? && clauses.from.is_inner() && look.outer.iter().all(|used| !used.elsewhere) {
+            let (columns, tree) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
+            return Ok((inputs, columns, tree, None));
+        }
+        let names = look.outer.iter().map(|used| Ok((used.name.clone(), scope.column(&used.name)?.expect("it's a name")))).collect::<Result<Vec<_>>>()?;
+        let (values, exprs) = level.values(self, names);
+        // The rows before it may have been stored just now.
+        let mut inputs = level.next_inputs();
+        let (columns, tree, on) = self.joined_with(query, clauses, &look, values, exprs, &mut inputs)?;
+        Ok((inputs, columns, tree, Some(on)))
+    }
+
+    /// Adds the result of a subquery for some values. Also returns the condition that these are the same as the ones of the outer rows,
+    /// given what they are there.
+    fn joined_with(&self, query: &ast::Query, clauses: &Clauses, look: &Look, values: Values, exprs: Vec<Expr>, inputs: &mut Inputs) -> Result<(Columns, JoinTree, Expr)> {
         let is_single = clauses.is_grouped()? && super::keys(clauses.select)?.is_empty();
-        let query = if is_single { self.only_row(id(query), clauses, &look, &values)? } else { clauses.resolve(self, None, &Carried { outer: Some(values), ..Carried::default() })? };
+        let query = if is_single { self.only_row(id(query), clauses, look, &values)? } else { clauses.resolve(self, None, &Carried { outer: Some(values), ..Carried::default() })? };
         let schema = query.schema();
         let (Columns { supported: mut columns, unsupported }, tree) = inputs.add_table(Origin::Query(self.add(query)), schema);
         let own = columns.split_off(columns.len() - exprs.len());
-        exprs.into_iter().zip(own).for_each(|(expr, own)| outer.link(types::same_or_null(expr, own.expr)));
-        Ok((Columns { supported: columns, unsupported }, tree))
+        let on = exprs.into_iter().zip(own).map(|(expr, own)| types::same_or_null(expr, own.expr)).reduce(types::and);
+        Ok((Columns { supported: columns, unsupported }, tree, on.expect("it depends on something")))
     }
 
     /// A query with aggregates but without groups, for each of some values. There's a row for all of them.
@@ -736,7 +772,8 @@ impl<'a> Context<'a> {
         state.queries.truncate(queries);
         state.first.truncate(first);
         state.named.retain(|_, number| *number < queries);
-        let look = Rc::new(Look { outer: recorder.used.into_inner(), types: resolved?.types() });
+        let resolved = resolved?;
+        let look = Rc::new(Look { outer: recorder.used.into_inner(), types: resolved.types(), names: resolved.names });
         state.looks.insert(id(query), look.clone());
         Ok(look)
     }

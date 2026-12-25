@@ -1125,8 +1125,9 @@ mod tests {
         // The first one of two with the same name.
         same("select k from (select * from a, b where a.k = b.k)", "select a.k from a, b where a.k = b.k");
         assert!(matches!(joined("select k from (select k from a) as s, (select k from b) as t"), Err(Error::AmbiguousName(_))));
-        // A subquery can't see the tables next to it.
-        assert!(matches!(joined("select a.k from a, (select b.k from b where a.k = b.k) as s"), Err(Error::UnknownColumn(_))));
+        // A subquery can use the tables before it, but not the ones after it.
+        assert_eq!(joined("select a.k from a, (select b.k from b where a.k = b.k) as s").unwrap(), joined("select a.k from a, b where a.k = b.k").unwrap());
+        assert!(matches!(joined("select a.k from (select b.k from b where a.k = b.k) as s, a"), Err(Error::UnknownColumn(_))));
     }
 
     #[test]
@@ -1196,7 +1197,6 @@ mod tests {
             "select sum(a) from (select a, url from ints)",
             "select sum(a) from (select a from ints) as t (a, v)",
             "select sum(a) from (select a from ints union all select a from ints)",
-            "select sum(a) from lateral (select a from ints)",
             "select sum(a) from (from ints)",
             "select sum(a) from ints where a in (select a from ints)",
             "with recursive t as (select a from ints) select sum(a) from t",

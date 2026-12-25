@@ -132,7 +132,9 @@ impl Joins {
         let rows = self.stored_rows(table, stage, finished, owner);
         let number = column - self.tables[owner].first;
         let nullable = find(owner, finished).columns[&number].nullable;
-        table.joined_position(JoinedColumn { value: JoinedValue::Column { rows, table: owner, column: number, functions }, ty: value.ty.stored(), nullable })
+        // Results of functions can be narrower than their type.
+        let ty = functions.last().map_or(value.ty.stored(), |function| function.stored());
+        table.joined_position(JoinedColumn { value: JoinedValue::Column { rows, table: owner, column: number, functions }, ty, nullable })
     }
 
     /// The position of the rows of a stored table that match.

@@ -74,6 +74,26 @@ pub struct Scan {
     pub best_first: Option<(FirstKey, usize)>,
 }
 
+impl Scan {
+    /// The positions of the columns that filters and lookups need, as far as they are from the table itself.
+    pub fn read_by_filters(&self) -> BTreeSet<usize> {
+        let pipelines = self.filters.iter().chain(self.lookups.iter().map(|lookup| &lookup.key.pipeline));
+        pipelines.flat_map(|pipeline| pipeline.reads()).flat_map(|position| self.read_for(position)).collect()
+    }
+
+    fn read_for(&self, position: usize) -> Vec<usize> {
+        let comparison = match self.columns.get(position) {
+            Some(PipelineColumn { comparison: None, .. }) => return vec![position],
+            Some(PipelineColumn { comparison, .. }) => comparison.map(|(_, sides)| sides),
+            None => match position.checked_sub(self.columns.len() + self.lookups.len()).map(|number| &self.joined[number].value) {
+                Some(JoinedValue::Comparison(_, sides)) => Some(*sides),
+                _ => None,
+            },
+        };
+        comparison.iter().flatten().flat_map(|side| self.read_for(*side)).collect()
+    }
+}
+
 /// Only keeps the rows that have a match in a table that was stored before. Which rows these are can be asked for like a
 /// column, whose position is the one after all columns of the scan, plus the number of the lookup.
 #[derive(Debug)]

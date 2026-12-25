@@ -57,8 +57,7 @@ struct Field {
 
 impl<'a> ScanPlan<'a> {
     pub fn new(table: &LineTable, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
-        let sides = |column: usize| scan.columns[column].comparison.map_or(vec![column], |(_, sides)| sides.to_vec());
-        let filtered: Vec<usize> = scan.filters.iter().chain(scan.lookups.iter().map(|lookup| &lookup.key.pipeline)).flat_map(|filter| filter.reads()).flat_map(sides).collect();
+        let filtered = scan.read_by_filters();
         let field = |(column, outputs): (usize, Vec<usize>)| {
             let ty = table.columns[column].ty;
             Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), outputs }

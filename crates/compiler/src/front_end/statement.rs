@@ -1,9 +1,9 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
 use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported};
-use crate::{Error, Known, Origin, Program, Query, Result, Schema, SubqueryId};
+use crate::{Error, Known, Program, Query, Result, Schema, SubqueryId};
 use sqlparser::{
-    ast::{self, ObjectNamePart, SetExpr, Visit, VisitMut, Visitor, VisitorMut},
+    ast::{self, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visit, VisitMut, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
@@ -55,7 +55,7 @@ pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::resu
     let schemas = statement.tables.iter().map(|name| &name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
     let mut program = statement.program(&schemas, &Known::default())?;
     let query = program.queries.swap_remove(program.root);
-    let is_only = program.first.is_empty() && !query.plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_)));
+    let is_only = program.first.is_empty() && query.plan.tables().iter().all(|(origin, _)| origin.queries().is_empty());
     if is_only { Ok(query) } else { Ok(unsupported("subqueries that have to run on their own")?) }
 }
 
@@ -144,26 +144,53 @@ fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError
     Parser::new(&QueryDialect).with_recursion_limit(DEEPEST).with_tokens_with_locations(result).parse_statements()
 }
 
-/// Turns everything that isn't a `SELECT` into one. So `VALUES (1), (2) LIMIT 1` becomes `SELECT * FROM (VALUES (1), (2)) LIMIT 1`.
+/// Turns everything that isn't a `SELECT` into one. So `VALUES (1), (2) LIMIT 1` becomes `SELECT * FROM (VALUES (1), (2)) LIMIT 1`, and
+/// `a UNION b ORDER BY x` becomes `SELECT * FROM (a UNION b) ORDER BY x`.
 #[derive(Default)]
 struct OnlySelects {
-    /// The addresses of subqueries in `FROM` that are only a list of values, which stay as they are.
+    /// The addresses of the subqueries in `FROM`. If they are only a list of values, or `UNION` and so on, they stay as they are.
     in_from: Vec<usize>,
+    /// The same for other places where that's possible for `UNION`, but not for values.
+    others: Vec<usize>,
     /// How many were added.
     added: u64,
+}
+
+/// A query that is known to be valid.
+fn parsed(sql: &str) -> Box<ast::Query> {
+    let Some(ast::Statement::Query(query)) = statements(sql).expect("it's valid").pop() else { unreachable!("it's a query") };
+    query
 }
 
 fn address(query: &ast::Query) -> usize {
     std::ptr::from_ref(query).addr()
 }
 
+/// Whether something goes on with a side without brackets, as in `a UNION b UNION c`. Then all of them are sides of the same operation, which
+/// makes a difference for types.
+fn is_same_union(operation: (SetOperator, SetQuantifier), side: &SetExpr) -> bool {
+    let is_simple = operation.0 == SetOperator::Union && !matches!(operation.1, SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName);
+    is_simple && matches!(side, SetExpr::SetOperation { op, set_quantifier, .. } if (*op, *set_quantifier) == operation)
+}
+
+impl OnlySelects {
+    /// Turns a side of `UNION` and so on into a query, unless it's one already.
+    fn make_query(&mut self, side: &mut Box<SetExpr>) {
+        if !matches!(**side, SetExpr::Query(_)) {
+            let mut query = parsed("SELECT 1");
+            std::mem::swap(&mut query.body, side);
+            **side = SetExpr::Query(query);
+        }
+        let SetExpr::Query(query) = &**side else { unreachable!("it was turned into one") };
+        self.others.push(address(query));
+    }
+}
+
 impl VisitorMut for OnlySelects {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, table: &mut ast::TableFactor) -> ControlFlow<()> {
-        if let ast::TableFactor::Derived { subquery, .. } = table
-            && matches!(&*subquery.body, SetExpr::Values(values) if values.to_string() == subquery.to_string())
-        {
+        if let ast::TableFactor::Derived { subquery, .. } = table {
             self.in_from.push(address(subquery));
         }
         ControlFlow::Continue(())
@@ -175,9 +202,15 @@ impl VisitorMut for OnlySelects {
         {
             *query = (**inner).clone();
         }
-        if matches!(*query.body, SetExpr::Values(_) | SetExpr::Query(_)) && !self.in_from.contains(&address(query)) {
-            let mut all = statements("SELECT * FROM (SELECT 1)").expect("it's valid");
-            let Some(ast::Statement::Query(mut all)) = all.pop() else { unreachable!("it's a query") };
+        self.others.extend(query.with.iter().flat_map(|with| &with.cte_tables).map(|named| address(&named.query)));
+        let (is_in_from, is_other) = (self.in_from.contains(&address(query)), self.others.contains(&address(query)));
+        let stays = match &*query.body {
+            SetExpr::Values(_) => is_in_from && query.body.to_string() == query.to_string(),
+            SetExpr::SetOperation { .. } => (is_in_from || is_other) && query.body.to_string() == query.to_string(),
+            body => !matches!(body, SetExpr::Query(_)),
+        };
+        if !stays {
+            let mut all = parsed("SELECT * FROM (SELECT 1)");
             std::mem::swap(&mut all.body, &mut query.body);
             let SetExpr::Select(select) = &mut *query.body else { unreachable!("it's a `SELECT`") };
             // A place that nothing else has, because lines start at 1.
@@ -185,6 +218,16 @@ impl VisitorMut for OnlySelects {
             select.select_token.0.span.start = Location { line: 0, column: self.added };
             let ast::TableFactor::Derived { subquery, .. } = &mut select.from[0].relation else { unreachable!("it's a subquery") };
             *subquery = all;
+        }
+        let mut next = &mut query.body;
+        while let SetExpr::SetOperation { op, set_quantifier, left, right } = &mut **next {
+            self.make_query(right);
+            if is_same_union((*op, *set_quantifier), left) {
+                next = left;
+            } else {
+                self.make_query(left);
+                break;
+            }
         }
         ControlFlow::Continue(())
     }

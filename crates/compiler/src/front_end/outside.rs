@@ -11,7 +11,7 @@
 use super::{expression::is_aggregate, subqueries::Context, unsupported};
 use crate::{Error, Result};
 use sqlparser::{
-    ast::{self, Ident, ObjectNamePart, Visit, VisitMut, Visitor, VisitorMut},
+    ast::{self, Ident, ObjectNamePart, SetExpr, Visit, VisitMut, Visitor, VisitorMut},
     tokenizer::Location,
 };
 use std::ops::ControlFlow;
@@ -96,6 +96,11 @@ pub fn without_marks(text: String) -> String {
     text.replace(&format!("{MARK}."), "")
 }
 
+/// The queries on both sides of a `UNION` are as far in as all of it.
+fn is_level(query: &ast::Query) -> bool {
+    !matches!(*query.body, SetExpr::SetOperation { .. })
+}
+
 /// Finds the aggregates that belong to a query, each of them once. They can also be in a subquery of it.
 #[derive(Default)]
 pub struct FindAggregates {
@@ -107,13 +112,13 @@ pub struct FindAggregates {
 impl Visitor for FindAggregates {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.subqueries += 1;
+    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+        self.subqueries += is_level(query) as usize;
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.subqueries -= 1;
+    fn post_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+        self.subqueries -= is_level(query) as usize;
         ControlFlow::Continue(())
     }
 

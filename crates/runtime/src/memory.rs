@@ -132,8 +132,6 @@ const MOVED: usize = 1 << 16;
 struct Part<'a> {
     values: &'a mut [u8],
     valid: &'a mut [u8],
-    /// Where the column is in the rows of the result.
-    from: &'a OutputColumn,
     found: &'a mut Found,
 }
 
@@ -145,9 +143,9 @@ struct Found {
 }
 
 impl Part<'_> {
-    /// Moves some rows of the result to this place.
-    fn fill(&mut self, at: usize, rows: &[i64], width: usize) {
-        let OutputColumn { ty, value, present } = *self.from;
+    /// Moves some rows of a result to this place. `from` is where the column is in there.
+    fn fill(&mut self, at: usize, rows: &[i64], from: OutputColumn, width: usize) {
+        let OutputColumn { ty, value, present } = from;
         let stored = ty.stored();
         let is_present = |row: &[i64]| present.is_none_or(|present| row[present] == 1);
         let values = &mut self.values[at * stored.width()..];
@@ -165,6 +163,9 @@ impl Part<'_> {
                 self.valid[(at + i) / 8] |= (is_present(row) as u8) << ((at + i) % 8);
                 self.found.has_nulls |= !is_present(row);
             }
+        } else {
+            // Other results can have nulls in this column.
+            set_bits(self.valid, at..at + rows().len());
         }
         if stored != ColumnType::Text {
             for row in rows().filter(|row| is_present(row)) {
@@ -173,6 +174,20 @@ impl Part<'_> {
                 (self.found.min, self.found.max) = (self.found.min.min(number), self.found.max.max(number));
             }
         }
+    }
+}
+
+fn set_bits(bits: &mut [u8], range: Range<usize>) {
+    let mask = |range: Range<usize>| (((1u32 << range.len()) - 1) << range.start) as u8;
+    let (first, last) = (range.start / 8, range.end / 8);
+    if first == last {
+        bits[first] |= mask(range.start % 8..range.end % 8);
+        return;
+    }
+    bits[first] |= mask(range.start % 8..8);
+    bits[first + 1..last].fill(u8::MAX);
+    if range.end % 8 > 0 {
+        bits[last] |= mask(0..range.end % 8);
     }
 }
 
@@ -186,35 +201,46 @@ pub struct MemoryTable {
 }
 
 impl MemoryTable {
-    /// The result of a query, which has some of these columns, with these numbers.
-    pub(crate) fn of_result(rows: Rows, outputs: &[usize], columns: &[Column], threads: usize) -> Self {
-        let (count, width) = (rows.len(), rows.width());
-        let of: Vec<&OutputColumn> = rows.columns().iter().take(outputs.len()).collect();
-        let mut values: Vec<Vec<u8>> = of.iter().map(|column| vec![0; count.next_multiple_of(ROWS_PER_STEP) * column.ty.stored().width() + TEXT_SLACK]).collect();
-        let mut valid: Vec<Vec<u8>> = of.iter().map(|_| vec![0; count.div_ceil(64) * 8]).collect();
+    /// The results of some queries, one after the other. Each of them has some of these columns, with these numbers, and only the ones that
+    /// all of them have stay.
+    pub(crate) fn of_results(mut results: Vec<(Rows, &[usize])>, columns: &[Column], threads: usize) -> Self {
+        // With `LIMIT 0`, a query doesn't even run, so it has no columns.
+        results.retain(|(rows, _)| !rows.columns().is_empty());
+        let count = results.iter().map(|(rows, _)| rows.len()).sum::<usize>();
+        let first: &[usize] = results.first().map_or(&[], |(_, outputs)| *outputs);
+        let outputs: Vec<usize> = first.iter().filter(|number| results.iter().all(|(_, outputs)| outputs.contains(number))).copied().collect();
+        let types: Vec<Type> = outputs.iter().map(|number| columns[*number].ty).collect();
+        // Where they are in each result.
+        let places = |(rows, own): &(Rows, &[usize])| -> Vec<OutputColumn> {
+            outputs.iter().map(|number| rows.columns()[own.iter().position(|own| own == number).expect("all of them have it")]).collect()
+        };
+        let from: Vec<Vec<OutputColumn>> = results.iter().map(places).collect();
+        let mut values: Vec<Vec<u8>> = types.iter().map(|ty| vec![0; count.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK]).collect();
+        let mut valid: Vec<Vec<u8>> = types.iter().map(|_| vec![0; count.div_ceil(64) * 8]).collect();
         let nothing = Found { min: i64::MAX, max: i64::MIN, has_nulls: false };
-        let mut found = vec![vec![nothing; count.div_ceil(MOVED)]; of.len()];
+        let mut found = vec![vec![nothing; count.div_ceil(MOVED)]; types.len()];
         // Each task has a part of every column.
         let mut tasks: Vec<Vec<Part>> = (0..count.div_ceil(MOVED)).map(|_| vec![]).collect();
-        for (((from, values), valid), found) in of.iter().zip(&mut values).zip(&mut valid).zip(&mut found) {
-            let parts = values.chunks_mut(MOVED * from.ty.stored().width()).zip(valid.chunks_mut(MOVED / 8)).zip(found);
+        for (((ty, values), valid), found) in types.iter().zip(&mut values).zip(&mut valid).zip(&mut found) {
+            let parts = values.chunks_mut(MOVED * ty.stored().width()).zip(valid.chunks_mut(MOVED / 8)).zip(found);
             for (task, ((values, valid), found)) in tasks.iter_mut().zip(parts) {
-                task.push(Part { values, valid, from, found });
+                task.push(Part { values, valid, found });
             }
         }
-        let pieces: Vec<&[i64]> = rows.pieces().collect();
-        let starts: Vec<usize> = pieces.iter().scan(0, |next, piece| Some(std::mem::replace(next, *next + piece.len() / width))).collect();
+        let pieces: Vec<(&[i64], usize, &[OutputColumn])> = results.iter().zip(&from).flat_map(|((rows, _), from)| rows.pieces().map(|piece| (piece, rows.width(), &from[..]))).collect();
+        let starts: Vec<usize> = pieces.iter().scan(0, |next, (piece, width, _)| Some(std::mem::replace(next, *next + piece.len() / width))).collect();
         let run = |number: usize, mut parts: Vec<Part>| {
             let (mut row, end) = (number * MOVED, count.min((number + 1) * MOVED));
             let mut piece = starts.partition_point(|start| *start <= row) - 1;
             while row < end {
+                let (numbers, width, places) = pieces[piece];
                 let from = row - starts[piece];
                 // Few enough that they stay in the cache until all columns have them.
-                let rows = (pieces[piece].len() / width - from).min(end - row).min(BATCH);
-                let part = &pieces[piece][from * width..(from + rows) * width];
-                parts.iter_mut().for_each(|column| column.fill(row - number * MOVED, part, width));
+                let rows = (numbers.len() / width - from).min(end - row).min(BATCH);
+                let part = &numbers[from * width..(from + rows) * width];
+                parts.iter_mut().zip(places).for_each(|(column, from)| column.fill(row - number * MOVED, part, *from, width));
                 row += rows;
-                piece += (from + rows == pieces[piece].len() / width) as usize;
+                piece += (from + rows == numbers.len() / width) as usize;
             }
         };
         let threads = threads.min(tasks.len());
@@ -225,10 +251,9 @@ impl MemoryTable {
             work();
         });
         drop(tasks);
-        let types: Vec<Type> = of.iter().map(|column| column.ty).collect();
-        let texts = rows.into_texts();
+        let texts: Arc<dyn Any + Send + Sync> = Arc::new(results.into_iter().map(|(rows, _)| rows.into_texts()).collect::<Vec<_>>());
         let mut table = MemoryTable { names: columns.iter().map(|column| column.name.clone()).collect(), columns: vec![None; columns.len()], types: columns.iter().map(|column| column.ty).collect(), rows: count };
-        for ((((number, ty), values), valid), found) in outputs.iter().zip(types).zip(values).zip(valid).zip(found) {
+        for ((((number, ty), values), valid), found) in outputs.into_iter().zip(types).zip(values).zip(valid).zip(found) {
             let all = found.into_iter().fold(nothing, |a, b| Found { min: a.min.min(b.min), max: a.max.max(b.max), has_nulls: a.has_nulls || b.has_nulls });
             let (min, max) = match ty {
                 _ if ty.is_text() => Column::widest(ty),
@@ -236,7 +261,7 @@ impl MemoryTable {
                 _ if all.min > all.max => (0, 0),
                 _ => (all.min, all.max),
             };
-            table.columns[*number] = Some(MemoryColumn { ty, rows: count, values, valid: all.has_nulls.then_some(valid), min, max, _texts: texts.clone() });
+            table.columns[number] = Some(MemoryColumn { ty, rows: count, values, valid: all.has_nulls.then_some(valid), min, max, _texts: texts.clone() });
         }
         table
     }

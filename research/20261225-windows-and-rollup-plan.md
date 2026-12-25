@@ -1,0 +1,192 @@
+# Window functions and `ROLLUP`: detailed plan
+
+Kuba asked for this plan on 2026-12-25, and wants to check it before anything is built.
+
+**Status:** waiting for Kuba. Nothing here is agreed or built yet. The [questions](#questions-for-kuba) are at the end. The design is from Claude, unless it says something else.
+
+## In short
+
+- **Window functions add a column to each row** that depends on other rows, such as the rank within a group, or a running total. `ROLLUP` groups by several keys, and adds subtotals.
+- **Functions over a whole partition don't need any sorting.** `sum(x) OVER (PARTITION BY p)` is a grouping that's joined with its own rows, and we have both.
+- **Everything with an order sorts the rows once,** by the partition and then the order, with the sorting that we have. After that, one pass over the sorted rows calculates all functions.
+- **The latest row for each key,** probably the most common use, only keeps the best rows of each partition while reading, and never sorts the rest.
+- **`ROLLUP` groups once by all keys,** and makes each subtotal from the groups before it, not from the rows.
+- **With both, all of TPC-DS should run.** The last 21 of its 99 queries need them.
+
+## What queries need
+
+**All windows in TPC-DS,** found by a script:
+
+| What | Queries |
+|---|---|
+| `rank()` with an order | 36, 44, 47, 49, 57, 67, 70, 86 |
+| `sum` or `avg` over a whole partition, always of another aggregate, such as `sum(sum(x)) OVER (PARTITION BY c)` | 12, 20, 47, 53, 57, 63, 89, 98 |
+| A running `sum` or `max`, with `ROWS UNBOUNDED PRECEDING` | 51 |
+| `ROLLUP`, some with `grouping()` | 5, 14, 18, 22, 36, 67, 70, 77, 80, 86 |
+
+- **They're simple.** There isn't a single sliding frame, no `lag`, and no `row_number`. So TPC-DS says little about what people use, and most tests and benchmarks have to be our own.
+- **Q67 is the hardest:** a `ROLLUP` over eight keys, and then the best 100 of each category by `rank`.
+
+**What else is common,** from Claude's experience and not measured: the latest row for each key with `row_number() = 1`, changes from one row to the next with `lag`, running totals, moving averages over some rows or days, and shares of a total.
+
+## What others do
+
+### The paper
+
+[Leis et al. 2015](https://www.vldb.org/pvldb/vol8/p1058-leis.pdf) describe the operator in HyPer, which compiles queries as we do. We read all of it except for the appendices.
+
+- **Sorting is nearly everything.** For `rank` over 10M rows on 6 cores, partitioning took 32 to 46 ms, sorting 139 to 198, and the function itself 6 to 12. (table 2)
+- **They put the rows into 1,024 parts by the hash of the partition,** and then sort each part by partition and order. It hardly matters how many partitions there are: 197 ms with 10M of them, and 239 with a single one. (sections 3.2 and 5.4)
+- **Giving each partition to one thread isn't enough.** If half of the rows are in one partition, that was only 1.9 times as fast as one thread, but 5.9 times if large partitions are split between threads. (section 5.5)
+- **There are four ways for aggregates over a frame:** start again for each row, keep adding while the frame only grows, also remove what leaves the frame, or a tree of partial results, the segment tree. The first two get quadratic with sliding frames. The tree never does, and also lets several threads share one partition, but costs more for simple frames. (section 4.3)
+- **They choose from the query alone,** and take the tree whenever something could get quadratic, because it's still small next to sorting. (section 4.3.5)
+- **16 children per node** work well in the tree, which then takes 3.3% more memory. (section 5.8)
+
+### DuckDB
+
+From three of its articles, [2021](https://duckdb.org/2021/10/13/windowing.html), [2025](https://duckdb.org/2025/02/10/window-catchup.html), and [later in 2025](https://duckdb.org/2025/02/14/window-flying.html). An agent read them.
+
+- **It follows the paper,** with 1,024 parts and segment trees. Before version 1.1, each partition had only one thread.
+- **An aggregate over a whole partition** is calculated once for each partition, but the rows are still partitioned and stored.
+- **Without partitions and order,** many functions run while reading, such as `row_number() OVER ()`.
+- **The last row of each group is slow** with `rank`: 13 seconds in a user's example, against half a second with a join. The articles don't mention anything special for that.
+
+### Measured today
+
+CPU time in ms, on 20M rows and a busy Graviton5 with 4 cores, so these are rough. Ours is what we can do today, written by hand:
+
+| | Partitions | DuckDB | DataFusion | Ours, by hand |
+|---|---|---|---|---|
+| `sum(x) OVER (PARTITION BY p)` | 102 | 580 | 980 | 110, as a grouping with a join |
+| | 99,000, very uneven | 1,040 | 1,800 | 250 |
+| | 1M | 1,890 | 2,400 | 260 |
+| `rank() OVER (PARTITION BY p ORDER BY x)` | 102 | 2,230 | 4,750 | 150, only for sorting and a median |
+| | 99,000, very uneven | 3,220 | 5,180 | 210 |
+| | 1M | 2,000 | 5,090 | 270 |
+| Running sum over everything | 1 | 2,940 | 5,110 | - |
+
+- **The second part isn't a fair comparison,** because our sorting for a median doesn't return any rows. It only shows that the largest part of the work is fast already.
+
+The script wasn't kept.
+
+### What they mean
+
+PostgreSQL 18.7, DuckDB 2.0.1 and DataFusion 56.0.0 returned the same for everything that we tried on 2026-12-25 and that they all can run: ranks with ties, default frames, `lag` and `lead`, `ROWS` and `RANGE`, nulls in the order, `ROLLUP`, and `GROUPING SETS`. So we do the same. The details that are easy to get wrong:
+
+- **With an order, the default frame ends at the last row with the same key,** and not at the current row. So `sum(x) OVER (ORDER BY o)` is the same for all rows with the same `o`.
+- **So `last_value(x) OVER (ORDER BY o)`** isn't the last value of the partition.
+- **A `ROLLUP` over no rows** still has the row for the total.
+- **`QUALIFY`** is a filter on window functions. DuckDB and DataFusion have it, and PostgreSQL doesn't.
+- **`count(DISTINCT x) OVER (...)`** isn't possible in PostgreSQL.
+
+## How window functions work
+
+### Over a whole partition
+
+**`sum(x) OVER (PARTITION BY p)` becomes a grouping with a join:** the rows are stored, grouped by `p`, and joined with their groups, where null matches null. Without `PARTITION BY`, the groups are a single row, and it's a constant.
+
+- **All aggregates work like that,** also `median`, `stddev` and `DISTINCT`, because it's an ordinary grouping.
+- **Nothing is sorted,** and one large partition is no problem, because grouping and joins share work between threads already.
+- **If the rows come from a table with few conditions,** reading the table twice could be faster than storing the rows. That has to be measured.
+
+### With an order
+
+1. **Rows are packed into numbers,** as for [`ORDER BY`](20261223-sorting-results.md#rows-are-large-numbers): the partition first, then the order, then everything that the query needs of the row.
+2. **They are sorted by all threads.** Our sorting cuts the rows into parts of about 64K words by a sample, so a large partition is spread over many parts, and small ones share a part. That's what the paper does with hashes and a special case for large partitions, but in one step. It's also how [`median`](20261225-more-functions-plan.md#how-they-work) works.
+3. **One pass over each sorted part calculates all functions** that have this partition and order. It's generated code for exactly these functions.
+
+**A partition that goes on in the next part** is the only difficulty: the rank of its first row there depends on the parts before. So each part first says how it ends: how many rows its last partition has so far, and their sum. Going through at most 1,024 parts in order is quick, and after that, every part knows where it starts.
+
+- **Partitions that begin in a part** don't have to wait for that. They're calculated right after sorting, while the rows are still in the cache.
+- **Only the rows before the first new partition** wait until all parts before are sorted.
+
+| Function | What the pass keeps |
+|---|---|
+| `row_number`, `rank`, `dense_rank` | Counters |
+| `percent_rank`, `cume_dist`, `ntile` | Counters, and the size of the partition |
+| `lag`, `lead`, `first_value`, `last_value`, `nth_value` | The place of another row |
+| Aggregates up to the current row | The state of the aggregate, as in a group |
+| Aggregates over a sliding frame | See below |
+
+### Sliding frames
+
+For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)`.
+
+- **Frames with a fixed number of rows** are cut into blocks as long as the frame. Within each block, the aggregate is calculated once from the left and once from the right. Every frame is the end of one block and the start of the next one, so it only takes one more step to put them together. That's a known method for `max` in image processing (van Herk, and Gil and Werman), from Claude's memory.
+  - **It works for every aggregate** that can be merged, also `min` and `max`, and takes the same time for any size of the frame.
+  - **Nothing is ever subtracted,** so floats stay as exact as in a normal sum. With 1e16 in one row, subtracting it later would ruin all rows after it.
+- **Frames with a range,** such as `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW`, have a different number of rows each time. They get a segment tree, as in the paper.
+- **`median` and `DISTINCT` in a sliding frame** need special trees, and aren't part of this plan.
+
+### Only the best rows of each partition
+
+`QUALIFY row_number() OVER (PARTITION BY user ORDER BY time DESC) = 1`, or the same as a filter around a subquery, only needs one row for each user.
+
+- **Threads drop rows while they collect them,** as `ORDER BY` with `LIMIT` does. The same is being built for [subqueries with a `LIMIT`](20261225-subqueries-plan.md#all-other-subqueries-as-built) right now, so this mostly needs the rule that recognizes it.
+- **It also works for `rank() <= 100`,** as in Q67. Then rows that are as good as the last one stay as well.
+- **For a single row per partition,** a grouping that keeps the best row could be even faster, because it never stores the others. That needs an aggregate for the row with the largest value, which would also help [elsewhere](20261225-subqueries-plan.md#loose-ideas).
+
+### Several windows in one query
+
+- **The same partition and order:** one sort and one pass for all of them, also if their frames differ.
+- **The same partition, where one order starts like the other:** the longer order is good for both, if the other one only needs ranks or default frames.
+- **Different ones:** one after the other. Each adds its columns to the rows and stores them for the next one. In TPC-DS, only 44 and 49 need two sorts, as far as Claude can see.
+
+### Where it fits into the engine
+
+- **In a plan,** it's a new operator, after groups and `HAVING`, and before `QUALIFY`, `DISTINCT`, `ORDER BY` and `LIMIT`.
+- **When it runs,** a window is a query of its own in the program of a statement, whose rows are stored, as for subqueries. The rest of the query reads these. So it can be within subqueries and joins, and everything after it works at once.
+- **Later,** the rows can go straight on without being stored, for example into a sum. And if the query's `ORDER BY` starts like the window, they don't have to be sorted again.
+- **With values from outside,** in a subquery that depends on the outer query, these are simply more keys of the partition.
+- **Memory** counts towards the limit of the query, as for sorting.
+
+## How `ROLLUP` works
+
+`GROUP BY ROLLUP (a, b, c)` groups by `a, b, c`, then by `a, b`, by `a`, and by nothing.
+
+1. **The rows are grouped by all keys,** as usual.
+2. **Each other level is made from the level before,** by merging its groups. We do that already for [distinct counts](20261224-distinct-plan.md#how-it-works), where one grouping goes on into the next.
+3. **All levels go into the same result.** Keys that a level doesn't have are null, and `grouping(a)` says whether that's the reason.
+
+- **So the table is only read once,** and each level is about as expensive as it has groups.
+- **`CUBE` and `GROUPING SETS`** work in the same way. Each set is made from the smallest one that has all of its keys, and if there's none, from the groups by all keys.
+- **`count(DISTINCT x)` and `median`** can't be made from finished groups. For these, `x` becomes one more key of the first level, or the rows are read again for each level.
+- **If the first level hardly makes the rows fewer,** as in Q67, the next ones still have most of the work. That's worth measuring first.
+
+## Who builds what
+
+Two agents, because the parts hardly overlap:
+
+| | Windows | `ROLLUP` |
+|---|---|---|
+| **1** | The front end, whole partitions as a grouping with a join, `QUALIFY`, and named windows | `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping()`, simply as several groupings with `UNION ALL` |
+| **2** | Ranks, `lag` and the like, and aggregates up to the current row, over sorted rows | Each level from the one before |
+| **3** | Sliding frames | Distinct counts and medians |
+| **4** | Only the best rows of each partition | |
+
+All of TPC-DS should run after the second step of windows, and the first one of `ROLLUP`.
+
+## Testing
+
+- **Random windows against DuckDB,** with all functions and frames, over data with ties, nulls, one huge partition, many tiny ones, and none at all. Also against PostgreSQL, now that we have it, because it's the gold standard for what queries mean.
+- **With tiny parts,** so that partitions go over many of them, and every border is tested.
+- **Every way against the others:** a sliding frame with a tree and with blocks, and the best rows with and without dropping the rest.
+- **TPC-DS,** all 99 queries.
+
+## Goals
+
+- **All 99 TPC-DS queries run,** with the same results as DuckDB.
+- **Faster than DuckDB and DataFusion** for each kind of window, with any number and size of partitions.
+- **One large partition** isn't much slower than many small ones.
+- **A `ROLLUP`** costs little more than grouping by all keys, if these make the rows much fewer.
+
+## Not included
+
+`EXCLUDE` in frames, frames whose size depends on the row, and `median` or `DISTINCT` in sliding frames. They'd get a clear error. None of them is in TPC-DS.
+
+## Questions for Kuba
+
+1. **Is this the right scope?** It has all ranking functions, `lag` and the like, aggregates over whole partitions, up to the current row, and over sliding frames with `ROWS`, `RANGE` and `GROUPS`. Also `QUALIFY`, named windows, `IGNORE NULLS`, and `FILTER (WHERE ...)`, which we don't have for normal aggregates either.
+2. **Should `row_number()` always give the same numbers** if several rows have the same key? SQL doesn't promise it, and with several threads, the numbers can change from run to run. So `QUALIFY row_number() ... = 1` could return another row each time. We could go by the place in the file, as we do for rows without an `ORDER BY`. That makes the rows a bit larger, and so sorting a bit slower. **Claude would do that,** if it costs less than about 10%.
+3. **Running sums that don't fit into 64 bits:** an error, as for groups, even if a later row would fit again?
+4. **Two agents,** one for each part?

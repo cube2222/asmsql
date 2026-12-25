@@ -16,7 +16,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | 5 | **The [JSON type](#10-json-type)** | [Two of three steps](research/20261225-json-type-plan.md#the-second-step-as-built) are merged. The third one, for speed, is being built in the workspace `json-type` |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Being built in the workspace `distinct`. The first step stores the rows of each side, and the second one avoids that for `UNION ALL` |
 | 7 | **`WITH RECURSIVE`** | On hold. (Kuba, 2026-12-25) There's no plan for it yet. All other kinds of `WITH` work |
-| 10 | **A detailed plan for window functions and `ROLLUP`,** which the last 21 of TPC-DS's 99 queries need | Only the plan, with questions. **Kuba wants to check it before anything is built** |
+| 10 | **A [detailed plan](research/20261225-windows-and-rollup-plan.md) for window functions and `ROLLUP`,** which the last 21 of TPC-DS's 99 queries need | Written, with four questions. **Kuba wants to check it before anything is built** |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | All [work](research/20261225-more-functions-plan.md). They're faster than in both others, apart from two ties with DataFusion: `median` with 100 groups, and `TRY_CAST` from text. Casts from text can also get faster. The agent does that after 6 |
 
 **How to work without Kuba:**
@@ -267,7 +267,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | Detailed plans for joins, and for distinct counts with their results | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
 | The detailed plan for subqueries | [subqueries](research/20261225-subqueries-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
-| Detailed plans for what's built in these hours, or comes next | [more functions](research/20261225-more-functions-plan.md), [zstd](research/20261225-zstd-plan.md), [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md) |
+| Detailed plans for what's built in these hours, or comes next | [more functions](research/20261225-more-functions-plan.md), [zstd](research/20261225-zstd-plan.md), [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [windows and `ROLLUP`](research/20261225-windows-and-rollup-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |

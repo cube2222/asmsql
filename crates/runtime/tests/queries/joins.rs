@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, Filtering, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type};
+use runtime::{Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -640,6 +640,104 @@ fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> J
     println!("{rows} rows, and {empty} queries without any");
 }
 
+/// Tables that are sorted in several parts, where the rows of a key can start in one part and go on in the next ones.
+#[test]
+fn ranges_over_large_tables() {
+    let ints = |rows: i64, of: &dyn Fn(i64) -> i64| (0..rows).map(|i| Some(of(i))).collect::<Vec<_>>();
+    let int = |name: &str, values: Vec<Option<i64>>| TestColumn::new(name, Type::Int32, values, false);
+    let mixed = |i: i64, below: i64| (i * 2_654_435_761 % 4_294_967_291) % below;
+    let tables = [
+        // The first one is never sorted, and the others have few keys, some of which aren't in the first one.
+        ("few", vec![int("k", ints(400, &|i| i % 7)), int("y", ints(400, &|i| mixed(i, 1_000_000))), int("v", ints(400, &|i| i))]),
+        ("large", vec![int("k", ints(100_000, &|i| i * i % 5)), int("y", ints(100_000, &|i| mixed(i + 7, 1_000_000))), int("v", ints(100_000, &|i| i % 1000))]),
+        ("ties", vec![int("k", ints(100_000, &|i| i % 3)), int("y", ints(100_000, &|i| mixed(i, 500))), int("v", ints(100_000, &|i| i % 1000))]),
+    ];
+    let queries = [
+        "SELECT f.v, count(*), sum(l.v) FROM few AS f JOIN large AS l ON f.k = l.k AND l.y BETWEEN f.y AND f.y + 3000 GROUP BY f.v",
+        "SELECT f.v, count(*), min(l.y), max(l.y) FROM few AS f LEFT JOIN large AS l ON f.k = l.k AND l.y < f.y / 100 GROUP BY f.v",
+        "SELECT f.v, count(*), sum(t.v) FROM few AS f JOIN ties AS t ON f.k = t.k AND t.y > f.y % 500 AND t.y <= f.y % 500 + 2 GROUP BY f.v",
+        "SELECT count(*), sum(l.v) FROM large AS l SEMI JOIN few AS f ON f.k = l.k AND l.y BETWEEN f.y AND f.y + 10",
+        // Here, the large ones are what the totals are for.
+        "SELECT count(*), sum(s), min(s), max(s) FROM (SELECT (SELECT sum(f.v) FROM few AS f WHERE f.k = l.k AND f.y < l.y) AS s FROM large AS l)",
+        "SELECT count(*), sum(s), min(s), max(s) FROM (SELECT (SELECT count(*) FROM few AS f WHERE f.y >= l.y) AS s FROM large AS l)",
+        "SELECT t.k, t.y, count(*), sum(f.v) FROM ties AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k, t.y",
+        "SELECT l.k, l.y, count(*), max(f.v) FROM large AS l JOIN few AS f ON f.k = l.k AND f.y > l.y WHERE l.y > 900000 GROUP BY l.k, l.y",
+    ].map(String::from);
+    let directory = Directory::new("large-ranges-test");
+    let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let expected = expected(&setup, &queries);
+    let default = JoinOptions::default();
+    let options = [
+        ("default", default.clone()),
+        ("all pairs", JoinOptions { running: false, ..default.clone() }),
+        ("few comes last", JoinOptions { rule: with_last(0), ..default.clone() }),
+        ("the other one comes last", JoinOptions { rule: with_last(1), ..default }),
+    ];
+    for (name, joins) in options {
+        let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+        tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+        for (sql, expected) in queries.iter().zip(&expected) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// The right side comes last, because it's larger. Its order says which row groups can have the best rows, but all others still have to be
+/// read: whatever only has a match in there would seem to have none.
+#[test]
+fn best_rows_of_outer_joins() {
+    let directory = Directory::new("best-rows-test");
+    let path = |name: &str| directory.0.join(format!("{name}.parquet")).display().to_string();
+    let setup = format!(
+        "CREATE TABLE small AS SELECT * FROM (VALUES (5), (10), (-1), (15000), (19000), (NULL)) AS t(id);\n\
+         CREATE TABLE large AS SELECT i AS id, i * 2 AS v FROM range(20480) AS t(i);\n\
+         COPY small TO '{}';\nCOPY large TO '{}' (ROW_GROUP_SIZE 2048);\n",
+        path("small"),
+        path("large")
+    );
+    let mut queries = vec![];
+    for kind in ["LEFT JOIN", "FULL JOIN", "JOIN"] {
+        for order in ["l.v NULLS FIRST", "l.v NULLS LAST", "l.v DESC NULLS FIRST", "l.v DESC NULLS LAST", "l.id NULLS FIRST"] {
+            queries.extend([1, 3, 5].map(|limit| format!("SELECT s.id, l.v FROM small AS s {kind} large AS l ON s.id = l.id ORDER BY {order}, s.id LIMIT {limit}")));
+        }
+    }
+    let expected = expected(&setup, &queries);
+    for (name, mut engine) in joining_engines(1) {
+        for table in ["small", "large"] {
+            engine.add(table, engine.open(&[path(table)]).unwrap());
+        }
+        for (sql, expected) in queries.iter().zip(&expected) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// Every pair of rows can be on its own until the groups are merged. If there are few groups, that must not need memory for all pairs.
+#[test]
+fn few_groups_of_many_pairs() {
+    let numbers = |count: i64, of: &dyn Fn(i64) -> i64| MemoryColumn::nullable(Type::Int64, &(0..count).map(|i| Some(of(i))).collect::<Vec<_>>());
+    // 2,000 groups of 10,000 pairs. Each thread sees all groups again and again, but there's never a row with the same one next to it.
+    let query = "SELECT g, count(*), sum(x) FROM a JOIN b USING (k) GROUP BY g";
+    let run = |merge_early: MergeEarly, query_memory: usize| {
+        let groups = GroupOptions { strategy: Strategy::Partition, merge_early, ..Default::default() };
+        let mut engine = Engine::new(Options { threads: 3, groups, query_memory, ..Default::default() });
+        let a = vec![("k".into(), numbers(2000, &|i| i % 2)), ("g".into(), numbers(2000, &|i| i))];
+        let b = vec![("k".into(), numbers(20_000, &|i| i % 2)), ("x".into(), numbers(20_000, &|i| i * 7919 % 10_007))];
+        engine.add("a", MemoryTable::new(a));
+        engine.add("b", MemoryTable::new(b));
+        engine.query(query).map(|result| {
+            let mut rows = cells(&result);
+            rows.sort();
+            rows
+        })
+    };
+    let all = run(MergeEarly::Never, 8 << 30).unwrap();
+    assert_eq!(all.len(), 2000);
+    assert!(matches!(run(MergeEarly::Never, 400 << 20), Err(Error::QueryMemory(_))));
+    assert!(run(MergeEarly::IfNeeded, 400 << 20).unwrap() == all);
+    assert!(run(MergeEarly::Always, 400 << 20).unwrap() == all);
+}
+
 /// Aggregates over all pairs in a range, by hand and as a subquery. They don't need the pairs, but the result has to be the same.
 #[test]
 fn aggregates_over_ranges() {
@@ -678,7 +776,10 @@ fn aggregates_over_ranges() {
                 _ => {}
             }
             let aggregates = ["sum(t.v)", "count(*)", "count(t.l)", "min(t.l)", "max(t.s)", "min(t.t)", "avg(t.m)", "sum(t.l)", "max(t.day)", "stddev(t.v)", "min(t.v) + count(*)", "sum(t.f)"];
-            let (a, b) = (random.pick(&aggregates), random.pick(&aggregates));
+            // If they also need the outer row, there's no way around the pairs.
+            let of_both = [format!("sum(t.v + o.{own})"), format!("max(t.v - o.{own})"), format!("count(t.l > o.{own})")];
+            let mut aggregate = || if random.below(5) == 0 { &of_both[random.below(3)][..] } else { *random.pick(&aggregates) };
+            let (a, b) = (aggregate(), aggregate());
             let on = conditions.join(" AND ");
             let from = format!("FROM {inner} AS t");
             match random.below(5) {
@@ -688,10 +789,19 @@ fn aggregates_over_ranges() {
                 3 => format!("SELECT o.v, o.i, x, y FROM {outer} AS o, LATERAL (SELECT {a} AS x, {b} AS y {from} WHERE {on}) AS s"),
                 _ => {
                     // The rows of the first table may be there several times, and then they count that often.
-                    let keys: Vec<String> = ["i", "l", "m", "v", "s", "t"].iter().filter(|column| on.contains(&format!("o.{column}"))).map(|column| format!("o.{column}")).collect();
+                    let mut keys: Vec<String> = ["i", "l", "m", "v", "s", "t"].iter().filter(|column| on.contains(&format!("o.{column}"))).map(|column| format!("o.{column}")).collect();
+                    // Several of its rows can also be in one group, or be different in something that the join doesn't need.
+                    let columns = keys.join(", ") + ", o.n";
+                    match random.below(4) {
+                        0 if keys.len() > 1 => _ = keys.remove(random.below(keys.len())),
+                        1 => keys.push("o.n".into()),
+                        _ => {}
+                    }
                     let keys = keys.join(", ");
-                    let from = if random.below(2) == 0 { format!("{outer} AS o") } else { format!("(SELECT DISTINCT {keys} FROM {outer} AS o) AS o") };
-                    format!("SELECT {keys}, {a}, {b} FROM {from} JOIN {inner} AS t ON {on} GROUP BY {keys} HAVING count(*) > {}", random.below(3))
+                    let from = if random.below(2) == 0 { format!("{outer} AS o") } else { format!("(SELECT DISTINCT {columns} FROM {outer} AS o) AS o") };
+                    // Without a condition, there must be no group for a row that has no match at all.
+                    let having = if random.below(2) == 0 { String::new() } else { format!(" HAVING count(*) > {}", 1 + random.below(3)) };
+                    format!("SELECT {keys}, {a}, {b} FROM {from} JOIN {inner} AS t ON {on} GROUP BY {keys}{having}")
                 }
             }
         }).collect();
@@ -991,6 +1101,13 @@ fn special_joins() {
         ("empty", vec![int("i", &[]), int("e", &[]), text("s", &[])]),
     ];
     let queries = [
+        // A key that isn't null without a row of the table that it's from.
+        "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.i LEFT JOIN c ON coalesce(b.i, 3) = c.i",
+        "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.i AND b.k > 0 LEFT JOIN c ON CASE WHEN b.i IS NULL THEN 4 ELSE b.i END = c.i AND a.i < 9",
+        // Whether there's a row of a subquery, if its join runs on its own, and an outer join may then have none of all that.
+        "SELECT c.z, one, one IS NULL FROM c LEFT JOIN (a LEFT JOIN (SELECT i, 1 AS one FROM b) AS s ON a.i = s.i JOIN c AS d ON coalesce(s.i, 3) = d.i) ON c.i = a.i",
+        "SELECT c.z FROM c LEFT JOIN (a LEFT JOIN (SELECT i, 1 AS one FROM b) AS s ON a.i = s.i JOIN c AS d ON coalesce(s.i, 3) = d.i) ON c.i = a.i WHERE one IS NULL",
+        "SELECT c.z, a.l, one IS NULL FROM (a LEFT JOIN (SELECT i, 1 AS one FROM b) AS s ON a.i = s.i AND a.l > 10) FULL JOIN c ON c.i = a.i",
         // Two tables on the left have the key, but the other condition is only about one of them.
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND b.k + 5 < c.z",
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND a.l < c.z",
@@ -1002,6 +1119,8 @@ fn special_joins() {
         "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.i JOIN c ON coalesce(b.i, 3) = c.i FULL JOIN empty ON a.i = e",
         "SELECT s.l, z FROM (SELECT * FROM a WHERE l - i > 8) AS s FULL JOIN c ON c.i = s.i",
         "SELECT s.l, z FROM c FULL JOIN (SELECT * FROM a WHERE l - i > 8) AS s ON c.i = s.i",
+        "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i AND a.l - b.i > 5 FULL JOIN c ON c.i = a.i",
+        "SELECT a.l, b.k, c.z, d.z FROM a LEFT JOIN b ON a.i = b.i JOIN c ON coalesce(b.i, 3) = c.i FULL JOIN c AS d ON a.i = d.i",
         // Several joins with the same key. What some of them are sorted by is null in rows that others still have to find.
         "SELECT a.l FROM a ANTI JOIN b ON a.i = b.i AND a.l < b.k ANTI JOIN c ON a.i = c.i",
         "SELECT a.l, z FROM a ANTI JOIN b ON a.i = b.i AND a.l < b.k LEFT JOIN c ON a.i = c.i",

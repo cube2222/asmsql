@@ -23,7 +23,9 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **What's merged,** in the workspace `json`, where the main session works:
 
-- **Everything that's reported as ready** is on `main` and on GitHub. The last full run was at 12:59, with 445 tests.
+- **`main` and GitHub** are at 4d7e1116, where 445 tests passed.
+- **`b62deb47`** makes `LATERAL` with a `LIMIT` need much less memory. 447 tests passed, but these queries take 50% more CPU time, so it isn't on `main`. The subquery agent looks for better values, and sends a small commit on top.
+- **`845fcee1`,** right after it, has the [new rules for comparing JSON](clarifications.md#json-and-csv), and errors in the keys of joins. All tests are running on it since 13:28.
 - **`slow_storage::a_limit_stops_reading`** can fail now and then, until the fix from the functions agent is in.
 
 **How to work:**
@@ -35,7 +37,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first. (Kuba)
 - **Where a choice is open,** check PostgreSQL first, which is the [gold standard](clarifications.md#benchmarks-and-correctness), and DuckDB and DataFusion. `scripts/semantics/compare.py` does that. Then pick what's reasonable, and add it to the list below.
 - **Every build and larger test goes through `local/heavy.sh`,** with its full path. Three of them run at the same time, plus one of the main session with `MAIN=1`. Without that, the machine ran out of memory in the morning. At most four agents at a time.
-- **Never start two cargo commands in the same folder.** The second one waits for the first one, and keeps its place in the queue all that time.
+- **Never start a cargo command while my tests run in the same folder,** not even `cargo check`. It waits until they're done, and keeps its place in the queue all that time. That happened twice.
 - **The disk fills up quickly.** Look at `df -h` before a full run, and clean the own `target/debug` if there's less than about 15 GB.
 - **If an agent goes quiet** for more than an hour, ask it how it's going.
 - **What needs Kuba:** deleting workspace folders, anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.

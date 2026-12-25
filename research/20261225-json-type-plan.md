@@ -72,7 +72,7 @@ A value is still the text from the file, and is compared, grouped and returned a
 - **`n->>'x' = 5` is an error** that suggests `->` or a cast, because `->>` is text.
 - **Halves** round to even numbers if a number is cast to a whole one, as when reading JSON files. Strings in JSON round like other text, away from 0. (Claude)
 - **Speed, a first look:** 14 queries on files of 100 MB take 4 to 14 times less CPU time than in DuckDB, on a busy machine.
-- **Still slow:** joining a `BIGINT` column with a number in JSON goes through all pairs of rows, both for `n->'id' = t.id` and for `(n->'id')::BIGINT = t.id`. A cast from plain text does as well. All of them are being changed into normal keys: for 300,000 rows of JSON and 2M others, the first one takes 150 ms then. Without that, the second one was stopped after 50 s.
+- **Numbers in JSON as keys of a join,** such as `n->'id' = t.id`, are normal keys now. Before, they went through all pairs of rows.
 
 ## Testing
 

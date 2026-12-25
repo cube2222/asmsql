@@ -2,7 +2,7 @@
 
 Kuba asked for `UNION` on 2026-12-25, and agreed that `INTERSECT` and `EXCEPT` come with it. Queries without a table, such as `SELECT 42`, are in here as well, because they're often used together.
 
-**Status:** all of it [works](#as-built) since 2026-12-25, also `UNION ALL` without storing rows. A faster way for `INTERSECT` and `EXCEPT` with a small side is being tested. The details are from Claude, and Kuba hasn't commented on them.
+**Status:** all of it [works](#as-built) since 2026-12-25, also `UNION ALL` without storing rows. The details are from Claude, and Kuba hasn't commented on them.
 
 ## What they do
 
@@ -69,7 +69,28 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 | 1M groups | 157 | 156 |
 | The first 10 rows | 4 | 7.7 |
 
-**Still slow:** a `UNION ALL` that's joined with a table of 1,000 rows takes 205 ms, because it's stored. DuckDB takes 130, and DataFusion 196.
+**Against the others,** CPU time in ms, with 20M rows on each side, and 5M for text:
+
+| | Ours | DuckDB | DataFusion |
+|---|---|---|---|
+| `UNION ALL`, then groups | 342 | 1,522 | 1,386 |
+| `UNION`, many different numbers | 380 | 936 | 1,215 |
+| `UNION` of text | 271 | 673 | 642 |
+| `INTERSECT` | 429 | 544 | 1,199 |
+| `INTERSECT`, few rows on one side | 33 | 213 | 75 |
+| `EXCEPT` | 420 | 1,495 | 1,194 |
+| `EXCEPT`, few rows on the left | 102 | 647 | 136 |
+
+- **For `INTERSECT` and `EXCEPT`, a small side filters the other one first,** if it turns out to have at most an eighth of its rows. That was measured with 36 queries over numbers and text. At an eighth, filtering is 1.06 to 1.35 times faster in all of them, and at a quarter it's a tie or slower.
+
+**Still slow: a `UNION ALL` that's joined,** because it's stored first. The last column is our time for the same join with only one of the two sides:
+
+| | Ours | DuckDB | DataFusion | One side |
+|---|---|---|---|---|
+| Joined with 1,000 rows | 204 | 135 | 202 | 40 |
+| The same, 5% match | 187 | 71 | 71 | 21 |
+| Joined with 1M rows | 200 | 201 | 300 | 43 |
+| Joins on both sides, then `UNION ALL` | 264 | 136 | 206 | 40 |
 
 ## Queries without a table
 

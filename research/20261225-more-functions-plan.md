@@ -71,7 +71,7 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **Halves go away from 0,** as in DuckDB. In JSON and CSV files, our reader rounds them to even numbers.
 - **A constant that can't be converted** is an error right away, even if no row needs it.
 - **`TRY_CAST`** doesn't work yet between numbers where it can fail, such as from `BIGINT` to `INTEGER`.
-- **Speed, a first look:** 1.3 to 15 times less CPU time than DuckDB for whole queries over 5M rows. The weakest are floats with 16 or more digits.
+- **Speed, a first look:** 1.3 to 15 times less CPU time than DuckDB for whole queries over 5M rows. The weakest are floats with 16 or more digits. Two got faster later on the same day: text such as `12.50` to whole numbers takes 39 ms, against 103 in DuckDB, and `TRY_CAST` to numbers 27, against 88 in DuckDB and 39 in DataFusion.
 
 **`stddev` and the variance** need the number of values, their average, and how far they are from it. Adding up squares is simple but inexact: with 1000000001, 1000000002 and 1000000003, the result has to be exactly 1.
 
@@ -101,7 +101,7 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **Next to other aggregates,** the medians are joined with them by their keys, as several distinct counts are.
 - **The median of something about groups,** such as `median(c)` over `SELECT count(*) AS c ... GROUP BY k`, runs as two queries, and the first result is stored.
 - **A first look at the speed,** on 8M rows: 1.9 to 14 times less CPU time than DuckDB for `median`, and 2.5 to 20 times less for `stddev`.
-- **A tie with DataFusion:** `median` with 100 groups, 125 against 127 ms, where DuckDB takes 318. `TRY_CAST` from text to numbers as well, with 38 against 39, and 87 in DuckDB.
+- **Up to 8,192 groups aren't sorted either:** each group gets two numbers from a sample of its own, as for a whole table. With 100 groups, that takes 45 ms of CPU time instead of 121, against 128 in DataFusion and 367 in DuckDB.
 - **The median of a whole table** doesn't sort all rows. Two numbers from a sample of 16,384 rows are almost certainly on both sides of the middle. One pass counts the rows below them and copies the few in between, and only these are sorted. For 10M floats, that takes 24 ms of CPU time, against 67 in DataFusion and 289 in DuckDB. It isn't used with `DISTINCT`, or for values that don't fit in 64 bits, such as text.
 
 ## Testing

@@ -296,7 +296,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
   src/program.rs              a statement as several queries, and merging these where that's possible
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
-  src/joins/                  queries over several tables: splitting their conditions, finding what else follows from them (`implied.rs`), and the rule that decides which table is read when
+  src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), and the rule that decides which table is read when
   src/build/mod.rs            plan → pipelines
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
   src/build/steps.rs            the steps of a loop, from expressions
@@ -304,7 +304,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups, also for groups of groups. `facts.rs` is what's known about the rows that are grouped
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
-  src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables
+  src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables, and `links.rs` for joins that aren't inner ones
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
   src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, and `regex/` for regular expressions, from the pattern to the code
@@ -346,7 +346,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. `group_table.rs` turns groups into a table, for functions of text
-  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), copying matches (`copies.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
+  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), checking other conditions for each match (`check.rs`), marks (`marks.rs`), copying matches (`copies.rs`, `joined.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`

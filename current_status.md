@@ -10,9 +10,8 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 | | What | State |
 |---|---|---|
-| 1 | **Merge the running agents:** `joins` ([tables and lookups](research/20261224-joins-plan.md#who-builds-what)) and `order` (the choice of the join order) | `order` is [merged](research/20261224-joins-plan.md#the-order-as-built). `joins` merges its work with that itself, measures some thresholds again, and then reports |
-| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Starts after 1, with an agent of its own |
-| 3 | **All other subqueries:** the column "Subqueries" there | Starts at the same time as 2, with another agent |
+| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Running in the workspace `order`. The agent first defines how a plan describes them, which has to be passed on to the agent for 3 |
+| 3 | **All other subqueries:** the column "Subqueries" there | Running in the workspace `joins`. Both report after each step, and each step is merged on its own |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
 | 5 | **The [JSON type](#10-json-type)** | Has a [detailed plan](research/20261225-json-type-plan.md). Needs the casts from 9 |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
@@ -26,7 +25,8 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **Don't wait for an agreement.** For 5 to 9, Kuba asked for the features, so write a detailed plan into the notes as usual, say in it that Kuba hasn't seen the details, and build it. Where there's a choice, check DuckDB and DataFusion, and pick what's reasonable.
 - **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first, and push it with `main`. Kuba looks at it from time to time. (Kuba)
 - **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
-- **Up to three agents at a time,** if they don't change the same files. 8 and 9 are independent of joins, so they can use a free place early. 4 needs a quiet machine.
+- **Three or four agents at a time,** if they don't change the same files. 4 needs a quiet machine.
+- **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, and `a460597e9dba9dc30` for zstd. The two for joins from before are finished.
 - **What Kuba decided** on 2026-12-25, before leaving:
   - **`main` can be pushed** from time to time during these hours, after merges that pass all tests. After that, each push needs a yes again.
   - **zstd:** first with the usual C library, so that such files can be read. Then an agent tries a decompressor of our own, which only goes in if whole queries get faster, as for Snappy.
@@ -37,11 +37,13 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### For Kuba afterwards
 
-Nothing yet.
+- **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have choices that nobody agreed to yet. The most visible one: comparing JSON with text looks for strings, so `m = '5'` finds `"5"` and not the number 5, unlike in DuckDB.
+- **New packages:** `zstd-safe`, which builds the usual C library, and `sqlparser_derive`.
+- **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
 
 ### Good to know
 
-- **GitHub** has everything up to the order of joins (`00209e92`). Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
+- **GitHub** has everything up to the fast tables and lookups for joins. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
@@ -158,7 +160,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB, but they aren't fast yet. **Running now:** one agent makes [tables and lookups](research/20261224-joins-plan.md#who-builds-what) fast, and one builds the choice of the order. [Simple subqueries](research/20261224-joins-plan.md#simple-subqueries) in `FROM` are done since 2026-12-25. Outer, semi and anti joins come after that, because they change the same files.
+**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB. **[Fast tables and lookups](research/20261224-joins-plan.md#tables-and-lookups-as-built) and the [order](research/20261224-joins-plan.md#the-order-as-built)** are done since 2026-12-25, and we're faster than both others on all 36 queries. [Simple subqueries](research/20261224-joins-plan.md#simple-subqueries) in `FROM` are done since 2026-12-25. Outer, semi and anti joins are being built since then.
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.
@@ -315,6 +317,7 @@ crates/compiler/            SQL → functions for the backend
   src/generate/calendar.rs      the functions of dates, with SIMD
   src/generate/texts.rs         strings in groups: comparing keys, the largest and smallest ones, and copying them
   src/hash.rs                 the hash function that both of these have to match
+  src/finder.rs               generates the kernels for joins: finding keys, filters in front of them, and copying matches
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
   src/lines/                  generates the kernels that turn fields of JSON and CSV files into values, and in `csv/` and `json/` those that find them
   src/sort.rs                 generates the kernels for sorting
@@ -337,7 +340,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
-  src/joins/                  runs joins: storing rows (`store.rs`), the hash table (`table.rs`), looking up (`lookup.rs`), copying matches (`copies.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
+  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), copying matches (`copies.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`

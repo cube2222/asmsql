@@ -2,6 +2,25 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 03:06: joins are fast now
+
+**We're faster than DuckDB and DataFusion on all 36 join queries,** by 1.3 to 4.4x. Some of them, in ms:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| 10M rows, all match one of 1M | 34 | 39 | 13.8 |
+| Text keys | 204 | 240 | 100 |
+| Two tables with 10M rows each | 155 | 162 | 115 |
+| TPC-H's Q9 | 79 | 82 | 39 |
+
+- **Our order is now at most 1.23 times slower than the best one** that we found, for TPC-H and the synthetic queries. A few were twice as slow before. The fix was simple: files say in their footers which keys they have, so tables with the same key can skip what the others don't have, before anything is read.
+- **Your idea of merging filters into one kernel** was tried for lookups in small tables. It's up to twice as fast if most rows pass, but not all, and up to twice as slow if few do. So it isn't built. ([Numbers](research/20261224-joins-plan.md#tried-but-not-built))
+- **All 340 tests pass.** I also read through the part where threads fill the same hash table without locks, and found nothing wrong.
+
+These times are from a busy machine, so they're rough. [More about how it works](research/20261224-joins-plan.md#tables-and-lookups-as-built)
+
+**Two new agents started:** one for the other kinds of joins (`LEFT JOIN` and so on, and joins without an equality), and one for subqueries. With zstd and the functions, that's four at once.
+
 ## 02:57: Parquet files with zstd can be read
 
 - **It works everywhere where Snappy does:** both versions of pages, dictionaries, nulls, all types, and S3, though that was only tested with our own small server. The random Parquet files in the tests now have zstd as well.

@@ -393,6 +393,21 @@ fn records() {
     assert!(found > 5000, "{found}");
 }
 
+/// If all results are new strings that are nearly as long as the texts, there's hardly any memory left for something else.
+#[test]
+fn records_with_new_strings() {
+    let text = |i: usize| format!("\"{}\\n\"", "x".repeat(60 + i % 50)).into_bytes();
+    let strings: Vec<Vec<u8>> = (0..200).map(text).collect();
+    for count in [2, 5, MOST_TOGETHER] {
+        let functions: Vec<JsonFunction> = (0..count).map(|_| JsonFunction { path: [].into(), form: Form::Text }).collect();
+        let compiled = Compiled::new(TextFunction::JsonRecord(JsonRecord { functions: functions.clone().into() }));
+        let (results, _) = compiled.found(&strings, true, &mut Random(8));
+        for (string, result) in strings.iter().zip(results) {
+            assert_eq!(result, vec![functions[0].apply(string); count]);
+        }
+    }
+}
+
 /// Where JSON starts in some lines, and where these end. The last one is followed by [`TEXT_SLACK`] bytes, and all others by the next line.
 struct InLines {
     memory: Vec<u8>,

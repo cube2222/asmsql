@@ -4,8 +4,7 @@
 use crate::{Arithmetic, Bounds, Comparison, Expr, ExprKind, TextFunction, Type};
 
 /// All pairs of expressions that have to be the same for the condition to be true, and that also make it true. There can be several for
-/// text from a `CASE`, because the condition is then about each of its values. Everything in the condition that can fail is a part of them,
-/// and only fails where the condition does.
+/// text from a `CASE`, because the condition is then about each of its values. Everything in the condition that can fail is a part of them.
 pub fn equal_sides(condition: &Expr) -> Vec<[Expr; 2]> {
     match &condition.kind {
         ExprKind::Compare { op: Comparison::Eq, left, right } => vec![[(**left).clone(), (**right).clone()]],
@@ -22,13 +21,11 @@ pub fn equal_sides(condition: &Expr) -> Vec<[Expr; 2]> {
             // Null is never the same as anything.
             let null = Expr::null(Type::Text);
             let (first, second) = (equal_sides(then), equal_sides(otherwise));
-            // The first one of each pair is calculated for all rows.
-            let can_be_first = |sides: &[Expr; 2]| !sides[0].is_fallible();
             if is_never_true(then) {
-                return second.iter().flat_map(|[a, b]| [[a.clone(), case(&null, b)], [b.clone(), case(&null, a)]]).filter(can_be_first).collect();
+                return second.iter().flat_map(|[a, b]| [[a.clone(), case(&null, b)], [b.clone(), case(&null, a)]]).collect();
             }
             if is_never_true(otherwise) {
-                return first.iter().flat_map(|[a, b]| [[a.clone(), case(b, &null)], [b.clone(), case(a, &null)]]).filter(can_be_first).collect();
+                return first.iter().flat_map(|[a, b]| [[a.clone(), case(b, &null)], [b.clone(), case(a, &null)]]).collect();
             }
             let mut found = vec![];
             for [a, b] in &first {

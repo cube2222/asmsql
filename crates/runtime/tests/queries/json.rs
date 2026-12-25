@@ -327,12 +327,13 @@ fn broken_lines() {
             let nested = |line: &str| format!("{{\"n\": {}}}\n", line.trim_end());
             assert_eq!(after_good_lines(&nested(&good), &nested(&good), "SELECT n->'c', n->'nothing' FROM t").unwrap(), vec![vec![Some("3".into()), None]; 2]);
             // Whatever is noticed if the whole object is needed also has to be noticed here.
-            for (name, broken) in cases {
-                let run = |sql: &str| after_good_lines(&nested(&good), &(nested(&line(broken)) + &nested(&good)), sql);
+            for ((name, broken), text) in cases.into_iter().flat_map(|case| [(case, "TEXT"), (case, r"\nTEXT")]) {
+                let broken = broken.replace("TEXT", text);
+                let run = |sql: &str| after_good_lines(&nested(&good), &(nested(&line(&broken)) + &nested(&good)), sql);
                 if run("SELECT n FROM t").is_err() {
                     noticed += 1;
                     for sql in ["SELECT n->'c' FROM t", "SELECT count(*) FROM t WHERE n->>'c' = '3' AND n->'nothing' IS NULL"] {
-                        assert!(matches!(run(sql), Err(Error::File(_))), "{name} isn't noticed in a nested object: {:?}", nested(&line(broken)));
+                        assert!(matches!(run(sql), Err(Error::File(_))), "{name} isn't noticed in a nested object: {:?}", nested(&line(&broken)));
                     }
                 }
             }
@@ -342,8 +343,8 @@ fn broken_lines() {
             error_of(after_good_lines(&good, &later, "SELECT b FROM t"));
         }
     }
-    // For 12 lengths and five kinds of spaces.
-    assert!(noticed >= 18 * 12 * 5, "{noticed}");
+    // For 12 lengths, five kinds of spaces, and with and without a backslash.
+    assert!(noticed >= 18 * 12 * 5 * 2, "{noticed}");
 }
 
 /// If a line is broken after the fields that a filter or a join needs, that's only an error if they keep its row.

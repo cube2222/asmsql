@@ -364,6 +364,28 @@ fn many_paths() {
     }
 }
 
+/// Values are found right in the lines, but not every line has the field that they are in.
+#[test]
+fn lines_without_the_field() {
+    let mut engine = engine();
+    let file = "{\"n\": {\"a\": 1, \"b\": 2}, \"x\": 1}\n{\"x\": 2}\n{\"n\": null, \"x\": 3}\n{\"n\": 5, \"x\": 4}\n{\"x\": 5, \"n\": {\"b\": 6}}\n".repeat(500);
+    engine.add("t", lines::open(&engine, LineFormat::Json, &[&file], false).unwrap());
+    let run = |sql: &str| crate::common::rows(&engine.query(sql).unwrap());
+    let counts = |all: [i128; 3]| [all.map(|count| Some(count * 500)).to_vec()];
+    assert_eq!(run("SELECT count(n->'a'), sum((n->'b')::INTEGER), count(*) FROM t"), counts([1, 8, 5]));
+    assert_eq!(run("SELECT count(n->'a'), count(n->'b'), sum(x) FROM t WHERE n->'b' IS NULL"), counts([0, 0, 9]));
+}
+
+/// JSON can have more of it in a string. Values from there and from the column itself aren't found at the same time.
+#[test]
+fn paths_into_different_texts() {
+    let mut engine = engine();
+    let rows = [r#"{"a": 1, "b": 2, "s": "{\"a\": 3, \"b\": 4}"}"#, r#"{"a": 5, "s": "{\"b\": 6}", "b": 7}"#].map(Some);
+    engine.add("t", MemoryTable::new(vec![("n".into(), MemoryColumn::text_as(Type::Json, &rows))]));
+    let sql = "SELECT (n->'a')::INTEGER, (n->'b')::INTEGER, ((n->>'s')::JSON->'a')::INTEGER, ((n->>'s')::JSON->'b')::INTEGER FROM t";
+    assert_eq!(crate::common::rows(&engine.query(sql).unwrap()), [[Some(1), Some(2), Some(3), Some(4)], [Some(5), Some(7), None, Some(6)]]);
+}
+
 /// Fields of columns can be keys of groups, and names of tables come first.
 #[test]
 fn names() {

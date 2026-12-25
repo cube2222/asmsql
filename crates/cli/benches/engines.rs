@@ -32,7 +32,7 @@ const RUNS: usize = 9;
 const WARMUP: f64 = 0.1;
 
 /// The queries that run by default.
-const QUICK: [&str; 20] = [
+const QUICK: [&str; 21] = [
     "ints, plain, 2 aggregates",
     "ints, delta, 5 aggregates",
     "skewed, duckdb_v1",
@@ -50,6 +50,7 @@ const QUICK: [&str; 20] = [
     "expressions, arithmetic, memory",
     "expressions, tpch q6, duckdb",
     "json, a field after a long text",
+    "json values, json, four fields",
     "csv, 6th of 16 columns",
     "joins, tpch q9",
     "joins, large table",
@@ -450,6 +451,7 @@ fn queries() -> Vec<Query> {
     function_queries(&mut queries);
     clickbench_queries(&mut queries);
     line_queries(&mut queries);
+    json_value_queries(&mut queries);
     join_queries(&mut queries);
     subquery_queries(&mut queries);
     set_queries(&mut queries);
@@ -541,6 +543,41 @@ fn function_queries(queries: &mut Vec<Query>) {
         ("median, many groups", "SELECT many, median(a) FROM {} GROUP BY many HAVING count(*) > 28"),
     ] {
         add(name, sql, &Source::Files(floats("duckdb_v1")));
+    }
+}
+
+/// Writes a file with an object of about 270 bytes in each row, unless it exists. One in 20 of these has `rare`.
+fn objects(extension: &str) -> PathBuf {
+    let output = data().join(format!("bench/objects.{extension}"));
+    if !output.exists() {
+        let word = |n| format!("(['the', 'quick', 'brown', 'fox', 'jumps', 'over', 'lazy', 'dog', 'query', 'engine'])[1 + (hash(i, {n}) % 10)::INTEGER]");
+        let user = format!("{{id: hash(i, 1) % 1000000, name: {} || ' ' || {}, geo: {{country: (['DE', 'PL', 'US', 'FR', 'JP'])[1 + (hash(i, 2) % 5)::INTEGER], lat: (hash(i, 3) % 18000)::INTEGER / 100 - 90}}}}", word(4), word(5));
+        let lists = format!("tags: [{}, {}], scores: list_transform(range(2 + (hash(i, 6) % 8)::INTEGER), lambda n: hash(i, n) % 100)", word(7), word(8));
+        let title = (10..18).map(word).collect::<Vec<_>>().join(" || ' ' || ");
+        let fields = format!("type: (['PushEvent', 'IssueEvent', 'ForkEvent'])[1 + (hash(i, 9) % 3)::INTEGER], user: {user}, title: {title}, {lists}, count: hash(i, 18) % 100000, price: (hash(i, 19) % 100000)::INTEGER / 100");
+        let object = format!("CASE WHEN hash(i, 20) % 20 = 0 THEN to_json({{{fields}, rare: i, last: hash(i, 21) % 100}}) ELSE to_json({{{fields}, last: hash(i, 21) % 100}}) END");
+        let options = if extension == "json" { "FORMAT json" } else { "FORMAT parquet" };
+        duckdb(None, &format!("COPY (SELECT i AS id, {object} AS n FROM range(500000) t(i)) TO '{}' ({options});\n", output.display()));
+    }
+    output
+}
+
+/// Getting values out of nested JSON. DataFusion can't do that.
+const JSON_VALUES: &str = "json values, ";
+
+fn json_value_queries(queries: &mut Vec<Query>) {
+    for extension in ["json", "parquet"] {
+        for (name, sql) in [
+            ("first field", "SELECT (n->>'type') AS k, count(*) FROM {} GROUP BY k"),
+            ("last field", "SELECT sum(CAST(n->'last' AS INTEGER)) FROM {}"),
+            ("four fields", "SELECT (n->>'type') AS k, sum(CAST(n->'count' AS BIGINT)), sum(CAST(n->'price' AS DOUBLE)), max(n->>'title') FROM {} GROUP BY k"),
+            ("nested", "SELECT (n->'user'->'geo'->>'country') AS k, count(*) FROM {} GROUP BY k"),
+            ("in a list", "SELECT sum(CAST(n->'scores'->1 AS INTEGER)) FROM {}"),
+            ("mostly missing", "SELECT count(n->'rare'), max(n->>'rare') FROM {}"),
+            ("comparison", "SELECT count(*), max(id) FROM {} WHERE (n->'count') > 90000"),
+        ] {
+            queries.push(Query { name: format!("{JSON_VALUES}{extension}, {name}"), sql: sql.into(), source: Source::Files(objects(extension)) });
+        }
     }
 }
 
@@ -952,13 +989,21 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
         Source::Memory(_) => (Some(data().join("ints.db")), String::new()),
         Source::Files(_) | Source::Folder(_) => (None, String::new()),
     };
-    let sql = query.over_files();
+    let mut sql = query.over_files();
+    if query.name.starts_with(JSON_VALUES) && sql.contains(".json'") {
+        // Otherwise, it makes columns of all fields, which takes up to twice as long.
+        sql = sql.replace("FROM '", "FROM read_json('").replace(".json'", ".json', format = 'newline_delimited', columns = {id: 'BIGINT', n: 'JSON'})");
+    }
     let mut script = format!("SET enable_progress_bar = false;\nSET binary_as_string = true;\n.mode trash\n{setup}.timer on\n");
     script += &format!("{sql};\n").repeat(warmups + RUNS);
     Times::new(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
 }
 
-fn time_datafusion(query: &Query, warmups: usize) -> Times {
+/// `None` if it can't run the query.
+fn time_datafusion(query: &Query, warmups: usize) -> Option<Times> {
+    if query.name.starts_with(JSON_VALUES) {
+        return None;
+    }
     let setup = match &query.source {
         Source::Memory("lineitem") => create_lineitem(),
         Source::Memory(table) => {
@@ -980,7 +1025,7 @@ fn time_datafusion(query: &Query, warmups: usize) -> Times {
     // It leaves its history in the current directory. This format only prints how many rows there are.
     command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());
     let output = run(&mut command, &(setup + &queries));
-    Times::new(milliseconds(&output, "Elapsed "))
+    Some(Times::new(milliseconds(&output, "Elapsed ")))
 }
 
 /// Only for JSON and CSV files, and `None` if it can't run the query. That's the time of the whole process, because it doesn't
@@ -1144,7 +1189,8 @@ fn main() {
         pause();
         let datafusion = time_datafusion(query, warmups);
         let octosql = time_octosql(query);
-        let faster = duckdb.best.min(datafusion.best).min(octosql.unwrap_or(f64::MAX)) / ours.best;
+        let faster = duckdb.best.min(datafusion.as_ref().map_or(f64::MAX, |times| times.best)).min(octosql.unwrap_or(f64::MAX)) / ours.best;
+        let datafusion = datafusion.map_or("-".into(), |times| times.to_string());
         let octosql = octosql.map_or("-".into(), |best| format!("{best:.0}"));
         println!("| {} | {duckdb} | {datafusion} | {octosql} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
     }

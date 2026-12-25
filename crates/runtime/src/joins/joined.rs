@@ -153,8 +153,13 @@ impl<'a> Sources<'a> {
     pub fn new(sources: &[ColumnSource], functions: &TextKernels, lookups: usize, tables: &[usize], stored: &Stored, memory: &'a QueryMemory) -> Result<Self> {
         let (mut all, mut results, mut reservations): (Vec<Source>, Vec<(Vec<u8>, WorkBuffers)>, _) = (vec![], vec![], vec![]);
         let number = |table: usize| tables.iter().position(|other| *other == table);
-        for (position, source) in sources.iter().enumerate() {
-            let source = match *source {
+        // Some are functions of others, wherever those are.
+        let steps = |position: usize| std::iter::successors(Some(position), |position| functions.columns[*position].of).count();
+        let mut positions: Vec<usize> = (0..sources.len()).collect();
+        positions.sort_by_key(|position| steps(*position));
+        all.resize_with(sources.len(), || Source::None);
+        for position in positions {
+            all[position] = match sources[position] {
                 ColumnSource::Scan(position) => Source::Scan(position),
                 ColumnSource::Lookup(number) => Source::Scan(lookups + number),
                 ColumnSource::Calculated => Source::None,
@@ -190,7 +195,6 @@ impl<'a> Sources<'a> {
                     Source::Table(number(table).expect("a table with columns is needed"), values)
                 }
             };
-            all.push(source);
         }
         let types = functions.columns.iter().map(|column| column.ty).collect();
         Ok(Sources { sources: all, types, _results: results, _reservations: reservations })

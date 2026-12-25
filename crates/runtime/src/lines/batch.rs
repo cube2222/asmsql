@@ -1,14 +1,25 @@
 //! Batches of lines. Their fields are only converted to values once something needs them.
 
-use super::{Broken, Finder, Format, Found, LineTable, Lines, Scan, Unescaped, Value};
+use super::{
+    Broken, Finder, Format, Found, LineTable, Lines, Read, Scan, Unescaped, Value,
+    json::{locate, raw},
+};
 use crate::{
     Error, Result,
-    batch::{Columns, Picked, Results, TextKernels, stored_columns},
-    kernels::converter,
+    batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
+    kernels::{compile, converter},
     sink::BATCH,
 };
-use compiler::{ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, Text, Type, parse_value};
-use std::ptr::null;
+use backend::Kernel;
+use compiler::{
+    ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, Text, TextFunction, TextWork, Type,
+    json_values::{InLine, find_kernel, find_unusual},
+    parse_value,
+};
+use std::{ptr::null, sync::OnceLock};
+
+/// Like [`TextFn`](compiler::TextFn), but for JSON in lines.
+type FindFn = unsafe extern "C" fn(*const InLine, usize, *mut u8, *mut TextWork) -> usize;
 
 /// Kernels can work on a few more rows than there are.
 const ROOM: usize = BATCH + ROWS_PER_STEP;
@@ -53,6 +64,9 @@ struct Field {
     outputs: Vec<usize>,
     /// Whether a filter needs it.
     is_first: bool,
+    /// If a query only needs values from within some JSON, the kernel for each output that looks for them right in the lines. Then nobody
+    /// has to go through the rest of it.
+    paths: Option<Vec<OnceLock<Kernel>>>,
 }
 
 impl<'a> ScanPlan<'a> {
@@ -60,7 +74,11 @@ impl<'a> ScanPlan<'a> {
         let filtered = scan.read_by_filters();
         let field = |(column, outputs): (usize, Vec<usize>)| {
             let ty = table.columns[column].ty;
-            Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), outputs }
+            // The others are functions of these.
+            let mut first = outputs.iter().map(|output| &kernels.columns[*output]).filter(|column| column.of.is_none());
+            let has_paths = ty == Type::Json && first.all(|column| column.function.as_ref().is_some_and(|function| function.in_json().is_some()));
+            let paths = has_paths.then(|| outputs.iter().map(|_| OnceLock::new()).collect());
+            Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), paths, outputs }
         };
         let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().map(field).collect();
         let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
@@ -130,20 +148,62 @@ const MANY_LEFT: usize = 80;
 /// Batches with fewer rows than this don't say much about the next ones.
 const SMALL: usize = 64;
 
+/// What the outputs of a field are calculated from.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Texts(*const Text),
+    /// The text of the field hasn't been looked at yet.
+    InLines { from: *const InLine, paths: &'a [OnceLock<Kernel>], lines: Lines<'a>, origin: Origin<'a> },
+}
+
 /// Calculates an output of a field: a function of its strings, or of what another function makes of them. `columns` has the
 /// column of the query for each output.
-fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuffers], number: usize, texts: *const Text, count: usize) -> *const u8 {
-    let Some(function) = kernels.get(columns[number]) else { return texts.cast() };
+fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuffers], number: usize, source: Source, count: usize) -> Result<*const u8> {
     // Several functions can need the same one first.
     if let Some(results) = outputs[number].results.get(count) {
-        return results;
+        return Ok(results);
     }
-    let PipelineColumn { of, ty, .. } = kernels.columns[columns[number]];
-    let of = of.map(|of| columns.iter().position(|column| *column == of).expect("it's about the same field"));
-    let texts = of.map_or(texts, |of| calculate(kernels, columns, outputs, of, texts, count).cast());
-    let (results, work) = outputs[number].results.add(count, ty);
+    let PipelineColumn { function, of, ty, .. } = &kernels.columns[columns[number]];
+    let texts = match (of, source) {
+        (Some(of), _) => {
+            let of = columns.iter().position(|column| column == of).expect("it's about the same field");
+            calculate(kernels, columns, outputs, of, source, count)?.cast()
+        }
+        (None, Source::Texts(texts)) => texts,
+        (None, Source::InLines { from, paths, lines, origin }) => {
+            let function = function.as_ref().expect("only functions are needed");
+            let (results, work) = outputs[number].results.add(count, *ty);
+            let texts = unsafe { std::slice::from_raw_parts(from, count) };
+            let found = unsafe { find_in_lines(function, &paths[number], texts, results, work, lines) };
+            return found.map(|()| results.cast_const()).map_err(|broken| origin.broken(broken));
+        }
+    };
+    let Some(function) = kernels.get(columns[number]) else { return Ok(texts.cast()) };
+    let (results, work) = outputs[number].results.add(count, *ty);
     unsafe { function.run(texts, count, results, work) };
-    results
+    Ok(results)
+}
+
+/// Runs a function of JSON that is still in its lines.
+///
+/// # Safety
+/// There has to be room for the results.
+unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, texts: &[InLine], results: *mut u8, buffers: &mut WorkBuffers, lines: Lines) -> Read<()> {
+    let functions = function.in_json().expect("it looks for values in JSON");
+    let find = unsafe { kernel.get_or_init(|| compile(|| find_kernel(functions, true))).function::<FindFn>() };
+    let mut work = buffers.reserve(function.work_size(texts.iter().map(|text| unsafe { text.end.offset_from_unsigned(text.start) })));
+    let mut left = texts;
+    loop {
+        let to = unsafe { results.add((texts.len() - left.len()) * function.stored().width()) };
+        let count = unsafe { find(left.as_ptr(), left.len(), to, &mut work) };
+        left = &left[left.len() - count..];
+        let Some((unusual, others)) = left.split_first() else { return Ok(()) };
+        // This looks at the whole value, and also finds out what's wrong with it.
+        let text = raw(lines.bytes, unsafe { unusual.start.offset_from_unsigned(lines.bytes.as_ptr()) })?;
+        let to = unsafe { results.add((texts.len() - left.len()) * function.stored().width()) };
+        find_unusual(functions, &[Text::new(text)], to, &mut work);
+        left = others;
+    }
 }
 
 /// Where some lines come from.
@@ -246,7 +306,7 @@ impl<'a, 'b> Batch<'a, 'b> {
                 self.left = self.left.max(rows.map_or(self.rows, |rows| rows.len()));
                 self.find_others(only)?;
             }
-            self.convert(number, only)?;
+            if field.paths.is_some() { self.locate(number, only) } else { self.convert(number, only)? }
         }
 
         let FieldBuffers { values, valid, outputs, converted, .. } = &mut self.buffers.fields[number];
@@ -260,7 +320,11 @@ impl<'a, 'b> Batch<'a, 'b> {
             Some(rows) if has_all => (outputs[output].picked.pick(values, ColumnType::Text, rows), rows.len()),
             _ => (values, count),
         };
-        let results = calculate(self.scan.plan.kernels, &field.outputs, outputs, output, texts.values.cast(), count);
+        let source = match &field.paths {
+            Some(paths) => Source::InLines { from: texts.values.cast(), paths, lines: self.lines, origin: self.origin },
+            None => Source::Texts(texts.values.cast()),
+        };
+        let results = calculate(self.scan.plan.kernels, &field.outputs, outputs, output, source, count)?;
         Ok(ColumnBatch { values: results, ..texts })
     }
 
@@ -285,6 +349,16 @@ impl<'a, 'b> Batch<'a, 'b> {
             self.others = Others::Nowhere;
         }
         found.map_err(|broken| self.origin.broken(broken))
+    }
+
+    /// The same as [`Self::convert`] for a field with [`Field::paths`]. All that's needed is where it starts.
+    fn locate(&mut self, number: usize, rows: Option<&[u32]>) {
+        let FieldBuffers { values, valid, converted, .. } = &mut self.buffers.fields[number];
+        let count = rows.map_or(self.rows, |rows| rows.len());
+        values.resize(ROOM * size_of::<InLine>(), 0);
+        valid.resize(count.div_ceil(64) * 8, 0);
+        let has_nulls = locate(self.lines, &self.buffers.found.starts, &self.buffers.found.places[number], rows, values.as_chunks_mut().0, valid.as_chunks_mut().0);
+        *converted = Some(Converted { rows: count, has_all: rows.is_none(), has_nulls });
     }
 
     /// Converts a field in all rows of the batch, or only in some of them.

@@ -2,8 +2,8 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    JsonFunction, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, error_bytes,
-    json_values::{Form, Found, MISSING, Step, is_valid, path},
+    JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, error_bytes,
+    json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Step, find_kernel, is_valid, path},
     run_text,
 };
 use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::null_mut};
@@ -232,11 +232,23 @@ impl Compiled {
         (compiled, left_out)
     }
 
-    /// The same for a function that finds values.
-    fn found(&self, strings: &[Vec<u8>], interpreted: bool, random: &mut Random) -> (Vec<Found>, usize) {
-        let TextFunction::Json(function) = &self.function else { unreachable!("{:?} isn't about values in JSON", self.function) };
-        self.run(strings, interpreted, random, |reader, result| reader.found(function, result))
+    /// The same for the functions of a text, of which there can be several.
+    fn found(&self, strings: &[Vec<u8>], interpreted: bool, random: &mut Random) -> (Vec<Vec<Found>>, usize) {
+        self.run(strings, interpreted, random, |reader, result| match &self.function {
+            TextFunction::Json(function) => vec![reader.found(function, result)],
+            TextFunction::JsonRecord(JsonRecord { functions }) => {
+                let entries = reader.bytes(result).as_chunks::<16>().0;
+                assert_eq!(entries.len(), functions.len());
+                functions.iter().zip(entries).map(|(function, entry)| reader.found(function, text(entry))).collect()
+            }
+            other => unreachable!("{other:?} isn't about values in JSON"),
+        })
     }
+}
+
+fn text(bytes: &[u8; 16]) -> Text {
+    let [first, rest] = [&bytes[..8], &bytes[8..]].map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()));
+    Text { first, rest }
 }
 
 /// Reads results, which have to be in this memory if they have an address.
@@ -332,7 +344,7 @@ fn values_at_paths() {
                     continue;
                 }
                 let (shown, simple) = (String::from_utf8_lossy(string), function.apply(string));
-                assert_eq!(*result, simple, "{function:?} of {shown}");
+                assert_eq!(result[0], simple, "{function:?} of {shown}");
                 let is_missing = simple == Found::Nothing;
                 if let Some(expected) = expected(form, node) {
                     assert_eq!(simple, expected, "{function:?} of {shown}, the simple version");
@@ -342,6 +354,189 @@ fn values_at_paths() {
         }
     }
     assert!(found > 5000 && missing > 5000, "{found} and {missing}");
+}
+
+/// Several functions of the same texts, with paths that often start in the same way.
+#[test]
+fn records() {
+    let mut random = Random(6);
+    let mut found = 0;
+    for round in 0..800 {
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| node(random.pick(&[1, 2, 3, 5]), round % 3 == 0, &mut random)).collect();
+        let strings: Vec<Vec<u8>> = nodes.iter().map(|node| format!("{}{}", node.text, space(&mut random)).into_bytes()).collect();
+        let (count, mut functions) = (random.pick(&[2, 2, 3, 5, 9, MOST_TOGETHER]), Vec::<JsonFunction>::new());
+        while functions.len() < count {
+            let mut path = some_path(&nodes, &mut random);
+            if let Some(other) = functions.last().filter(|_| random.below(3) == 0) {
+                path = other.path.iter().take(random.below(3)).cloned().chain(path.into_iter().take(2)).collect();
+            }
+            functions.push(JsonFunction { path: path.into(), form: random.pick(&FORMS) });
+        }
+        let compiled = Compiled::new(TextFunction::JsonRecord(JsonRecord { functions: functions.clone().into() }));
+        let (results, _) = compiled.found(&strings, round % 5 == 0, &mut random);
+        for ((root, string), result) in nodes.iter().zip(&strings).zip(&results) {
+            for (function, result) in functions.iter().zip(result) {
+                let mut node = Some(root);
+                let is_ambiguous = function.path.iter().any(|step| {
+                    let is_ambiguous = node.is_some_and(|node| node.is_ambiguous(step));
+                    node = node.and_then(|node| node.get(step));
+                    is_ambiguous
+                });
+                if !is_ambiguous {
+                    let simple = function.apply(string);
+                    found += (simple != Found::Nothing) as usize;
+                    assert_eq!(*result, simple, "{function:?} of {}, together with {functions:?}", String::from_utf8_lossy(string));
+                }
+            }
+        }
+    }
+    assert!(found > 5000, "{found}");
+}
+
+/// Where JSON starts in some lines, and where these end. The last one is followed by [`TEXT_SLACK`] bytes, and all others by the next line.
+struct InLines {
+    memory: Vec<u8>,
+    texts: Vec<InLine>,
+}
+
+impl InLines {
+    /// Each line is a value and what comes after it. `None` is a line without it.
+    fn new(lines: &[Option<Vec<u8>>], random: &mut Random) -> InLines {
+        let (mut memory, mut places) = (vec![], vec![]);
+        for line in lines {
+            memory.extend_from_slice(random.pick(&["{\"n\":", "{\"a\": \"key\", \"n\": ", "{\"key\": [{\"key\":"]).as_bytes());
+            let start = memory.len();
+            memory.extend_from_slice(line.as_deref().unwrap_or_default());
+            places.push(if line.is_some() { start } else { memory.len() }..memory.len());
+            memory.push(b'\n');
+        }
+        memory.extend(random.pick(&[&b"{\"a\": 1, \"key\": "[..], b"}", b"\"", b"\\", b"]\n"]).iter().cycle().take(TEXT_SLACK));
+        let texts = places.into_iter().map(|place| InLine { start: memory[place.start..].as_ptr(), end: memory[place.end..].as_ptr() }).collect();
+        InLines { memory, texts }
+    }
+
+    /// Runs the kernel for several functions, and also in the interpreter. Returns `None` for each text that they leave out.
+    fn find(&self, functions: &[JsonFunction], interpreted: bool) -> Vec<Option<Vec<Found>>> {
+        let function = TextFunction::JsonRecord(JsonRecord { functions: functions.into() });
+        let (code, width) = (find_kernel(functions, true), size_of::<Text>());
+        let kernel = Kernel::new(&code.allocate(Pool::ALL));
+        let run = |interpreted: bool| {
+            let mut memory = vec![0xa5u8; function.work_size(self.texts.iter().map(|text| text.end as usize - text.start as usize)).strings];
+            let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
+            let mut results = vec![Text { first: 7, rest: 7 }; self.texts.len()];
+            let ranges = [vec![range(&self.memory), range(&self.texts), range(&results), range(&work), range(&memory)], function.memory()].concat();
+            let (mut start, mut left_out) = (0, vec![]);
+            while start < self.texts.len() {
+                let arguments = [self.texts[start..].as_ptr() as u64, (self.texts.len() - start) as u64, results[start..].as_mut_ptr() as u64, work.as_mut_ptr() as u64];
+                let left = if interpreted {
+                    unsafe { code.interpret(&arguments, &ranges) as usize }
+                } else {
+                    let run = unsafe { kernel.function::<unsafe extern "C" fn(u64, u64, u64, u64) -> usize>() };
+                    unsafe { run(arguments[0], arguments[1], arguments[2], arguments[3]) }
+                };
+                start = self.texts.len() - left;
+                if left > 0 {
+                    left_out.push(start);
+                    start += 1;
+                }
+            }
+            assert!(work[0].strings as usize <= range(&memory).end);
+            let reader = Reader { memory: vec![range(&self.memory[..self.memory.len() - TEXT_SLACK]), range(&memory)] };
+            let read = |result: &Text| {
+                let entries = if let [_] = functions { [result.first.to_le_bytes(), result.rest.to_le_bytes()].concat() } else { reader.bytes(*result).to_vec() };
+                assert_eq!(entries.len(), functions.len() * width);
+                functions.iter().zip(entries.as_chunks::<16>().0).map(|(function, entry)| reader.found(function, text(entry))).collect()
+            };
+            results.iter().enumerate().map(|(row, result)| (!left_out.contains(&row)).then(|| read(result))).collect::<Vec<_>>()
+        };
+        let compiled = run(false);
+        if interpreted {
+            assert_eq!(compiled, run(true), "{functions:?} of {}", String::from_utf8_lossy(&self.memory));
+        }
+        compiled
+    }
+}
+
+/// Whether an object or an array ends somewhere in this text.
+fn has_end(text: &[u8]) -> bool {
+    let (mut depth, mut in_string, mut is_escaped) = (0, false, false);
+    for byte in text {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' if in_string => is_escaped = true,
+            b'"' => in_string = !in_string,
+            b'{' | b'[' if !in_string => depth += 1,
+            b'}' | b']' if !in_string => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && !in_string {
+            return true;
+        }
+    }
+    false
+}
+
+/// The same values right in the lines of a file, with other fields after them, and also in lines that are broken.
+#[test]
+fn values_in_lines() {
+    let mut random = Random(7);
+    let (mut found, mut left_out, mut broken) = (0, 0, 0);
+    for round in 0..2500 {
+        let (is_damaged, escapes) = (round % 3 == 0, round % 4 == 0);
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| node(random.pick(&[1, 2, 3, 5]), escapes, &mut random)).collect();
+        // Line breaks in strings are escaped.
+        let values: Vec<Option<Vec<u8>>> = nodes.iter().map(|node| (random.below(10) > 0).then(|| node.text.replace('\n', " ").into_bytes())).collect();
+        let mut line = |value: &Vec<u8>| {
+            let after = random.pick(&["}", ",\"b\":5}", " , \"a\" : [1, {\"key\": 2}]}", "}  ", "\t}\r", ", \"key\": \"a { \\\" string\"}"]);
+            let line = [value, after.as_bytes()].concat();
+            if is_damaged { damage(&line, &mut random).into_iter().map(|byte| if byte == b'\n' { b' ' } else { byte }).collect() } else { line }
+        };
+        let lines: Vec<Option<Vec<u8>>> = values.iter().map(|value| value.as_ref().map(&mut line)).collect();
+        let count = random.pick(&[1, 1, 2, 5]);
+        let functions: Vec<JsonFunction> = (0..count).map(|_| JsonFunction { path: some_path(&nodes, &mut random).into(), form: random.pick(&FORMS) }).collect();
+        let results = InLines::new(&lines, &mut random).find(&functions, round % 5 == 0);
+        for (((node, value), line), result) in nodes.iter().zip(&values).zip(&lines).zip(&results) {
+            let (Some(value), Some(line)) = (value, line) else {
+                assert_eq!(*result, Some(vec![Found::Nothing; count]));
+                continue;
+            };
+            if is_damaged {
+                // If it says that something isn't there, it has seen the end.
+                let is_nothing = |result: &Vec<Found>| functions.iter().zip(result).any(|(function, found)| !function.path.is_empty() && *found == Found::Nothing);
+                if matches!(line.first(), Some(b'{' | b'[')) && !has_end(line) && functions.iter().all(|function| function.path.len() == 1 && matches!(function.form, Form::Json | Form::Kind)) {
+                    broken += 1;
+                    let steps = |step: fn(&Step) -> bool| functions.iter().all(|function| step(&function.path[0]));
+                    let is_object = line[0] == b'{';
+                    if is_object && steps(|step| matches!(step, Step::Key(_))) || !is_object && steps(|step| matches!(step, Step::Position(_))) {
+                        assert!(result.as_ref().is_none_or(|result| !is_nothing(result)), "{functions:?} of {}: {result:?}", String::from_utf8_lossy(line));
+                    }
+                }
+                continue;
+            }
+            let Some(result) = result else {
+                // The same reasons as for whole texts.
+                let is_unusual = |function: &JsonFunction| matches!(function.form, Form::Cast(_) | Form::Whole | Form::Kind) || function.path.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
+                let shown = String::from_utf8_lossy(line);
+                assert!(shown.contains("\\u") || functions.iter().any(is_unusual), "{functions:?} of {shown}");
+                left_out += 1;
+                continue;
+            };
+            for (function, result) in functions.iter().zip(result) {
+                let mut node = Some(node);
+                let is_ambiguous = function.path.iter().any(|step| {
+                    let is_ambiguous = node.is_some_and(|node| node.is_ambiguous(step));
+                    node = node.and_then(|node| node.get(step));
+                    is_ambiguous
+                });
+                if !is_ambiguous {
+                    let simple = function.apply(value);
+                    found += (simple != Found::Nothing) as usize;
+                    assert_eq!(*result, simple, "{function:?} of {}", String::from_utf8_lossy(line));
+                }
+            }
+        }
+    }
+    assert!(found > 2000 && left_out > 100 && broken > 10, "{found}, {left_out} and {broken}");
 }
 
 /// Long arrays and objects, where most of a block doesn't matter, and all lengths of keys.
@@ -358,14 +553,14 @@ fn large_values() {
             let (results, left_out) = compiled.found(std::slice::from_ref(&array), round % 10 == 0, &mut random);
             let expected = usize::try_from(if at < 0 { at + count as i64 } else { at }).ok().and_then(|at| values.get(at));
             let expected = expected.map_or(Found::Nothing, |value| Found::Text(value.clone().into_bytes()));
-            assert_eq!((&results[0], left_out), (&expected, 0), "at {at} of {count}");
+            assert_eq!((&results[0][0], left_out), (&expected, 0), "at {at} of {count}");
         }
         let key: String = (0..random.below(150)).map(|_| random.pick(&['a', 'b', 'é', '"'])).collect();
         let others: Vec<String> = (0..random.below(40)).map(|i| format!("{}: {{\"b\": {i}, {}: 1}}", string(&format!("{key}{i}"), false, &mut random), string(&key, false, &mut random))).collect();
         let last = format!("{}: 7", string(&key, false, &mut random));
         let object = format!("{{{}}}", others.iter().chain([&last]).cloned().collect::<Vec<_>>().join(",")).into_bytes();
         let compiled = Compiled::new(TextFunction::Json(JsonFunction { path: [Step::Key(key.as_str().into())].into(), form: Form::Json }));
-        assert_eq!(compiled.found(&[object], round % 10 == 0, &mut random).0[0], Found::Text(b"7".into()), "{key}");
+        assert_eq!(compiled.found(&[object], round % 10 == 0, &mut random).0[0], [Found::Text(b"7".into())], "{key}");
     }
 }
 
@@ -400,7 +595,10 @@ fn broken_texts() {
         let nodes: Vec<Node> = (0..1 + random.below(12)).map(|_| node(random.pick(&[1, 2, 3]), true, &mut random)).collect();
         let strings: Vec<Vec<u8>> = nodes.iter().map(|node| damage(node.text.as_bytes(), &mut random)).collect();
         let function = JsonFunction { path: some_path(&nodes, &mut random).into(), form: random.pick(&FORMS) };
-        Compiled::new(TextFunction::Json(function)).found(&strings, round % 2 == 0, &mut random);
+        Compiled::new(TextFunction::Json(function.clone())).found(&strings, round % 2 == 0, &mut random);
+        let other = JsonFunction { path: some_path(&nodes, &mut random).into(), form: random.pick(&FORMS) };
+        let last = JsonFunction { path: function.path.iter().take(1).chain(&*other.path).cloned().collect(), form: random.pick(&FORMS) };
+        Compiled::new(TextFunction::JsonRecord(JsonRecord { functions: [function, other, last].into() })).found(&strings, round % 2 == 0, &mut random);
     }
     // Without any structure at all.
     for _ in 0..500 {
@@ -431,8 +629,9 @@ fn texts_at_the_end_of_memory() {
     for _ in 0..150 {
         let root = node(3, true, &mut random);
         let steps = some_path(std::slice::from_ref(&root), &mut random);
-        let functions = FORMS.map(|form| TextFunction::Json(JsonFunction { path: steps.clone().into(), form }));
-        for function in functions.into_iter().chain([TextFunction::Parse { ty: Type::Json, explains: true }]) {
+        let functions = FORMS.map(|form| JsonFunction { path: steps.clone().into(), form });
+        let record = TextFunction::JsonRecord(JsonRecord { functions: functions.clone().into() });
+        for function in functions.map(TextFunction::Json).into_iter().chain([record, TextFunction::Parse { ty: Type::Json, explains: true }]) {
             let compiled = Compiled::new(function);
             for i in 0..20 {
                 let text = if i == 0 { root.text.clone().into_bytes() } else { damage(root.text.as_bytes(), &mut random) };

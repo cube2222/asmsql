@@ -310,6 +310,7 @@ fn broken_lines() {
         &|line| line.to_string(), &|line| line.replace(", ", ",").replace(": ", ":"), &|line| line.replace(' ', "  "), &|line| line.replace(' ', "\t \t"),
         &|line| line.replace(',', " ,").replace(':', " :").replace('}', " } ").replace('{', " { "),
     ];
+    let mut noticed = 0;
     // Blocks have 64 bytes, so things that belong together are in different ones for some of these.
     for len in (0..70).step_by(7).chain([64, 128]) {
         for (i, space) in spaces.iter().enumerate() {
@@ -322,12 +323,27 @@ fn broken_lines() {
                 let at: usize = error.strip_prefix("file 000, at byte ").and_then(|rest| rest.split(':').next()?.parse().ok()).unwrap_or_else(|| panic!("{error}"));
                 assert!((good.len()..good.len() + broken.len()).contains(&at), "{name}, with spaces {i} and {len} bytes: {error}, in {broken:?} after {} bytes", good.len());
             }
+            // The same in a nested object, of which only some values are needed.
+            let nested = |line: &str| format!("{{\"n\": {}}}\n", line.trim_end());
+            assert_eq!(after_good_lines(&nested(&good), &nested(&good), "SELECT n->'c', n->'nothing' FROM t").unwrap(), vec![vec![Some("3".into()), None]; 2]);
+            // Whatever is noticed if the whole object is needed also has to be noticed here.
+            for (name, broken) in cases {
+                let run = |sql: &str| after_good_lines(&nested(&good), &(nested(&line(broken)) + &nested(&good)), sql);
+                if run("SELECT n FROM t").is_err() {
+                    noticed += 1;
+                    for sql in ["SELECT n->'c' FROM t", "SELECT count(*) FROM t WHERE n->>'c' = '3' AND n->'nothing' IS NULL"] {
+                        assert!(matches!(run(sql), Err(Error::File(_))), "{name} isn't noticed in a nested object: {:?}", nested(&line(broken)));
+                    }
+                }
+            }
             // The first field is fine in this one.
             let later = line(r#"{"a": 1, "b" "TEXT" oops,, "c": }"#);
             assert_eq!(after_good_lines(&good, &later, "SELECT a FROM t").unwrap().len(), 2);
             error_of(after_good_lines(&good, &later, "SELECT b FROM t"));
         }
     }
+    // For 12 lengths and five kinds of spaces.
+    assert!(noticed >= 18 * 12 * 5, "{noticed}");
 }
 
 /// If a line is broken after the fields that a filter or a join needs, that's only an error if they keep its row.

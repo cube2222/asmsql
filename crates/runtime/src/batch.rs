@@ -11,7 +11,7 @@ use crate::{
 use backend::Kernel;
 use compiler::{
     CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Concat, Decoder, GroupState, OverTable, PipelineColumn, ROWS_PER_STEP, Scan, Text, TextFn, TextFunction,
-    TextWork, run_text,
+    TextWork, WorkSize, run_text,
     compare_columns,
 };
 use std::{
@@ -106,6 +106,17 @@ pub struct WorkBuffers {
     bitmap: Vec<u8>,
 }
 
+impl WorkBuffers {
+    pub fn reserve(&mut self, size: WorkSize) -> TextWork {
+        let WorkBuffers { strings, stack, bitmap } = self;
+        // Nothing is ever in there, so this doesn't copy or write anything.
+        for (buffer, size) in [(&mut *strings, size.strings), (stack, size.stack), (bitmap, size.bitmap)] {
+            buffer.reserve(size);
+        }
+        TextWork { strings: strings.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: bitmap.as_mut_ptr() }
+    }
+}
+
 /// The results of a function of text for a batch. When it's needed again for fewer rows, the earlier ones stay as they are,
 /// because the batch or the results of other functions can still have their addresses.
 #[derive(Default)]
@@ -144,19 +155,12 @@ impl TextKernel<'_> {
     /// # Safety
     /// The strings have to be there, with some room after the last one, see [`TextFn`]. The same goes for the results.
     pub unsafe fn run(self, texts: *const Text, count: usize, results: *mut u8, buffers: &mut WorkBuffers) {
-        let WorkBuffers { strings, stack, bitmap } = buffers;
-        if self.function.needs_work() {
-            let texts = unsafe { from_raw_parts(texts, count) };
-            let size = self.function.work_size(texts.iter().map(Text::len));
-            // Nothing is ever in there, so this doesn't copy or write anything.
-            for (buffer, size) in [(&mut *strings, size.strings), (stack, size.stack), (bitmap, size.bitmap)] {
-                buffer.reserve(size);
-            }
-        }
-        let mut work = TextWork { strings: strings.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: bitmap.as_mut_ptr() };
+        let texts = unsafe { from_raw_parts(texts, count) };
+        let size = if self.function.needs_work() { self.function.work_size(texts.iter().map(Text::len)) } else { WorkSize::default() };
+        let mut work = buffers.reserve(size);
         let generate = || self.function.generate_other().expect("otherwise, the first one does all of them");
         let other = || unsafe { self.other.get_or_init(|| compile(generate)).function() };
-        unsafe { run_text(self.function, self.kernel, other, from_raw_parts(texts, count), results, &mut work) };
+        unsafe { run_text(self.function, self.kernel, other, texts, results, &mut work) };
     }
 }
 

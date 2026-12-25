@@ -8,7 +8,7 @@
 //! Brackets of both kinds are the same here, so `[1}` isn't noticed, and neither is a colon in a list, or a comma in place of a colon.
 //! That would take a list of all brackets that are open.
 
-use super::tokens::{BLOCK, Reader, bits, is, load, without_escaped};
+use super::tokens::{BLOCK, Reader, Tokens, bits, is, load, without_escaped};
 use backend::{Builder, Cond, Label, P, Val, Var, X};
 use std::array::from_fn;
 
@@ -62,37 +62,71 @@ pub fn look_back(f: &mut Builder, place: Var<P>, broken: Label) {
     f.place(fine);
 }
 
+/// Reads the blocks of a nested value, and also finds out what's wrong with brackets and colons.
+#[derive(Clone, Copy)]
+pub struct Checker {
+    reader: Reader,
+    /// 1 if the last byte was a bracket that opens something, or the end of a string.
+    after_opening: Var<X>,
+    after_string: Var<X>,
+}
+
+impl Checker {
+    pub fn new(f: &mut Builder, reader: Reader) -> Self {
+        Checker { reader, after_opening: f.uninitialized(), after_string: f.uninitialized() }
+    }
+
+    /// Starts behind the first bracket.
+    pub fn start(&self, f: &mut Builder) {
+        self.reader.start(f, true);
+        let (one, zero) = (f.mov_x_imm(1), f.mov_x_imm(0));
+        f.set(self.after_opening, one);
+        f.set(self.after_string, zero);
+    }
+
+    /// See [`Reader::tokens`]. Whatever is wrong may only look like that, see [`look_back_all`].
+    pub fn tokens(&self, f: &mut Builder, at: Var<P>, escapes: bool) -> Tokens {
+        let tokens = self.reader.tokens(f, at, escapes);
+        // A bracket can close one without anything in it.
+        let after_openings = f.add_x_lsl(self.after_opening, tokens.opening, 1);
+        let next = f.lsr_x(tokens.opening, 63);
+        f.set(self.after_opening, next);
+        let empty = f.and_x(tokens.closing, after_openings);
+        let wrong = f.bic_x(tokens.wrong, empty);
+        // A colon has to come right after a string. If there are spaces in between, it only looks wrong.
+        let ends = f.bic_x(tokens.quotes, tokens.in_strings);
+        let after_strings = f.add_x_lsl(self.after_string, ends, 1);
+        let next = f.lsr_x(ends, 63);
+        f.set(self.after_string, next);
+        let apart = f.bic_x(tokens.colons, after_strings);
+        let wrong = f.orr_x(wrong, apart);
+        let wrong = f.orr_x(wrong, tokens.breaks);
+        Tokens { wrong, ..tokens }
+    }
+
+    /// See [`Reader::skip_text`].
+    pub fn skip_text(&self, f: &mut Builder, at: Var<P>, again: Label) {
+        self.reader.skip_text(f, at, again);
+    }
+}
+
 /// Moves a pointer from behind the first bracket of a nested value to behind the last one. If the line ends before that, or
 /// something is wrong with the value, it jumps to `broken`. The reader has to start again after this. This starts new blocks.
 pub fn skip_nested(f: &mut Builder, reader: Reader, at: Var<P>, broken: Label) {
-    reader.start(f, true);
+    let checker = Checker::new(f, reader);
+    checker.start(f);
     let one = f.mov_x_imm(1);
-    let zero = f.mov_x_imm(0);
-    let (depth, after_opening, after_string) = (f.variable(one), f.variable(one), f.variable(zero));
+    let depth = f.variable(one);
     let [opening, closing, wrong]: [Var<X>; 3] = from_fn(|_| f.uninitialized());
     let [block, go_on, looks_wrong, is_fine, last, close, found, done] = from_fn(|_| f.label());
 
     f.place(block);
     for escapes in [false, true] {
         f.set_rare(escapes);
-        let tokens = reader.tokens(f, at, escapes);
+        let tokens = checker.tokens(f, at, escapes);
         f.set(opening, tokens.opening);
         f.set(closing, tokens.closing);
-        // A bracket can close one without anything in it.
-        let after_openings = f.add_x_lsl(after_opening, tokens.opening, 1);
-        let next = f.lsr_x(tokens.opening, 63);
-        f.set(after_opening, next);
-        let empty = f.and_x(tokens.closing, after_openings);
-        let all_wrong = f.bic_x(tokens.wrong, empty);
-        // A colon has to come right after a string. If there are spaces in between, it only looks wrong.
-        let ends = f.bic_x(tokens.quotes, tokens.in_strings);
-        let after_strings = f.add_x_lsl(after_string, ends, 1);
-        let next = f.lsr_x(ends, 63);
-        f.set(after_string, next);
-        let apart = f.bic_x(tokens.colons, after_strings);
-        let all_wrong = f.orr_x(all_wrong, apart);
-        let all_wrong = f.orr_x(all_wrong, tokens.breaks);
-        f.set(wrong, all_wrong);
+        f.set(wrong, tokens.wrong);
         let closed = count(f, tokens.closing);
         f.branch_x(closed, Cond::AboveEq, depth, last);
         f.jump(go_on);
@@ -145,12 +179,12 @@ pub fn skip_nested(f: &mut Builder, reader: Reader, at: Var<P>, broken: Label) {
     f.place(looks_wrong);
     look_back_all(f, at, wrong, broken);
     f.jump(is_fine);
-    reader.skip_text(f, at, block);
+    checker.skip_text(f, at, block);
     f.place(done);
 }
 
-/// Looks at all of these places in the block at `at`.
-fn look_back_all(f: &mut Builder, at: Var<P>, places: Var<X>, broken: Label) {
+/// Does that for all of these places in the block at `at`. There has to be at least one.
+pub fn look_back_all(f: &mut Builder, at: Var<P>, places: Var<X>, broken: Label) {
     let next = f.place_here();
     let first = f.trailing_zeros_x(places);
     let place = f.add_p(at, first);

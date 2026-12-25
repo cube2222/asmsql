@@ -177,6 +177,11 @@ fn queries(random: &mut Random) -> Vec<String> {
             format!("SELECT a.id, {}, {}, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 2 AND {} = 'x'", a.replace("n->", "a.n->"), b.replace("n->", "b.n->"), x.replace("n->", "b.n->")),
             format!("SELECT id, (SELECT count(*) FROM t s WHERE {} = {}) FROM t", x.replace("n->", "s.n->"), y.replace("n->", "t.n->")),
             format!("SELECT {a} AS k, median({x}), min({b}), median({b}) FROM t GROUP BY k"),
+            // Several paths of the same column only take one kernel, wherever it comes from.
+            format!("SELECT a.id, {}, {}, {}, {} FROM t a LEFT JOIN t b ON a.id = b.id + 1", a.replace("n->", "a.n->"), x.replace("n->", "a.n->"), b.replace("n->", "b.n->"), y.replace("n->", "b.n->")),
+            format!("SELECT b.id FROM t a JOIN t b ON a.id = b.id * 3 AND {} IS NOT NULL AND {} IS NULL WHERE {} IS NULL", x.replace("n->", "b.n->"), y.replace("n->", "b.n->"), a.replace("n->", "a.n->")),
+            format!("SELECT id, {a}, {x}, {b}, {y}, (n->'a'), (n->>'a'), (n->'b'->'a'), (m->0), (m->>1), (m->-1), n, m FROM t WHERE {a} IS NOT NULL OR {y} = 'x'"),
+            format!("SELECT id, (j->>'a'), (j->'b'), (j->'list'->0) FROM (SELECT id, ('{{\"list\":[' || id || '],\"a\":\"' || id || '\",\"b\":' || coalesce({a}::VARCHAR, '0') || '}}')::JSON AS j FROM t) s"),
             format!("SELECT id, (SELECT min({}) FROM t s WHERE s.m = t.m) FROM t", a.replace("n->", "s.n->")),
             format!("SELECT id, (SELECT {} FROM t s WHERE s.id <= t.id AND s.n IS NOT NULL ORDER BY s.id DESC LIMIT 1 OFFSET 1) FROM t WHERE id < 200", b.replace("n->", "s.n->")),
             format!("SELECT a.id, b.id FROM t a FULL JOIN t b ON a.id = b.id AND {} < {} WHERE a.id < 100 OR b.id < 100", x.replace("n->", "a.n->"), y.replace("n->", "b.n->")),
@@ -340,6 +345,22 @@ fn large_joins_with_whole_numbers() {
         "SELECT count(*) FROM j JOIN t ON TRY_CAST(n->'id' AS BIGINT) = id", "SELECT count(*) FROM j JOIN t ON TRY_CAST(n->>'id' AS INTEGER) = short",
         "SELECT count(*) FROM j JOIN t ON (n->'id')::BIGINT = id", "SELECT count(*) FROM j JOIN t ON id = (n->>'id')::BIGINT", "SELECT count(*) FROM j JOIN t ON (n->>'id')::INTEGER = short", "SELECT count(*) FROM j JOIN t ON (n->'id')::DOUBLE = id", "SELECT count(*) FROM j JOIN t ON n->'id' = id::VARCHAR"] {
         assert_eq!(crate::common::rows(&engine.query(sql).unwrap()), [[Some(rows as i128 / 2)]], "{sql}");
+    }
+}
+
+/// More paths than what fits into one kernel.
+#[test]
+fn many_paths() {
+    let object = |row: usize| format!("{{{}}}", (0..100).filter(|key| (row + key) % 7 > 0).map(|key| format!("\"k{key}\": {}", row * key)).collect::<Vec<_>>().join(", "));
+    let objects: Vec<String> = (0..3000).map(object).collect();
+    let file: String = objects.iter().map(|object| format!("{{\"n\": {object}}}\n")).collect();
+    let columns: Vec<String> = (0..100).map(|key| format!("sum((n->'k{key}')::INTEGER)")).collect();
+    let expected = (0..100).map(|key| Some((0..3000).filter(|row| (row + key) % 7 > 0).map(|row| (row * key) as i128).sum())).collect::<Vec<_>>();
+    let mut engine = engine();
+    engine.add("file", lines::open(&engine, LineFormat::Json, &[&file], false).unwrap());
+    engine.add("memory", MemoryTable::new(vec![("n".into(), MemoryColumn::text_as(Type::Json, &objects.iter().map(Some).collect::<Vec<_>>()))]));
+    for table in ["file", "memory"] {
+        assert_eq!(crate::common::rows(&engine.query(&format!("SELECT {} FROM {table}", columns.join(", "))).unwrap()), [expected.clone()], "{table}");
     }
 }
 

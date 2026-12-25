@@ -13,6 +13,7 @@ use crate::{Result, Type, kernels};
 use compiler::{
     Converter, Fields, Guess, NullsFn, Text, ends,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
+    json_values::InLine,
 };
 use std::{
     collections::HashMap,
@@ -299,8 +300,34 @@ fn has_many_escapes(bytes: &[u8], places: impl ExactSizeIterator<Item = usize>) 
     escapes * 64 >= len
 }
 
+/// Writes down where a field starts and where its line ends, for all rows, or only for some of them. Then sets the bits of those that have a
+/// value, and returns whether any of them is null.
+pub fn locate(lines: Lines, starts: &[u32], places: &[u32], rows: Option<&[u32]>, to: &mut [[u8; size_of::<InLine>()]], valid: &mut [[u8; 8]]) -> bool {
+    let bytes = lines.bytes;
+    let last = starts.last().map_or(0, |start| find_far(bytes, *start as usize, b'\n').expect("each line has an end"));
+    let null = u32::from_le_bytes(*b"null");
+    let count = rows.map_or(starts.len(), |rows| rows.len());
+    let mut has_nulls = false;
+    for (from, (to, valid)) in to[..count].chunks_mut(64).zip(valid).enumerate() {
+        let mut present = 0;
+        for (i, to) in to.iter_mut().enumerate() {
+            let row = rows.map_or(from * 64 + i, |rows| rows[from * 64 + i] as usize);
+            let (place, end) = (places[row] as usize, starts.get(row + 1).map_or(last, |next| *next as usize - 1));
+            // There's always some room after the last line.
+            let first = unsafe { bytes.as_ptr().add(place).cast::<u32>().read_unaligned() };
+            let is_null = place as u32 == NOWHERE || first == null && is_end(bytes[place + 4]);
+            let start = if is_null { end } else { place };
+            *to = unsafe { std::mem::transmute::<InLine, [u8; size_of::<InLine>()]>(InLine { start: bytes.as_ptr().add(start), end: bytes.as_ptr().add(end) }) };
+            present |= (!is_null as u64) << i;
+        }
+        has_nulls |= present.count_ones() < to.len() as u32;
+        *valid = present.to_le_bytes();
+    }
+    has_nulls
+}
+
 /// The text of a value exactly as it is in the file.
-fn raw(bytes: &[u8], place: usize) -> Read<&[u8]> {
+pub fn raw(bytes: &[u8], place: usize) -> Read<&[u8]> {
     let end = value_end(bytes, place)?;
     check_end(bytes, end)?;
     Ok(&bytes[place..end])

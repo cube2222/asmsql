@@ -7,7 +7,8 @@ edition.workspace = true
 backend = { path = "../backend" }
 # Only its lists of characters, such as those of `\w`. It has no dependencies.
 regex-syntax = { version = "0.8.12", default-features = false, features = ["std", "unicode-bool", "unicode-gencat", "unicode-perl", "unicode-script"] }
-sqlparser = { version = "0.64.0", features = ["derive-dialect"] }
+sqlparser = { version = "0.64.0", features = ["derive-dialect", "visitor"] }
+stacker = "0.1"
 thiserror = "2.0.21"
 
 [dev-dependencies]

@@ -1,7 +1,7 @@
 //! Splits the conditions of a query with joins.
 
 use super::{JoinKey, JoinTable, Joins, implied::{for_some_tables, for_the_same, without_common}};
-use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Pipelines, Plan, Result, Schema};
+use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Schema};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expressions that have to be the same, each with its table.
@@ -13,7 +13,7 @@ impl Joins {
         let Plan::Join { inputs, tree } = plan.source() else { return Ok(None) };
         let mut first = 0;
         let table = |input: &JoinInput| {
-            let JoinInput::Table(schema) = input else { return Err(Error::Unsupported("whether an outer join has found a match".into())) };
+            let JoinInput::Table { schema, .. } = input else { return Err(Error::Unsupported("whether an outer join has found a match".into())) };
             let table = JoinTable { schema: schema.clone(), first, filter: vec![] };
             first += input.width();
             Ok(table)
@@ -62,7 +62,7 @@ fn schema(tables: &[JoinTable]) -> Schema {
 
 fn plan_over(rest: &Plan, schema: Schema, conditions: impl Iterator<Item = Expr>) -> Plan {
     let mut plan = rest.clone();
-    *plan.source_mut() = Plan::Scan { schema }.filtered(conditions.reduce(Expr::and));
+    *plan.source_mut() = Plan::Scan { origin: Origin::Joined, schema }.filtered(conditions.reduce(Expr::and));
     plan
 }
 

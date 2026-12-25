@@ -184,6 +184,35 @@ fn only_used_columns_are_read() {
     assert_eq!(read("SELECT count(*) FROM t"), 0);
 }
 
+/// The columns that a subquery has, but nobody needs, are neither read nor calculated. One that's used several times only runs once.
+#[test]
+fn subqueries_only_read_what_they_need() {
+    let (engine, slow) = setup(Duration::ZERO, Fails::Never, 1 << 30);
+    let read = |sql: &str| {
+        let before = slow.0.finished.load(SeqCst);
+        engine.query(sql).unwrap();
+        wait_until("dropping the reads", || slow.0.reads.load(SeqCst) == 0);
+        slow.0.finished.load(SeqCst) - before
+    };
+    let column = ROWS.div_ceil(2048);
+    let groups = "SELECT v % 5 AS k, sum(a) AS s, count(*) AS n FROM t GROUP BY k";
+    assert_eq!(read(&format!("SELECT k, n FROM ({groups})")), column);
+    assert_eq!(read(&format!("SELECT s FROM ({groups})")), 2 * column);
+    assert_eq!(read(&format!("SELECT q.k, r.n FROM ({groups}) q JOIN ({groups}) r USING (k)")), 2 * column);
+    // Both uses need other columns.
+    assert_eq!(read(&format!("WITH q AS ({groups}) SELECT k FROM q WHERE n = (SELECT max(n) FROM q)")), column);
+    assert_eq!(read(&format!("WITH q AS ({groups}) SELECT k FROM q WHERE n > (SELECT max(s) FROM q)")), 2 * column);
+    assert_eq!(read(&format!("WITH q AS ({groups}) SELECT q.k FROM q JOIN q AS r ON q.k = r.n")), column);
+    assert_eq!(read("WITH q AS (SELECT max(v) AS v FROM t) SELECT max(a) FROM t"), column);
+    // Some rows are enough to know these, and none are needed if a condition is false for all.
+    for sql in ["SELECT EXISTS (SELECT * FROM t WHERE v > 0)".into(), format!("SELECT count(*) FROM (SELECT * FROM ({groups}) LIMIT 3)")] {
+        let few = read(&sql);
+        assert!(few <= 6, "{few} reads for {sql}");
+    }
+    assert_eq!(read("SELECT v FROM t WHERE a < (SELECT 1 WHERE false)"), 0);
+    assert_eq!(read("SELECT v FROM t WHERE NOT EXISTS (SELECT 1)"), 0);
+}
+
 #[test]
 fn a_limit_stops_reading() {
     let (engine, slow) = setup(Duration::from_millis(5), Fails::Never, 1 << 30);

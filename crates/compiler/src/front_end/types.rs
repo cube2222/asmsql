@@ -43,8 +43,21 @@ pub fn constant(expr: &Expr) -> Option<i64> {
     if let ExprKind::Constant(value) = expr.kind { Some(value) } else { None }
 }
 
+pub fn is_null(expr: &Expr) -> bool {
+    expr.kind == ExprKind::Null
+}
+
+/// A null fits next to values of any type.
+fn with_same_type([left, right]: [Expr; 2]) -> [Expr; 2] {
+    let (left_ty, right_ty) = (left.ty, right.ty);
+    [if is_null(&left) { Expr::null(right_ty) } else { left }, if is_null(&right) { Expr::null(left_ty) } else { right }]
+}
+
 /// Calculates it right away if both sides are constants, unless that fails.
 fn calculation(op: Arithmetic, left: Expr, right: Expr, ty: Type) -> Expr {
+    if is_null(&left) || is_null(&right) {
+        return Expr::null(ty);
+    }
     let result = constant(&left).zip(constant(&right)).map(|(left, right)| op.apply(left, right));
     match result.filter(|result| ty.limits().contains(*result)) {
         Some(result) => Expr::constant(result as i64, ty),
@@ -71,6 +84,9 @@ fn converted_float(value: Expr, ty: Type) -> Expr {
     if value.ty == ty {
         return value;
     }
+    if is_null(&value) {
+        return Expr::null(ty);
+    }
     match constant(&value).and_then(|number| closest(number, value.ty, ty)) {
         Some(number) => Expr::constant(number, ty),
         None => value.convert(ty),
@@ -80,6 +96,9 @@ fn converted_float(value: Expr, ty: Type) -> Expr {
 /// Of two floats with the same type.
 fn float_calculation(op: Arithmetic, left: Expr, right: Expr) -> Expr {
     let ty = left.ty;
+    if is_null(&left) || is_null(&right) {
+        return Expr::null(ty);
+    }
     match (constant(&left), constant(&right)) {
         (Some(left), Some(right)) => Expr::constant(op.apply_to_floats(left, right, ty.stored()), ty),
         // Multiplying is faster, and just as exact for powers of two.
@@ -101,6 +120,7 @@ fn exact_inverse(float: i64, ty: Type) -> Option<i64> {
 
 /// `/`, which always returns a float.
 pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
+    let [left, right] = with_same_type([left, right]);
     if let Some(ty) = common_float(left.ty, right.ty) {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(Arithmetic::Divide, left, right));
@@ -121,6 +141,8 @@ pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
 
 /// `//` isn't for floats and decimals, but `%` is.
 pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    // A date with a null isn't about two dates.
+    let [left, right] = if is_day(left.ty) || is_day(right.ty) { [left, right] } else { with_same_type([left, right]) };
     if let Some(ty) = common_float(left.ty, right.ty).filter(|_| op != Arithmetic::Divide) {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(op, left, right));
@@ -241,6 +263,7 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
     use Type::*;
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
+        _ if is_null(&value) => Ok(Expr::null(ty)),
         (Int32 | Int64 | Decimal { .. } | Float32 | Float64, Boolean) => against(Comparison::Ne, value, 0, 0),
         (Float32 | Float64, Int32 | Int64 | Decimal { .. } | Float32 | Float64) => Ok(converted_float(value, ty)),
         (Boolean | Int32 | Int64 | Decimal { .. }, Float32 | Float64) => Ok(converted_float(value, ty)),
@@ -530,11 +553,15 @@ fn without_digits(value: Expr, digits: u8) -> Expr {
 fn converted(value: Expr, ty: Type) -> Expr {
     match constant(&value) {
         Some(number) if ty.limits().contains(number as i128) => Expr::constant(number, ty),
+        _ if is_null(&value) => Expr::null(ty),
         _ => value.cast(ty),
     }
 }
 
 pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
+    if is_null(&left) || is_null(&right) {
+        return Ok(Expr::null(Type::Boolean));
+    }
     if let Some(ty) = common_float(left.ty, right.ty) {
         return Ok(match (constant(&left), constant(&right)) {
             (None, Some(number)) if left.ty != ty && right.ty == ty => against_float(op, left, number, ty),
@@ -715,8 +742,8 @@ fn common(left: Type, right: Type) -> Result<Type> {
 
 /// Gives all of these the same type. The ones that are missing become null.
 pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
-    let mut types = values.iter().flatten().map(|value| value.ty);
-    let Some(first) = types.next() else { return unsupported("choosing between several values that are all null") };
+    let mut types = values.iter().flatten().filter(|value| !is_null(value)).map(|value| value.ty);
+    let first = types.next().or_else(|| values.iter().flatten().map(|value| value.ty).next()).unwrap_or(Type::Int32);
     let ty = types.try_fold(first, common)?;
     values.into_iter().map(|value| value.map_or(Ok(Expr::null(ty)), |value| cast(value, ty))).collect()
 }
@@ -724,7 +751,7 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
 /// `coalesce`: the first one that isn't null. The others are only calculated if they are needed.
 pub fn first_present(values: Vec<Expr>) -> Expr {
     let first = |rest: Expr, value: Expr| case(value.clone().is_null().negated(), value, rest);
-    values.into_iter().rev().reduce(first).expect("there is at least one")
+    values.into_iter().rev().reduce(first).unwrap_or(Expr::null(Type::Int32))
 }
 
 /// Both conditions. If they are about the order of the same text, they become a single one.

@@ -1,0 +1,130 @@
+//! Runs the queries of a statement. Subqueries that become a constant come first, and then the statement is planned again. The
+//! results of the others are stored in columns, as tables in memory that later queries read.
+
+use crate::{
+    Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
+    limit::{QueryMemory, Reservation},
+};
+use compiler::{Constants, Expr, ExprKind, First, Joins, Known, Origin, Pipelines, Plan, Program, Schema, Statement, SubqueryId, Wanted};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
+
+/// A statement while it runs.
+pub struct Execution<'a> {
+    engine: &'a Engine,
+    /// The tables of the statement.
+    tables: &'a [Arc<Table>],
+    memory: &'a QueryMemory,
+    cancel: &'a Cancel,
+    /// Results that several queries read, or that can be needed by a later program.
+    shared: RefCell<HashMap<SubqueryId, Stored<'a>>>,
+}
+
+/// The result of a query as a table.
+#[derive(Clone)]
+struct Stored<'a> {
+    table: Arc<Table>,
+    _reservation: Arc<Reservation<'a>>,
+}
+
+impl<'a> Execution<'a> {
+    /// Returns the rows of the statement, and the names of their columns.
+    pub fn run(engine: &'a Engine, statement: &Statement, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &'a Cancel) -> Result<(Rows, Vec<String>)> {
+        let execution = Execution { engine, tables, memory, cancel, shared: RefCell::default() };
+        let schemas: Vec<Schema> = tables.iter().map(|table| table.schema()).collect();
+        let mut known = Known::default();
+        loop {
+            let mut program = statement.program(&schemas, &known)?;
+            let ready: Vec<First> = program.first.extract_if(.., |first| first.is_ready).collect();
+            if ready.is_empty() {
+                let rows = execution.rows(&program, &program.queries[program.root].plan)?;
+                return Ok((rows, program.queries.swap_remove(program.root).names));
+            }
+            for First { query, subquery, wanted, .. } in ready {
+                let rows = execution.rows(&program, &program.queries[query].plan)?;
+                known.values.insert(subquery, value(&rows, wanted, program.queries[query].types()[0])?);
+            }
+            known.results = execution.shared.borrow().iter().map(|(id, stored)| (*id, stored.table.schema())).collect();
+        }
+    }
+
+    /// Runs a plan, which can read the results of others in the program. These run first.
+    pub fn rows(&self, program: &Program, plan: &Plan) -> Result<Rows> {
+        let (engine, mut plan, hash_mask) = (self.engine, plan.clone(), self.engine.options.groups.hash_mask);
+        let mut stored = vec![];
+        // What a join needs of its tables is known before they are.
+        let has_results = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_) | Origin::Plan(_)));
+        let joins = if has_results { Joins::new(&plan, hash_mask)? } else { None };
+        for (number, (origin, schema)) in plan.tables_mut().into_iter().enumerate() {
+            let conditions = joins.as_ref().map_or(&[][..], |joins| &joins.tables[number].filter);
+            stored.push(self.table(program, origin, schema, conditions)?);
+            if !matches!(origin, Origin::Table(_)) {
+                // Now, everything is known about it.
+                *schema = stored.last().expect("it was just added").table.schema();
+            }
+        }
+        let tables: Vec<Arc<Table>> = stored.iter().map(|stored| stored.table.clone()).collect();
+        let rows = match Joins::new(&plan, hash_mask)? {
+            Some(joins) => engine.run_joins(&tables, &joins, self.memory, self.cancel)?,
+            None => engine.run_table(&tables[0], &Pipelines::new(&plan, hash_mask)?, self.memory, self.cancel)?,
+        };
+        Ok(rows.with_constants(plan.constant_texts()))
+    }
+
+    /// Only the rows are needed for which some conditions are true.
+    fn table(&self, program: &Program, origin: &Origin, schema: &Schema, conditions: &[Expr]) -> Result<Stored<'a>> {
+        let from = |table: Arc<Table>| -> Result<Stored<'a>> { Ok(Stored { table, _reservation: Arc::new(self.memory.reserve(0)?) }) };
+        match origin {
+            Origin::Table(number) => from(self.tables[*number].clone()),
+            Origin::Constants(constants) => from(Arc::new(constant_table(constants, schema).into())),
+            Origin::Known(id) => Ok(self.shared.borrow()[id].clone()),
+            Origin::Plan(plan) => self.stored(program, &plan.with_conditions(conditions), &(0..schema.columns.len()).collect::<Vec<_>>(), schema),
+            Origin::Query(number) => {
+                let query = &program.queries[*number];
+                let Some(id) = query.shared else {
+                    // Its plan only has some of the columns.
+                    let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
+                    let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.map_columns(&position)).collect();
+                    return self.stored(program, &query.plan.with_conditions(&conditions), &query.outputs, schema);
+                };
+                if let Some(stored) = self.shared.borrow().get(&id) {
+                    return Ok(stored.clone());
+                }
+                let stored = self.stored(program, &query.plan, &query.outputs, schema)?;
+                self.shared.borrow_mut().insert(id, stored.clone());
+                Ok(stored)
+            }
+            Origin::Joined => unreachable!("a join reads its own tables"),
+        }
+    }
+
+    /// The result of a plan as a table. The plan has some of the columns of the schema, which have these numbers there.
+    fn stored(&self, program: &Program, plan: &Plan, outputs: &[usize], schema: &Schema) -> Result<Stored<'a>> {
+        let rows = self.rows(program, plan)?;
+        let columns = outputs.iter().map(|number| schema.columns[*number].ty.stored().width() + 1).sum::<usize>();
+        let reservation = self.memory.reserve(rows.len() * columns)?;
+        let table = MemoryTable::of_result(rows, outputs, &schema.columns, self.engine.options.threads);
+        Ok(Stored { table: Arc::new(table.into()), _reservation: Arc::new(reservation) })
+    }
+}
+
+/// What a subquery stands for, given its first rows.
+fn value(rows: &Rows, wanted: Wanted, ty: Type) -> Result<Expr> {
+    match wanted {
+        Wanted::Exists => Ok(Expr::constant(!rows.is_empty() as i64, Type::Boolean)),
+        Wanted::Value if rows.len() > 1 => Err(compiler::Error::SeveralRows.into()),
+        Wanted::Value => Ok(rows.first_value().unwrap_or(Expr::null(ty))),
+    }
+}
+
+fn constant_table(Constants { rows, columns }: &Constants, schema: &Schema) -> MemoryTable {
+    let column = |(values, column): (&Vec<Expr>, &compiler::Column)| {
+        let number = |value: &Expr| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None };
+        let text = |value: &Expr| if let ExprKind::Text(text) = &value.kind { Some(text.bytes().to_vec()) } else { None };
+        let values = match column.ty {
+            Type::Text => MemoryColumn::text(&values.iter().map(text).collect::<Vec<_>>()),
+            ty => MemoryColumn::nullable(ty, &values.iter().map(number).collect::<Vec<_>>()),
+        };
+        (column.name.clone(), values)
+    };
+    MemoryTable::with_rows(*rows, columns.iter().zip(&schema.columns).map(column).collect())
+}

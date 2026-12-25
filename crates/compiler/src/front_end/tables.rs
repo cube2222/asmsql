@@ -16,7 +16,7 @@ use super::{
     expression::{Scope, is_aggregate, predicate},
     level::Level,
     outside::{self, is_name, names},
-    subqueries::{self, Around, Further, Outer},
+    subqueries::{self, Around, EarlyFilter, Further, Outer},
     types, unsupported,
     values::Rows,
 };
@@ -94,6 +94,11 @@ impl<'a> FromClause<'a> {
         Ok(all.unwrap_or(Tables::unnamed(inner([], None))))
     }
 
+    /// Whether one of its tables has this name.
+    pub fn has_table(&self, name: &str) -> bool {
+        self.parts.iter().any(|part| part.has_table(name))
+    }
+
     /// Whether each row has all tables that come before the first outer join, because no later one adds rows without them.
     pub fn always_has_first_tables(&self) -> bool {
         self.parts.iter().flat_map(|part| &part.joins).all(|join| !join.is_swapped && join.kind != Some(JoinKind::Full))
@@ -109,6 +114,11 @@ impl<'a> Joined<'a> {
     fn new(ast::TableWithJoins { relation, joins }: &'a ast::TableWithJoins, named: &[&'a ast::Cte]) -> Result<Self> {
         let joins = joins.iter().map(|join| Join::new(join, named)).collect::<Result<_>>()?;
         Ok(Joined { first: Source::new(relation, named)?, joins })
+    }
+
+    fn has_table(&self, name: &str) -> bool {
+        let is_it = |source: &Source| source.name.is(name) || matches!(&source.of, SourceKind::Joined(joined) if joined.has_table(name));
+        is_it(&self.first) || self.joins.iter().any(|join| is_it(&join.table))
     }
 
     fn is_inner(&self) -> bool {
@@ -897,13 +907,17 @@ impl Tables {
         if condition.is_none() { self } else { Tables { tree: inner([self.tree], condition), ..self } }
     }
 
-    /// The conditions among these, and those of the whole query, that are only about these tables and can't fail.
+    /// The conditions among these, and those of the whole query, that are only about these tables and can't fail. If the values of the outer
+    /// rows are one of them, that can also be names from there.
     fn early_filter(&self, filters: &[&ast::Expr], around: Around) -> Result<Option<Expr>> {
-        let is_own = |condition: &&&ast::Expr| {
+        let has_values = around.outer.and_then(|outer| outer.table()).is_some_and(|table| self.tree.tables().contains(&table));
+        let is_own = |condition: &ast::Expr, outer: &[ast::Expr]| {
             let names = names(condition);
-            !names.is_empty() && !has_subquery(**condition) && names.iter().all(|name| self.scope(around).has(name))
+            !names.is_empty() && !has_subquery(condition) && names.iter().all(|name| self.scope(around).has(name) || has_values && outer.contains(name))
         };
-        let own = around.filters.iter().chain(filters).filter(is_own).map(|condition| predicate(condition, &mut self.scope(around)));
+        let of_query = around.filters.iter().filter(|EarlyFilter { condition, outer }| is_own(condition, outer)).map(|filter| filter.condition);
+        let own = of_query.chain(filters.iter().copied().filter(|condition| is_own(condition, &[])));
+        let own = own.map(|condition| predicate(condition, &mut self.scope(around)));
         Ok(own.collect::<Result<Vec<Expr>>>()?.into_iter().filter(|condition| !condition.is_fallible()).reduce(types::and))
     }
 

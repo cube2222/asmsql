@@ -1142,6 +1142,10 @@ fn outer_rows_are_filtered_first() {
     assert_eq!(count("SELECT count((SELECT s.v FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 1)) FROM t WHERE t.id < 200"), 199);
     assert_eq!(count("SELECT count(*) FROM t WHERE (SELECT s.v FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 1) >= 0 AND t.id < 200"), 199);
     assert_eq!(count("SELECT count(*) FROM t LEFT JOIN t AS u ON t.id = u.id AND u.v > (SELECT s.v FROM t AS s WHERE s.id < t.id AND s.v < u.v ORDER BY s.id DESC LIMIT 1) WHERE t.id < 200"), 200);
+    // Here, the condition that connects it with the query around it has to come first. Otherwise, the subquery in the middle runs for all
+    // combinations of `t` and `u`.
+    let nested = "(SELECT count(*) FROM t AS u, LATERAL (SELECT * FROM t AS s WHERE s.id < u.id AND s.v < t.v ORDER BY s.id DESC LIMIT 2) AS s WHERE u.id = t.id)";
+    assert_eq!(count(&format!("SELECT sum({nested}) FROM t WHERE t.id < 200")), 397);
     // This one needs all pairs.
     assert!(engine.query(&format!("SELECT count(*) FROM t, LATERAL {first_two}")).is_err());
 }

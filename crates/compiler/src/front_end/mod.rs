@@ -18,7 +18,7 @@ pub use statement::{Statement, parse};
 use std::ops::ControlFlow;
 use level::Level;
 use std::{cell::RefCell, collections::BTreeSet};
-use subqueries::{Around, Carried, Context, FromValues, Outer, Part};
+use subqueries::{Around, Carried, Context, EarlyFilter, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
@@ -129,11 +129,18 @@ impl<'a> Clauses<'a> {
 
     /// The conditions that joins can already use for the tables that they have so far. With some outer joins, rows can also come without
     /// these tables, so that all conditions have to wait.
-    fn early_filters(&self) -> Vec<&'a ast::Expr> {
+    fn early_filters(&self) -> Vec<EarlyFilter<'a>> {
         if !self.from.always_has_first_tables() {
             return vec![];
         }
-        self.conditions().into_iter().filter(|condition| !has_subquery(*condition)).collect()
+        // A name without a table could also be a column of a table that comes later.
+        let is_outer = |name: &ast::Expr| match name {
+            ast::Expr::Identifier(_) => false,
+            ast::Expr::CompoundIdentifier(names) => !self.from.has_table(&names[0].value),
+            _ => true,
+        };
+        let filter = |condition: &'a ast::Expr| EarlyFilter { condition, outer: outside::names(condition).into_iter().filter(is_outer).collect() };
+        self.conditions().into_iter().filter(|condition| !has_subquery(*condition)).map(filter).collect()
     }
 
     /// Keeps the rows that pass all conditions but these. The ones without a subquery come first, so that there are fewer rows for the

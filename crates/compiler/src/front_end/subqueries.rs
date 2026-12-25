@@ -731,9 +731,15 @@ pub struct Around<'a> {
     pub outer: Option<&'a dyn Outer>,
     /// The rows that an expression is about, if subqueries can be joined with them.
     pub level: Option<&'a Level>,
-    /// Conditions that all rows of the query have to pass in the end, for joins that do much work for each row. If a table has all of
-    /// their names, its rows can be filtered right away.
-    pub filters: &'a [&'a ast::Expr],
+    /// For joins that do much work for each row.
+    pub filters: &'a [EarlyFilter<'a>],
+}
+
+/// A condition that all rows of the query have to pass in the end. If a table has all of its names, its rows can be filtered right away.
+pub struct EarlyFilter<'a> {
+    pub condition: &'a ast::Expr,
+    /// The names in it that are from the query around this one, as far as that's certain before all tables are known.
+    pub outer: Vec<ast::Expr>,
 }
 
 impl<'a> Context<'a> {

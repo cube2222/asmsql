@@ -30,13 +30,10 @@ A value is still the text from the file, and is compared, grouped and returned a
 
 | | DuckDB | Ours |
 |---|---|---|
-| `n->'x' = 1` | Error, because `=` comes before `->` | Works, as in PostgreSQL |
-| `m = 5`, if some rows have text | Error | True for the number 5, and null for everything that isn't a number |
-| `m = 'x y'` | Error, as `x y` isn't JSON | True for the string `"x y"` |
-| `m = '5'` | True for the number 5 | Only true for the string `"5"` |
+| `n->'x' = 1` | Error, because `=` comes before `->` | Works, because `->` comes first |
 | `n->>'x' > 0` | Error, but `= 1` works | Error for both, which says to use `->` or a cast |
 
-- **Comparing with a number or a string** looks at what the value is. So a column with several types can be filtered without knowing which rows have which.
+- **Comparing with a number** casts the value, and fails if it can't be one. Text is read as JSON. Both as in DuckDB, which Kuba decided after [the second step](#the-second-step-as-built) was built.
 - **JSON's own `null`** is a value for `->`, and null for `->>`, casts and comparisons, as in DuckDB.
 - **Functions of text,** such as `LIKE` and `upper`, get the text as it is in the file.
 - **Parquet columns that are labelled as JSON** get this type as well. They're read as text today.
@@ -56,7 +53,7 @@ A value is still the text from the file, and is compared, grouped and returned a
 - **Which columns are JSON:** in JSON files, nested fields, fields with several types, and those that are always null in the sample, as in DuckDB. In Parquet files, columns that are labelled as JSON.
 - **One kernel for the whole path,** also for `n->'a'->'b'->>'c'`.
 - **`text::JSON` checks the text,** strictly by the standard. If it's invalid, that's an error, or null with `TRY_CAST`.
-- **`->` and `->>` come before everything else,** also before `::`. So `n->>'x'::INTEGER` casts the field, and `n->'x' = 1` compares it. In DuckDB 2.0.1, `::` comes first, so the first one casts `'x'` there. (Claude)
+- **`->` and `->>` come before everything else,** also before `::`. So `n->>'x'::INTEGER` casts the field, and `n->'x' = 1` compares it. In DuckDB 2.0.1, `::` comes first, so the first one casts `'x'` there. The same goes for [PostgreSQL](https://www.postgresql.org/docs/current/sql-syntax-lexical.html), by its table of precedence. Kuba prefers ours.
 - **JSON files without nested fields are as fast as before:** seven queries were within 0.6% in CPU time.
 - **Random, broken and cut-off texts** are tested against a simple version, also in the interpreter that checks all memory accesses.
 
@@ -65,8 +62,13 @@ A value is still the text from the file, and is compared, grouped and returned a
 **Built** on 2026-12-25: casts from JSON to numbers, true and false, dates and timestamps, also as `TRY_CAST`, comparisons, `IN`, `BETWEEN`, `WHERE n->'flag'`, and `json_type`, `json_array_length`, `json_exists` and `json_valid`.
 
 - **No string in between:** a kernel finds the field and converts it right there.
-- **Comparisons go by what the value is.** So `n->'x' = 5` matches 5 and 5.0, but not `"5"`. A value of another kind gives null, so its row is left out.
+- **Comparisons go by what the value is.** So `n->'x' = 5` matches 5 and 5.0, but not `"5"`. A value of another kind gives null, so its row is left out. **That's being changed:** they'll mean the same as a cast, and fail if the value can't be a number, so that mistakes don't go unnoticed. (Kuba, 2026-12-25) `"5"` counts as 5 then, as in DuckDB.
+- **Comparing with text** will read the text as JSON. So `= '"abc"'` matches the string, `= '7'` only the number 7, and `= 'abc'` is an error that suggests `->>`. Today, `= 'abc'` matches the string. Kuba decided this because DuckDB 2.0.1 does it, which we tried, and PostgreSQL as well, which is only from Claude's memory. Two JSON values stay compared by how they're written, as in DuckDB. (Kuba)
 - **Numbers are compared as floats,** but exactly from 2^53 on.
+- **What others do with a value of another type.** We tried two of them on 2026-12-25, and read PostgreSQL's documentation:
+  - **DuckDB 2.0.1** casts the value, and fails at the first one that can't be a number, such as `"abc"` or `[7]`. `"7"` counts as 7, and `true` as 1.
+  - **DataFusion 56** has no type for JSON, and no `->`. It can't even read a file in which a field has objects and numbers.
+  - **PostgreSQL** has two ways. In its path language, `'$[*] ? (@ > 0)'` leaves out values of another type: comparing `"foo"` with 0 is `unknown`, which "plays the same role as SQL `NULL`". With `jsonb` on both sides, all types have an order instead: objects are the largest, then arrays, booleans, numbers, strings, and null. So `true` is larger than 5 there. ([Functions](https://www.postgresql.org/docs/current/functions-json.html), section 9.17.2, [order](https://www.postgresql.org/docs/current/datatype-json.html), section 8.14.4)
 - **`n->>'x' = 5` is an error** that suggests `->` or a cast, because `->>` is text.
 - **Halves** round to even numbers if a number is cast to a whole one, as when reading JSON files. Strings in JSON round like other text, away from 0. (Claude)
 - **Speed, a first look:** 14 queries on files of 100 MB take 4 to 14 times less CPU time than in DuckDB, on a busy machine.

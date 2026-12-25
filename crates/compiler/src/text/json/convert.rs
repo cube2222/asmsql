@@ -10,7 +10,7 @@ use crate::{
     lines::{Source, dates::{date, timestamp}, ends, numbers, others_before, whole_number},
     parse_text,
 };
-use backend::{B16, BitRange, Builder, Cond, Function, Mask, P, Val, Var, X};
+use backend::{B16, BitRange, Builder, Cond, Mask, P, Val, Var, X};
 use std::ops::Range;
 
 /// The value as another type, given its text without spaces around it. `None` if it can't be converted, which null can't be either.
@@ -76,14 +76,14 @@ pub fn memory() -> Vec<Range<usize>> {
     vec![range.start as usize..range.end as usize]
 }
 
-/// The value that each text has at the path, if there is one.
-struct Values {
-    texts: Texts,
+/// The current value of each text.
+struct Values<'t> {
+    texts: &'t mut Texts,
     /// Whether it's a string, as 0 or 1.
     quoted: Var<X>,
 }
 
-impl Source for Values {
+impl Source for Values<'_> {
     fn f(&mut self) -> &mut Builder {
         &mut self.texts.f
     }
@@ -93,7 +93,7 @@ impl Source for Values {
     }
 
     fn ends_at(&mut self, at: Val<P>) -> Val<X> {
-        let Texts { f, end, .. } = &mut self.texts;
+        let Texts { f, end, .. } = &mut *self.texts;
         let left = f.distance(*end, at);
         let is_end = f.compare_x_imm(left, Cond::Eq, 0);
         let (after, ends) = (f.ldrb(at, 0), f.constant::<P>(ENDS.as_ptr() as u64));
@@ -112,8 +112,8 @@ impl Source for Values {
     }
 }
 
-/// The rest of the kernel, once the path has been followed. Everything that has to be rounded goes to the simple version.
-pub fn kernel(mut texts: Texts, ty: Type) -> Function {
+/// Converts the value that starts here, and writes it. Everything that has to be rounded goes to the simple version.
+pub fn convert(texts: &mut Texts, ty: Type) {
     let (at, missing) = (texts.at, texts.missing);
     let f = &mut texts.f;
     let zero = f.mov_x_imm(0);
@@ -144,7 +144,6 @@ pub fn kernel(mut texts: Texts, ty: Type) -> Function {
         }
         Type::Text | Type::Json => unreachable!("these are strings"),
     }
-    source.texts.into_function()
 }
 
 /// `true` and `false`. Numbers and all other strings are unusual.

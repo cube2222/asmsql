@@ -169,6 +169,8 @@ pub struct Reader {
     /// Where the code is that skips long texts, and the one for blocks with backslashes.
     is_text: Label,
     has_escapes: Label,
+    /// Becomes 1 once there's a backslash, if someone wants to know.
+    noted: Option<Var<X>>,
 }
 
 /// What a block has, one bit for each byte. Everything but the first three only counts outside of strings.
@@ -194,7 +196,12 @@ pub struct Tokens {
 impl Reader {
     pub fn new(f: &mut Builder) -> Self {
         let [in_string, is_escaped, wants_value, after_other] = from_fn(|_| f.uninitialized());
-        Reader { in_string, is_escaped, wants_value, after_other, is_text: f.label(), has_escapes: f.label() }
+        Reader { in_string, is_escaped, wants_value, after_other, is_text: f.label(), has_escapes: f.label(), noted: None }
+    }
+
+    /// Sets this to 1 once there's a backslash, also if that's in the middle of a long string.
+    pub fn noting_escapes(self, noted: Var<X>) -> Self {
+        Reader { noted: Some(noted), ..self }
     }
 
     /// For another loop that uses the same registers, and forgets what this one knows.
@@ -225,6 +232,10 @@ impl Reader {
     pub fn tokens(&self, f: &mut Builder, at: Var<P>, escapes: bool) -> Tokens {
         if escapes {
             f.place(self.has_escapes);
+            if let Some(noted) = self.noted {
+                let one = f.mov_x_imm(1);
+                f.set(noted, one);
+            }
         }
         let bytes = load(f, at.fixed());
         let (low, high, half) = (f.constant::<B16>(LOW), f.constant::<B16>(HIGH), f.constant::<B16>([0xf; 16]));

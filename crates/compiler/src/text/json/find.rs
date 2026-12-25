@@ -1,7 +1,7 @@
-//! Generates the kernel that finds the value at a path.
+//! Generates the kernel that finds values in JSON.
 //!
-//! For each step, it looks at 64 bytes at once. A few numbers say where the quotes and brackets are, and which of them are in strings. So
-//! it only has to go through the places that matter for the step:
+//! For each object on the way, it looks at 64 bytes at once. A few numbers say where the quotes and brackets are, and which of them are in
+//! strings. So it only has to go through the places that matter:
 //!
 //! ```text
 //! {"id": 5, "text": "{ \"key\" }", "tags": [{"key": 7}], "key": {"x": 1}, "other": 2}
@@ -11,8 +11,14 @@
 //! These are brackets, and strings that are as long as the key. Brackets say how deep it is, and keys only count in the object itself.
 //! For a position in an array, it's commas instead of keys.
 //!
+//! Several functions of the same text can share a kernel. Then each object is only searched once for all of their keys, and the results of
+//! a text are next to each other in memory, in a record.
+//!
 //! Nothing is certain about the text. If it isn't JSON, any result is fine, but the kernel never looks further than [`TEXT_SLACK`] bytes
 //! after its end. Keys that are written in an unusual way, and strings with something invalid, go to the simple version.
+//!
+//! The same kernel can also start right in a line of a file, where nobody has looked for the end of the value yet. Then it stops as soon as
+//! it has everything, but it also notices what's wrong up to there, with the [same checks](Checker) as for whole values.
 //!
 //! [`TEXT_SLACK`]: super::super::TEXT_SLACK
 
@@ -22,12 +28,12 @@ use crate::{
     lines::{
         json::{
             self,
-            nested::count,
-            tokens::{BLOCK, Block, any, bits, is, load, without_escaped},
+            nested::{Checker, count, look_back_all},
+            tokens::{BLOCK, Block, Reader, any, bits, is, load, without_escaped},
         },
         others_before,
     },
-    text::{TextVars, length, text_at},
+    text::{TextVars, address, length, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, D, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range, sync::LazyLock};
@@ -35,21 +41,69 @@ use std::{array::from_fn, mem::offset_of, ops::Range, sync::LazyLock};
 /// More than any array has values.
 const MANY: u64 = 1 << 62;
 
-/// See [`TextFn`](super::super::TextFn). Stops at a text that it can't do.
-pub fn kernel(JsonFunction { path, form }: &JsonFunction) -> Function {
-    let mut texts = Texts::new(path);
-    let value = match *form {
-        Form::Cast(ty) => return convert::kernel(texts, ty),
-        Form::Whole => return convert::kernel(texts, Type::Int64),
-        Form::Json | Form::Text => texts.value(*form),
-        Form::Kind => texts.kind(),
-        Form::Length => texts.count_values(),
-    };
-    texts.write(value);
+/// The most functions that can share a kernel. Instructions can't reach more results.
+pub const MOST_TOGETHER: usize = 32;
+
+/// Some JSON in a line of a file. It starts with a value, and there can be anything after that.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct InLine {
+    pub start: *const u8,
+    /// Where the line ends. If there's no value, that's the same as the start.
+    pub end: *const u8,
+}
+
+/// See [`TextFn`](super::super::TextFn). Stops at a text that it can't do. With several functions, each result is a string with their results.
+/// If the texts are `in_lines`, it gets [`InLine`] instead of texts, and also stops at those that are broken.
+pub fn kernel(functions: &[JsonFunction], in_lines: bool) -> Function {
+    let mut texts = Texts::new(functions.len(), in_lines);
+    texts.follow(&Node::new(functions));
     texts.into_function()
 }
 
-/// A kernel that goes from text to text, and follows a path in each of them.
+/// What to do with a value.
+#[derive(Default)]
+struct Node<'a> {
+    /// What it becomes, each with the number of the function.
+    forms: Vec<(Form, usize)>,
+    /// What to do with the values in it.
+    keys: Vec<(&'a str, Node<'a>)>,
+    positions: Vec<(i64, Node<'a>)>,
+}
+
+impl<'a> Node<'a> {
+    /// For the whole text.
+    fn new(functions: &'a [JsonFunction]) -> Node<'a> {
+        let mut root = Node::default();
+        for (number, JsonFunction { path, form }) in functions.iter().enumerate() {
+            let mut node = &mut root;
+            for step in &**path {
+                node = match step {
+                    Step::Key(key) => child(&mut node.keys, &**key),
+                    Step::Position(position) => child(&mut node.positions, *position),
+                };
+            }
+            node.forms.push((*form, number));
+        }
+        root
+    }
+
+    /// If that's all there is to do.
+    fn only_form(&self) -> Option<(Form, usize)> {
+        if let ([form], [], []) = (&self.forms[..], &self.keys[..], &self.positions[..]) { Some(*form) } else { None }
+    }
+}
+
+fn child<'n, 'a, K: PartialEq>(children: &'n mut Vec<(K, Node<'a>)>, step: K) -> &'n mut Node<'a> {
+    let known = children.iter().position(|(other, _)| *other == step);
+    let at = known.unwrap_or_else(|| {
+        children.push((step, Node::default()));
+        children.len() - 1
+    });
+    &mut children[at].1
+}
+
+/// A kernel that goes from text to text.
 pub struct Texts {
     pub f: Builder,
     input: Var<P>,
@@ -58,92 +112,143 @@ pub struct Texts {
     work: Var<P>,
     /// Where new strings go.
     strings: Var<P>,
-    /// Where it is in the text: at a value, or at the current 64 bytes.
+    /// How many results each text has, and where the ones of the current text go.
+    count: usize,
+    results: Var<P>,
+    /// Where the result of the current value goes.
+    to: Var<P>,
+    /// Where it is in the text, and where that ends.
     pub at: Var<P>,
     pub end: Var<P>,
-    /// All bits are set if the last block ended in a string, and 1 if the next byte is escaped.
-    in_string: Var<X>,
+    /// For values themselves: where they can end in the current block, whether the next byte is escaped, and some other place.
+    ends: Var<X>,
     is_escaped: Var<X>,
-    /// How many brackets are open.
-    depth: Var<X>,
-    /// What wasn't looked at yet in the current block.
-    places: Var<X>,
-    /// Where these are in it. First everywhere, and then only outside of strings.
-    opening: Var<X>,
-    closing: Var<X>,
-    quotes: Var<X>,
-    /// Keys that could be the right one, or commas.
-    others: Var<X>,
-    /// How many commas are missing.
-    remaining: Var<X>,
-    /// Whether there was a backslash since the start of the object.
-    has_escapes: Var<X>,
-    /// The current place in a block.
     place: Var<P>,
-    object: Var<P>,
 
-    /// There's no such value.
+    /// Goes on after the current value, also if there is none.
     pub missing: Label,
     /// The simple version has to do this text.
     pub unusual: Label,
+    in_lines: bool,
     next: Label,
     advance: Label,
     done: Label,
 }
 
+/// What it takes to go through an object or an array. Those inside of it that have to be searched as well have one of their own.
+struct Level {
+    /// The current 64 bytes.
+    at: Var<P>,
+    /// All bits are set if the last block ended in a string, and 1 if the next byte is escaped.
+    in_string: Var<X>,
+    is_escaped: Var<X>,
+    /// How many brackets are open.
+    depth: Var<X>,
+    /// Where these are in the block. First everywhere, and then only outside of strings.
+    opening: Var<X>,
+    closing: Var<X>,
+    quotes: Var<X>,
+    /// First all commas, and then only those that could be the goal, or keys that could be.
+    others: Var<X>,
+    /// What wasn't looked at yet, and the current place.
+    places: Var<X>,
+    place: Var<P>,
+    /// How many commas are missing, or a bit for each key that is.
+    remaining: Var<X>,
+    /// Whether there was a backslash since the start of the object, and where that is.
+    has_escapes: Var<X>,
+    start: Var<P>,
+}
+
+impl Level {
+    fn new(f: &mut Builder) -> Level {
+        let [in_string, is_escaped, depth, opening, closing, quotes, others, places, remaining, has_escapes]: [Var<X>; 10] = from_fn(|_| f.uninitialized());
+        let [at, place, start]: [Var<P>; 3] = from_fn(|_| f.uninitialized());
+        Level { at, in_string, is_escaped, depth, opening, closing, quotes, others, places, place, remaining, has_escapes, start }
+    }
+}
+
 /// What to look for in an object or an array. Everything ends at the bracket that closes it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Goal<'a> {
-    /// As it's written in the text.
-    Key(&'a [u8]),
-    /// This many of them.
+    /// Keys with these lengths, as they are written in the text.
+    Keys(&'a [usize]),
     Comma,
     /// Only the last bracket.
     End,
 }
 
+/// The strings that could be a key with one of these lengths, given where strings start, all quotes, and all commas and closing brackets. The next
+/// quote has to come right after the key, unless it's in the next block. If there's a comma or a bracket after that, it's a value.
+fn keys(f: &mut Builder, starts: Val<X>, quotes: Val<X>, ends: Val<X>, lens: &[usize]) -> Val<X> {
+    let after_values = f.lsr_x(ends, 1);
+    let quotes = f.bic_x(quotes, after_values);
+    let ends = lens.iter().map(|len| match len + 1 {
+        distance @ ..BLOCK => {
+            let next = f.lsr_x(quotes, distance);
+            let unknown = f.constant::<X>(u64::MAX << (BLOCK - distance));
+            f.orr_x(next, unknown)
+        }
+        _ => f.constant::<X>(u64::MAX),
+    });
+    let ends: Vec<Val<X>> = ends.collect();
+    let ends = ends.into_iter().reduce(|a, b| f.orr_x(a, b)).expect("there's a key");
+    f.and_x(starts, ends)
+}
+
 impl Texts {
-    /// Starts with the next text, and goes to the value at the path.
-    fn new(path: &[Step]) -> Texts {
+    /// Starts with the next text, at its first value.
+    fn new(count: usize, in_lines: bool) -> Texts {
+        assert!((1..=MOST_TOGETHER).contains(&count));
         let mut f = Builder::new();
         let (input, left, out, work) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
         let strings = f.ldr_p(work, offset_of!(TextWork, strings));
         let strings = f.variable(strings);
-        let [missing, unusual, advance, done] = from_fn(|_| f.label());
+        let [unusual, advance, done] = from_fn(|_| f.label());
         f.branch_zero(left, done);
 
         let next = f.place_here();
         let (first, rest) = f.ldp_x(input, 0);
         let (first, rest) = (f.variable(first), f.variable(rest));
-        let start = TextVars { first, rest, place: input }.start(&mut f);
-        let len = length(&mut f, first);
-        let end = f.add_p(start, len);
-        let (at, end) = (f.variable(start), f.variable(end));
-        let [in_string, is_escaped, depth, places, others, opening, closing, quotes, remaining, has_escapes]: [Var<X>; 10] = from_fn(|_| f.uninitialized());
-        let [place, object]: [Var<P>; 2] = from_fn(|_| f.uninitialized());
-        let mut texts = Texts {
-            f, input, left, out, work, strings, at, end, in_string, is_escaped, depth, places, others, opening, closing, quotes, remaining, has_escapes, place, object, missing, unusual, next, advance, done,
+        let (start, end) = if in_lines {
+            (address(&mut f, first), address(&mut f, rest))
+        } else {
+            let start = TextVars { first, rest, place: input }.start(&mut f);
+            let len = length(&mut f, first);
+            (start, f.add_p(start, len))
         };
-        for step in path {
+        let (at, end) = (f.variable(start), f.variable(end));
+        let results = if count == 1 {
+            out
+        } else {
+            let record = f.variable(strings.fixed());
+            let after = f.add_bytes(record, count * size_of::<Text>());
+            f.set(strings, after);
+            record
+        };
+        // If nothing is found, it stays like this.
+        let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(MISSING));
+        (0..count).for_each(|number| f.stp_x(zero, nowhere, results, number * size_of::<Text>()));
+        let (to, ends, is_escaped, place) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
+        let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, missing: advance, unusual, in_lines, next, advance, done };
+        if in_lines {
+            let len = texts.f.distance(end, at);
+            texts.f.branch_zero(len, advance);
+        } else {
             texts.skip_spaces();
-            match step {
-                Step::Key(key) => texts.enter_object(key),
-                Step::Position(position) => texts.enter_array(*position),
-            }
         }
-        texts.skip_spaces();
         texts
     }
 
-    /// Writes both numbers of a result, and goes on with the next text.
-    pub fn write(&mut self, [first, second]: [Val<X>; 2]) {
-        self.f.stp_x(first, second, self.out, 0);
-        self.f.jump(self.advance);
-    }
-
-    pub fn into_function(self) -> Function {
-        let Texts { mut f, input, left, out, work, strings, .. } = self;
+    fn into_function(self) -> Function {
+        let Texts { mut f, input, left, out, work, strings, count, results, .. } = self;
         f.place(self.advance);
+        if count > 1 {
+            // Nobody looks at its first bytes.
+            let (len, zero) = (f.constant::<X>((count * size_of::<Text>()) as u64), f.constant::<P>(0));
+            let address = f.distance(results, zero);
+            f.stp_x(len, address, out, 0);
+        }
         for pointer in [input, out] {
             let after = f.add_p_imm(pointer, size_of::<Text>());
             f.set(pointer, after);
@@ -151,22 +256,88 @@ impl Texts {
         let fewer = f.sub_x_imm(left, 1);
         f.set(left, fewer);
         f.branch_not_zero(left, self.next);
-        // Also for texts that this can't do. Then there are some left.
-        f.place(self.unusual);
         f.str_p(strings, work, offset_of!(TextWork, strings));
         f.place(self.done);
-        let result = f.get(left);
-        f.ret(result);
+        let nothing = f.mov_x_imm(0);
+        f.ret(nothing);
 
-        f.place(self.missing);
-        let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(MISSING));
-        f.stp_x(zero, nowhere, out, 0);
-        f.jump(self.advance);
+        f.place(self.unusual);
+        if count > 1 {
+            f.set(strings, results.fixed());
+        }
+        f.str_p(strings, work, offset_of!(TextWork, strings));
+        let left = f.get(left);
+        f.ret(left);
         f.finish()
     }
 
-    /// Goes to the next byte that isn't a space, or to `missing` if there's none.
+    /// Writes both numbers of a result, and goes on.
+    pub fn write(&mut self, [first, second]: [Val<X>; 2]) {
+        self.f.stp_x(first, second, self.to, 0);
+        self.f.jump(self.missing);
+    }
+
+    /// The next value is for this function.
+    fn set_result(&mut self, number: usize) {
+        let to = self.f.add_p_imm(self.results, number * size_of::<Text>());
+        self.f.set(self.to, to);
+    }
+
+    /// Does everything with the value that starts here.
+    fn follow(&mut self, node: &Node) {
+        enum Part<'n, 'a> {
+            Form(Form, usize),
+            Keys,
+            Position(i64, &'n Node<'a>),
+        }
+        let forms = node.forms.iter().map(|(form, number)| Part::Form(*form, *number));
+        let positions = node.positions.iter().map(|(position, node)| Part::Position(*position, node));
+        let parts: Vec<Part> = forms.chain((!node.keys.is_empty()).then_some(Part::Keys)).chain(positions).collect();
+        let start = (parts.len() > 1).then(|| self.f.variable(self.at.fixed()));
+        let outer = self.missing;
+        for (i, part) in parts.into_iter().enumerate() {
+            let after = self.f.label();
+            self.missing = after;
+            if let Some(start) = start.filter(|_| i > 0) {
+                self.f.set(self.at, start.fixed());
+            }
+            match part {
+                Part::Form(form, number) => {
+                    self.set_result(number);
+                    self.make(form);
+                }
+                Part::Keys => self.keys(&node.keys),
+                Part::Position(position, node) => {
+                    self.enter_array(position);
+                    self.skip_spaces();
+                    self.follow(node);
+                }
+            }
+            self.f.place(after);
+        }
+        self.missing = outer;
+    }
+
+    /// Writes what the value that starts here becomes.
+    fn make(&mut self, form: Form) {
+        let result = match form {
+            Form::Cast(ty) => return convert::convert(self, ty),
+            Form::Whole => return convert::convert(self, Type::Int64),
+            Form::Json | Form::Text => self.value(form),
+            Form::Kind => self.kind(),
+            Form::Length => self.count_values(),
+        };
+        self.write(result);
+    }
+
+    /// Where to go on if the text ends before the value that's needed does. That's only a problem if nobody has checked the text before.
+    fn cut_off(&self) -> Label {
+        if self.in_lines { self.unusual } else { self.missing }
+    }
+
+    /// Goes to the next byte that isn't a space.
     fn skip_spaces(&mut self) {
+        let cut_off = self.cut_off();
         let f = &mut self.f;
         let visible = f.label();
         let byte = f.ldrb(self.at, 0);
@@ -174,7 +345,7 @@ impl Texts {
         let was_rare = f.set_rare(true);
         let next = f.place_here();
         let left = f.distance(self.end, self.at);
-        f.branch_x_imm(left, Cond::Le, 0, self.missing);
+        f.branch_x_imm(left, Cond::Le, 0, cut_off);
         let after = f.add_p_imm(self.at, 1);
         f.set(self.at, after);
         let byte = f.ldrb(self.at, 0);
@@ -182,10 +353,10 @@ impl Texts {
         f.set_rare(was_rare);
         f.place(visible);
         let left = f.distance(self.end, self.at);
-        f.branch_x_imm(left, Cond::Le, 0, self.missing);
+        f.branch_x_imm(left, Cond::Le, 0, cut_off);
     }
 
-    /// Goes from behind the first byte of a value to the next one, if it's this byte.
+    /// Goes behind the first byte of a value, if it's this bracket.
     fn enter(&mut self, bracket: u8) {
         let f = &mut self.f;
         let byte = f.ldrb(self.at, 0);
@@ -194,276 +365,415 @@ impl Texts {
         f.set(self.at, inside);
     }
 
-    /// Goes to the value of an object with this key.
-    fn enter_object(&mut self, key: &str) {
+    /// Does everything with the values of these keys, if an object starts here.
+    fn keys(&mut self, keys: &[(&str, Node)]) {
         self.enter(b'{');
+        let (done, ended, level) = (self.missing, self.f.label(), Level::new(&mut self.f));
+        let several = keys.len() > 1;
         let f = &mut self.f;
         let zero = f.mov_x_imm(0);
-        f.set(self.has_escapes, zero);
-        f.set(self.object, self.at.fixed());
-        let written = written(key);
-        let ended = f.label();
-        self.search(Goal::Key(&written), ended);
-
-        let f = &mut self.f;
-        let found = f.label();
-        f.jump(found);
-        f.place(ended);
-        f.branch_zero(self.has_escapes, self.missing);
-        // The only other way to write a character is with `\u`, and `\u0` if it's ASCII. A slash can also have a backslash.
-        if key.contains('/') {
-            f.jump(self.unusual);
-        } else {
-            f.set(self.at, self.object.fixed());
-            let block = f.place_here();
-            let left = f.distance(self.place, self.at);
-            f.branch_x_imm(left, Cond::Le, 0, self.missing);
-            let hits = b"\\u0"[..if key.is_ascii() { 3 } else { 2 }].iter().enumerate().map(|(i, byte)| {
-                let from = f.add_p_imm(self.at, i);
-                let bytes = load(f, from);
-                is(f, bytes, *byte)
-            });
-            let hits: Vec<Block> = hits.collect();
-            let hits = hits.into_iter().reduce(|a, b| from_fn(|i| f.and(a[i], b[i]))).unwrap();
-            let some = any(f, hits);
-            f.branch_not_zero(some, self.unusual);
-            let after = f.add_p_imm(self.at, BLOCK);
-            f.set(self.at, after);
-            f.jump(block);
+        f.set(level.has_escapes, zero);
+        f.set(level.start, self.at.fixed());
+        if several {
+            let all = f.constant::<X>((1 << keys.len()) - 1);
+            f.set(level.remaining, all);
         }
-        f.place(found);
+        let written: Vec<Vec<u8>> = keys.iter().map(|(key, _)| written(key)).collect();
+        let mut lens: Vec<usize> = written.iter().map(|key| key.len()).collect();
+        lens.sort();
+        lens.dedup();
+        let next_place = self.search(&level, Goal::Keys(&lens), ended);
+
+        // Where it goes on after each value.
+        let go_on = |texts: &mut Texts| {
+            if several {
+                texts.f.branch_not_zero(level.remaining, next_place);
+            }
+            texts.f.jump(done);
+        };
+        // What several values become is only there once.
+        let mut shared: Vec<(Form, Label)> = vec![];
+        self.f.branch_x_imm(level.depth, Cond::Ne, 1, next_place);
+        for (i, ((_, node), key)) in keys.iter().zip(&written).enumerate() {
+            let other = self.f.label();
+            self.compare_key(&level, key, other, next_place);
+            if several {
+                // If a key comes twice, the first one counts.
+                let f = &mut self.f;
+                let bit = f.ubfx_x(level.remaining, BitRange { start: i as u32, len: 1 });
+                f.branch_zero(bit, next_place);
+                let bit = f.constant::<X>(1 << i);
+                let others = f.bic_x(level.remaining, bit);
+                f.set(level.remaining, others);
+            }
+            if let Some((form, number)) = node.only_form() {
+                self.set_result(number);
+                let known = shared.iter().find(|(other, _)| *other == form).map(|(_, label)| *label);
+                let make = known.unwrap_or_else(|| {
+                    shared.push((form, self.f.label()));
+                    shared.last().expect("it was just added").1
+                });
+                self.f.jump(make);
+            } else {
+                let after = self.f.label();
+                self.missing = after;
+                self.skip_spaces();
+                self.follow(node);
+                self.f.place(after);
+                go_on(self);
+            }
+            self.f.place(other);
+        }
+        self.f.jump(next_place);
+        for (form, make) in shared {
+            let after = self.f.label();
+            self.missing = after;
+            self.f.place(make);
+            self.skip_spaces();
+            self.make(form);
+            self.f.place(after);
+            go_on(self);
+        }
+        self.missing = done;
+        self.f.place(ended);
+        self.look_for_escaped_keys(&level, keys);
     }
 
-    /// Goes to the value of an array at this position.
+    /// At the end of an object that doesn't have all keys, goes on if none of them can be written in another way.
+    fn look_for_escaped_keys(&mut self, level: &Level, keys: &[(&str, Node)]) {
+        let f = &mut self.f;
+        f.branch_zero(level.has_escapes, self.missing);
+        // The only other way to write a character is with `\u`, and `\u0` if it's ASCII. A slash can also have a backslash.
+        if keys.iter().any(|(key, _)| key.contains('/')) {
+            f.jump(self.unusual);
+            return;
+        }
+        let bytes = if keys.iter().all(|(key, _)| key.is_ascii()) { &b"\\u0"[..] } else { b"\\u" };
+        let was_rare = f.set_rare(true);
+        let block = f.place_here();
+        let left = f.distance(level.place, level.start);
+        f.branch_x_imm(left, Cond::Le, 0, self.missing);
+        let hits = bytes.iter().enumerate().map(|(i, byte)| {
+            let from = f.add_p_imm(level.start, i);
+            let bytes = load(f, from);
+            is(f, bytes, *byte)
+        });
+        let hits: Vec<Block> = hits.collect();
+        let hits = hits.into_iter().reduce(|a, b| from_fn(|i| f.and(a[i], b[i]))).unwrap();
+        // What comes after the object doesn't matter. In a file, that's other lines.
+        let (hits, inside) = (bits(f, hits), first_bits(f, left));
+        let some = f.and_x(hits, inside);
+        f.branch_not_zero(some, self.unusual);
+        let after = f.add_p_imm(level.start, BLOCK);
+        f.set(level.start, after);
+        f.jump(block);
+        f.set_rare(was_rare);
+    }
+
+    /// Goes to the value at this position, if an array starts here.
     fn enter_array(&mut self, position: i64) {
         self.enter(b'[');
         self.skip_spaces();
         let missing = self.missing;
+        let level = Level::new(&mut self.f);
         let f = &mut self.f;
         let byte = f.ldrb(self.at, 0);
         f.branch_x_imm(byte, Cond::Eq, b']' as usize, missing);
+        let found = f.label();
         match position {
             0 => {}
             1.. => {
                 let commas = f.constant::<X>(position as u64);
-                f.set(self.remaining, commas);
-                self.search(Goal::Comma, missing);
+                f.set(level.remaining, commas);
+                self.skip_commas(&level);
             }
             _ => {
                 // It counts all values first.
-                let (counted, found) = (f.label(), f.label());
-                f.set(self.object, self.at.fixed());
-                let many = f.constant::<X>(MANY);
-                f.set(self.remaining, many);
-                self.search(Goal::Comma, counted);
+                let counted = f.label();
+                f.set(level.start, self.at.fixed());
+                self.count_commas(&level, counted);
                 let f = &mut self.f;
-                f.jump(missing);
                 f.place(counted);
-                f.set(self.at, self.object.fixed());
+                f.set(self.at, level.start.fixed());
                 let many = f.constant::<X>(MANY);
-                let commas = f.sub_x(many, self.remaining);
+                let commas = f.sub_x(many, level.remaining);
                 // The last one has all commas before it.
                 let back = f.constant::<X>(position.unsigned_abs() - 1);
                 let before = f.sub_x(commas, back);
-                f.set(self.remaining, before);
+                f.set(level.remaining, before);
                 f.branch_x_imm(before, Cond::Lt, 0, missing);
-                f.branch_zero(self.remaining, found);
-                self.search(Goal::Comma, missing);
-                self.f.place(found);
+                f.branch_zero(before, found);
+                self.skip_commas(&level);
             }
         }
+        self.f.place(found);
     }
 
-    /// Goes through an object or an array from behind its first bracket. If the goal is found, this goes on behind the colon or the comma.
-    /// Otherwise, it jumps to `ended`, with `place` as that of the last bracket.
-    fn search(&mut self, goal: Goal, ended: Label) {
-        let [block, go_on, has_slashes, each, next_place, next_block, candidate, found] = from_fn(|_| self.f.label());
+    /// Goes behind as many commas as are missing. There has to be at least one.
+    fn skip_commas(&mut self, level: &Level) {
+        let next_place = self.search(level, Goal::Comma, self.missing);
         let f = &mut self.f;
-        let (zero, one) = (f.mov_x_imm(0), f.mov_x_imm(1));
-        f.set(self.in_string, zero);
-        f.set(self.is_escaped, zero);
-        f.set(self.depth, one);
+        f.branch_x_imm(level.depth, Cond::Ne, 1, next_place);
+        let fewer = f.sub_x_imm(level.remaining, 1);
+        f.set(level.remaining, fewer);
+        f.branch_not_zero(fewer, next_place);
+        let after = f.add_p_imm(level.place, 1);
+        f.set(self.at, after);
+    }
+
+    /// Subtracts the number of all commas from [`MANY`], and jumps to `counted`.
+    fn count_commas(&mut self, level: &Level, counted: Label) {
+        let many = self.f.constant::<X>(MANY);
+        self.f.set(level.remaining, many);
+        let next_place = self.search(level, Goal::Comma, counted);
+        let f = &mut self.f;
+        f.branch_x_imm(level.depth, Cond::Ne, 1, next_place);
+        let fewer = f.sub_x_imm(level.remaining, 1);
+        f.set(level.remaining, fewer);
+        f.jump(next_place);
+    }
+
+    /// Goes through an object or an array from behind its first bracket. At the last one, it jumps to `ended`.
+    ///
+    /// What comes after this gets every place that could be one of the goals. Then it has to jump to the label that this returns, unless
+    /// that's enough. For [`Goal::End`], there are no such places.
+    fn search(&mut self, level: &Level, goal: Goal, ended: Label) -> Label {
+        let ([block, found, each, next_place, next_block], cut_off) = (from_fn(|_| self.f.label()), self.cut_off());
+        let f = &mut self.f;
+        // Blocks with backslashes, or in which something looks wrong.
+        let is_unusual = f.label();
+        let candidate = match goal {
+            Goal::Keys(_) => Some((b'"', f.label())),
+            Goal::Comma => Some((b',', f.label())),
+            Goal::End => None,
+        };
+        // In a line, this finds everything in a block that may be broken, together with what looks wrong there.
+        let checker = self.in_lines.then(|| {
+            let reader = Reader::new(f).noting_escapes(level.has_escapes);
+            (Checker::new(f, reader), f.uninitialized::<X>())
+        });
+        let one = f.mov_x_imm(1);
+        f.set(level.depth, one);
+        f.set(level.at, self.at.fixed());
+        if let Some((checker, _)) = checker {
+            checker.start(f);
+        } else {
+            let zero = f.mov_x_imm(0);
+            f.set(level.in_string, zero);
+            f.set(level.is_escaped, zero);
+        }
 
         f.place(block);
-        let left = f.distance(self.end, self.at);
-        f.branch_x_imm(left, Cond::Le, 0, self.missing);
-        let bytes = load(f, self.at.fixed());
-        // The brackets of both kinds only differ in this bit.
-        let bit = f.constant::<B16>([b'[' ^ b'{'; 16]);
-        let folded = bytes.map(|bytes| f.orr(bytes, bit));
-        for (from, byte, to) in [(folded, b'{', self.opening), (folded, b'}', self.closing), (bytes, b'"', self.quotes)] {
-            let hits = is(f, from, byte);
-            let hits = bits(f, hits);
-            f.set(to, hits);
-        }
-        if let Goal::Comma = goal {
-            let hits = is(f, bytes, b',');
-            let hits = bits(f, hits);
-            f.set(self.others, hits);
-        }
-        let slashes = is(f, bytes, b'\\');
-        let slashes = any(f, slashes);
-        let slashes = f.orr_x(slashes, self.is_escaped);
-        f.branch_not_zero(slashes, has_slashes);
-
-        f.place(go_on);
-        // An odd number of quotes up to here means that it's in a string.
-        let ones = f.constant::<D>(u64::MAX);
-        let odd = f.fmov_d_x(self.quotes);
-        let odd = f.pmull_1q(odd, ones);
-        let odd = f.fmov_x_d(odd.cast());
-        let in_strings = f.eor_x(odd, self.in_string);
-        let last = f.asr_x(in_strings, 63);
-        f.set(self.in_string, last);
-        // Whatever comes after the end isn't part of it.
-        let (left, all) = (f.distance(self.end, self.at), f.constant::<X>(BLOCK as u64));
-        let after_end = f.sub_or_zero_x(all, left);
-        let ones = f.constant::<X>(u64::MAX);
-        let inside = f.lsr_x_by(ones, after_end);
-        let outside = f.bic_x(inside, in_strings);
-        for of in [self.opening, self.closing] {
-            let hits = f.and_x(of, outside);
-            f.set(of, hits);
-        }
-        match goal {
-            Goal::Key(key) => {
-                let mut keys = f.and_x(self.quotes, in_strings);
-                // The next quote has to come right after the key, unless it's in the next block.
-                let distance = key.len() + 1;
-                if distance < BLOCK {
-                    let next = f.lsr_x(self.quotes, distance);
-                    let unknown = f.constant::<X>(u64::MAX << (BLOCK - distance));
-                    let next = f.orr_x(next, unknown);
-                    keys = f.and_x(keys, next);
-                }
-                let keys = f.and_x(keys, inside);
-                f.set(self.others, keys);
+        let left = f.distance(self.end, level.at);
+        f.branch_x_imm(left, Cond::Le, 0, cut_off);
+        match checker {
+            Some((checker, wrong)) => {
+                self.find_checked(level, checker, wrong, goal, false);
+                self.f.branch_not_zero(wrong, is_unusual);
             }
-            Goal::Comma => {
-                let commas = f.and_x(self.others, outside);
-                f.set(self.others, commas);
-            }
-            Goal::End => {}
+            None => self.find_quotes(level, goal, is_unusual),
+        }
+        self.f.place(found);
+        if checker.is_none() {
+            self.find_fast(level, goal);
         }
 
+        let f = &mut self.f;
         // As long as this block can't be the one that matters, only the number of its brackets counts.
-        if let Goal::End = goal {
-            let closed = count(f, self.closing.fixed());
-            f.branch_x(closed, Cond::AboveEq, self.depth, each);
+        if goal == Goal::End {
+            let closed = count(f, level.closing.fixed());
+            f.branch_x(closed, Cond::AboveEq, level.depth, each);
         } else {
-            f.branch_x_imm(self.depth, Cond::Eq, 1, each);
-            let closed = count(f, self.closing.fixed());
+            f.branch_x_imm(level.depth, Cond::Eq, 1, each);
+            let closed = count(f, level.closing.fixed());
             let closed = f.add_x_imm(closed, 1);
-            f.branch_x(closed, Cond::AboveEq, self.depth, each);
+            f.branch_x(closed, Cond::AboveEq, level.depth, each);
         }
-        let (opened, closed) = (count(f, self.opening.fixed()), count(f, self.closing.fixed()));
-        let deeper = f.add_x(self.depth, opened);
+        let (opened, closed) = (count(f, level.opening.fixed()), count(f, level.closing.fixed()));
+        let deeper = f.add_x(level.depth, opened);
         let deeper = f.sub_x(deeper, closed);
-        f.set(self.depth, deeper);
+        f.set(level.depth, deeper);
         f.jump(next_block);
 
         f.place(each);
-        let brackets = f.orr_x(self.opening, self.closing);
-        if let Goal::End = goal {
-            f.set(self.places, brackets);
+        let brackets = f.orr_x(level.opening, level.closing);
+        if goal == Goal::End {
+            f.set(level.places, brackets);
         } else {
-            let all = f.orr_x(brackets, self.others);
-            f.set(self.places, all);
+            let all = f.orr_x(brackets, level.others);
+            f.set(level.places, all);
         }
-        if let Goal::Comma = goal {
+        if goal == Goal::Comma {
             // Without any brackets, there's no need to look at each comma.
             f.branch_not_zero(brackets, next_place);
-            let commas = count(f, self.others.fixed());
-            f.branch_x(commas, Cond::AboveEq, self.remaining, next_place);
-            let fewer = f.sub_x(self.remaining, commas);
-            f.set(self.remaining, fewer);
+            let commas = count(f, level.others.fixed());
+            f.branch_x(commas, Cond::AboveEq, level.remaining, next_place);
+            let fewer = f.sub_x(level.remaining, commas);
+            f.set(level.remaining, fewer);
             f.jump(next_block);
         }
 
         f.place(next_place);
-        f.branch_zero(self.places, next_block);
-        let first = f.trailing_zeros_x(self.places);
-        let place = f.add_p(self.at, first);
-        f.set(self.place, place);
-        let others = f.sub_x_imm(self.places, 1);
-        let others = f.and_x(self.places, others);
-        f.set(self.places, others);
+        f.branch_zero(level.places, next_block);
+        let first = f.trailing_zeros_x(level.places);
+        let place = f.add_p(level.at, first);
+        f.set(level.place, place);
+        let others = f.sub_x_imm(level.places, 1);
+        let others = f.and_x(level.places, others);
+        f.set(level.places, others);
         let byte = f.ldrb(place, 0);
-        match goal {
-            Goal::Key(_) => f.branch_x_imm(byte, Cond::Eq, b'"' as usize, candidate),
-            Goal::Comma => f.branch_x_imm(byte, Cond::Eq, b',' as usize, candidate),
-            Goal::End => {}
+        if let Some((goal, found)) = candidate {
+            f.branch_x_imm(byte, Cond::Eq, goal as usize, found);
         }
         // This bit is only set in the brackets that open something.
         let opens = f.ubfx_x(byte, BitRange { start: 1, len: 1 });
-        let deeper = f.add_x_lsl(self.depth, opens, 1);
+        let deeper = f.add_x_lsl(level.depth, opens, 1);
         let deeper = f.sub_x_imm(deeper, 1);
-        f.set(self.depth, deeper);
+        f.set(level.depth, deeper);
         f.branch_not_zero(deeper, next_place);
         f.jump(ended);
 
         f.place(next_block);
-        let after = f.add_p_imm(self.at, BLOCK);
-        f.set(self.at, after);
+        let after = f.add_p_imm(level.at, BLOCK);
+        f.set(level.at, after);
         f.jump(block);
 
-        f.set_rare(true);
-        f.place(has_slashes);
-        let bytes = load(f, self.at.fixed());
-        let slashes = is(f, bytes, b'\\');
-        let slashes = bits(f, slashes);
-        let quotes = without_escaped(f, self.quotes.fixed(), slashes, self.is_escaped);
-        f.set(self.quotes, quotes);
-        let one = f.mov_x_imm(1);
-        f.set(self.has_escapes, one);
-        f.jump(go_on);
-        f.set_rare(false);
-
-        f.place(candidate);
-        match goal {
-            Goal::Key(key) => self.compare_key(key, next_place, found),
-            Goal::Comma => {
-                f.branch_x_imm(self.depth, Cond::Ne, 1, next_place);
-                let fewer = f.sub_x_imm(self.remaining, 1);
-                f.set(self.remaining, fewer);
-                f.branch_not_zero(fewer, next_place);
-            }
-            Goal::End => {
-                f.jump(self.missing);
-            }
+        let was_rare = f.set_rare(true);
+        if let Some((checker, wrong)) = checker {
+            self.find_checked(level, checker, wrong, goal, true);
+            let f = &mut self.f;
+            f.branch_zero(wrong, found);
+            f.place(is_unusual);
+            look_back_all(f, level.at, wrong, self.unusual);
+            f.jump(found);
+            checker.skip_text(f, level.at, block);
+        } else {
+            f.place(is_unusual);
+            let bytes = load(f, level.at.fixed());
+            let slashes = is(f, bytes, b'\\');
+            let slashes = bits(f, slashes);
+            let quotes = without_escaped(f, level.quotes.fixed(), slashes, level.is_escaped);
+            f.set(level.quotes, quotes);
+            let one = f.mov_x_imm(1);
+            f.set(level.has_escapes, one);
+            f.jump(found);
         }
-        let f = &mut self.f;
-        f.place(found);
-        let after = f.add_p_imm(self.place, 1);
-        f.set(self.at, after);
+        self.f.set_rare(was_rare);
+        if let Some((_, found)) = candidate {
+            self.f.place(found);
+        }
+        next_place
     }
 
-    /// Goes on if the string at the current place is this key, with `place` as that of the colon after it.
-    fn compare_key(&mut self, key: &[u8], other: Label, found: Label) {
+    /// Finds the brackets, quotes and commas of a block, wherever they are. Goes to `has_slashes` if quotes could be escaped.
+    fn find_quotes(&mut self, level: &Level, goal: Goal, has_slashes: Label) {
         let f = &mut self.f;
-        f.branch_x_imm(self.depth, Cond::Ne, 1, other);
+        let bytes = load(f, level.at.fixed());
+        // The brackets of both kinds only differ in this bit.
+        let bit = f.constant::<B16>([b'[' ^ b'{'; 16]);
+        let folded = bytes.map(|bytes| f.orr(bytes, bit));
+        for (from, byte, to) in [(folded, b'{', level.opening), (folded, b'}', level.closing), (bytes, b'"', level.quotes)] {
+            let hits = is(f, from, byte);
+            let hits = bits(f, hits);
+            f.set(to, hits);
+        }
+        if goal != Goal::End {
+            let hits = is(f, bytes, b',');
+            let hits = bits(f, hits);
+            f.set(level.others, hits);
+        }
+        let slashes = is(f, bytes, b'\\');
+        let slashes = any(f, slashes);
+        let slashes = f.orr_x(slashes, level.is_escaped);
+        f.branch_not_zero(slashes, has_slashes);
+    }
+
+    /// Leaves out what's in strings, and finds what could be the goal.
+    fn find_fast(&mut self, level: &Level, goal: Goal) {
+        let f = &mut self.f;
+        // An odd number of quotes up to here means that it's in a string.
+        let ones = f.constant::<D>(u64::MAX);
+        let odd = f.fmov_d_x(level.quotes);
+        let odd = f.pmull_1q(odd, ones);
+        let odd = f.fmov_x_d(odd.cast());
+        let in_strings = f.eor_x(odd, level.in_string);
+        let last = f.asr_x(in_strings, 63);
+        f.set(level.in_string, last);
+        let inside = self.inside(level);
+        let f = &mut self.f;
+        let outside = f.bic_x(inside, in_strings);
+        let closing = f.get(level.closing);
+        for of in [level.opening, level.closing] {
+            let hits = f.and_x(of, outside);
+            f.set(of, hits);
+        }
+        let others = match goal {
+            Goal::Keys(lens) => {
+                let starts = f.and_x(level.quotes, in_strings);
+                let starts = f.and_x(starts, inside);
+                let ends = f.orr_x(level.others, closing);
+                keys(f, starts, level.quotes.fixed(), ends, lens)
+            }
+            Goal::Comma => f.and_x(level.others, outside),
+            Goal::End => return,
+        };
+        f.set(level.others, others);
+    }
+
+    /// Does all of this in a block of a line, and also finds what may be wrong with it. See [`Reader::tokens`] for `escapes`.
+    fn find_checked(&mut self, level: &Level, checker: Checker, wrong: Var<X>, goal: Goal, escapes: bool) {
+        let tokens = checker.tokens(&mut self.f, level.at, escapes);
+        let inside = self.inside(level);
+        let f = &mut self.f;
+        let others = match goal {
+            Goal::Keys(lens) => Some(keys(f, tokens.strings, tokens.quotes, tokens.ends, lens)),
+            Goal::Comma => Some(f.bic_x(tokens.ends, tokens.closing)),
+            Goal::End => None,
+        };
+        let all = [(tokens.opening, level.opening), (tokens.closing, level.closing), (tokens.wrong, wrong)];
+        for (hits, to) in all.into_iter().chain(others.map(|others| (others, level.others))) {
+            let hits = f.and_x(hits, inside);
+            f.set(to, hits);
+        }
+    }
+
+    /// The bits of the block that are part of the text.
+    fn inside(&mut self, level: &Level) -> Val<X> {
+        let f = &mut self.f;
+        let left = f.distance(self.end, level.at);
+        first_bits(f, left)
+    }
+
+    /// Goes behind the colon if the string at the current place is this key. If it's another one, it jumps to `other`, and if it's not a key at
+    /// all, to `next_place`.
+    fn compare_key(&mut self, level: &Level, key: &[u8], other: Label, next_place: Label) {
+        let f = &mut self.f;
         // Both quotes and a colon also have to be there.
-        let (left, least) = (f.distance(self.end, self.place), f.constant::<X>(key.len() as u64 + 3));
+        let (left, least) = (f.distance(self.end, level.place), f.constant::<X>(key.len() as u64 + 3));
         f.branch_x(left, Cond::Lt, least, other);
-        let different = differs(f, self.place, &[b"\"", key, b"\""].concat());
+        let different = differs(f, level.place, &[b"\"", key, b"\""].concat());
         f.branch_not_zero(different, other);
-        let after = f.add_bytes(self.place, key.len() + 2);
-        f.set(self.place, after);
+        let after = f.add_bytes(level.place, key.len() + 2);
+        f.set(self.at, after);
+        let found = f.label();
         let byte = f.ldrb(after, 0);
         f.branch_x_imm(byte, Cond::Eq, b':' as usize, found);
 
-        // There can be spaces in between. If it's something else, this isn't a key.
+        // There can be spaces in between.
         let was_rare = f.set_rare(true);
         let next = f.place_here();
-        let left = f.distance(self.end, self.place);
-        f.branch_x_imm(left, Cond::Le, 0, self.missing);
-        let byte = f.ldrb(self.place, 0);
+        let left = f.distance(self.end, self.at);
+        f.branch_x_imm(left, Cond::Le, 0, next_place);
+        let byte = f.ldrb(self.at, 0);
         f.branch_x_imm(byte, Cond::Eq, b':' as usize, found);
-        f.branch_x_imm(byte, Cond::Above, b' ' as usize, other);
-        let after = f.add_p_imm(self.place, 1);
-        f.set(self.place, after);
+        f.branch_x_imm(byte, Cond::Above, b' ' as usize, next_place);
+        let after = f.add_p_imm(self.at, 1);
+        f.set(self.at, after);
         f.jump(next);
         f.set_rare(was_rare);
+        f.place(found);
+        let value = f.add_p_imm(self.at, 1);
+        f.set(self.at, value);
     }
 
     /// Both numbers of the value that starts here, as text.
@@ -484,7 +794,7 @@ impl Texts {
 
     /// Finds the end of a value that isn't a string, given its first byte.
     fn other_value(&mut self, byte: Val<X>, form: Form, [from, to]: [Var<P>; 2], write: Label) {
-        let [is_nested, found, ended] = from_fn(|_| self.f.label());
+        let ([is_nested, found, ended], level) = (from_fn(|_| self.f.label()), Level::new(&mut self.f));
         let f = &mut self.f;
         let bit = f.constant::<X>((b'[' ^ b'{') as u64);
         let folded = f.orr_x(byte, bit);
@@ -500,7 +810,7 @@ impl Texts {
         let ends: Val<B16> = f.orr(ends, closings);
         let ends = f.shrn_8b(ends.cast(), 4);
         let ends = f.fmov_x_d(ends);
-        f.set(self.places, ends);
+        f.set(self.ends, ends);
         f.branch_not_zero(ends, found);
         let after = f.add_p_imm(self.at, 16);
         f.set(self.at, after);
@@ -508,7 +818,7 @@ impl Texts {
         f.branch_x_imm(left, Cond::Gt, 0, next);
         f.place(found);
         // Without an end, this is at least the one of the text.
-        let first = f.trailing_zeros_x(self.places);
+        let first = f.trailing_zeros_x(self.ends);
         let first = f.lsr_x(first, 2);
         let left = f.distance(self.end, self.at);
         let first = f.select_x(first, Cond::Lt, left, first, left);
@@ -525,18 +835,17 @@ impl Texts {
         f.place(is_nested);
         let inside = f.add_p_imm(self.at, 1);
         f.set(self.at, inside);
-        self.search(Goal::End, ended);
+        self.search(&level, Goal::End, ended);
         let f = &mut self.f;
-        f.jump(self.missing);
         f.place(ended);
-        let end = f.add_p_imm(self.place, 1);
+        let end = f.add_p_imm(level.place, 1);
         f.set(to, end);
         f.jump(write);
     }
 
     /// Finds the end of a string. Without its quotes, it's what it stands for, which can be a new string.
     fn string(&mut self, has_quotes: bool, [from, to]: [Var<P>; 2]) {
-        let [ended, escaped, found, done] = from_fn(|_| self.f.label());
+        let ([ended, escaped, found, done], cut_off) = (from_fn(|_| self.f.label()), self.cut_off());
         let f = &mut self.f;
         let inside = f.add_p_imm(self.at, 1);
         f.set(self.at, inside);
@@ -548,18 +857,18 @@ impl Texts {
         let (quotes, slashes) = (is(f, bytes, b'"'), is(f, bytes, b'\\'));
         let ends = from_fn(|i| f.orr(quotes[i], slashes[i]));
         let ends = bits(f, ends);
-        f.set(self.places, ends);
+        f.set(self.ends, ends);
         f.branch_not_zero(ends, ended);
         let after = f.add_p_imm(self.at, BLOCK);
         f.set(self.at, after);
         let left = f.distance(self.end, after);
         f.branch_x_imm(left, Cond::Gt, 0, next);
-        f.jump(self.missing);
+        f.jump(cut_off);
         f.place(ended);
-        let first = f.trailing_zeros_x(self.places);
+        let first = f.trailing_zeros_x(self.ends);
         let end = f.add_p(self.at, first);
         let left = f.distance(self.end, end);
-        f.branch_x_imm(left, Cond::Le, 0, self.missing);
+        f.branch_x_imm(left, Cond::Le, 0, cut_off);
         let byte = f.ldrb(end, 0);
         let after = f.add_p_imm(end, has_quotes as usize);
         f.set(to, after);
@@ -573,18 +882,18 @@ impl Texts {
         let (quotes, slashes) = (is(f, bytes, b'"'), is(f, bytes, b'\\'));
         let (quotes, slashes) = (bits(f, quotes), bits(f, slashes));
         let quotes = without_escaped(f, quotes, slashes, self.is_escaped);
-        f.set(self.places, quotes);
+        f.set(self.ends, quotes);
         f.branch_not_zero(quotes, found);
         let after = f.add_p_imm(self.at, BLOCK);
         f.set(self.at, after);
         let left = f.distance(self.end, after);
         f.branch_x_imm(left, Cond::Gt, 0, escaped);
-        f.jump(self.missing);
+        f.jump(cut_off);
         f.place(found);
-        let first = f.trailing_zeros_x(self.places);
+        let first = f.trailing_zeros_x(self.ends);
         let end = f.add_p(self.at, first);
         let left = f.distance(self.end, end);
-        f.branch_x_imm(left, Cond::Le, 0, self.missing);
+        f.branch_x_imm(left, Cond::Le, 0, cut_off);
         if has_quotes {
             let after = f.add_p_imm(end, 1);
             f.set(to, after);
@@ -616,14 +925,12 @@ impl Texts {
         let f = &mut self.f;
         let byte = f.ldrb(self.at, 0);
         f.branch_x_imm(byte, Cond::Eq, b']' as usize, write);
-        let many = f.constant::<X>(MANY);
-        f.set(self.remaining, many);
-        self.search(Goal::Comma, ended);
+        let level = Level::new(f);
+        self.count_commas(&level, ended);
         let f = &mut self.f;
-        f.jump(self.missing);
         f.place(ended);
         let many = f.constant::<X>(MANY + 1);
-        let values = f.sub_x(many, self.remaining);
+        let values = f.sub_x(many, level.remaining);
         f.set(count, values);
         f.place(write);
         [f.get(count), f.mov_x_imm(0)]
@@ -696,6 +1003,13 @@ pub fn memory() -> Vec<Range<usize>> {
     vec![kinds.start as usize..kinds.end as usize, names.start as usize..names.end as usize]
 }
 
+/// As many bits as there are bytes left, which has to be at least one, and at most all 64 of a block.
+fn first_bits(f: &mut Builder, left: Val<X>) -> Val<X> {
+    let (all, ones) = (f.constant::<X>(BLOCK as u64), f.constant::<X>(u64::MAX));
+    let others = f.sub_or_zero_x(all, left);
+    f.lsr_x_by(ones, others)
+}
+
 /// Not 0 if these bytes aren't at a place. There are at least two of them.
 fn differs(f: &mut Builder, place: Var<P>, wanted: &[u8]) -> Val<X> {
     let word = |from: usize, len: usize| wanted[from..from + len].iter().rev().fold(0, |word, byte| word << 8 | *byte as u64);
@@ -728,3 +1042,4 @@ fn any_bits(f: &mut Builder, bytes: Val<B16>) -> Val<X> {
     let (low, high) = (f.fmov_x_d(bytes.cast()), f.umov_x_high(bytes.cast()));
     f.orr_x(low, high)
 }
+

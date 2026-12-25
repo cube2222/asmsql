@@ -15,14 +15,14 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Type, Value};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Type, Value, json_values::MOST_TOGETHER};
 use facts::Facts;
 pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
 pub use output::MOST_WORDS_TO_MOVE;
 pub use sides::Side;
 use sides::OfQuery;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use steps::Steps;
 
 /// In 64-bit numbers. That's as far from a pointer as instructions can load from.
@@ -293,6 +293,8 @@ impl Table<'_> {
     fn scan(self) -> Scan {
         let Table { columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, first_filters, has_checks, .. } = self;
         let is_filtered = !self.filter.is_empty() || !filters.is_empty() || !lookups.is_empty();
+        // Filters over several tables rely on the number of columns.
+        let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
         Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, first_filters, has_checks, lookups, joined, enough: None, can_end_early: false, best_first: None }
     }
 
@@ -413,4 +415,36 @@ impl Table<'_> {
         let own = || self.filter.iter().any(|expr| expr.can_fail(&|number| self.schema.columns[number].bounds()));
         self.of_query.as_ref().map_or_else(own, |query| query.filter_can_fail)
     }
+}
+
+/// Paths into the same JSON only take one kernel if they are needed at the same time: by the same filter, or by nothing before all filters
+/// have run. Then a new column has the values at all of them, and each of the others only takes its own from there.
+fn share_json<'a>(mut columns: Vec<PipelineColumn>, filters: impl Iterator<Item = &'a Pipeline>) -> Vec<PipelineColumn> {
+    let needed = |filter: &Pipeline| {
+        let (mut all, mut next) = (BTreeSet::new(), filter.reads().into_iter().collect::<Vec<_>>());
+        while let Some(column) = next.pop() {
+            if all.insert(column) {
+                next.extend(columns[column].sources(&columns).into_iter().chain(columns[column].of));
+            }
+        }
+        all
+    };
+    let needed: Vec<BTreeSet<usize>> = filters.map(needed).collect();
+    // By the stored column, the function of it that they are about, and the first filter that needs them.
+    let mut groups: BTreeMap<_, Vec<(usize, JsonFunction)>> = BTreeMap::new();
+    for (i, column) in columns.iter().enumerate() {
+        if let Some(TextFunction::Json(function)) = &column.function {
+            let first = needed.iter().position(|needed| needed.contains(&i));
+            groups.entry((column.number, column.of, first)).or_default().push((i, function.clone()));
+        }
+    }
+    for group in groups.values().flat_map(|group| group.chunks(MOST_TOGETHER)).filter(|group| group.len() > 1) {
+        let record = columns.len();
+        let functions = group.iter().map(|(_, function)| function.clone()).collect();
+        columns.push(PipelineColumn { function: Some(TextFunction::JsonRecord(JsonRecord { functions })), ..columns[group[0].0].clone() });
+        for (entry, (i, _)) in group.iter().enumerate() {
+            (columns[*i].function, columns[*i].of) = (Some(TextFunction::JsonEntry(entry)), Some(record));
+        }
+    }
+    columns
 }

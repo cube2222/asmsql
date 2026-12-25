@@ -19,7 +19,7 @@ use super::{Text, TextWork, WorkSize};
 use crate::{Type, lines::Converter};
 use std::{fmt, ops::Range, sync::Arc};
 pub use check::kernel as check_kernel;
-pub use find::kernel as find_kernel;
+pub use find::{InLine, MOST_TOGETHER, kernel as find_kernel};
 pub use parse::is_valid;
 
 /// A step on the way to a value.
@@ -118,25 +118,60 @@ impl JsonFunction {
         [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory()].concat()
     }
 
-    /// What the kernel leaves out.
-    pub fn find_unusual(&self, texts: &[Text], results: *mut u8, work: &mut TextWork) {
-        for (number, text) in texts.iter().enumerate() {
-            let mut copy = |bytes: &[u8]| {
-                let place = work.strings;
-                unsafe {
-                    place.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-                    work.strings = place.add(bytes.len());
-                    std::slice::from_raw_parts(place, bytes.len())
-                }
-            };
-            let found = match self.apply(unsafe { text.bytes() }) {
-                Found::Nothing => NOTHING,
-                Found::Text(found) => Text::new(copy(&found)),
-                Found::Number(number) => Text { first: number as u64, rest: 0 },
-                Found::Wrong(error) => Text { first: 0, rest: copy(&error).as_ptr() as u64 },
-            };
-            unsafe { results.cast::<Text>().add(number).write_unaligned(found) };
+    /// Writes the result for a text that the kernel leaves out.
+    fn find_unusual(&self, text: &Text, result: *mut Text, work: &mut TextWork) {
+        let mut copy = |bytes: &[u8]| {
+            let place = work.strings;
+            unsafe {
+                place.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                work.strings = place.add(bytes.len());
+                std::slice::from_raw_parts(place, bytes.len())
+            }
+        };
+        let found = match self.apply(unsafe { text.bytes() }) {
+            Found::Nothing => NOTHING,
+            Found::Text(found) => Text::new(copy(&found)),
+            Found::Number(number) => Text { first: number as u64, rest: 0 },
+            Found::Wrong(error) => Text { first: 0, rest: copy(&error).as_ptr() as u64 },
+        };
+        unsafe { result.write_unaligned(found) };
+    }
+}
+
+/// Several functions of the same text. Each result is a string that has theirs, one after the other.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JsonRecord {
+    pub functions: Arc<[JsonFunction]>,
+}
+
+impl JsonRecord {
+    fn size(&self) -> usize {
+        self.functions.len() * size_of::<Text>()
+    }
+
+    pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
+        let lens: Vec<usize> = lens.collect();
+        let strings = self.functions.iter().map(|function| function.work_size(lens.iter().copied()).strings).sum::<usize>();
+        WorkSize { strings: strings + lens.len() * self.size(), ..WorkSize::default() }
+    }
+
+    pub fn memory(&self) -> Vec<Range<usize>> {
+        self.functions[0].memory()
+    }
+}
+
+/// What the kernel leaves out. With several functions, that's all of them for these texts.
+pub fn find_unusual(functions: &[JsonFunction], texts: &[Text], results: *mut u8, work: &mut TextWork) {
+    for (number, text) in texts.iter().enumerate() {
+        let result = unsafe { results.cast::<Text>().add(number) };
+        if let [function] = functions {
+            function.find_unusual(text, result, work);
+            continue;
         }
+        let (record, size) = (work.strings.cast::<Text>(), functions.len() * size_of::<Text>());
+        work.strings = unsafe { work.strings.add(size) };
+        functions.iter().enumerate().for_each(|(entry, function)| function.find_unusual(text, unsafe { record.add(entry) }, work));
+        unsafe { result.write_unaligned(Text { first: size as u64, rest: record as u64 }) };
     }
 }
 

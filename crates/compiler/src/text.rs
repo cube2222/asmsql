@@ -12,7 +12,7 @@ mod substring;
 use crate::{Bounds, ColumnType, Type, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use case::Case;
-pub use json::JsonFunction;
+pub use json::{JsonFunction, JsonRecord};
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, parse as parse_text};
@@ -135,6 +135,10 @@ pub enum TextFunction {
     Parse(Type),
     /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
     Json(JsonFunction),
+    /// Several of these at once. The result is a string with all of their results.
+    JsonRecord(JsonRecord),
+    /// The one with this number.
+    JsonEntry(usize),
 }
 
 /// Takes strings, how many there are, and where to write the results. It must be possible to read [`TEXT_SLACK`] bytes after the
@@ -160,7 +164,8 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
         let (some, to) = (&texts[start..start + now], results.wrapping_add(start * width));
         match function {
             TextFunction::Parse(ty) => parse::parse_unusual(some, *ty, to, work),
-            TextFunction::Json(function) => function.find_unusual(some, to, work),
+            TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
+            TextFunction::JsonRecord(record) => json::find_unusual(&record.functions, some, to, work),
             _ => _ = unsafe { other()(some.as_ptr(), now, to, work) },
         }
         let before = left - now;
@@ -189,7 +194,7 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) => Type::Int64,
-            TextFunction::Substring(_) | TextFunction::Case(_) => Type::Text,
+            TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
             TextFunction::Parse(ty) => *ty,
             TextFunction::Json(function) => function.ty(),
@@ -212,7 +217,7 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
-            TextFunction::Prefix(64) | TextFunction::Substring(_) | TextFunction::Case(_) => Bounds::ANY,
+            TextFunction::Prefix(64) | TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Bounds::ANY,
             TextFunction::Regex(_) | TextFunction::Parse(_) | TextFunction::Json(_) => self.ty().limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
         }
@@ -234,7 +239,7 @@ impl TextFunction {
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Regex(regex) => regex.apply(text),
             TextFunction::Parse(ty) => parse_text(text, *ty).unwrap_or(0),
-            TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::Json(_) => unreachable!("the result is a string"),
+            TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::Json(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => unreachable!("the result is a string"),
         }
     }
 
@@ -271,7 +276,8 @@ impl TextFunction {
             TextFunction::Regex(regex) => return regex.generate(),
             TextFunction::Case(case) => return case::kernel(*case),
             TextFunction::Parse(ty) => return parse::kernel(*ty),
-            TextFunction::Json(function) => return json::find_kernel(function),
+            TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
+            TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
             _ => {}
         }
         let mut f = Builder::new();
@@ -302,9 +308,18 @@ impl TextFunction {
         f.finish()
     }
 
+    /// If it only looks for values in JSON, what it does for each text. Then it can also run [right in a file](json::InLine).
+    pub fn in_json(&self) -> Option<&[JsonFunction]> {
+        match self {
+            TextFunction::Json(function) => Some(std::slice::from_ref(function)),
+            TextFunction::JsonRecord(record) => Some(&record.functions),
+            _ => None,
+        }
+    }
+
     /// Whether its kernel gets a [`TextWork`].
     pub fn needs_work(&self) -> bool {
-        matches!(self, TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_))
+        matches!(self, TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_) | TextFunction::JsonRecord(_))
     }
 
     /// How much memory that needs for strings with these lengths.
@@ -314,6 +329,7 @@ impl TextFunction {
             TextFunction::Case(case) => case.work_size(lens),
             TextFunction::Parse(_) => parse::work_size(lens),
             TextFunction::Json(function) => function.work_size(lens),
+            TextFunction::JsonRecord(record) => record.work_size(lens),
             _ => WorkSize::default(),
         }
     }
@@ -330,9 +346,9 @@ impl TextFunction {
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => hash::emit_text(f, first, rest),
-            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_) => unreachable!("it has a kernel of its own"),
+            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_) | TextFunction::JsonRecord(_) => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
-            TextFunction::Substring(_) => unreachable!("the result is a string"),
+            TextFunction::Substring(_) | TextFunction::JsonEntry(_) => unreachable!("the result is a string"),
         }
     }
 
@@ -340,6 +356,11 @@ impl TextFunction {
     pub fn emit_text(&self, f: &mut Builder, text: TextVars) -> [Val<X>; 2] {
         match self {
             TextFunction::Substring(substring) => substring.emit(f, text),
+            TextFunction::JsonEntry(number) => {
+                let record = address(f, text.rest);
+                let (first, rest) = f.ldp_x(record, number * size_of::<Text>());
+                [first, rest]
+            }
             _ => unreachable!("the result is a number"),
         }
     }
@@ -355,7 +376,7 @@ impl TextFunction {
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
             TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) | TextFunction::Substring(_) => None,
-            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_) => None,
+            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => None,
         }
     }
 
@@ -372,6 +393,7 @@ impl TextFunction {
             TextFunction::Case(case) => case.memory(),
             TextFunction::Parse(_) => Converter::memory(),
             TextFunction::Json(function) => function.memory(),
+            TextFunction::JsonRecord(record) => record.memory(),
             _ => vec![],
         };
         parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_kernel).chain([constants()]).collect()
@@ -653,6 +675,8 @@ impl fmt::Debug for TextFunction {
             TextFunction::Case(case) => write!(f, "{case:?}"),
             TextFunction::Parse(ty) => write!(f, "Parse({ty})"),
             TextFunction::Json(function) => write!(f, "{function:?}"),
+            TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),
+            TextFunction::JsonEntry(number) => write!(f, "Entry({number})"),
             TextFunction::Regex(regex) => write!(f, "{regex:?}"),
         }
     }

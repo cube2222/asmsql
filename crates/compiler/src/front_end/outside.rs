@@ -1,0 +1,176 @@
+//! Aggregates in a subquery that are only about the query around it. As in standard SQL, they belong to that query:
+//!
+//! ```text
+//! SELECT k, (SELECT count(*) FROM b WHERE b.x < sum(a.x)) FROM a GROUP BY k
+//! ```
+//!
+//! Which names are from outside is only known while the subquery is resolved. So once such an aggregate is found, it gets a mark, and
+//! the whole statement is resolved again. There's one mark for each query that it's further out. For the subquery, it's then a name like
+//! the one of a column.
+
+use super::{expression::is_aggregate, subqueries::Context, unsupported};
+use crate::{Error, Result};
+use sqlparser::{
+    ast::{self, Ident, ObjectNamePart, Visit, VisitMut, Visitor, VisitorMut},
+    tokenizer::Location,
+};
+use std::ops::ControlFlow;
+
+/// Comes before the name of the function. A name in SQL can only have a space within quotes.
+const MARK: &str = "outer query";
+
+/// How many queries further out something belongs.
+fn marks(function: &ast::Function) -> usize {
+    function.name.0.iter().take_while(|part| matches!(part, ObjectNamePart::Identifier(name) if name.value == MARK)).count()
+}
+
+/// Whether this is something that a table or a query further out has a value for.
+pub fn is_name(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => true,
+        ast::Expr::Function(function) => marks(function) > 0,
+        _ => false,
+    }
+}
+
+fn place(function: &ast::Function) -> Location {
+    let Some(ObjectNamePart::Identifier(name)) = function.name.0.last() else { unreachable!("aggregates have simple names") };
+    name.span.start
+}
+
+/// An aggregate that has to be marked once more. The error isn't shown to anybody.
+pub fn found(function: &ast::Function, context: &Context) -> Error {
+    context.is_outside(place(function));
+    Error::Unsupported(format!("`{function}` in a subquery"))
+}
+
+/// Something in a subquery that isn't about its own tables, as it's called in the query around it.
+pub fn seen_from_outside(expr: &ast::Expr) -> ast::Expr {
+    struct OneLess;
+    impl VisitorMut for OneLess {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Function(function) = expr
+                && marks(function) > 0
+            {
+                function.name.0.remove(0);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    _ = VisitMut::visit(&mut expr, &mut OneLess);
+    expr
+}
+
+/// A name for the query around, which may be an aggregate that belongs even further out.
+pub fn name_outside(name: &ast::Expr, context: &Context) -> Result<ast::Expr> {
+    match name {
+        ast::Expr::Function(function) if marks(function) == 0 => Err(found(function, context)),
+        name => Ok(seen_from_outside(name)),
+    }
+}
+
+/// Adds a mark to the aggregate at a place.
+pub fn mark(query: &mut ast::Query, at: Location) {
+    struct Marker(Location);
+    impl VisitorMut for Marker {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Function(function) = expr
+                && (marks(function) > 0 || is_aggregate(function))
+                && place(function) == self.0
+            {
+                function.name.0.insert(0, ObjectNamePart::Identifier(Ident::new(MARK)));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    _ = VisitMut::visit(query, &mut Marker(at));
+}
+
+/// For texts that people see.
+pub fn without_marks(text: String) -> String {
+    text.replace(&format!("{MARK}."), "")
+}
+
+/// Finds the aggregates that belong to a query, each of them once. They can also be in a subquery of it.
+#[derive(Default)]
+pub struct FindAggregates {
+    /// How many subqueries it's in.
+    subqueries: usize,
+    pub found: Vec<ast::Expr>,
+}
+
+impl Visitor for FindAggregates {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.subqueries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.subqueries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+        if let ast::Expr::Function(function) = expr
+            && marks(function) == self.subqueries
+        {
+            let own = (0..self.subqueries).fold(expr.clone(), |expr, _| seen_from_outside(&expr));
+            if matches!(&own, ast::Expr::Function(function) if is_aggregate(function)) && !self.found.contains(&own) {
+                self.found.push(own);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The names of columns in an expression, but not those in its subqueries. An aggregate that belongs further out is a name as well.
+pub fn names(expr: &ast::Expr) -> Vec<ast::Expr> {
+    #[derive(Default)]
+    struct Names {
+        /// How many subqueries and such aggregates it's in.
+        within: usize,
+        found: Vec<ast::Expr>,
+    }
+    impl Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.within += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.within -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if self.within == 0 && is_name(expr) {
+                self.found.push(expr.clone());
+            }
+            self.within += matches!(expr, ast::Expr::Function(_) if is_name(expr)) as usize;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            self.within -= matches!(expr, ast::Expr::Function(_) if is_name(expr)) as usize;
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names::default();
+    _ = expr.visit(&mut names);
+    names.found
+}
+
+/// The value of a name in the query around, which has to know it.
+pub fn known<T>(name: &ast::Expr, value: Option<T>) -> Result<T> {
+    // The rows that this is about aren't grouped, such as in `WHERE`.
+    value.map_or_else(|| unsupported(format!("`{name}` here")), Ok)
+}

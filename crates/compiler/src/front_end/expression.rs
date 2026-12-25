@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, level::Level, subqueries::{self, Around}, tables::TableScope, types, unsupported};
+use super::{Columns, Output, dates, level::Level, outside::is_name, subqueries::{self, Around}, tables::TableScope, types, unsupported};
 use crate::{Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type, parse_text, text::cannot_convert};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
@@ -51,8 +51,8 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         }
         let key = |value| self.keys.iter().position(|key| *key == value);
         let key = match expr {
-            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => {
-                let column = self.table.column(expr)?.expect("it's a column");
+            _ if is_name(expr) => {
+                let column = self.table.column(expr)?.expect("it's a name");
                 if column.kind == ExprKind::Unknown {
                     // It's from the query around this one, so it's the same for all rows.
                     return Ok(Some(column));
@@ -126,8 +126,8 @@ impl<'a> Scope<'a> for NoColumns<'a> {
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         match (expr, self.0.outer) {
-            (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_), Some(outer)) => outer.column(expr).map(Some),
-            (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_), None) => Err(Error::UnknownColumn(expr.to_string())),
+            (_, Some(outer)) if is_name(expr) => outer.column(expr).map(Some),
+            (_, None) if is_name(expr) => Err(Error::UnknownColumn(expr.to_string())),
             _ => Ok(None),
         }
     }
@@ -627,14 +627,7 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
         return unsupported(expr);
     }
     let name = name.to_lowercase();
-    // In standard SQL, it's then about the rows of that query, and not about those of the subquery.
-    if let FunctionArgExpr::Expr(value) = argument
-        && let names = subqueries::names(value)
-        && !names.is_empty()
-        && names.iter().all(|name| table.is_outer(name))
-    {
-        return unsupported(format!("`{expr}` in a subquery, which is only about the query around it"));
-    }
+    table.check_place(function)?;
     let value = match argument {
         FunctionArgExpr::Wildcard if name == "count" && !is_distinct => return Ok(Aggregate::CountRows),
         FunctionArgExpr::Expr(value) => expression(value, table),

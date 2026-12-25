@@ -3,6 +3,7 @@
 pub(crate) mod dates;
 mod expression;
 mod level;
+mod outside;
 mod statement;
 mod subqueries;
 mod tables;
@@ -10,7 +11,7 @@ mod types;
 mod values;
 
 use crate::{Error, Expr, ExprKind, FirstOfEach, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
-use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, is_aggregate, predicate};
+use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use statement::{Statement, parse};
 use std::ops::ControlFlow;
@@ -20,7 +21,7 @@ use subqueries::{Around, Carried, Context, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
-    Err(Error::Unsupported(what.to_string()))
+    Err(Error::Unsupported(outside::without_marks(what.to_string())))
 }
 
 /// The parts of a query that are supported.
@@ -107,7 +108,7 @@ impl<'a> Clauses<'a> {
 
     /// The aggregates in `SELECT`, `HAVING` and `ORDER BY`, each of them once.
     fn aggregates(&self) -> Vec<ast::Expr> {
-        let mut aggregates = FindAggregates::default();
+        let mut aggregates = outside::FindAggregates::default();
         _ = self.select.projection.visit(&mut aggregates);
         _ = self.select.having.visit(&mut aggregates);
         _ = self.order_by.map(|keys| keys.visit(&mut aggregates));
@@ -345,39 +346,6 @@ fn has_subquery(expr: &ast::Expr) -> bool {
     expr.visit(&mut FindSubquery).is_break()
 }
 
-/// Looks for aggregates that belong to a query, and not to a subquery in it.
-#[derive(Default)]
-struct FindAggregates {
-    /// How many of them it's in.
-    subqueries: usize,
-    found: Vec<ast::Expr>,
-}
-
-impl Visitor for FindAggregates {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.subqueries += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.subqueries -= 1;
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-        if let ast::Expr::Function(function) = expr
-            && self.subqueries == 0
-            && is_aggregate(function)
-            && !self.found.contains(expr)
-        {
-            self.found.push(expr.clone());
-        }
-        ControlFlow::Continue(())
-    }
-}
-
 /// Only keeps different rows of the result, which are the groups if all of its columns are keys.
 fn distinct(input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Plan, Vec<Output>, Vec<SortKey>)> {
     let mut keys: Vec<Expr> = vec![];
@@ -447,7 +415,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
     let (expr, name) = match item {
         SelectItem::UnnamedExpr(expr @ ast::Expr::Identifier(name)) => (expr, name.value.clone()),
         SelectItem::UnnamedExpr(expr @ ast::Expr::CompoundIdentifier(names)) => (expr, names.last().expect("it has a name").value.clone()),
-        SelectItem::UnnamedExpr(expr) => (expr, expr.to_string()),
+        SelectItem::UnnamedExpr(expr) => (expr, outside::without_marks(expr.to_string())),
         SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
         SelectItem::Wildcard(_) if item.to_string() == "*" => return scope.all(None),
         SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(name), _) if item.to_string() == format!("{name}.*") => {

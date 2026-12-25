@@ -10,10 +10,10 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 1. **A settled state:** done at 16:20. All agents had finished, and all 467 tests passed.
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
-3. **Faster builds, now:** the first three items of the [review](research/20261225-codebase-review.md#worth-it-now), by the main session, in the workspace `json-type`. Kuba agreed at 21:05. All agents wait for builds, so this comes before everything else.
+3. **Faster builds:** [built](research/20261225-codebase-review.md#as-built) by the main session, and all tests are running on it in the workspace `json-type`, together with the first step of window functions. Builds take a third of the CPU time. Once it's on `main`, all agents have to rebase onto it.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
-   - **Windows** (workspace `order`): whole partitions are done, and their tests are running on the merge. Next are ranks and running totals (step 2), then `rn = 1` and `<= 10` (step 4), and sliding frames last (step 3).
-   - **`ROLLUP`** (workspace `distinct`): the slow version is merged. Next is making each level from the one before.
+   - **Windows** (workspace `order`): whole partitions are done, and merged locally. Ranks and running totals (step 2) agree with DuckDB, apart from three mistakes that are being fixed. `rn = 1` and `<= 10` (step 4) are written, but haven't run. Sliding frames (step 3) come last.
+   - **`ROLLUP`** (workspace `distinct`): the slow version is merged. The fast one works, 3 to 6 times faster than DuckDB in first numbers, and is being finished. Medians and distinct counts (step 3) work with it as well.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it, and reading small tables at the same time: written, and waiting for their tests.
    - Then grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.
@@ -330,9 +330,11 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/level.rs        the rows of a query while subqueries are joined with them. `outside.rs` finds aggregates that belong to a query further out
   src/front_end/sets.rs         `UNION`, `INTERSECT` and `EXCEPT`
   src/front_end/grouping.rs     `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping`
+  src/front_end/windows.rs      window functions, `QUALIFY` and names from `WINDOW`
+  src/front_end/walk.rs         goes through the syntax tree with a visitor, compiled only once
   src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
-  src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), aggregates over ranges without all pairs (`running.rs`), and the rule that decides which table is read when
+  src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), aggregates over ranges without all pairs (`running.rs`), tables with a single row that become constants (`single.rs`), and the rule that decides which table is read when
   src/nulls.rs                what's left of an expression if an outer join found no match for a table
   src/build/mod.rs            plan → pipelines
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
@@ -404,6 +406,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
   tests/queries/grouping_sets.rs   random `ROLLUP`s and the like, with all strategies
+  tests/queries/windows.rs    window functions
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool
@@ -737,6 +740,7 @@ Beyond what's in `clarifications.md`:
 
 ```sh
 cargo test                       # run it after every change. `scripts/test.sh` is a bit faster, and only prints what failed
+cargo test --workspace --test queries -- joins::   # some of them. Always with `--workspace`, or cargo compiles nearly everything again
 scripts/compare/compare.py main  # some queries against an earlier version of the engine, taking turns
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name. `json,` and `csv,` also run OctoSQL

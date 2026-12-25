@@ -48,7 +48,20 @@ Test programs have full debug info, which nobody can use, because there's no deb
 | 2 and 3 | 84 s | 1.7 GB | 111 MB |
 | 2 and 3, with 4 parts | **65 s** | 2.1 GB | 83 MB |
 
-**All three together:** from about 1,000 to roughly 350 s of CPU time for the builds of a full test run. That's an estimate.
+### As built
+
+**All three are built** since 2026-12-25, and they do what was estimated. CPU time after one changed line in `front_end/`, on a busy machine:
+
+| | Before | Now |
+|---|---|---|
+| Building all tests | 626 s | 336 s |
+| What the test script then built again | 394 s | 0 s |
+| **Together** | **1,020 s** | **336 s** |
+
+- **The build folder** of the tests takes 2.8 GB after a full build.
+- **`-p compiler` still compiles the SQL parser and a few others again,** which costs 223 s, because the runtime turns on a feature of a package that they use. So `--workspace` is the way to go: `cargo test --workspace --test queries -- joins::`.
+- **`front_end/walk.rs`** has the two functions that all visitors go through.
+- **`scripts/test.sh`** starts the test programs directly.
 
 ## As a part of the optimizer's first step
 

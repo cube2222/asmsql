@@ -2,6 +2,13 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 03:57: the first functions, and subqueries are getting there
+
+- **`abs`, `round`, `floor` and `ceil` work,** for whole numbers, decimals and floats. A filter such as `abs(x) < 5` can skip row groups, because it becomes a range. All 346 tests pass, and it's on `main`.
+- **Subqueries that don't depend on the outer query** already run in the agent's version, up to five levels deep. 600 random queries gave no wrong result compared with DuckDB. They're not on `main` yet, because the full tests are still running there.
+- **All kinds of joins** can be described in plans now, and the agent is building how they run.
+- **`||`, `upper`, `lower` and casts to text** are nearly done.
+
 ## 03:06: joins are fast now
 
 **We're faster than DuckDB and DataFusion on all 36 join queries,** by 1.3 to 4.4x. Some of them, in ms:

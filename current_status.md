@@ -14,7 +14,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 4. **The [14 queries where we're slower](research/20261225-benchmark-results.md#where-were-slower),** at the same time, with a third agent in the workspace `joins`. Only what helps in general, not just for TPC-DS. (Kuba, 19:00) It leaves everything that rewrites plans to the optimizer, and has parked what it had for that in commit `54e91c44`.
 5. **SQLStorm as a test and benchmark:** `scripts/sqlstorm.py` works. A careful run waits for a quiet machine, because it needs a lot of memory.
 6. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent, once 3 is done. Kuba agreed to the plan. (order from Kuba, 20:30)
-7. **A review of the whole codebase** is running, by an agent that only reads. Kuba picks from its list. The cleanups come after 3, 4 and 6, and before 8.
+7. **[Cleanups](research/20261225-codebase-review.md):** the review is done, and Kuba chooses from its list. Items 1 to 3 make builds much cheaper and are small, so they should come first, before everything else. Items 4 to 6 belong to the first step of the optimizer.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan at about 19:50. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
 
@@ -35,6 +35,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 ### For Kuba afterwards
 
+- **The [review of the codebase](research/20261225-codebase-review.md)** has a list of cleanups to choose from.
 - **Choices that nobody agreed to yet** are marked with "(Claude)" in the plans for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md).
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
 - **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. PostgreSQL has an error there as well. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files. PostgreSQL rounds them away from 0.
@@ -290,6 +291,7 @@ After the optimizer, at the same time. (Kuba, 2026-12-25) He agreed to the plans
 | Measurements of the prototype | [prototype results](research/20261223-prototype-results.md) |
 | What made Kuba's FNV project so fast | [fast FNV lessons](research/20261223-fast-fnv-lessons.md) |
 | Kuba's 2025 Zig prototype | [2025 asm-compiler](research/20261223-2025-asm-compiler-prototype.md) |
+| What's worth cleaning up in the code | [review of the codebase](research/20261225-codebase-review.md) |
 | Papers and articles we've read, and what we took from them | [references](research/references.md) |
 | Bugs that we found in other engines. Add new ones when they come up | [bugs in other engines](research/other_engine_bugs.md) |
 | History of major rearchitectures | [rearchitectures](research/rearchitectures.md) |

@@ -692,6 +692,7 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - the "ticket" design for shared `GROUP BY` tables
 - optional debug logs that print whenever a query adapts while it runs: the order of filters, filtering first, the strategy for `GROUP BY`, and second requests to S3. Plus a summary at the end of the query, also for what's decided too often to print each time, such as the variant of Snappy for every page (Kuba's idea, 2026-12-24)
 - merging filters into a single kernel, [with statistics that lead to new orders](research/20261223-operators-architecture.md#strings) (Kuba, 2026-12-24), as an experiment once joins work
+- [long columns as a second format for lists](research/20261225-lists-plan.md#how-a-list-is-stored), once there are lists (Kuba, 2026-12-25)
 - an option that turns off the [checks for broken lines in JSON](research/20261224-json-and-csv-plan.md#broken-lines) (Kuba, 2026-12-25)
 - an automaton for [regular expressions](research/20261224-functions-plan.md#loose-idea) without groups (Kuba, 2026-12-24)
 - finding every `NaN` in Parquet files, [and still skipping row groups](research/20261223-sql-semantics.md#floats-and-text)

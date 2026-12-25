@@ -64,6 +64,8 @@ So ClickHouse and DuckDB have two formats and convert between them, and we'd onl
 
 **So the weak spot is reading lists only to go over them once.** There, a list never has to be put together: `unnest`, `x = ANY(a)`, the length, and later distances between vectors can run right on the values of the Parquet page, if nothing else needs the list. That's like functions of strings that run [while their column is read](20261223-operators-architecture.md#strings). Whether it's worth it is measured in step 3.
 
+**Loose idea: long columns as a second format,** as in ClickHouse, DuckDB and Arrow. (Kuba wants to keep it as an option) Lists would stay in long columns while they're read, filtered and calculated with, and only become gapless blocks for groups, joins and stored rows. It would help if queries often go over all values of many short lists, and working right on the Parquet page isn't enough, such as after a join, or for lists that `array_agg` has just made. The price is a second version of each function for lists, and converting between the two.
+
 ## What's possible with them
 
 | | |
@@ -116,3 +118,4 @@ Kuba decided on 2026-12-25:
 2. **Lists are printed like in DuckDB,** as `[b, NULL, a]`.
 3. **Lists in Parquet files** are a part of this.
 4. **`STRUCT` and `MAP` can wait.** Parquet files that have them can still be read, but not these columns.
+5. **Lists are gapless blocks** at first, and long columns are an [option for later](#how-a-list-is-stored).

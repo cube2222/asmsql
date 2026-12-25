@@ -8,7 +8,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **The order,** as agreed with Kuba at about 12:30:
 
-1. **Get to a settled state.** The four agents properly finish what they have in progress, however long that takes, and start nothing new. The main session merges and tests that.
+1. **Get to a settled state.** The three agents that are left properly finish what they have in progress, however long that takes, and start nothing new. The main session merges and tests that.
 2. **All tests, and then the careful benchmarks,** with no agent running: all of ClickBench and TPC-H, joins with the Join Order Benchmark, subqueries, `UNION`, distinct counts, functions, JSON and CSV, zstd. All numbers for these are rough so far, because the machine was never quiet. Before that, look at the whole list of queries in `cli/benches/engines.rs`, whether something new is missing. `cargo bench -p cli -- all` is fine for this, also if it takes long.
 3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions.
 
@@ -17,15 +17,13 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 | Agent, for `SendMessage` | Workspace | What it finishes |
 |---|---|---|
 | Joins, `a272ebc4908c3f4ce` | `order` | Breaking the code on purpose in 91 places, then a final report |
-| Subqueries, `a1ee625d0bf8738d8` | `joins` | `LATERAL` with a `LIMIT` drops rows while it collects them, then compare it with DuckDB, and a final report |
 | Functions, `a66a822ad4802c3fa` | `distinct` | `INTERSECT` and `EXCEPT` with a small side, and a fix for a `LIMIT` over a `UNION ALL` that reads too far. Then faster casts from text, `median` with 100 groups, the benchmark queries, and a final report |
 | JSON, `af22dba75e16f3eea` | `json-type` | [What Kuba decided](clarifications.md#json-and-csv) about comparisons and errors in join conditions. Then the speed of paths, the benchmark queries, and a final report |
 
 **What's merged,** in the workspace `json`, where the main session works:
 
 - **`main` and GitHub** are at 4d7e1116, where 445 tests passed.
-- **`b62deb47`** makes `LATERAL` with a `LIMIT` need much less memory. 447 tests passed, but these queries take 50% more CPU time, so it isn't on `main`. The subquery agent looks for better values, and sends a small commit on top.
-- **`c559bbf5`** has all of this on top: the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians. **Two tests in `slow_storage` fail there every time,** since the JSON rules: queries with `ORDER BY` and `LIMIT` read more row groups than they have to. The JSON agent is fixing that, and changes keys of joins that can fail, so that they don't stop anything from being skipped.
+- **`9118ca8b`** has everything else: `LATERAL` with a `LIMIT` that doesn't run out of memory, the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians. **Two tests in `slow_storage` fail there every time,** since the JSON rules: queries with `ORDER BY` and `LIMIT` read more row groups than they have to. The JSON agent is fixing that, and changes keys of joins that can fail, so that they don't stop anything from being skipped.
 - **`slow_storage::a_limit_stops_reading`** can fail now and then, until the fix from the functions agent is in.
 
 **How to work:**
@@ -59,7 +57,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 - **GitHub** has everything up to `UNION`, and `LATERAL` with fewer rows.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
-- **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
+- **Scripts that aren't checked in:** `local/experiments/faults`, which puts mistakes into the code of subqueries, one at a time with a single build. `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 
 ## Where we are
 
@@ -308,7 +306,8 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/subqueries.rs, values.rs  subqueries, and `VALUES`
   src/front_end/json.rs         `->`, `->>` and paths
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
-  src/front_end/level.rs        the rows of a query while subqueries are joined with them
+  src/front_end/level.rs        the rows of a query while subqueries are joined with them. `outside.rs` finds aggregates that belong to a query further out
+  src/front_end/sets.rs         `UNION`, `INTERSECT` and `EXCEPT`
   src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
   src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), and the rule that decides which table is read when

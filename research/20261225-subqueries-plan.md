@@ -361,9 +361,27 @@ By elapsed time, ten of them were 1.1 to 2.1 times faster, and Q4 wasn't measure
 
 **Queries without subqueries didn't get slower.** TPC-H's Q6 takes 29.4 ms of CPU time on a single core, and took 29.9 before. Planning takes 2.5 to 8 µs longer.
 
-**Still open:** `LATERAL` with a `LIMIT` for each outer row takes too much memory. It stores and sorts all pairs, and conditions of the outer query run after that. With 5,000 rows on both sides, that's 520 MB, where DuckDB takes 84. Both are being changed: conditions run first, and threads drop rows that can't be among the first ones while they collect them.
+**`LATERAL` with a `LIMIT` for each outer row** goes through all pairs, but doesn't keep them all. Once all threads together have 256 MB of rows, or the query uses more than half of its memory limit, each thread sorts what it has, and only keeps the first ones of each outer row. Doing that from the start saved more memory, but took 50% more CPU time. CPU time and the most memory, on a busy Graviton5 with 4 cores:
+
+| | Ours | DuckDB |
+|---|---|---|
+| 5,000 rows on both sides, 12.5M pairs, first 2 | 149 ms, 410 MB | 621 ms, 76 MB |
+| 16,000 rows, 128M pairs | 1.1 s, 1,035 MB | 3.6 s, 80 MB |
+| 100,000 rows, a key and a range, first 2 | 134 ms, 229 MB | 305 ms, 150 MB |
+| The same, only the latest one before | 128 ms, 229 MB | 175 ms, 114 MB |
+| Within a key, by another column, first 3 | 9 ms, 34 MB | 50 ms, 86 MB |
+
+- **Memory stops growing** at about 1 GB, also with 1.25 billion pairs.
+- **Conditions of the outer query run first,** so that the subquery only sees rows that are needed.
 
 `LATERAL` on the right of a `RIGHT JOIN` or `FULL JOIN` doesn't work in DuckDB either.
+
+**What's left,** from the last report of the agent that built them:
+
+- **Not supported:** three rare kinds, for which nobody has checked DuckDB yet. All of them are in a subquery that depends on another one: a condition of a `FULL JOIN` with a subquery about both sides, a `FULL JOIN` whose left side already used values from outside, and `LATERAL` within brackets that uses a query further out. `(k, x) = (SELECT k, y ...)` isn't supported either, as in DuckDB.
+- **Some things read their tables twice:** subqueries in `ON` that run for outer values, and `LATERAL` within brackets.
+- **Three levels with `LATERAL` in the middle** can be slow: one random query takes 0.4 to 0.8 s over tables with 200 rows.
+- **58 mistakes were put into the code on purpose.** 49 were noticed, and seven more are since then. The other two can't give wrong results. The last few changes, about `LATERAL`, haven't been tested in this way.
 
 ## A single inequality, as built
 

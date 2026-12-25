@@ -1,6 +1,6 @@
 //! Other orders to read the tables of a join in than the usual one. The benchmark for orders uses them as well.
 
-use runtime::{Finished, JoinRule, Joins, Progress, Stage};
+use runtime::{Finished, JoinRule, Joins, Link, Progress, Stage};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
@@ -45,7 +45,7 @@ fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices) -> 
             let tries = (0..30).map(|_| random_stage(joins, &progress, random));
             let possible = tries.filter_map(|stage| {
                 let mut after = progress.clone();
-                after.add(&stage).then_some((stage, after))
+                (after.add(&stage) && (after.is_done() || can_go_on(joins, &after))).then_some((stage, after))
             });
             let Some((stage, after)) = possible.into_iter().next() else { break };
             stages.push(stage);
@@ -55,7 +55,27 @@ fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices) -> 
             return stages;
         }
     }
-    unreachable!("there's always a way: {joins:?} after {finished:?}")
+    let sides: Vec<Option<usize>> = joins.tables.iter().map(|table| table.side).collect();
+    let keys: Vec<Vec<usize>> = joins.keys.iter().map(|key| key.of.keys().copied().collect()).collect();
+    let links: Vec<_> = joins.links.iter().map(|link| (link.kind, link.outer, &link.left, link.right, &link.keys)).collect();
+    let finished: Vec<&Stage> = finished.iter().map(|finished| &finished.stage).collect();
+    unreachable!("there's always a way: sides {sides:?}, tables of keys {keys:?}, links {links:?} after {finished:?}")
+}
+
+/// Whether something could still look up each of the tables that are stored. That doesn't have to be possible at the same time.
+fn can_go_on(joins: &Joins, progress: &Progress) -> bool {
+    let left = progress.unfinished();
+    let is_possible = |table: usize, other: usize| {
+        let keys = &progress.stored(table).unwrap().keys;
+        let has_link = |link: &Link| {
+            let pairs = [(link.right, &link.left, table, other), (link.right, &link.left, other, table)];
+            link.keys == *keys && pairs.iter().any(|(right, left, a, b)| right == a && left.contains(b))
+        };
+        let is_same = joins.tables[table].side == joins.tables[other].side && keys.is_subset(&joins.keys_of(other));
+        table != other && (is_same || (0..joins.links.len()).any(|link| !progress.done.contains(&link) && has_link(&joins.links[link])))
+    };
+    let mut waiting = progress.waiting.iter().filter(|table| !progress.can_be_read_again(**table));
+    waiting.all(|table| left.iter().any(|other| is_possible(*table, *other)))
 }
 
 /// Any stage, which may not be possible.

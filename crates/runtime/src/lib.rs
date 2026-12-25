@@ -1,5 +1,9 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
+// Tests in here share some code with those outside.
+#[cfg(test)]
+extern crate self as runtime;
+
 mod batch;
 mod bound;
 mod first;

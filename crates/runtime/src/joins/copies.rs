@@ -72,22 +72,26 @@ impl<'a> Copies<'a> {
         // Those with the fewest matches first, so that there are fewer rows for as long as possible. But conditions of outer joins can
         // need rows of other tables.
         let waits = |table: usize, tables: &[usize]| links.iter().filter(|link| link.table == table).flat_map(|link| &link.condition).any(|condition| {
-            let others = condition.sources.iter().filter_map(|source| if let compiler::ColumnSource::Stored { table, .. } = source { Some(*table) } else { None });
+            let sources = condition.range.iter().flat_map(|range| &range.sources).chain(condition.filter.iter().flat_map(|filter| &filter.sources));
+            let others = sources.filter_map(|source| if let compiler::ColumnSource::Stored { table, .. } = source { Some(*table) } else { None });
             others.into_iter().any(|other| other != table && !tables.contains(&other))
         });
+        let mut ready = vec![];
         while let Some(best) = (0..next.len()).min_by(|a, b| {
             let order = |i: usize| (Some(next[i].0) != *rest_of, waits(next[i].0, &tables));
             let matches = |i: usize| find(stored, next[i].0).matches_per_key();
             order(*a).cmp(&order(*b)).then(matches(*a).total_cmp(&matches(*b)))
         }) {
             let (number, first) = next.remove(best);
+            ready.push(!waits(number, &tables));
             next.extend(find(stored, number).matches.iter().map(|(other, column)| (*other, First::Branch(tables.len(), column))));
             tables.push(number);
             firsts.push(first);
         }
         let branch = |(i, (table, first)): (usize, (&usize, First<'a>))| {
-            let link = links.iter().find(|link| link.table == *table);
-            let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, scan, &tables[..=i], stored, memory)).transpose()?;
+            // For inner joins, two tables can wait for each other. Then the condition is only checked at the end.
+            let link = links.iter().find(|link| link.table == *table && ready[i]);
+            let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, find(stored, *table), scan, &tables[..=i], stored, memory)).transpose()?;
             let (keeps_all, is_single) = link.map_or((false, false), |CopiedLink { keeps_all, is_single, .. }| (*keeps_all, *is_single));
             Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single })
         };
@@ -197,7 +201,21 @@ impl<'a, S: Sink> Worker<'a, S> {
             self.branches[number].passed.clear();
             self.branches[number].passed.resize(self.steps[number].count, 0);
         }
-        match table.starts() {
+        // If the rows with each key are sorted, only a part of them can match.
+        let mut starts = table.starts();
+        let ranges;
+        let BranchBuffers { keys, checker, .. } = &mut self.branches[number];
+        if let Some(checker) = checker {
+            let (keys, batch) = (std::mem::take(keys), &mut self.batch);
+            let (new_keys, new_starts) = checker.candidates(&mut |position| batch.column(source, position), &self.steps[number], &keys)?;
+            if new_starts.map(|starts| starts.as_ptr()) != starts.map(|starts| starts.as_ptr()) {
+                (ranges, self.branches[number].keys) = (new_starts.expect("it's sorted").to_vec(), new_keys.to_vec());
+                starts = Some(&ranges);
+            } else {
+                self.branches[number].keys = keys;
+            }
+        }
+        match starts {
             None => {
                 // Keys have the numbers of their rows.
                 let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };

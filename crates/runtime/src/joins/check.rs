@@ -1,43 +1,70 @@
 //! Conditions about a row and its match in another table, apart from their keys. See [`PairFilter`].
 
-use super::{Stored, joined::{Combinations, JoinedBatch, Matches, Sources}};
+use super::{
+    Stored,
+    joined::{Combinations, JoinedBatch, Matches, Sources},
+    lookup::KeyKernel,
+    table::StoredTable,
+};
 use crate::{
     Result,
     batch::{Batch, Filtering, Filters, Picked, TextKernels},
     limit::QueryMemory,
     sink::{BATCH, NO_STATE},
 };
-use compiler::{ColumnBatch, PairFilter, PipelineColumn, Scan};
+use compiler::{ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, Scan};
 
 /// What all threads share.
 pub struct Check<'a> {
-    filters: Filters<'a>,
-    columns: &'a [PipelineColumn],
-    sources: Sources<'a>,
+    table: &'a StoredTable<'a>,
+    range: Option<Range<'a>>,
+    filter: Option<Filter<'a>>,
     /// The number of tables that have rows.
     tables: usize,
 }
 
+/// Which of the rows with the same key can match, if these are sorted.
+struct Range<'a> {
+    ends: KeyKernel<'a>,
+    sources: Sources<'a>,
+    /// Whether the ends are included.
+    from: Option<bool>,
+    to: Option<bool>,
+}
+
+struct Filter<'a> {
+    filters: Filters<'a>,
+    columns: &'a [PipelineColumn],
+    sources: Sources<'a>,
+}
+
 impl<'a> Check<'a> {
-    /// `scan` is the one that the rows are from, and `tables` are those that their matches are from.
-    pub fn new(pairs: &'a PairFilter, scan: &Scan, tables: &[usize], stored: &Stored, memory: &'a QueryMemory) -> Result<Self> {
-        let columns = &pairs.scan.columns[..];
-        let sources = Sources::new(&pairs.sources, &TextKernels::new(columns), scan.columns.len(), tables, stored, memory)?;
-        let filters = Filters::with_lookups(&pairs.scan, vec![], &[], [], Filtering::First);
-        Ok(Check { filters, columns, sources, tables: tables.len() })
+    /// `scan` is the one that the rows are from, and `tables` are those that their matches are from. The last one of them is `table`.
+    pub fn new(pairs: &'a PairFilter, table: &'a StoredTable<'a>, scan: &Scan, tables: &[usize], stored: &Stored, memory: &'a QueryMemory) -> Result<Self> {
+        let sources = |sources, columns| Sources::new(sources, &TextKernels::new(columns), scan.columns.len(), tables, stored, memory);
+        let range = pairs.range.as_ref().map(|range| {
+            let sources = sources(&range.sources, &range.ends.pipeline.columns)?;
+            Ok::<_, crate::Error>(Range { ends: KeyKernel::new(&range.ends), sources, from: range.from, to: range.to })
+        });
+        let filter = pairs.filter.as_ref().map(|filter| {
+            let columns = &filter.scan.columns[..];
+            let filters = Filters::with_lookups(&filter.scan, vec![], &[], [], Filtering::First);
+            Ok::<_, crate::Error>(Filter { filters, columns, sources: sources(&filter.sources, columns)? })
+        });
+        Ok(Check { table, range: range.transpose()?, filter: filter.transpose()?, tables: tables.len() })
     }
 
     /// What is needed of the scan, by its position.
     pub fn reads(&self) -> impl Iterator<Item = usize> {
-        self.sources.reads()
+        let of_range = self.range.iter().flat_map(|range| range.sources.reads());
+        of_range.chain(self.filter.iter().flat_map(|filter| filter.sources.reads()))
     }
 }
 
 /// What a thread needs for that.
 pub struct Checker<'a> {
     check: &'a Check<'a>,
-    batch: Batch<'a>,
-    picked: Vec<Picked>,
+    filter: Option<(&'a Filter<'a>, Batch<'a>, Vec<Picked>)>,
     positions: Vec<u32>,
     /// All of them.
     every: Vec<u32>,
@@ -46,66 +73,123 @@ pub struct Checker<'a> {
     matches: Matches,
     /// Whether each of these has a match.
     has_match: Vec<bool>,
+    ends: Ends,
+}
+
+/// Where the rows of a range are.
+#[derive(Default)]
+struct Ends {
+    picked: Vec<Picked>,
+    numbers: Vec<i64>,
+    rows: Vec<u32>,
+    /// The start and the end for each row, and the positions of the former.
+    starts: Vec<u32>,
+    keys: Vec<u32>,
 }
 
 impl<'a> Checker<'a> {
     pub fn new(check: &'a Check<'a>) -> Self {
-        let picked = (0..check.sources.len()).map(|_| Picked::default()).collect();
+        let picked = |sources: &Sources| (0..sources.len()).map(|_| Picked::default()).collect::<Vec<_>>();
+        let filter = check.filter.as_ref().map(|filter| (filter, Batch::new(&filter.filters, filter.columns), picked(&filter.sources)));
+        let ends = Ends { picked: check.range.as_ref().map_or(vec![], |range| picked(&range.sources)), rows: vec![0; BATCH + ROWS_PER_STEP], ..Ends::default() };
         let pairs = Combinations { rows: vec![vec![]; check.tables], ..Combinations::default() };
-        Checker { check, batch: Batch::new(&check.filters, check.columns), picked, positions: vec![], every: vec![], pairs, matches: Matches::default(), has_match: vec![] }
+        Checker { check, filter, positions: vec![], every: (0..BATCH as u32).collect(), pairs, matches: Matches::default(), has_match: vec![], ends }
     }
 
-    /// Returns which of these rows pass, by their positions.
+    /// Returns which of these rows pass, by their positions. If they are sorted, they already have to be in the right range.
     pub fn run(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations) -> Result<&[u32]> {
-        let Checker { check, batch, picked, positions, every, .. } = self;
-        let mut joined = JoinedBatch { sources: &check.sources, scan, rows, picked, positions };
+        let Checker { filter, positions, every, .. } = self;
+        let Some((filter, batch, picked)) = filter else { return Ok(&every[..rows.count]) };
+        let mut joined = JoinedBatch { sources: &filter.sources, scan, rows, picked, positions };
         let left = unsafe { batch.start(&mut joined, rows.count, &NO_STATE)? };
         batch.end(left);
-        if left == rows.count {
-            if every.len() < BATCH {
-                *every = (0..BATCH as u32).collect();
-            }
-            return Ok(&every[..left]);
-        }
-        Ok(batch.left_rows().map_or(&[], |rows| &rows[..left]))
+        if left == rows.count { Ok(&every[..left]) } else { Ok(batch.left_rows().map_or(&[], |rows| &rows[..left])) }
     }
 
-    /// Finds out which rows have a match that passes. Each one has a position in the scan, and the number of the key that it matches in a
-    /// stored table. `starts` says where the rows of each key are, unless they all have one row with the same number.
-    pub fn any(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &[u32], keys: &[u32], starts: Option<&[u32]>) -> Result<&[bool]> {
+    /// Finds the rows of the stored table that can match some others, given the numbers of their keys. If these are sorted, this returns
+    /// other keys and other starts, which only have the rows in the right range.
+    pub fn candidates<'k>(&'k mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, keys: &'k [u32]) -> Result<(&'k [u32], Option<&'k [u32]>)> {
+        let Check { table, range: Some(Range { ends, sources, from, to }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
+        let (starts, order) = table.starts().zip(table.order()).expect("it's sorted");
+        let Ends { picked, numbers, rows: with_ends, starts: found, keys: positions } = &mut self.ends;
+        let mut joined = JoinedBatch { sources, scan, rows, picked, positions: &mut self.positions };
+        let mut columns = vec![ColumnBatch { values: std::ptr::null(), valid: std::ptr::null() }; sources.len()];
+        for column in ends.reads() {
+            columns[*column] = crate::batch::Columns::all(&mut joined, *column)?;
+        }
+        unsafe { ends.run(&mut columns, rows.count, with_ends, numbers)? };
+        found.clear();
+        found.resize(2 * rows.count, 0);
+        for (i, ends_of_row) in numbers.chunks_exact(ends.rows.width).enumerate() {
+            let row = if ends.rows.can_be_null { with_ends[i] as usize } else { i };
+            let key = keys[row] as usize;
+            // There's nothing to look at if no key was found.
+            if key + 2 >= starts.len() - 1 {
+                continue;
+            }
+            let (first, last) = (starts[key] as usize, starts[key + 1] as usize);
+            let values = &order[first..last];
+            let start = from.map_or(0, |included| values.partition_point(|value| *value < ends_of_row[0] || !included && *value == ends_of_row[0]));
+            let end = to.map_or(values.len(), |included| {
+                let to = ends_of_row[ends_of_row.len() - 1];
+                values.partition_point(|value| *value < to || included && *value == to)
+            });
+            (found[2 * row], found[2 * row + 1]) = ((first + start) as u32, (first + end.max(start)) as u32);
+        }
+        positions.clear();
+        positions.extend((0..rows.count as u32).map(|row| 2 * row));
+        Ok((positions, Some(found)))
+    }
+
+    /// Finds out which rows have a match that passes. Each one has a position in the scan, and the number of the key that it matches.
+    pub fn any(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &[u32], keys: &[u32]) -> Result<&[bool]> {
         let (mut pairs, mut matches, mut has_match) = (std::mem::take(&mut self.pairs), std::mem::take(&mut self.matches), std::mem::take(&mut self.has_match));
         has_match.clear();
         has_match.resize(rows.len(), false);
-        // Often, the first row with the key already is a match.
-        let mut check = |checker: &mut Self, count: usize, copies: Option<&[u32]>, of_table: &mut dyn FnMut(&mut Vec<u32>), has_match: &mut [bool]| {
-            let copy = |i: usize| copies.map_or(i, |copies| copies[i] as usize);
-            pairs.count = count;
+        pairs.count = rows.len();
+        let scanned = pairs.scanned.get_or_insert_default();
+        scanned.clear();
+        scanned.extend_from_slice(rows);
+        let (keys, starts) = self.candidates(scan, &pairs, keys)?;
+        let (keys, starts) = (keys.to_vec(), starts.map(|starts| starts.to_vec()));
+        if self.filter.is_none() {
+            // Then every row in the range matches.
+            let starts = starts.expect("it's a range");
+            has_match.iter_mut().zip(&keys).for_each(|(has_match, key)| *has_match = starts[*key as usize] < starts[*key as usize + 1]);
+            (self.pairs, self.matches, self.has_match) = (pairs, matches, has_match);
+            return Ok(&self.has_match);
+        }
+        let mut check = |checker: &mut Self, copies: &[u32], stored: &[u32], has_match: &mut [bool]| {
+            pairs.count = copies.len();
             let scanned = pairs.scanned.get_or_insert_default();
             scanned.clear();
-            scanned.extend((0..count).map(|i| rows[copy(i)]));
-            of_table(&mut pairs.rows[0]);
+            scanned.extend(copies.iter().map(|copy| rows[*copy as usize]));
+            pairs.rows[0].clear();
+            pairs.rows[0].extend_from_slice(stored);
             for passed in checker.run(scan, &pairs)? {
-                has_match[copy(*passed as usize)] = true;
+                has_match[copies[*passed as usize] as usize] = true;
             }
             Ok::<_, crate::Error>(())
         };
-        let row = |key: u32| starts.map_or(key, |starts| starts[key as usize]);
-        let mut first = |list: &mut Vec<u32>| {
-            list.clear();
-            list.extend(keys.iter().map(|key| row(*key)));
-        };
-        check(self, rows.len(), None, &mut first, &mut has_match)?;
-        if let Some(starts) = starts {
-            matches.start(keys, starts);
-            matches.skip(keys, starts, |i| has_match[i]);
-            while matches.next(keys, starts) {
-                let Matches { copies, rows, .. } = &mut matches;
-                check(self, copies.len(), Some(copies), &mut |list| std::mem::swap(list, rows), &mut has_match)?;
-                matches.skip(keys, starts, |i| has_match[i]);
+        match &starts {
+            None => {
+                let every: Vec<u32> = (0..rows.len() as u32).collect();
+                check(self, &every, &keys, &mut has_match)?;
+            }
+            Some(starts) => {
+                // Often, the first row with the key already is a match.
+                let some: Vec<u32> = (0..rows.len() as u32).filter(|i| starts[keys[*i as usize] as usize] < starts[keys[*i as usize] as usize + 1]).collect();
+                let first: Vec<u32> = some.iter().map(|i| starts[keys[*i as usize] as usize]).collect();
+                check(self, &some, &first, &mut has_match)?;
+                matches.start(&keys, starts);
+                matches.skip(&keys, starts, |i| has_match[i]);
+                while matches.next(&keys, starts) {
+                    check(self, &matches.copies, &matches.rows, &mut has_match)?;
+                    matches.skip(&keys, starts, |i| has_match[i]);
+                }
             }
         }
         (self.pairs, self.matches, self.has_match) = (pairs, matches, has_match);
         Ok(&self.has_match)
     }
 }
-

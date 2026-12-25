@@ -115,6 +115,36 @@ pub struct Lookup {
     pub condition: Option<PairFilter>,
 }
 
+/// Conditions about a row of the table that is scanned, and one of a table that was stored. At least one of the two is there.
+#[derive(Debug)]
+pub struct PairFilter {
+    /// If the rows with the same key are sorted, this says which of them can match.
+    pub range: Option<RangeFilter>,
+    /// All conditions that this doesn't cover.
+    pub filter: Option<RowFilter>,
+}
+
+/// Conditions about rows that are joined.
+#[derive(Debug)]
+pub struct RowFilter {
+    /// Its columns and filters, as if a single table had the columns of all.
+    pub scan: Scan,
+    /// Where each of its columns comes from.
+    pub sources: Vec<ColumnSource>,
+}
+
+/// Between which two numbers the one that a stored table is sorted by has to be. Each end can be missing, but not both.
+#[derive(Debug)]
+pub struct RangeFilter {
+    /// Makes the ends, first the smaller one. Where one of them is null, nothing matches.
+    pub ends: KeyRows,
+    /// Where each column of that comes from.
+    pub sources: Vec<ColumnSource>,
+    /// Whether the ends themselves are part of the range.
+    pub from: Option<bool>,
+    pub to: Option<bool>,
+}
+
 /// Which rows are left after a lookup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Keeps {
@@ -126,15 +156,6 @@ pub enum Keeps {
     All,
     /// All of them. The value is 1 if there's a match, and 0 if there's none.
     Marked,
-}
-
-/// Conditions about a row of the table that is scanned, and one of a table that was stored.
-#[derive(Debug)]
-pub struct PairFilter {
-    /// Its columns and filters, as if a single table had the columns of both.
-    pub scan: Scan,
-    /// Where each of its columns comes from.
-    pub sources: Vec<ColumnSource>,
 }
 
 /// Where a column of rows that are joined comes from.

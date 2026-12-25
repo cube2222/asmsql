@@ -21,8 +21,11 @@ pub struct SampledTable {
 #[derive(Debug)]
 pub struct StoredStage {
     pub scan: Scan,
-    /// What other tables find its rows by. It gets the rows that are left after all filters, and a part of it is never null then.
+    /// What other tables find its rows by. It gets the rows that are left after all filters. A part of it can only be null if rows without
+    /// a match are needed as well.
     pub key: KeyRows,
+    /// If it helps to sort the rows with the same key, the number to sort them by. Then it's also the last one of each key above.
+    pub order: Option<Expr>,
     /// The columns that are needed later: their numbers in the table, and their positions in the scan.
     pub columns: Vec<(usize, usize)>,
     /// Where the scan has the matches in other tables, by the number of these, and whether there was a match, by the number of the link.
@@ -70,7 +73,8 @@ impl Joins {
     /// The pipelines for a stage whose rows are stored.
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
         let schema = self.stage_schema(stage, finished);
-        let keys: Vec<&Expr> = stage.keys.iter().map(|key| &self.keys[*key].of[&stage.table]).collect();
+        let order = self.useful_order(stage, finished);
+        let keys: Vec<&Expr> = stage.keys.iter().map(|key| &self.keys[*key].of[&stage.table]).chain(&order).collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.
         let conditions = keys.iter().filter(|_| !self.keeps_all(stage, finished)).map(|key| (*key).clone().is_present()).collect();
         let mut table = self.scan_with_lookups(&schema, stage, finished, conditions);
@@ -82,8 +86,8 @@ impl Joins {
         let joined = self.joined_schema(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let is_read_again = self.pending(stage, finished).any(|link| self.links[link].left.contains(&stage.table));
-        let only_keys = !self.is_copied(stage.table) && !is_read_again && columns.is_empty();
-        StoredStage { scan: table.scan(), key, columns, matches, marks, only_keys }
+        let only_keys = !self.is_copied(stage.table) && !is_read_again && columns.is_empty() && order.is_none();
+        StoredStage { scan: table.scan(), key, order, columns, matches, marks, only_keys }
     }
 
     /// The pipelines for a stage that marks rows of a stored table.
@@ -93,7 +97,7 @@ impl Joins {
         let schema = self.stage_schema(stage, finished);
         let mut table = self.scan_with_lookups(&schema, stage, finished, vec![]);
         self.add_lookup(&mut table, stage.table, find(stored, finished), Keeps::Matched, None);
-        let condition = self.pair_filter(&self.links[link].rest, stage.table, &mut table, finished);
+        let condition = self.pair_filter(&self.links[link].rest, stored, stage.table, &mut table, finished);
         MarkingStage { scan: table.scan(), link, condition }
     }
 
@@ -113,7 +117,7 @@ impl Joins {
         };
         let (matches, marks) = self.matches(&mut table, stage, finished);
         let sources = self.sources(&pipelines.scan.columns, stage.table, &mut table, finished, &marks);
-        let links = self.copied_links(stage.table, &mut table, finished);
+        let links = self.copied_links(stage, &mut table, finished);
         let joined = self.joined_schema(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let rest_of = self.rest_of(stage);
@@ -143,7 +147,7 @@ impl Joins {
                     },
                     |(_, source)| *source,
                 ),
-                ColumnOf::Known(_) => unreachable!("it's a constant"),
+                ColumnOf::Nothing => unreachable!("nobody uses it"),
             }
         };
         (0..columns.len()).map(&mut source).collect()

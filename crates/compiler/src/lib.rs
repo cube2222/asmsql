@@ -38,7 +38,7 @@ pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, 
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Field, FieldType, FirstKey, FirstText, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps, KeyRows,
     KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, Scan, Select, Step, Totals, Value, Ways,
+    Pipelines, RangeFilter, RowFilter, Scan, Select, Step, Totals, Value, Ways,
 };
 pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,

@@ -143,7 +143,7 @@ impl<'a> Lookup<'a> {
         if let Some(checker) = checker
             && !rows.is_empty()
         {
-            let passed = checker.any(&mut |position| Ok(columns[position]), rows, of_keys, self.table.starts())?;
+            let passed = checker.any(&mut |position| Ok(columns[position]), rows, of_keys)?;
             let mut next = 0;
             for (i, passed) in passed.iter().enumerate() {
                 (rows[next], of_keys[next]) = (rows[i], of_keys[i]);

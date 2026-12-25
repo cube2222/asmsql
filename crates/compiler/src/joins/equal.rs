@@ -112,6 +112,8 @@ fn equality([left, right]: [Expr; 2]) -> Expr {
 fn value_of(expr: &Expr) -> &Expr {
     match &expr.kind {
         ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Convert(value) => value_of(value),
+        // Such as for another number of digits after the point.
+        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(right.kind, ExprKind::Constant(_)) => value_of(left),
         _ => expr,
     }
 }

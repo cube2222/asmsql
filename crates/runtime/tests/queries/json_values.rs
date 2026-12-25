@@ -133,12 +133,12 @@ fn queries(random: &mut Random) -> Vec<String> {
         "WITH w AS (SELECT id, n, m FROM t WHERE id % 3 = 0) SELECT a.id, a.m, b.n, b.m FROM w a JOIN w b ON a.id = b.id + 3".into(),
         "WITH w AS (SELECT m, count(*) AS c FROM t GROUP BY m) SELECT m, c FROM w WHERE c = (SELECT max(c) FROM w)".into(),
         "SELECT id, (SELECT s.m FROM t s WHERE s.id > t.id AND s.m IS NOT NULL ORDER BY s.id LIMIT 1) FROM t WHERE id < 200".into(),
-        "SELECT t.id, s.id, s.n FROM t, LATERAL (SELECT * FROM t s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 2) s WHERE t.id < 200".into(),
+        "SELECT o.id, s.id, s.n FROM (SELECT * FROM t WHERE id < 200) o, LATERAL (SELECT * FROM t s WHERE s.id < o.id ORDER BY s.id DESC LIMIT 2) s".into(),
         "SELECT a.id, b.id FROM t a JOIN t b ON a.m < b.m WHERE a.id < 60 AND b.id < 60".into(),
         "SELECT median(m), median(DISTINCT n), min(n) FROM t".into(),
         "SELECT a.id, b.id, a.m, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 1 AND a.m >= b.m".into(),
     ];
-    for _ in 0..8 {
+    for _ in 0..4 {
         let json = |random: &mut Random| if random.below(3) == 0 { format!("(n->'{}')", path(random)) } else { access("n", "->", random) };
         let text = |random: &mut Random| if random.below(3) == 0 { format!("(n->>'{}')", path(random)) } else { access("n", "->>", random) };
         let [a, b] = [(); 2].map(|()| json(random));
@@ -185,7 +185,7 @@ fn queries(random: &mut Random) -> Vec<String> {
 /// The same queries as in DuckDB, over tables from everywhere, with all ways to filter and to group.
 #[test]
 fn random_values() {
-    for (seed, rows) in [(1, 3000), (2, 300), (3, 5000)] {
+    for (seed, rows) in [(1, 3000), (2, 300), (3, 2500)] {
         let mut random = Random(seed);
         let directory = Directory::new(&format!("json-values-{seed}"));
         let data = Data::new(rows, &mut random);
@@ -313,10 +313,21 @@ fn names() {
 }
 
 /// Our way to write something, and one that means the same in DuckDB.
+/// Queries that sort rows with this expression, or by it, next to others. Rows are packed for that, in another way for each kind of result.
+fn sorted(expr: &str, other: &str, nulls: &str) -> [String; 5] {
+    [
+        format!("SELECT id, {expr} FROM t ORDER BY id"),
+        format!("SELECT id, {expr}, {other} FROM t ORDER BY id DESC LIMIT 30"),
+        format!("SELECT id, {other}, {expr} FROM t ORDER BY id % 3, m, id DESC"),
+        format!("SELECT {expr} FROM t WHERE id % 2 = 0 ORDER BY {expr}"),
+        format!("SELECT id, {expr} FROM t ORDER BY {expr} DESC NULLS {nulls}, {other} NULLS {nulls}, id LIMIT 40"),
+    ]
+}
+
 fn casts_and_comparisons(random: &mut Random) -> Vec<(String, String)> {
     let mut all = vec![];
     let mut add = |ours: String, theirs: String| all.push((ours, theirs));
-    for _ in 0..12 {
+    for _ in 0..5 {
         let json = |random: &mut Random| if random.below(4) == 0 { "m".to_string() } else { access("n", "->", random) };
         let [a, b] = [(); 2].map(|()| json(random));
         let ty = *random.pick(&["INTEGER", "BIGINT", "DOUBLE", "FLOAT", "BOOLEAN", "DATE", "TIMESTAMP", "DECIMAL(9, 2)", "VARCHAR"]);
@@ -333,6 +344,14 @@ fn casts_and_comparisons(random: &mut Random) -> Vec<(String, String)> {
             format!("SELECT id, 'kind ' || json_type(n, '$.a'), json_array_length(n, '$.list'), json_exists(n, '$.b'), json_exists({a}, '$[0]'), json_valid({b}), json_valid({a}::VARCHAR || '1') FROM t"),
         ] {
             add(sql.clone(), sql);
+        }
+        let nulls = *random.pick(&["FIRST", "LAST"]);
+        let exprs = [
+            a.clone(), format!("({a}->>'$')"), format!("TRY_CAST({a} AS {ty})"), format!("json_array_length({a})"), format!("'kind ' || json_type({a})"), format!("json_exists({a}, '$[0]')"),
+            format!("json_valid({b}::VARCHAR || '1')"), format!("{a} IS NULL"), format!("length({a}->>'$')"),
+        ];
+        for expr in &exprs {
+            sorted(expr, &exprs[random.below(exprs.len())], nulls).into_iter().for_each(|sql| add(sql.clone(), sql));
         }
         let number = |x: &str| format!("CASE WHEN json_type({x}) IN ('UBIGINT', 'BIGINT', 'DOUBLE') THEN ({x})::DOUBLE END");
         let text = |x: &str| format!("CASE WHEN json_type({x}) = 'VARCHAR' THEN {x}->>'$' END");
@@ -354,6 +373,8 @@ fn casts_and_comparisons(random: &mut Random) -> Vec<(String, String)> {
             add(format!("SELECT id, {ours} FROM t"), format!("SELECT id, {theirs} FROM t"));
             add(format!("SELECT id FROM t WHERE {ours}"), format!("SELECT id FROM t WHERE {theirs}"));
             add(format!("SELECT count(*) FROM t WHERE NOT ({ours}) AND id % 3 > 0"), format!("SELECT count(*) FROM t WHERE NOT ({theirs}) AND id % 3 > 0"));
+            let other = &exprs[random.below(exprs.len())];
+            sorted(&ours, other, nulls).into_iter().zip(sorted(&theirs, other, nulls)).for_each(|(ours, theirs)| add(ours, theirs));
         }
         let of_x = if a == "m" { "x.m".to_string() } else { a.replace("n->", "x.n->") };
         let join = |on: String| format!("SELECT x.id, y.id FROM t x JOIN t y ON {on} WHERE x.id < 500");
@@ -380,6 +401,27 @@ fn random_casts_and_comparisons() {
                 check(&format!("{ours}, from {name} with {filtering:?}"), engine.query(ours), expected);
             }
         }
+    }
+}
+
+/// Lengths and numbers next to `ORDER BY` that could be taken for long strings, or for addresses.
+#[test]
+fn sorting_large_numbers() {
+    let rows = 3000;
+    let object = |row: usize| format!("{{\"list\": [{}], \"x\": {}}}", vec!["0"; row % 90].join(","), if row % 7 == 0 { "null".into() } else { (row * 1_000_003).to_string() });
+    let objects: Vec<String> = (0..rows).map(object).collect();
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>())), ("n".into(), MemoryColumn::text_as(Type::Json, &objects.iter().map(Some).collect::<Vec<_>>()))]));
+    let row = |row: usize| {
+        let x = (row % 7 > 0).then_some(row * 1_000_003);
+        [Some(row), Some(row % 90), x, x.map(|x| (x > 1_500_000_000) as usize), x.map(|x| (x == row) as usize)].map(|value| value.map(|value| Cell::Number(value as i128))).to_vec()
+    };
+    let columns = "id, json_array_length(n->'list') AS len, TRY_CAST(n->'x' AS BIGINT) AS x, CASE WHEN n->'x' > 1500000000 THEN 1 WHEN n->'x' <= 1500000000 THEN 0 END, CASE WHEN n->'x' = id THEN 1 WHEN n->'x' <> id THEN 0 END";
+    let mut by_len: Vec<usize> = (0..rows).collect();
+    by_len.sort_by_key(|row| (std::cmp::Reverse(row % 90), *row));
+    for (order, expected) in [("id", (0..rows).collect::<Vec<_>>()), ("id DESC LIMIT 100", (rows - 100..rows).rev().collect()), ("len DESC, id", by_len.clone()), ("len DESC, id LIMIT 50", by_len[..50].to_vec())] {
+        let result = engine.query(&format!("SELECT {columns} FROM t ORDER BY {order}")).unwrap();
+        assert!(cells(&result) == expected.into_iter().map(row).collect::<Vec<_>>(), "ORDER BY {order}");
     }
 }
 

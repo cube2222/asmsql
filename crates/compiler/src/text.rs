@@ -249,6 +249,11 @@ impl TextFunction {
         }
     }
 
+    /// Whether there's a second number that matters, although the result isn't text: the address of an error, or whether there's a value.
+    pub fn has_second_number(&self) -> bool {
+        matches!(self, TextFunction::Parse(_) | TextFunction::Json(_))
+    }
+
     /// Whether the second number of a result can be the address of an [error](error_at).
     pub fn has_errors(&self) -> bool {
         matches!(self, TextFunction::Parse(_) | TextFunction::Json(JsonFunction { form: json::Form::Cast(_), .. }))

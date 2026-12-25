@@ -300,8 +300,8 @@ impl Codes {
         size
     }
 
-    /// Builds the table for pairs, if there would be enough of them.
-    pub fn add_pairs(&mut self) {
+    /// Builds the table for pairs, if at least this part of the entries would have two symbols.
+    pub fn add_pairs(&mut self, least: f32) {
         // What the entries of a symbol are without the symbol itself only depends on the length of its code.
         let mut seconds = [0_u32; 1 << PAIR_BITS];
         let mut count = 0;
@@ -321,7 +321,7 @@ impl Codes {
             count += twice * self.lengths[length];
         }
         // All numbers are about as likely, so this is also how often there will be two.
-        self.has_pairs = count >= LEAST_PAIRS;
+        self.has_pairs = count as f32 >= least * self.pairs.len() as f32;
         if !self.has_pairs {
             return;
         }
@@ -331,7 +331,7 @@ impl Codes {
             let group = table.split_off_mut(..self.lengths[length] * seconds.len()).expect("there are enough entries");
             let symbols = symbols.split_off(..self.lengths[length]).expect("there are enough symbols");
             for_each_group!(group, seconds.len(), symbols, |entries, symbol| {
-                entries.iter_mut().zip(seconds).for_each(|(entry, second)| *entry = second | (*symbol as u32) << 8)
+                entries.iter_mut().zip(seconds).for_each(|(entry, second)| *entry = second | (*symbol as u32) << 16)
             });
         }
     }
@@ -342,9 +342,6 @@ impl Codes {
         size..2 * size
     }
 }
-
-/// How many of the entries need to have two symbols.
-const LEAST_PAIRS: usize = (1 << PAIR_BITS) / 6;
 
 /// Decodes the weights of all symbols but the last one. Two states take turns. Returns how many there are.
 ///

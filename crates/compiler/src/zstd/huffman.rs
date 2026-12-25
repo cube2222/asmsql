@@ -4,7 +4,7 @@
 //! only be found after the one before, which takes 6 cycles. That's enough time for one from eight streams.
 
 use super::bits;
-use backend::{Builder, Function, Mask, P, Var, X};
+use backend::{Builder, Function, Mask, P, Val, Var, X};
 use std::mem::offset_of;
 
 /// How many symbols are decoded in each round, and from each stream. Codes have up to 11 bits, and 57 are always there.
@@ -63,7 +63,7 @@ pub fn huffman(blocks: usize) -> Function {
     }
 
     let start = f.place_here();
-    // All symbols of a stream come after each other, because the CPU is much slower at storing to eight places in turns.
+    // All symbols of a stream come after each other, because CPUs are much slower at storing to eight places in turns.
     for (i, stream) in streams.iter().enumerate() {
         for symbol in 0..SYMBOLS {
             let number = f.lsr_x_by(stream.bits, stream.shift);
@@ -109,15 +109,17 @@ pub struct PairHuffman {
 /// How many bits select an entry in the table with pairs. That's as many as the longest code can have.
 pub const PAIR_BITS: usize = 11;
 
-/// The most output that a stream has in one round.
-pub const MOST_IN_ROUND: usize = SYMBOLS * 2;
+/// How often each stream is looked up in one round. The symbols of this many entries fit into a register.
+const LOOKUPS: usize = 4;
 
-/// What's in a table with pairs: one or two symbols, and how many bits their codes have.
+/// The most output that a stream has in one round. As many bytes are always written.
+pub const MOST_IN_ROUND: usize = LOOKUPS * 2;
+
+/// What's in a table with pairs: how many bits belong to codes in the lowest byte, how many bits their symbols have in the one above, and
+/// then one or two symbols.
 pub const fn pair(symbols: [u8; 2], count: u32, bits: u32) -> u32 {
-    count << COUNT | (symbols[1] as u32) << 16 | (symbols[0] as u32) << 8 | bits
+    (symbols[1] as u32) << 24 | (symbols[0] as u32) << 16 | (count * 8) << 8 | bits
 }
-
-const COUNT: usize = 24;
 
 /// Decodes this many rounds for all streams. There must be room for [`MOST_IN_ROUND`] bytes in each of them.
 pub type PairHuffmanFn = unsafe extern "C" fn(*mut PairHuffman, rounds: usize) -> u64;
@@ -140,20 +142,33 @@ pub fn pair_huffman(blocks: usize) -> Function {
     }
 
     let start = f.place_here();
-    for (pairs, next_bits, at, output) in &streams {
-        for _ in 0..SYMBOLS {
-            let number = f.lsr_x(*next_bits, 64 - PAIR_BITS);
-            let pair = f.ldr_w_at(*pairs, number);
-            let rest = f.lsl_x_by(*next_bits, pair);
-            f.set(*next_bits, rest);
-            // If there's only one, the next one replaces the other byte.
-            let symbols = f.lsr_x(pair, 8);
-            f.strh(symbols, *output, 0);
-            let count = f.lsr_x(pair, COUNT);
-            let next = f.add_p(*output, count);
-            f.set(*output, next);
+    for streams in streams.chunks(4) {
+        let mut all: [Option<(Val<X>, Val<X>)>; 4] = [None; 4];
+        for _ in 0..LOOKUPS {
+            for ((pairs, next_bits, ..), all) in streams.iter().zip(&mut all) {
+                let number = f.lsr_x(*next_bits, 64 - PAIR_BITS);
+                let pair = f.ldr_w_at(*pairs, number);
+                let rest = f.lsl_x_by(*next_bits, pair);
+                f.set(*next_bits, rest);
+                let symbols = f.lsr_x(pair, 16);
+                *all = Some(match *all {
+                    None => (symbols, f.lsr_x(pair, 8)),
+                    // Shifts only look at the lowest 6 bits.
+                    Some((before, len)) => {
+                        let symbols = f.lsl_x_by(symbols, len);
+                        (f.orr_x(before, symbols), f.add_x_lsr(len, pair, 8))
+                    }
+                });
+            }
         }
-        load(&mut f, *next_bits, *at);
+        for ((_, next_bits, at, output), all) in streams.iter().zip(all) {
+            let (symbols, len) = all.expect("there is at least one lookup");
+            f.str_x(symbols, *output, 0);
+            let bytes = f.ubfx_x(len, bits(3, 4));
+            let next = f.add_p(*output, bytes);
+            f.set(*output, next);
+            load(&mut f, *next_bits, *at);
+        }
     }
     let left = f.sub_x_imm(rounds, 1);
     f.set(rounds, left);

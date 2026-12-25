@@ -195,9 +195,9 @@ impl Generator {
         let to = f.add_p(self.output, e.literals);
         let from = f.sub_p(to, e.distance);
         f.branch_x_imm(e.distance, Cond::Below, 16, slow);
-        copy(f, from, to);
         let either = f.orr_x(e.literals, e.len);
         f.branch_x_imm(either, Cond::AboveEq, most, slow);
+        copy(f, from, to);
 
         let literals = f.add_p(self.literals, e.literals);
         f.set(self.literals, literals);

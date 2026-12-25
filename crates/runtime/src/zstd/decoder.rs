@@ -46,6 +46,8 @@ pub struct Decoder {
     /// The tables of the last block, which the next one can use again.
     recent: [Option<Table>; KINDS],
     recent_codes: Option<usize>,
+    /// See [`Codes::add_pairs`].
+    least_pairs: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +180,7 @@ impl Decoder {
             last_codes: 0,
             recent: [None; KINDS],
             recent_codes: None,
+            least_pairs: 0.0,
         }
     }
 
@@ -190,6 +193,8 @@ impl Decoder {
     pub unsafe fn run(&mut self, tasks: &mut [Task], most: usize) -> bool {
         debug_assert!(most <= LANES);
         let mut batch = Batch::default();
+        // Pairs help with waiting for the previous code, but take more instructions. Two blocks at once don't wait as much.
+        self.least_pairs = if most == 1 { 0.1 } else { 0.3 };
         let mut left = most;
         for (task, Task { blocks, .. }) in tasks.iter_mut().enumerate() {
             while left > 0
@@ -259,7 +264,7 @@ impl Decoder {
             let codes = &mut self.codes[self.last_codes];
             data = &data[unsafe { codes.read(data) }..];
             if output.len() >= WORTH_PAIRS {
-                codes.add_pairs();
+                codes.add_pairs(self.least_pairs);
             }
             self.recent_codes = Some(self.last_codes);
         }

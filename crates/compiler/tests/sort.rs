@@ -2,7 +2,7 @@
 //! checks what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{Input, KNOWN_TEXTS, KeyText, KnownText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
+use compiler::{GroupBounds, Input, KNOWN_TEXTS, KeyText, KnownText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
 use std::{
     ops::Range,
     ptr::{null, null_mut},
@@ -52,6 +52,7 @@ const STATE: SortState = SortState {
     ignored: 0,
     least: u64::MAX,
     largest: 0,
+    groups: null_mut(),
     previous: 0,
     smaller: 0,
     larger: 0,
@@ -191,6 +192,28 @@ fn inspecting() {
         assert_eq!(unsafe { state.output.offset_from(kept.as_ptr()) } as usize, expected.len(), "seed {seed}");
         assert_eq!(kept[..expected.len()], expected, "seed {seed}");
         assert_eq!(state.smaller, 5 + first.iter().filter(|word| **word < least).count() as u64, "seed {seed}");
+
+        // The same for each group, which the first bits say.
+        if words <= 2 {
+            let bits = 1 + random.below(6);
+            let value = |row: &[u64]| row[0] << bits | row.get(1).map_or(0, |second| second >> (64 - bits));
+            let mut groups: Vec<GroupBounds> = (0..1 << bits).map(|_| {
+                let [a, b] = [0; 2].map(|_| if rows.is_empty() { random.next() } else { value(&rows[random.below(first.len()) * words..][..words]) });
+                GroupBounds { least: a.min(b), range: a.max(b) - a.min(b), smaller: random.next() >> 40, between: random.next() >> 40, keeps: random.below(2) as u64, rows: random.next() >> 40 }
+            }).collect();
+            let (mut expected, mut expected_rows) = (groups.clone(), vec![]);
+            for row in rows.chunks_exact(words) {
+                let (of, value) = (&mut expected[(row[0] >> (64 - bits)) as usize], value(row));
+                let is_between = (of.least..=of.least + of.range).contains(&value);
+                (of.rows, of.smaller, of.between) = (of.rows + 1, of.smaller + (value < of.least) as u64, of.between + is_between as u64);
+                expected_rows.extend(row.iter().filter(|_| is_between && of.keeps == 1));
+            }
+            let mut kept = vec![0; rows.len() + words];
+            let mut state = SortState { groups: groups.as_mut_ptr(), output: kept.as_mut_ptr(), ..STATE };
+            run(Sorter::KeepBetweenInGroups { words, bits }, &rows, words, &mut state, &[range(&kept), range(&groups)], random);
+            assert_eq!(unsafe { state.output.offset_from(kept.as_ptr()) } as usize, expected_rows.len(), "seed {seed}");
+            assert_eq!((&kept[..expected_rows.len()], &groups), (&expected_rows[..], &expected), "seed {seed}");
+        }
 
         let mut pairs = vec![0; 2 * first.len()];
         let mut state = SortState { output: pairs.as_mut_ptr(), ..STATE };

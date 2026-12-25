@@ -14,7 +14,7 @@
 //! 2. Now it's known how large all groups are, and which other parts have a middle. Only these are sorted as well.
 //!
 //! If all rows are one group, they don't even have to be moved to parts. Two numbers from a sample are almost certainly on both sides of the middle, and
-//! only the few rows between them are sorted.
+//! only the few rows between them are sorted. With few groups, each of them has two such numbers.
 
 use super::{NO_SORT_STATE, SortOptions, Sorted, Sorting, Task, output, overlap, run, with_tasks};
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     schedule::{Cancel, in_parallel},
     sink::GroupKernel,
 };
-use compiler::{Middle, Order, SortState, Sorter, Text};
+use compiler::{GroupBounds, Middle, Order, SortState, Sorter, Text};
 use std::ops::Range;
 
 /// Tells whether two rows belong to the same group.
@@ -163,6 +163,16 @@ pub fn middles(shared: &Results, order: &Order, middle_of: &Middle, options: &So
     {
         return Ok(rows);
     }
+    if (1..=MOST_GROUP_BITS).contains(&middle_of.group_bits)
+        && middle_of.group_texts == 0
+        && !middle_of.is_distinct
+        && order.texts.is_empty()
+        && order.words <= 2
+        && order.key_bits <= middle_of.group_bits + 64
+        && let Some(rows) = of_few(shared, order, middle_of.group_bits, options, &chunks, threads, cancel)?
+    {
+        return Ok(rows);
+    }
     with_tasks(shared, order, options, chunks, threads, cancel, |tasks| find(shared, order, middle_of, options, tasks, threads, cancel))
 }
 
@@ -221,6 +231,105 @@ fn of_all(shared: &Results, order: &Order, options: &SortOptions, chunks: &[Chun
         sorted(shared, order, options, &kernel, tasks, threads, cancel)
     })?;
     Ok(Some(rows))
+}
+
+/// With about 8,000 groups, it's still 1.6 times faster than moving 10M rows to parts. Each thread needs 64 bytes for each group.
+const MOST_GROUP_BITS: usize = 13;
+/// How many rows the sample has for each group that's possible, and out of how many rows it takes at most one.
+const SAMPLES_OF_GROUP: usize = 512;
+const LEAST_STEP: usize = 8;
+
+/// The same for a few groups, whose number is in the first bits of a row. The value comes right after that. `None` also if too many rows would be left.
+fn of_few(shared: &Results, order: &Order, bits: usize, options: &SortOptions, chunks: &[Chunk], threads: usize, cancel: &Cancel) -> Result<Option<Vec<Vec<i64>>>> {
+    let words = order.words;
+    let count = chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>() / words;
+    if count * words <= options.part_size {
+        return Ok(None);
+    }
+    let split = |row: &[i64]| {
+        let (first, second) = (row[0] as u64, row.get(1).map_or(0, |word| *word as u64));
+        ((first >> (64 - bits)) as usize, first << bits | second >> (64 - bits))
+    };
+    let (step, mut before) = ((count / (SAMPLES_OF_GROUP << bits)).max(LEAST_STEP), 0usize);
+    let mut samples: Vec<Vec<u64>> = vec![vec![]; 1 << bits];
+    for chunk in chunks {
+        let first = before.next_multiple_of(step) - before;
+        for row in chunk.numbers.chunks_exact(words).skip(first).step_by(step) {
+            let (group, value) = split(row);
+            samples[group].push(value);
+        }
+        before += chunk.numbers.len() / words;
+    }
+    let mut left = 0;
+    let mut bounds = |mut values: Vec<u64>| {
+        // Five times as far as usual from where the middle of all rows is.
+        let (middle, around) = (values.len() / 2, (values.len() * 25 / 4).isqrt() + 1);
+        if middle <= around || middle + around >= values.len() {
+            left += values.len();
+            return GroupBounds { range: u64::MAX, keeps: 1, ..GroupBounds::default() };
+        }
+        let least = *values.select_nth_unstable(middle - around).1;
+        let largest = *values.select_nth_unstable(middle + around).1;
+        // If they are all the same, one is enough.
+        let keeps = (least < largest) as u64;
+        left += 2 * around * keeps as usize;
+        GroupBounds { least, range: largest - least, keeps, ..GroupBounds::default() }
+    };
+    let of_groups: Vec<GroupBounds> = samples.into_iter().map(&mut bounds).collect();
+    if left * step > count / 2 {
+        return Ok(None);
+    }
+
+    let piece_size = options.part_size.next_multiple_of(words);
+    let pieces = chunks.iter().flat_map(|chunk| chunk.numbers.chunks(piece_size));
+    let start = || Ok((Chunk::new(piece_size + words, shared.memory)?, of_groups.clone(), vec![vec![]; 1 << bits], vec![]));
+    let found = in_parallel(threads, pieces, cancel, start, |(buffer, groups, kept, reservations), rows| {
+        let mut state = SortState { groups: groups.as_mut_ptr(), output: buffer.numbers.as_mut_ptr().cast(), ..NO_SORT_STATE };
+        unsafe {
+            run(Sorter::KeepBetweenInGroups { words, bits }, rows, words, &mut state);
+            buffer.numbers.set_len(state.output.offset_from(buffer.numbers.as_ptr().cast()) as usize);
+        }
+        reservations.push(shared.memory.reserve(buffer.numbers.len() / words * size_of::<u64>())?);
+        for row in buffer.numbers.chunks_exact(words) {
+            let (group, value) = split(row);
+            kept[group].push(value);
+        }
+        Ok(())
+    })?;
+
+    let start = || Ok((vec![], true));
+    let results = in_parallel(threads, 0..1usize << bits, cancel, start, |(rows, is_known), group| {
+        let sum = |of: fn(&GroupBounds) -> u64| found.iter().map(|(_, groups, ..)| of(&groups[group]) as usize).sum::<usize>();
+        let (middle, smaller) = (middle(sum(|group| group.rows)), sum(|group| group.smaller));
+        if middle.is_empty() {
+            return Ok(());
+        }
+        if middle.start < smaller || middle.end > smaller + sum(|group| group.between) {
+            *is_known = false;
+            return Ok(());
+        }
+        let mut add = |value: u64| {
+            rows.push(((group as u64) << (64 - bits) | value >> bits) as i64);
+            rows.extend((words == 2).then_some((value << (64 - bits)) as i64));
+        };
+        if of_groups[group].keeps == 0 {
+            middle.for_each(|_| add(of_groups[group].least));
+            return Ok(());
+        }
+        let mut values: Vec<u64> = found.iter().flat_map(|(_, _, kept, _)| &kept[group]).copied().collect();
+        let (_, first, larger) = values.select_nth_unstable(middle.start - smaller);
+        add(*first);
+        if middle.len() == 2 {
+            add(*larger.iter().min().expect("there's another row between the two numbers"));
+        }
+        Ok(())
+    })?;
+    if results.iter().any(|(_, is_known)| !is_known) {
+        return Ok(None);
+    }
+    let kernel = GroupKernel::new(&order.output);
+    let results = results.into_iter().map(|(rows, _)| Ok(output(shared, &kernel, Sorted::Rows(&rows), words, 0..usize::MAX)?.numbers));
+    Ok(Some(results.collect::<Result<_>>()?))
 }
 
 /// Sorts these tasks, and returns some of their rows as rows of the result. Which ones is given by their place among all sorted rows.

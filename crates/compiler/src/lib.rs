@@ -53,7 +53,7 @@ pub use narrow::Narrowing;
 pub use print::{printed, write_value};
 pub use program::{Compared, Constants, First, FirstOfEach, Known, Origin, Program, Query, SubqueryId, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
-pub use sort::{KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
+pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::json as json_values;
 pub use text::{
     Case, CompareFn, ConstantText, End, JsonFunction, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,

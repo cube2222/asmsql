@@ -2,6 +2,22 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 05:03: subqueries, `WITH`, `VALUES` and `SELECT 42`
+
+**Every subquery that doesn't depend on the outer query works now:**
+
+- **As a value,** such as `x > (SELECT avg(x) FROM t)`, also within each other. 40 levels are tested.
+- **`EXISTS`,** and `FROM (SELECT ...)` with groups, `DISTINCT`, `ORDER BY` and `LIMIT`.
+- **`WITH`,** also if a name is used several times. Then it's only calculated once.
+- **`SELECT 42`** and `VALUES (1, 'a'), (2, 'b')`.
+
+**How it works:** such a value is calculated first, and the rest is compiled after that, as if you had typed the number. So it can even skip row groups.
+
+- **13 of TPC-H's 22 queries run,** after 11 before. I compared all 13 with DuckDB again, and they're the same.
+- **All 362 tests pass,** among them 600 random queries with up to five levels.
+- **Not measured yet:** whether very short queries got slower. The agent does that next.
+- **Next:** `IN (SELECT ...)`, and subqueries that depend on the outer query. Most of the code is there already, but it needs the other kinds of joins first, which are close to done.
+
 ## 04:36: joining strings, `upper` and `lower`, and good news about zstd
 
 - **`||`, `concat`, `upper`, `lower` and casts to text work,** also as keys, in filters, and after grouping. All 353 tests pass, and it's on `main`. How fast they are isn't measured yet.

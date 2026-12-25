@@ -2,7 +2,7 @@
 
 For the last part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries). Kuba asked for this plan on 2026-12-25.
 
-**Status:** Kuba agreed to it on 2026-12-25, including all of the [choices](#choices). It's the second version. The first one left some kinds of subqueries out, but Kuba wants it done properly right away, with support for everything that DuckDB can do. Nothing is built yet.
+**Status:** Kuba agreed to it on 2026-12-25, including all of the [choices](#choices). It's the second version. The first one left some kinds of subqueries out, but Kuba wants it done properly right away, with support for everything that DuckDB can do. The [first step](#subqueries-on-their-own-as-built) for subqueries is built, and two agents are working on the others.
 
 Simple subqueries in `FROM`, which only choose, calculate and filter rows, are [merged into the query around them](20261224-joins-plan.md#simple-subqueries) already. This plan is about all others.
 
@@ -296,6 +296,20 @@ The scripts for this weren't kept.
 | **4** | | **The rest:** the best rows for each outer row, `ALL` and `ANY`, and subqueries in `ON` of outer joins |
 
 Subqueries within subqueries are part of every step for the second agent, as far as that step goes. Each step is merged on its own. Step 2 for subqueries needs step 1 for joins, and step 3 needs step 2.
+
+## Subqueries on their own, as built
+
+**Built** on 2026-12-25. Everything that doesn't depend on the outer query works: single values and `EXISTS` anywhere in an expression, `FROM` with groups, `DISTINCT` and `LIMIT`, `WITH`, `VALUES`, and queries without a table, such as `SELECT 42`. 600 random queries with up to five levels, and six with 40, gave the same results as DuckDB.
+
+- **A statement is a program of several queries.** Each one can use the results of others, either as a constant or as a table. They run one after the other, and share one memory limit.
+- **Constants are put in by the front end.** The runtime calls it again whenever it knows another value. So a value from a subquery is treated as if someone had typed it, also for skipping row groups. Mistakes in the query are still found before anything runs.
+- **Queries become one where that's possible,** for example if a subquery in `FROM` is the only table. Then a grouping goes on into the next one, without storing anything.
+- **`WITH`:** simple ones are merged wherever they're used. Others run once, with the columns that any of their uses needs.
+- **Conditions of the outer query move into the subquery,** and columns and aggregates that nothing needs are neither read nor calculated.
+- **An unused `WITH`** may name a table that doesn't exist, as in DuckDB.
+- **Errors:** if a condition of the outer query removes a group by its key, an error in that group doesn't count, as [planned](#what-has-to-be-right).
+
+**Not measured yet:** how fast they are, and whether very short queries got slower.
 
 ## Testing
 

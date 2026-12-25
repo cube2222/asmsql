@@ -662,6 +662,11 @@ fn aggregates_of_the_outer_query() {
         "SELECT k, (SELECT max(t.y) FROM (SELECT b.x + sum(a.x) AS y FROM b) AS t) FROM a GROUP BY k",
         "SELECT k, (SELECT count(*) FROM (SELECT DISTINCT b.m FROM b WHERE b.x < max(a.x)) AS t) FROM a GROUP BY k",
         "SELECT sum(n) FROM (SELECT (SELECT max(a.x) + count(*) FROM b) AS n FROM a GROUP BY k) AS t",
+        // Together with other names from outside, in all places.
+        "SELECT k, (SELECT count(*) FROM b, LATERAL (SELECT c.id FROM c WHERE c.k = b.k AND c.x > a.k) AS t WHERE b.m = min(a.m)) FROM a GROUP BY k",
+        "SELECT k, (SELECT count(t.id) FROM b LEFT JOIN LATERAL (SELECT c.id FROM c WHERE c.k = b.k AND c.x > a.k) AS t ON true WHERE b.m = min(a.m)) FROM a GROUP BY k",
+        "SELECT k, (SELECT count(*) FROM b LEFT JOIN c ON b.m = c.m AND c.x > a.k AND EXISTS (SELECT * FROM d WHERE d.k = b.k AND d.x > a.k) WHERE b.x < max(a.x)) FROM a GROUP BY k",
+        "SELECT k FROM a GROUP BY k HAVING (SELECT count(*) FROM (SELECT b.x FROM b WHERE b.x > a.k AND b.x < sum(a.x)) AS t) > min(a.m)",
     ]);
     let mut engine = engine();
     engine.add("a", table(&random_tables(&mut Random(1))[0]));
@@ -687,6 +692,30 @@ fn outer_joins_of_dependent_rows() {
         ]);
     }
     compare_fixed("outer joins", &queries.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// `n.x` is about a field of a column with JSON, which can be one of the outer query.
+#[test]
+fn fields_of_outer_columns() {
+    let table = r#"(SELECT id, x, ('{"k": ' || coalesce(k, 0) || '}')::JSON AS n FROM a) AS t"#;
+    let queries = [
+        "SELECT id, (SELECT count(*) FROM b WHERE b.k = CAST(t.n->>'k' AS INT)) FROM",
+        "SELECT id, (SELECT sum(b.x) FROM b WHERE b.k > CAST(n->>'k' AS INT) AND b.x < t.x) FROM",
+        "SELECT id, EXISTS (SELECT * FROM b WHERE b.k = CAST(CAST(t.n.k AS TEXT) AS INT)) FROM",
+        "SELECT id, (SELECT max(b.x) FROM b WHERE CAST(b.k AS TEXT) = CAST(n.k AS TEXT)) FROM",
+        // Aggregates of the outer query, or not.
+        "SELECT (SELECT max(t.n->>'k') || b.s FROM b WHERE b.id = 0) FROM",
+        "SELECT (SELECT max(CAST(n.k AS TEXT)) || b.s FROM b WHERE b.id = 0) FROM",
+        "SELECT (SELECT count(*) FROM b WHERE CAST(b.k AS TEXT) <= max(CAST(t.n.k AS TEXT))) FROM",
+        "SELECT (SELECT max(CAST(n.k AS TEXT) || b.s) FROM b WHERE b.id < 3), id FROM",
+    ];
+    let mut all: Vec<String> = queries.iter().map(|query| format!("{query} {table}")).collect();
+    all.extend([
+        format!("SELECT id, (SELECT max(CAST(n.k AS TEXT)) FROM {table}) FROM b"),
+        format!("SELECT id, (SELECT max(n->>'k') FROM {table} WHERE t.x > b.x) FROM b"),
+        format!("SELECT k, (SELECT max(n->>'k') FROM {table} WHERE t.x > max(b.x)) FROM b GROUP BY k"),
+    ]);
+    compare_fixed("fields", &all.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 /// Values on the left side of `IN` that are from another query, and constants that are keys.

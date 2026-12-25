@@ -501,7 +501,13 @@ impl Look {
 
     /// Whether an expression needs anything from outside.
     fn uses(&self, expr: &ast::Expr) -> bool {
-        names(expr).iter().any(|name| self.is_outer(name))
+        // `n.x` can also be a field of a column with JSON.
+        let column = |name: &ast::Expr| match name {
+            ast::Expr::CompoundIdentifier(names) if names.len() > 2 => Some(ast::Expr::CompoundIdentifier(names[..2].to_vec())),
+            _ => None,
+        };
+        let first = |name: &ast::Expr| if let ast::Expr::CompoundIdentifier(names) = name { Some(ast::Expr::Identifier(names[0].clone())) } else { None };
+        names(expr).iter().any(|name| self.is_outer(name) || column(name).iter().chain(&first(name)).any(|name| self.is_outer(name)))
     }
 }
 
@@ -802,7 +808,12 @@ impl<'a> Context<'a> {
 
     /// The names that a subquery in `FROM` uses from the tables before it, or from the query around these.
     pub fn names_from(&self, query: &ast::Query, clauses: &Clauses, scope: &mut dyn Scope) -> Result<Vec<ast::Expr>> {
-        Ok(self.look(query, clauses, scope)?.outer.iter().map(|used| seen_from_outside(&used.name)).collect())
+        let names: Vec<ast::Expr> = self.look(query, clauses, scope)?.outer.iter().map(|used| seen_from_outside(&used.name)).collect();
+        if self.is_looking() {
+            // If the subquery was known already, nobody has asked for them just now.
+            names.iter().try_for_each(|name| scope.column(name).map(|_| ()))?;
+        }
+        Ok(names)
     }
 
     /// A subquery in `FROM` that uses the tables before it. The scope is theirs, and the level has their rows. If all joins are inner

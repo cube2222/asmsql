@@ -988,7 +988,8 @@ impl<'a> TableScope<'a> {
     pub fn has(&self, name: &ast::Expr) -> bool {
         match name {
             ast::Expr::Identifier(name) => !matches!(self.named(name), Err(Error::UnknownColumn(_))),
-            ast::Expr::CompoundIdentifier(names) => !matches!(self.table(&names[0]), Ok(None)),
+            // `n.x` can also be a field of a column with JSON.
+            ast::Expr::CompoundIdentifier(names) => !matches!(self.table(&names[0]), Ok(None)) || self.named(&names[0]).is_ok_and(|column| column.ty == Type::Json),
             name => !is_name(name),
         }
     }

@@ -431,6 +431,50 @@ fn medians() {
     }
 }
 
+/// So many rows that parts of them have to be split again, also if they are too wide to be moved. Some values come very often.
+#[test]
+fn medians_of_many_rows() {
+    let mut random = Random(22);
+    let rows = 300_001;
+    let texts = ["a", "some text with its own address", "some text with its own address, and more"];
+    // Most rows have the same key.
+    let keys: Vec<usize> = (0..rows).map(|_| random.below(40).saturating_sub(37)).collect();
+    let kinds: [(&str, Type, Vec<i64>); 4] = [
+        ("few", Type::Int64, (0..rows).map(|_| random.below(9) as i64).collect()), ("many", Type::Int64, (0..rows).map(|_| random.next() as i64 >> 12).collect()),
+        ("sorted", Type::Int64, (0..rows as i64).collect()), ("same", Type::Int64, vec![7; rows]),
+    ];
+    let mut columns = vec![("t".to_string(), MemoryColumn::text(&keys.iter().map(|key| Some(texts[*key])).collect::<Vec<_>>())), ("k".to_string(), MemoryColumn::int64(&keys.iter().map(|key| *key as i64).collect::<Vec<_>>()))];
+    columns.extend(kinds.iter().map(|(name, ty, values)| (name.to_string(), MemoryColumn::typed(*ty, values))));
+    for (engine_name, mut engine) in sorting_engines() {
+        engine.add("t", MemoryTable::new(columns.clone()));
+        let query = |sql: &str| {
+            let result = engine.query(sql).unwrap();
+            result.rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<String>>()).collect::<Vec<_>>()
+        };
+        for (name, ty, values) in &kinds {
+            for distinct in ["", "DISTINCT "] {
+                let expected = |key: Option<usize>| {
+                    let mut values: Vec<i64> = keys.iter().zip(values).filter(|(other, _)| key.is_none_or(|key| key == **other)).map(|(_, value)| *value).collect();
+                    if !distinct.is_empty() {
+                        values.sort();
+                        values.dedup();
+                    }
+                    simple_median(*ty, &values)
+                };
+                let context = format!("{engine_name}, {distinct}{name}");
+                assert_eq!(query(&format!("SELECT median({distinct}{name}) FROM t")), [[expected(None)]], "{context}");
+                for (key, shown) in [("t", texts), ("k", ["0", "1", "2"])] {
+                    let expected: Vec<Vec<String>> = (0..3).map(|key| vec![shown[key].to_string(), expected(Some(key))]).collect();
+                    assert_eq!(query(&format!("SELECT {key}, median({distinct}{name}) FROM t GROUP BY {key} ORDER BY {key}")), expected, "{context} by {key}");
+                }
+            }
+        }
+        // The value itself is text.
+        assert_eq!(query("SELECT median(t), median(DISTINCT t) FROM t"), [[texts[0], texts[1]]], "{engine_name}");
+        assert_eq!(query("SELECT k, median(t || few) FROM t GROUP BY k ORDER BY k").iter().map(|row| &row[1][..row[1].len() - 1]).collect::<Vec<_>>(), texts, "{engine_name}");
+    }
+}
+
 #[test]
 fn unusual_medians() {
     let words = ["b", "a", "a much longer string than others", "a much longer string", "é", ""].map(Some);

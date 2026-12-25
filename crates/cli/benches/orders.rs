@@ -16,7 +16,7 @@
 mod orders;
 
 use orders::{random_rule, with_last};
-use runtime::{Cancel, Engine, JoinOptions, JoinRule, JoinedRows, Options, Stage, use_large_regions};
+use runtime::{Cancel, Engine, Error, JoinOptions, JoinRule, JoinedRows, Options, Stage, use_large_regions};
 use std::{
     fs,
     os::fd::AsRawFd,
@@ -193,8 +193,8 @@ impl Switch {
         })
     }
 
-    /// Runs a query, unless it takes longer than this.
-    fn run(&self, engine: &Engine, sql: &str, rule: &JoinRule, most: Duration) -> Option<Run> {
+    /// Runs a query. Fails if it takes longer than this, or needs too much memory.
+    fn run(&self, engine: &Engine, sql: &str, rule: &JoinRule, most: Duration) -> Result<Run, Error> {
         *self.rule.lock().unwrap() = rule.clone();
         let cancel = Cancel::new();
         let (done, wait) = channel::<()>();
@@ -212,9 +212,9 @@ impl Switch {
             match result {
                 Ok(result) => {
                     let (stages, rows) = self.seen.lock().unwrap().clone();
-                    Some(Run { work, time, stages, rows, joined: result.joined })
+                    Ok(Run { work, time, stages, rows, joined: result.joined })
                 }
-                Err(runtime::Error::Cancelled | runtime::Error::QueryMemory(_)) => None,
+                Err(error @ (Error::Cancelled | Error::QueryMemory(_))) => Err(error),
                 Err(error) => panic!("{sql}: {error}"),
             }
         })
@@ -282,8 +282,12 @@ fn main() {
         runs.extend(others.into_iter().map(again));
         for _ in 0..ROUNDS {
             for (rule, best) in &mut runs {
-                let run = switch.run(&engine, sql, rule, long).expect("it was faster before");
-                (best.work, best.time) = (best.work.min(run.work), best.time.min(run.time));
+                let start = Instant::now();
+                match switch.run(&engine, sql, rule, long) {
+                    Ok(run) => (best.work, best.time) = (best.work.min(run.work), best.time.min(run.time)),
+                    // That has worked before.
+                    Err(error) => println!("{name}: {error} after {:.1?}: {:?}, so far {:?}", start.elapsed(), best.describe(), switch.seen.lock().unwrap()),
+                }
             }
         }
         let runs: Vec<Run> = runs.into_iter().map(|(_, run)| run).collect();

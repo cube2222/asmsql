@@ -12,8 +12,9 @@
 //!   finds what else follows from these for single tables.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
 //!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows.
-//! - `build/joins.rs` makes the pipelines. After the last stage, it's an ordinary query over a single table that has the columns
-//!   of all others as well. So nothing that comes later knows about joins.
+//! - `build/joins.rs` makes the pipelines, and `build/across.rs` those for conditions about several tables. After the last stage,
+//!   it's an ordinary query over a single table that has the columns of all others as well. So nothing that comes later knows about
+//!   joins.
 
 mod implied;
 mod rule;

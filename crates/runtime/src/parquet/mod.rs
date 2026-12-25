@@ -211,9 +211,15 @@ impl ParquetTable {
     }
 
     /// Only keeps some of the rows, from many places.
-    pub(crate) fn sample(&self, morsels: &mut Vec<(Morsel, Fetch)>) {
+    pub(crate) fn sample(&self, scan: &Scan, morsels: &mut Vec<(Morsel, Fetch)>) {
+        // Pages with text are always decompressed as a whole. Of others, that's only the start.
+        const START: usize = 64 << 10;
+        let stored = stored_columns(&scan.columns);
+        let most = |number: usize| if self.columns[number].ty == Type::Text { usize::MAX } else { START };
+        let bytes = |range: &Range<u64>, number: usize| ((range.end - range.start) as usize).min(most(number));
+        let bytes = morsels.iter().flat_map(|(_, fetch)| fetch.ranges.iter().zip(&stored).map(|(range, (number, _))| bytes(range, *number))).sum();
         let all = std::mem::take(morsels);
-        let mut wanted = sample::parts(all.len()).peekable();
+        let mut wanted = sample::parts(all.len(), bytes).peekable();
         morsels.extend(all.into_iter().enumerate().filter(|(i, _)| wanted.next_if_eq(i).is_some()).map(|(_, morsel)| morsel));
         let parts = morsels.len();
         for (morsel, _) in morsels {

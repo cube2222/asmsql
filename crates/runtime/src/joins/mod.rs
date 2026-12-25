@@ -16,6 +16,7 @@
 //!    Every row that arrives there has a match everywhere, so none of this work is thrown away. Unless there's a condition that no
 //!    lookup can check.
 
+mod across;
 mod copies;
 mod estimates;
 mod lookup;
@@ -31,6 +32,7 @@ use crate::{
     schedule::{Cancel, Stop},
     sink::Sink,
 };
+use across::JoinedColumns;
 use compiler::{Finished, JoinRule, Joins, LastStage, Scan, Stage};
 use copies::Copies;
 use estimates::{Asked, Samples};
@@ -51,7 +53,7 @@ pub struct JoinOptions {
 
 impl Default for JoinOptions {
     fn default() -> Self {
-        JoinOptions { rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)), sample_price: 20_000, hash_mask: u64::MAX }
+        JoinOptions { rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)), sample_price: 50_000, hash_mask: u64::MAX }
     }
 }
 
@@ -106,7 +108,8 @@ impl Run<'_> {
         let Run { engine, joins, memory, cancel, .. } = *self;
         let plan = joins.stored_stage(stage, &self.finished);
         let shared = store::Shared::new(&plan, &joins.tables[stage.table], stage, &self.stored);
-        let filters = self.filters(&plan.scan, shared.reads());
+        let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
+        let filters = self.filters(&plan.scan, &across, shared.reads());
         let start = || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory));
         let workers = engine.scan(&self.tables[stage.table], &plan.scan, Part::All, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
@@ -126,10 +129,10 @@ impl Run<'_> {
     }
 
     /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.
-    fn filters<'s>(&'s self, scan: &'s Scan, needed_after: Vec<usize>) -> Filters<'s> {
+    fn filters<'s>(&'s self, scan: &'s Scan, across: &'s JoinedColumns, needed_after: Vec<usize>) -> Filters<'s> {
         let lookups = scan.lookups.iter().map(|lookup| Lookup::new(&lookup.key, find(&self.stored, lookup.table))).collect();
         let filtering = if self.engine.options.filtering == Filtering::AnyOrder { Filtering::AnyOrder } else { Filtering::First };
-        Filters::with_lookups(scan, lookups, needed_after, filtering)
+        Filters::with_lookups(scan, lookups, &across.columns, needed_after, filtering)
     }
 }
 
@@ -145,7 +148,8 @@ impl Input for LastTable<'_> {
         let (run, LastStage { scan, pipelines, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns);
         let copies = Copies::new(self.last, self.stage, &functions, &run.stored, run.memory)?;
-        let filters = run.filters(scan, copies.reads());
+        let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
+        let filters = run.filters(scan, &across, copies.reads());
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));
         Ok(run.engine.scan(&run.tables[self.stage.table], scan, Part::All, stop, start)?.into_iter().map(|worker| worker.inner).collect())
     }

@@ -19,7 +19,7 @@ mod implied;
 mod rule;
 mod split;
 
-pub use rule::Estimates;
+pub use rule::{Estimates, Left};
 
 use crate::{Bounds, Expr, Pipelines, Plan, Schema};
 use std::{
@@ -32,14 +32,14 @@ use std::{
 pub struct Joins {
     pub tables: Vec<JoinTable>,
     pub keys: Vec<JoinKey>,
-    /// Conditions about several tables that aren't keys, and all that can fail. They are for the columns of all tables, and are
+    /// Conditions about several tables that aren't keys, and all that can fail. They are for the columns of all tables. The latter are
     /// checked after the last stage, so that a row without a match never causes an error.
     pub(crate) others: Vec<Expr>,
     /// What comes after the joins. It starts with a table that has the columns of all.
     pub(crate) rest: Plan,
     /// The pipelines for that if there are no rows at all.
     pub without_rows: Pipelines,
-    /// The columns of all tables that they need, including the conditions.
+    /// The columns of all tables that they need, including the conditions that can fail.
     pub(crate) needed: BTreeSet<usize>,
 }
 
@@ -132,7 +132,7 @@ impl Joins {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, ColumnSource, Error, Type};
+    use crate::{Column, ColumnSource, Error, JoinedValue, Type};
 
     /// Tables with these names and numbers of rows. They have the whole numbers `x`, `y` and `z`, and `x` can be null.
     fn joins(from: &str, rows: &[(&str, usize)]) -> Joins {
@@ -149,20 +149,20 @@ mod tests {
     struct Sizes<'a>(&'a Joins);
 
     impl Estimates for Sizes<'_> {
-        fn most_rows(&self, table: usize, _: &[usize]) -> usize {
-            self.0.tables[table].schema.estimated_rows
+        fn most(&self, left: &Left) -> usize {
+            self.0.tables[left.table].schema.estimated_rows
         }
 
-        fn rows_left(&self, _: &[(usize, Vec<usize>)]) -> Vec<f64> {
+        fn about(&self, _: &[Left]) -> Vec<f64> {
             unreachable!("it's too expensive")
+        }
+
+        fn price(&self, _: &[Left]) -> usize {
+            usize::MAX
         }
 
         fn rows_per_key(&self, _: usize, _: &BTreeSet<usize>) -> f64 {
             1.0
-        }
-
-        fn price(&self, _: &[usize]) -> usize {
-            usize::MAX
         }
     }
 
@@ -172,8 +172,11 @@ mod tests {
         stages.into_iter().map(|stage| (stage.table, stage.lookups, stage.keys.into_iter().collect())).collect()
     }
 
-    fn finished(stage: Stage, most_matches: usize) -> Finished {
-        Finished { stage, rows: 10, most_matches, key_ranges: BTreeMap::new(), columns: BTreeMap::new() }
+    /// Adds what's known once the next stage is finished. All of its keys and columns have numbers from 3 to 50.
+    fn finish(joins: &Joins, stage: &Stage, most_matches: usize, finished: &mut Vec<Finished>) {
+        let columns = joins.stored_stage(stage, finished).columns.into_iter().map(|(number, _)| (number, Bounds::new(3, 50))).collect();
+        let key_ranges = stage.keys.iter().map(|key| (*key, (3, 50))).collect();
+        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, key_ranges, columns });
     }
 
     #[test]
@@ -184,9 +187,9 @@ mod tests {
         // `b` has two columns in the second one, so that these also have to be the same.
         assert_eq!(keys, [vec![(0, 0), (1, 0), (2, 0)], vec![(1, 1), (2, 1)]]);
         assert_eq!(joins.tables.iter().map(|table| table.filter.len()).collect::<Vec<_>>(), [2, 2, 2]);
-        // One of them is about two tables, and the other one can fail.
+        // One of them is about two tables, and the other one can fail. Only the latter has to be checked at the end.
         assert_eq!(joins.others.len(), 2);
-        assert_eq!(joins.needed, BTreeSet::from([0, 1, 2, 8]));
+        assert_eq!(joins.needed, BTreeSet::from([0, 2]));
     }
 
     #[test]
@@ -221,25 +224,88 @@ mod tests {
         let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y AND c.z = a.z", &[("a", 30), ("b", 20), ("c", 10)]);
         let stages = joins.smallest_first(&[], None, &Sizes(&joins));
         assert_eq!(stages.iter().map(|stage| (stage.table, stage.keys.len())).collect::<Vec<_>>(), [(2, 1), (1, 1), (0, 0)]);
-        let first = joins.stored_stage(&stages[0], &[]);
-        let done = [finished(stages[0].clone(), 1), finished(stages[1].clone(), 1)];
-        // Its column is still needed at the end, and nothing else is.
-        assert_eq!(first.columns.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [2]);
-        assert_eq!(joins.stored_stage(&stages[1], &done[..1]).columns, []);
-        let last = joins.last_stage(&stages[2], &done, u32::MAX).unwrap();
-        assert_eq!((last.scan.lookups.len(), last.pipelines.scan.filters.len()), (1, 1));
+        for most_matches in [1, 2] {
+            let first = joins.stored_stage(&stages[0], &[]);
+            // Its column is still needed at the end, and nothing else is.
+            assert_eq!(first.columns.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [2]);
+            let mut done = vec![];
+            finish(&joins, &stages[0], most_matches, &mut done);
+            assert_eq!(joins.stored_stage(&stages[1], &done).columns, []);
+            finish(&joins, &stages[1], 1, &mut done);
+            let last = joins.last_stage(&stages[2], &done, u32::MAX).unwrap();
+            // If there's a single match, it's one of the filters. Otherwise, these have to be copied first.
+            let filters = [last.scan.filters.len(), last.pipelines.scan.filters.len()];
+            assert_eq!((last.scan.lookups.len(), filters), (1, if most_matches == 1 { [1, 0] } else { [0, 1] }));
+        }
+    }
+
+    /// They are checked where they meet for the first time.
+    #[test]
+    fn conditions_about_several_tables() {
+        let from = "a, b, c, d WHERE a.x = b.x AND b.y = c.y AND c.z = d.z AND a.z < b.z AND a.y < d.y AND a.z + d.x > 7";
+        let joins = joins(from, &[("a", 10), ("b", 20), ("c", 30), ("d", 40)]);
+        let stages = joins.smallest_first(&[], None, &Sizes(&joins));
+        assert_eq!(stages.iter().map(|stage| stage.table).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        let mut done = vec![];
+        let columns = |stage: usize, done: &[Finished]| joins.stored_stage(&stages[stage], done).columns.into_iter().map(|(number, _)| number).collect::<Vec<_>>();
+        assert_eq!(columns(0, &done), [1, 2]);
+        finish(&joins, &stages[0], 1, &mut done);
+        let second = joins.stored_stage(&stages[1], &done);
+        assert_eq!((second.scan.filters.len(), second.scan.any_order, second.scan.joined.len()), (1, 0, 1));
+        // The other column isn't needed anymore.
+        assert_eq!(columns(1, &done), []);
+        finish(&joins, &stages[1], 1, &mut done);
+        assert_eq!(joins.stored_stage(&stages[2], &done).scan.filters.len(), 0);
+        finish(&joins, &stages[2], 1, &mut done);
+        let last = joins.last_stage(&stages[3], &done, u32::MAX).unwrap();
+        // It finds the row of `a` through those of the two between them. The last condition can fail, so it comes at the very end.
+        let matches = last.scan.joined.iter().filter(|column| matches!(column.value, JoinedValue::Match { .. })).count();
+        assert_eq!((last.scan.filters.len(), matches, last.scan.joined.len(), last.pipelines.scan.filters.len()), (1, 2, 3, 1));
+    }
+
+    /// Whatever a condition says about a key is true for all tables that have it.
+    #[test]
+    fn conditions_that_follow_from_others() {
+        let filters = |condition: &str| {
+            let joins = joins(&format!("a, b WHERE a.x = b.x AND {condition}"), &[("a", 10), ("b", 10)]);
+            joins.tables.iter().map(|table| table.filter.clone()).collect::<Vec<_>>()
+        };
+        for condition in ["x = 5", "x < 7", "x BETWEEN 3 AND 9", "x IN (1, 2, 5)", "x = 1 OR x > 900"] {
+            let all = filters(&format!("({})", condition.replace('x', "a.x")));
+            assert!(!all[0].is_empty() && all[0] == all[1], "{condition}");
+        }
+        assert_eq!(filters("a.x <> 5").iter().map(|filters| filters.len()).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(filters("(a.x = 5 OR a.y = 6)").iter().map(|filters| filters.len()).collect::<Vec<_>>(), [1, 0]);
+        // One side of the `OR` says nothing about `b`.
+        assert_eq!(filters("(a.y = 5 AND b.y = 6 OR a.y = 7 AND b.z < a.z)").iter().map(|filters| filters.len()).collect::<Vec<_>>(), [1, 0]);
     }
 
     #[test]
     fn rows_can_match_several_times() {
         let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y AND c.z < 7", &[("a", 100), ("b", 20), ("c", 10)]);
         let stages = joins.smallest_first(&[], None, &Sizes(&joins));
-        let done = [finished(stages[0].clone(), 3), finished(stages[1].clone(), 5)];
+        let mut done = vec![];
+        finish(&joins, &stages[0], 3, &mut done);
+        finish(&joins, &stages[1], 5, &mut done);
         assert_eq!(joins.most_rows(&stages[2], &done), 100 * 3 * 5);
         let last = joins.last_stage(&stages[2], &done, u32::MAX).unwrap();
         // Counting them needs no columns, and nothing is left to filter.
         assert_eq!((&last.sources[..], last.pipelines.scan.filters.len()), (&[] as &[ColumnSource], 0));
         assert!(last.scan.is_filtered && last.scan.enough.is_none());
+    }
+
+    /// Only the range of the keys in a finished table is known before looking anything up, and that only helps to skip row groups. If
+    /// all of them are the same, they still have to be read.
+    #[test]
+    fn samples_read_all_keys() {
+        let joins = joins("a, b WHERE a.x = b.x", &[("a", 100), ("b", 20)]);
+        let mut done = vec![];
+        finish(&joins, &joins.smallest_first(&[], None, &Sizes(&joins))[0], 1, &mut done);
+        done[0].key_ranges.insert(0, (7, 7));
+        let sampled = joins.sampled(0, &[1], &done);
+        assert_eq!((sampled.scan.conditions.len(), sampled.scan.columns.len(), sampled.keys[0].1.pipeline.columns.len()), (2, 1, 1));
+        assert!(sampled.keys[0].1.can_be_null);
+        assert_eq!(joins.sampled(0, &[], &done).scan.conditions, []);
     }
 
     #[test]

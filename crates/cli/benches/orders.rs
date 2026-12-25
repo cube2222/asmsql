@@ -1,0 +1,263 @@
+//! Compares the order in which the tables of a join are read with other orders, to see how far it is from the best one.
+//!
+//! ```sh
+//! cargo bench -p cli --bench orders                  # all queries: TPC-H, the Join Order Benchmark, and synthetic ones
+//! cargo bench -p cli --bench orders -- tpch job/1    # only those with one of these in their name
+//! ORDERS=50 cargo bench -p cli --bench orders        # tries 50 random orders for each query, instead of 12
+//! ```
+//!
+//! It tries every table as the last one, and some random orders. Those that take much longer than the usual one are stopped.
+
+#[path = "../../runtime/tests/queries/orders.rs"]
+mod orders;
+
+use orders::{random_rule, with_last};
+use runtime::{Cancel, Engine, JoinOptions, JoinRule, Options, Stage, use_large_regions};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        mpsc::{RecvTimeoutError, channel},
+    },
+    time::{Duration, Instant},
+};
+
+struct Query {
+    name: String,
+    /// With paths of files as the names of tables.
+    sql: String,
+}
+
+fn data() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().expect("see poc/README.md")
+}
+
+/// Replaces each `{table}` by its file.
+fn over_files(sql: &str, folder: &Path) -> String {
+    let mut parts = sql.split('{');
+    let start = parts.next().unwrap().to_string();
+    parts.fold(start, |sql, part| {
+        let (table, rest) = part.split_once('}').expect("every name ends");
+        format!("{sql}'{}'{rest}", folder.join(format!("{table}.parquet")).display())
+    })
+}
+
+fn tpch() -> Vec<Query> {
+    let sql = |number: usize| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("benches/tpch/q{number:02}.sql"))).unwrap();
+    [3, 5, 7, 8, 9, 10, 12, 14, 19].map(|number| Query { name: format!("tpch/{number}"), sql: over_files(&sql(number), &data().join("tpch/tables")) }).into()
+}
+
+/// The Join Order Benchmark.
+fn job() -> Vec<Query> {
+    let folder = data().join("job");
+    let mut names: Vec<String> = fs::read_dir(folder.join("queries")).unwrap().filter_map(|file| {
+        let name = file.unwrap().file_name().into_string().unwrap();
+        name.strip_suffix(".sql").filter(|name| name.starts_with(|c: char| c.is_ascii_digit())).map(String::from)
+    }).collect();
+    names.sort_by_key(|name| (name[..name.len() - 1].parse::<usize>().unwrap(), name.clone()));
+    let query = |name: String| {
+        let sql = fs::read_to_string(folder.join(format!("queries/{name}.sql"))).unwrap();
+        // This name is reserved in DuckDB.
+        let sql = sql.replace("AS at,", "AS akat,").replace("AS at\n", "AS akat\n").replace(" at.", " akat.").replace("(at.", "(akat.");
+        // Each table comes as `name AS alias`.
+        let mut words: Vec<String> = sql.trim().trim_end_matches(';').split(' ').map(String::from).collect();
+        for i in 1..words.len() {
+            let table = words[i - 1].rsplit('\n').next().unwrap();
+            let file = folder.join(format!("{table}.parquet"));
+            if words[i] == "AS" && !table.is_empty() && file.exists() {
+                let before = words[i - 1].len() - table.len();
+                words[i - 1] = format!("{}'{}'", &words[i - 1][..before], file.display());
+            }
+        }
+        Query { name: format!("job/{name}"), sql: words.join(" ") }
+    };
+    names.into_iter().map(query).collect()
+}
+
+/// Tables where good estimates are hard: some keys are far more common than others, columns depend on each other, and similar values
+/// are close together.
+const TABLES: [(&str, &str); 6] = [
+    ("facts", "SELECT i::INTEGER id, (hash(i) % 100000)::INTEGER a, (1000000 * pow((hash(i, 1) % 1000000) / 1e6, 4))::INTEGER b, (hash(i, 2) % 1000)::INTEGER c, \
+        (i // 2740)::INTEGER \"day\", (hash(i, 3) % 1000)::INTEGER v FROM range(10000000) t(i)"),
+    ("others", "SELECT i::INTEGER id, (hash(i, 4) % 100000)::INTEGER a, (1000000 * pow((hash(i, 5) % 1000000) / 1e6, 4))::INTEGER b, (hash(i, 6) % 3650)::INTEGER \"day\", \
+        (hash(i, 7) % 1000)::INTEGER w FROM range(3000000) t(i)"),
+    // The region follows from the kind.
+    ("a", "SELECT i::INTEGER id, (hash(i, 8) % 100)::INTEGER kind, (hash(i, 8) % 100 // 10)::INTEGER region, (hash(i, 9) % 50)::INTEGER size FROM range(100000) t(i)"),
+    // The price goes up, and small numbers are the common ones in the facts.
+    ("b", "SELECT i::INTEGER id, (i // 100 + hash(i, 10) % 50)::INTEGER price, (hash(i, 11) % 1000)::INTEGER c, 'item ' || hash(i, 12) % 5000 AS name FROM range(1000000) t(i)"),
+    ("c", "SELECT i::INTEGER id, (i % 20)::INTEGER \"group\", 'name ' || i AS name FROM range(1000) t(i)"),
+    ("days", "SELECT i::INTEGER \"day\", (i // 365)::INTEGER \"year\", (i % 7)::INTEGER weekday FROM range(3650) t(i)"),
+];
+
+const SYNTHETIC: [(&str, &str); 22] = [
+    ("no filter", "SELECT sum(v), sum(price) FROM {facts} f, {b} b, {c} c WHERE f.b = b.id AND f.c = c.id"),
+    ("common keys", "SELECT sum(v), sum(w) FROM {facts} f, {b} b, {a} a, {others} o WHERE f.b = b.id AND f.a = a.id AND o.id = f.id AND b.price < 20 AND a.kind < 50"),
+    ("rare keys", "SELECT sum(v), sum(w) FROM {facts} f, {b} b, {a} a, {others} o WHERE f.b = b.id AND f.a = a.id AND o.id = f.id AND b.price > 9900 AND a.kind < 50"),
+    ("related conditions", "SELECT sum(v), sum(w) FROM {facts} f, {others} o, {a} a WHERE f.a = a.id AND o.id = f.id AND a.kind = 17 AND a.region = 1 AND a.kind < 20"),
+    ("impossible conditions", "SELECT sum(v), sum(w) FROM {facts} f, {others} o, {a} a WHERE f.a = a.id AND o.id = f.id AND a.kind = 17 AND a.region = 5"),
+    ("sorted by day", "SELECT sum(v), sum(w) FROM {facts} f, {others} o, {days} d WHERE f.\"day\" = d.\"day\" AND o.id = f.id AND d.\"year\" = 3"),
+    ("sorted by day, other table", "SELECT sum(v), sum(w) FROM {facts} f, {others} o, {days} d WHERE o.\"day\" = d.\"day\" AND o.id = f.id AND d.\"year\" = 3"),
+    ("values close together", "SELECT sum(v), sum(price) FROM {facts} f, {b} b, {a} a WHERE f.b = b.id AND f.a = a.id AND b.price BETWEEN 5000 AND 5100 AND a.kind < 30"),
+    ("conditions on both", "SELECT sum(v), sum(price) FROM {facts} f, {b} b WHERE f.b = b.id AND f.v < 3 AND b.price > 5"),
+    ("conditions on both, turned around", "SELECT sum(v), sum(price) FROM {facts} f, {b} b WHERE f.b = b.id AND f.v < 900 AND b.name = 'item 77'"),
+    ("cycle", "SELECT c.\"group\", count(*) FROM {facts} f, {b} b, {c} c WHERE f.b = b.id AND f.c = c.id AND b.c = c.id AND c.\"group\" < 5 GROUP BY c.\"group\""),
+    ("cycle, few", "SELECT count(*) FROM {facts} f, {others} o, {b} b, {c} c WHERE f.b = b.id AND o.id = f.id AND f.c = c.id AND b.c = c.id AND c.name = 'name 5'"),
+    ("cycle of facts", "SELECT count(*) FROM {facts} f, {others} o, {a} a WHERE f.a = a.id AND o.a = a.id AND f.\"day\" = o.\"day\" AND a.kind = 5"),
+    ("star", "SELECT sum(v) FROM {facts} f, {a} a, {b} b, {c} c, {days} d WHERE f.a = a.id AND f.b = b.id AND f.c = c.id AND f.\"day\" = d.\"day\" \
+        AND a.region = 3 AND b.price < 3000 AND c.\"group\" = 7 AND d.weekday = 2"),
+    ("star, one is rare", "SELECT sum(v) FROM {facts} f, {a} a, {b} b, {c} c, {days} d WHERE f.a = a.id AND f.b = b.id AND f.c = c.id AND f.\"day\" = d.\"day\" \
+        AND a.kind = 3 AND a.size = 7 AND b.price < 9000 AND c.\"group\" < 17 AND d.weekday < 6"),
+    ("several matches", "SELECT count(*), sum(v), sum(w) FROM {facts} f, {others} o, {a} a WHERE f.a = a.id AND o.a = a.id AND a.kind = 9 AND o.w < 100"),
+    ("two large tables", "SELECT count(*), sum(v), sum(w) FROM {facts} f, {others} o WHERE f.id = o.id AND f.v < 500 AND o.w < 700"),
+    ("two large tables, one side is rare", "SELECT count(*), sum(v), sum(w) FROM {facts} f, {others} o WHERE f.id = o.id AND f.v = 500"),
+    ("an or over two tables", "SELECT count(*), sum(v) FROM {facts} f, {b} b, {a} a WHERE f.b = b.id AND f.a = a.id AND (b.price < 30 AND a.kind = 4 OR b.price > 9000 AND a.kind = 5)"),
+    ("compares two tables", "SELECT count(*), sum(w) FROM {facts} f, {others} o, {a} a WHERE f.id = o.id AND f.a = a.id AND f.\"day\" < o.\"day\" AND f.v < o.w AND a.kind < 20"),
+    ("text condition on a large table", "SELECT count(*), sum(v) FROM {facts} f, {b} b, {c} c WHERE f.b = b.id AND f.c = c.id AND b.name LIKE '%77%' AND c.\"group\" = 1"),
+    ("filter through a chain", "SELECT count(*), sum(v), sum(w) FROM {facts} f, {others} o, {b} b, {c} c WHERE f.id = o.id AND o.b = b.id AND b.c = c.id AND c.name = 'name 9'"),
+];
+
+fn synthetic() -> Vec<Query> {
+    let folder = data().join("bench/orders");
+    fs::create_dir_all(&folder).unwrap();
+    for (name, sql) in TABLES {
+        let file = folder.join(format!("{name}.parquet"));
+        if !file.exists() {
+            let sql = format!("COPY ({sql}) TO '{}' (FORMAT parquet)", file.display());
+            assert!(Command::new("duckdb").args(["-no-agent", "-c", &sql]).status().unwrap().success());
+        }
+    }
+    SYNTHETIC.iter().map(|(name, sql)| Query { name: format!("synthetic/{name}"), sql: over_files(sql, &folder) }).collect()
+}
+
+/// What the rules are called with, so that one engine can use many of them.
+#[derive(Clone)]
+struct Switch {
+    rule: Arc<Mutex<JoinRule>>,
+    /// The stages of the last query, and how many rows the tables have that were stored.
+    seen: Arc<Mutex<(Vec<Stage>, Vec<usize>)>>,
+}
+
+/// How often to run the usual order and the best others, once all of them are known.
+const ROUNDS: usize = 5;
+
+struct Run {
+    time: Duration,
+    stages: Vec<Stage>,
+    rows: Vec<usize>,
+}
+
+impl Run {
+    /// For example, `1:200 2+1:5000 0+2~1`, where the first table is stored with 200 rows, the next one looks it up, and the last one
+    /// also filters by the first.
+    fn describe(&self) -> String {
+        let list = |tables: &[usize], before: &str| tables.iter().map(|table| format!("{before}{table}")).collect::<String>();
+        let stage = |(i, stage): (usize, &Stage)| {
+            let rows = self.rows.get(i).map_or(String::new(), |rows| format!(":{rows}"));
+            format!("{}{}{}{rows}", stage.table, list(&stage.lookups, "+"), list(&stage.filters, "~"))
+        };
+        self.stages.iter().enumerate().map(stage).collect::<Vec<_>>().join(" ")
+    }
+}
+
+impl Switch {
+    fn new(rule: JoinRule) -> Self {
+        Switch { rule: Arc::new(Mutex::new(rule)), seen: Default::default() }
+    }
+
+    fn rule(&self) -> JoinRule {
+        let switch = self.clone();
+        Arc::new(move |joins, finished, estimates| {
+            let rule = switch.rule.lock().unwrap().clone();
+            let stages = rule(joins, finished, estimates);
+            let done = finished.iter().map(|finished| finished.stage.clone());
+            *switch.seen.lock().unwrap() = (done.chain(stages.clone()).collect(), finished.iter().map(|finished| finished.rows).collect());
+            stages
+        })
+    }
+
+    /// Runs a query, unless it takes longer than this.
+    fn run(&self, engine: &Engine, sql: &str, rule: &JoinRule, most: Duration) -> Option<Run> {
+        *self.rule.lock().unwrap() = rule.clone();
+        let cancel = Cancel::new();
+        let (done, wait) = channel::<()>();
+        std::thread::scope(|scope| {
+            let cancel = &cancel;
+            scope.spawn(move || {
+                if wait.recv_timeout(most) == Err(RecvTimeoutError::Timeout) {
+                    cancel.cancel();
+                }
+            });
+            let start = Instant::now();
+            let result = engine.query_with(sql, cancel);
+            let time = start.elapsed();
+            drop(done);
+            match result {
+                Ok(_) => {
+                    let (stages, rows) = self.seen.lock().unwrap().clone();
+                    Some(Run { time, stages, rows })
+                }
+                Err(runtime::Error::Cancelled | runtime::Error::QueryMemory(_)) => None,
+                Err(error) => panic!("{sql}: {error}"),
+            }
+        })
+    }
+}
+
+/// The same stages again.
+fn fixed(stages: Vec<Stage>) -> JoinRule {
+    Arc::new(move |_, finished, _| stages[finished.len()..].to_vec())
+}
+
+fn main() {
+    use_large_regions();
+    let wanted: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with("--")).collect();
+    let random: u64 = std::env::var("ORDERS").map_or(12, |count| count.parse().unwrap());
+    let queries = tpch().into_iter().chain(synthetic()).chain(job());
+    let queries: Vec<Query> = queries.filter(|query| wanted.is_empty() || wanted.iter().any(|part| query.name.contains(part))).collect();
+    let usual = JoinOptions::default().rule;
+    let switch = Switch::new(usual.clone());
+    let engine = Engine::new(Options { joins: JoinOptions { rule: switch.rule(), ..Default::default() }, ..Default::default() });
+
+    let mut results = vec![];
+    println!("query\tours\twithout estimates\tbest\tratio\tof\tour order\tbest order");
+    for Query { name, sql } in &queries {
+        let long = Duration::from_secs(20);
+        // The first run also reads the files into memory.
+        let ours = (0..2).map(|_| switch.run(&engine, sql, &usual, long).expect("the usual order takes less than 20 seconds")).min_by_key(|run| run.time).unwrap();
+        let mut others: Vec<Run> = vec![];
+        let rules = (0..ours.stages.len()).map(with_last).chain((0..random).map(random_rule));
+        for rule in rules {
+            let best = others.iter().map(|run| run.time).fold(ours.time, Duration::min);
+            others.extend(switch.run(&engine, sql, &rule, best * 2 + Duration::from_millis(20)));
+        }
+        let tried = others.len();
+        others.retain(|run| run.stages != ours.stages);
+        others.sort_by_key(|run| run.time);
+        others.truncate(3);
+        // Then the best ones take turns, because other programs can make everything slower for a while. None of these needs estimates.
+        let ours_again = Run { time: Duration::MAX, stages: ours.stages.clone(), rows: vec![] };
+        let mut runs: Vec<(JoinRule, Run)> = [ours_again].into_iter().chain(others).map(|run| (fixed(run.stages.clone()), run)).collect();
+        runs.iter_mut().for_each(|(_, run)| run.time = Duration::MAX);
+        let mut usual_time = Duration::MAX;
+        for _ in 0..ROUNDS {
+            usual_time = usual_time.min(switch.run(&engine, sql, &usual, long).map_or(Duration::MAX, |run| run.time));
+            for (rule, run) in &mut runs {
+                run.time = run.time.min(switch.run(&engine, sql, rule, long).map_or(Duration::MAX, |run| run.time));
+            }
+        }
+        let best = (0..runs.len()).min_by_key(|i| runs[*i].1.time).unwrap();
+        let (fixed_time, best_time) = (runs[0].1.time, runs[best].1.time);
+        let ratio = usual_time.as_secs_f64() / best_time.as_secs_f64();
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        let best = if best == 0 { "the same".into() } else { runs[best].1.describe() };
+        println!("{name}\t{:.1}\t{:.1}\t{:.1}\t{ratio:.2}\t{tried}\t{}\t{best}", ms(usual_time), ms(fixed_time), ms(best_time), ours.describe());
+        results.push((ratio, usual_time, best_time, name));
+    }
+    results.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let sum = |time: fn(&(f64, Duration, Duration, &String)) -> Duration| results.iter().map(time).sum::<Duration>();
+    let above = results.iter().filter(|result| result.0 > 1.5).count();
+    println!("\n{} queries: {:.0?} in our order, and {:.0?} in the best one. {above} take more than 1.5 times as long.", results.len(), sum(|result| result.1), sum(|result| result.2));
+    println!("Median {:.2}, 9 of 10 below {:.2}, worst {:.2} ({}).", results[results.len() / 2].0, results[results.len() * 9 / 10].0, results[results.len() - 1].0, results[results.len() - 1].3);
+}

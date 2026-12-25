@@ -15,8 +15,9 @@ const IN_PLACE: usize = 4 << 10;
 /// of uses those.
 const HISTORY: usize = 64 << 10;
 
-/// About how much to decompress at a time, as long as nobody knows that all of the page is needed. Smaller steps make it slower.
-const STEP: usize = 128 << 10;
+/// About how much to decompress at first, in case that only the start of a page is needed. After that, it's as much as there is
+/// already, so there are only a few steps.
+const FIRST_STEP: usize = 32 << 10;
 
 /// Decompresses a whole page.
 ///
@@ -81,7 +82,7 @@ impl<'a> Iterator for Pieces<'a> {
                 (self.state.input, self.state.output) = (self.state.input_end, self.state.output_end);
             } else {
                 self.catch_up();
-                run(&mut self.state, self.out, STEP, |rest| long_literal(rest).is_some() || has_long_offset(rest));
+                run(&mut self.state, self.out, self.done.max(FIRST_STEP), |rest| long_literal(rest).is_some() || has_long_offset(rest));
             }
             let piece = from_raw_parts(from, self.state.output.offset_from_unsigned(from));
             self.next = offset(self.page, &self.state);

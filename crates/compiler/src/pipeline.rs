@@ -62,6 +62,8 @@ pub struct Scan {
     pub any_order: usize,
     /// These are filters as well, which can also run in any order. Only for queries with joins.
     pub lookups: Vec<Lookup>,
+    /// What the last filters need of the tables in which rows were looked up. The positions of these come after all lookups.
+    pub joined: Vec<JoinedColumn>,
     /// If set, only this many of the first rows of the table matter, also for errors.
     pub enough: Option<usize>,
     /// Whether the query probably doesn't need all of the table.
@@ -77,6 +79,25 @@ pub struct Scan {
 pub struct Lookup {
     pub table: usize,
     pub key: KeyRows,
+}
+
+/// A value for each row that isn't only from the table that is scanned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinedColumn {
+    pub value: JoinedValue,
+    pub ty: ColumnType,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinedValue {
+    /// A column of a stored table, or the result if these functions are applied to its text, one after the other. `rows` is the
+    /// position of the matching rows: a lookup, or the next one of these.
+    Column { rows: usize, table: usize, column: usize, functions: Vec<TextFunction> },
+    /// The row that matches in another table, which a stored table remembers.
+    Match { rows: usize, table: usize, other: usize },
+    /// How two columns with text compare, given their positions. See [`PipelineColumn::comparison`].
+    Comparison(Comparison, [usize; 2]),
 }
 
 /// Makes a row with numbers for the key of each row. Two keys are the same if all of their numbers are, or their strings.
@@ -315,6 +336,13 @@ pub struct PipelineColumn {
     pub comparison: Option<(Comparison, [usize; 2])>,
     pub ty: ColumnType,
     pub nullable: bool,
+}
+
+impl PipelineColumn {
+    /// Something that isn't read from the table, so that only its type matters.
+    pub fn plain(ty: ColumnType, nullable: bool) -> Self {
+        PipelineColumn { number: 0, function: None, of: None, comparison: None, ty, nullable }
+    }
 }
 
 /// How a group is laid out in memory, in hash tables as well as in partitions.

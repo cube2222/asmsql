@@ -1,5 +1,6 @@
 //! Makes pipelines from a plan.
 
+mod across;
 mod filter;
 mod groups;
 mod joins;
@@ -10,7 +11,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Type, Value};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Type, Value};
 pub use joins::{ColumnSource, LastStage, SampledTable, StoredStage};
 pub use output::MOST_WORDS_TO_MOVE;
 use std::collections::BTreeSet;
@@ -133,6 +134,8 @@ struct Table<'a> {
     filters: Vec<Pipeline>,
     any_order: usize,
     lookups: Vec<Lookup>,
+    /// See [`Scan::joined`].
+    joined: Vec<JoinedColumn>,
     /// Whether the loops that are made now only get the rows that are left after these.
     after_filters: bool,
 }
@@ -144,7 +147,7 @@ impl Table<'_> {
         let filter = [&safe[..], &others].concat();
         let (conditions, text_conditions) = (filter::conditions(&filter, &before), filter::text_conditions(&filter, &before));
         let bounds = filter::narrow(&filter, schema.columns.iter().map(|column| column.bounds()).collect());
-        let mut table = Table { schema, filter, conditions, text_conditions, bounds, columns: vec![], filters: vec![], any_order: 0, lookups: vec![], after_filters: false };
+        let mut table = Table { schema, filter, conditions, text_conditions, bounds, columns: vec![], filters: vec![], any_order: 0, lookups: vec![], joined: vec![], after_filters: false };
         table.make_filters(safe, others);
         table
     }
@@ -182,9 +185,9 @@ impl Table<'_> {
 
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
-        let Table { filter, columns, conditions, text_conditions, filters, any_order, lookups, .. } = self;
+        let Table { filter, columns, conditions, text_conditions, filters, any_order, lookups, joined, .. } = self;
         let is_filtered = !filter.is_empty() || !lookups.is_empty();
-        Scan { columns, conditions, text_conditions, is_filtered, filters, any_order, lookups, enough: None, can_end_early: false, best_first: None }
+        Scan { columns, conditions, text_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, best_first: None }
     }
 
     /// Whether loops have to skip rows that don't pass the filter.

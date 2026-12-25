@@ -40,9 +40,9 @@ impl Joins {
         schema(&self.tables)
     }
 
-    /// The query after all joins, where the rows still have to pass some more conditions.
+    /// The query after all joins, where the rows still have to pass some conditions.
     pub(crate) fn plan_over(&self, schema: Schema, conditions: Vec<Expr>) -> Plan {
-        plan_over(&self.rest, schema, self.others.iter().cloned().chain(conditions))
+        plan_over(&self.rest, schema, conditions.into_iter())
     }
 
     /// Whether some tables belong together without any others.
@@ -165,9 +165,15 @@ impl Split {
         if !are_connected(&keys, &(0..self.tables.len()).collect::<Vec<_>>()) {
             return Err(self.not_connected(conditions));
         }
-        // Knowing more about the columns later can only mean that fewer of them are needed.
         let without_rows = Pipelines::new(&plan_over(&rest, schema(&self.tables), self.others.iter().cloned()), hash_mask)?;
-        let needed = without_rows.scan.columns.iter().map(|column| column.number).collect();
+        // Knowing more about the columns later can only mean that fewer of them are needed. Conditions may be checked before the end.
+        let columns = |pipelines: &Pipelines| pipelines.scan.columns.iter().map(|column| column.number).collect();
+        let at_the_end = || self.others.iter().filter(|condition| condition.is_fallible());
+        let needed = if at_the_end().count() == self.others.len() {
+            columns(&without_rows)
+        } else {
+            columns(&Pipelines::new(&plan_over(&rest, schema(&self.tables), at_the_end().cloned()), hash_mask)?)
+        };
         Ok(Joins { tables: self.tables, keys, others: self.others, rest, without_rows, needed })
     }
 

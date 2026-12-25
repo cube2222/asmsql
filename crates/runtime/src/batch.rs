@@ -181,6 +181,13 @@ impl Filter<'_> {
     }
 }
 
+/// A value from a stored table, for filters that compare several tables. See [`JoinedColumn`](compiler::JoinedColumn).
+pub enum Joined {
+    /// One of all values of a column, given the position of the rows.
+    Row { rows: usize, values: ColumnBatch, ty: ColumnType },
+    Comparison(Comparison, [usize; 2]),
+}
+
 /// The filters of a scan, which all threads share.
 pub struct Filters<'a> {
     filters: Vec<Filter<'a>>,
@@ -190,16 +197,27 @@ pub struct Filters<'a> {
     any_order: usize,
     order: Shared,
     comparisons: Vec<Option<TextComparison>>,
+    /// These come after all columns and lookups.
+    joined: &'a [Joined],
     filtering: Filtering,
     /// How many batches had few rows left so far, on all threads.
     few_left: AtomicUsize,
 }
+
+// The pointers are to stored tables, which nobody changes.
+unsafe impl Sync for Filters<'_> {}
 
 /// A column that is calculated from two others.
 struct TextComparison {
     op: Comparison,
     columns: [usize; 2],
     kernel: OnceLock<Kernel>,
+}
+
+impl TextComparison {
+    fn new((op, columns): (Comparison, [usize; 2])) -> Self {
+        TextComparison { op, columns, kernel: OnceLock::new() }
+    }
 }
 
 impl<'a> Filters<'a> {
@@ -209,13 +227,13 @@ impl<'a> Filters<'a> {
         // Text is so expensive to read that everything else hardly matters.
         let has_text = scan.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
         let filtering = if has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
-        Filters::with_lookups(scan, vec![], needed, filtering)
+        Filters::with_lookups(scan, vec![], &[], needed, filtering)
     }
 
     /// `needed_after` are the columns that something needs after all filters, and the matches of lookups, which are numbered
     /// after them. With lookups, filtering always comes first.
-    pub fn with_lookups(scan: &'a Scan, lookups: Vec<Lookup<'a>>, needed_after: impl IntoIterator<Item = usize>, filtering: Filtering) -> Self {
-        let mut needed = vec![false; scan.columns.len() + lookups.len()];
+    pub fn with_lookups(scan: &'a Scan, lookups: Vec<Lookup<'a>>, joined: &'a [Joined], needed_after: impl IntoIterator<Item = usize>, filtering: Filtering) -> Self {
+        let mut needed = vec![false; scan.columns.len() + lookups.len() + joined.len()];
         for column in needed_after {
             needed[column] = true;
             let comparison = scan.columns.get(column).and_then(|column| column.comparison);
@@ -230,13 +248,15 @@ impl<'a> Filters<'a> {
             reads + if let Filter::Lookup(..) = filter { LOOKUP } else { 0.0 }
         };
         let order = Shared::new(filters[..any_order].iter().map(time));
-        let comparison = |column: &PipelineColumn| column.comparison.map(|(op, columns)| TextComparison { op, columns, kernel: OnceLock::new() });
+        let of_joined = |joined: &Joined| if let Joined::Comparison(op, columns) = joined { Some((*op, *columns)) } else { None };
+        let comparisons = scan.columns.iter().map(|column| column.comparison).chain((0..count).map(|_| None)).chain(joined.iter().map(of_joined));
         Filters {
             filters,
             needed_after: needed,
             any_order,
             order,
-            comparisons: scan.columns.iter().map(comparison).chain((0..count).map(|_| None)).collect(),
+            comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
+            joined,
             filtering,
             few_left: Default::default(),
         }
@@ -372,10 +392,11 @@ const SLACK: usize = ROWS_PER_STEP;
 impl<'a> Batch<'a> {
     pub fn new(filters: &'a Filters<'a>, columns: &[PipelineColumn]) -> Self {
         let lookups = filters.filters.iter().filter(|filter| matches!(filter, Filter::Lookup(..))).count();
-        let count = columns.len() + lookups;
+        let count = columns.len() + lookups + filters.joined.len();
+        let of_joined = |joined: &Joined| if let Joined::Row { ty, .. } = joined { *ty } else { ColumnType::Int32 };
         let mut batch = Batch {
             filters,
-            types: columns.iter().map(|column| column.ty).chain((0..lookups).map(|_| ColumnType::Int32)).collect(),
+            types: columns.iter().map(|column| column.ty).chain((0..lookups).map(|_| ColumnType::Int32)).chain(filters.joined.iter().map(of_joined)).collect(),
             order: (0..filters.filters.len()).collect(),
             choice: (filters.any_order > 1 && filters.filtering != Filtering::AnyOrder).then(|| Order::new(&filters.order)),
             last: vec![],
@@ -487,7 +508,7 @@ impl<'a> Batch<'a> {
                 let kept = unsafe { lookup.run(&mut self.columns, count, self.left.as_deref(), &mut self.numbers, buffers)? };
                 // From here on, this is like a column that was read for all rows.
                 let matches = ColumnBatch { values: buffers.matches.as_ptr().cast(), valid: null() };
-                self.whole[self.types.len() - self.lookups.len() + lookup_number] = Some(matches);
+                self.whole[self.types.len() - filters.joined.len() - self.lookups.len() + lookup_number] = Some(matches);
                 kept
             }
         };
@@ -520,6 +541,14 @@ impl<'a> Batch<'a> {
                 self.load(source, &comparison.columns, position)?;
                 let (sides, rows) = (comparison.columns.map(|side| self.columns[side]), self.count());
                 self.columns[column] = self.picked[column].compare(comparison, sides, rows);
+                continue;
+            }
+            let first_joined = self.types.len() - self.filters.joined.len();
+            if let Some(Joined::Row { rows, values, ty }) = column.checked_sub(first_joined).map(|number| &self.filters.joined[number]) {
+                self.load(source, &[*rows], position)?;
+                // Nobody else looks at these while the slice exists. After them come some more, which are also numbers of rows.
+                let rows = unsafe { from_raw_parts(self.columns[*rows].values.cast::<u32>(), self.count()) };
+                self.columns[column] = self.picked[column].pick(*values, *ty, rows);
                 continue;
             }
             debug_assert!(!self.is_partial[column], "nothing is read twice");

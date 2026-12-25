@@ -11,21 +11,26 @@
 use super::{Finished, Joins, Stage};
 use std::{cmp::Reverse, collections::BTreeSet};
 
-/// What the rule can ask about tables that aren't finished. `checked` are always finished tables, in which the rows of the table are
-/// looked up.
-pub trait Estimates {
-    /// How many rows are left at most, as far as that's known without reading anything.
-    fn most_rows(&self, table: usize, checked: &[usize]) -> usize;
+/// The rows of a table that pass its filter, and have a match in some finished tables.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Left {
+    pub table: usize,
+    pub checked: Vec<usize>,
+}
 
-    /// About how many rows are left, for several tables at once. Something has to be read for that, unless it was before.
-    fn rows_left(&self, asked: &[(usize, Vec<usize>)]) -> Vec<f64>;
+/// What the rule can ask about tables that aren't finished.
+pub trait Estimates {
+    /// How many rows these are at most, as far as that's known without reading anything.
+    fn most(&self, left: &Left) -> usize;
+
+    /// About how many rows these are, for several tables at once. Something has to be read for that, unless it was before.
+    fn about(&self, left: &[Left]) -> Vec<f64>;
+
+    /// How many rows could be stored in the time that this takes. That's 0 if nothing has to be read anymore.
+    fn price(&self, left: &[Left]) -> usize;
 
     /// About how many rows of a table that pass its filter have the same key. This may have to read something as well.
     fn rows_per_key(&self, table: usize, keys: &BTreeSet<usize>) -> f64;
-
-    /// How many rows could be stored in the time that it takes to read what's needed for estimates about these tables. That's 0 if
-    /// everything is there already.
-    fn price(&self, tables: &[usize]) -> usize;
 }
 
 /// If a key has more rows than this, combining tables by it can make far more rows than there are in the end.
@@ -46,8 +51,8 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn checked(&self) -> Vec<usize> {
-        [&self.lookups[..], &self.filters].concat()
+    fn left(&self) -> Left {
+        Left { table: self.table, checked: [&self.lookups[..], &self.filters].concat() }
     }
 }
 
@@ -97,13 +102,11 @@ impl Joins {
             let most = if candidates.is_empty() { fewest.max(FEW_PER_KEY) } else { FEW_PER_KEY };
             candidates.extend(others.into_iter().filter(|(rows, _)| *rows <= most).map(|(_, other)| other));
         }
-        candidates.sort_by_cached_key(|candidate| (estimates.most_rows(candidate.table, &candidate.checked()), Reverse(candidate.keys.len())));
-        let tables: Vec<usize> = candidates.iter().map(|candidate| candidate.table).collect();
-        let most = estimates.most_rows(tables[0], &candidates[0].checked());
+        candidates.sort_by_cached_key(|candidate| (estimates.most(&candidate.left()), Reverse(candidate.keys.len())));
+        let left: Vec<Left> = candidates.iter().map(|candidate| candidate.left()).collect();
         let mut best = 0;
-        if tables.len() > 1 && most > estimates.price(&tables) {
-            let asked: Vec<_> = candidates.iter().map(|candidate| (candidate.table, candidate.checked())).collect();
-            let rows = estimates.rows_left(&asked);
+        if left.len() > 1 && estimates.most(&left[0]) > estimates.price(&left) {
+            let rows = estimates.about(&left);
             best = (0..rows.len()).min_by(|a, b| rows[*a].total_cmp(&rows[*b])).expect("there are some");
         }
         let mut next = candidates.swap_remove(best);
@@ -115,7 +118,7 @@ impl Joins {
     fn guess(&self, progress: &Progress, last: Option<usize>, estimates: &dyn Estimates) -> Candidate {
         let (ready, others) = self.candidates(progress, last);
         let candidates = if ready.is_empty() { others } else { ready };
-        let best = candidates.into_iter().min_by_key(|candidate| (estimates.most_rows(candidate.table, &[]), Reverse(candidate.keys.len())));
+        let best = candidates.into_iter().min_by_key(|candidate| (estimates.most(&Left { table: candidate.table, checked: vec![] }), Reverse(candidate.keys.len())));
         Candidate { filters: vec![], ..best.expect("there are always some") }
     }
 
@@ -160,9 +163,10 @@ impl Joins {
     fn worth_it(&self, Candidate { table, lookups, filters, .. }: &Candidate, finished: &[Finished], estimates: &dyn Estimates) -> Vec<usize> {
         let mut checked = lookups.clone();
         for filter in filters {
-            let share = if estimates.price(&[*table]) == 0 {
-                let with_filter = [&checked[..], &[*filter]].concat();
-                let rows = estimates.rows_left(&[(*table, checked.clone()), (*table, with_filter)]);
+            let without = Left { table: *table, checked: checked.clone() };
+            let with = Left { table: *table, checked: [&checked[..], &[*filter]].concat() };
+            let share = if estimates.price(std::slice::from_ref(&with)) == 0 {
+                let rows = estimates.about(&[without, with]);
                 rows[1] / rows[0]
             } else {
                 // If only some of its rows are left, that's probably also about how many of the keys are.

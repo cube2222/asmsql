@@ -11,8 +11,11 @@ use std::ops::Range;
 pub const PLACES: usize = 64;
 pub const ROWS: usize = 256;
 
-/// The most row groups that are looked at.
-const PARTS: usize = 16;
+/// The most and the fewest row groups that are looked at, unless there are fewer.
+const PARTS: Range<usize> = 4..16;
+
+/// About how many bytes a sample may read, if that's enough for the fewest row groups.
+const BYTES: usize = 8 << 20;
 
 /// The fewest places that are far apart. If there are fewer row groups than this, some places are in the middle of them.
 const FAR_APART: usize = 8;
@@ -26,9 +29,9 @@ pub fn pick(count: usize, wanted: usize) -> impl Iterator<Item = usize> {
     (0..wanted).map(move |i| (2 * i + 1) * count / (2 * wanted))
 }
 
-/// The row groups to look at, by number.
-pub fn parts(count: usize) -> impl Iterator<Item = usize> {
-    pick(count, PARTS)
+/// The row groups to look at, by number, given how many bytes have to be read of all of them.
+pub fn parts(count: usize, bytes: usize) -> impl Iterator<Item = usize> {
+    pick(count, (BYTES * count / bytes.max(1)).clamp(PARTS.start, PARTS.end))
 }
 
 /// The rows to look at in one of `parts` row groups that has this many.
@@ -51,7 +54,7 @@ mod tests {
     #[test]
     fn places_are_in_order() {
         for rows in [1, 100, 2048, 5000, 16_384, 16_385, 20_000, 122_880, 1 << 20, 10_000_000] {
-            for parts in 1..=PARTS {
+            for parts in 1..=PARTS.end {
                 let places = places(rows, parts);
                 assert!(places.iter().all(|place| place.start < place.end && place.end <= rows && place.start % 64 == 0), "{rows} {parts} {places:?}");
                 assert!(places.windows(2).all(|pair| pair[0].end <= pair[1].start), "{rows} {parts} {places:?}");
@@ -69,5 +72,6 @@ mod tests {
         assert_eq!(pick(3, 16).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(pick(100, 4).collect::<Vec<_>>(), [12, 37, 62, 87]);
         assert_eq!(pick(0, 4).count(), 0);
+        assert_eq!([0, 80 << 20, 1 << 30].map(|bytes| parts(100, bytes).count()), [16, 10, 4]);
     }
 }

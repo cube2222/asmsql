@@ -25,7 +25,7 @@ mod text;
 mod totals;
 
 pub use batch::Filtering;
-pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Schema, Stage, Type};
+pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Schema, Stage, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use joins::JoinOptions;
 pub use kernels::Compiled;
@@ -360,13 +360,14 @@ impl Engine {
             Table::Memory(table) => {
                 let mut add = |morsel| sender.send(Ok(Morsel::Memory(morsel))).expect("the queue is open");
                 if part == Part::Sample { table.sample().for_each(&mut add) } else { table.morsels(*enough).for_each(&mut add) }
-                threads = threads.min(sender.len().max(1));
+                // A sample is done sooner than other threads could start.
+                threads = if part == Part::Sample { 1 } else { threads.min(sender.len().max(1)) };
                 drop(sender);
             }
             Table::Parquet(table) => {
                 let (mut morsels, pool) = (table.morsels(scan), self.read_buffers.clone());
                 if part == Part::Sample {
-                    table.sample(&mut morsels);
+                    table.sample(scan, &mut morsels);
                 }
                 let best = scan.best_first.as_ref().map(|(key, needed)| table.best_first(&mut morsels, key, *needed));
                 if let Some(bound) = best.clone().filter(|_| !scan.is_filtered) {

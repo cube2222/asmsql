@@ -16,5 +16,9 @@ name = "engines"
 harness = false
 
 [[bench]]
+name = "orders"
+harness = false
+
+[[bench]]
 name = "s3"
 harness = false

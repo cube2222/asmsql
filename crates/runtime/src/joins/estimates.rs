@@ -13,11 +13,10 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, KeyRows, ROWS_PER_STEP, SampledTable, Scan, Text};
+use compiler::{Estimates, KeyRows, Left, ROWS_PER_STEP, SampledTable, Scan, Text};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
 /// How many of the rows that pass a filter have their keys looked up.
@@ -48,7 +47,7 @@ struct Sample<'a> {
     passed: usize,
     /// How many of the latter are kept, and which of its places each one comes from.
     kept: usize,
-    places: Vec<u32>,
+    places: Vec<u64>,
     /// By the number of the key.
     keys: HashMap<usize, Keys>,
     /// For each finished table, which rows have a match there.
@@ -81,19 +80,26 @@ impl Keys {
 }
 
 impl Estimates for Asked<'_, '_> {
-    fn most_rows(&self, table: usize, checked: &[usize]) -> usize {
+    fn most(&self, Left { table, checked }: &Left) -> usize {
         let Run { tables, joins, finished, .. } = self.run;
-        rows_to_read(&tables[table], &joins.sampled(table, checked, finished).scan)
+        rows_to_read(&tables[*table], &joins.sampled(*table, checked, finished).scan)
     }
 
-    fn rows_left(&self, asked: &[(usize, Vec<usize>)]) -> Vec<f64> {
-        self.take_samples(asked);
-        let rows = |(table, checked): &(usize, Vec<usize>)| {
-            let most = self.most_rows(*table, checked) as f64;
+    fn about(&self, left: &[Left]) -> Vec<f64> {
+        self.take_samples(left.iter().filter(|left| self.is_missing(left)));
+        let rows = |left: &Left| {
+            let most = self.most(left) as f64;
             let mut samples = self.samples.0.borrow_mut();
-            samples.get_mut(table).map_or(most, |sample| sample.rows_left(self.run, checked).min(most))
+            samples.get_mut(&left.table).map_or(most, |sample| sample.rows_left(self.run, &left.checked).min(most))
         };
-        asked.iter().map(rows).collect()
+        left.iter().map(rows).collect()
+    }
+
+    fn price(&self, left: &[Left]) -> usize {
+        let missing = || left.iter().filter(|left| self.is_missing(left)).map(|left| self.run.tables[left.table].is_remote());
+        // Those that are somewhere else are read at the same time.
+        let times = if missing().any(|is_remote| is_remote) { REMOTE } else { missing().count() };
+        times * self.run.engine.options.joins.sample_price
     }
 
     fn rows_per_key(&self, table: usize, keys: &BTreeSet<usize>) -> f64 {
@@ -103,30 +109,30 @@ impl Estimates for Asked<'_, '_> {
             let bounds = self.run.joins.keys[*key].of[&table].bounds(&|column| schema.columns[column].bounds());
             (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
         };
-        let fewest = self.most_rows(table, &[]) as f64 / keys.iter().map(numbers).product::<f64>();
-        if fewest > 1.0 || self.price(&[table]) > self.most_rows(table, &[]) {
+        let all = Left { table, checked: vec![] };
+        let fewest = self.most(&all) as f64 / keys.iter().map(numbers).product::<f64>();
+        if fewest > 1.0 || self.run.engine.options.joins.sample_price > self.most(&all) {
             return fewest.max(1.0);
         }
-        self.take_samples(&[(table, vec![])]);
+        if !self.samples.0.borrow().contains_key(&table) {
+            self.take_samples([&all]);
+        }
         self.samples.0.borrow_mut().get_mut(&table).map_or(1.0, |sample| sample.rows_per_key(keys))
-    }
-
-    fn price(&self, tables: &[usize]) -> usize {
-        let samples = self.samples.0.borrow();
-        let missing = || tables.iter().filter(|table| !samples.contains_key(table)).map(|table| self.run.tables[*table].is_remote());
-        // Those that are somewhere else are read at the same time.
-        let times = if missing().any(|is_remote| is_remote) { REMOTE } else { missing().count() };
-        times * self.run.engine.options.joins.sample_price
     }
 }
 
 impl<'a> Asked<'_, 'a> {
-    /// For all tables that have none yet, at the same time. If one can't be read, it stays without: the same will happen again once
+    /// Whether it takes a sample to say something about these rows. If it's all of them, there's no need for that.
+    fn is_missing(&self, Left { table, checked }: &Left) -> bool {
+        let is_all = checked.is_empty() && self.run.joins.tables[*table].filter.is_empty();
+        !is_all && !self.samples.0.borrow().contains_key(table)
+    }
+
+    /// At the same time. If one can't be read, it stays without: the same will happen again once
     /// it's really needed, and is an error then.
-    fn take_samples(&self, asked: &[(usize, Vec<usize>)]) {
+    fn take_samples<'l>(&self, of: impl IntoIterator<Item = &'l Left>) {
         let run = self.run;
-        let missing = asked.iter().filter(|(table, _)| !self.samples.0.borrow().contains_key(table));
-        let plans: Vec<(usize, SampledTable)> = missing.map(|(table, checked)| (*table, run.joins.sampled(*table, checked, &run.finished))).collect();
+        let plans: Vec<(usize, SampledTable)> = of.into_iter().map(|Left { table, checked }| (*table, run.joins.sampled(*table, checked, &run.finished))).collect();
         let samples: Vec<Result<Sample>> = std::thread::scope(|scope| {
             let threads: Vec<_> = plans.iter().map(|(table, plan)| scope.spawn(|| run.sample(*table, plan))).collect();
             threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
@@ -141,9 +147,8 @@ impl<'a> Run<'a> {
         let Run { engine, memory, .. } = *self;
         let kernels: Vec<KeyKernel> = keys.iter().map(|(_, key)| KeyKernel::new(key)).collect();
         let needed = kernels.iter().flat_map(|kernel| kernel.reads().iter().copied());
-        let filters = Filters::with_lookups(scan, vec![], needed, Filtering::First);
-        let place = AtomicU32::new(0);
-        let start = || Ok(Worker::new(&kernels, Batch::new(&filters, &scan.columns), &place, memory));
+        let filters = Filters::with_lookups(scan, vec![], &[], needed, Filtering::First);
+        let start = || Ok(Worker::new(&kernels, Batch::new(&filters, &scan.columns), memory));
         // An error here mustn't cancel the whole query.
         let cancel = Cancel::new();
         let watch = engine.io.spawn({
@@ -179,8 +184,9 @@ fn rows_to_read(table: &Table, scan: &Scan) -> usize {
 /// What a thread has found.
 struct Found<'a> {
     rows: usize,
-    passed: usize,
-    places: Vec<u32>,
+    /// For each place, its number and how many rows passed there.
+    places: Vec<(u64, usize)>,
+    /// Of all these rows.
     keys: Vec<Keys>,
     texts: Texts<'a>,
 }
@@ -188,8 +194,8 @@ struct Found<'a> {
 struct Worker<'s, 'm> {
     kernels: &'s [KeyKernel<'s>],
     batch: Batch<'s>,
-    /// How many places all threads together have seen.
-    place: &'s AtomicU32,
+    /// The number of the next place. They are in the order of the table, so that a sample is the same every time.
+    place: u64,
     found: Found<'m>,
     /// Output of the kernels.
     numbers: Vec<i64>,
@@ -197,10 +203,10 @@ struct Worker<'s, 'm> {
 }
 
 impl<'s, 'm> Worker<'s, 'm> {
-    fn new(kernels: &'s [KeyKernel<'s>], batch: Batch<'s>, place: &'s AtomicU32, memory: &'m QueryMemory) -> Self {
+    fn new(kernels: &'s [KeyKernel<'s>], batch: Batch<'s>, memory: &'m QueryMemory) -> Self {
         let keys = kernels.iter().map(|kernel| Keys { width: kernel.rows.width, ..Keys::default() }).collect();
-        let found = Found { rows: 0, passed: 0, places: vec![], keys, texts: Texts::new(memory) };
-        Worker { kernels, batch, place, found, numbers: vec![], rows: vec![0; BATCH + ROWS_PER_STEP] }
+        let found = Found { rows: 0, places: vec![], keys, texts: Texts::new(memory) };
+        Worker { kernels, batch, place: 0, found, numbers: vec![], rows: vec![0; BATCH + ROWS_PER_STEP] }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
@@ -226,40 +232,50 @@ impl<'s, 'm> Worker<'s, 'm> {
 }
 
 impl Sink for Worker<'_, '_> {
+    fn start_morsel(&mut self, number: usize) {
+        // For a table in memory, several places can have the same one.
+        self.place = self.place.max((number as u64) << 32);
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
         if left > 0 {
             self.add(columns, left)?;
         }
         self.batch.end(left);
-        let place = self.place.fetch_add(1, Relaxed);
-        self.found.places.extend(std::iter::repeat_n(place, left));
+        self.found.places.push((self.place, left));
+        self.place += 1;
         self.found.rows += rows;
-        self.found.passed += left;
         Ok(())
     }
 }
 
 impl<'a> Sample<'a> {
     fn new(of: usize, found: Vec<Found<'a>>, keys: &[(usize, KeyRows)]) -> Self {
-        let sum = |count: fn(&Found) -> usize| found.iter().map(count).sum::<usize>();
-        let (rows, passed) = (sum(|found| found.rows), sum(|found| found.passed));
-        // Some from everywhere.
-        let kept: Vec<usize> = pick(passed, KEPT).collect();
-        let some = |all: &mut dyn Iterator<Item = u32>| kept.iter().scan(0, |next, row| {
-            let value = all.nth(row - *next);
-            *next = row + 1;
-            value
-        }).collect::<Vec<u32>>();
-        let places = some(&mut found.iter().flat_map(|found| found.places.iter().copied()));
+        // The rows that passed, each with its place, the thread that has it, and its number there.
+        let mut all: Vec<(u64, usize, usize)> = vec![];
+        for (thread, Found { places, .. }) in found.iter().enumerate() {
+            let rows = places.iter().flat_map(|(place, count)| std::iter::repeat_n(*place, *count));
+            all.extend(rows.enumerate().map(|(row, place)| (place, thread, row)));
+        }
+        all.sort_unstable();
+        let kept: Vec<(u64, usize, usize)> = pick(all.len(), KEPT).map(|i| all[i]).collect();
         let keys = keys.iter().enumerate().map(|(i, (number, key))| {
-            let width = key.width;
-            let all: Vec<i64> = found.iter().flat_map(|found| &found.keys[i].numbers).copied().collect();
-            let present: Vec<bool> = found.iter().flat_map(|found| &found.keys[i].present).copied().collect();
-            let numbers = kept.iter().flat_map(|row| &all[row * width..][..width]).copied().collect();
-            (*number, Keys { width, numbers, present: kept.iter().map(|row| present[*row]).collect() })
+            let of = |(_, thread, row): &(u64, usize, usize)| (&found[*thread].keys[i], *row);
+            let numbers = kept.iter().map(of).flat_map(|(keys, row)| keys.of(row)).copied().collect();
+            (*number, Keys { width: key.width, numbers, present: kept.iter().map(of).map(|(keys, row)| keys.present[row]).collect() })
         });
-        Sample { of, rows, passed, kept: kept.len(), places, keys: keys.collect(), matches: HashMap::new(), _texts: found.into_iter().map(|found| found.texts).collect() }
+        let keys = keys.collect();
+        Sample {
+            of,
+            rows: found.iter().map(|found| found.rows).sum(),
+            passed: all.len(),
+            kept: kept.len(),
+            places: kept.iter().map(|(place, ..)| *place).collect(),
+            keys,
+            matches: HashMap::new(),
+            _texts: found.into_iter().map(|found| found.texts).collect(),
+        }
     }
 
     /// The rows that have all of these keys, and what these are together.
@@ -290,7 +306,7 @@ impl<'a> Sample<'a> {
     /// About how many rows have the same key as a random one.
     fn rows_per_key(&mut self, keys: &BTreeSet<usize>) -> f64 {
         let (rows, _) = self.together(keys);
-        let mut same = HashMap::<Vec<Vec<u8>>, Vec<u32>>::new();
+        let mut same = HashMap::<Vec<Vec<u8>>, Vec<u64>>::new();
         for row in &rows {
             let key = keys.iter().map(|key| self.keys[key].bytes(*row)).collect();
             same.entry(key).or_default().push(self.places[*row]);

@@ -29,10 +29,10 @@ pub use generate::{
     ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{Results, Rows};
-pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, Stage};
+pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, Left, Stage};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
+    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouping, Input, JoinedColumn, JoinedValue, KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Order, Output, OutputColumn, OverTable, Packed, Pipeline,
     PipelineColumn, Pipelines, Scan, Select, Step, Totals, Value,
 };
 pub use plan::{

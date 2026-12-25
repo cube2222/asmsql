@@ -13,7 +13,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. The agent in the workspace `order` makes range joins faster and tests more. After that: a single inequality for aggregates, once the general method of 3 is there |
 | 3 | **All other subqueries:** the column "Subqueries" there | [Merged](research/20261225-subqueries-plan.md#all-other-subqueries-as-built). The agent in the workspace `joins` measures them, breaks the code on purpose, and then adds the few kinds that are missing |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
-| 5 | **The [JSON type](#10-json-type)** | Running in the workspace `json-type`, with this [plan](research/20261225-json-type-plan.md) |
+| 5 | **The [JSON type](#10-json-type)** | The [first of three steps](research/20261225-json-type-plan.md#the-first-step-as-built) is merged. The others are being built in the workspace `json-type` |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Next, by the agent for 3, because it changes the same files |
 | 7 | **`WITH RECURSIVE`** at the very end. All other kinds of `WITH` work | |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
@@ -37,6 +37,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 ### For Kuba afterwards
 
 - **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have choices that nobody agreed to yet. The most visible one: comparing JSON with text looks for strings, so `m = '5'` finds `"5"` and not the number 5, unlike in DuckDB.
+- **`n->>'x'::INTEGER` casts the field,** because `->` and `->>` come before `::` for us. In DuckDB, it casts `'x'`, so there, it needs brackets. Queries with brackets mean the same in both.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
@@ -45,7 +46,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### Good to know
 
-- **GitHub** has everything up to subqueries of all kinds, and `stddev`. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
+- **GitHub** has everything up to subqueries of all kinds, `stddev`, and the first step of the JSON type. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
@@ -295,6 +296,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/expression.rs   expressions: names, constants, aggregates
   src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
   src/front_end/subqueries.rs, values.rs  subqueries, and `VALUES`
+  src/front_end/json.rs         `->`, `->>` and paths
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
   src/front_end/level.rs        the rows of a query while subqueries are joined with them
   src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
@@ -310,7 +312,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables, and `links.rs` for joins that aren't inner ones
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
-  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, and `regex/` for regular expressions, from the pattern to the code
+  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, `json/` for finding and checking JSON values, and `regex/` for regular expressions, from the pattern to the code
   src/calendar.rs             functions of dates, such as the year or the start of a month
   src/print.rs                how values look as text
   src/interpret.rs            slow interpreter for pipelines

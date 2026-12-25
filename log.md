@@ -2,6 +2,21 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 09:11: a type for JSON, step 1 of 3
+
+- **Nested JSON has a type of its own now,** and you can get values out: `n->'x'`, `n->>'x'`, `n.x.y`, `n['x']`, `n->'$.list[1]'`, in any depth. It works in filters, groups, joins and subqueries.
+- **`text::JSON`** works as well, and checks that the text is valid.
+- **Reading JSON files without nested fields** is as fast as before, within 0.6%.
+- **A choice for you to look at:** `n->>'x'::INTEGER` casts the field for us, while DuckDB casts `'x'`. With brackets, both do the same.
+- **Next for JSON:** comparing fields that have several types, such as `m = 5`, and casts right from the field.
+
+**Not merged yet, but close:**
+
+- **Range joins** such as `l.v BETWEEN s.id AND s.id + 2` went from 18.6 s of CPU time to 0.27 s, and DuckDB takes 12.1. On the five queries that were slow before, we take 2 to 46 times less than DuckDB now.
+- **`median`** works, with 1.9 to 14 times less CPU time than in DuckDB.
+
+[How the JSON type works](research/20261225-json-type-plan.md#the-first-step-as-built)
+
 ## 08:48: subqueries, and all of TPC-H
 
 - **All 22 TPC-H queries run,** and all of them return the same as DuckDB. So do 61 of TPC-DS's 99, which are part of the tests now. The other 38 need `UNION` and the like (23), window functions (11), or `ROLLUP` (4).

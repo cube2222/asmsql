@@ -2,7 +2,7 @@
 
 For [step 10](../current_status.md#10-json-type). Kuba asked for it on 2026-12-25, and decided that nested objects are always `JSON`, and don't get types for their fields.
 
-**Status:** not started. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** the first of three steps is built since 2026-12-25: [the type, and getting values out](#the-first-step-as-built). Comparisons and casts come next. Kuba is away and hasn't seen the details, which are from Claude.
 
 ## What it's for
 
@@ -48,6 +48,17 @@ A value is still the text from the file, and is compared, grouped and returned a
 - **Straight to a number:** `(n->>'x')::DOUBLE` and `n->'x' > 5` convert the number in place, with the kernels of the reader, and never make a string.
 - **Several fields of the same object,** such as `n.a` and `n.b`, are one kernel that finds both, if that turns out to be worth it. The reader works like that already.
 - **Right from the file:** if a query only needs `n.x`, the reader could look for it right away, without first finding the end of `n`. That saves reading the rest of a large object, and is the last step.
+
+## The first step, as built
+
+**Built** on 2026-12-25: the type itself, everything with `->`, `->>`, `n.x`, `n['x']` and paths, the functions with other names for these, and casts from text.
+
+- **Which columns are JSON:** in JSON files, nested fields, fields with several types, and those that are always null in the sample, as in DuckDB. In Parquet files, columns that are labelled as JSON.
+- **One kernel for the whole path,** also for `n->'a'->'b'->>'c'`.
+- **`text::JSON` checks the text,** strictly by the standard. If it's invalid, that's an error, or null with `TRY_CAST`.
+- **`->` and `->>` come before everything else,** also before `::`. So `n->>'x'::INTEGER` casts the field, and `n->'x' = 1` compares it. In DuckDB 2.0.1, `::` comes first, so the first one casts `'x'` there. (Claude)
+- **JSON files without nested fields are as fast as before:** seven queries were within 0.6% in CPU time.
+- **Random, broken and cut-off texts** are tested against a simple version, also in the interpreter that checks all memory accesses.
 
 ## Testing
 

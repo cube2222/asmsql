@@ -87,6 +87,14 @@ pub struct Constants {
     pub columns: Vec<Vec<Expr>>,
 }
 
+impl Constants {
+    /// A single row without columns, and what that's like as a table.
+    pub fn row() -> (Origin, Schema) {
+        let schema = Schema { most_rows: 1, estimated_rows: 1, columns: vec![], unsupported: vec![] };
+        (Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), schema)
+    }
+}
+
 /// A query that has to run first.
 #[derive(Debug, PartialEq)]
 pub struct First {

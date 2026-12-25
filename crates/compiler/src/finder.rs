@@ -628,7 +628,7 @@ impl Slots<'_> {
     }
 
     /// Gets the strings of keys in the table into the cache. Comparing strings takes so many instructions that the CPU wouldn't start
-    /// with many of them at once. Only the first cache line of the first string, because the others usually follow.
+    /// with many of them at once. Only the start and the end of the first string, because what's in between follows.
     fn prefetch_texts(&self, f: &mut Builder, matches: Var<P>, found: Var<P>, len: Var<X>) {
         let size = f.constant::<X>(self.shape.width as u64 * 8);
         let row = |f: &mut Builder, i: Var<X>| {
@@ -648,6 +648,9 @@ impl Slots<'_> {
             let most = f.constant::<X>(SHORT_TEXT as u64);
             let start = f.select_p(len, Cond::Above, most, start, text);
             f.prefetch(start, 0);
+            let end = f.add_p(start, len);
+            let end = f.sub_p_imm(end, 1);
+            f.prefetch(end, 0);
         });
     }
 

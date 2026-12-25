@@ -26,14 +26,14 @@ pub enum KeyFilters {
     Never,
 }
 
-/// How many keys there have to be. With fewer, the whole table is in the cache.
-const ENOUGH_KEYS: usize = 1 << 16;
+/// How many keys there have to be. With fewer, it could hardly make a difference.
+const ENOUGH_KEYS: usize = 1 << 12;
 /// About how many keys a thread adds to the filter at once.
 const PART: usize = 1 << 14;
 /// How many keys share a word, at most.
 const KEYS_PER_WORD: usize = 8;
 /// How many batches a thread goes on until it measures again, and how many it measures for each of the two ways.
-const INTERVAL: usize = 64;
+const INTERVAL: usize = 128;
 const TRIAL: usize = 4;
 
 pub struct KeyFilter<'a> {

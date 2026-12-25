@@ -1,7 +1,7 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
+use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
 use crate::{
     Aggregate, Arithmetic, Bounds, Column, Comparison, Exact, Expr, ExprKind, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, Layout, Middle, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, SortKey, Spread, Step, Type, Value, Ways,
 };
@@ -76,70 +76,106 @@ pub fn middle(keys: &[Expr], value: &Expr, is_distinct: bool, facts: &Facts, tab
     let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
     let columns = select.output.columns.iter().copied().enumerate().filter(|(number, _)| needed.contains(number)).collect();
     let table = GroupTable { scan, columns, width: select.output.width, then };
-    Middle { select, group_bits, group_texts, is_distinct, table }
+    Middle { to: 0, select, group_bits, group_texts, is_distinct, table }
+}
+
+/// Groups that are complete, and all that's known about them.
+#[derive(Clone, Copy)]
+pub struct Complete<'a> {
+    pub query: &'a Query,
+    /// About the rows that were grouped.
+    pub facts: &'a Facts,
+    pub stored: &'a Stored,
+    /// If these are only the groups of one of several sets of keys. Whatever comes next is the same for all of them then.
+    pub view: Option<&'a View>,
+}
+
+impl Complete<'_> {
+    /// About the columns of the groups. For floats, that's about their order.
+    fn bounds(&self, number: usize) -> Bounds {
+        self.view.map_or_else(|| bounds(self.query, self.facts, number), |view| view.facts.bounds[number])
+    }
+
+    fn types(&self) -> Vec<Type> {
+        let own = || self.query.keys.iter().map(|key| key.ty).chain(self.query.aggregates.iter().map(|aggregate| aggregate.ty())).collect();
+        self.view.map_or_else(own, |view| view.columns.iter().map(|column| column.ty).collect())
+    }
+
+    /// Which of them pass, going by these columns.
+    pub fn having(&self) -> Option<&Expr> {
+        self.view.map_or(self.query.having.as_ref(), |view| view.having.as_ref())
+    }
+
+    fn rows(&self) -> [usize; 2] {
+        let known = |facts: &Facts| [facts.most_rows, facts.estimated_rows];
+        self.view.map_or_else(|| known(&facts(self.query, self.facts)), |view| known(&view.facts))
+    }
+
+    /// Whether there's only one, which isn't in a hash table.
+    fn is_single(&self) -> bool {
+        self.query.keys.is_empty() && self.view.is_none()
+    }
+
+    fn input(&self) -> Input {
+        if self.is_single() { Input::Groups } else { Input::Slots }
+    }
 }
 
 /// For queries about groups, once they are complete.
-pub fn of_groups(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
-    if ending.sort.iter().map(|key| &key.expr).chain(ending.outputs).chain(&query.having).any(|expr| expr.needs_table()) {
-        return through_table(query, ending, facts, stored);
+pub fn of_groups(complete: Complete, ending: &Ending) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
+    if ending.sort.iter().map(|key| &key.expr).chain(ending.outputs).chain(complete.having()).any(|expr| expr.needs_table()) {
+        return through_table(complete, ending);
     }
     let mut steps = Steps::default();
-    let mut groups = Groups::new(&mut steps, query, facts, stored);
-    let bounds = |number: usize| bounds(query, facts, number);
+    let mut groups = Groups::new(&mut steps, complete);
+    let bounds = |number: usize| complete.bounds(number);
     // A single row doesn't have to be sorted.
-    let having_can_fail = query.having.as_ref().is_some_and(|having| having.can_fail(&bounds));
-    let packing = if query.keys.is_empty() { None } else { Packing::new(ending, facts.estimated_rows, having_can_fail, &bounds) };
+    let having_can_fail = complete.having().is_some_and(|having| having.can_fail(&bounds));
+    let packing = if complete.is_single() { None } else { Packing::new(ending, complete.rows()[1], having_can_fail, &bounds) };
     // Before filtering, because a sum that doesn't fit is an error for every group. If nothing is filtered, most
     // aggregates can wait until they're needed, so that not all of them need a register at the same time.
-    let is_filtered = query.having.is_some() || packing.as_ref().is_some_and(|packing| packing.keeps_best);
+    let is_filtered = complete.having().is_some() || packing.as_ref().is_some_and(|packing| packing.keeps_best);
     let needed = columns(ending.sort.iter().map(|key| &key.expr).chain(ending.outputs), &bounds);
-    for number in 0..query.keys.len() + query.aggregates.len() {
-        if is_filtered || !needed.contains(&number) {
-            groups.column(&mut steps, number);
-        }
+    for number in (0..complete.types().len()).filter(|number| is_filtered || !needed.contains(number)) {
+        groups.column(&mut steps, number);
     }
     groups.filter(&mut steps);
     let output = finish(&mut steps, ending, packing.as_ref(), false, &mut |steps, input| groups.input(steps, input), &bounds);
-    // The only group isn't in a hash table.
-    let input = if query.keys.is_empty() { Input::Groups } else { Input::Slots };
-    let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
+    let rows = Pipeline { layout: complete.stored.layout.clone(), loops: vec![steps.build(complete.input())], ..Pipeline::default() };
     let output = Output { can_fail: rows.can_fail(), ..output };
     (rows, None, output)
 }
 
 /// The same if it needs groups as a table.
-fn through_table(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
-    let schema = as_table(query, facts);
-    let mut table = Table::new(&schema, query.having.as_ref());
+fn through_table(complete: Complete, ending: &Ending) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
+    let schema = as_table(complete);
+    let mut table = Table::new(&schema, complete.having());
     // A single row doesn't have to be sorted.
-    let sort = if query.keys.is_empty() { &[][..] } else { ending.sort };
+    let sort = if complete.is_single() { &[][..] } else { ending.sort };
     let Select { rows, output } = of_rows(&Ending { sort, ..*ending }, &mut table);
-    let (pipeline, table) = group_table(query, facts, stored, table, rows);
+    let (pipeline, table) = group_table(complete, table, rows);
     let can_fail = output.can_fail || pipeline.can_fail();
     (pipeline, Some(Box::new(table)), Output { can_fail, ..output })
 }
 
 /// Complete groups as a table.
-pub fn as_table(query: &Query, facts: &Facts) -> Schema {
-    let types = query.keys.iter().map(|key| key.ty).chain(query.aggregates.iter().map(|aggregate| aggregate.ty()));
+pub fn as_table(complete: Complete) -> Schema {
     let column = |(number, ty): (usize, Type)| {
-        let Bounds { min, max, nullable } = bounds(query, facts, number);
+        let Bounds { min, max, nullable } = complete.bounds(number);
         Column { name: String::new(), ty, nullable, min, max }
     };
-    let Facts { most_rows, estimated_rows, .. } = self::facts(query, facts);
-    Schema { most_rows, estimated_rows, columns: types.enumerate().map(column).collect(), unsupported: vec![] }
+    let [most_rows, estimated_rows] = complete.rows();
+    Schema { most_rows, estimated_rows, columns: complete.types().into_iter().enumerate().map(column).collect(), unsupported: vec![] }
 }
 
 /// Makes the rows of such a table. Everything that needs its columns has to be there already.
-pub fn group_table<T>(query: &Query, facts: &Facts, stored: &Stored, table: Table, then: T) -> (Pipeline, GroupTable<T>) {
-    let types: Vec<Type> = table.schema.columns.iter().map(|column| column.ty).collect();
+pub fn group_table<T>(complete: Complete, table: Table, then: T) -> (Pipeline, GroupTable<T>) {
     let scan = table.scan();
     let mut steps = Steps::default();
-    let mut groups = Groups::new(&mut steps, query, facts, stored);
+    let mut groups = Groups::new(&mut steps, complete);
     let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
     let (mut cells, mut columns) = (vec![], vec![]);
-    for (number, ty) in types.into_iter().enumerate() {
+    for (number, ty) in complete.types().into_iter().enumerate() {
         // Also those that aren't needed, because a sum that doesn't fit is an error for every group.
         let values = groups.column(&mut steps, number);
         if needed.contains(&number) {
@@ -152,8 +188,7 @@ pub fn group_table<T>(query: &Query, facts: &Facts, stored: &Stored, table: Tabl
     }
     let width = cells.len();
     steps.push(Step::Output { cells });
-    let input = if query.keys.is_empty() { Input::Groups } else { Input::Slots };
-    let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
+    let rows = Pipeline { layout: complete.stored.layout.clone(), loops: vec![steps.build(complete.input())], ..Pipeline::default() };
     (rows, GroupTable { scan, columns, width, then })
 }
 
@@ -243,56 +278,83 @@ pub fn facts(query: &Query, facts: &Facts) -> Facts {
 
 /// The keys and aggregates of a group. Each one is only calculated when it's needed, and then kept.
 pub struct Groups<'a> {
-    query: &'a Query,
-    facts: &'a Facts,
-    stored: &'a Stored,
+    of: Complete<'a>,
     /// If they are text, these are both of its numbers.
     keys: Vec<[Value; 2]>,
     aggregates: Vec<Option<[Value; 2]>>,
+    /// The same for the columns that whatever comes next has, if these are other ones.
+    viewed: Vec<Option<[Value; 2]>>,
 }
 
 impl<'a> Groups<'a> {
-    fn new(steps: &mut Steps, query: &'a Query, facts: &'a Facts, stored: &'a Stored) -> Self {
-        Groups { query, facts, stored, keys: keys(steps, facts, stored), aggregates: vec![None; query.aggregates.len()] }
+    pub fn new(steps: &mut Steps, of: Complete<'a>) -> Self {
+        let viewed = vec![None; of.view.map_or(0, |view| view.columns.len())];
+        Groups { of, keys: keys(steps, of.facts, of.stored), aggregates: vec![None; of.query.aggregates.len()], viewed }
     }
 
     /// Only those that pass the filter. All of their aggregates are calculated, because a sum that doesn't fit is an error for
     /// every group.
-    pub fn passing(steps: &mut Steps, query: &'a Query, facts: &'a Facts, stored: &'a Stored) -> Self {
-        let mut groups = Groups::new(steps, query, facts, stored);
-        (0..query.keys.len() + query.aggregates.len()).for_each(|number| {
-            groups.column(steps, number);
-        });
+    pub fn passing(steps: &mut Steps, of: Complete<'a>) -> Self {
+        let mut groups = Groups::new(steps, of);
+        (0..of.query.keys.len() + of.query.aggregates.len()).for_each(|number| _ = groups.own_column(steps, number));
         groups.filter(steps);
         groups
     }
 
     fn filter(&mut self, steps: &mut Steps) {
-        let Some(having) = &self.query.having else { return };
-        let (query, facts) = (self.query, self.facts);
+        let Complete { query, facts, .. } = self.of;
+        let Some(having) = &query.having else { return };
         for predicate in conjuncts(having, &|number| bounds(query, facts, number)).concat() {
-            steps.keep(&predicate, &mut |steps, input| self.input(steps, input));
+            steps.keep(&predicate, &mut |steps, input| of_columns(steps, input, &mut |steps, number| self.own_column(steps, number)));
+        }
+        if self.of.view.is_some() {
+            // From here on, columns have the numbers that they have for all sets.
+            steps.change_input();
         }
     }
 
-    /// An expression over the keys and aggregates.
+    /// An expression over the columns.
     pub fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
-        let (query, facts) = (self.query, self.facts);
-        steps.expression(&expr.simplified(&|number| bounds(query, facts, number)), &mut |steps, input| self.input(steps, input))
+        let of = self.of;
+        steps.expression(&expr.simplified(&|number| of.bounds(number)), &mut |steps, input| self.input(steps, input))
     }
 
     fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
-        steps.of_group(input, &mut |steps, input| match &input.kind {
-            ExprKind::Rest(text) => self.column(steps, text.column_number())[1],
-            _ => self.column(steps, input.column_number())[0],
-        })
+        of_columns(steps, input, &mut |steps, number| self.column(steps, number))
     }
 
     fn column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
+        let Some(view) = self.of.view else { return self.own_column(steps, number) };
+        if let Some(known) = self.viewed[number] {
+            return known;
+        }
+        let column = &view.columns[number];
+        let values = match column.kind {
+            ExprKind::Column(own) => self.own_column(steps, own),
+            ExprKind::Constant(constant) => [steps.constant(constant, column.ty); 2],
+            _ => [steps.add_bounded(Bounds::NULL, |out| Step::Null { out }); 2],
+        };
+        // Whatever comes next has to work for the values of all sets.
+        let bounds = Expr::column(number, column.ty).bounds(&|number| view.facts.bounds[number]);
+        let values = values.map(|value| if steps.bounds(value) == bounds { value } else { steps.add_bounded(bounds, |out| Step::Assume { out, value }) });
+        self.viewed[number] = Some(values);
+        values
+    }
+
+    /// Of just this grouping.
+    fn own_column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
         let Some(number) = number.checked_sub(self.keys.len()) else { return self.keys[number] };
-        let Groups { query, facts, stored, .. } = *self;
+        let Complete { query, facts, stored, .. } = self.of;
         *self.aggregates[number].get_or_insert_with(|| aggregated(steps, query, facts, stored, &query.aggregates[number]))
     }
+}
+
+/// Adds the step for a column of a group, or a function of one, given both numbers of a column.
+fn of_columns(steps: &mut Steps, input: &Expr, column: &mut dyn FnMut(&mut Steps, usize) -> [Value; 2]) -> Value {
+    steps.of_group(input, &mut |steps, input| match &input.kind {
+        ExprKind::Rest(text) => column(steps, text.column_number())[1],
+        _ => column(steps, input.column_number())[0],
+    })
 }
 
 /// The values of the query's keys. All of them, because they may have to fail.

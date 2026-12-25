@@ -112,6 +112,7 @@ impl Level {
         let groups = Plan::Aggregate {
             input: Box::new(rows),
             keys: keys.iter().map(own).collect(),
+            sets: vec![],
             aggregates: aggregates.iter().map(|aggregate| aggregate.map(&own)).collect(),
         };
         let query = context.add(Query::of_all(groups, &types));

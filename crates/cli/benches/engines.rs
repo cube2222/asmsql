@@ -463,6 +463,7 @@ fn queries() -> Vec<Query> {
     zstd_queries(&mut queries);
     grouping_queries(&mut queries);
     distinct_queries(&mut queries);
+    rollup_queries(&mut queries);
     sorting_queries(&mut queries);
     expression_queries(&mut queries);
     float_queries(&mut queries);
@@ -991,6 +992,36 @@ fn distinct_queries(queries: &mut Vec<Query>) {
         ("text, many keys", "SELECT repeated_urls, count(DISTINCT few) AS n FROM {} GROUP BY repeated_urls ORDER BY n DESC, repeated_urls LIMIT 10"),
         ("text, all pairs different", "SELECT repeated_urls, count(DISTINCT hex) AS n FROM {} GROUP BY repeated_urls ORDER BY n DESC, repeated_urls LIMIT 10"),
         ("text, rows", "SELECT DISTINCT repeated_urls, few FROM {} ORDER BY repeated_urls, few LIMIT 10"),
+    ] {
+        add(name, sql, Source::Files(texts()));
+    }
+}
+
+/// Several groupings of the same rows. In some of them, the largest one has much fewer groups than there are rows, and in others hardly fewer.
+fn rollup_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source| queries.push(Query { name: format!("rollup, {name}"), sql: sql.into(), source });
+    for (name, sql) in [
+        // Only by all keys, to compare with.
+        ("few groups, a single level", "SELECT repeated, a % 10 AS k, sum(random) AS n, count(*) FROM {} GROUP BY repeated, k ORDER BY n DESC LIMIT 10"),
+        ("many groups, a single level", "SELECT a % 1000 AS k, a, sum(random) AS n, count(*) FROM {} GROUP BY k, a ORDER BY n DESC LIMIT 10"),
+        ("nearly all different, a single level", "SELECT repeated, skewed, a, sum(random) AS n FROM {} GROUP BY repeated, skewed, a ORDER BY n DESC LIMIT 10"),
+        ("few groups", "SELECT repeated, a % 10 AS k, sum(random) AS n, count(*) FROM {} GROUP BY ROLLUP (repeated, k) ORDER BY n DESC LIMIT 10"),
+        ("many groups", "SELECT a % 1000 AS k, a, sum(random) AS n, count(*) FROM {} GROUP BY ROLLUP (k, a) ORDER BY n DESC LIMIT 10"),
+        ("one large group", "SELECT skewed, a % 10 AS k, sum(random) AS n, count(*) FROM {} GROUP BY ROLLUP (skewed, k) ORDER BY n DESC LIMIT 10"),
+        ("nearly all different", "SELECT repeated, skewed, a, sum(random) AS n FROM {} GROUP BY ROLLUP (repeated, skewed, a) ORDER BY n DESC LIMIT 10"),
+        ("nearly all different, eight keys", "SELECT repeated, a % 7 AS b, a % 11 AS c, skewed, a % 13 AS d, a % 17 AS e, a % 19 AS f, a, sum(random) AS n FROM {} GROUP BY ROLLUP (repeated, b, c, skewed, d, e, f, a) ORDER BY n DESC LIMIT 10"),
+        ("nulls", "SELECT some_nulls % 1000 AS b, mostly_nulls % 100 AS c, count(*) AS n, grouping(b) + grouping(c) AS level FROM {} GROUP BY ROLLUP (b, c) ORDER BY n DESC LIMIT 10"),
+        ("many aggregates", "SELECT repeated, a % 100 AS k, sum(random) AS n, avg(wide), min(sorted), max(sorted), count(some_nulls), sum(a) FROM {} GROUP BY ROLLUP (repeated, k) ORDER BY n DESC LIMIT 10"),
+        ("cube, few groups", "SELECT repeated, a % 10 AS b, skewed % 10 AS c, sum(random) AS n FROM {} GROUP BY CUBE (repeated, b, c) ORDER BY n DESC LIMIT 10"),
+        ("cube, many groups", "SELECT repeated, a % 1000 AS b, skewed % 100 AS c, sum(random) AS n FROM {} GROUP BY CUBE (repeated, b, c) ORDER BY n DESC LIMIT 10"),
+        ("two separate sets", "SELECT a, skewed, count(*) AS n FROM {} GROUP BY GROUPING SETS ((a), (skewed)) ORDER BY n DESC LIMIT 10"),
+        ("two separate sets, few groups", "SELECT repeated, a % 1000 AS k, count(*) AS n FROM {} GROUP BY GROUPING SETS ((repeated), (k)) ORDER BY n DESC LIMIT 10"),
+    ] {
+        add(name, sql, Source::Files(synthetic("duckdb_v2")));
+    }
+    for (name, sql) in [
+        ("text", "SELECT few, repeated_urls, count(*) AS c, sum(n) AS s FROM {} GROUP BY ROLLUP (few, repeated_urls) ORDER BY c DESC, s LIMIT 10"),
+        ("text, nearly all different", "SELECT few, repeated_urls, hex, count(*) AS c, sum(n) AS s FROM {} GROUP BY ROLLUP (few, repeated_urls, hex) ORDER BY c DESC, s LIMIT 10"),
     ] {
         add(name, sql, Source::Files(texts()));
     }

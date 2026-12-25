@@ -10,12 +10,13 @@ mod keys;
 mod links;
 mod order;
 mod output;
+mod sets;
 mod sides;
 mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
 use facts::Facts;
 pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
@@ -73,8 +74,8 @@ impl<'a> Parts<'a> {
         // Below that, there are groupings, each with a filter for its groups, and the filter of the table.
         let (mut last_filter, mut input) = below_filter(input);
         let mut queries = vec![];
-        while let Plan::Aggregate { input: rows, keys, aggregates } = input {
-            queries.push(Query { keys: keys.clone(), aggregates: aggregates.clone(), having: last_filter.cloned() });
+        while let Plan::Aggregate { input: rows, keys, sets, aggregates } = input {
+            queries.push(Query { keys: keys.clone(), sets: sets.clone(), aggregates: aggregates.clone(), having: last_filter.cloned() });
             (last_filter, input) = below_filter(rows);
         }
         queries.reverse();
@@ -91,7 +92,7 @@ impl<'a> Parts<'a> {
         let limit = ending.limit;
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
-            [query] if query.keys.is_empty() && !query.has_values_of_its_own() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
+            [query] if query.keys.is_empty() && query.sets.is_empty() && !query.has_values_of_its_own() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
             _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask, running)?)),
         };
         let output = kind.output();
@@ -122,9 +123,12 @@ pub(crate) struct RunningKey {
 }
 
 /// A part of a query that's about groups. Without keys, all rows are one group.
+#[derive(Clone)]
 struct Query {
     /// Of the table or the groups before, like the inputs of the aggregates.
     keys: Vec<Expr>,
+    /// See [`Plan::Aggregate`].
+    sets: Vec<KeySet>,
     aggregates: Vec<Aggregate>,
     /// Of the keys and aggregates, which are numbered in this order.
     having: Option<Expr>,
@@ -163,7 +167,7 @@ impl Query {
     /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys.
     fn only_value(&self) -> Option<&Expr> {
         let value = self.aggregates.first()?.distinct_value()?;
-        let is_only = self.keys.is_empty() && self.aggregates.iter().all(|aggregate| aggregate.distinct_value() == Some(value));
+        let is_only = self.keys.is_empty() && self.sets.is_empty() && self.aggregates.iter().all(|aggregate| aggregate.distinct_value() == Some(value));
         is_only.then_some(value)
     }
 }

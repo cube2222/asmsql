@@ -958,7 +958,7 @@ impl<'a> Context<'a> {
         let types: Vec<Type> = exprs.iter().map(|expr| expr.ty).collect();
         let keys = exprs.iter().map(|expr| expr.map_columns(position)).collect();
         let rows = Plan::Scan { origin: Origin::Query(query), schema: self.schema_of(query) };
-        let query = self.add(Query::of_all(Plan::Aggregate { input: Box::new(rows), keys, aggregates: vec![] }, &types));
+        let query = self.add(Query::of_all(Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: vec![] }, &types));
         (Values { query, types, names }, exprs)
     }
 

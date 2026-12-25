@@ -38,8 +38,8 @@ impl Joins {
 
     fn running(&self) -> Option<Running> {
         let above = operators(&self.rest);
-        let [Plan::Aggregate { keys, aggregates, .. }, above @ ..] = &above[..] else { return None };
-        if !self.links.is_empty() || !self.late.is_empty() {
+        let [Plan::Aggregate { keys, sets, aggregates, .. }, above @ ..] = &above[..] else { return None };
+        if !sets.is_empty() || !self.links.is_empty() || !self.late.is_empty() {
             return None;
         }
         let owner = |column: usize| if let ColumnOf::Table(table) = self.columns[column] { Some(table) } else { None };
@@ -74,6 +74,7 @@ impl Joins {
         let groups = Plan::Aggregate {
             input: Box::new(self.rest.source().clone()),
             keys: keys.iter().cloned().chain([row]).collect(),
+            sets: vec![],
             aggregates: aggregates.iter().map(of_pairs).chain([pairs.clone()]).collect(),
         };
         // The new key comes before all aggregates.

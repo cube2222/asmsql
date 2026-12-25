@@ -484,8 +484,10 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
         }
     }
     let input = Box::new(scan(&mut table, schema));
-    let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(|a| a.ty())).collect();
-    let mut plan = Plan::Aggregate { input, keys, aggregates };
+    let sets: Vec<KeySet> = if grouped && random.chance(40) { (0..1 + random.below(4)).map(|_| (0..keys.len()).filter(|_| random.chance(50)).collect()).collect() } else { vec![] };
+    let missing = (!sets.is_empty()).then_some(Type::Int32);
+    let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(missing).chain(aggregates.iter().map(|a| a.ty())).collect();
+    let mut plan = Plan::Aggregate { input, keys, sets, aggregates };
     let mut groups = Expressions::new(random, types.into_iter());
     if groups.random.chance(50) {
         plan = Plan::Filter { input: Box::new(plan), predicate: groups.condition(2) };
@@ -495,7 +497,7 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
         let keys: Vec<Expr> = (0..groups.random.below(3)).map(|_| groups.output()).collect();
         let aggregates: Vec<Aggregate> = (0..groups.random.below(4) + keys.is_empty() as usize).map(|_| groups.any_aggregate()).collect();
         let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(|a| a.ty())).collect();
-        plan = Plan::Aggregate { input: Box::new(plan), keys, aggregates };
+        plan = Plan::Aggregate { input: Box::new(plan), keys, sets: vec![], aggregates };
         groups = Expressions::new(groups.random, types.into_iter());
     }
     ending(&mut groups, plan)
@@ -1442,21 +1444,23 @@ fn rows(table: &BTreeMap<Vec<i64>, Vec<i64>>) -> Vec<Vec<i64>> {
 /// What was added to a grouping: by machine code, and by the interpreter.
 struct Added<'a> {
     grouping: &'a Grouping,
+    /// Where the constants of all pipelines are, because groups can have their addresses.
+    constants: &'a [Range<usize>],
     memory: Memory,
     expected: Results,
 }
 
 impl Added<'_> {
-    fn new<'a>(grouping: &'a Grouping, random: &mut Random) -> Added<'a> {
+    fn new<'a>(grouping: &'a Grouping, constants: &'a [Range<usize>], random: &mut Random) -> Added<'a> {
         let memory = Memory::new(&grouping.merge.layout, 0, 200, random);
         let expected = memory.results();
-        Added { grouping, memory, expected }
+        Added { grouping, constants, memory, expected }
     }
 
     /// Runs the other pipelines of the grouping, and returns the groups that are complete afterwards. `is_only` says whether the stage
     /// has no other groupings. Those would have the same keys in other partitions, so then it's always all of them.
     fn merged(self, is_only: bool, random: &mut Random, context: &dyn Fn() -> String) -> BTreeMap<Vec<i64>, Vec<i64>> {
-        let Added { grouping: Grouping { partition_groups, merge, .. }, memory, mut expected } = self;
+        let Added { grouping: Grouping { partition_groups, merge, .. }, constants, memory, mut expected } = self;
         let layout = &merge.layout;
         let same_partitions = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| -> BTreeMap<usize, Vec<Vec<i64>>> {
             partitions.into_iter().map(|(p, groups)| (p, groups.into_iter().map(|group| same_nan(&layout.fields, with_found(group, layout))).collect())).collect()
@@ -1470,7 +1474,7 @@ impl Added<'_> {
         let mut emptied = Memory::new(layout, 0, 200, random);
         let mut expected_emptied = emptied.results();
         partition_groups.interpret(Rows::Groups(&rows(&expected.table)), &mut expected_emptied).unwrap();
-        let ranges = [memory.ranges(), emptied.ranges()].concat();
+        let ranges = [constants, &memory.ranges(), &emptied.ranges()].concat();
         assert_eq!(run(partition_groups, false, &memory.table, memory.slots(), &mut emptied.state, ranges, random), DONE);
         assert_eq!([emptied.state[0].new_text_count, emptied.state[0].better_text_count], [0; 2]);
         let sort = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| partitions.into_iter().map(|(p, g)| (p, sorted(g))).collect::<BTreeMap<_, _>>();
@@ -1488,7 +1492,7 @@ impl Added<'_> {
         inputs.extend(expected.partitions.values().map(|groups| (write(layout, groups), groups.clone())));
         for (bytes, groups) in &inputs {
             merge.interpret(Rows::Groups(groups), &mut expected_merged).unwrap();
-            let ranges = [vec![range(bytes), range(&TEXTS.0)], memory.ranges(), merged.ranges()].concat();
+            let ranges = [constants, &[range(bytes), range(&TEXTS.0)], &memory.ranges(), &merged.ranges()].concat();
             assert_eq!(run(merge, false, bytes, bytes.len() / layout.size, &mut merged.state, ranges, random), DONE);
         }
         let result = same_nans(layout, &expected_merged.table);
@@ -1497,9 +1501,15 @@ impl Added<'_> {
     }
 }
 
+fn constant_texts(grouped: &Grouped) -> Vec<Range<usize>> {
+    let ways = grouped.groupings.iter().flat_map(|grouping| &grouping.next).filter_map(|(_, next)| if let Next::Rows(ways) = next { Some(ways) } else { None });
+    let steps = ways.flat_map(|ways| [&ways.aggregate, &ways.aggregate_new, &ways.partition_rows]).flat_map(|pipeline| &pipeline.loops).flat_map(|l| &l.steps);
+    steps.filter_map(|step| if let Step::Text { text, .. } = step { Some(text.memory()) } else { None }).collect()
+}
+
 #[test]
 fn groups() {
-    let (mut tested, mut with_stages, mut with_texts, mut by_text, mut failed, mut failed_between, mut failed_later) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut tested, mut with_stages, mut with_sets, mut with_texts, mut by_text, mut failed, mut failed_between, mut failed_later) = (0, 0, 0, 0, 0, 0, 0, 0);
     'queries: for seed in 0..6000 {
         let mut random = Random(seed);
         let random = &mut random;
@@ -1511,14 +1521,17 @@ fn groups() {
         let Ok((pipelines, schema)) = pipelines(random, &plan, mask) else { continue };
         tested += 1;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
-        let Grouped { scan, stages, rows: to_rows, output, .. } = &**grouped;
-        with_stages += (stages.len() > 1) as usize;
-        with_texts += stages.iter().flatten().any(|grouping| !grouping.merge.layout.texts.is_empty()) as usize;
+        let Grouped { scan, groupings, output, .. } = &**grouped;
+        let stages = groupings.last().unwrap().stage + 1;
+        with_stages += (stages > 1) as usize;
+        with_sets += (groupings.iter().map(|grouping| grouping.rows.len()).sum::<usize>() > 1) as usize;
+        with_texts += groupings.iter().any(|grouping| !grouping.merge.layout.texts.is_empty()) as usize;
         by_text += output.order.as_ref().is_some_and(|order| !order.texts.is_empty()) as usize;
-        let context = || format!("seed {seed}, {:?}\n{pipelines}", to_rows.layout);
+        let context = || format!("seed {seed}, {:?}\n{pipelines}", groupings.iter().map(|grouping| &grouping.merge.layout).collect::<Vec<_>>());
 
         // Some batches into the tables, and the same ones into partitions.
-        let mut added: Vec<Added> = stages[0].iter().map(|grouping| Added::new(grouping, random)).collect();
+        let constants = constant_texts(grouped);
+        let mut added: Vec<Added> = groupings.iter().map(|grouping| Added::new(grouping, &constants, random)).collect();
         for _ in 0..random.below(5) {
             let nulls = random.below(2) == 0;
             let batch = Batch::new(&pipelines.scan.columns, &schema, nulls, random);
@@ -1549,52 +1562,54 @@ fn groups() {
         }
 
         // At one of the stages, the sums become much larger.
-        let (large, times) = (random.below(stages.len()), times(random, schema.most_rows));
-        for (number, stage) in stages.iter().enumerate() {
-            let mut next: Vec<Added> = stages.get(number + 1).into_iter().flatten().map(|grouping| Added::new(grouping, random)).collect();
-            for (added, grouping) in std::mem::take(&mut added).into_iter().zip(stage) {
-                let layout = &grouping.merge.layout;
-                let times = if number == large { times } else { 1 };
-                let groups: Vec<_> = rows(&added.merged(stage.len() == 1, random, &context)).iter().map(|group| repeated(group, layout, &[], times)).collect();
-                if number == stages.len() - 1 {
-                    failed_later += !check_output(to_rows, output, &groups, random, &context) as usize;
-                }
-                for (Added { memory, expected, grouping }, way) in next.iter_mut().zip(&grouping.next) {
-                    let Next::Rows(ways) = way else {
-                        // That's up to the runtime.
-                        assert!(grouping.is_total);
-                        continue;
-                    };
-                    // Some of them into the table, and the others into partitions.
-                    for groups in groups.chunks(1 + random.below(40)) {
-                        let pipeline = random.pick(&[&ways.aggregate, &ways.aggregate_new, &ways.partition_rows]);
-                        let status = status(pipeline.interpret(Rows::Groups(groups), expected));
-                        // With empty slots in between.
-                        let mut slots = groups.to_vec();
-                        for _ in 0..random.below(80) {
-                            slots.insert(random.below(slots.len() + 1), vec![0; layout.fields.len()]);
-                        }
-                        let bytes = write(layout, &slots);
-                        let ranges = [vec![range(&bytes), range(&TEXTS.0)], memory.ranges()].concat();
-                        assert_eq!(run(pipeline, false, &bytes, slots.len(), &mut memory.state, ranges, random), status, "{}", context());
-                        if status != DONE {
-                            failed_between += 1;
-                            continue 'queries;
-                        }
-                        assert_eq!(memory.state[0].buffered as usize, groups.len());
-                        // The texts stay where they are.
-                        assert_eq!([memory.state[0].new_text_count, memory.state[0].better_text_count], [0; 2]);
+        // A later one may rely on a total being a single row.
+        let has_total = groupings[..groupings.len() - 1].iter().any(|grouping| grouping.is_total);
+        let (large, times) = (if has_total { 0 } else { random.below(stages) }, times(random, schema.most_rows));
+        for (number, grouping) in groupings.iter().enumerate() {
+            let layout = &grouping.merge.layout;
+            let is_only = groupings.iter().filter(|other| other.stage == grouping.stage).count() == 1;
+            let times = if grouping.stage == large { times } else { 1 };
+            // Others only get groups from those before them.
+            let groups = added.remove(0).merged(is_only, random, &context);
+            let groups: Vec<_> = rows(&groups).iter().map(|group| repeated(group, layout, &[], times)).collect();
+            for rows in &grouping.rows {
+                failed_later += !check_output(rows, output, &groups, random, &context) as usize;
+            }
+            for (to, way) in &grouping.next {
+                let Added { memory, expected, grouping, .. } = &mut added[to - number - 1];
+                let Next::Rows(ways) = way else {
+                    // That's up to the runtime.
+                    assert!(grouping.is_total);
+                    continue;
+                };
+                // Some of them into the table, and the others into partitions.
+                for groups in groups.chunks(1 + random.below(40)) {
+                    let pipeline = random.pick(&[&ways.aggregate, &ways.aggregate_new, &ways.partition_rows]);
+                    let status = status(pipeline.interpret(Rows::Groups(groups), expected));
+                    // With empty slots in between.
+                    let mut slots = groups.to_vec();
+                    for _ in 0..random.below(80) {
+                        slots.insert(random.below(slots.len() + 1), vec![0; layout.fields.len()]);
                     }
+                    let bytes = write(layout, &slots);
+                    let ranges = [&constants[..], &[range(&bytes), range(&TEXTS.0)], &memory.ranges()].concat();
+                    assert_eq!(run(pipeline, false, &bytes, slots.len(), &mut memory.state, ranges, random), status, "{}", context());
+                    if status != DONE {
+                        failed_between += 1;
+                        continue 'queries;
+                    }
+                    assert_eq!(memory.state[0].buffered as usize, groups.len());
+                    // The texts stay where they are.
+                    assert_eq!([memory.state[0].new_text_count, memory.state[0].better_text_count], [0; 2]);
                 }
             }
-            added = next;
         }
     }
     println!(
-        "{tested} queries, {with_stages} with several stages, {with_texts} with texts, {by_text} that sort by them, {failed} that failed, {failed_between} \
+        "{tested} queries, {with_stages} with several stages, {with_sets} with several sets of keys, {with_texts} with texts, {by_text} that sort by them, {failed} that failed, {failed_between} \
          between two stages, and {failed_later} at the end"
     );
-    assert!(tested > 3000 && with_stages > 1000 && with_texts > 500 && by_text > 200 && (400..3000).contains(&failed) && failed_between > 50 && failed_later > 100);
+    assert!(tested > 3000 && with_stages > 1000 && with_sets > 500 && with_texts > 500 && by_text > 200 && (400..3000).contains(&failed) && failed_between > 50 && failed_later > 100);
 }
 
 /// Values and counts only take 32 bits, and sums a single number, if the table's statistics prove that it's enough.
@@ -1607,7 +1622,7 @@ fn layouts() {
         let query = parse(sql, |_| Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns: Vec::clone(&columns), unsupported: vec![] })).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
-        let layout = &grouped.stages.last().unwrap()[0].merge.layout;
+        let layout = &grouped.groupings.last().unwrap().merge.layout;
         Ok::<_, Error>((layout.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), layout.size))
     };
     use FieldType::{Int32, Int64, Unsigned32};

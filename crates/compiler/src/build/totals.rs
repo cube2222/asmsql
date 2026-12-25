@@ -1,6 +1,6 @@
 //! Pipelines for queries without groups.
 
-use super::{Ending, Query, Table, groups::text_and_present, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
+use super::{Ending, Query, Table, groups::text_and_present, output::{self, Complete}, states::{Extreme, Kept, State, Stored}, steps::Steps};
 use crate::{Arithmetic, Input, Layout, OverTable, Step, Totals, Type};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
@@ -25,7 +25,7 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let texts = (!texts.is_empty()).then(|| extreme_texts(table, &stored.layout, &texts));
     let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);
     let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
-    let (rows, group_table, output) = output::of_groups(query, ending, &facts, &stored);
+    let (rows, group_table, output) = output::of_groups(Complete { query, facts: &facts, stored: &stored, view: None }, ending);
     Totals { aggregates, texts, passed, halves, rows, table: group_table, output }
 }
 

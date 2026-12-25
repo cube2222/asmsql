@@ -17,12 +17,17 @@ use super::{
     tables::TableScope,
     types, unsupported,
 };
-use crate::{Aggregate, Arithmetic, Error, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Result, Schema, Type};
+use crate::{
+    Aggregate, Arithmetic, Error, Expr, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Type,
+    plan::{missing_keys, type_of_missing_keys},
+};
 use sqlparser::ast;
-use std::collections::BTreeSet;
 
 /// How many sets a query can have. That's the limit in PostgreSQL as well.
 const MOST_SETS: usize = 4096;
+
+/// Which keys are missing is a number with a bit for each key, and there has to be some room for those that a subquery carries.
+const MOST_KEYS: usize = 50;
 
 /// The number of `grouping` has a bit for each of its arguments, and no sign.
 const MOST_ARGUMENTS: usize = 31;
@@ -130,8 +135,10 @@ pub struct Keys {
     pub exprs: Vec<Expr>,
     /// How each of them is written, see [`TableScope::with_places`].
     written: Vec<ast::Expr>,
+    /// The names after `GROUP BY`, and the keys that these are. They can be aliases of something in the result.
+    names: Vec<(String, usize)>,
     /// Which keys each set has.
-    sets: Vec<BTreeSet<usize>>,
+    sets: Vec<KeySet>,
     /// How many of the keys are for matching the groups of a subquery with the rows of the query around it. All sets have these, and they are the
     /// last ones.
     carried: usize,
@@ -140,18 +147,25 @@ pub struct Keys {
 impl Keys {
     /// `resolve` says how a key is written, if that's an alias or a number, and what it stands for.
     pub fn new(group_by: &GroupBy, mut resolve: impl FnMut(&ast::Expr) -> Result<(ast::Expr, Expr)>) -> Result<Self> {
-        let mut keys = Keys { exprs: vec![], written: vec![], sets: vec![], carried: 0 };
+        let mut keys = Keys { exprs: vec![], written: vec![], names: vec![], sets: vec![], carried: 0 };
         let mut numbers = vec![];
         for key in &group_by.keys {
             let (written, expr) = resolve(key)?;
             // It can make a difference which one of two columns of a subquery is missing, although both are the same.
             let is_same = |number: &usize| keys.exprs[*number] == expr && (group_by.sets.len() == 1 || keys.written[*number] == written);
             let known = (0..keys.exprs.len()).find(is_same);
-            numbers.push(known.unwrap_or_else(|| {
+            let number = known.unwrap_or_else(|| {
                 keys.exprs.push(expr);
                 keys.written.push(written);
                 keys.exprs.len() - 1
-            }));
+            });
+            numbers.push(number);
+            if let ast::Expr::Identifier(name) = key {
+                keys.names.push((name.value.to_lowercase(), number));
+            }
+        }
+        if group_by.sets.len() > 1 && keys.exprs.len() > MOST_KEYS {
+            return unsupported(format!("more than {MOST_KEYS} keys in `ROLLUP`, `CUBE` or `GROUPING SETS`"));
         }
         keys.sets = group_by.sets.iter().map(|set| set.iter().map(|key| numbers[*key]).collect()).collect();
         Ok(keys)
@@ -181,7 +195,7 @@ impl Keys {
 
     /// The column that says which keys are missing.
     fn missing(&self) -> Expr {
-        Expr::column(self.exprs.len(), if self.exprs.len() < 32 { Type::Int32 } else { Type::Int64 })
+        Expr::column(self.exprs.len(), type_of_missing_keys(self.exprs.len()))
     }
 
     /// The column of the key that an expression is, given its value.
@@ -205,13 +219,21 @@ impl Keys {
         self.sets.len() > 1
     }
 
-    /// The number that `grouping` returns, which has a bit for each argument.
+    /// The number that `grouping` returns, which has a bit for each argument. These can also be aliases, as in DuckDB.
     pub fn grouping(&self, expr: &ast::Expr, function: &ast::Function, mut resolve: impl FnMut(&ast::Expr) -> Result<Option<Expr>>) -> Result<Expr> {
         let arguments = unnamed_arguments(expr, function)?;
         if arguments.is_empty() || arguments.len() > MOST_ARGUMENTS {
             return unsupported(format!("`grouping` with {} arguments", arguments.len()));
         }
-        let number = |argument: &ast::Expr| Ok(resolve(argument)?.ok_or_else(|| Error::NotGrouped(argument.to_string()))?.column_number());
+        let number = |argument: &ast::Expr| match (resolve(argument), argument) {
+            (Ok(Some(key)), _) => Ok(key.column_number()),
+            (Ok(None), _) => Err(Error::NotGrouped(argument.to_string())),
+            (Err(error @ Error::UnknownColumn(_)), ast::Expr::Identifier(name)) => {
+                let known = self.names.iter().find(|(other, _)| name.value.eq_ignore_ascii_case(other));
+                known.map(|(_, number)| *number).ok_or(error)
+            }
+            (Err(error), _) => Err(error),
+        };
         let numbers = arguments.into_iter().map(number).collect::<Result<Vec<usize>>>()?;
         if self.sets.len() == 1 {
             return Ok(Expr::constant(0, Type::Int32));
@@ -235,49 +257,51 @@ impl Keys {
     /// The groups of all sets, given the plan for the rows and the types of its columns. If the rows depend on some values that a subquery
     /// carries, `values` are these.
     pub fn groups(&self, rows: Plan, types: &[Type], aggregates: &[Aggregate], values: Option<&Values>, context: &Context) -> Plan {
+        let groups = |rows: Plan, sets: Vec<KeySet>| Plan::Aggregate { input: Box::new(rows), keys: self.exprs.clone(), sets, aggregates: aggregates.to_vec() };
         if self.sets.len() == 1 {
-            return Plan::Aggregate { input: Box::new(rows), keys: self.exprs.clone(), aggregates: aggregates.to_vec() };
+            return groups(rows, vec![]);
         }
+        let is_total = |set: &KeySet| values.is_some() && set.len() == self.carried;
+        let (totals, others): (Vec<KeySet>, Vec<KeySet>) = self.sets.iter().cloned().partition(is_total);
+        let Some(values) = values.filter(|_| !totals.is_empty()) else { return groups(rows, others) };
         // All of them read the same rows.
         let rows = if rows.is_about_table() { rows } else { context.stored(Query::of_all(rows, types)) };
-        let queries = self.sets.iter().map(|set| context.add(self.groups_of(set, rows.clone(), aggregates, values, context))).collect();
-        let columns = self.types().into_iter().chain(aggregates.iter().map(|aggregate| aggregate.ty())).enumerate().map(|(number, ty)| (number.to_string(), ty));
+        let types: Vec<Type> = self.types().into_iter().chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
+        let others = (!others.is_empty()).then(|| Query::of_all(groups(rows.clone(), others), &types));
+        let totals = totals.iter().map(|set| self.total_for_each(set, rows.clone(), aggregates, values, context));
+        let queries = others.into_iter().chain(totals).map(|query| context.add(query)).collect();
+        let columns = types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));
         Plan::Scan { origin: Origin::Union { queries, compared: None }, schema: Schema::unknown(columns) }
     }
 
-    /// Those of a single one, with all columns.
-    fn groups_of(&self, set: &BTreeSet<usize>, rows: Plan, aggregates: &[Aggregate], values: Option<&Values>, context: &Context) -> Query {
+    /// The groups of a set that has no keys but the values that a subquery carries. Each of the values has a group then, also if there are no
+    /// rows for it:
+    ///
+    /// ```text
+    /// values LEFT JOIN (SELECT k, count(*) FROM rows GROUP BY k) ON values.k = k
+    /// ```
+    fn total_for_each(&self, set: &KeySet, rows: Plan, aggregates: &[Aggregate], values: &Values, context: &Context) -> Query {
         let keys: Vec<Expr> = set.iter().map(|number| self.exprs[*number].clone()).collect();
         let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
-        let mut groups = Plan::Aggregate { input: Box::new(rows), keys, aggregates: aggregates.to_vec() };
-        let mut columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
-        if let Some(values) = values.filter(|_| set.len() == self.carried) {
-            (groups, columns) = with_total_for_each(groups, &types, aggregates, values, context);
-        }
-        let aggregates = columns.split_off(set.len());
-        let key = |(number, key): (usize, &Expr)| set.iter().position(|other| *other == number).map_or(Expr::null(key.ty), |position| columns[position].clone());
-        let missing = (0..self.exprs.len()).fold(0, |bits, number| bits << 1 | !set.contains(&number) as i64);
-        let columns = self.exprs.iter().enumerate().map(key).chain([Expr::constant(missing, self.missing().ty)]).chain(aggregates);
-        Query::new(Plan::Project { input: Box::new(groups), columns: columns.collect() }, (0..self.types().len() + types.len() - set.len()).map(|number| number.to_string()).collect())
-    }
-}
+        let groups = Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: aggregates.to_vec() };
+        let groups = context.add(Query::of_all(groups, &types));
+        let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), schema };
+        let inputs = vec![input(values.query, values.schema()), input(groups, context.schema_of(groups))];
+        let count = set.len();
+        let same = |(number, ty): (usize, &Type)| types::same_or_null(Expr::column(number, *ty), Expr::column(count + number, *ty));
+        let on = types[..count].iter().enumerate().map(same).reduce(types::and);
+        let tree = JoinTree::Other { kind: JoinKind::Left, left: Box::new(JoinTree::Table(0)), right: Box::new(JoinTree::Table(1)), on };
 
-/// The groups of a set that has no keys but the values that a subquery carries. Each of the values has a group then, also if there are no rows for
-/// it. Returns the plan, and what the columns are there.
-fn with_total_for_each(groups: Plan, types: &[Type], aggregates: &[Aggregate], values: &Values, context: &Context) -> (Plan, Vec<Expr>) {
-    let groups = context.add(Query::of_all(groups, types));
-    let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), schema };
-    let inputs = vec![input(values.query, values.schema()), input(groups, context.schema_of(groups))];
-    let count = values.types.len();
-    let carried: Vec<Expr> = values.types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
-    let on = carried.iter().map(|value| types::same_or_null(value.clone(), Expr::column(count + value.column_number(), value.ty))).reduce(types::and);
-    let tree = JoinTree::Other { kind: JoinKind::Left, left: Box::new(JoinTree::Table(0)), right: Box::new(JoinTree::Table(1)), on };
-    let aggregates = aggregates.iter().enumerate().map(|(number, aggregate)| {
-        let value = Expr::column(2 * count + number, aggregate.ty());
-        // The count of nothing is 0, and all others are null.
-        if matches!(aggregate, Aggregate::CountRows | Aggregate::Count(_)) { types::first_present(vec![value, Expr::constant(0, aggregate.ty())]) } else { value }
-    });
-    (Plan::Join { inputs, tree }, carried.into_iter().chain(aggregates).collect())
+        let key = |(number, key): (usize, &Expr)| set.iter().position(|other| *other == number).map_or(Expr::null(key.ty), |position| Expr::column(position, key.ty));
+        let aggregates = aggregates.iter().enumerate().map(|(number, aggregate)| {
+            let value = Expr::column(2 * count + number, aggregate.ty());
+            // The count of nothing is 0, and all others are null.
+            if aggregate.is_count() { types::first_present(vec![value, Expr::constant(0, aggregate.ty())]) } else { value }
+        });
+        let columns: Vec<Expr> = self.exprs.iter().enumerate().map(key).chain([missing_keys(self.exprs.len(), set)]).chain(aggregates).collect();
+        let names = (0..columns.len()).map(|number| number.to_string()).collect();
+        Query::new(Plan::Project { input: Box::new(Plan::Join { inputs, tree }), columns }, names)
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +344,7 @@ mod tests {
         let keys = |sets: &[&[usize]]| Keys {
             exprs: (0..3).map(|number| Expr::column(number, Type::Int64)).collect(),
             written: vec![],
+            names: vec![],
             sets: sets.iter().map(|set| set.iter().copied().collect()).collect(),
             carried: 0,
         };

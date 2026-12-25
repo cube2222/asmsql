@@ -86,8 +86,8 @@ impl Plan {
             Plan::Limit { .. } => None,
             Plan::Filter { input, .. } | Plan::Sort { input, .. } => input.before_grouping(expr),
             Plan::Project { input, columns } => input.before_grouping(expr.with_columns(&|number| columns[number].clone())),
-            Plan::Aggregate { input, keys, .. } => {
-                let is_about_keys = expr.column_numbers().iter().all(|number| *number < keys.len());
+            Plan::Aggregate { input, keys, sets, .. } => {
+                let is_about_keys = expr.column_numbers().iter().all(|number| *number < keys.len() && sets.iter().all(|set| set.contains(number)));
                 is_about_keys.then(|| expr.with_columns(&|number| keys[number].clone())).and_then(|expr| input.before_grouping(expr))
             }
         }

@@ -195,12 +195,34 @@ pub enum Plan {
     Filter { input: Box<Plan>, predicate: Expr },
     /// Makes a row for each distinct combination of the keys, or a single one if there are no keys.
     /// Its columns are the keys, and then the aggregates.
-    Aggregate { input: Box<Plan>, keys: Vec<Expr>, aggregates: Vec<Aggregate> },
+    ///
+    /// If there are some `sets`, it does that once for each of them, only with the keys whose numbers are in there. The others are null then,
+    /// and after the keys comes one more column that says which ones these are, see [`missing_keys`].
+    Aggregate { input: Box<Plan>, keys: Vec<Expr>, sets: Vec<KeySet>, aggregates: Vec<Aggregate> },
     /// With `first_of_each`, some rows can already be left out, but don't have to be.
     Sort { input: Box<Plan>, keys: Vec<SortKey>, first_of_each: Option<FirstOfKeys> },
     /// Skips `offset` rows, and keeps at most `rows` of the others. If the input is sorted, the first ones.
     Limit { input: Box<Plan>, offset: usize, rows: Option<usize> },
     Project { input: Box<Plan>, columns: Vec<Expr> },
+}
+
+/// The numbers of the keys that rows are grouped by.
+pub type KeySet = BTreeSet<usize>;
+
+/// What the column after the keys has in the groups of a set, given how many keys there are: a number with a bit for each of them, which is 1 if
+/// the set doesn't have it. The last key has the lowest bit.
+pub fn missing_keys(keys: usize, set: &KeySet) -> Expr {
+    let bits = (0..keys).fold(0, |bits, key| bits << 1 | !set.contains(&key) as i64);
+    Expr::constant(bits, type_of_missing_keys(keys))
+}
+
+pub fn type_of_missing_keys(keys: usize) -> Type {
+    if keys < 32 { Type::Int32 } else { Type::Int64 }
+}
+
+/// How many columns come before the aggregates of a [`Plan::Aggregate`].
+pub fn columns_of_keys(keys: &[Expr], sets: &[KeySet]) -> usize {
+    keys.len() + !sets.is_empty() as usize
 }
 
 /// For each combination of values that this many of the first sort keys have, only this many of the first rows are needed.
@@ -1545,6 +1567,14 @@ impl Aggregate {
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
             Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),
+        }
+    }
+
+    pub fn is_count(&self) -> bool {
+        match self {
+            Aggregate::CountRows | Aggregate::Count(_) => true,
+            Aggregate::Distinct(of) => of.is_count(),
+            _ => false,
         }
     }
 

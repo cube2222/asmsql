@@ -299,26 +299,25 @@ pub struct Totals {
 /// A query with groups.
 #[derive(Debug)]
 pub struct Grouped {
-    /// From batches of the table to each grouping of the first stage.
+    /// From batches of the table to each grouping of the first stage, which are the first ones.
     pub scan: Vec<Ways<OverTable>>,
-    /// For medians: more rows of the second stage, which are also from the table.
+    /// For medians: more rows of groupings in later stages, which are also from the table.
     pub middles: Vec<Middle>,
-    /// Each stage gets its rows from the one before. Its groupings all get the same rows, and those of a single stage can work
-    /// at the same time. The last one only has one.
-    pub stages: Vec<Vec<Grouping>>,
+    /// In the order of their stages. Each of them only gets groups from earlier stages.
+    pub groupings: Vec<Grouping>,
     /// If set, any groups are right as long as there are this many, so the query doesn't need all of the table.
     pub enough: Option<usize>,
-    /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
-    pub rows: Pipeline,
-    /// If it's set, these are rows of this table instead.
+    /// If it's set, the groupings make rows of this table, and not of the result.
     pub table: Option<Box<GroupTable<OverTable>>>,
     pub output: Output,
 }
 
 /// The rows in the middle of each group. All rows of the table are sorted by the keys of the groups, and then by a value. Only one or two rows
-/// of each group are left after that, and these go to the grouping of the second stage.
+/// of each group are left after that, and these go to another grouping.
 #[derive(Debug)]
 pub struct Middle {
+    /// Its number. It's not in the first stage.
+    pub to: usize,
     /// Makes the rows, and sorts them. Without an order, all of them have the same value, and it doesn't matter which ones are left.
     pub select: Select,
     /// How many of the first bits of a row belong to the group, and how many of the first keys that are text.
@@ -343,18 +342,24 @@ pub struct GroupTable<T> {
     pub then: T,
 }
 
-/// Puts together the parts of each group that all threads have.
+/// Puts together the parts of each group that all threads have. Those of the same stage can work at the same time.
 #[derive(Debug)]
 pub struct Grouping {
+    pub stage: usize,
     /// From a hash table or a partition to other partitions.
     pub partition_groups: Pipeline,
     /// From hash tables and partitions to another hash table. Only takes the groups of a single
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
-    /// From groups that are complete to each grouping of the next stage.
-    pub next: Vec<Next>,
+    /// From groups that are complete to other groupings, with their numbers.
+    pub next: Vec<(usize, Next)>,
+    /// From the same groups to rows of the result or, if there's an order, to rows to sort. Several pipelines return them several times.
+    pub rows: Vec<Pipeline>,
     /// Whether there's always a group, also without any rows, because there are no keys.
     pub is_total: bool,
+    /// Whether its groups are only there for other groupings that merge them. Then they don't have to be complete, and a thread can pass them on
+    /// at any time.
+    pub passes_on: bool,
     pub running: Option<RunningGroups>,
 }
 
@@ -369,7 +374,7 @@ pub struct RunningGroups {
     pub descending: bool,
 }
 
-/// How complete groups are added to a grouping of the next stage.
+/// How complete groups are added to another grouping.
 #[derive(Debug)]
 pub enum Next {
     /// Each of them is a row.
@@ -1109,12 +1114,12 @@ impl fmt::Display for Pipelines {
                 (t.aggregates.iter().map(|a| ("aggregate", a)).chain(texts).collect(), vec![("rows", &t.rows)], &t.output)
             }
             Kind::Groups(g) => {
-                let groupings = g.stages.iter().flatten().flat_map(|grouping| {
+                let groupings = g.groupings.iter().flat_map(|grouping| {
                     let own = [("partition groups", &grouping.partition_groups), ("merge", &grouping.merge)];
-                    own.into_iter().chain(grouping.next.iter().flat_map(Next::named))
+                    own.into_iter().chain(grouping.next.iter().flat_map(|(_, next)| next.named())).chain(grouping.rows.iter().map(|rows| ("rows", rows)))
                 });
                 let middles = g.middles.iter().map(|middle| ("rows to sort", &middle.select.rows));
-                (g.scan.iter().flat_map(Ways::named).chain(middles).collect(), groupings.chain([("rows", &g.rows)]).collect(), &g.output)
+                (g.scan.iter().flat_map(Ways::named).chain(middles).collect(), groupings.collect(), &g.output)
             }
         };
         self.scan.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;

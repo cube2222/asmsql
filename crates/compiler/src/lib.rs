@@ -46,7 +46,7 @@ pub use pipeline::{
     Pipelines, RangeEnd, RangeFilter, RowFilter, RunningGroups, Scan, Select, Step, TextPart, Totals, Value, Ways, merged_spread,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, FirstOfKeys, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, FirstOfKeys, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use narrow::Narrowing;

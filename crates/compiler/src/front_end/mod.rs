@@ -418,12 +418,12 @@ fn distinct(input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Pl
         None => unsupported("`SELECT DISTINCT` that is sorted by something that isn't in the result"),
     });
     let sort = sort.collect::<Result<_>>()?;
-    let is_single_row = |plan: &Plan| matches!(plan, Plan::Aggregate { keys, .. } if keys.is_empty());
+    let is_single_row = |plan: &Plan| matches!(plan, Plan::Aggregate { keys, sets, .. } if keys.is_empty() && sets.is_empty());
     if is_single_row(&input) || matches!(&input, Plan::Filter { input, .. } if is_single_row(input)) {
         return Ok((input, outputs, vec![]));
     }
     let outputs = outputs.into_iter().map(|output| Output { expr: of_keys(output.expr).expect("it's one of the keys"), ..output }).collect();
-    Ok((Plan::Aggregate { input: Box::new(input), keys, aggregates: vec![] }, outputs, sort))
+    Ok((Plan::Aggregate { input: Box::new(input), keys, sets: vec![], aggregates: vec![] }, outputs, sort))
 }
 
 /// The value of an expression in `LIMIT` or `OFFSET`. Null means that there's no limit.
@@ -524,7 +524,7 @@ mod tests {
             plan => (plan, None),
         };
         let Plan::Project { input, columns } = plan(sql).unwrap().plan else { panic!("{sql}") };
-        let (Plan::Aggregate { input, keys, aggregates }, having) = filter(*input) else { panic!("{sql}") };
+        let (Plan::Aggregate { input, keys, aggregates, .. }, having) = filter(*input) else { panic!("{sql}") };
         Parts { filter: filter(*input).1, keys, aggregates, having, columns }
     }
 

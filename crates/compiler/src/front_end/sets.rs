@@ -118,11 +118,11 @@ impl<'a> SetOperation<'a> {
         let rows = Plan::Scan { origin, schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())) };
         let columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
         if is_union {
-            let plan = if self.is_all { rows } else { Plan::Aggregate { input: Box::new(rows), keys: columns.clone(), aggregates: vec![] } };
+            let plan = if self.is_all { rows } else { Plan::Aggregate { input: Box::new(rows), keys: columns.clone(), sets: vec![], aggregates: vec![] } };
             return Query::new(Plan::Project { input: Box::new(plan), columns }, names);
         }
         let [side, columns @ ..] = &columns[..] else { unreachable!("it was added") };
-        let groups = |aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(rows), keys: columns.to_vec(), aggregates };
+        let groups = |aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(rows), keys: columns.to_vec(), sets: vec![], aggregates };
         let names = names[1..].to_vec();
         let keys: Vec<Expr> = columns.iter().enumerate().map(|(number, key)| Expr::column(number, key.ty)).collect();
         let is_intersection = self.op == SetOperator::Intersect;
@@ -157,7 +157,7 @@ impl<'a> SetOperation<'a> {
         let are_same = |exprs: &[Expr]| exprs.iter().enumerate().all(|(number, expr)| *expr == Expr::column(number, expr.ty));
         let rows = match &**input {
             // Whoever wants different rows doesn't care whether they were different before.
-            Plan::Aggregate { input, keys, aggregates } if self.op == SetOperator::Union && !self.is_all && aggregates.is_empty() && are_same(keys) => input,
+            Plan::Aggregate { input, keys, sets, aggregates } if self.op == SetOperator::Union && !self.is_all && sets.is_empty() && aggregates.is_empty() && are_same(keys) => input,
             rows => rows,
         };
         match rows {

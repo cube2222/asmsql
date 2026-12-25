@@ -30,6 +30,14 @@ fn on_their_own() {
         "SELECT s, day, money, y, sum(money), avg(x), min(s), max(day), stddev(x), count(DISTINCT m), median(x) FROM a GROUP BY ROLLUP (s, day, money, y)",
         "SELECT x > 3, y / 2, count(*) FROM a GROUP BY CUBE (x > 3, y / 2)",
         "SELECT s FROM a GROUP BY ROLLUP (s)",
+        // Distinct values and medians.
+        "SELECT k, m, count(DISTINCT x) FROM a GROUP BY ROLLUP (k, m)",
+        "SELECT k, m, count(DISTINCT x), sum(DISTINCT y), count(DISTINCT s), sum(x), count(*) FROM a GROUP BY CUBE (k, m)",
+        "SELECT k, m, median(x) FROM a GROUP BY ROLLUP (k, m)",
+        "SELECT k, m, median(x), median(DISTINCT y), min(s), count(*) FROM a GROUP BY GROUPING SETS ((k), (m), ())",
+        "SELECT k, m, median(x), count(DISTINCT x), avg(DISTINCT x), count(money) FROM a GROUP BY CUBE (k, m)",
+        "SELECT k, count(DISTINCT x), median(x) FROM a WHERE x > 1000 GROUP BY ROLLUP (k)",
+        "SELECT k, m, count(DISTINCT m), count(DISTINCT k) FROM a GROUP BY CUBE (k, m)",
         // Which keys are missing.
         "SELECT k, m, x, grouping(k), grouping(m), grouping(x), grouping(k, m, x), grouping(x, k), grouping(m, k, x, k) FROM a GROUP BY CUBE (k, m, x)",
         "SELECT k, grouping(k), count(*) FROM a GROUP BY k",
@@ -47,6 +55,7 @@ fn on_their_own() {
         "SELECT k + 1, count(*) FROM a GROUP BY GROUPING SETS ((k), (k + 1))",
         "SELECT length(s), s, upper(s) || 'x', count(*) FROM a GROUP BY ROLLUP (s, length(s))",
         "SELECT k AS n, m, count(*) FROM a GROUP BY ROLLUP (n, 2)",
+        "SELECT k + 1 AS n, m, grouping(n, m), count(*) FROM a GROUP BY ROLLUP (n, m) HAVING grouping(n) = 0 ORDER BY grouping(m), 1, 2 LIMIT 9",
         "SELECT ((k)), count(*) FROM a GROUP BY ROLLUP ((k))",
         "SELECT * FROM (SELECT k, m FROM a) AS t GROUP BY ROLLUP (k, m)",
         // Constants, and two columns that are the same.
@@ -75,6 +84,10 @@ fn within_others() {
         "SELECT * FROM (SELECT k, m, count(*) AS n FROM a GROUP BY ROLLUP (k, m)) AS t WHERE k IS NULL AND n > 2",
         "SELECT m, max(n) FROM (SELECT k, m, count(*) AS n FROM a GROUP BY CUBE (k, m)) AS t GROUP BY m",
         "SELECT m, max(n), grouping(m) FROM (SELECT k, m, count(*) AS n FROM a GROUP BY CUBE (k, m)) AS t GROUP BY ROLLUP (m)",
+        "SELECT k, m, count(*) FILTER (WHERE x > 5), sum(x) FILTER (WHERE m = 1), count(DISTINCT x) FILTER (WHERE x < 9) FROM a GROUP BY ROLLUP (k, m)",
+        "SELECT id, (SELECT count(*) FROM (SELECT m, count(*) FILTER (WHERE x > 5) FROM b WHERE b.k = a.k GROUP BY ROLLUP (m)) AS t) FROM a",
+        // Window functions after them, in which a missing key is a partition of its own only together with `grouping`.
+        "SELECT k, m, median(sum(x)) OVER (PARTITION BY k, grouping(k)), count(*) OVER () FROM a GROUP BY CUBE (k, m) HAVING count(*) > 1",
         "SELECT t.k, t.n, b.id FROM (SELECT k, count(*) AS n FROM a GROUP BY ROLLUP (k)) AS t JOIN b ON b.k = t.k",
         "WITH t AS (SELECT k, m, sum(x) AS n FROM a GROUP BY ROLLUP (k, m)) SELECT p.k, p.n, q.n FROM t AS p JOIN t AS q ON p.k = q.k WHERE p.m IS NOT NULL AND q.m IS NULL",
         "SELECT id FROM a WHERE k IN (SELECT m FROM b GROUP BY ROLLUP (m))",
@@ -96,6 +109,7 @@ fn within_others() {
         "SELECT a.id, t.* FROM a, LATERAL (SELECT m, count(*) AS n, max(s) FROM b WHERE b.k < a.k GROUP BY ROLLUP (m) ORDER BY n DESC, m LIMIT 2) AS t",
         "SELECT a.id, t.* FROM a LEFT JOIN LATERAL (SELECT m, count(*) FROM b WHERE b.k = a.k GROUP BY CUBE (m) HAVING count(*) > 1) AS t ON true",
         "SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k GROUP BY ()) FROM a",
+        "SELECT a.id, t.* FROM a, LATERAL (SELECT m, count(DISTINCT x), median(y), max(s) FROM b WHERE b.k = a.k GROUP BY ROLLUP (m)) AS t",
     ]);
 }
 
@@ -155,4 +169,72 @@ fn random_query(columns: &[TestColumn], random: &mut Random) -> String {
     let filter = if random.below(3) == 0 { format!(" WHERE {} >= 0", random.pick(&filters).name) } else { String::new() };
     let having = if has_having { format!(" HAVING count(*) {} 3", random.pick(&["<", ">"])) } else { String::new() };
     format!("SELECT {} FROM t{filter} GROUP BY {sets}{having}", outputs.join(", "))
+}
+
+/// Enough groups for partitions, at several levels, and with threads that share the work.
+#[test]
+fn many_groups() {
+    let mut random = Random(3);
+    let rows = 300_000;
+    let mut column = |name: &str, below: usize, nulls: bool| {
+        let values = (0..rows).map(|_| (!nulls || random.below(20) > 0).then(|| random.below(below) as i64)).collect();
+        TestColumn::new(name, Type::Int32, values, nulls)
+    };
+    let mut columns = vec![column("few", 5, false), column("mid", 300, true), column("many", 100_000, true), column("x", 1000, false)];
+    let texts: Vec<String> = (0..50_000).map(|i| format!("{}{i}", ["", "a", "a longer text that isn't stored in place "][i % 3])).collect();
+    let values = (0..rows).map(|_| Some(random.below(texts.len()) as i64)).collect();
+    columns.push(TestColumn { texts, ..TestColumn::new("s", Type::Text, values, false) });
+    let mut queries = vec![];
+    for sets in ["ROLLUP (few, mid, many)", "ROLLUP (many, mid, few)", "CUBE (few, mid, many)", "GROUPING SETS ((many), (mid, few), (many, few))", "ROLLUP (mid, s, few)", "CUBE (s, many)"] {
+        let keys: Vec<&str> = ["few", "mid", "many", "s"].into_iter().filter(|key| sets.split(|char: char| !char.is_alphanumeric()).any(|word| word == *key)).collect();
+        let keys = keys.join(", ");
+        queries.push(format!("SELECT {keys}, count(*), sum(x), max(s) FROM t GROUP BY {sets} ORDER BY count(*) DESC, sum(x), {keys}, grouping({keys}) LIMIT 1000"));
+        queries.push(format!("SELECT g, count(*), sum(n), max(n), sum(d), min(s) FROM (SELECT grouping({keys}) AS g, count(*) AS n, count(DISTINCT x) AS d, min(s) AS s FROM t GROUP BY {sets}) AS u GROUP BY g"));
+    }
+    let directory = Directory::new("grouping-many");
+    let all = expected(&create_table(&columns, &directory.0), &queries);
+    for (name, mut engine) in grouping_engines().into_iter().filter(|(name, _)| !name.starts_with("bad")) {
+        engine.add("t", table(&columns));
+        for (sql, expected) in queries.iter().zip(&all) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// 1,024 of them. They take turns, so that not all have to be in memory at once.
+#[test]
+fn many_sets() {
+    let mut random = Random(4);
+    let columns: Vec<TestColumn> = (0..10).map(|i| TestColumn::new(format!("k{i}"), Type::Int32, (0..500).map(|_| Some(random.below(2) as i64)).collect(), false)).collect();
+    let keys = (0..10).map(|i| format!("k{i}")).collect::<Vec<_>>().join(", ");
+    let queries = [
+        format!("SELECT {keys}, count(*), sum(k3) FROM t GROUP BY CUBE ({keys}) ORDER BY count(*) DESC, {keys} LIMIT 500"),
+        format!("SELECT count(*), sum(n), sum(g) FROM (SELECT count(*) AS n, grouping({keys}) AS g FROM t GROUP BY CUBE ({keys})) AS u"),
+        "SELECT k0, k1, k2, k3, k4, k5, count(DISTINCT k6 + k7), median(k8 + k7), sum(k9) FROM t GROUP BY CUBE (k0, k1, k2, k3, k4, k5)".into(),
+    ];
+    let directory = Directory::new("grouping-many-sets");
+    let all = expected(&create_table(&columns, &directory.0), &queries);
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    queries.iter().zip(&all).for_each(|(sql, expected)| check(sql, engine.query(sql), expected));
+}
+
+/// Only the groups of the result have to fit, and not those that others are made from.
+#[test]
+fn sums_that_only_fit_in_the_end() {
+    const LARGE: i64 = i64::MAX - 5;
+    let rows = [(1, 1, LARGE), (1, 2, -LARGE), (2, 1, -LARGE), (2, 2, LARGE)];
+    let rows: Vec<(i64, i64, i64)> = rows.into_iter().flat_map(|row| [row; 3]).collect();
+    let column = |name: &str, of: &dyn Fn(&(i64, i64, i64)) -> i64| TestColumn::new(name, Type::Int64, rows.iter().map(|row| Some(of(row))).collect(), false);
+    let columns = [column("a", &|row| row.0), column("b", &|row| row.1), column("x", &|row| row.2)];
+    for (name, mut engine) in grouping_engines() {
+        engine.add("t", table(&columns));
+        let result = engine.query("SELECT a, b, sum(x) FROM t GROUP BY GROUPING SETS ((a), (b), ())").unwrap();
+        let expected = [[None, None, Some(0)], [None, Some(1), Some(0)], [None, Some(2), Some(0)], [Some(1), None, Some(0)], [Some(2), None, Some(0)]];
+        assert_eq!(crate::common::rows(&result), expected, "{name}");
+        for sets in ["ROLLUP (a, b)", "GROUPING SETS ((a, b), ())"] {
+            let result = engine.query(&format!("SELECT a, b, sum(x) FROM t GROUP BY {sets}"));
+            assert!(matches!(result, Err(runtime::Error::Compiler(compiler::Error::SumOverflow))), "{name}, {sets}");
+        }
+    }
 }

@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. This finds out which of them can do
 //! without storing their result, and which columns nobody needs.
 
-use crate::{Expr, ExprKind, JoinInput, Plan, Schema, SortKey, Type};
+use crate::{Expr, ExprKind, JoinInput, KeySet, Plan, Schema, SortKey, Type, plan::columns_of_keys};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -341,8 +341,8 @@ impl Plan {
         match self {
             Plan::Scan { .. } | Plan::Join { .. } => unreachable!("they don't have an input"),
             Plan::Filter { predicate, .. } => Plan::Filter { input, predicate: change(predicate) },
-            Plan::Aggregate { keys, aggregates, .. } => {
-                Plan::Aggregate { input, keys: all(keys), aggregates: aggregates.iter().map(|aggregate| aggregate.map(change)).collect() }
+            Plan::Aggregate { keys, sets, aggregates, .. } => {
+                Plan::Aggregate { input, keys: all(keys), sets: sets.clone(), aggregates: aggregates.iter().map(|aggregate| aggregate.map(change)).collect() }
             }
             Plan::Sort { keys, first_of_each, .. } => {
                 let keys = keys.iter().map(|key| SortKey { expr: change(&key.expr), ..key.clone() }).collect();
@@ -376,9 +376,11 @@ impl Plan {
             }
             Plan::Filter { input, predicate } if matches!(*input, Plan::Aggregate { .. }) => input.with_condition(predicate.and(condition)),
             Plan::Filter { input, predicate } => input.filtered(Some(predicate.and(condition))),
-            Plan::Aggregate { input, keys, aggregates } => {
+            Plan::Aggregate { input, keys, sets, aggregates } => {
+                let sets = sets_that_pass(sets, keys.len(), &condition);
                 // Without keys, there's a group even if there are no rows.
-                let is_about_keys = |part: &&Expr| !keys.is_empty() && !part.is_fallible() && part.column_numbers().iter().all(|number| *number < keys.len());
+                let is_in_all_sets = |number: &usize| *number < keys.len() && sets.iter().all(|set| set.contains(number));
+                let is_about_keys = |part: &&Expr| !keys.is_empty() && !part.is_fallible() && part.column_numbers().iter().all(is_in_all_sets);
                 let (before, after): (Vec<&Expr>, Vec<&Expr>) = condition.conjuncts().into_iter().partition(is_about_keys);
                 let before = before.into_iter().map(|part| part.with_columns(&|number| keys[number].clone())).reduce(Expr::and);
                 let after = after.into_iter().cloned().reduce(Expr::and);
@@ -386,7 +388,7 @@ impl Plan {
                     Some(before) => input.with_condition(before),
                     None => *input,
                 };
-                Plan::Aggregate { input: Box::new(input), keys, aggregates }.filtered(after)
+                Plan::Aggregate { input: Box::new(input), keys, sets, aggregates }.filtered(after)
             }
             Plan::Scan { .. } | Plan::Join { .. } => self.filtered(Some(condition)),
         }
@@ -434,8 +436,8 @@ impl Plan {
                 keys.iter_mut().for_each(|key| key.expr = renumbered(&key.expr));
                 (renumbered, needed)
             }
-            Plan::Aggregate { input, keys, aggregates } => {
-                let first = keys.len();
+            Plan::Aggregate { input, keys, sets, aggregates } => {
+                let first = columns_of_keys(keys, sets);
                 let kept: Vec<usize> = (0..first + aggregates.len()).filter(|number| *number < first || needed.contains(number)).collect();
                 *aggregates = kept[first..].iter().map(|number| aggregates[number - first].clone()).collect();
                 let of_input = keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).flat_map(|expr| expr.column_numbers()).collect();
@@ -448,6 +450,14 @@ impl Plan {
             Plan::Project { .. } => unreachable!("it's at the end"),
         }
     }
+}
+
+/// Those that can have a group for which a condition is true. For the others, it's not true because a key is null that they don't have. One of
+/// them always stays.
+fn sets_that_pass(sets: Vec<KeySet>, keys: usize, condition: &Expr) -> Vec<KeySet> {
+    let passes = |set: &&KeySet| !condition.needs(&|column| column < keys && !set.contains(&column), &|_| false);
+    let passing: Vec<KeySet> = sets.iter().filter(passes).cloned().collect();
+    if passing.is_empty() { sets.into_iter().take(1).collect() } else { passing }
 }
 
 impl Plan {
@@ -538,5 +548,26 @@ mod tests {
         assert_eq!(shape("SELECT max(x) FROM a", 0), "Scan Aggregate Filter Project");
         // It isn't possible after a limit, so the query around it checks it.
         assert_eq!(shape("SELECT k FROM a LIMIT 5", 0), "Scan Limit Project");
+        assert_eq!(shape("SELECT k, max(x) FROM a GROUP BY ROLLUP (k)", 0), "Scan Filter Aggregate Project");
+        assert_eq!(shape("SELECT coalesce(k, 7), max(x) FROM a GROUP BY ROLLUP (k)", 0), "Scan Aggregate Filter Project");
+    }
+
+    #[test]
+    fn sets_that_no_condition_allows() {
+        let sets = |condition: &str| {
+            let program = program(&format!("SELECT * FROM (SELECT k, x, count(*) AS n FROM a GROUP BY CUBE (k, x)) AS t WHERE {condition}"));
+            let plan = &program.queries[program.root].plan;
+            let Some(Plan::Aggregate { sets, .. }) = operators(plan).into_iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) else { panic!("{plan:?}") };
+            (shape(&program, program.root), sets.iter().map(|set| set.iter().map(|key| ["k", "x"][*key]).collect::<String>()).collect::<Vec<_>>().join(" "))
+        };
+        let before = |sets: &str| ("Scan Filter Aggregate Project".to_string(), sets.to_string());
+        let after = |sets: &str| ("Scan Aggregate Filter Project".to_string(), sets.to_string());
+        assert_eq!(sets("k > 5"), before("kx k"));
+        assert_eq!(sets("k > 5 AND x < 5"), before("kx"));
+        assert_eq!(sets("k IS NOT NULL"), before("kx k"));
+        assert_eq!(sets("k IS NULL"), after("kx k x "));
+        assert_eq!(sets("k > 5 OR x < 5"), after("kx k x"));
+        assert_eq!(sets("k IS NULL AND x > 5"), ("Scan Filter Aggregate Filter Project".into(), "kx x".into()));
+        assert_eq!(sets("n > 5"), after("kx k x "));
     }
 }

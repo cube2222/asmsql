@@ -34,13 +34,13 @@ impl Places {
 /// [`Input::running`](crate::Input::running).
 pub(super) fn complete_all<'a, T: Send>(
     stage: &'a [Shared<'a>],
-    threads: Vec<Vec<Collector<'a>>>,
+    collectors: Vec<Vec<Collector<'a>>>,
     starts: &[u32],
     (stop, cancel): (&Stop, &Cancel),
     start: impl Fn() -> Result<T> + Sync,
     take: impl Fn(&mut T, usize, &Table) -> Result<()> + Sync,
 ) -> Result<(Vec<T>, usize)> {
-    let [shared @ Shared { running: Some((add, running)), .. }] = stage else { return merge_all(stage, threads, stop, start, take) };
+    let [shared @ Shared { running: Some((add, running)), .. }] = stage else { return merge_all(stage, collectors, stop, start, take) };
     let (layout, count) = (shared.layout(), *starts.last().expect("it has the number of groups") as usize);
     let part = |first: usize| {
         let slots = PART.min(count - first);
@@ -60,7 +60,7 @@ pub(super) fn complete_all<'a, T: Send>(
         }
         Ok(())
     };
-    merge_all(stage, threads, stop, || Ok(()), copy)?;
+    merge_all(stage, collectors, stop, || Ok(()), copy)?;
 
     let add_to = |place: usize, before: usize| {
         let slots = places.at(place);

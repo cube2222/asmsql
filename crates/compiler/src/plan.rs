@@ -519,6 +519,14 @@ impl Expr {
         }
     }
 
+    /// The same expression with something else in place of some columns.
+    pub fn with_columns(&self, other: &dyn Fn(usize) -> Option<Expr>) -> Expr {
+        match self.kind {
+            ExprKind::Column(column) => other(column).unwrap_or_else(|| self.clone()),
+            _ => self.map_parts(|part| part.with_columns(other)),
+        }
+    }
+
     /// What's known about the numbers that stand for its values, given the columns of its input. For columns with
     /// floats, `input` is about their order, so it only says something about [`ExprKind::FloatOrder`].
     pub fn bounds(&self, input: &dyn Fn(usize) -> Bounds) -> Bounds {

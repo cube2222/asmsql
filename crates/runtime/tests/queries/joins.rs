@@ -678,7 +678,6 @@ fn unsupported_joins() {
         ("SELECT a.i FROM a JOIN b ON a.m = b.i", "joining DECIMAL(15, 2) with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.i + 1 = b.i", "joining BIGINT with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.s = b.i", "comparing VARCHAR with BIGINT"),
-        ("SELECT a.i FROM a LEFT JOIN b ON a.i = b.i", "`LEFT JOIN` and `RIGHT JOIN`"),
     ] {
         assert_eq!(run(&tables(), sql).unwrap_err(), format!("not supported: {expected}"), "{sql}");
     }

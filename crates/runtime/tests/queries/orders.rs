@@ -1,6 +1,6 @@
 //! Other orders to read the tables of a join in than the usual one. The benchmark for orders uses them as well.
 
-use runtime::{Finished, JoinRule, Joins, Stage};
+use runtime::{Finished, JoinRule, Joins, Progress, Stage};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
@@ -36,49 +36,55 @@ impl Choices {
     }
 }
 
+/// Goes from one possible stage to the next until all tables are joined. If that's not possible from somewhere, it starts again.
 fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices) -> Vec<Stage> {
-    let mut left: Vec<usize> = (0..joins.tables.len()).filter(|table| finished.iter().all(|finished| finished.stage.table != *table)).collect();
-    let is_looked_up = |table: usize| finished.iter().any(|finished| finished.stage.lookups.contains(&table));
-    let waiting = finished.iter().map(|finished| &finished.stage).filter(|stage| !is_looked_up(stage.table));
-    let mut waiting: Vec<(usize, BTreeSet<usize>)> = waiting.map(|stage| (stage.table, stage.keys.clone())).collect();
-    let mut stages: Vec<Stage> = vec![];
-    let shared = |a: usize, b: usize| &joins.keys_of(a) & &joins.keys_of(b);
-    // Any of the tables that can be used for that.
-    let filters = |table: usize, lookups: &[usize], stages: &[Stage], random: &mut Choices| {
-        let before = finished.iter().map(|finished| &finished.stage).chain(stages);
-        let can_filter = |stage: &&Stage| !lookups.contains(&stage.table) && stage.keys.is_subset(&joins.keys_of(table));
-        before.filter(can_filter).map(|stage| stage.table).filter(|_| random.below(2) == 0).collect::<Vec<usize>>()
-    };
-    let are_connected = |tables: &[usize]| {
-        let mut reached = vec![tables[0]];
-        while let Some(next) = tables.iter().find(|table| !reached.contains(table) && reached.iter().any(|other| !shared(**table, *other).is_empty())) {
-            reached.push(*next);
+    let start = Progress::new(joins, finished);
+    for _ in 0..1000 {
+        let (mut progress, mut stages) = (start.clone(), vec![]);
+        while !progress.is_done() && stages.len() < 3 * joins.tables.len() {
+            let tries = (0..30).map(|_| random_stage(joins, &progress, random));
+            let possible = tries.filter_map(|stage| {
+                let mut after = progress.clone();
+                after.add(&stage).then_some((stage, after))
+            });
+            let Some((stage, after)) = possible.into_iter().next() else { break };
+            stages.push(stage);
+            progress = after;
         }
-        reached.len() == tables.len()
-    };
-    while left.len() > 1 {
-        let table = random.pick(&left);
-        let others: Vec<usize> = left.iter().copied().filter(|other| *other != table).collect();
-        if !are_connected(&others) {
-            continue;
+        if progress.is_done() {
+            return stages;
         }
-        let parents: Vec<usize> = others.iter().copied().filter(|other| !shared(table, *other).is_empty()).collect();
-        let all: Vec<usize> = shared(table, random.pick(&parents)).into_iter().collect();
-        // Leaves out some of the keys now and then, which have to be compared at the end.
-        let first = random.pick(&all);
-        let keys: BTreeSet<usize> = all.iter().copied().filter(|key| *key == first || random.below(4) > 0).collect();
-        let lookups = waiting.extract_if(.., |(_, keys)| {
-            let has_others = others.iter().any(|other| keys.is_subset(&joins.keys_of(*other)));
-            keys.is_subset(&joins.keys_of(table)) && (!has_others || random.below(2) == 0)
-        });
-        let lookups: Vec<usize> = lookups.map(|(table, _)| table).collect();
-        let filters = filters(table, &lookups, &stages, random);
-        stages.push(Stage { table, lookups, filters, keys: keys.clone() });
-        waiting.push((table, keys));
-        left = others;
     }
-    let lookups: Vec<usize> = waiting.into_iter().map(|(table, _)| table).collect();
-    let filters = filters(left[0], &lookups, &stages, random);
-    stages.push(Stage { table: left[0], lookups, filters, keys: BTreeSet::new() });
-    stages
+    unreachable!("there's always a way: {joins:?} after {finished:?}")
+}
+
+/// Any stage, which may not be possible.
+fn random_stage(joins: &Joins, progress: &Progress, random: &mut Choices) -> Stage {
+    let waiting = &progress.waiting;
+    let stored: Vec<usize> = waiting.iter().copied().filter(|table| progress.can_be_read_again(*table)).collect();
+    let left: Vec<usize> = progress.left.iter().copied().collect();
+    let again = !stored.is_empty() && (left.is_empty() || random.below(3) == 0);
+    let table = random.pick(match (again, left.is_empty()) {
+        (true, _) => &stored,
+        (_, false) => &left,
+        _ => waiting,
+    });
+    let mark = (!waiting.is_empty() && random.below(3) == 0).then(|| random.pick(waiting));
+    let marks = mark.filter(|other| *other != table);
+    let is_last = marks.is_none() && left.iter().all(|other| *other == table) && random.below(2) == 0;
+    // Either what it has in common with another table on the same side, or the keys of a link.
+    let mut ways: Vec<BTreeSet<usize>> = (0..joins.tables.len()).filter(|other| *other != table && joins.tables[*other].side == joins.tables[table].side).map(|other| {
+        let all: Vec<usize> = (&joins.keys_of(table) & &joins.keys_of(other)).into_iter().collect();
+        // Leaves out some of the keys now and then, which have to be compared at the end.
+        let first = if all.is_empty() { 0 } else { random.pick(&all) };
+        all.iter().copied().filter(|key| *key == first || random.below(4) > 0).collect()
+    }).collect();
+    ways.extend(joins.links.iter().filter(|link| link.right == table || link.left.contains(&table)).map(|link| link.keys.clone()));
+    let keys = if is_last || marks.is_some() || ways.is_empty() { BTreeSet::new() } else { ways.swap_remove(random.below(ways.len())) };
+    // The last one needs all of them.
+    let skipped: Vec<usize> = waiting.iter().copied().filter(|_| !is_last && marks.is_none() && random.below(3) == 0).collect();
+    let lookups = progress.lookups(table, &|other, _| !skipped.contains(&other) && Some(other) != marks);
+    let can_filter = |stage: &&Stage| !lookups.contains(&stage.table) && progress.can_filter(table, stage);
+    let filters = progress.all_stored().iter().filter(can_filter).map(|stage| stage.table).filter(|_| random.below(2) == 0).collect();
+    Stage { table, again, lookups, filters, keys, marks }
 }

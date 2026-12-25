@@ -1,0 +1,195 @@
+//! Which stages of a query with joins are possible, given those before them.
+
+use super::{Finished, Joins, Link, LinkKind, Stage};
+use std::collections::BTreeSet;
+
+/// What's done after some stages, and what's left.
+#[derive(Clone)]
+pub struct Progress<'a> {
+    joins: &'a Joins,
+    /// The tables that haven't been read yet.
+    pub left: BTreeSet<usize>,
+    /// The latest stage of each table that is stored.
+    stored: Vec<Stage>,
+    /// Those of them that nothing has looked up yet, in the order in which they were stored.
+    pub waiting: Vec<usize>,
+    /// The waiting ones whose rows have marks, so they have to be read again.
+    marked: BTreeSet<usize>,
+    /// Those that can be read again, because they are on the left side of a link that wasn't done when they were stored. Others don't have
+    /// all columns anymore.
+    complete: BTreeSet<usize>,
+    /// The links that are done.
+    pub done: BTreeSet<usize>,
+    has_ended: bool,
+}
+
+impl<'a> Progress<'a> {
+    pub fn new(joins: &'a Joins, finished: &[Finished]) -> Self {
+        let left = (0..joins.tables.len()).collect();
+        let mut progress = Progress { joins, left, stored: vec![], waiting: vec![], marked: BTreeSet::new(), complete: BTreeSet::new(), done: BTreeSet::new(), has_ended: false };
+        for Finished { stage, .. } in finished {
+            let is_possible = progress.add(stage);
+            debug_assert!(is_possible, "{stage:?}");
+        }
+        progress
+    }
+
+    /// The tables that still have to be read, or looked up from somewhere.
+    pub fn unfinished(&self) -> BTreeSet<usize> {
+        self.left.iter().chain(&self.waiting).copied().collect()
+    }
+
+    /// The latest stage that has stored a table.
+    pub fn stored(&self, table: usize) -> Option<&Stage> {
+        self.stored.iter().find(|stage| stage.table == table)
+    }
+
+    pub fn all_stored(&self) -> &[Stage] {
+        &self.stored
+    }
+
+    pub fn can_be_read_again(&self, table: usize) -> bool {
+        self.waiting.contains(&table) && self.complete.contains(&table)
+    }
+
+    pub fn is_marked(&self, table: usize) -> bool {
+        self.marked.contains(&table)
+    }
+
+    /// All tables that are looked up from one, or from those that it looks up.
+    fn below(&self, stage: &Stage) -> BTreeSet<usize> {
+        let below = stage.lookups.iter().filter_map(|table| self.stored(*table));
+        stage.lookups.iter().copied().chain(below.flat_map(|stage| self.below(stage))).collect()
+    }
+
+    /// Whether everything on the right side of a link is joined to the table that has its keys.
+    pub fn is_ready(&self, link: usize) -> bool {
+        let Joins { tables, links, .. } = self.joins;
+        let others = self.unfinished().into_iter().filter(|table| tables[*table].side == Some(link));
+        let within = (0..links.len()).filter(|other| self.joins.links_around(links[*other].outer).contains(&link));
+        others.into_iter().all(|table| table == links[link].right) && within.into_iter().all(|other| self.done.contains(&other))
+    }
+
+    /// The keys that a table has in common with those on the same side that aren't looked up from it.
+    pub fn shared(&self, table: usize) -> BTreeSet<usize> {
+        let Joins { tables, .. } = self.joins;
+        let below = self.stored(table).map(|stage| self.below(stage)).unwrap_or_default();
+        let others = (0..tables.len()).filter(|other| *other != table && tables[*other].side == tables[table].side && !below.contains(other));
+        let of_others: BTreeSet<usize> = others.flat_map(|other| self.joins.keys_of(other)).collect();
+        &self.joins.keys_of(table) & &of_others
+    }
+
+    /// If a stage of this table can look up a stored one, this returns the link for that. Within a side, it's an inner join, which has
+    /// none.
+    pub fn lookup(&self, table: usize, other: usize) -> Option<Option<usize>> {
+        let Joins { tables, links, .. } = self.joins;
+        let keys = &self.stored(other).filter(|_| self.waiting.contains(&other) && !self.marked.contains(&other))?.keys;
+        if tables[table].side == tables[other].side {
+            // On the right side of a link, nothing is compared later.
+            let is_root = |link: usize| links[link].right == other || !self.shared(other).is_subset(keys);
+            return (keys.is_subset(&self.joins.keys_of(table)) && !tables[other].side.is_some_and(is_root)).then_some(None);
+        }
+        let link = self.joins.link_between(table, other)?;
+        let Link { kind, ref left, right, ref keys, outer, .. } = links[link];
+        let is_forward = right == other;
+        let is_possible = if is_forward { left.contains(&table) } else { self.joins.can_come_last(link, other) && outer.is_none() && matches!(kind, LinkKind::Left | LinkKind::Full) };
+        (is_possible && self.is_ready(link) && !self.done.contains(&link) && self.stored(other)?.keys == *keys).then_some(Some(link))
+    }
+
+    /// All stored tables that the next stage can look up, if it's about this table. `is_wanted` gets each of them with its link.
+    pub fn lookups(&self, table: usize, is_wanted: &dyn Fn(usize, Option<usize>) -> bool) -> Vec<usize> {
+        let mut progress = self.clone();
+        progress.left.remove(&table);
+        progress.waiting.retain(|other| *other != table);
+        let mut lookups = vec![];
+        // Some of them are only possible after others.
+        while let Some((other, link)) = progress.waiting.iter().find_map(|other| Some((*other, progress.lookup(table, *other).filter(|link| is_wanted(*other, *link))?))) {
+            progress.waiting.retain(|waiting| *waiting != other);
+            progress.done.extend(link);
+            lookups.push(other);
+        }
+        lookups
+    }
+
+    /// Whether a stored table can filter another one.
+    pub fn can_filter(&self, table: usize, filter: &Stage) -> bool {
+        filter.table != table && filter.keys.is_subset(&self.joins.keys_of(table)) && self.joins.can_filter(filter.table, table)
+    }
+
+    /// If a table can mark the rows of a stored one, the link for that.
+    pub fn marks(&self, table: usize, other: usize) -> Option<usize> {
+        let link = self.joins.link_between(table, other)?;
+        let Link { kind, ref left, right, ref keys, .. } = self.joins.links[link];
+        let is_possible = right == table && left.contains(&other) && !kind.adds_right() && !self.done.contains(&link) && self.is_ready(link);
+        (is_possible && self.waiting.contains(&other) && self.stored(other)?.keys == *keys).then_some(link)
+    }
+
+    /// Adds a stage. Returns whether it's possible.
+    pub fn add(&mut self, stage: &Stage) -> bool {
+        let Stage { table, again, ref lookups, ref filters, ref keys, marks } = *stage;
+        let is_there = if again { self.can_be_read_again(table) } else { self.left.remove(&table) };
+        self.waiting.retain(|other| *other != table);
+        if !is_there || self.has_ended {
+            return false;
+        }
+        self.marked.remove(&table);
+        // What it has looked up before belongs to it.
+        let before = if again { self.stored(table).expect("it waits").lookups.clone() } else { vec![] };
+        let mut has_to_end = false;
+        // The right side of a link has to be complete before it can look up the left one.
+        let is_left_side = |other: &&usize| self.joins.link_between(table, **other).is_some_and(|link| self.joins.links[link].right == table);
+        let (of_left, others): (Vec<&usize>, Vec<&usize>) = lookups.iter().partition(is_left_side);
+        for other in others.into_iter().chain(of_left) {
+            let Some(link) = self.lookup(table, *other) else { return false };
+            self.waiting.retain(|waiting| waiting != other);
+            self.done.extend(link);
+            has_to_end |= link.is_some_and(|link| self.joins.has_rest_of_rows(link, table));
+        }
+        let is_new = |at: usize| !filters[..at].contains(&filters[at]) && !lookups.contains(&filters[at]);
+        let is_possible = |at: usize| is_new(at) && self.stored(filters[at]).is_some_and(|filter| self.can_filter(table, filter));
+        if !(0..filters.len()).all(is_possible) || !keys.is_subset(&self.joins.keys_of(table)) {
+            return false;
+        }
+        if let Some(other) = marks {
+            // It has to be the last thing that happens to this table.
+            let Some(link) = self.marks(table, other).filter(|_| keys.is_empty()) else { return false };
+            self.done.insert(link);
+            self.marked.insert(other);
+            return !has_to_end;
+        }
+        if keys.is_empty() {
+            self.has_ended = true;
+            return self.is_done();
+        }
+        self.stored.retain(|stage| stage.table != table);
+        self.stored.push(Stage { lookups: [before, lookups.clone()].concat(), ..stage.clone() });
+        self.waiting.push(table);
+        self.complete.remove(&table);
+        self.complete.extend((0..self.joins.links.len()).any(|link| !self.done.contains(&link) && self.joins.links[link].left.contains(&table)).then_some(table));
+        !has_to_end
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.has_ended && self.left.is_empty() && self.waiting.is_empty() && self.done.len() == self.joins.links.len()
+    }
+}
+
+impl Joins {
+    /// The link that has one of two tables on its right side, and could be looked up from the other one, or the other way round.
+    pub(crate) fn link_between(&self, a: usize, b: usize) -> Option<usize> {
+        self.links.iter().position(|link| link.right == a && link.left.contains(&b) || link.right == b && link.left.contains(&a))
+    }
+
+    /// Whether the right side of a link can be the last table, with this stored one from the left side.
+    pub(crate) fn can_come_last(&self, link: usize, stored: usize) -> bool {
+        let Link { left, right, rest, .. } = &self.links[link];
+        let tables = rest.iter().flat_map(|condition| condition.column_numbers()).map(|column| self.owner(column));
+        left.contains(&stored) && tables.into_iter().all(|table| table == stored || table == *right)
+    }
+
+    /// Whether some rows still have to be added once a stage of this table has looked up a link: those of a stored table that had no
+    /// match.
+    pub(crate) fn has_rest_of_rows(&self, link: usize, table: usize) -> bool {
+        self.links[link].kind == LinkKind::Full || self.links[link].kind == LinkKind::Left && self.links[link].right == table
+    }
+}

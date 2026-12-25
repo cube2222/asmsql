@@ -29,7 +29,7 @@ impl<R: Register> Inst<R> {
     /// Vector registers that the instruction changes apart from its outputs. The allocator doesn't use
     /// them in functions with such an instruction.
     pub fn scratch(self) -> std::ops::Range<u8> {
-        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } = self { SCRATCH } else { 0..0 }
+        if let Inst::tbl_64b { .. } | Inst::tbl_32b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } = self { SCRATCH } else { 0..0 }
     }
 
     /// Whether the code after this only runs if something jumps to it.
@@ -294,6 +294,9 @@ instructions! { cpu;
     /// `n + (m << by)`
     add_x_lsl(n: X, m: X, by: Shift64) -> (d: X)
         "add x{d}, x{n}, x{m}, lsl #{by}" [0x8b000000 | m << 16 | by << 10 | n << 5 | d] { n.wrapping_add(m << by) }
+    /// `n + (m >> by)`
+    add_x_lsr(n: X, m: X, by: Shift64) -> (d: X)
+        "add x{d}, x{n}, x{m}, lsr #{by}" [0x8b400000 | m << 16 | by << 10 | n << 5 | d] { n.wrapping_add(m >> by) }
     add_x_imm(n: X, imm: U12) -> (d: X) "add x{d}, x{n}, #{imm}" [0x91000000 | imm << 10 | n << 5 | d] { n.wrapping_add(imm) }
     sub_x(n: X, m: X) -> (d: X) "sub x{d}, x{n}, x{m}" [0xcb000000 | m << 16 | n << 5 | d] { n.wrapping_sub(m) }
     sub_x_imm(n: X, imm: U12) -> (d: X) "sub x{d}, x{n}, #{imm}" [0xd1000000 | imm << 10 | n << 5 | d] { n.wrapping_sub(imm) }
@@ -329,10 +332,18 @@ instructions! { cpu;
     /// `n | !m`
     orn_x(n: X, m: X) -> (d: X) "orn x{d}, x{n}, x{m}" [0xaa200000 | m << 16 | n << 5 | d] { n | !m }
     orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
+    orr_x_imm(n: X, mask: Mask) -> (d: X) "orr x{d}, x{n}, #{mask}" [0xb2400000 | mask | n << 5 | d] { n | mask }
+    /// `n | (m << by)`
+    orr_x_lsl(n: X, m: X, by: Shift64) -> (d: X)
+        "orr x{d}, x{n}, x{m}, lsl #{by}" [0xaa000000 | m << 16 | by << 10 | n << 5 | d] { n | m << by }
     eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
     lsl_x(n: X, by: Shift64) -> (d: X)
         "lsl x{d}, x{n}, #{by}" [0xd3400000 | ((64 - by) % 64) << 16 | (63 - by) << 10 | n << 5 | d] { n << by }
     lsr_x(n: X, by: Shift64) -> (d: X) "lsr x{d}, x{n}, #{by}" [0xd340fc00 | by << 16 | n << 5 | d] { n >> by }
+
+    /// The low 64 bits of 128, the high ones of which are `n`, after shifting them.
+    extr_x(n: X, m: X, by: Shift64) -> (d: X)
+        "extr x{d}, x{n}, x{m}, #{by}" [0x93c00000 | m << 16 | by << 10 | n << 5 | d] { ((n as u128) << 64 | m as u128).unbounded_shr(by as u32) as u64 }
 
     /// The same bytes in the opposite order.
     rev_x(n: X) -> (d: X) "rev x{d}, x{n}" [0xdac00c00 | n << 5 | d] { n.swap_bytes() }
@@ -345,6 +356,8 @@ instructions! { cpu;
     lsr_x_by(n: X, by: X) -> (d: X) "lsr x{d}, x{n}, x{by}" [0x9ac02400 | by << 16 | n << 5 | d] { n >> (by & 63) }
     /// The same in the other direction.
     lsl_x_by(n: X, by: X) -> (d: X) "lsl x{d}, x{n}, x{by}" [0x9ac02000 | by << 16 | n << 5 | d] { n << (by & 63) }
+    /// Moves the bits that are shifted out at the bottom to the top. Only looks at the low 6 bits of `by`.
+    ror_x_by(n: X, by: X) -> (d: X) "ror x{d}, x{n}, x{by}" [0x9ac02c00 | by << 16 | n << 5 | d] { n.rotate_right((by & 63) as u32) }
     /// Keeps the sign.
     asr_x(n: X, by: Shift64) -> (d: X)
         "asr x{d}, x{n}, #{by}" [0x9340fc00 | by << 16 | n << 5 | d] { (n as i64 >> by) as u64 }
@@ -406,6 +419,11 @@ instructions! { cpu;
         "cmp x{a}, x{b}\ncinc x{d}, x{n}, hi"
         [0xeb00001f | b << 16 | a << 5, 0x9a809400 | n << 16 | n << 5 | d]
         { n.wrapping_add((a > b) as u64) }
+    /// `n` if `a` is 0, else `n - 1`.
+    sub_one_unless_zero_x(n: X, a: X) -> (d: X)
+        "cmp xzr, x{a}\nsbc x{d}, x{n}, xzr"
+        [0xeb0003ff | a << 16, 0xda1f0000 | n << 5 | d]
+        { n.wrapping_sub((a != 0) as u64) }
     /// The bits of the closest 64-bit float. Larger numbers never have smaller bits.
     float_bits(n: X) -> (d: X)
         "scvtf d31, x{n}\nfmov x{d}, d31" [0x9e620000 | n << 5 | 31, 0x9e6603e0 | d] { (n as i64 as f64).to_bits() }
@@ -946,6 +964,11 @@ instructions! { cpu;
         [0x4ea01c00 | n << 16 | n << 5 | 30, 0x4ea01c00 | m << 16 | m << 5 | 31,
          0x4e002000 | at << 16 | 30 << 5 | 29, 0x4e002000 | bt << 16 | 30 << 5 | e, 0x4ebd1fa0 | d]
         { let pick = |at: [u8; 16]| at.map(|at| *n.iter().chain(&m).nth(at as usize).unwrap_or(&0)); (pick(at), pick(bt)) }
+    /// The same, but only once.
+    tbl_32b(n: B16, m: B16, at: B16) -> (d: B16)
+        "mov v30.16b, v{n}.16b\nmov v31.16b, v{m}.16b\ntbl v{d}.16b, {{v30.16b, v31.16b}}, v{at}.16b"
+        [0x4ea01c00 | n << 16 | n << 5 | 30, 0x4ea01c00 | m << 16 | m << 5 | 31, 0x4e002000 | at << 16 | 30 << 5 | d]
+        { at.map(|at| *n.iter().chain(&m).nth(at as usize).unwrap_or(&0)) }
     /// Picks bytes by number from 64 bytes in memory. Numbers above 63 give 0.
     ///
     /// The table has to be in four registers in a row, so it's loaded into [`SCRATCH`].

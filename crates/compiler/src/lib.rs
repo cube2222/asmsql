@@ -24,6 +24,7 @@ mod program;
 mod snappy;
 mod sort;
 mod text;
+pub mod zstd;
 
 pub use build::{CopiedLink, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, SampledTable, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};

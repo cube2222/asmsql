@@ -3,6 +3,7 @@
 mod column;
 pub mod content;
 mod metadata;
+mod pages;
 mod runs;
 mod strings;
 mod text;

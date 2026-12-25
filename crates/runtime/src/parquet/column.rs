@@ -3,13 +3,14 @@
 use super::{
     content::{Content, FIRST_STEP, MOST, PADDING},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
+    pages::{Ahead, Pages},
     runs::{Levels, bits_at, find_present},
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
 use crate::{ColumnType, kernels::decode, sink::BATCH};
 use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit};
-use std::{array::from_fn, iter::Peekable, ptr::null_mut, slice::from_raw_parts, vec::IntoIter};
+use std::{array::from_fn, ptr::null_mut, slice::from_raw_parts};
 
 const _: () = {
     let step = ROWS_PER_STEP * 8;
@@ -24,6 +25,7 @@ pub struct Buffers {
     dictionary: Vec<u8>,
     levels: Vec<u8>,
     page: Vec<u8>,
+    ahead: Ahead,
     /// A page whose values have their bytes in different places, if it wasn't all in one piece.
     split: Vec<u8>,
     /// Stored values that weren't all in one piece.
@@ -45,7 +47,7 @@ pub struct ColumnReader<'a> {
     unit: Option<TimeUnit>,
     optional: bool,
     /// The pages after `open`.
-    pages: Peekable<IntoIter<Page<'a>>>,
+    pages: Pages<'a>,
     open: Option<OpenPage<'a>>,
     dictionary: Dictionary<'a>,
     levels: &'a mut Vec<u8>,
@@ -83,15 +85,14 @@ struct OpenPage<'a> {
 
 impl<'a> ColumnReader<'a> {
     pub fn new(ty: ColumnType, physical: Physical, unit: Option<TimeUnit>, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers) -> Self {
-        let Buffers { dictionary_page, dictionary, levels, page, split, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
+        let Buffers { dictionary_page, dictionary, levels, page, ahead, split, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
         let values = aligned(values, (BATCH + 8) * 8 + PADDING);
         let expanded = aligned(expanded, BATCH * 8 + PADDING);
         let valid = aligned(valid, BATCH / 8 + 8);
         let picked = aligned(picked, (BATCH + 8) * 8 + PADDING);
 
-        let mut pages = pages.into_iter().peekable();
-        let page_with_dictionary = pages.next_if(|page| matches!(page.kind, PageKind::Dictionary));
-        let dictionary = page_with_dictionary.map_or(Dictionary::Values(&[]), |page| Dictionary::Page(page, dictionary_page, dictionary));
+        let mut pages = Pages::new(pages, ahead);
+        let dictionary = pages.dictionary().map_or(Dictionary::Values(&[]), |page| Dictionary::Page(page, dictionary_page, dictionary));
         ColumnReader {
             ty,
             physical,
@@ -136,7 +137,7 @@ impl<'a> ColumnReader<'a> {
 
     /// Opens the next page. Nothing of the one before can be used anymore, as its buffers are reused.
     fn next_page(&mut self) -> OpenPage<'a> {
-        let page = self.pages.next().expect("the pages have as many rows as the row group");
+        let page = self.pages.next(self.page);
         let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
         let open = if encoding == Encoding::DeltaBytes { Page::open_whole } else { Page::open };
         let (levels, mut content) = open(&page, self.optional, self.levels, self.page);
@@ -179,9 +180,7 @@ impl<'a> ColumnReader<'a> {
             let Some(page) = self.open.as_mut().filter(|page| page.rows > rows) else {
                 rows -= self.open.take().map_or(0, |page| page.rows);
                 // Pages where nothing is needed don't even have to be decompressed.
-                while let Some(page) = self.pages.next_if(|page| page.values <= rows) {
-                    rows -= page.values;
-                }
+                rows = self.pages.skip(rows);
                 if rows > 0 {
                     self.open = Some(self.next_page());
                 }

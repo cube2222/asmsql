@@ -1,62 +1,80 @@
-//! Decompresses zstd, with the library that everyone uses.
+//! Decompresses zstd with generated kernels. See `research/20261225-zstd-plan.md`.
+
+mod decoder;
+mod format;
+mod tables;
 
 use crate::parquet::content::Piece;
-use std::{
-    cell::RefCell,
-    slice::{from_raw_parts, from_raw_parts_mut},
-};
-use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer};
+use compiler::zstd::{self, LANES};
+use decoder::Decoder;
+pub use decoder::Task;
+use format::{Block, BlockKind, Blocks};
+use std::{cell::RefCell, slice::from_raw_parts};
 
 /// Bytes past the end of the output that may be overwritten.
-pub const SLACK: usize = 0;
+pub const SLACK: usize = zstd::COPY_SLACK;
+
+/// The shortest block that's used in place, if it wasn't compressed.
+const IN_PLACE: usize = 4 << 10;
+
+/// How many blocks of a page are compressed.
+pub fn compressed_blocks(data: &[u8]) -> usize {
+    Blocks::new(data).filter(|block| block.kind == BlockKind::Compressed).count()
+}
 
 /// Decompresses a whole page.
 ///
 /// # Safety
 /// The same as for [`Pieces::new`].
-pub unsafe fn decompress(page: &[u8], out: *mut u8, len: usize) {
+pub unsafe fn decompress(data: &[u8], out: *mut u8, len: usize) {
+    unsafe { finish(&mut [Task::new(data, out, len)]) };
+}
+
+/// Decompresses what's left of these pages. Several small ones at once take a lot less time than one after the other.
+pub unsafe fn finish(tasks: &mut [Task]) {
     thread_local! {
-        static CONTEXT: RefCell<DCtx<'static>> = RefCell::new(DCtx::create());
+        static DECODER: RefCell<Decoder> = RefCell::new(Decoder::new());
     }
-    let out = unsafe { from_raw_parts_mut(out, len) };
-    let written = CONTEXT.with_borrow_mut(|context| context.decompress(out, page));
-    assert_eq!(written, Ok(len), "corrupt zstd data");
+    let mut left = tasks.iter().flat_map(|task| task.blocks.clone()).filter(|block| block.kind == BlockKind::Compressed).count();
+    DECODER.with_borrow_mut(|decoder| {
+        loop {
+            // About as many blocks each time, because a single one takes much longer than its part of several.
+            let now = left.div_ceil(left.div_ceil(LANES).max(1)).max(1);
+            if !unsafe { decoder.run(tasks, now) } {
+                break;
+            }
+            left = left.saturating_sub(now);
+        }
+    });
+    assert!(tasks.iter().all(Task::is_done), "corrupt zstd data");
 }
 
-/// The output of a page, in pieces.
+/// The output of a page, in pieces. Blocks that weren't compressed don't have to be copied, as long as only such blocks came before.
 pub struct Pieces<'a> {
-    page: &'a [u8],
+    /// It's behind `next` if some blocks were used in place. They are copied if there's a compressed one after them, because that can refer
+    /// to them.
+    task: Task<'a>,
+    next: Blocks<'a>,
     out: *mut u8,
-    len: usize,
-    /// How much output there is already.
+    /// How much output came before the next piece, and how much there is.
     done: usize,
-    /// If probably only the start of the page is needed.
-    steps: Option<Steps>,
-}
-
-struct Steps {
-    context: DCtx<'static>,
-    /// Where the next part of the page starts, and how much of it the library wants to have. That's always one more block.
-    next: usize,
-    wanted: usize,
-    first: usize,
+    len: usize,
+    /// If probably only the start of the page is needed, how much to decompress at first. The tables of a page have to stay until the
+    /// next step, so it has its own decoder.
+    steps: Option<(Box<Decoder>, usize)>,
 }
 
 impl<'a> Pieces<'a> {
     /// # Safety
-    /// It must be possible to write `len + SLACK` bytes to `out`, where `len` is the length of the output.
+    /// It must be possible to read 64 bytes after `data`, and as many before it as the header of a Parquet page has, and to write
+    /// `len + SLACK` bytes to `out`, where `len` is the length of the output. The distances in it must be valid.
     ///
-    /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`](crate::parquet::content::FIRST_STEP). It's always
-    /// whole blocks, and most of those have 128 KB.
-    pub unsafe fn new(page: &'a [u8], out: *mut u8, len: usize, first_step: usize) -> Self {
-        let steps = (first_step < len).then(|| {
-            let mut context = DCtx::create();
-            let wanted = context.init().expect("it's new");
-            // Otherwise it would write to a buffer of its own first.
-            context.set_parameter(DParameter::StableOutBuffer(true)).expect("it's new");
-            Steps { context, next: 0, wanted, first: first_step }
-        });
-        Pieces { page, out, len, done: 0, steps }
+    /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`](crate::parquet::content::FIRST_STEP). It's always whole
+    /// blocks, and most of those have 128 KB.
+    pub unsafe fn new(data: &'a [u8], out: *mut u8, len: usize, first_step: usize) -> Self {
+        let task = Task::new(data, out, len);
+        let steps = (first_step < len).then(|| (Box::new(Decoder::new()), first_step));
+        Pieces { next: task.blocks.clone(), task, out, done: 0, len, steps }
     }
 }
 
@@ -67,25 +85,28 @@ impl<'a> Iterator for Pieces<'a> {
         if self.done == self.len {
             return None;
         }
-        let from = self.done;
-        match &mut self.steps {
-            None => {
-                unsafe { decompress(self.page, self.out, self.len) };
-                self.done = self.len;
-            }
-            Some(steps) => {
-                let until = self.done + self.done.max(steps.first);
-                while self.done < until.min(self.len) {
-                    let mut out = OutBuffer::around_pos(unsafe { from_raw_parts_mut(self.out, self.len) }, self.done);
-                    let rest = &self.page[steps.next..];
-                    let mut part = InBuffer::around(&rest[..steps.wanted.min(rest.len())]);
-                    steps.wanted = steps.context.decompress_stream(&mut out, &mut part).expect("corrupt zstd data");
-                    steps.next += part.pos();
-                    self.done = out.pos();
+        let mut after = self.next.clone();
+        if let Some(Block { kind: BlockKind::Stored, data, .. }) = after.next()
+            && data.len() >= IN_PLACE
+        {
+            self.next = after;
+            self.done += data.len();
+            return Some(Piece::InPlace(data));
+        }
+        unsafe {
+            let from = self.out.add(self.done);
+            match &mut self.steps {
+                None => finish(std::slice::from_mut(&mut self.task)),
+                Some((decoder, first)) => {
+                    let until = self.out.wrapping_add(self.len.min(self.done + self.done.max(*first)));
+                    while self.task.output() < until && decoder.run(std::slice::from_mut(&mut self.task), 1) {}
                 }
             }
+            self.next = self.task.blocks.clone();
+            let piece = from_raw_parts(from, self.task.output().offset_from_unsigned(from));
+            self.done += piece.len();
+            Some(Piece::Buffered(piece))
         }
-        Some(Piece::Buffered(unsafe { from_raw_parts(self.out.add(from), self.done - from) }))
     }
 }
 
@@ -144,7 +165,8 @@ pub mod tests {
             let mut page = vec![0; zstd_safe::compress_bound(LEN)];
             let len = zstd_safe::compress(&mut page[..], &sample, 3).unwrap();
             let sizes = check(&page[..len], &sample, &format!("sample {i}"));
-            assert!(sizes[0] <= 128 << 10 && sizes.len() <= 6, "sample {i}: {sizes:?}");
+            // Those that aren't compressed are all separate, but don't take any time.
+            assert!(sizes[0] <= 128 << 10 && (sizes.len() <= 6 || i == 1), "sample {i}: {sizes:?}");
         }
     }
 }

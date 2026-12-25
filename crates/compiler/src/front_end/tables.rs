@@ -13,7 +13,7 @@
 
 use super::{
     Body, Columns, Output, conjuncts, has_subquery,
-    expression::{Scope, is_aggregate, predicate},
+    expression::{Scope, is_aggregate, is_grouping, predicate},
     level::Level,
     outside::{self, is_name, names},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
@@ -21,10 +21,10 @@ use super::{
     values::Rows,
 };
 use crate::{Column, Comparison, Constants, Error, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type};
-use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor};
+use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, VisitMut, VisitorMut};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Range,
+    ops::{ControlFlow, Range},
     sync::Arc,
 };
 
@@ -567,11 +567,11 @@ impl<'a> Source<'a> {
             }
             // One that depends on the query around it can only be merged if nothing keeps rows without a match.
             SourceKind::Subquery { query, body, .. }
-                if !(is_inner && body.about_rows()?.is_some_and(|clauses| clauses.from.is_inner() && !clauses.has_subqueries())) && context.depends(query, body, around)? =>
+                if !(is_inner && body.about_rows().is_some_and(|clauses| clauses.from.is_inner() && !clauses.has_subqueries())) && context.depends(query, body, around)? =>
             {
                 context.dependent_table(query, body, inputs, around)?
             }
-            SourceKind::Subquery { body, .. } if let Some(clauses) = body.about_rows()? => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
+            SourceKind::Subquery { body, .. } if let Some(clauses) = body.about_rows() => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
             SourceKind::Subquery { query, body, is_named } => nested(&mut || {
                 let (origin, schema) = context.table_of(query, body, *is_named, outer)?;
                 Ok(inputs.add_table(origin, schema))
@@ -970,7 +970,7 @@ impl<'a> Scope<'a> for TableScope<'a> {
                 let column = if let [table, name] = &names[..] { self.table(table)?.and_then(|table| table.named(name)) } else { None };
                 column.unwrap_or_else(|| Err(Error::UnknownColumn(expr.to_string())))
             }
-            ast::Expr::Function(function) if is_aggregate(function) => {
+            ast::Expr::Function(function) if is_aggregate(function) || is_grouping(function) => {
                 self.check_place(function)?;
                 return Ok(None);
             }
@@ -1019,6 +1019,41 @@ impl<'a> TableScope<'a> {
             }
         }
         Err(outside::found(aggregate, context))
+    }
+
+    /// The same expression without brackets, and where each of these tables' columns only has one name. So two of them can be compared.
+    pub fn with_places(&self, expr: &ast::Expr) -> ast::Expr {
+        struct Places<'s, 'a>(&'s TableScope<'a>);
+        impl VisitorMut for Places<'_, '_> {
+            type Break = ();
+
+            fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+                while let ast::Expr::Nested(inner) = expr {
+                    *expr = (**inner).clone();
+                }
+                if let Some((table, column)) = self.0.place(expr) {
+                    *expr = ast::Expr::Identifier(Ident::new(format!("{table}.{column}")));
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut expr = expr.clone();
+        _ = VisitMut::visit(&mut expr, &mut Places(self));
+        expr
+    }
+
+    /// The number of the table that has a column with this name, and the one of the column there.
+    fn place(&self, name: &ast::Expr) -> Option<(usize, usize)> {
+        let (table, name) = match name {
+            ast::Expr::Identifier(name) => (None, name),
+            ast::Expr::CompoundIdentifier(names) if let [table, name] = &names[..] => (Some(table), name),
+            _ => return None,
+        };
+        self.tables.iter().enumerate().find_map(|(number, of)| {
+            let column = of.column(name)?;
+            let is_it = table.map_or(!of.merged.contains(&column), |table| of.name.is(&table.value));
+            is_it.then_some((number, column))
+        })
     }
 
     /// Whether a name isn't one of these tables' columns, but could be one of the query around this one.

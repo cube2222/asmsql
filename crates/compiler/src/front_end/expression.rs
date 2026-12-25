@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, json, level::Level, outside::is_name, subqueries::{self, Around}, tables::TableScope, types, unsupported};
+use super::{Columns, Output, dates, grouping::Keys, json, level::Level, outside::is_name, subqueries::{self, Around}, tables::TableScope, types, unsupported};
 use crate::{
     Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Spread, Substring, TextFunction, Type, json_values::Form, parse_text, text::cannot_convert,
 };
@@ -27,7 +27,7 @@ pub trait Scope<'a> {
 /// aggregates that are needed.
 pub struct GroupScope<'a> {
     pub table: TableScope<'a>,
-    pub keys: Vec<Expr>,
+    pub keys: Keys,
     pub aggregates: Vec<Aggregate>,
     /// The groups, once all of their aggregates are known.
     pub level: Option<&'a Level>,
@@ -42,7 +42,12 @@ impl GroupScope<'_> {
             self.aggregates.push(aggregate);
             self.aggregates.len() - 1
         });
-        Expr::column(self.keys.len() + number, ty)
+        Expr::column(self.keys.types().len() + number, ty)
+    }
+
+    /// Of all columns that a group has.
+    pub fn types(&self) -> Vec<Type> {
+        self.keys.types().into_iter().chain(self.aggregates.iter().map(|aggregate| aggregate.ty())).collect()
     }
 }
 
@@ -64,29 +69,35 @@ impl<'a> Scope<'a> for GroupScope<'a> {
                 upper => types::median(first, upper),
             }));
         }
-        let key = |value| self.keys.iter().position(|key| *key == value);
-        let key = match expr {
+        if let ast::Expr::Function(function) = expr
+            && is_grouping(function)
+        {
+            self.table.check_place(function)?;
+            let keys = &self.keys;
+            return keys.grouping(expr, function, |key| Ok(keys.find(key, &expression(key, &mut self.table)?, &self.table))).map(Some);
+        }
+        match expr {
             _ if is_name(expr) && let Some(column) = json::column(expr, &mut self.table)? => {
                 if column.kind == ExprKind::Unknown {
                     // It's from the query around this one, so it's the same for all rows.
                     return Ok(Some(column));
                 }
-                Some(key(column).ok_or_else(|| Error::NotGrouped(expr.to_string()))?)
+                self.keys.find(expr, &column, &self.table).ok_or_else(|| Error::NotGrouped(expr.to_string())).map(Some)
             }
             // Contains aggregates if this fails.
-            _ => match expression(expr, &mut self.table).ok().and_then(|value| Some((key(value.clone())?, value))) {
+            _ => Ok(expression(expr, &mut self.table).ok().and_then(|value| {
+                let key = self.keys.find(expr, &value, &self.table)?;
                 // Constants stay constants, also if one is a key.
-                Some((_, value)) if types::constant(&value).is_some() => return Ok(Some(value)),
-                found => found.map(|(number, _)| number),
-            },
-        };
-        Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
+                Some(if types::constant(&value).is_some() && !self.keys.can_be_missing() { value } else { key })
+            })),
+        }
     }
 
     fn all(&self, table: Option<&Ident>) -> Result<Columns> {
         let key = |output: Output| {
-            let number = self.keys.iter().position(|key| *key == output.expr).ok_or_else(|| Error::NotGrouped(output.name.clone()))?;
-            Ok(Output { expr: Expr::column(number, output.expr.ty), ..output })
+            let name = ast::Expr::Identifier(Ident::new(output.name.clone()));
+            let key = self.keys.find(&name, &output.expr, &self.table).ok_or(Error::NotGrouped(output.name))?;
+            Ok(Output { expr: key, name: name.to_string() })
         };
         let Columns { supported, unsupported } = self.table.all(table)?;
         Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported })
@@ -286,16 +297,8 @@ fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option
 }
 
 fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Expr> {
-    let name = function.name.to_string();
-    let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
-    let argument = |argument: &'_ FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument { Some(argument.clone()) } else { None };
-    let Some(arguments) = list.args.iter().map(argument).collect::<Option<Vec<ast::Expr>>>() else { return unsupported(expr) };
-    // Nothing else may be in there, as for aggregates.
-    let list: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
-    if expr.to_string() != format!("{name}({})", list.join(", ")) {
-        return unsupported(expr);
-    }
-    let name = name.to_lowercase();
+    let name = function.name.to_string().to_lowercase();
+    let arguments: Vec<ast::Expr> = unnamed_arguments(expr, function)?.into_iter().cloned().collect();
     match (&name[..], &arguments[..]) {
         // In characters, or in bytes.
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
@@ -359,6 +362,15 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("make_timestamp_ns", [count]) => from_units(expr, count, 1, Type::TimestampNs, scope),
         _ => unsupported(expr),
     }
+}
+
+/// The arguments of a function. Nothing else may be in there, as for aggregates.
+pub fn unnamed_arguments<'a>(expr: &ast::Expr, function: &'a ast::Function) -> Result<Vec<&'a ast::Expr>> {
+    let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
+    let argument = |argument: &'a FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument { Some(argument) } else { None };
+    let Some(arguments) = list.args.iter().map(argument).collect::<Option<Vec<&ast::Expr>>>() else { return unsupported(expr) };
+    let texts: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
+    if expr.to_string() == format!("{}({})", function.name, texts.join(", ")) { Ok(arguments) } else { unsupported(expr) }
 }
 
 /// These arguments, if they are strings. The last one can be left out, and is empty then.
@@ -668,6 +680,12 @@ fn spread(name: &str) -> Option<Spread> {
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
     ["count", "sum", "avg", "min", "max", "median"].contains(&&name[..]) || spread(&name).is_some()
+}
+
+/// Whether it says which keys of a group are missing.
+pub fn is_grouping(function: &ast::Function) -> bool {
+    let name = function.name.to_string();
+    ["grouping", "grouping_id"].into_iter().any(|other| name.eq_ignore_ascii_case(other))
 }
 
 /// Most need a single one, but a median can be between two values.

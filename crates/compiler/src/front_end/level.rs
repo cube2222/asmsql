@@ -82,6 +82,11 @@ impl Level {
         self.joined.borrow_mut().push((expr.clone(), value.clone()));
     }
 
+    /// Of all columns.
+    pub fn types(&self) -> Vec<Type> {
+        self.inputs.borrow().types()
+    }
+
     /// For the tables of a subquery, so that their columns get the numbers after these.
     pub fn next_inputs(&self) -> Inputs {
         self.inputs.borrow().after()

@@ -247,7 +247,7 @@ impl Joining<'_, '_> {
         if self.can_merge(&asked) {
             return self.merged(asked, scope);
         }
-        if self.is_single()? && !self.look.outer.is_empty() {
+        if self.clauses.has_only_total() && !self.look.outer.is_empty() {
             let (columns, exists) = self.only_group(!matches!(asked, Asked::Exists), scope)?;
             return only_row(asked, columns.into_iter().map(|column| column.expr).collect(), exists);
         }
@@ -263,11 +263,6 @@ impl Joining<'_, '_> {
                 self.level.mark(|input| JoinKind::In(input, holds), inputs, tree, on)
             }
         })
-    }
-
-    /// Whether it has aggregates but no groups, so that there's always a row, also if nothing matches.
-    fn is_single(&self) -> Result<bool> {
-        Ok(self.clauses.is_grouped()? && super::keys(self.clauses.select)?.is_empty())
     }
 
     /// Makes a query for it, whose result is a table. Returns its columns, and what has to be true for its rows to match the outer ones.
@@ -302,7 +297,7 @@ impl Joining<'_, '_> {
     /// Whether its tables can become a part of the join.
     fn can_merge(&self, asked: &Asked) -> bool {
         let Clauses { select, limit, offset, .. } = self.clauses;
-        let is_about_rows = self.clauses.is_grouped().is_ok_and(|is_grouped| !is_grouped) && limit.is_none() && offset.is_none();
+        let is_about_rows = !self.clauses.is_grouped() && limit.is_none() && offset.is_none();
         // If it's the same row twice, that only matters for a value.
         let is_possible = is_about_rows && (select.distinct.is_none() || !matches!(asked, Asked::Value));
         is_possible && self.look.outer.iter().all(|used| !used.elsewhere)
@@ -361,7 +356,9 @@ impl Joining<'_, '_> {
             return Some(vec![]);
         }
         let is_possible = |used: &Used| !used.elsewhere && (is_single || !used.in_results);
-        if !look.outer.iter().all(is_possible) {
+        // With several groupings, there can be a row for each of the outer ones, also if nothing matches.
+        let has_other_total = clauses.group_by.has_total() && !clauses.group_by.is_total();
+        if has_other_total || !look.outer.iter().all(is_possible) {
             return None;
         }
         let mut keys = vec![];
@@ -779,6 +776,12 @@ impl<'a> Context<'a> {
         queries.len() - 1
     }
 
+    /// Stores the rows of a query, for several others that read them.
+    pub fn stored(&self, query: Query) -> Plan {
+        let schema = query.schema();
+        Plan::Scan { origin: Origin::Query(self.add(query)), schema }
+    }
+
     /// A subquery in `FROM` that needs a query of its own. If it has a name from `WITH`, there's only one for all places where it's
     /// used.
     pub fn table_of(&self, query: &ast::Query, body: &Body, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
@@ -844,7 +847,7 @@ impl<'a> Context<'a> {
         }
         if can_merge
             && look.outer.iter().all(|used| !used.elsewhere)
-            && let Some(clauses) = body.about_rows()?
+            && let Some(clauses) = body.about_rows()
             && !clauses.has_subqueries()
             && clauses.from.is_inner()
         {
@@ -875,7 +878,7 @@ impl<'a> Context<'a> {
     /// A subquery for each of some values, which are the last columns of its result.
     fn for_values(&self, query: &ast::Query, body: &Body, values: &Values) -> Result<Query> {
         match body {
-            Body::Select(clauses) if clauses.is_grouped()? && super::keys(clauses.select)?.is_empty() => self.only_row(query, body, clauses, values),
+            Body::Select(clauses) if clauses.has_only_total() => self.only_row(query, body, clauses, values),
             Body::Select(clauses) => clauses.resolve(self, None, &Carried { outer: Some(values.clone()), ..Carried::default() }),
             Body::Set(operation) => operation.resolve(self, values.types.len(), &mut |side| self.for_values(side.query, &side.body, values)),
         }

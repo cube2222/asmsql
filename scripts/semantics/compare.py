@@ -14,6 +14,7 @@ SQLASM = os.environ.get("SQLASM", str(ROOT / "target/debug/sqlasm"))
 
 INTS = "(VALUES (1), (NULL), (3), (2)) t(x)"
 LARGE = "(VALUES (2147483647), (1)) t(x)"
+GROUPED = "(VALUES (1, 1, 10), (1, 2, 20), (2, NULL, 30), (NULL, 1, 40)) t(a, b, x)"
 JSON = "(SELECT CAST('{\"x\": 7, \"s\": \"abc\", \"t\": \"7\", \"b\": true, \"z\": null, \"o\": {\"y\": 1}}' AS {json}) AS n) t"
 # The name, the query, and the one for PostgreSQL if it has to be written in another way there.
 CASES = [
@@ -143,6 +144,49 @@ CASES = [
     ("json: 10 < 9", "SELECT CAST('10' AS {json}) < CAST('9' AS {json})"),
     ("json: 1 = 1.0", "SELECT CAST('1' AS {json}) = CAST('1.0' AS {json})"),
     ("json: CASE with text", f"SELECT CASE WHEN true THEN n->'s' ELSE 'x y' END FROM {JSON}"),
+    ("groups: ROLLUP", f"SELECT a, b, sum(x) FROM {GROUPED} GROUP BY ROLLUP (a, b) ORDER BY 1, 2, 3"),
+    ("groups: CUBE", f"SELECT a, b, sum(x) FROM {GROUPED} GROUP BY CUBE (a, b) ORDER BY 1, 2, 3"),
+    ("groups: nulls as keys", f"SELECT a, b, grouping(a), grouping(b), grouping(a, b), grouping(b, a), count(*) FROM {GROUPED} GROUP BY ROLLUP (a, b) ORDER BY 5, 1, 2"),
+    ("groups: no rows", f"SELECT a, sum(x), count(*) FROM {GROUPED} WHERE x > 100 GROUP BY ROLLUP (a)"),
+    ("groups: no rows without the total", f"SELECT a, sum(x), count(*) FROM {GROUPED} WHERE x > 100 GROUP BY GROUPING SETS ((a), (a, b))"),
+    ("groups: no rows, two totals", f"SELECT sum(x), count(*) FROM {GROUPED} WHERE x > 100 GROUP BY GROUPING SETS ((), ())"),
+    ("groups: GROUP BY ()", f"SELECT 1 FROM {GROUPED} WHERE x > 100 GROUP BY ()"),
+    ("groups: GROUP BY (), a", f"SELECT a, count(*) FROM {GROUPED} GROUP BY (), a ORDER BY 1"),
+    ("groups: GROUP BY (a, b)", f"SELECT a, b, count(*) FROM {GROUPED} GROUP BY (a, b) ORDER BY 1, 2"),
+    ("groups: the same set twice", f"SELECT a, count(*) FROM {GROUPED} GROUP BY GROUPING SETS ((a), (a)) ORDER BY 1"),
+    ("groups: ROLLUP (a, a)", f"SELECT a, count(*) FROM {GROUPED} GROUP BY ROLLUP (a, a) ORDER BY 1, 2"),
+    ("groups: ROLLUP (a), a", f"SELECT a, grouping(a), count(*) FROM {GROUPED} GROUP BY ROLLUP (a), a ORDER BY 1, 2"),
+    ("groups: ROLLUP (a), CUBE (b)", f"SELECT a, b, count(*) FROM {GROUPED} GROUP BY ROLLUP (a), CUBE (b) ORDER BY 1, 2, 3"),
+    ("groups: ROLLUP ((a, b), c)", f"SELECT a, b, x, count(*) FROM {GROUPED} GROUP BY ROLLUP ((a, b), x) ORDER BY 1, 2, 3, 4"),
+    ("groups: GROUPING SETS (ROLLUP (a), b)", f"SELECT a, b, count(*) FROM {GROUPED} GROUP BY GROUPING SETS (ROLLUP (a), b) ORDER BY 1, 2, 3"),
+    ("groups: GROUPING SETS (ROLLUP ((a, b)), CUBE (b))", f"SELECT a, b, count(*) FROM {GROUPED} GROUP BY GROUPING SETS (ROLLUP ((a, b)), CUBE (b)) ORDER BY 1, 2, 3"),
+    ("groups: GROUPING SETS (GROUPING SETS (a), b)", f"SELECT a, b, count(*) FROM {GROUPED} GROUP BY GROUPING SETS (GROUPING SETS (a), b) ORDER BY 1, 2, 3"),
+    ("groups: expressions over keys", f"SELECT a + 1, coalesce(a, 0), a IS NULL, count(*) FROM {GROUPED} GROUP BY ROLLUP (a) ORDER BY 1, 4"),
+    ("groups: expressions as keys", f"SELECT a + 1, count(*) FROM {GROUPED} GROUP BY ROLLUP (a + 1) ORDER BY 1, 2"),
+    ("groups: a and a + 1 as keys", f"SELECT a, a + 1, count(*) FROM {GROUPED} GROUP BY CUBE (a, a + 1) ORDER BY 1, 2, 3"),
+    ("groups: a + 1 as a key, and a in another set", f"SELECT a + 1, count(*) FROM {GROUPED} GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2"),
+    ("groups: constants as keys", f"SELECT 'x', count(*) FROM {GROUPED} GROUP BY ROLLUP (1)"),
+    ("groups: constants of a subquery as keys", f"SELECT k, count(*) FROM (SELECT 'x' AS k FROM {GROUPED}) t GROUP BY ROLLUP (k)"),
+    ("groups: constants of a subquery with WHERE", f"SELECT k, count(*) FROM (SELECT 5 AS k FROM {GROUPED}) t WHERE k = 5 GROUP BY ROLLUP (k)"),
+    ("groups: an alias and a position", f"SELECT a AS k, b, count(*) FROM {GROUPED} GROUP BY ROLLUP (k, 2) ORDER BY 1, 2, 3"),
+    ("groups: HAVING grouping", f"SELECT a, b, count(*) FROM {GROUPED} GROUP BY ROLLUP (a, b) HAVING grouping(b) = 1 ORDER BY 1"),
+    ("groups: ORDER BY grouping", f"SELECT a, count(*) FROM {GROUPED} GROUP BY ROLLUP (a) ORDER BY grouping(a) DESC, a"),
+    ("groups: HAVING a > 1", f"SELECT a, count(*) FROM {GROUPED} GROUP BY ROLLUP (a) HAVING a > 1 ORDER BY 1"),
+    ("groups: DISTINCT", f"SELECT DISTINCT a FROM {GROUPED} GROUP BY ROLLUP (a, b) ORDER BY 1"),
+    ("groups: LIMIT", f"SELECT a, b, sum(x) FROM {GROUPED} GROUP BY ROLLUP (a, b) ORDER BY 3 DESC, 1, 2 LIMIT 3"),
+    ("groups: grouping without ROLLUP", f"SELECT a, grouping(a), count(*) FROM {GROUPED} GROUP BY a ORDER BY 1"),
+    ("groups: grouping of something that isn't a key", f"SELECT grouping(x) FROM {GROUPED} GROUP BY ROLLUP (a)"),
+    ("groups: grouping without GROUP BY", f"SELECT grouping(x) FROM {GROUPED}"),
+    ("groups: grouping of an expression", f"SELECT grouping(a + 1), count(*) FROM {GROUPED} GROUP BY ROLLUP (a + 1) ORDER BY 1, 2"),
+    ("groups: grouping within an aggregate", f"SELECT sum(grouping(a)) FROM {GROUPED} GROUP BY ROLLUP (a)"),
+    ("groups: grouping in WHERE", f"SELECT a FROM {GROUPED} WHERE grouping(a) = 0 GROUP BY ROLLUP (a)"),
+    ("groups: type of grouping", f"SELECT DISTINCT typeof(grouping(a)) FROM {GROUPED} GROUP BY ROLLUP (a)", f"SELECT DISTINCT pg_typeof(grouping(a)) FROM {GROUPED} GROUP BY ROLLUP (a)"),
+    ("groups: grouping in a subquery", f"SELECT a, (SELECT grouping(a)), (SELECT max(y) + grouping(a) FROM (VALUES (1), (2)) u(y)) FROM {GROUPED} GROUP BY ROLLUP (a) ORDER BY 1, 2"),
+    ("groups: count(DISTINCT)", f"SELECT a, count(DISTINCT x), sum(DISTINCT x) FROM {GROUPED} GROUP BY ROLLUP (a) ORDER BY 1, 2"),
+    ("groups: a total that doesn't fit", "SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (2, 9223372036854775807)) t(k, x) GROUP BY ROLLUP (k)"),
+    ("groups: a subquery for each row, with a total", f"SELECT k, (SELECT count(*) FROM (SELECT a, count(*) AS n FROM {GROUPED} WHERE t.x = o.k GROUP BY ROLLUP (a)) s) FROM (VALUES (1), (100)) o(k) ORDER BY 1"),
+    ("groups: EXISTS with a total", f"SELECT k FROM (VALUES (1), (100)) o(k) WHERE EXISTS (SELECT a FROM {GROUPED} WHERE t.x = o.k GROUP BY ROLLUP (a)) ORDER BY 1"),
+    ("groups: conditions around it", f"SELECT * FROM (SELECT a, b, count(*) AS n FROM {GROUPED} GROUP BY ROLLUP (a, b)) s WHERE a = 1 ORDER BY 2, 3"),
 ]
 
 

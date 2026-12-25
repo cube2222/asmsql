@@ -8,7 +8,7 @@ use sqlparser::{
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
 };
-use std::{any::TypeId, collections::HashMap, ops::ControlFlow};
+use std::{any::TypeId, collections::{BTreeMap, HashMap}, ops::ControlFlow};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
 pub struct Statement {
@@ -141,7 +141,45 @@ fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError
             result.push(token.clone());
         }
     }
-    Parser::new(&QueryDialect).with_recursion_limit(DEEPEST).with_tokens_with_locations(result).parse_statements()
+    Parser::new(&QueryDialect).with_recursion_limit(DEEPEST).with_tokens_with_locations(with_brackets_around_keys(result)).parse_statements()
+}
+
+/// For the parser, a bracket at the start of a key in `ROLLUP`, `CUBE` and `GROUPING SETS` always has several keys in it, also the first one of
+/// `ROLLUP ((a + b) * 2)`. So this puts brackets around such keys.
+fn with_brackets_around_keys(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    // Where the bracket at a position ends, for those that open one.
+    let mut ends: HashMap<usize, usize> = HashMap::new();
+    let mut open = vec![];
+    for (i, TokenWithSpan { token, .. }) in tokens.iter().enumerate() {
+        match token {
+            Token::LParen => open.push(i),
+            Token::RParen => ends.extend(open.pop().map(|start| (start, i))),
+            _ => {}
+        }
+    }
+    let is_space = |i: &usize| matches!(tokens[*i].token, Token::Whitespace(_));
+    let after = |i: usize| (i + 1..tokens.len()).find(|i| !is_space(i)).unwrap_or(tokens.len());
+    let is_word = |i: usize, words: &[&str]| matches!(tokens.get(i).map(|token| &token.token), Some(Token::Word(word)) if words.iter().any(|other| word.value.eq_ignore_ascii_case(other)));
+    let mut added: BTreeMap<usize, Token> = BTreeMap::new();
+    for word in (0..tokens.len()).filter(|i| is_word(*i, &["rollup", "cube", "sets"])) {
+        let mut before = after(word);
+        let Some(&end) = ends.get(&before) else { continue };
+        while before < end {
+            let start = after(before);
+            let mut next = start;
+            while next < end && tokens[next].token != Token::Comma {
+                next = after(ends.get(&next).copied().unwrap_or(next));
+            }
+            let is_list = |last: &usize| after(*last) == next && !is_word(after(start), &["select", "with"]);
+            if ends.get(&start).is_some_and(|last| !is_list(last)) {
+                added.insert(start, Token::LParen);
+                added.insert(next, Token::RParen);
+            }
+            before = next;
+        }
+    }
+    let bracket = |(i, token): (usize, &TokenWithSpan)| added.get(&i).map(|bracket| TokenWithSpan::new(bracket.clone(), token.span));
+    tokens.iter().enumerate().flat_map(|token| bracket(token).into_iter().chain([token.1.clone()])).collect()
 }
 
 /// Turns everything that isn't a `SELECT` into one. So `VALUES (1), (2) LIMIT 1` becomes `SELECT * FROM (VALUES (1), (2)) LIMIT 1`, and

@@ -1016,7 +1016,7 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
         Source::Files(_) | Source::Folder(_) => (None, String::new()),
     };
     let mut sql = query.over_files();
-    if query.name.starts_with(JSON_VALUES) && sql.contains(".json'") {
+    if query.name.starts_with("json values, ") && sql.contains(".json'") {
         // Otherwise, it makes columns of all fields, which takes up to twice as long.
         sql = sql.replace("FROM '", "FROM read_json('").replace(".json'", ".json', format = 'newline_delimited', columns = {id: 'BIGINT', n: 'JSON'})");
     }

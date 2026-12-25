@@ -90,6 +90,7 @@ All of them become [generated code](../clarifications.md#code-generation), witho
 | `position`, `strpos` | The search from `LIKE`, but returns the place |
 | `greatest`, `least`, `mod`, `sign`, `sqrt`, `power`, `exp`, `ln`, `log10` | Numbers. `power`, `exp` and the logarithms are the most work, because there are no instructions for them |
 | `current_date`, `now()` | A constant for the whole statement |
+| `WITH RECURSIVE` for queries that don't refer to themselves | Only accepting the word. That's the case in 201 of the 495 open queries that have it |
 
 - **Functions of a dictionary's entries** only run once for each entry, as for the ones that exist.
 - **`exp`, `ln` and `power`** have to be right up to the last digit or two. Other engines call the C library for that, so results can differ in the last digit.

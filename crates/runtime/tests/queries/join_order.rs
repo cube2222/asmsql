@@ -2,7 +2,7 @@
 //! for orders.
 
 use crate::{common::*, memory::table, orders::with_last};
-use runtime::{Engine, Estimates, Finished, JoinOptions, JoinRule, Joins, Left, LineFormat, LocalFile, Options, Stage, Storage, Table, Type};
+use runtime::{Engine, Estimates, Finished, JoinOptions, JoinRule, Joins, Left, LineFormat, LocalFile, MemoryColumn, MemoryTable, Options, Stage, Storage, Table, Type};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -178,6 +178,39 @@ fn estimates_are_close() {
                 assert!(before.is_empty() || before == said, "{before:?}, and then {said:?}");
                 before = said;
             }
+        }
+    }
+}
+
+/// Files with few or many row groups of any size, which also decides where the rows of a sample are.
+#[test]
+fn samples_of_all_kinds_of_files() {
+    let directory = Directory::new("samples-test");
+    let path = |rows: usize, group: usize| directory.0.join(format!("{rows}_{group}.parquet")).display().to_string();
+    let mut files = vec![];
+    for group in [2048, 4096, 6144, 10_240, 20_480, 61_440] {
+        for groups in [1, 2, 3, 5, 6, 7, 9, 20] {
+            // The last row group is smaller.
+            files.push((group * groups - 700, group));
+        }
+    }
+    let copy = |(rows, group): &(usize, usize)| {
+        let select = format!("SELECT range::INTEGER i, (hash(range) % 100)::INTEGER v, CASE WHEN range % 3 > 0 THEN 'text ' || range % 1000 END s FROM range({rows})");
+        format!("COPY ({select}) TO '{}' (ROW_GROUP_SIZE {group});\n", path(*rows, *group))
+    };
+    duckdb(&files.iter().map(copy).collect::<String>());
+    let (rule, said) = asking();
+    let mut engine = engine_with(rule, 0);
+    engine.add("small", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&(0..100_000).map(|i| i * 2).collect::<Vec<_>>()))]));
+    for (rows, group) in files {
+        // Half of the rows have a match, two thirds of those have a string, and of these, about 40% pass.
+        let sql = format!("SELECT count(*), max(s) FROM '{}' JOIN small ON i = k WHERE v < 40 AND s IS NOT NULL", path(rows, group));
+        let counted = engine.query(&sql).unwrap().rows.iter().next().unwrap().next().unwrap().unwrap().to_string();
+        let said = std::mem::take(&mut *said.lock().unwrap());
+        let possible = rows.min(200_000) as f64;
+        for (said, expected) in said.into_iter().zip([rows as f64 * 0.4 * 2.0 / 3.0, possible * 0.2 * 2.0 / 3.0]) {
+            let ratio = (said + 200.0) / (expected + 200.0);
+            assert!((0.6..1.7).contains(&ratio), "{said} instead of {expected} of {rows} rows, in row groups of {group}. It has {counted}");
         }
     }
 }

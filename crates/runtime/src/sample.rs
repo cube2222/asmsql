@@ -34,17 +34,20 @@ pub fn parts(count: usize, bytes: usize) -> impl Iterator<Item = usize> {
     pick(count, (BYTES * count / bytes.max(1)).clamp(PARTS.start, PARTS.end))
 }
 
-/// The rows to look at in one of `parts` row groups that has this many.
+/// The rows to look at in one of `parts` row groups that has this many. They are in order, and never overlap.
 pub fn places(rows: usize, parts: usize) -> Vec<Range<usize>> {
-    let count = PLACES.div_ceil(parts);
-    if rows <= count * ROWS {
+    // Some places are next to each other, and these groups of them are far apart.
+    let windows = FAR_APART.div_ceil(parts);
+    let each = PLACES.div_ceil(windows * parts);
+    let window = rows / windows;
+    let distance = DISTANCE.min(window / each);
+    // Batches have to start at whole words of a bitmap, so places can move by that much.
+    const WORD: usize = 64;
+    if distance < ROWS + WORD {
         return (0..rows).step_by(DISTANCE).map(|start| start..rows.min(start + DISTANCE)).collect();
     }
-    let windows = FAR_APART.div_ceil(parts).min(count);
-    let (each, distance) = (count.div_ceil(windows), DISTANCE.min(rows / count));
-    let start = |i: usize| i / each * (rows / windows) + i % each * distance;
-    // Batches have to start at whole words of a bitmap.
-    (0..count).map(|i| start(i) / 64 * 64).map(|start| start..rows.min(start + ROWS)).collect()
+    let starts = (0..windows * each).map(|i| (i / each * window + i % each * distance) / WORD * WORD);
+    starts.map(|start| start..start + ROWS).collect()
 }
 
 #[cfg(test)]
@@ -53,7 +56,8 @@ mod tests {
 
     #[test]
     fn places_are_in_order() {
-        for rows in [1, 100, 2048, 5000, 16_384, 16_385, 20_000, 122_880, 1 << 20, 10_000_000] {
+        let small = (0..25_000).step_by(97);
+        for rows in small.chain([1, 2048, 4096, 16_384, 122_880, 1 << 20, 10_000_000]) {
             for parts in 1..=PARTS.end {
                 let places = places(rows, parts);
                 assert!(places.iter().all(|place| place.start < place.end && place.end <= rows && place.start % 64 == 0), "{rows} {parts} {places:?}");

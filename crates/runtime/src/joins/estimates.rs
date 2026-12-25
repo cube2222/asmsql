@@ -15,7 +15,7 @@ use crate::{
 use compiler::{Estimates, KeyRows, Left, ROWS_PER_STEP, SampledTable, Text};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
 };
 
@@ -25,9 +25,9 @@ const KEPT: usize = 4096;
 /// How many times as long a sample takes if the files are somewhere else.
 const REMOTE: usize = 50;
 
-/// How many bytes of compressed strings can be read in the time that it takes to store a row. In the Join Order Benchmark, anything from
-/// 100 to 1600 was about the same, and better than not looking at the strings at all.
-const BYTES_PER_ROW: f64 = 400.0;
+/// How many bytes of compressed strings count as much as storing a row. Reading them takes longer than that, but it's only a guess that
+/// it can be avoided. In the Join Order Benchmark, this made queries with few rows up to 40% faster. With 400 bytes, others got slower.
+const BYTES_PER_ROW: f64 = 1600.0;
 
 /// If nothing was found, that doesn't mean that there's nothing.
 const NOTHING: f64 = 0.5;
@@ -38,9 +38,10 @@ pub struct Asked<'r, 'a> {
     pub samples: &'r Samples<'a>,
 }
 
-/// The samples that were taken so far, by the number of the table.
+/// The samples that were taken so far, by the number of the table. Those that couldn't be read aren't tried again: if there's a reason
+/// for that, it will be an error once the whole table is read.
 #[derive(Default)]
-pub struct Samples<'a>(RefCell<HashMap<usize, Sample<'a>>>);
+pub struct Samples<'a>(RefCell<BTreeMap<usize, Option<Sample<'a>>>>);
 
 /// What's known about a table from some of its rows.
 struct Sample<'a> {
@@ -93,11 +94,11 @@ impl Estimates for Asked<'_, '_> {
     }
 
     fn about(&self, left: &[Left]) -> Vec<f64> {
-        self.take_samples(left.iter().filter(|left| self.is_missing(left)));
+        self.take_samples(left.iter().filter(|left| self.is_missing(left)).cloned());
         let rows = |left: &Left| {
             let most = self.most(left) as f64;
             let mut samples = self.samples.0.borrow_mut();
-            samples.get_mut(&left.table).map_or(most, |sample| sample.rows_left(self.run, &left.checked).min(most))
+            samples.get_mut(&left.table).and_then(Option::as_mut).map_or(most, |sample| sample.rows_left(self.run, &left.checked).min(most))
         };
         left.iter().map(rows).collect()
     }
@@ -121,21 +122,22 @@ impl Estimates for Asked<'_, '_> {
     }
 
     fn rows_per_key(&self, table: usize, keys: &BTreeSet<usize>) -> f64 {
-        // There can't be more different keys than numbers between the smallest and the largest.
-        let schema = &self.run.joins.tables[table].schema;
-        let numbers = |key: &usize| {
-            let bounds = self.run.joins.keys[*key].of[&table].bounds(&|column| schema.columns[column].bounds());
-            (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
-        };
         let all = Left { table, checked: vec![] };
-        let fewest = self.most(&all) as f64 / keys.iter().map(numbers).product::<f64>();
-        if fewest > 1.0 || self.run.engine.options.joins.sample_price > self.most(&all) {
-            return fewest.max(1.0);
-        }
         if !self.samples.0.borrow().contains_key(&table) {
-            self.take_samples([&all]);
+            // There can't be more different keys than numbers between the smallest and the largest.
+            let schema = &self.run.joins.tables[table].schema;
+            let numbers = |key: &usize| {
+                let bounds = self.run.joins.keys[*key].of[&table].bounds(&|column| schema.columns[column].bounds());
+                (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
+            };
+            let most = self.most(&all);
+            let fewest = most as f64 / keys.iter().map(numbers).product::<f64>();
+            if fewest > 1.0 || self.run.engine.options.joins.sample_price > most {
+                return fewest.max(1.0);
+            }
+            self.take_samples([all]);
         }
-        self.samples.0.borrow().get(&table).map_or(1.0, |sample| sample.rows_per_key(keys))
+        self.samples.0.borrow()[&table].as_ref().map_or(1.0, |sample| sample.rows_per_key(keys))
     }
 }
 
@@ -146,17 +148,17 @@ impl<'a> Asked<'_, 'a> {
         !is_all && !self.samples.0.borrow().contains_key(table)
     }
 
-    /// At the same time. If one can't be read, it stays without: the same will happen again once
-    /// it's really needed, and is an error then.
-    fn take_samples<'l>(&self, of: impl IntoIterator<Item = &'l Left>) {
+    /// Of all these tables at the same time. `checked` is only used to leave out what can't have a match.
+    fn take_samples(&self, of: impl IntoIterator<Item = Left>) {
         let run = self.run;
-        let plans: Vec<(usize, SampledTable)> = of.into_iter().map(|Left { table, checked }| (*table, run.joins.sampled(*table, checked, &run.finished))).collect();
-        let samples: Vec<Result<Sample>> = std::thread::scope(|scope| {
-            let threads: Vec<_> = plans.iter().map(|(table, plan)| scope.spawn(|| run.sample(*table, plan))).collect();
+        // A cycle can ask for the same table several times.
+        let checked: BTreeMap<usize, Vec<usize>> = of.into_iter().map(|Left { table, checked }| (table, checked)).collect();
+        let plans: Vec<(usize, SampledTable)> = checked.iter().map(|(table, checked)| (*table, run.joins.sampled(*table, checked, &run.finished))).collect();
+        let samples: Vec<Option<Sample>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = plans.iter().map(|(table, plan)| scope.spawn(|| run.sample(*table, plan).ok())).collect();
             threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
-        let samples = plans.iter().zip(samples).filter_map(|((table, _), sample)| Some((*table, sample.ok()?)));
-        self.samples.0.borrow_mut().extend(samples);
+        self.samples.0.borrow_mut().extend(checked.into_keys().zip(samples));
     }
 }
 

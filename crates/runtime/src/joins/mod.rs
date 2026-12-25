@@ -18,6 +18,7 @@
 mod building;
 mod copies;
 mod filter;
+mod hash_tables;
 mod index;
 mod lookup;
 mod store;

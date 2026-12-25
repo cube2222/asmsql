@@ -535,12 +535,14 @@ fn large_tables() {
     let far = |i: i64| (i.wrapping_mul(0x5851_f42d_4c95_7f2d) ^ 0x1234_5678).swap_bytes();
     let shuffled = |i: usize| (i * 7919 % ROWS) as i64;
     let mut random = Random(1);
-    let kinds: [(&str, Vec<i64>); 7] = [
+    let kinds: [(&str, Vec<i64>); 8] = [
         ("every number", (0..ROWS).map(shuffled).collect()),
         ("some numbers", (0..ROWS).map(|i| shuffled(i) * 30 - 1_000_000).collect()),
         ("far apart", (0..ROWS).map(|i| far(shuffled(i))).collect()),
         ("several rows each", (0..ROWS).map(|_| random.below(ROWS / 4) as i64).collect()),
         ("several rows each, far apart", (0..ROWS).map(|_| far(random.below(ROWS / 4) as i64)).collect()),
+        // Then the different keys move to a smaller table.
+        ("many rows each, far apart", (0..ROWS).map(|_| far(random.below(ROWS / 30) as i64)).collect()),
         ("one with many rows", (0..ROWS).map(|i| far(if i % 3 == 0 { 0 } else { i as i64 })).collect()),
         ("extremes", (0..ROWS as i64).map(|i| if i % 2 == 0 { i64::MIN + i } else { i64::MAX - i }).collect()),
     ];
@@ -557,7 +559,7 @@ fn large_tables() {
         // How many rows of the other table have a match, out of 100.
         for hits in [3, 100] {
             // With many matches, few rows are enough.
-            let rows = if most > 1000 { 3000 } else { 5 * ROWS };
+            let rows = if most > 1000 { 3000 } else if most > 30 { 30_000 } else { 5 * ROWS };
             let looked_up: Vec<i64> = (0..rows).map(|_| if random.below(100) < hits { stored[random.below(ROWS)] } else { far(random.next() as i64 | 1 << 62) }).collect();
             let matches = || looked_up.iter().filter_map(|key| values.get(key));
             let expected = vec![vec![Some(matches().map(|(count, _)| count).sum::<i128>()), Some(matches().map(|(_, sum)| sum).sum::<i128>())]];

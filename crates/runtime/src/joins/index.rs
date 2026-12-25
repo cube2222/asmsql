@@ -10,16 +10,13 @@
 use super::{
     JoinOptions,
     building::{Building, List, prefix_sums},
-    filter::{Choice, KeyFilter, KeyFilters},
+    filter::{Choice, KeyFilter},
 };
 use crate::{Result, kernels::key_finder, limit::Reservation, sink::BATCH};
-use compiler::{BUCKET, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyRows, KeyShape, KeyState, ROWS_PER_STEP, Text};
+use compiler::{KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyRows, KeyShape, KeyState, ROWS_PER_STEP};
 use std::{
     ptr::{null, null_mut},
-    sync::{
-        OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
-    },
+    sync::{OnceLock, atomic::AtomicU64},
     time::Instant,
 };
 
@@ -48,19 +45,19 @@ const LARGEST_RANGE: usize = 1 << 26;
 pub struct Index<'a> {
     /// How many different keys there are.
     pub keys: usize,
-    finder: Finder<'a>,
+    pub(super) finder: Finder<'a>,
     /// What the kernels need to know about the table.
-    state: KeyState,
+    pub(super) state: KeyState,
     /// What the state has pointers to. Only some of it is used by each kind of table.
-    words: Vec<[u64; 2]>,
-    slots: Vec<u64>,
-    buckets: Vec<KeyBucket>,
-    stored: Vec<i64>,
-    _reservations: Vec<Reservation<'a>>,
+    pub(super) words: Vec<[u64; 2]>,
+    pub(super) slots: Vec<u64>,
+    pub(super) buckets: Vec<KeyBucket>,
+    pub(super) stored: Vec<i64>,
+    pub(super) _reservations: Vec<Reservation<'a>>,
 }
 
 /// The kernels for a table.
-enum Finder<'a> {
+pub(super) enum Finder<'a> {
     Numbers(KeyFindFn),
     Hashes { hash: KeyFindFn, find: KeyFindFn, passed: KeyFinder, find_passed: OnceLock<KeyFindFn>, filter: KeyFilter<'a> },
 }
@@ -80,7 +77,7 @@ pub struct Found {
     choice: Choice,
 }
 
-const NO_KEYS: KeyState = KeyState {
+pub(super) const NO_KEYS: KeyState = KeyState {
     keys: null(),
     hashes: null_mut(),
     matches: null_mut(),
@@ -96,7 +93,7 @@ const NO_KEYS: KeyState = KeyState {
 };
 
 /// The number of the key for each row of a table. `None` if all keys are different, and have the number of their row.
-type Numbers<'m> = Option<List<'m, u32>>;
+pub(super) type Numbers<'m> = Option<List<'m, u32>>;
 
 impl<'m> Index<'m> {
     /// The strings of the keys have to stay for as long as this is used.
@@ -187,125 +184,6 @@ impl<'m> Index<'m> {
         Ok(Some((index, Some(numbers))))
     }
 
-    /// All threads fill the same table. Whoever is the first one to change an empty place has it.
-    fn key_table(building: &Building<'_, 'm>, (min, max): (i64, i64), shape: KeyShape, filters: KeyFilters) -> Result<(Self, Numbers<'m>)> {
-        let is_key = |number: &i64| building.chunks.iter().any(|(_, chunk)| chunk.keys.contains(number));
-        let none = min.checked_sub(1).or(max.checked_add(1)).or_else(|| (0..).find(|number| !is_key(number)));
-        let none = none.expect("there are more numbers than rows");
-        // At most three in each on average, and always an empty place somewhere.
-        let buckets = building.defaults::<KeyBucket>((building.rows / 3 + 1).next_power_of_two())?;
-        let mask = (buckets.len() * WORDS_IN_BUCKET - 1) as u64;
-        let numbers = building.list::<u32>(building.rows)?;
-        let hash = key_finder(KeyFinder::Hash(shape));
-        let adding = AddingKeys { buckets: unsafe { std::slice::from_raw_parts(buckets.as_ptr().cast(), buckets.len()) }, none, numbers: &numbers };
-        let repeated = building.each_chunk(|first, chunk| {
-            let mut hashes = vec![0; BATCH];
-            let batch = |(number, keys): (usize, &[i64])| {
-                let mut state = KeyState { keys: keys.as_ptr(), hashes: hashes.as_mut_ptr(), slots: buckets.as_ptr().cast(), mask, ..NO_KEYS };
-                unsafe { hash(&mut state, keys.len()) };
-                adding.add(first + number * BATCH, keys, &hashes)
-            };
-            chunk.keys.chunks(BATCH).enumerate().map(batch).sum::<usize>()
-        })?;
-        let keys = building.rows - repeated.iter().sum::<usize>();
-        let numbers = if keys == building.rows {
-            None
-        } else {
-            let new = renumber(building, &numbers, |_, _| {})?;
-            building.each_range(buckets.len(), |_, range| {
-                for bucket in unsafe { buckets.part(range) } {
-                    bucket.first.iter_mut().chain([&mut bucket.last]).filter(|number| **number != 0).for_each(|number| {
-                        *number = unsafe { new.get(*number as usize - 1) } + 1;
-                    });
-                }
-            })?;
-            Some(numbers)
-        };
-        let (buckets, reservation) = unsafe { buckets.finish() };
-        let index = Index {
-            keys,
-            finder: Finder::Hashes {
-                hash,
-                find: key_finder(KeyFinder::Keys),
-                passed: KeyFinder::PassedKeys,
-                find_passed: OnceLock::new(),
-                filter: KeyFilter::new(keys, filters, building.memory),
-            },
-            state: KeyState { slots: buckets.as_ptr().cast(), mask, none, ..NO_KEYS },
-            words: vec![],
-            slots: vec![],
-            buckets,
-            stored: vec![],
-            _reservations: vec![reservation],
-        };
-        Ok((index, numbers))
-    }
-
-    /// The same with a part of the hash in place of the key.
-    fn hash_table(building: &Building<'_, 'm>, shape: KeyShape, filters: KeyFilters) -> Result<(Self, Numbers<'m>)> {
-        let (rows, width) = (building.rows, shape.width);
-        let stored = building.list::<i64>(rows * width)?;
-        building.each_chunk(|first, chunk| {
-            let to = unsafe { stored.part(first * width..(first + chunk.rows) * width) };
-            to.copy_from_slice(&chunk.keys);
-        })?;
-        let slots = building.defaults::<u64>((rows * 2).next_power_of_two().max(BUCKET))?;
-        let mask = slots.len() as u64 - 1;
-        let numbers = building.list::<u32>(rows)?;
-        let hash = key_finder(KeyFinder::Hash(shape.clone()));
-        let adding = Adding { shape: &shape, stored: &stored, slots: unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), slots.len()) }, numbers: &numbers };
-        let repeated = building.each_chunk(|first, chunk| {
-            let mut hashes = vec![0; BATCH];
-            let mut repeated = 0;
-            for start in (0..chunk.rows).step_by(BATCH) {
-                let (row, count) = (first + start, BATCH.min(chunk.rows - start));
-                let keys = unsafe { stored.as_ptr().add(row * width) };
-                let mut state = KeyState { keys, hashes: hashes.as_mut_ptr(), slots: slots.as_ptr(), mask, ..NO_KEYS };
-                unsafe { hash(&mut state, count) };
-                repeated += match width {
-                    1 => adding.add::<1>(row, &hashes[..count]),
-                    2 => adding.add::<2>(row, &hashes[..count]),
-                    _ => adding.add::<0>(row, &hashes[..count]),
-                };
-            }
-            repeated
-        })?;
-        let keys = rows - repeated.iter().sum::<usize>();
-        let (stored, numbers) = if keys == rows {
-            (stored, None)
-        } else {
-            let only = building.list::<i64>(keys * width)?;
-            let new = renumber(building, &numbers, |row, number| unsafe {
-                only.part(number * width..(number + 1) * width).copy_from_slice(stored.read(row * width..(row + 1) * width));
-            })?;
-            building.each_range(slots.len(), |_, range| {
-                for slot in unsafe { slots.part(range) }.iter_mut().filter(|slot| **slot != 0) {
-                    *slot = *slot >> 32 << 32 | (unsafe { new.get(*slot as u32 as usize - 1) } as u64 + 1);
-                }
-            })?;
-            (only, Some(numbers))
-        };
-
-        let ((slots, slots_memory), (stored, stored_memory)) = unsafe { (slots.finish(), stored.finish()) };
-        let index = Index {
-            keys,
-            finder: Finder::Hashes {
-                hash,
-                find: key_finder(KeyFinder::Slots(shape.clone())),
-                passed: KeyFinder::PassedSlots(shape),
-                find_passed: OnceLock::new(),
-                filter: KeyFilter::new(keys, filters, building.memory),
-            },
-            state: KeyState { slots: slots.as_ptr(), mask, stored: stored.as_ptr(), ..NO_KEYS },
-            words: vec![],
-            slots,
-            buckets: vec![],
-            stored,
-            _reservations: vec![slots_memory, stored_memory],
-        };
-        Ok((index, numbers))
-    }
-
     /// Roughly how many nanoseconds it takes to look up a key.
     pub fn guess(&self) -> f64 {
         let size = size_of_val(&self.words[..]) + size_of_val(&self.slots[..]) + size_of_val(&self.buckets[..]);
@@ -390,134 +268,4 @@ impl<'m> Index<'m> {
 fn part_of<T>(list: &[T], part: usize, parts: usize, size: usize) -> &[T] {
     let start = |part: usize| list.len() / size * part / parts * size;
     &list[start(part)..start(part + 1)]
-}
-
-const WORDS_IN_BUCKET: usize = size_of::<KeyBucket>() / 8;
-
-/// Adds keys with a single number to a hash table, on several threads.
-struct AddingKeys<'a, 'm> {
-    buckets: &'a [AddedBucket],
-    none: i64,
-    numbers: &'a List<'m, u32>,
-}
-
-/// A [`KeyBucket`] that several threads can change.
-#[repr(C, align(64))]
-struct AddedBucket {
-    keys: [AtomicU64; KEYS_IN_BUCKET],
-    last: AtomicU32,
-    _unused: u32,
-    first: [AtomicU32; KEYS_IN_BUCKET - 1],
-}
-
-const _: () = assert!(size_of::<AddedBucket>() == size_of::<KeyBucket>());
-
-impl AddingKeys<'_, '_> {
-    /// Adds the keys of some rows, and writes down which row has the same key as each of them, and is in the table. Returns how many
-    /// have the key of another row.
-    fn add(&self, first: usize, keys: &[i64], hashes: &[u64]) -> usize {
-        let mut repeated = 0;
-        for (i, (key, hash)) in keys.iter().zip(hashes).enumerate() {
-            let (row, key) = (first + i, (key ^ self.none) as u64);
-            let mut at = *hash as usize / WORDS_IN_BUCKET;
-            let owner = 'found: loop {
-                let bucket = &self.buckets[at & (self.buckets.len() - 1)];
-                for (place, other) in bucket.keys.iter().enumerate() {
-                    let number = bucket.first.get(place).unwrap_or(&bucket.last);
-                    let mut there = other.load(Relaxed);
-                    if there == 0 {
-                        match other.compare_exchange(0, key, Relaxed, Relaxed) {
-                            Ok(_) => {
-                                number.store(row as u32 + 1, Relaxed);
-                                break 'found row;
-                            }
-                            Err(other) => there = other,
-                        }
-                    }
-                    if there == key {
-                        repeated += 1;
-                        // Another thread may have added the key just now, and writes its number next.
-                        let number = std::iter::repeat_with(|| number.load(Relaxed)).inspect(|_| std::hint::spin_loop()).find(|number| *number != 0);
-                        break 'found number.expect("it never ends") as usize - 1;
-                    }
-                }
-                at += 1;
-            };
-            unsafe { self.numbers.set(row, owner as u32) };
-        }
-        repeated
-    }
-}
-
-/// Adds keys to a hash table, on several threads.
-struct Adding<'a, 'm> {
-    shape: &'a KeyShape,
-    stored: &'a List<'m, i64>,
-    slots: &'a [AtomicU64],
-    numbers: &'a List<'m, u32>,
-}
-
-impl Adding<'_, '_> {
-    /// Adds the keys of some rows to the hash table, and writes down which row has the same key as each of them, and is in the table.
-    /// Returns how many have the key of another row. `WIDTH` is how many numbers a key has, or 0 if it's some other number.
-    fn add<const WIDTH: usize>(&self, first: usize, hashes: &[u64]) -> usize {
-        let width = if WIDTH == 0 { self.shape.width } else { WIDTH };
-        let key = |row: usize| unsafe { std::slice::from_raw_parts(self.stored.as_ptr().add(row * width), width) };
-        let is_same = |a: usize, b: usize| key(a) == key(b) || !self.shape.texts.is_empty() && unsafe { is_same_text(key(a), key(b), &self.shape.texts) };
-        let mask = self.slots.len() - 1;
-        let mut repeated = 0;
-        for (i, hash) in hashes.iter().enumerate() {
-            let row = first + i;
-            let mut at = *hash as usize & mask & !(BUCKET - 1);
-            let owner = loop {
-                let mut slot = self.slots[at].load(Relaxed);
-                if slot == 0 {
-                    match self.slots[at].compare_exchange(0, *hash >> 32 << 32 | (row as u64 + 1), Relaxed, Relaxed) {
-                        Ok(_) => break row,
-                        Err(other) => slot = other,
-                    }
-                }
-                let owner = slot as u32 as usize - 1;
-                if slot >> 32 == *hash >> 32 && is_same(owner, row) {
-                    repeated += 1;
-                    break owner;
-                }
-                at = (at + 1) & mask;
-            };
-            unsafe { self.numbers.set(row, owner as u32) };
-        }
-        repeated
-    }
-}
-
-/// Whether two keys with different numbers still are the same, because these are the addresses of the same strings.
-///
-/// # Safety
-/// The strings have to be there.
-unsafe fn is_same_text(a: &[i64], b: &[i64], texts: &[usize]) -> bool {
-    let text = |key: &[i64], at: usize| Text { first: key[at] as u64, rest: key[at + 1] as u64 };
-    (0..a.len()).all(|at| {
-        let is_address = at > 0 && texts.contains(&(at - 1)) && a[at - 1] == b[at - 1] && text(a, at - 1).has_address();
-        a[at] == b[at] || is_address && unsafe { text(a, at - 1).bytes() == text(b, at - 1).bytes() }
-    })
-}
-
-/// If some rows have the same key, only one of them has it in the table. This numbers the different keys, in the order of these rows.
-/// At first, `numbers` says which one of them each row belongs to. Calls `each` with every one of these rows, and the number of its
-/// key. Returns these numbers by row.
-fn renumber<'m>(building: &Building<'_, 'm>, numbers: &List<u32>, each: impl Fn(usize, usize) + Sync) -> Result<List<'m, u32>> {
-    let has_key = |row: usize| unsafe { numbers.get(row) } as usize == row;
-    let counts = building.each_range(building.rows, |_, rows| rows.filter(|row| has_key(*row)).count())?;
-    let (before, _) = prefix_sums(&counts);
-    let new = building.list::<u32>(building.rows)?;
-    building.each_range(building.rows, |part, rows| {
-        for (i, row) in rows.filter(|row| has_key(*row)).enumerate() {
-            unsafe { new.set(row, (before[part] + i) as u32) };
-            each(row, before[part] + i);
-        }
-    })?;
-    building.each_range(building.rows, |_, rows| {
-        unsafe { numbers.part(rows) }.iter_mut().for_each(|number| *number = unsafe { new.get(*number as usize) });
-    })?;
-    Ok(new)
 }

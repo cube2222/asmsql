@@ -294,7 +294,8 @@ impl ParquetTable {
         for ((number, outputs), (bytes, buffers)) in wanted.iter().zip(data.ranges.iter().zip(buffers)) {
             let column = &self.columns[*number];
             let in_file = &column.files[morsel.file];
-            let pages = row_group.pages(in_file.leaf, in_file.optional, bytes)?;
+            let mut pages = row_group.pages(in_file.leaf, in_file.optional, bytes)?;
+            pages.iter_mut().for_each(|page| page.is_sampled = morsel.places.is_some());
             let kind = if column.ty == Type::Text {
                 ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, &mut buffers.text, columns, outputs)))
             } else {

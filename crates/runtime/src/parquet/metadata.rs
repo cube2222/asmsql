@@ -533,6 +533,8 @@ pub struct Page<'a> {
     pub data: &'a [u8],
     pub snappy: bool,
     pub uncompressed_len: usize,
+    /// Whether probably only the start of it is needed.
+    pub is_sampled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -597,8 +599,8 @@ impl<'a> Page<'a> {
             0 if optional && body.level_encoding != 3 => {
                 return Err(Error::File("the old encoding of definition levels is not supported".into()));
             }
-            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, snappy, uncompressed_len },
-            2 => Page { kind: PageKind::Dictionary, values, data, snappy, uncompressed_len },
+            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, snappy, uncompressed_len, is_sampled: false },
+            2 => Page { kind: PageKind::Dictionary, values, data, snappy, uncompressed_len, is_sampled: false },
             3 => {
                 let (levels, data) = data.split_at(body.levels_len as usize);
                 Page {
@@ -608,6 +610,7 @@ impl<'a> Page<'a> {
                     // parquet-java doesn't compress pages without values, but doesn't say so.
                     snappy: snappy && body.is_compressed && !data.is_empty(),
                     uncompressed_len: uncompressed_len - levels.len(),
+                    is_sampled: false,
                 }
             }
             _ => return Ok(None),

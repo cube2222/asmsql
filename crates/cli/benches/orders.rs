@@ -10,6 +10,8 @@
 //! It tries every table as the last one, and some random orders. Those that take much longer than the usual one are stopped. If a query
 //! has several joins, such as in subqueries, each of them counts on its own.
 //!
+//! Our memory allocator keeps what's freed, so each of the benchmarks should have a process of its own.
+//!
 //! All of this takes a while. If others measure something on the same machine, set `LOCK` to the path of the file that everyone locks
 //! with `flock`. Then it's only held for one query at a time, with all of its orders.
 
@@ -165,6 +167,12 @@ fn varied() -> Vec<(String, String)> {
         let from = "FROM {events} e, {sessions} s, {users} u WHERE e.session = s.id AND e.\"user\" = s.\"user\" AND s.\"user\" = u.id";
         add(format!("the same key, {left} of 1000 users left"), format!("SELECT count(*), sum(v) {from} AND u.kind < {left}"));
         add(format!("the same key, {left} of 1000 users left, and half of the sessions"), format!("SELECT count(*), sum(v), sum(w) {from} AND u.kind < {left} AND s.kind < 500"));
+    }
+    // A table that filters another one, although something else looks it up. In real life, that's like customers and suppliers from the same
+    // country.
+    for groups in [1, 5, 10, 14, 16, 17, 18, 19] {
+        let from = "FROM {facts} f, {a} a, {b} b, {c} c WHERE f.a = a.id AND f.b = b.id AND a.kind = c.id AND b.c = c.id";
+        add(format!("a filter from elsewhere, {groups} of 20 left"), format!("SELECT count(*), sum(v), sum(price) {from} AND c.\"group\" < {groups}"));
     }
     // The same without the first table, which leaves two keys between them.
     for (sessions, users) in [(20, 500), (500, 20), (300, 300), (900, 900)] {
@@ -331,7 +339,9 @@ fn main() {
     let queries: Vec<Query> = queries.filter(|query| wanted.is_empty() || wanted.iter().any(|part| query.name.contains(part))).collect();
     let usual: RuleOf = Arc::new(|_| JoinOptions::default().rule);
     let switch = Switch::new(usual.clone());
-    let mut engine = Engine::new(Options { joins: JoinOptions { rule: switch.rule(), ..Default::default() }, ..Default::default() });
+    // Some of the random orders would use all that there is. One that needs more than this counts as too slow.
+    let query_memory = 3 << 29;
+    let mut engine = Engine::new(Options { joins: JoinOptions { rule: switch.rule(), ..Default::default() }, query_memory, ..Default::default() });
     add_tpcds(&mut engine);
 
     let mut results = vec![];
@@ -344,6 +354,10 @@ fn main() {
             (runs, None) => Some(runs),
             // Some of it isn't supported.
             (_, Some(Error::Compiler(_))) if name.starts_with("tpcds") => None,
+            (_, Some(error @ Error::QueryMemory(_))) => {
+                println!("{name}: {error}");
+                None
+            }
             (_, Some(error)) => panic!("{sql}: {error}"),
         };
         // The first run also reads the files into memory.
@@ -376,8 +390,7 @@ fn main() {
         let mut runs: Vec<Vec<Run>> = vec![vec![]; rules.len()];
         for _ in 0..ROUNDS {
             for (rule, best) in rules.iter().zip(&mut runs) {
-                // All of these have worked before.
-                let new = whole(rule).expect("it's supported");
+                let Some(new) = whole(rule) else { continue };
                 if best.is_empty() {
                     *best = new;
                     continue;
@@ -387,6 +400,7 @@ fn main() {
                 }
             }
         }
+        runs.retain(|runs| !runs.is_empty());
         for (number, ours) in ours.iter().enumerate() {
             let runs: Vec<&Run> = runs.iter().map(|runs| &runs[number]).collect();
             let best = *runs[1..].iter().min_by_key(|run| run.work).unwrap();

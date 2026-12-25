@@ -195,6 +195,13 @@ impl<'a> Progress<'a> {
     }
 }
 
+/// How many of the first stages could run at the same time: those that store a table, and need nothing of each other.
+pub fn independent(stages: &[Stage]) -> usize {
+    let needs = |stage: &Stage, other: &Stage| stage.lookups.contains(&other.table) || stage.filters.contains(&other.table);
+    let is_alone = |(number, stage): &(usize, &Stage)| !stage.again && !stage.keys.is_empty() && !stages[..*number].iter().any(|before| needs(stage, before));
+    stages.iter().enumerate().take_while(is_alone).count()
+}
+
 impl Joins {
     /// The link that has one of two tables on its right side, and could be looked up from the other one, or the other way round.
     pub(crate) fn link_between(&self, a: usize, b: usize) -> Option<usize> {

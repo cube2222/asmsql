@@ -8,6 +8,7 @@ mod groups;
 mod joins;
 mod keys;
 mod links;
+mod one_side;
 mod order;
 mod output;
 mod sets;
@@ -20,6 +21,7 @@ use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, E
 use facts::Facts;
 pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
+pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
 pub use sides::Side;
 use sides::OfQuery;

@@ -40,7 +40,7 @@ mod tests;
 
 pub use filter::KeyFilters;
 pub use index::Tables;
-pub use lookup::{Lookup, LookupBuffers};
+pub use lookup::{KeyKernel, Lookup, LookupBuffers};
 
 use crate::{
     ColumnType, Engine, Error, Input, Part, Result, Rows, Table,
@@ -79,8 +79,19 @@ pub struct JoinOptions {
     pub running: bool,
     /// Whether to first try it with [all conditions of single tables](compiler::Joins::filters_early) before the joins, even if they can fail.
     pub filters_early: bool,
+    pub at_once: AtOnce,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
+}
+
+/// Which tables are read at the same time, if none of them needs another one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AtOnce {
+    Never,
+    /// Those that only one thread can read, if it's certain that they have to be stored, see [`Joins::at_once`].
+    #[default]
+    Small,
+    Always,
 }
 
 impl Default for JoinOptions {
@@ -93,6 +104,7 @@ impl Default for JoinOptions {
             always_sorts: false,
             running: true,
             filters_early: true,
+            at_once: AtOnce::default(),
             hash_mask: u64::MAX,
         }
     }
@@ -156,13 +168,21 @@ impl Engine {
                 let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask, self.options.joins.running)?;
                 return self.run(&LastTable { run: &run, stage, last: &last }, &[(&last.pipelines, self.options.filtering)], memory, cancel);
             }
-            let (table, rows) = match stage.marks {
-                Some(table) => (table, run.mark(stage, table)?),
-                None => (stage.table, run.store(stage)?),
-            };
-            if rows == 0 && joins.is_essential(table) {
-                // Then nothing has a match everywhere, whatever the other tables have.
-                return nothing();
+            if let Some(table) = stage.marks {
+                let rows = run.mark(stage, table)?;
+                if run.is_enough(table, rows) {
+                    return nothing();
+                }
+                continue;
+            }
+            // In the usual order, so that it's always the same one that counts if several fail or have no rows.
+            for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages[..run.at_once(&stages)])?) {
+                let (finished, table) = stored?;
+                let rows = finished.rows;
+                run.add(finished, table);
+                if run.is_enough(stage.table, rows) {
+                    return nothing();
+                }
             }
         }
     }
@@ -181,9 +201,58 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    /// Reads a table, and stores the rows that are left. Returns how many there are.
-    fn store(&mut self, stage: &Stage) -> Result<usize> {
-        let Run { engine, joins, memory, cancel, .. } = *self;
+    /// How many of the first stages to run at the same time. The first one stores a table.
+    fn at_once(&self, stages: &[Stage]) -> usize {
+        let is_small = |stage: &&Stage| {
+            let scan = self.joins.skipping(stage.table, &[&stage.lookups[..], &stage.filters].concat(), &self.finished);
+            self.tables[stage.table].is_for_one_thread(&scan)
+        };
+        // A stage on its own can also read a stored table again.
+        match self.engine.options.joins.at_once {
+            AtOnce::Never => 1,
+            AtOnce::Small => stages[..self.joins.at_once(stages, &self.finished)].iter().take_while(is_small).count().max(1),
+            AtOnce::Always => compiler::independent(stages).max(1),
+        }
+    }
+
+    /// Stores the tables of some stages that don't need each other. If the query ends with one of them, because it fails or has no rows, all
+    /// after it stop. The ones before it still go on, because the first one decides what happens.
+    #[allow(clippy::type_complexity)]
+    fn stored_at_once(&self, stages: &[Stage]) -> Result<Vec<Result<(Finished, StoredTable<'a>)>>> {
+        if let [stage] = stages {
+            return Ok(vec![self.store(stage, self.cancel)]);
+        }
+        let threads = self.engine.options.threads.min(stages.len());
+        let cancels: Vec<Cancel> = stages.iter().map(|_| self.cancel.inner()).collect();
+        let results = in_parallel(threads, stages.iter().enumerate(), self.cancel, || Ok(vec![]), |results, (number, stage)| {
+            let result = self.store(stage, &cancels[number]);
+            if result.as_ref().map_or(true, |(finished, _)| self.is_enough(stage.table, finished.rows)) {
+                cancels[number + 1..].iter().for_each(Cancel::cancel);
+            }
+            results.push((number, result));
+            Ok(())
+        })?;
+        let mut results: Vec<_> = results.into_iter().flatten().collect();
+        results.sort_unstable_by_key(|(number, _)| *number);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
+    }
+
+    /// Whether nothing else has to be read if there are this many rows left of a table. Without any, nothing has a match everywhere, whatever the
+    /// other tables have.
+    fn is_enough(&self, table: usize, rows: usize) -> bool {
+        rows == 0 && self.joins.is_essential(table)
+    }
+
+    fn add(&mut self, finished: Finished, table: StoredTable<'a>) {
+        // It may have been stored before.
+        self.stored.retain(|(number, _)| *number != finished.stage.table);
+        self.stored.push((finished.stage.table, table));
+        self.finished.push(finished);
+    }
+
+    /// Reads a table, and stores the rows that are left.
+    fn store(&self, stage: &Stage, cancel: &Cancel) -> Result<(Finished, StoredTable<'a>)> {
+        let Run { engine, joins, memory, .. } = *self;
         let plan = joins.stored_stage(stage, &self.finished);
         let shared = store::Shared::new(&plan, &joins.tables[stage.table], &self.stored);
         let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
@@ -207,8 +276,7 @@ impl<'a> Run<'a> {
             Some((*key, at))
         });
         let key_values = places.filter_map(|(key, at)| Some((key, table.key_values(at)?))).collect();
-        drop(filters);
-        self.finished.push(Finished {
+        let finished = Finished {
             stage: stage.clone(),
             rows: table.rows,
             most_matches: table.most_matches,
@@ -218,11 +286,8 @@ impl<'a> Run<'a> {
             columns,
             matches: table.matches.iter().map(|(table, _)| *table).collect(),
             marks: table.marks.iter().map(|(link, _)| *link).collect(),
-        });
-        // It may have been stored before.
-        self.stored.retain(|(number, _)| *number != stage.table);
-        self.stored.push((stage.table, table));
-        Ok(self.finished.last().expect("it was just added").rows)
+        };
+        Ok((finished, table))
     }
 
     /// Reads a table to mark the rows of a stored one that have a match. Returns how many of the latter are left.

@@ -41,7 +41,7 @@ mod single;
 mod split;
 mod tree;
 
-pub use progress::Progress;
+pub use progress::{Progress, independent};
 pub use rule::{Estimates, Left};
 pub use running::Running;
 pub(crate) use equal::without_failing;
@@ -683,6 +683,31 @@ mod tests {
         assert_eq!((sampled.scan.columns.len(), sampled.keys[0].1.pipeline.columns.len()), (1, 1));
         assert!(sampled.keys[0].1.can_be_null);
         assert_eq!(joins.sampled(0, &[], &done).scan.conditions, []);
+    }
+
+    #[test]
+    fn stages_that_need_nothing_of_each_other() {
+        // `d` isn't next to `a`, so it has to look up `c`.
+        let joins = joins("a, b, c, d WHERE a.x = b.x AND a.y = c.y AND c.z = d.z", &[("a", 1000), ("b", 10), ("c", 20), ("d", 30)]);
+        let mut stages = joins.smallest_first(&[], None, &Sizes(&joins));
+        assert_eq!(stages.iter().map(|stage| (stage.table, stage.lookups.clone())).collect::<Vec<_>>(), [(1, vec![]), (3, vec![]), (2, vec![3]), (0, vec![1, 2])]);
+        assert_eq!([independent(&stages), independent(&stages[1..]), independent(&stages[2..]), independent(&stages[3..])], [2, 1, 1, 0]);
+        stages[1].filters = vec![1];
+        assert_eq!(independent(&stages), 1);
+    }
+
+    #[test]
+    fn stages_that_come_in_any_case() {
+        let count = |from: &str, rows: &[(&str, usize)]| {
+            let joins = joins(from, rows);
+            joins.at_once(&joins.smallest_first(&[], None, &Sizes(&joins)), &[])
+        };
+        let star = "a, b, c, d WHERE a.x = b.x AND a.y = c.y AND a.z = d.z";
+        assert_eq!(count(star, &[("a", 1000), ("b", 10), ("c", 20), ("d", 30)]), 3);
+        // If few rows are left of the first two, the third one may be better as the last one.
+        assert_eq!(count(star, &[("a", 1000), ("b", 10), ("c", 20), ("d", 300)]), 2);
+        // The first one filters the second one.
+        assert_eq!(count("a, b, c WHERE a.x = b.x AND a.x = c.x", &[("a", 1000), ("b", 10), ("c", 20)]), 1);
     }
 
     #[test]

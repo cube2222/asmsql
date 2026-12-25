@@ -17,6 +17,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
+    sync::Arc,
 };
 
 /// About how many of the rows that pass a filter have their keys looked up.
@@ -26,7 +27,9 @@ const KEPT: usize = 4096;
 const REMOTE: usize = 17;
 
 /// How many bytes of compressed strings count as much as storing a row. Reading them takes longer than that, but it's only a guess that
-/// it can be avoided. In the Join Order Benchmark, this made queries with few rows up to 40% faster. With 400 bytes, others got slower.
+/// it can be avoided. Without this, queries with few rows took up to 1.9 times as long in the Join Order Benchmark, and 1.14 times over
+/// synthetic tables with long text. It makes no difference in TPC-H and TPC-DS, or for short text. With 400 or 6400 bytes, it's about as good:
+/// single queries differ, in both directions.
 const BYTES_PER_ROW: f64 = 1600.0;
 
 /// If nothing was found, that doesn't mean that there's nothing.
@@ -38,10 +41,10 @@ pub struct Asked<'r, 'a> {
     pub samples: &'r Samples<'a>,
 }
 
-/// The samples that were taken so far, by the number of the table. Those that couldn't be read aren't tried again: if there's a reason
-/// for that, it will be an error once the whole table is read.
+/// The samples that were taken so far, by the number of the table. There are several if it's made of others, because these can be very
+/// different. Those that couldn't be read aren't tried again: if there's a reason for that, it will be an error once the whole table is read.
 #[derive(Default)]
-pub struct Samples<'a>(RefCell<BTreeMap<usize, Option<Sample<'a>>>>);
+pub struct Samples<'a>(RefCell<BTreeMap<usize, Option<Vec<Sample<'a>>>>>);
 
 /// What's known about a table from some of its rows.
 struct Sample<'a> {
@@ -91,7 +94,7 @@ impl Estimates for Asked<'_, '_> {
             return rows;
         }
         match &*tables[*table] {
-            Table::Parquet(parquet) => parquet.needed_rows(&joins.skipping(*table, checked, finished)),
+            own @ (Table::Parquet(_) | Table::Union(_)) => own.needed_rows(&joins.skipping(*table, checked, finished)),
             _ => joins.tables[*table].schema.estimated_rows,
         }
     }
@@ -101,7 +104,8 @@ impl Estimates for Asked<'_, '_> {
         let rows = |left: &Left| {
             let most = self.most(left) as f64;
             let mut samples = self.samples.0.borrow_mut();
-            samples.get_mut(&left.table).and_then(Option::as_mut).map_or(most, |sample| sample.rows_left(self.run, left.table, &left.checked).min(most))
+            let samples = samples.get_mut(&left.table).and_then(Option::as_mut);
+            samples.map_or(most, |samples| samples.iter_mut().map(|sample| sample.rows_left(self.run, left.table, &left.checked)).sum::<f64>().min(most))
         };
         left.iter().map(rows).collect()
     }
@@ -140,7 +144,7 @@ impl Estimates for Asked<'_, '_> {
             }
             self.take_samples([all]);
         }
-        self.samples.0.borrow()[&table].as_ref().map_or(1.0, |sample| sample.rows_per_key(keys))
+        self.samples.0.borrow()[&table].iter().flatten().map(|sample| sample.rows_per_key(keys)).fold(1.0, f64::max)
     }
 }
 
@@ -157,8 +161,8 @@ impl<'a> Asked<'_, 'a> {
         // A cycle can ask for the same table several times.
         let checked: BTreeMap<usize, Vec<usize>> = of.into_iter().map(|Left { table, checked }| (table, checked)).collect();
         let plans: Vec<(usize, SampledTable)> = checked.iter().map(|(table, checked)| (*table, run.joins.sampled(*table, checked, &run.finished))).collect();
-        let samples: Vec<Option<Sample>> = std::thread::scope(|scope| {
-            let threads: Vec<_> = plans.iter().map(|(table, plan)| scope.spawn(|| run.sample(*table, plan).ok())).collect();
+        let samples: Vec<Option<Vec<Sample>>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = plans.iter().map(|(table, plan)| scope.spawn(|| run.samples(&run.tables[*table], plan).ok())).collect();
             threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
         self.samples.0.borrow_mut().extend(checked.into_keys().zip(samples));
@@ -172,7 +176,15 @@ impl<'a> Run<'a> {
         self.finished.iter().rfind(is_about).map(|finished| finished.rows)
     }
 
-    fn sample(&self, table: usize, SampledTable { scan, keys }: &SampledTable) -> Result<Sample<'a>> {
+    /// One for each table that this one is made of.
+    fn samples(&self, table: &Arc<Table>, plan: &SampledTable) -> Result<Vec<Sample<'a>>> {
+        match &**table {
+            Table::Union(union) => union.parts().map(|part| self.sample(&part.into(), plan)).collect(),
+            table => Ok(vec![self.sample(table, plan)?]),
+        }
+    }
+
+    fn sample(&self, table: &Table, SampledTable { scan, keys }: &SampledTable) -> Result<Sample<'a>> {
         let Run { engine, memory, .. } = *self;
         let kernels: Vec<KeyKernel> = keys.iter().map(|(_, key)| KeyKernel::new(key)).collect();
         let needed = kernels.iter().flat_map(|kernel| kernel.reads().iter().copied());
@@ -188,20 +200,13 @@ impl<'a> Run<'a> {
             }
         });
         let stop = Stop::new(&cancel);
-        let read = || match &*self.tables[table] {
-            Table::Lines(lines) => {
-                let lines = Table::Lines(engine.io.block_on(lines.sample())?);
-                engine.scan(&lines, scan, Part::All, &stop, start)
-            }
-            table => engine.scan(table, scan, Part::Sample, &stop, start),
+        let read = || match engine.io.block_on(table.small_enough())? {
+            Some(small) => engine.scan(&small, scan, Part::All, &stop, start),
+            None => engine.scan(table, scan, Part::Sample, &stop, start),
         };
         let workers = read();
         watch.abort();
-        let of = match &*self.tables[table] {
-            Table::Parquet(parquet) => parquet.needed_rows(scan),
-            _ => self.joins.tables[table].schema.estimated_rows,
-        };
-        Ok(Sample::new(of, workers?.into_iter().map(|worker| worker.found).collect(), keys))
+        Ok(Sample::new(table.needed_rows(scan), workers?.into_iter().map(|worker| worker.found).collect(), keys))
     }
 }
 

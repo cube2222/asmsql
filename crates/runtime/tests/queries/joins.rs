@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
+use runtime::{AtOnce, Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -45,6 +45,9 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         let joins = JoinOptions { hash_mask: 0xc000_0000_0000_001f, tables, filters: KeyFilters::Always, ..default.clone() };
         options.push((format!("{tables:?} with bad hashes"), joins, Filtering::AnyOrder));
     }
+    // These tables are so small that some of them are read at the same time by default.
+    options.push(("one table at a time".into(), JoinOptions { at_once: AtOnce::Never, ..default.clone() }, Filtering::Adaptive));
+    options.push(("as many tables at once as possible".into(), JoinOptions { rule: random_rule(seed + 30), at_once: AtOnce::Always, ..default }, Filtering::First));
     let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
     options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect()
 }
@@ -147,22 +150,50 @@ impl JoinQuery {
 
 /// A table, or a subquery with the same columns. In some of them, columns are calculated from others.
 fn table_or_subquery(table: &str, columns: &[&str], random: &mut Random) -> String {
+    let calculated = |column: &str, random: &mut Random| match column {
+        // These have the same type.
+        "l" if random.below(2) == 0 => "m AS l".into(),
+        "m" if random.below(2) == 0 => "l AS m".into(),
+        // Not a `CASE`, because we compare each of its values, and then it can't be a key.
+        "s" => random.pick(&["s", "t AS s", "substring(t, 1, 28) AS s", "regexp_replace(s, 'start', 'end') AS s", "upper(s) AS s", "(s || '/' || t) AS s"]).to_string(),
+        "i" if random.below(2) == 0 => "CASE WHEN v % 4 = 0 THEN 3 ELSE i END AS i".into(),
+        other => other.to_string(),
+    };
     match random.below(8) {
         0 => format!("(SELECT * FROM {table})"),
         1 => format!("(SELECT * FROM {table} WHERE v % 5 <> {})", random.below(5)),
         2 | 3 => {
-            let calculated = |column: &&str| match *column {
-                // These have the same type.
-                "l" if random.below(2) == 0 => "m AS l".into(),
-                "m" if random.below(2) == 0 => "l AS m".into(),
-                // Not a `CASE`, because we compare each of its values, and then it can't be a key.
-                "s" => random.pick(&["s", "t AS s", "substring(t, 1, 28) AS s", "regexp_replace(s, 'start', 'end') AS s", "upper(s) AS s", "(s || '/' || t) AS s"]).to_string(),
-                "i" if random.below(2) == 0 => "CASE WHEN v % 4 = 0 THEN 3 ELSE i END AS i".into(),
-                other => other.to_string(),
-            };
-            let list: Vec<String> = columns.iter().rev().map(calculated).collect();
+            let list: Vec<String> = columns.iter().rev().map(|column| calculated(column, random)).collect();
             let filter = random.pick(&["", " WHERE s <> 'key 3'", " WHERE n IS NOT NULL"]);
             format!("(SELECT {} FROM {table}{filter})", list.join(", "))
+        }
+        4 => {
+            // Each part has some of the rows. What's known about the columns of one of them isn't true for the others.
+            let parts = 2 + random.below(2);
+            let mut part = |part: usize| {
+                let mut value = |column: &&str| match (*column, random.below(4)) {
+                    ("i", 0) => "i + 1".into(),
+                    ("n", 0) => "NULL".into(),
+                    ("l" | "n", 1) => "7".into(),
+                    ("t", 0) => "'key 3'".into(),
+                    ("t", 1) => "CASE WHEN v % 3 = 0 THEN s ELSE 'key 6' END".into(),
+                    ("money", 0) => "3".into(),
+                    ("f", 0) => "v / 4".into(),
+                    _ => calculated(column, random),
+                };
+                let list: Vec<String> = columns.iter().map(&mut value).collect();
+                // The last kind has to be stored first.
+                let filter = match random.below(5) {
+                    0 => format!("v % {parts} = {part} AND s <> 'key 3'"),
+                    1 => format!("v % {parts} = {part} AND i > 2 LIMIT 100000"),
+                    _ => format!("v % {parts} = {part}"),
+                };
+                format!("(SELECT {} FROM {table} WHERE {filter})", list.join(", "))
+            };
+            let first = columns.join(", ");
+            let parts: Vec<String> = (0..parts).map(&mut part).collect();
+            // The names are those of the first one.
+            format!("(SELECT * FROM (SELECT {first} FROM {table} WHERE v < 0 UNION ALL {}) AS parts)", parts.join(" UNION ALL "))
         }
         _ => table.into(),
     }
@@ -1309,6 +1340,26 @@ fn keys_that_fail() {
                         Some(_) => assert!(matches!(run(key), Err(Error::Compiler(error)) if error.is_about_row()), "{sql} with {key}, {name}"),
                     }
                 }
+            }
+        }
+    }
+}
+
+/// If one table fails and another one has no rows, the one that comes first in the usual order decides, also if both are read at the same time.
+#[test]
+fn a_table_that_fails_next_to_an_empty_one() {
+    let numbers = |rows: i32| MemoryColumn::int32(&(0..rows).collect::<Vec<_>>());
+    let texts = |rows: i32, bad: i32| MemoryColumn::text(&(0..rows).map(|i| Some(if i == bad { "bad".into() } else { i.to_string() })).collect::<Vec<Option<String>>>());
+    // The smaller one of `few` and `many` is the first one.
+    for (few, many, fails) in [(10, 20_000, true), (20_000, 10, false)] {
+        for at_once in [AtOnce::Never, AtOnce::Small, AtOnce::Always] {
+            let mut engine = Engine::new(Options { threads: 3, joins: JoinOptions { at_once, ..Default::default() }, ..Default::default() });
+            engine.add("large", MemoryTable::new(vec![("x".into(), numbers(200_000)), ("y".into(), numbers(200_000))]));
+            engine.add("fails", MemoryTable::new(vec![("s".into(), texts(few, few - 1))]));
+            engine.add("empty", MemoryTable::new(vec![("id".into(), numbers(many)), ("z".into(), numbers(many))]));
+            for _ in 0..20 {
+                let result = engine.query("SELECT count(*) FROM large, fails, empty WHERE large.x = CAST(fails.s AS INTEGER) AND large.y = empty.id AND empty.z < 0");
+                assert_eq!(result.is_err(), fails, "{few} {many} {at_once:?}");
             }
         }
     }

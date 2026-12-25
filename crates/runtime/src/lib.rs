@@ -29,12 +29,13 @@ mod sort;
 mod storage;
 mod text;
 mod totals;
+mod union;
 mod zstd;
 
 pub use batch::Filtering;
 pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
-pub use joins::{JoinOptions, JoinedRows, KeyFilters, Tables};
+pub use joins::{AtOnce, JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
@@ -55,6 +56,7 @@ use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
 use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use union::UnionTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +84,9 @@ pub enum Table {
     Memory(MemoryTable),
     Parquet(ParquetTable),
     Lines(LineTable),
+    /// Only in queries.
+    #[doc(hidden)]
+    Union(UnionTable),
 }
 
 impl From<MemoryTable> for Table {
@@ -93,6 +98,12 @@ impl From<MemoryTable> for Table {
 impl From<ParquetTable> for Table {
     fn from(table: ParquetTable) -> Self {
         Table::Parquet(table)
+    }
+}
+
+impl From<UnionTable> for Table {
+    fn from(table: UnionTable) -> Self {
+        Table::Union(table)
     }
 }
 
@@ -108,7 +119,37 @@ impl Table {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
             Table::Lines(table) => table.schema(),
+            Table::Union(table) => table.schema(),
         }
+    }
+
+    /// Whether several threads couldn't share the work of a scan. It only has to say what the scan can skip.
+    fn is_for_one_thread(&self, scan: &Scan) -> bool {
+        match self {
+            Table::Memory(table) => table.morsels(None).nth(1).is_none(),
+            Table::Parquet(table) => table.morsels(scan).len() <= 1,
+            Table::Lines(table) => table.morsels(table.piece_size(None).0).nth(1).is_none(),
+            // Its tables come one after the other.
+            Table::Union(table) => table.scans(scan).all(|(table, side)| table.is_for_one_thread(&side.scan)),
+        }
+    }
+
+    /// About how many rows a scan reads after skipping what it can.
+    fn needed_rows(&self, scan: &Scan) -> usize {
+        match self {
+            Table::Parquet(table) => table.needed_rows(scan),
+            Table::Union(table) => table.scans(scan).map(|(table, side)| table.needed_rows(&side.scan)).sum(),
+            _ => self.schema().estimated_rows,
+        }
+    }
+
+    /// For tables that [`Part::Sample`] isn't for: one with some of their rows.
+    async fn small_enough(&self) -> Result<Option<Table>> {
+        Ok(match self {
+            Table::Lines(table) => Some(table.sample().await?.into()),
+            Table::Union(table) => table.small_enough().await?.map(Table::Union),
+            _ => None,
+        })
     }
 
     /// Whether every read takes a while to start.
@@ -117,6 +158,7 @@ impl Table {
             Table::Memory(_) => false,
             Table::Parquet(table) => table.is_remote(),
             Table::Lines(table) => table.is_remote(),
+            Table::Union(table) => table.is_remote(),
         }
     }
 }
@@ -366,7 +408,12 @@ impl Engine {
     }
 
     /// Reads a table with several threads, and returns the sinks that they filled.
-    fn scan<S: Sink + Send>(
+    fn scan<S: Sink + Send>(&self, table: &Table, scan: &Scan, part: Part, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
+        if let Table::Union(union) = table { self.scan_union(union, scan, part, stop, start) } else { self.scan_one(table, scan, part, stop, start) }
+    }
+
+    /// The same for one that isn't made of others.
+    fn scan_one<S: Sink + Send>(
         &self,
         table: &Table,
         scan: &Scan,
@@ -432,6 +479,7 @@ impl Engine {
                 let fetch = schedule::fetch_all(morsels, Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
+            Table::Union(_) => unreachable!("its tables are read one by one"),
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default()));
         let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers), morsel| match (table, morsel) {

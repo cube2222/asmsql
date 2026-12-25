@@ -95,7 +95,10 @@ This file is written by Agents based on decisions made in conversations. Only de
   - Integer workloads in particular matter too.
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins. For joins, the Join Order Benchmark comes on top, because its real data is much harder to estimate.
 - Performance is compared with the latest versions of both DuckDB and DataFusion, compiled for the CPU that they run on, as our engine is. The official DuckDB only uses instructions that every ARM64 CPU has. (Kuba, 2026-12-25)
-- SQLStorm is used as well, with thousands of queries that we didn't write. It must not be overfitted to either, so we only look at a small part of its queries, and only at totals for the rest. (Kuba, 2026-12-25)
+- SQLStorm is used as well, with thousands of queries that we didn't write. It must not be overfitted to either. (Kuba, 2026-12-25)
+  - **Only the queries in `local/sqlstorm/open` may be read,** always the same tenth. This goes for every session and every agent.
+  - **Never read any other query of it:** not by unpacking `closed.json.gz`, not from its repository or the web, and not by changing `scripts/sqlstorm.py` so that it shows more. For these, only the totals that the script prints count.
+  - **The only exception is made by the script itself,** if a query has a wrong result or crashes. Being slow is no reason.
 - In-memory sources are used to benchmark operators without IO or decoding.
 - Where SQL leaves room, we check what DuckDB, DataFusion and PostgreSQL do. PostgreSQL is the gold standard for what queries mean. (Kuba) If they agree, that's a good reason to do the same. If they don't, we pick the more reasonable one, or something of our own. The [note on semantics](research/20261223-sql-semantics.md) lists what we found and chose.
 - The queries of TPC-DS are used as well, to test whether results are right. The focus is on analytical queries, so its part that changes data is left out.

@@ -29,6 +29,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **The disk fills up quickly.** Look at `df -h` before a full run, and clean the own `target/debug` if there's less than about 15 GB.
 - **If an agent goes quiet** for more than an hour, ask it how it's going.
 - **What needs Kuba:** deleting workspace folders, anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.
+- **SQLStorm:** only read queries in `local/sqlstorm/open`, and use `scripts/sqlstorm.py` for everything else. The [rule](clarifications.md#benchmarks-and-correctness) is strict, because the closed queries are worthless once somebody has seen them. Tell every agent that works with it.
 - **On hold:** `WITH RECURSIVE`. There's no plan for it yet. (Kuba)
 
 ### For Kuba afterwards
@@ -391,6 +392,7 @@ crates/cli/                 the `sqlasm` tool
   benches/engines.rs          the benchmark against DuckDB and DataFusion
   benches/s3.rs               the same for files on S3, and against downloading them first
   benches/orders.rs           how good the chosen order of joins is, compared with others
+  benches/sqlstorm.rs         runs the queries that `scripts/sqlstorm.py` chooses
 
 scripts/linux_setup.sh      prepares a fresh Ubuntu machine for tests and benchmarks
 scripts/duckdb.sh           compiles DuckDB for the local CPU, for benchmarks
@@ -399,6 +401,7 @@ scripts/test.sh             runs all tests
 scripts/compare/            compares the speed of two versions of the engine
 scripts/regex/              compares our regular expressions with RE2
 scripts/semantics/          compares what small queries return in PostgreSQL, DuckDB, DataFusion and ours
+scripts/sqlstorm.py         runs random queries of SQLStorm in our engine and DuckDB. Only a tenth of them may be read
 poc/                        the prototype, a separate workspace with its own README
 research/                   notes, see the table above
 local/                      data and tools, not checked in
@@ -704,6 +707,7 @@ Beyond what's in `clarifications.md`:
 - `local/data/job`: the [Join Order Benchmark](research/20261224-joins-plan.md#choices), as 21 Parquet files (1.8 GB), with its queries. `imdb.tgz` is the original
 - `local/data/strings`: strings of different lengths and encodings, with the scripts that measured them
 - `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.9 GB)
+- `local/sqlstorm`: SQLStorm's queries, from `scripts/sqlstorm.py fetch`. Those in the archive must not be read
 - `local/tools/bin/datafusion-cli`: DataFusion 56.0.0
 - `local/tools/postgres/run.sh`: PostgreSQL 18.7, unpacked from Ubuntu's packages. `run.sh start`, then `run.sh "SELECT ..."`. `scripts/semantics/compare.py` compares small queries in all engines
 - `local/tools/bin/octosql`: OctoSQL 0.13.0, for benchmarks on JSON and CSV. Set `OCTOSQL_NO_TELEMETRY=1`, or it sends usage data

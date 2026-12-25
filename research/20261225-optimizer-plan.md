@@ -226,8 +226,10 @@ Kuba may want to read from remote databases such as PostgreSQL later. Nothing of
 
 **It can be overfitted to as well,** in spite of its size. It only has three databases here, and one model wrote all queries. They often join tables without any filter and return the top 10, which may be rare in practice. So:
 
-- **We only look at a tenth of the queries,** chosen at random once. For all others, we only see totals. If the tenth gets faster and the rest doesn't, that's overfitting.
-- **A wrong result is the only reason to look at another one.** It then moves to the open part.
+- **We only look at a tenth of the queries.** It's always the same one, so many runs don't show more of them. For all others, we only see totals, also for the slowest ones. If the tenth gets faster and the rest doesn't, that's overfitting.
+- **The closed queries are in an archive** that only the script unpacks, so that no agent finds them by accident, such as with `grep`.
+- **A wrong result or a crash is the only reason to look at another one.** It then moves to the open part, which is recorded in `scripts/sqlstorm_opened.txt`.
+- **The 304 queries of the first sample are open as well,** because we looked at some of them before there were rules.
 - **No constant is chosen with it.** These come from varied synthetic data, as [before](../clarifications.md#benchmarks-and-correctness).
 - **Each optimization needs a reason without SQLStorm,** and has to help, or at least not hurt, in the other benchmarks.
 - **Another database stays untouched until the end:** SQLStorm's own, with real data from Stack Overflow and 18,000 other queries. We only measure it when a large step is finished, and don't change anything for it.

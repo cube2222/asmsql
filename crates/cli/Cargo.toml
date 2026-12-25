@@ -25,3 +25,7 @@ harness = false
 [[bench]]
 name = "s3"
 harness = false
+
+[[bench]]
+name = "sqlstorm"
+harness = false

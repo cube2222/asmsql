@@ -1,26 +1,34 @@
 //! Finds out which two things a condition says are the same, and brings them into a form that can be looked up: numbers with 64 bits, or
-//! text, whose calculation can't fail.
+//! text. If one of them can't be calculated for a row that the query gets to, the query fails.
 
 use crate::{Arithmetic, Bounds, Comparison, Expr, ExprKind, TextFunction, Type};
 
 /// All pairs of expressions that have to be the same for the condition to be true, and that also make it true. There can be several for
-/// text from a `CASE`, because the condition is then about each of its values.
+/// text from a `CASE`, because the condition is then about each of its values. Everything in the condition that can fail is a part of them,
+/// and only fails where the condition does.
 pub fn equal_sides(condition: &Expr) -> Vec<[Expr; 2]> {
     match &condition.kind {
         ExprKind::Compare { op: Comparison::Eq, left, right } => vec![[(**left).clone(), (**right).clone()]],
-        // If it can fail, that has to be found out on its own.
-        ExprKind::Parsed { value, .. } => equal_sides(value),
+        // The side with what can't be converted also has the error.
+        ExprKind::Parsed { value, error } => {
+            let is_about = |side: &Expr| error.column_numbers().is_subset(&side.column_numbers());
+            let failing = |side: &Expr| Expr { ty: side.ty, kind: ExprKind::Parsed { value: Box::new(side.clone()), error: error.clone() } };
+            let sides = equal_sides(value).into_iter();
+            sides.filter_map(|[a, b]| if is_about(&a) { Some([failing(&a), b]) } else { is_about(&b).then(|| [a, failing(&b)]) }).collect()
+        }
         ExprKind::OfText { function: TextFunction::Equals(text), value } => vec![[(**value).clone(), Expr::text(text)]],
         ExprKind::Case { condition, then, otherwise } => {
             let case = |then: &Expr, otherwise: &Expr| Expr::case((**condition).clone(), then.clone(), otherwise.clone());
             // Null is never the same as anything.
             let null = Expr::null(Type::Text);
             let (first, second) = (equal_sides(then), equal_sides(otherwise));
+            // The first one of each pair is calculated for all rows.
+            let can_be_first = |sides: &[Expr; 2]| !sides[0].is_fallible();
             if is_never_true(then) {
-                return second.iter().flat_map(|[a, b]| [[a.clone(), case(&null, b)], [b.clone(), case(&null, a)]]).collect();
+                return second.iter().flat_map(|[a, b]| [[a.clone(), case(&null, b)], [b.clone(), case(&null, a)]]).filter(can_be_first).collect();
             }
             if is_never_true(otherwise) {
-                return first.iter().flat_map(|[a, b]| [[a.clone(), case(b, &null)], [b.clone(), case(a, &null)]]).collect();
+                return first.iter().flat_map(|[a, b]| [[a.clone(), case(b, &null)], [b.clone(), case(a, &null)]]).filter(can_be_first).collect();
             }
             let mut found = vec![];
             for [a, b] in &first {
@@ -139,8 +147,7 @@ fn either(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
     a.into_iter().chain(b).reduce(Expr::or)
 }
 
-/// A key with the same numbers, but it's null where the calculation fails. The query usually fails for these rows, see [`what_can_fail`].
-/// `None` if we can't tell which rows these are.
+/// The same numbers, but null where the calculation fails. `None` if we can't tell for which rows it does.
 pub fn without_failing(expr: &Expr) -> Option<Expr> {
     let Quiet { value, fails, is_null } = Quiet::new(expr)?;
     Some(match fails {
@@ -158,15 +165,22 @@ pub fn true_or_failing(condition: &Expr) -> Option<Expr> {
     Some(either(Some(value), fails).expect("there's a value"))
 }
 
-/// What makes an expression fail that's one side of a condition about two tables. `None` if nothing does.
+/// What one side of a condition becomes as a key. It has the same numbers, but they can have another type.
 ///
-/// Calculations have 64 bits there, because most pairs of rows aren't in the result. And if a number only has to be changed so that both sides
-/// have the same unit, then one that's too large for that just isn't the same as any on the other side.
-pub fn what_can_fail(side: &Expr) -> Option<Expr> {
+/// It calculates with 64 bits, because most pairs of rows aren't in the result. And if a number only has to be changed so that both sides have
+/// the same unit, then one that's too large for that just isn't the same as any on the other side.
+pub fn as_key(side: &Expr) -> Expr {
     match &side.kind {
-        ExprKind::FloatOrder(value) => what_can_fail(value),
-        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(right.kind, ExprKind::Constant(_)) && has_other_unit(left.ty, side.ty) => what_can_fail(left),
-        _ => Some(with_64_bits(side)).filter(Expr::is_fallible),
+        ExprKind::FloatOrder(value) => Expr { ty: side.ty, kind: ExprKind::FloatOrder(Box::new(as_key(value))) },
+        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(right.kind, ExprKind::Constant(_)) && has_other_unit(left.ty, side.ty) => {
+            let left = as_key(left);
+            let changed = Expr::arithmetic(Arithmetic::Multiply, Expr::column(0, left.ty), (**right).clone(), side.ty);
+            without_failing(&changed).expect("it's only multiplied").with_columns(&|_| left.clone())
+        }
+        _ => match Quiet::new(side) {
+            Some(Quiet { value, fails: None, .. }) => value,
+            _ => with_64_bits(side),
+        },
     }
 }
 
@@ -231,7 +245,7 @@ fn equality([left, right]: [Expr; 2]) -> Expr {
 /// What it's calculated from, if that's null at the same time.
 fn value_of(expr: &Expr) -> &Expr {
     match &expr.kind {
-        ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Convert(value) => value_of(value),
+        ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Convert(value) | ExprKind::Parsed { value, .. } => value_of(value),
         // Such as for another number of digits after the point.
         ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(right.kind, ExprKind::Constant(_)) => value_of(left),
         _ => expr,

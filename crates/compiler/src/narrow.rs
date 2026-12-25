@@ -26,11 +26,12 @@ impl Joins {
         let (subqueries, tables): (Vec<usize>, Vec<usize>) = (0..self.tables.len()).partition(|table| is_subquery(*table));
         let pairs = subqueries.iter().flat_map(|subquery| tables.iter().map(move |table| (*subquery, *table)));
         let narrowing = |(subquery, table): (usize, usize)| {
-            // Errors in rows that nobody else needs count as well.
-            if !self.can_filter(table, subquery) || !self.tables[subquery].checks.is_empty() {
+            if !self.can_filter(table, subquery) {
                 return None;
             }
-            let keys: Vec<(Expr, Expr)> = self.keys.iter().filter_map(|key| Some((key.of.get(&table)?.clone(), key.of.get(&subquery)?.clone()))).collect();
+            let keys = self.keys.iter().filter_map(|key| Some((key.of.get(&table)?.clone(), key.of.get(&subquery)?.clone())));
+            // The subquery itself may rule out the rows for which one fails.
+            let keys: Vec<(Expr, Expr)> = keys.filter(|(_, of_subquery)| !of_subquery.is_fallible()).collect();
             (!keys.is_empty()).then_some(Narrowing { table, subquery, keys })
         };
         pairs.filter_map(narrowing).collect()

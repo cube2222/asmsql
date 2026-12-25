@@ -42,6 +42,7 @@ mod tree;
 pub use progress::Progress;
 pub use rule::{Estimates, Left};
 pub use running::Running;
+pub(crate) use equal::without_failing;
 pub(crate) use split::plan_over;
 
 use crate::{Bounds, Expr, Pipelines, Plan, Schema, StoredOrder, TextRange};
@@ -85,14 +86,8 @@ pub struct JoinTable {
     pub first: usize,
     /// The conditions that are only about this table. None of them can fail, unless it's one side of a full join.
     pub filter: Vec<Expr>,
-    /// What else its rows have to pass, because of conditions about other tables. Only if there are checks, otherwise it's in the filter too.
-    pub implied: Vec<Expr>,
-    /// Conditions that come right after the filter. With [`Joins::filters_early`], these can fail. Otherwise, they are true for all rows that
-    /// need a check, and there's no use for them without one.
+    /// The same for conditions that can fail. Only with [`Joins::filters_early`].
     pub then: Vec<Expr>,
-    /// Calculations in conditions about several tables. If one of them fails for a row that has passed everything above apart from what's
-    /// implied, the query does as well, whatever other tables have.
-    pub checks: Vec<Expr>,
     /// The number of the link whose right side it's on. `None` for the tables that the query is about in the first place. All tables on
     /// the same side are only connected by inner joins.
     pub side: Option<usize>,
@@ -101,7 +96,7 @@ pub struct JoinTable {
 impl JoinTable {
     /// Whether some of its rows may not be needed, going only by itself.
     pub fn is_filtered(&self) -> bool {
-        !self.filter.is_empty() || !self.implied.is_empty() || !self.then.is_empty()
+        !self.filter.is_empty() || !self.then.is_empty()
     }
 }
 
@@ -159,7 +154,7 @@ pub(crate) enum ColumnOf {
 #[derive(Debug)]
 pub struct JoinKey {
     /// What it is in each of these tables, by the number of the table. It can be compared as it is: as a number with 64 bits, or
-    /// as text.
+    /// as text. If that fails for a row that the query gets to, so does the query. Which rows these are depends on the order of the joins.
     pub of: BTreeMap<usize, Expr>,
     /// Whether it's the same for all rows of all tables. That connects tables if there's no condition with an equality between them, and
     /// then all pairs of their rows have to be looked at.
@@ -227,10 +222,10 @@ impl Joins {
 
     /// The columns of a table with text that its filter doesn't need, but something after it does.
     pub fn texts_after_filter(&self, table: usize) -> BTreeSet<usize> {
-        let JoinTable { schema, first, filter, implied, then, .. } = &self.tables[table];
+        let JoinTable { schema, first, filter, then, .. } = &self.tables[table];
         let needed = self.needed.iter().copied().chain(self.others.iter().flat_map(|condition| condition.column_numbers()));
         let of_table = needed.filter(|column| self.columns[*column] == ColumnOf::Table(table)).map(|column| column - first);
-        let is_filtered = |column: usize| filter.iter().chain(implied).chain(then).any(|condition| condition.column_numbers().contains(&column));
+        let is_filtered = |column: usize| filter.iter().chain(then).any(|condition| condition.column_numbers().contains(&column));
         of_table.filter(|column| schema.columns[*column].ty.is_text() && !is_filtered(*column)).collect()
     }
 
@@ -252,12 +247,6 @@ impl Joins {
         let keys: Vec<Vec<usize>> = self.keys.iter().map(|key| key.of.keys().copied().collect()).collect();
         let links: Vec<_> = self.links.iter().map(|link| (link.kind, link.outer, &link.left, link.right, &link.keys)).collect();
         format!("sides {sides:?}, tables of keys {keys:?}, links {links:?}")
-    }
-
-    /// Whether another table still has to be read, because something could fail for its rows.
-    pub fn has_checks_left(&self, finished: &[Finished]) -> bool {
-        let is_left = |table: usize| !finished.iter().any(|finished| finished.stage.table == table);
-        (0..self.tables.len()).any(|table| !self.tables[table].checks.is_empty() && is_left(table))
     }
 
     /// Whether a query has no rows if there are none of this table.

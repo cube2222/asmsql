@@ -4,7 +4,7 @@ use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{Cop
 use crate::{
     Bounds, Column, ColumnSource, Comparison, Error, Expr, ExprKind, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
     PipelineColumn, Pipelines, Result, Scan, Schema, Stage, TextCondition, Type,
-    joins::{ColumnOf, JoinTable, Running, find, plan_over},
+    joins::{ColumnOf, JoinTable, Running, find, plan_over, without_failing},
 };
 use std::borrow::Cow;
 
@@ -144,7 +144,7 @@ impl Joins {
             }
             None => self.most_rows(stage, finished),
         };
-        let (mut pipelines, most_rows) = match build(possible) {
+        let (pipelines, most_rows) = match build(possible) {
             // If a single key has many matches, there are usually far fewer rows than what's possible.
             Err(Error::Unsupported(_)) if possible > FEW_ROWS => (build(FEW_ROWS)?, Some(FEW_ROWS)),
             pipelines => (pipelines?, None),
@@ -157,12 +157,7 @@ impl Joins {
         let is_own = |key: &crate::FirstKey| self.columns[key.column] == ColumnOf::Table(stage.table) && rest_of.is_none();
         let best_first = pipelines.scan.best_first.clone().filter(|(key, _)| is_own(key));
         let best_first = best_first.map(|(key, needed)| (crate::FirstKey { column: key.column - self.tables[stage.table].first, ..key }, needed));
-        let scan = table.scan();
-        // Without a limit, all rows are read anyway.
-        if scan.has_checks {
-            pipelines.kind.reads_all();
-        }
-        let scan = Scan { can_end_early: pipelines.scan.can_end_early && !scan.has_checks, best_first: best_first.filter(|_| !scan.has_checks), ..scan };
+        let scan = Scan { can_end_early: pipelines.scan.can_end_early, best_first, ..table.scan() };
         let running = running.map(|(_, stage)| stage);
         Ok(LastStage { scan, pipelines, sources, matches, links, rest_of, running, most_rows })
     }
@@ -210,7 +205,6 @@ impl Joins {
     pub fn skipping(&self, table: usize, checked: &[usize], finished: &[Finished]) -> Scan {
         let of = &self.tables[table];
         let (mut scan, _) = Table::known(&of.schema, of.filter.iter().cloned().reduce(Expr::and).as_ref());
-        scan.has_checks = !of.checks.is_empty();
         self.know_ranges(&mut scan, table);
         self.know_matches(&mut scan, table, checked, finished);
         scan.scan()
@@ -224,11 +218,15 @@ impl Joins {
 
     /// Reads some rows of a table, with the same `checked`.
     pub fn sampled(&self, table: usize, checked: &[usize], finished: &[Finished]) -> SampledTable {
-        // Errors don't matter, but how many rows are left does.
-        let mut scan = self.filtered(&self.tables[table].schema, table, &[], vec![]);
+        let mut scan = self.filtered(&self.tables[table].schema, table, vec![]);
         // Only the filter has run when the keys are made.
         let known = scan.bounds.clone();
-        let keys = self.keys_of(table).into_iter().map(|key| (key, scan.key_rows(&[&self.keys[key].of[&table]], &known))).collect();
+        let mut key_rows = |key: &Expr| {
+            // The query may never get to a row for which it fails.
+            let quiet = without_failing(key);
+            scan.key_rows(&[quiet.as_ref().unwrap_or(key)], &known)
+        };
+        let keys = self.keys_of(table).into_iter().map(|key| (key, key_rows(&self.keys[key].of[&table]))).collect();
         self.know_matches(&mut scan, table, checked, finished);
         SampledTable { scan: scan.scan(), keys }
     }
@@ -239,7 +237,7 @@ impl Joins {
             let marks = self.conditions_of_marks(stage.table, finished);
             Table::new(schema, conditions.into_iter().chain(marks).reduce(Expr::and).as_ref())
         } else {
-            self.filtered(schema, stage.table, &self.tables[stage.table].checks, conditions)
+            self.filtered(schema, stage.table, conditions)
         };
         for &other in &stage.lookups {
             self.look_up(&mut table, stage.table, other, finished);
@@ -262,29 +260,19 @@ impl Joins {
         }
     }
 
-    /// Starts with the filters of a table, and these checks. Then its rows also have to pass some more conditions.
-    fn filtered<'s>(&self, schema: &'s Schema, table: usize, checks: &[Expr], mut more: Vec<Expr>) -> Table<'s> {
-        let JoinTable { filter, implied, then, .. } = &self.tables[table];
-        let all = |more: Vec<Expr>| filter.iter().cloned().chain(more).reduce(Expr::and);
-        more.splice(..0, implied.iter().cloned());
-        let mut scan = if then.is_empty() && checks.is_empty() {
-            Table::new(schema, all(more).as_ref())
-        } else {
-            let mut scan = Table::new(schema, all(vec![]).as_ref());
-            scan.check(then, checks);
-            scan.filter_more(more);
-            scan
-        };
+    /// Starts with the filters of a table, and more conditions, which can't fail.
+    fn filtered<'s>(&self, schema: &'s Schema, table: usize, more: Vec<Expr>) -> Table<'s> {
+        let JoinTable { filter, then, .. } = &self.tables[table];
+        let mut scan = Table::new(schema, filter.iter().cloned().chain(more).reduce(Expr::and).as_ref());
+        if !then.is_empty() {
+            scan.filter_more(then);
+        }
         self.know_ranges(&mut scan, table);
         scan
     }
 
-    /// The scan can skip rows whose key is smaller or larger than all of another table, going by what's known about whole tables. Not if there are
-    /// checks, because then all rows count.
+    /// The scan can skip rows whose key is smaller or larger than all of another table, going by what's known about whole tables.
     fn know_ranges(&self, scan: &mut Table, table: usize) {
-        if scan.has_checks {
-            return;
-        }
         for key in self.keys.iter().filter(|key| key.of.contains_key(&table)) {
             let value = &key.of[&table];
             // Some files don't mention NaN in their statistics.
@@ -312,13 +300,13 @@ impl Joins {
                     let compare = |op, limit: i64| Expr::compare(op, value.clone(), Expr::constant(limit, value.ty));
                     let range = [compare(Comparison::Ge, *min), compare(Comparison::Le, *max)];
                     // Some files don't mention NaN in their statistics.
-                    if !scan.has_checks && (!matches!(value.kind, ExprKind::FloatOrder(_)) || *max <= value.ty.stored().infinity()) {
+                    if !matches!(value.kind, ExprKind::FloatOrder(_)) || *max <= value.ty.stored().infinity() {
                         scan.conditions.extend(conditions(&range, &|number| scan.schema.columns[number].bounds()));
                         scan.key_conditions.extend(column(value).zip(all.clone()).map(|(column, numbers)| KeyCondition { column, numbers }));
                     }
                     known.extend(range);
                 }
-                Some(KeyValues::Texts(range)) if !scan.has_checks && let ExprKind::Column(column) = value.kind => {
+                Some(KeyValues::Texts(range)) if let ExprKind::Column(column) = value.kind => {
                     scan.text_conditions.push(TextCondition { column, range: range.clone(), negated: false });
                 }
                 _ => {}

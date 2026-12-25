@@ -160,7 +160,7 @@ impl Engine {
                 Some(table) => (table, run.mark(stage, table)?),
                 None => (stage.table, run.store(stage)?),
             };
-            if rows == 0 && joins.is_essential(table) && !joins.has_checks_left(&run.finished) {
+            if rows == 0 && joins.is_essential(table) {
                 // Then nothing has a match everywhere, whatever the other tables have.
                 return nothing();
             }
@@ -270,7 +270,7 @@ impl<'a> Run<'a> {
     /// Reads the table of a stage, from where it's stored if it's read again.
     fn scan<S: Sink + Send>(&self, stage: &Stage, scan: &Scan, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let is_impossible = |lookup: &compiler::Lookup| lookup.keeps == Keeps::Matched && find(&self.stored, lookup.table).index.keys == 0;
-        if !scan.has_checks && scan.lookups.iter().any(is_impossible) {
+        if scan.lookups.iter().any(is_impossible) {
             return Ok(vec![start()?]);
         }
         if !stage.again {

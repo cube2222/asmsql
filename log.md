@@ -4,7 +4,7 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 
 ## 22:55: fast `ROLLUP`
 
-- **`ROLLUP`, `CUBE` and `GROUPING SETS` read the table once now,** and make each subtotal from the groups before it. In first numbers, they take a third to a fifth of DuckDB's CPU time. Medians and distinct counts work as well.
+- **`ROLLUP`, `CUBE` and `GROUPING SETS` read the table once now,** and make each subtotal from the groups before it. In first numbers, they're 2.5 to 5 times faster than in DuckDB. Medians and distinct counts work as well.
 - **All 482 tests pass,** and it's pushed.
 
 ## 22:25: window functions over partitions, and faster builds

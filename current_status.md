@@ -13,7 +13,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
    - **Windows** (workspace `order`): whole partitions are done and on `main`. Ranks and running totals, `rn = 1` and `<= 10`, and sliding frames are written (`98d7bbdb`, `ce822929`, `340cc382`), and are being tested.
-   - **`ROLLUP`** (workspace `distinct`): the fast version is on `main` since 22:55, also with medians and distinct counts. It's 3 to 5 times faster than DuckDB in first numbers. The agent still breaks the code on purpose to check the tests, measures distinct counts and medians, and tries one more idea.
+   - **`ROLLUP`** (workspace `distinct`): the fast version is on `main` since 22:55, also with medians and distinct counts. It's 2.5 to 5 times faster than DuckDB in first numbers. The agent still breaks the code on purpose to check the tests, measures distinct counts and medians, and tries one more idea.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it, and reading small tables at the same time: written, and waiting for their tests.
    - Then grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.

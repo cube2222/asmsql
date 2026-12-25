@@ -1163,6 +1163,14 @@ impl Expressions<'_> {
 impl Expressions<'_> {
     /// The sum or average of floats.
     fn float_sum(&mut self) -> Sql {
+        if self.chance(25) {
+            // They are close to 0, so DuckDB's results have hardly any errors.
+            let small: Vec<Sql> = self.columns.iter().filter(|column| column.is_plain() && ["_few", "i_tiny", "discount"].iter().any(|name| column.ours.contains(name))).cloned().collect();
+            if !small.is_empty() {
+                let function = self.pattern(&["stddev({})", "stddev_samp({})", "stddev_pop({})", "variance({})", "var_samp({})", "var_pop({})", "stddev(DISTINCT {})", "var_pop(DISTINCT {})"]);
+                return Sql { columns: None, rounded: true, ..Sql::of(function, &[self.random.pick(&small)], Type::Float64) };
+            }
+        }
         let function = self.pattern(&["sum({})", "avg({})", "sum(DISTINCT {})", "avg(DISTINCT {})"]);
         let few: Vec<Sql> = self.columns.iter().filter(|column| column.is_plain() && column.ours.contains("_few")).cloned().collect();
         if few.is_empty() {

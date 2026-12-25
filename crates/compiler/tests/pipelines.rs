@@ -426,6 +426,10 @@ impl Expressions<'_> {
             3 => Aggregate::Min(self.any(1)),
             4 => Aggregate::Max(self.any(1)),
             5 => Aggregate::Average(self.number(1)),
+            6 if self.random.chance(40) => {
+                let kind = Spread { of_sample: self.random.chance(50), is_root: self.random.chance(50) };
+                Aggregate::Spread { of: self.number(1), kind }
+            }
             _ => Aggregate::Sum(if self.random.chance(15) { self.condition(2) } else { self.number(2) }),
         }
     }
@@ -433,7 +437,7 @@ impl Expressions<'_> {
     /// Sometimes only of distinct values.
     fn any_aggregate(&mut self) -> Aggregate {
         let aggregate = self.aggregate();
-        let can_be_distinct = matches!(aggregate, Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Average(_));
+        let can_be_distinct = matches!(aggregate, Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Average(_) | Aggregate::Spread { .. });
         if can_be_distinct && self.random.chance(25) { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }
     }
 }
@@ -716,11 +720,25 @@ fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: 
 /// If a sum of floats is NaN, which one that is depends on the order in which they are added.
 fn same_nan(fields: &[Field], mut group: Vec<i64>) -> Vec<i64> {
     for (value, field) in group.iter_mut().zip(fields) {
-        if field.merge == Merge::AddFloats && f64::from_bits(*value as u64).is_nan() {
+        if matches!(field.merge, Merge::AddFloats | Merge::OfSpread) && f64::from_bits(*value as u64).is_nan() {
             *value = f64::NAN.to_bits() as i64;
         }
     }
     group
+}
+
+/// The last digits of the sums in a [`Merge::Spread`] depend on the order as well. Takes them over where they are about the same.
+fn same_spreads(fields: &[Field], state: &mut [i64], others: &[i64]) {
+    for at in (0..fields.len()).filter(|at| fields[*at].merge == Merge::Spread) {
+        let float = |numbers: &[i64], field: usize| f64::from_bits(numbers[at + field] as u64);
+        // As far as all distances together could be.
+        let size = (state[at] as f64 * float(state, 3)).sqrt();
+        let same = |field, size: f64| (float(state, field) - float(others, field)).abs() <= 1e-12 * size;
+        // If the squares are too large, anything can come out.
+        if !size.is_finite() || same(2, size) && same(3, float(others, 3)) {
+            state[at + 2..at + 4].copy_from_slice(&others[at + 2..at + 4]);
+        }
+    }
 }
 
 fn same_nans(layout: &Layout, table: &BTreeMap<Vec<i64>, Vec<i64>>) -> BTreeMap<Vec<i64>, Vec<i64>> {
@@ -745,6 +763,10 @@ fn totals() {
         let Totals { aggregates, texts, rows, output, .. } = &**totals;
         let nulls = random.chance(50);
         let mut state = vec![0; rows.layout.fields.len()];
+        // From where distances are measured.
+        for at in (0..state.len()).filter(|at| rows.layout.fields[*at].merge == Merge::Spread) {
+            state[at + 1] = (random.below(9) as f64 / 2.0).to_bits() as i64;
+        }
         let mut expected = Results { slots: state.clone(), ..Default::default() };
         // Texts are in the same places of a state of their own.
         let mut memory = Memory::new(&rows.layout, 0, 40, &mut random);
@@ -786,6 +808,7 @@ fn totals() {
             continue;
         }
         let [mut state, slots] = [state, std::mem::take(&mut expected.slots)].map(|state| same_nan(&rows.layout.fields, state));
+        same_spreads(&rows.layout.fields, &mut state, &slots);
         assert_eq!(state, slots, "{}", context());
         if texts.is_some() {
             let texts = with_found(read(&rows.layout, &memory.table).swap_remove(0), &rows.layout);

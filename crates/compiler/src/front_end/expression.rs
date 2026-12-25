@@ -1,7 +1,7 @@
 //! Turns expressions in SQL into typed ones.
 
 use super::{Columns, Output, dates, subqueries::{self, Around}, tables::TableScope, types, unsupported};
-use crate::{Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type, parse_text, text::cannot_convert};
+use crate::{Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Spread, Substring, TextFunction, Type, parse_text, text::cannot_convert};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
     UnaryOperator,
@@ -606,8 +606,21 @@ fn sql_type(ty: &DataType) -> Result<Type> {
     }
 }
 
+/// If an aggregate with this name is about how far values are from their average.
+fn spread(name: &str) -> Option<Spread> {
+    let (of_sample, is_root) = match name {
+        "stddev" | "stddev_samp" => (true, true),
+        "stddev_pop" => (false, true),
+        "variance" | "var_samp" => (true, false),
+        "var_pop" => (false, false),
+        _ => return None,
+    };
+    Some(Spread { of_sample, is_root })
+}
+
 pub fn is_aggregate(function: &ast::Function) -> bool {
-    ["count", "sum", "avg", "min", "max"].contains(&&function.name.to_string().to_lowercase()[..])
+    let name = function.name.to_string().to_lowercase();
+    ["count", "sum", "avg", "min", "max"].contains(&&name[..]) || spread(&name).is_some()
 }
 
 fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope) -> Result<Aggregate> {
@@ -624,7 +637,7 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
         FunctionArgExpr::Expr(value) => expression(value, table),
         _ => return unsupported(expr),
     };
-    let of_numbers = |aggregate: fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {
+    let of_numbers = |aggregate: &dyn Fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {
         let is_possible = types::is_number(value.ty) || others.contains(&value.ty);
         if value.ty.is_float() {
             // Their sums have 64 bits, also for smaller ones.
@@ -633,8 +646,9 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
     };
     let aggregate = match &name[..] {
         "count" => Aggregate::Count(value?),
-        "sum" => of_numbers(Aggregate::Sum, value?, &[Type::Boolean])?,
-        "avg" => of_numbers(Aggregate::Average, value?, &[])?,
+        "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean])?,
+        "avg" => of_numbers(&Aggregate::Average, value?, &[])?,
+        name if let Some(kind) = spread(name) => of_numbers(&|of| Aggregate::Spread { of, kind }, value?, &[])?,
         // Which values come more than once doesn't matter for these.
         "min" => return Ok(Aggregate::Min(value?)),
         "max" => return Ok(Aggregate::Max(value?)),

@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
 use super::{Ending, Query, Table, groups::text_and_present, output, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Input, Layout, OverTable, Step, Totals};
+use crate::{Arithmetic, Input, Layout, OverTable, Step, Totals, Type};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -71,6 +71,15 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
             State::FloatSum(expr) => {
                 let value = table.expression(&mut steps, expr);
                 steps.push(Step::SumFloats { value, slot });
+            }
+            State::Spread(expr) => {
+                let value = table.expression(&mut steps, expr);
+                steps.push(Step::CountValues { values: vec![value], slot });
+                let start = steps.add(|out| Step::Slot { out, slot: slot + 1 });
+                let distance = steps.float_arithmetic(Arithmetic::Subtract, value, start, Type::Float64);
+                let square = steps.float_arithmetic(Arithmetic::Multiply, distance, distance, Type::Float64);
+                steps.push(Step::SumFloats { value: distance, slot: slot + 2 });
+                steps.push(Step::SumFloats { value: square, slot: slot + 3 });
             }
             State::Halves(expr) => {
                 let value = table.expression(&mut steps, expr);

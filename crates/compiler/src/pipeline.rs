@@ -598,6 +598,22 @@ pub enum Merge {
     Text { largest: bool },
     /// The other two.
     Rest,
+    /// The first of four fields, which stay together: how many values there are, and for the sake of exact results, any number that is close
+    /// to them, the sum of their distances from it, and the sum of the squares of these. The last three are 64-bit floats. See
+    /// [`merged_spread`].
+    Spread,
+    /// The other three.
+    OfSpread,
+}
+
+/// Puts two parts of a [`Merge::Spread`] together. Distances from different numbers can be converted exactly, up to rounding.
+pub fn merged_spread(fields: [i64; 4], more: [i64; 4]) -> [i64; 4] {
+    let [[start, sum, squares], [other, more_sum, more_squares]] = [fields, more].map(|[_, a, b, c]| [a, b, c].map(|bits| f64::from_bits(bits as u64)));
+    let start = if fields[0] == 0 { other } else { start };
+    let distance = if more[0] == 0 { start - start } else { other - start };
+    let moved = more[0] as f64 * distance;
+    let sums = [sum + more_sum + moved, squares + more_squares + (more_sum + more_sum + moved) * distance];
+    [fields[0] + more[0], start.to_bits() as i64, sums[0].to_bits() as i64, sums[1].to_bits() as i64]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -792,6 +808,8 @@ pub enum Step {
     Sum { value: Value, slot: usize },
     /// The same for the bits of floats with 64 bits.
     SumFloats { value: Value, slot: usize },
+    /// What's in a slot before the batch.
+    Slot { out: Value, slot: usize },
     /// The same for their low 32 bits, without a sign.
     SumLow { value: Value, slot: usize },
     /// The same for their high 32 bits, with their sign. Neither of the two can overflow.
@@ -833,6 +851,9 @@ pub enum Step {
     /// The bits of a float: the sum, divided by `count` and by 10 for each digit of the scale. `high` is as
     /// in `Whole`, but there, everything fits.
     Average { out: Value, low: Value, high: Option<Value>, count: Value, scale: u8 },
+    /// The bits of a float: `count` times the sum of some squares, minus the square of the sum of the numbers. It's exact up to that. Both
+    /// sums are given like in `Average`.
+    Spread { out: Value, count: Value, sum: (Value, Option<Value>), squares: (Value, Option<Value>) },
     /// Skips groups that belong to another partition than the one that is being merged.
     KeepPartition { hash: Value },
     /// Looks up the group with these key fields in the hash table, or adds it. `often_new` avoids a
@@ -844,6 +865,8 @@ pub enum Step {
     AddFloat { field: usize, value: Value },
     /// Makes such a field at least this large, as unsigned numbers.
     Raise { field: usize, value: Value },
+    /// Merges the four fields of a [`Merge::Spread`]. Without the last two, it's about a single value, or none.
+    MergeSpread { field: usize, count: Value, start: Value, sums: Option<[Value; 2]> },
     /// The same for the three fields of a [`Merge::Text`].
     RaiseText { field: usize, value: [Value; 3], largest: bool },
     /// Without keys, there's only one group, in the first slot.
@@ -925,7 +948,7 @@ impl Step {
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::Parsed { .. } => true,
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
-            Step::Abs { .. } | Step::OfFloat { .. } => false,
+            Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
             Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
@@ -958,6 +981,8 @@ impl Step {
             | Step::OfFloat { out, .. }
             | Step::Convert { out, .. }
             | Step::Parsed { out, .. }
+            | Step::Slot { out, .. }
+            | Step::Spread { out, .. }
             | Step::OfDate { out, .. }
             | Step::CompareFloats { out, .. }
             | Step::Compare { out, .. }
@@ -998,6 +1023,9 @@ impl Step {
             Step::Convert { value, when, .. } => [*value].into_iter().chain(*when).collect(),
             Step::Parsed { value, error, when, .. } => [*value, *error].into_iter().chain(*when).collect(),
             Step::SumFloats { value, .. } | Step::AddFloat { value, .. } => vec![*value],
+            Step::Slot { .. } => vec![],
+            Step::Spread { count, sum, squares, .. } => [*count, sum.0, squares.0].into_iter().chain(sum.1).chain(squares.1).collect(),
+            Step::MergeSpread { count, start, sums, .. } => [*count, *start].into_iter().chain(sums.iter().flatten().copied()).collect(),
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
             Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
@@ -1131,6 +1159,9 @@ impl fmt::Display for Step {
             Step::CountValues { values, slot } => write!(f, "slot {slot} += 1 if not null: {}", list(values)),
             Step::Sum { value, slot } => write!(f, "slot {slot} += {value}"),
             Step::SumFloats { value, slot } => write!(f, "slot {slot} += {value} as floats"),
+            Step::Slot { out, slot } => write!(f, "{out} = slot {slot}"),
+            Step::Spread { out, count, sum, squares } => write!(f, "{out} = {count} * {squares:?} - {sum:?}^2"),
+            Step::MergeSpread { field, count, start, sums } => write!(f, "group.{field} merges {count} values close to {start} with {sums:?}"),
             Step::SumLow { value, slot } => write!(f, "slot {slot} += low half of {value}"),
             Step::SumHigh { value, slot } => write!(f, "slot {slot} += high half of {value}"),
             Step::Extreme { value, slot, start, largest: true } => write!(f, "slot {slot} = largest {value}, from {start}"),

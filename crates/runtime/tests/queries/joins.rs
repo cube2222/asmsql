@@ -590,6 +590,13 @@ fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Resu
     })
 }
 
+/// Those with at most 100,000 rows. The others take too long, and all of their rows would be in memory several times.
+fn with_few_rows(asked: Vec<Asked>, setup: &str) -> Vec<Asked> {
+    let counts = expected(setup, &asked.iter().map(|asked| format!("SELECT count(*) FROM ({})", asked.all())).collect::<Vec<_>>());
+    let is_small = |count: &[Row]| matches!(count[0][0], Some(Cell::Number(..=100_000)));
+    asked.into_iter().zip(&counts).filter(|(_, count)| is_small(count)).map(|(asked, _)| asked).collect()
+}
+
 /// Some joins need the result of others as a table of its own.
 fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
     let sql = asked.sql();
@@ -651,10 +658,7 @@ fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> J
             ask(&query, &mut random)
         }).collect();
         let asked = std::env::var("JOIN_SQL").map_or(asked, |sql| vec![Asked::AnyOrder(sql)]);
-        // The others take too long.
-        let counts = expected(&setup, &asked.iter().map(|asked| format!("SELECT count(*) FROM ({})", asked.all())).collect::<Vec<_>>());
-        let is_small = |count: &[Row]| matches!(count[0][0], Some(Cell::Number(..=100_000)));
-        let asked: Vec<Asked> = asked.into_iter().zip(&counts).filter(|(_, count)| is_small(count)).map(|(asked, _)| asked).collect();
+        let asked = with_few_rows(asked, &setup);
         let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
         let expected: Vec<Vec<Row>> = results.into_iter().zip(&asked).map(|(rows, asked)| rows.unwrap_or_else(|error| panic!("{}: {error}", asked.all()))).collect();
         rows += expected.iter().map(|rows| rows.len()).sum::<usize>();
@@ -890,6 +894,7 @@ fn joins_over_all_sources() {
     let asked: Vec<(JoinQuery, u64)> = (0..60).map(|_| (join_query(&sizes, &columns, &mut random), random.next())).collect();
     let is_possible = |sql: &str| !others.iter().any(|column| sql.contains(&format!(".{column}")) || sql.contains(&format!("_{column}")));
     let asked: Vec<Asked> = asked.iter().map(|(query, seed)| ask(query, &mut Random(*seed))).filter(|asked| is_possible(asked.all())).collect();
+    let asked = with_few_rows(asked, &setup);
     assert!(asked.len() > 10, "only {} queries", asked.len());
     let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
     let expected: Vec<Vec<Row>> = results.into_iter().map(|rows| rows.unwrap()).collect();

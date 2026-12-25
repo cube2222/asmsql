@@ -545,7 +545,9 @@ impl<'a> Source<'a> {
                 inputs.add_table(origin, schema.clone())
             }
             // One that depends on the query around it can only be merged if nothing keeps rows without a match.
-            SourceKind::Subquery { query, clauses, .. } if !(is_inner && clauses.is_only_about_rows()? && clauses.from.is_inner()) && context.depends(query, clauses, around)? => {
+            SourceKind::Subquery { query, clauses, .. }
+                if !(is_inner && clauses.is_only_about_rows()? && clauses.from.is_inner() && !clauses.has_subqueries()) && context.depends(query, clauses, around)? =>
+            {
                 context.dependent_table(query, clauses, inputs, around)?
             }
             SourceKind::Subquery { clauses, .. } if clauses.is_only_about_rows()? => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,

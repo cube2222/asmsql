@@ -18,7 +18,7 @@ use super::{
     level::Level,
     outside::{is_name, known, name_outside, names, seen_from_outside},
     tables::Inputs,
-    has_subquery, outputs_of, types, unsupported,
+    outputs_of, types, unsupported,
 };
 use crate::{Comparison, Error, Expr, ExprKind, First, JoinKind, JoinTree, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
@@ -826,9 +826,7 @@ impl<'a> Context<'a> {
             let (columns, tree) = inputs.add_table(Origin::Joined, schema);
             return Ok((inputs, columns, tree, None));
         }
-        // To join a subquery in there, its rows may have to be stored, which isn't possible with conditions about the ones before it.
-        let has_subquery = has_subquery(&clauses.select.projection) || has_subquery(&clauses.select.selection);
-        if can_merge && !has_subquery && clauses.is_only_about_rows()? && clauses.from.is_inner() && look.outer.iter().all(|used| !used.elsewhere) {
+        if can_merge && !clauses.has_subqueries() && clauses.is_only_about_rows()? && clauses.from.is_inner() && look.outer.iter().all(|used| !used.elsewhere) {
             let (columns, tree) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
             return Ok((inputs, columns, tree, None));
         }

@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25: joining strings with `||`, `upper` and `lower`, `round` and `abs`, and `median` and `stddev`. The other functions are in the [plan from the day before](20261224-functions-plan.md).
 
-**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done, and so are `upper`, `lower`, `||`, `concat` and casts to text. Kuba is away and hasn't seen the details, which are from Claude.
 
 ## What they do
 
@@ -49,6 +49,15 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **`upper` and `lower`:** 16 bytes of ASCII at once. Everything else goes through a table, and can take up to 1.5 times as many bytes.
 - **`||`:** the sum of the lengths. Several of them in a row, such as `a || '-' || b`, are one function, and don't make strings in between. Its parts can be from several columns, which is new for functions of text.
 - **Casts to text:** a fixed maximum for each type. Floats get the shortest text that gives the same number again, which takes the most work.
+
+**What was built for text,** on 2026-12-25:
+
+- **Joined text is a calculated column.** A kernel puts it together for the rows that are left after the filters, and after that, it's a column like any other. So it can be a key, be sorted, or go into other functions.
+- **Every part of it is up to 16 bytes at a time,** which are always stored as a whole, and only count as far as they're needed. So there are no branches that depend on how long something is. Numbers, dates and timestamps are written in the same way.
+- **Functions of text over groups,** such as `upper(k)` after `GROUP BY k`, now run over the groups as if they were a table. So all functions of text work there, also [regular expressions](20261224-functions-plan.md#regular-expressions), which didn't before.
+- **`upper` and `lower`** give the same as DuckDB for all characters up to U+1FFFF, apart from about 90 pairs that are newer than its version of Unicode.
+- **`.5` becomes `0.5` as text.** In DuckDB, it's `.5`. (Claude)
+- **An exception to the [rules for errors](20261223-sorting-results.md#rules-for-errors):** with `ORDER BY` and `LIMIT`, a calculation inside of joined text that fails is an error, even if its row isn't among the first ones.
 
 **`stddev` and the variance** need the number of values, their average, and how far they are from it. Adding up squares is simple but inexact: with 1000000001, 1000000002 and 1000000003, the result has to be exactly 1. There are two ways, and which one is better has to be measured:
 

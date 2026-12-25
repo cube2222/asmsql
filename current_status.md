@@ -39,6 +39,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 - **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have choices that nobody agreed to yet. The most visible one: comparing JSON with text looks for strings, so `m = '5'` finds `"5"` and not the number 5, unlike in DuckDB.
 - **New packages:** `zstd-safe`, which builds the usual C library, and `sqlparser_derive`.
+- **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
 
 ### Good to know
@@ -304,8 +305,9 @@ crates/compiler/            SQL → functions for the backend
   src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
-  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, and `regex/` for regular expressions, from the pattern to the code
+  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, and `regex/` for regular expressions, from the pattern to the code
   src/calendar.rs             functions of dates, such as the year or the start of a month
+  src/print.rs                how values look as text
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
   src/generate/batch.rs         loops over batches, with SIMD
@@ -316,6 +318,7 @@ crates/compiler/            SQL → functions for the backend
   src/generate/division.rs      divides whole numbers without slow instructions, where it can
   src/generate/calendar.rs      the functions of dates, with SIMD
   src/generate/texts.rs         strings in groups: comparing keys, the largest and smallest ones, and copying them
+  src/generate/concat.rs        puts text together, also from numbers and dates
   src/hash.rs                 the hash function that both of these have to match
   src/finder.rs               generates the kernels for joins: finding keys, filters in front of them, and copying matches
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
@@ -339,7 +342,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/order.rs                chooses the order of filters while a query runs
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
-  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
+  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. `group_table.rs` turns groups into a table, for functions of text
   src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), copying matches (`copies.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order

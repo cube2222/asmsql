@@ -2,6 +2,14 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 04:36: joining strings, `upper` and `lower`, and good news about zstd
+
+- **`||`, `concat`, `upper`, `lower` and casts to text work,** also as keys, in filters, and after grouping. All 353 tests pass, and it's on `main`. How fast they are isn't measured yet.
+- **One exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
+- **Our own zstd decompressor beats the C library.** Whole queries on zstd files are 1.33x faster on average, in a rough measurement with one thread. It decodes up to four blocks at the same time, because within a block, each step has to wait for the one before. It isn't merged yet: measurements with all cores and more tests are missing.
+- **Joins:** outer, semi and anti joins already run in the agent's version, but aren't tested enough yet.
+- **Next from the functions agent:** casts from text, which the JSON type needs.
+
 ## 03:57: the first functions, and subqueries are getting there
 
 - **`abs`, `round`, `floor` and `ceil` work,** for whole numbers, decimals and floats. A filter such as `abs(x) < 5` can skip row groups, because it becomes a range. All 346 tests pass, and it's on `main`.

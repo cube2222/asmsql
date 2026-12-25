@@ -23,7 +23,8 @@ static DATA: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
     let directory = Directory::new("s3-test");
     let path = |name: &str| directory.0.join(name.replace('/', "_"));
     let copy_with = |rows: String, name: &str, group: usize| {
-        format!("COPY ({rows}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE {group});\n", path(name).display())
+        let codec = if name.ends_with("5.parquet") { "zstd" } else { "snappy" };
+        format!("COPY ({rows}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE {group}, COMPRESSION {codec});\n", path(name).display())
     };
     let copy = |rows: String, name: &str| copy_with(rows, name, 1_000_000);
     let mut names: Vec<String> = (0..FILES).map(|i| format!("small/part-{i:03}.parquet")).collect();

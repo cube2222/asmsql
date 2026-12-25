@@ -11,7 +11,7 @@ use std::{
 fn write_files(columns: &[TestColumn], directory: &Path) -> Vec<PathBuf> {
     let mut script = create_table(columns, directory);
     for version in ["v1", "v2"] {
-        for compression in ["snappy", "uncompressed"] {
+        for compression in ["snappy", "uncompressed", "zstd"] {
             for row_group_size in [2048, 122_880] {
                 let path = directory.join(format!("duckdb_{version}_{compression}_{row_group_size}.parquet"));
                 let options = format!("PARQUET_VERSION {version}, COMPRESSION {compression}, ROW_GROUP_SIZE {row_group_size}");
@@ -29,7 +29,7 @@ fn write_files(columns: &[TestColumn], directory: &Path) -> Vec<PathBuf> {
     let files = std::fs::read_dir(directory).unwrap().map(|f| f.unwrap().path());
     let mut files: Vec<PathBuf> = files.filter(|f| f.extension().is_some_and(|e| e == "parquet")).collect();
     files.sort();
-    assert_eq!(files.len(), 8 + 8);
+    assert_eq!(files.len(), 12 + 11);
     files
 }
 
@@ -100,7 +100,7 @@ fn groups_of_texts() {
     let setup = create_table(&columns, &directory.0);
     let files = ["v1", "v2"].map(|version| directory.0.join(format!("{version}.parquet")));
     let copy = |(file, version): (&PathBuf, &str)| format!("COPY t TO '{}' (FORMAT parquet, PARQUET_VERSION {version}, ROW_GROUP_SIZE 4096);\n", file.display());
-    duckdb(&(setup.clone() + &files.iter().zip(["v1", "v2"]).map(copy).collect::<String>()));
+    duckdb(&(setup.clone() + &files.iter().zip(["v1", "v2, COMPRESSION zstd"]).map(copy).collect::<String>()));
     let expected = expected(&setup, &queries);
     std::thread::scope(|scope| {
         for file in &files {
@@ -235,7 +235,7 @@ fn split_bytes_of_other_types() {
         t = pa.table({'i': pa.array(rows, pa.int32()), 'b': pa.array([i << 40 for i in rows], pa.int64()), 'small': decimals(6), 'large': decimals(18)})\n\
         encodings = {name: 'BYTE_STREAM_SPLIT' for name in t.column_names}\n\
         pq.write_table(t, sys.argv[1], use_dictionary=False, column_encoding=encodings, compression=sys.argv[2], data_page_size=5000, write_batch_size=700)";
-    for compression in ["none", "snappy"] {
+    for compression in ["none", "snappy", "zstd"] {
         let mut command = Command::new("uv");
         command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-c", script]).arg(&file).arg(compression);
         assert!(command.status().unwrap().success());

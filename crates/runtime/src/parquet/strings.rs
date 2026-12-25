@@ -245,7 +245,10 @@ impl<'a> Strings<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parquet::content::PADDING, snappy::tests::Random};
+    use crate::{
+        parquet::{content::PADDING, metadata::Codec},
+        snappy::tests::Random,
+    };
 
     /// Delta-packed numbers, in blocks that all have 32 bits for each difference.
     fn pack(numbers: &[u32]) -> Vec<u8> {
@@ -287,7 +290,7 @@ mod tests {
             let len = page.len();
             page.resize(len + PADDING, 0xff);
             let mut buffer = vec![];
-            let content = unsafe { Content::snappy(&page[..len], data.len(), usize::MAX, &mut buffer) };
+            let content = unsafe { Content::in_steps(Some(Codec::Snappy), &page[..len], data.len(), usize::MAX, &mut buffer) };
             let (mut read, mut buffers) = (Strings::new(Encoding::DeltaLength, content), StringBuffers::default());
             assert_eq!(read.count(), strings.len());
 

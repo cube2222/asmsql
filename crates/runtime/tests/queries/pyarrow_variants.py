@@ -26,6 +26,11 @@ variants = {
         use_dictionary=False, column_encoding=shared_starts, data_page_version="2.0", data_page_size=900, write_batch_size=77
     ),
     "tiny_row_groups": dict(row_group_size=501),
+    "zstd": dict(compression="zstd"),
+    "zstd_small_pages": dict(compression="zstd", compression_level=15, data_page_size=700, write_batch_size=50, row_group_size=7001),
+    "zstd_delta_v2": dict(
+        compression="zstd", compression_level=-5, use_dictionary=False, column_encoding=shared_starts, data_page_version="2.0", row_group_size=12345
+    ),
     "no_statistics": dict(row_group_size=501, write_statistics=False),
 }
 for name, options in variants.items():

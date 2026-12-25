@@ -23,6 +23,7 @@ thiserror = "2"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util", "fs"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 webpki-roots = "1.0.7"
+zstd-safe = { version = "8.2.0", default-features = false, features = ["experimental"] }
 
 [dev-dependencies]
 snap = "1.1.2"

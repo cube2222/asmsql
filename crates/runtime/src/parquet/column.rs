@@ -1,13 +1,13 @@
 //! Reads a column with numbers in batches: decompresses its pages, and runs the generated kernels on them.
 
 use super::{
-    content::{Content, MOST, PADDING},
+    content::{Content, FIRST_STEP, MOST, PADDING},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
     runs::{Levels, bits_at, find_present},
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
-use crate::{ColumnType, kernels::decode, sink::BATCH, snappy::FIRST_STEP};
+use crate::{ColumnType, kernels::decode, sink::BATCH};
 use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit};
 use std::{array::from_fn, iter::Peekable, ptr::null_mut, slice::from_raw_parts, vec::IntoIter};
 
@@ -564,24 +564,14 @@ impl<'a> Page<'a> {
     /// anything else while these are.
     pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
         let first_step = if self.is_sampled { FIRST_STEP } else { usize::MAX };
-        let content = if self.snappy { unsafe { Content::snappy(self.data, self.uncompressed_len, first_step, buffer) } } else { Content::uncompressed(self.data) };
+        let content = unsafe { Content::in_steps(self.codec, self.data, self.uncompressed_len, first_step, buffer) };
         self.split(optional, levels, content)
     }
 
     /// The same, but the content is in one piece.
     pub fn open_whole(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
-        if !self.snappy {
-            return self.open(optional, levels, buffer);
-        }
-        let len = self.uncompressed_len + PADDING.max(crate::snappy::SLACK);
-        if buffer.len() < len {
-            buffer.resize(len, 0);
-        }
-        let bytes = unsafe {
-            crate::snappy::decompress(self.data, buffer.as_mut_ptr());
-            from_raw_parts(buffer.as_ptr(), self.uncompressed_len)
-        };
-        self.split(optional, levels, Content::uncompressed(bytes))
+        let content = unsafe { Content::whole(self.codec, self.data, self.uncompressed_len, buffer) };
+        self.split(optional, levels, content)
     }
 
     fn split(&self, optional: bool, levels: &mut Vec<u8>, mut content: Content<'a>) -> (Option<&'a [u8]>, Content<'a>) {
@@ -892,7 +882,7 @@ mod tests {
         for batch in [1, 3, 8, 28] {
             let pages = pages.iter().map(|(kind, values, data)| {
                 let data = &data[..data.len() - PADDING];
-                Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), snappy: false, is_sampled: false }
+                Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), codec: None, is_sampled: false }
             });
             let mut buffers = Buffers::default();
             let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, None, true, pages.collect(), &mut buffers);
@@ -923,7 +913,7 @@ mod tests {
             let runs = [&((header.len() + bits.len()) as u32).to_le_bytes()[..], &header, &bits].concat();
             for (encoding, data) in [(Encoding::Plain, &bits), (Encoding::Runs, &runs)] {
                 let padded = [&data[..], &[0xff; PADDING]].concat();
-                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], uncompressed_len: data.len(), snappy: false, is_sampled: false };
+                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], uncompressed_len: data.len(), codec: None, is_sampled: false };
                 let mut buffers = Buffers::default();
                 let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Bit, None, false, vec![page(), page()], &mut buffers);
                 let mut read = vec![];

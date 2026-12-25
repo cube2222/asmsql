@@ -495,15 +495,16 @@ impl RowGroup {
 
     /// The pages of a column, given the bytes in its range.
     pub fn pages<'a>(&self, leaf: usize, optional: bool, data: &'a [u8]) -> Result<Vec<Page<'a>>> {
-        let snappy = match self.chunks[leaf].codec {
-            0 => false,
-            1 => true,
+        let codec = match self.chunks[leaf].codec {
+            0 => None,
+            1 => Some(Codec::Snappy),
+            6 => Some(Codec::Zstd),
             codec => return Err(Error::File(format!("compression codec {codec} is not supported"))),
         };
         let mut reader = Reader::new(data);
         let mut pages = vec![];
         while !reader.is_empty() {
-            pages.extend(Page::parse(&mut reader, optional, snappy)?);
+            pages.extend(Page::parse(&mut reader, optional, codec)?);
         }
         Ok(pages)
     }
@@ -525,13 +526,20 @@ pub enum Encoding {
     Split,
 }
 
+/// How a page is compressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Codec {
+    Snappy,
+    Zstd,
+}
+
 pub struct Page<'a> {
     pub kind: PageKind<'a>,
     /// The number of values in a dictionary, or rows including nulls in a data page.
     pub values: usize,
     /// What's left after `kind`.
     pub data: &'a [u8],
-    pub snappy: bool,
+    pub codec: Option<Codec>,
     pub uncompressed_len: usize,
     /// Whether probably only the start of it is needed.
     pub is_sampled: bool,
@@ -579,7 +587,7 @@ impl PageBody {
 
 impl<'a> Page<'a> {
     /// Reads the next page. Returns `None` for kinds that readers may ignore.
-    fn parse(reader: &mut Reader<'a>, optional: bool, snappy: bool) -> Result<Option<Self>> {
+    fn parse(reader: &mut Reader<'a>, optional: bool, codec: Option<Codec>) -> Result<Option<Self>> {
         let (mut kind, mut uncompressed_len, mut len) = (0, 0, 0);
         let mut body = PageBody::default();
         let mut field = Field::default();
@@ -599,8 +607,8 @@ impl<'a> Page<'a> {
             0 if optional && body.level_encoding != 3 => {
                 return Err(Error::File("the old encoding of definition levels is not supported".into()));
             }
-            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, snappy, uncompressed_len, is_sampled: false },
-            2 => Page { kind: PageKind::Dictionary, values, data, snappy, uncompressed_len, is_sampled: false },
+            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, codec, uncompressed_len, is_sampled: false },
+            2 => Page { kind: PageKind::Dictionary, values, data, codec, uncompressed_len, is_sampled: false },
             3 => {
                 let (levels, data) = data.split_at(body.levels_len as usize);
                 Page {
@@ -608,7 +616,7 @@ impl<'a> Page<'a> {
                     values,
                     data,
                     // parquet-java doesn't compress pages without values, but doesn't say so.
-                    snappy: snappy && body.is_compressed && !data.is_empty(),
+                    codec: codec.filter(|_| body.is_compressed && !data.is_empty()),
                     uncompressed_len: uncompressed_len - levels.len(),
                     is_sampled: false,
                 }
@@ -700,7 +708,7 @@ mod tests {
         // The type of page, its length twice, and then the values, the encoding, and the encoding of both
         // kinds of levels.
         let page = [0x15, 0, 0x15, 8, 0x15, 8, 0x2c, 0x15, 2, 0x15, 0, 0x15, 8, 0x15, 8, 0, 0, 7, 0, 0, 0];
-        let read = |optional| Page::parse(&mut Reader::new(&page), optional, false);
+        let read = |optional| Page::parse(&mut Reader::new(&page), optional, None);
         assert_eq!(read(false).unwrap().unwrap().data, [7, 0, 0, 0]);
         assert!(read(true).is_err());
     }
@@ -712,8 +720,8 @@ mod tests {
         // The type of page, its length twice, and then the rows, the nulls, the rows again, the encoding, the
         // length of both kinds of levels, and that it's compressed.
         let page = [0x15, 6, 0x15, 4, 0x15, 4, 0x5c, 0x15, 10, 0x15, 10, 0x15, 10, 0x15, 0, 0x15, 4, 0x15, 0, 0x11, 0, 0, 10, 0];
-        let page = Page::parse(&mut Reader::new(&page), true, true).unwrap().unwrap();
+        let page = Page::parse(&mut Reader::new(&page), true, Some(Codec::Snappy)).unwrap().unwrap();
         assert!(matches!(page.kind, PageKind::V2(Encoding::Plain, [10, 0])));
-        assert!(page.data.is_empty() && !page.snappy);
+        assert!(page.data.is_empty() && page.codec.is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! Decompresses Snappy with generated kernels, and handles what they leave over. See
 //! `research/20261223-snappy-experiments.md` for how this compares to other implementations.
 
-use crate::{kernels, parquet::thrift::Reader};
+use crate::{kernels, parquet::{content::Piece, thrift::Reader}};
 use compiler::{FIRST_CHUNK, Snappy, SnappyState};
 use std::{mem::MaybeUninit, ops::Range, slice::from_raw_parts};
 
@@ -14,10 +14,6 @@ const IN_PLACE: usize = 4 << 10;
 /// How far back copies can reach, except for those with an offset of 4 bytes. No compressor that we know
 /// of uses those.
 const HISTORY: usize = 64 << 10;
-
-/// About how much to decompress at first if probably only the start of a page is needed. After that, it's as much as there is already, so
-/// there are only a few steps. If all of it is needed in the end, that takes up to 4% longer than without them.
-pub const FIRST_STEP: usize = 32 << 10;
 
 /// Decompresses a whole page.
 ///
@@ -44,19 +40,12 @@ pub struct Pieces<'a> {
     first_step: usize,
 }
 
-pub enum Piece<'a> {
-    InPlace(&'a [u8]),
-    /// It comes right after all earlier output, and is valid as long as the buffer isn't used for another
-    /// page.
-    Buffered(&'a [u8]),
-}
-
 impl<'a> Pieces<'a> {
     /// # Safety
     /// It must be possible to read 64 bytes after `page`, and to write `len + SLACK` bytes to `out`,
     /// where `len` is the length that the page claims to have. The offsets in it must be valid.
     ///
-    /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`].
+    /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`](crate::parquet::content::FIRST_STEP).
     pub unsafe fn new(page: &'a [u8], out: *mut u8, first_step: usize) -> Self {
         let state = start(page, out);
         Pieces { page, next: offset(page, &state), done: 0, state, out, first_step }
@@ -272,6 +261,7 @@ pub mod tests {
         random_snappy::{compress, copy, literal_len, page, random_offset},
         *,
     };
+    use crate::parquet::content::FIRST_STEP;
     use std::ptr::null_mut;
 
     pub struct Random(pub u64);
@@ -325,7 +315,7 @@ pub mod tests {
     }
 
     /// Bytes that compress in different ways.
-    fn samples(len: usize) -> Vec<Vec<u8>> {
+    pub fn samples(len: usize) -> Vec<Vec<u8>> {
         let mut state = Random(1);
         let mut numbers = |next: &mut dyn FnMut(u64, u64) -> u64| -> Vec<u8> {
             (0..len as u64 / 8 + 1).flat_map(|i| next(i, state.below(1 << 31) as u64).to_le_bytes()).take(len).collect()

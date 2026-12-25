@@ -6,7 +6,7 @@
 
 use crate::{
     common::{Random, TestColumn, limits},
-    random_snappy::compress,
+    random_snappy, random_zstd,
 };
 use compiler::DAY;
 use runtime::Type;
@@ -67,6 +67,13 @@ struct Metadata<'a> {
     first_page: usize,
     dictionary: Option<usize>,
     statistics: Option<Struct>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Codec {
+    None = 0,
+    Snappy = 1,
+    Zstd = 6,
 }
 
 /// How numbers are stored. Bytes start with the most significant one if they are for decimals.
@@ -421,7 +428,7 @@ impl Writer<'_> {
 struct Chunk<'a> {
     physical: Physical<'a>,
     optional: bool,
-    snappy: bool,
+    codec: Codec,
     dictionary: Option<Dictionary>,
     /// What each page is chosen from.
     encodings: Vec<i64>,
@@ -436,7 +443,7 @@ struct Dictionary {
 impl Writer<'_> {
     fn chunk(&mut self, column: &TestColumn, optional: bool, physical: Physical, rows: Range<usize>) -> Struct {
         const VERSIONS: [&[i64]; 3] = [&[DATA_PAGE], &[DATA_PAGE_V2], &[DATA_PAGE, DATA_PAGE_V2]];
-        let snappy = self.random.below(3) > 0;
+        let codec = *self.random.pick(&[Codec::None, Codec::Snappy, Codec::Zstd]);
         let others = physical.encodings(self.exotic);
         let encodings = match self.random.below(5) {
             // A dictionary makes no sense for these.
@@ -454,9 +461,19 @@ impl Writer<'_> {
             self.dictionary(&column.values[rows.start..end], column)
         });
         let declared = if optional { "optional" } else { "required" };
-        note!(self, "    {}: {declared} {:?} as {physical:?}{}", column.name, column.ty, if snappy { ", Snappy" } else { "" });
+        note!(
+            self,
+            "    {}: {declared} {:?} as {physical:?}{}",
+            column.name,
+            column.ty,
+            match codec {
+                Codec::None => "",
+                Codec::Snappy => ", Snappy",
+                Codec::Zstd => ", zstd",
+            }
+        );
 
-        let chunk = Chunk { physical, optional, snappy, dictionary, encodings, versions };
+        let chunk = Chunk { physical, optional, codec, dictionary, encodings, versions };
         let start = self.bytes.len();
         if let Some(dictionary) = &chunk.dictionary {
             self.dictionary_page(dictionary, &chunk);
@@ -480,7 +497,7 @@ impl Writer<'_> {
         };
         let statistics = self.statistics(&column.values[rows.clone()], column.ty, physical);
         let path = std::slice::from_ref(&column.name);
-        self.metadata(Metadata { ty: physical.number(), path, codec: snappy as i64, rows: rows.len(), start, first_page, dictionary, statistics })
+        self.metadata(Metadata { ty: physical.number(), path, codec: codec as i64, rows: rows.len(), start, first_page, dictionary, statistics })
     }
 
     fn other_chunk(&mut self, leaf: &Leaf, rows: usize) -> Struct {
@@ -609,7 +626,7 @@ impl Writer<'_> {
     fn dictionary_page(&mut self, dictionary: &Dictionary, chunk: &Chunk) {
         note!(self, "      dictionary with {} values", dictionary.entries.len());
         let content = chunk.physical.plain(&dictionary.entries);
-        let data = if chunk.snappy { self.compress(&content) } else { content.clone() };
+        let data = self.compress(&content, chunk.codec);
         let mut header = Struct::new().i32(1, dictionary.entries.len() as i64).i32(2, *self.random.pick(&[PLAIN, PLAIN_DICTIONARY]));
         if self.chance(2) {
             header = header.bool(3, dictionary.entries.is_sorted());
@@ -677,7 +694,7 @@ impl Writer<'_> {
             note!(self, "      v1 page with {rows} rows, {nulls} nulls, encoding {encoding}{detail}");
             let len = (levels.len() as u32).to_le_bytes();
             let content = if chunk.optional { [&len[..], &levels, &content].concat() } else { content };
-            let data = if chunk.snappy { self.compress(&content) } else { content.clone() };
+            let data = self.compress(&content, chunk.codec);
             // parquet-java writes the old encoding if there are no levels.
             let unused = *self.random.pick(&[RLE, BIT_PACKED]);
             let mut header = Struct::new().i32(1, rows).i32(2, encoding).i32(3, if chunk.optional { RLE } else { unused }).i32(4, unused);
@@ -686,14 +703,14 @@ impl Writer<'_> {
             }
             self.page(DATA_PAGE, 5, header, content.len(), &data);
         } else {
-            let compressed = chunk.snappy && self.random.below(4) > 0;
+            let compressed = chunk.codec != Codec::None && self.random.below(4) > 0;
             note!(self, "      v2 page with {rows} rows, {nulls} nulls, encoding {encoding}{detail}{}", if compressed { ", compressed" } else { "" });
-            // parquet-java doesn't write anything in this case, although Snappy needs a byte for the length.
+            // parquet-java doesn't write anything in this case, although an empty page also takes some bytes with all codecs.
             let is_left_out = content.is_empty() && self.chance(2);
-            let data = if compressed && !is_left_out { self.compress(&content) } else { content.clone() };
+            let data = self.compress(&content, if compressed && !is_left_out { chunk.codec } else { Codec::None });
             let mut header = Struct::new().i32(1, rows).i32(2, nulls as i64).i32(3, rows).i32(4, encoding).i32(5, levels.len() as i64).i32(6, 0);
             // Pages are compressed unless they say otherwise. That means nothing in chunks without a codec.
-            if compressed != chunk.snappy || self.chance(2) {
+            if compressed != (chunk.codec != Codec::None) || self.chance(2) {
                 header = header.bool(7, compressed);
             }
             if self.chance(4) {
@@ -711,8 +728,13 @@ impl Writer<'_> {
         self.bytes.extend(data);
     }
 
-    fn compress(&mut self, data: &[u8]) -> Vec<u8> {
-        compress(data, &mut |n| self.random.below(n))
+    fn compress(&mut self, data: &[u8], codec: Codec) -> Vec<u8> {
+        let below = &mut |n| self.random.below(n);
+        match codec {
+            Codec::None => data.to_vec(),
+            Codec::Snappy => random_snappy::compress(data, below),
+            Codec::Zstd => random_zstd::compress(data, below),
+        }
     }
 }
 

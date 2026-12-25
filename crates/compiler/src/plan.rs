@@ -3,7 +3,7 @@
 use crate::{
     ConstantText, End, FloatFunction, JsonFunction, Origin, TextFunction, TextRange,
     calendar::{self, DateFunction},
-    json_values, parse_text,
+    json_values::{self, Found}, parse_text,
     print::printed,
     text::unreadable,
 };
@@ -507,9 +507,12 @@ impl Expr {
         let ty = function.ty();
         value.for_each_case(&|text| match text.kind {
             ExprKind::Null => Expr::null(ty),
-            ExprKind::Text(text) if let TextFunction::Json(function) = &function => {
-                function.apply(text.bytes()).map_or(Expr::null(ty), |found| Expr { ty, ..Expr::text(&found) })
-            }
+            ExprKind::Text(text) if let TextFunction::Json(function) = &function => match function.apply(text.bytes()) {
+                Found::Nothing => Expr::null(ty),
+                Found::Text(found) => Expr { ty, ..Expr::text(&found) },
+                Found::Number(number) => Expr::constant(number, ty),
+                Found::Wrong(_) => Expr::constant(0, ty),
+            },
             // Both paths together only take one kernel.
             ExprKind::OfText { function: TextFunction::Json(first), value } if first.ty() == Type::Json && let TextFunction::Json(function) = &function => {
                 Expr { ty, kind: ExprKind::OfText { function: TextFunction::Json(first.then(function)), value } }
@@ -520,20 +523,68 @@ impl Expr {
         })
     }
 
-    /// What a function finds in JSON. Null if there's nothing.
+    /// The second number of what a function makes of a text, if it isn't text itself. It says whether something is wrong, see [`TextFunction::Parse`]
+    /// and [`TextFunction::Json`].
+    fn second_of_text(function: TextFunction, text: Expr) -> Expr {
+        let number = |number: u64| Expr::constant(number as i64, Type::Int64);
+        text.for_each_case(&|text| match (&text.kind, &function) {
+            (ExprKind::Null, _) => Expr::null(Type::Int64),
+            (ExprKind::Text(text), TextFunction::Json(function)) => match function.apply(text.bytes()) {
+                Found::Nothing => number(json_values::MISSING),
+                Found::Text(found) => Expr::text(&found).rest(),
+                Found::Number(_) => number(0),
+                Found::Wrong(error) => Expr::text(&error).rest(),
+            },
+            (ExprKind::Text(text), TextFunction::Parse(ty)) => match parse_text(text.bytes(), *ty) {
+                Some(_) => number(0),
+                // This is always long enough to have an address.
+                None => Expr::text(&unreadable(text.bytes(), *ty)).rest(),
+            },
+            _ => Expr::of_text(function.clone(), text).rest(),
+        })
+    }
+
+    /// What a function finds in JSON. Null if there's nothing. If it's a cast, it fails for values that can't be converted.
     pub fn json(function: JsonFunction, value: Expr) -> Expr {
+        Expr::of_json(function, value, false)
+    }
+
+    /// The same, but also null for what can't be converted.
+    pub fn json_or_null(function: JsonFunction, value: Expr) -> Expr {
+        Expr::of_json(function, value, true)
+    }
+
+    fn of_json(function: JsonFunction, value: Expr, or_null: bool) -> Expr {
         let (value, function) = match value.as_json() {
             Some((first, value)) if first.ty() == Type::Json => (value.clone(), first.then(&function)),
             _ => (value, function),
         };
         let ty = function.ty();
+        let of_text = TextFunction::Json(function);
         value.for_each_case(&|json| {
-            let found = Expr::of_text(TextFunction::Json(function.clone()), json);
-            if !found.is_like_column() {
+            if let (ExprKind::Text(text), TextFunction::Json(function)) = (&json.kind, &of_text) {
+                return match function.apply(text.bytes()) {
+                    Found::Wrong(error) if !or_null => {
+                        let error = Expr::text(&error).rest();
+                        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::constant(0, ty)), error: Box::new(error) } }
+                    }
+                    Found::Wrong(_) => Expr::null(ty),
+                    _ => Expr::of_text(of_text.clone(), json),
+                };
+            }
+            let found = Expr::of_text(of_text.clone(), json);
+            if found.kind == ExprKind::Null {
                 return found;
             }
-            let is_there = Expr::compare(Comparison::Ne, found.clone().rest(), Expr::constant(json_values::MISSING as i64, Type::Int64));
-            Expr::case(is_there, found, Expr::null(ty))
+            // It says what's wrong, if anything is.
+            let second = found.clone().rest();
+            let is = |op, number: u64| Expr::compare(op, second.clone(), Expr::constant(number as i64, Type::Int64));
+            if or_null && of_text.has_errors() {
+                return Expr::case(is(Comparison::Eq, 0), found, Expr::null(ty));
+            }
+            let there = is(Comparison::Ne, json_values::MISSING);
+            let found = if of_text.has_errors() { Expr { ty, kind: ExprKind::Parsed { value: Box::new(found), error: Box::new(second) } } } else { found };
+            Expr::case(there, found, Expr::null(ty))
         })
     }
 
@@ -543,6 +594,15 @@ impl Expr {
         let ExprKind::OfText { function: TextFunction::Json(function), value } = &then.kind else { return None };
         let is_there = matches!(&condition.kind, ExprKind::Compare { op: Comparison::Ne, left, .. } if matches!(&left.kind, ExprKind::Rest(found) if found == then));
         (is_there && otherwise.kind == ExprKind::Null).then_some((function, value))
+    }
+
+    /// If that made it: the function, and what it's about.
+    fn as_second_of_text(&self) -> Option<(&TextFunction, &Expr)> {
+        let ExprKind::Rest(of) = &self.kind else { return None };
+        match &of.kind {
+            ExprKind::OfText { function: function @ (TextFunction::Parse(_) | TextFunction::Json(_)), value } => Some((function, value)),
+            _ => None,
+        }
     }
 
     /// The same text as another type that is stored like this.
@@ -564,19 +624,17 @@ impl Expr {
 
     /// The same, but null instead of a failure.
     pub fn parsed_or_null(text: Expr, ty: Type) -> Expr {
-        let is_fine = Expr::compare(Comparison::Eq, Expr::parse_error(text.clone(), ty), Expr::constant(0, Type::Int64));
-        Expr::case(is_fine, Expr::parsed_value(text, ty), Expr::null(ty))
+        Expr::case(Expr::can_be_parsed(text.clone(), ty), Expr::parsed_value(text, ty), Expr::null(ty))
+    }
+
+    /// Whether a text stands for a value of this type.
+    pub fn can_be_parsed(text: Expr, ty: Type) -> Expr {
+        Expr::compare(Comparison::Eq, Expr::parse_error(text, ty), Expr::constant(0, Type::Int64))
     }
 
     /// 0 if a text stands for a value of this type, and otherwise the address of an error.
     fn parse_error(text: Expr, ty: Type) -> Expr {
-        text.for_each_case(&|text| match &text.kind {
-            ExprKind::Null => Expr::null(Type::Int64),
-            ExprKind::Text(text) if parse_text(text.bytes(), ty).is_some() => Expr::constant(0, Type::Int64),
-            // This is always long enough to have an address.
-            ExprKind::Text(text) => Expr::text(&unreadable(text.bytes(), ty)).rest(),
-            _ => Expr::of_text(TextFunction::Parse(ty), text).rest(),
-        })
+        Expr::second_of_text(TextFunction::Parse(ty), text)
     }
 
     /// Puts constants next to each other together, and leaves out what makes no difference.
@@ -740,6 +798,7 @@ impl Expr {
             ExprKind::Column(number) => columns(*number),
             _ if let Some((function, value)) = self.as_json() => Expr::json(function.clone(), part(value)),
             // These have a simpler form for constants and for what a `CASE` picks.
+            _ if let Some((function, text)) = self.as_second_of_text() => Expr::second_of_text(function.clone(), part(text)),
             ExprKind::Rest(value) => part(value).rest(),
             ExprKind::OfText { function, value } => Expr::of_text(function.clone(), part(value)),
             ExprKind::Compare { op, left, right } if left.ty.is_text() => Expr::compare_texts(*op, part(left), part(right)),
@@ -844,8 +903,8 @@ impl Expr {
     /// statistics, so anything that can fail stays.
     pub fn simplified(&self, input: &dyn Fn(usize) -> Bounds) -> Expr {
         // The text may be a constant by now.
-        if let ExprKind::Rest(parsed) = &self.kind && let ExprKind::OfText { function: TextFunction::Parse(ty), value: text } = &parsed.kind {
-            return Expr::parse_error(text.simplified(input), *ty);
+        if let Some((function, text)) = self.as_second_of_text() {
+            return Expr::second_of_text(function.clone(), text.simplified(input));
         }
         let expr = self.map_parts(|part| part.simplified(input)).with_smaller_divisor(input);
         let is = |expr: &Expr, value: i64| expr.kind == ExprKind::Constant(value);

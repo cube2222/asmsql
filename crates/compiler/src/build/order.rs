@@ -260,7 +260,7 @@ fn text_of(input: &Expr) -> Option<&Expr> {
 }
 
 fn is_parsed(expr: &Expr) -> bool {
-    matches!(expr.kind, ExprKind::OfText { function: TextFunction::Parse(_), .. })
+    matches!(&expr.kind, ExprKind::OfText { function, .. } if function.has_errors())
 }
 
 /// Adds the steps for both numbers of a string. Null is an empty one, because whatever is in its place can have an address.

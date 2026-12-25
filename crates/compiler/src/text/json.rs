@@ -11,12 +11,13 @@
 //! `find.rs` has the kernel, `check.rs` the one that checks whether a text is JSON at all, and `parse.rs` simple versions of both.
 
 mod check;
+mod convert;
 mod find;
 mod parse;
 
 use super::{Text, TextWork, WorkSize};
-use crate::Type;
-use std::{fmt, sync::Arc};
+use crate::{Type, lines::Converter};
+use std::{fmt, ops::Range, sync::Arc};
 pub use check::kernel as check_kernel;
 pub use find::kernel as find_kernel;
 pub use parse::is_valid;
@@ -40,6 +41,28 @@ pub enum Form {
     Json,
     /// What a string stands for, without its quotes. All others stay the same, but null is as if there was no value.
     Text,
+    /// Another type, which isn't stored as text. Strings are converted as well, and null is as if there was no value. If something can't be
+    /// converted, the second number of the result is the address of an [error](super::error_at), and otherwise 0.
+    Cast(Type),
+    /// The same for comparing with this type. All values of another kind are as if there was no value, so this never fails. `VARCHAR` is for
+    /// strings, `DOUBLE` for all numbers, and `BIGINT` for whole numbers that fit.
+    Only(Type),
+    /// The name of its type.
+    Kind,
+    /// How many values an array has, and 0 for everything else.
+    Length,
+}
+
+/// What a function makes of a text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    /// There's no such value.
+    Nothing,
+    Text(Vec<u8>),
+    /// What stands for a value of a type that isn't stored as text.
+    Number(i64),
+    /// An error, see [`error`](super::unreadable).
+    Wrong(Vec<u8>),
 }
 
 /// Finds a value in JSON.
@@ -58,11 +81,16 @@ const NOTHING: Text = Text { first: 0, rest: MISSING };
 /// How much can be written after the last new string.
 const SLACK: usize = 64;
 
+/// Of the types that [`Form::Kind`] knows.
+const LONGEST_NAME: usize = 8;
+
 impl JsonFunction {
     pub fn ty(&self) -> Type {
         match self.form {
             Form::Json => Type::Json,
-            Form::Text => Type::Text,
+            Form::Text | Form::Kind => Type::Text,
+            Form::Cast(ty) | Form::Only(ty) => ty,
+            Form::Length => Type::Int64,
         }
     }
 
@@ -73,26 +101,40 @@ impl JsonFunction {
     }
 
     /// A simple version, for tests, constants, and texts that are written in an unusual way.
-    pub fn apply(&self, text: &[u8]) -> Option<Vec<u8>> {
+    pub fn apply(&self, text: &[u8]) -> Found {
         parse::find(text, self)
     }
 
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
-        // What an escaped character stands for never takes more bytes.
-        WorkSize { strings: lens.sum::<usize>() + SLACK, ..WorkSize::default() }
+        match self.form {
+            Form::Cast(_) => super::parse::work_size(lens),
+            // What an escaped character stands for never takes more bytes, but there are names that take more than a number.
+            _ => WorkSize { strings: lens.map(|len| len.max(LONGEST_NAME)).sum::<usize>() + SLACK, ..WorkSize::default() },
+        }
+    }
+
+    /// The memory that the kernel reads apart from its input.
+    pub fn memory(&self) -> Vec<Range<usize>> {
+        [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory()].concat()
     }
 
     /// What the kernel leaves out.
     pub fn find_unusual(&self, texts: &[Text], results: *mut u8, work: &mut TextWork) {
         for (number, text) in texts.iter().enumerate() {
-            let found = self.apply(unsafe { text.bytes() }).map_or(NOTHING, |found| {
+            let mut copy = |bytes: &[u8]| {
                 let place = work.strings;
                 unsafe {
-                    place.copy_from_nonoverlapping(found.as_ptr(), found.len());
-                    work.strings = place.add(found.len());
-                    Text::new(std::slice::from_raw_parts(place, found.len()))
+                    place.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    work.strings = place.add(bytes.len());
+                    std::slice::from_raw_parts(place, bytes.len())
                 }
-            });
+            };
+            let found = match self.apply(unsafe { text.bytes() }) {
+                Found::Nothing => NOTHING,
+                Found::Text(found) => Text::new(copy(&found)),
+                Found::Number(number) => Text { first: number as u64, rest: 0 },
+                Found::Wrong(error) => Text { first: 0, rest: copy(&error).as_ptr() as u64 },
+            };
             unsafe { results.cast::<Text>().add(number).write_unaligned(found) };
         }
     }

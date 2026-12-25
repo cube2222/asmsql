@@ -145,10 +145,7 @@ impl Converter {
 }
 
 /// What a kernel for numbers and dates gets its values from. It goes from one value to the next one.
-pub(crate) trait Source: Sized {
-    /// Starts with the next value, and returns where it is. This also starts a new block.
-    fn new() -> (Self, Val<P>);
-
+pub(crate) trait Source {
     fn f(&mut self) -> &mut Builder;
 
     /// Four bits for each of 16 characters that isn't a digit. They come from `offset` bytes after `at`, and [`digits`] made this of them.
@@ -160,6 +157,12 @@ pub(crate) trait Source: Sized {
     /// Writes a number, and continues with the next value. If it isn't usual, others have to look at it again. After the last one, the
     /// function returns. Whatever comes after that has to be jumped to.
     fn finish(&mut self, value: Val<X>, is_usual: Val<X>, ty: Type);
+}
+
+/// A kernel that does nothing else.
+pub(crate) trait OfValues: Source + Sized {
+    /// Starts with the next value, and returns where it is. This also starts a new block.
+    fn new() -> (Self, Val<P>);
 
     fn into_function(self) -> Function;
 }
@@ -171,6 +174,19 @@ pub(crate) fn no_digits(f: &mut Builder, digits: Val<B16>) -> Val<X> {
     nibbles(f, others)
 }
 
+/// The same if the text ends at `end`, and `digits` are from `offset` bytes after `at`. Whatever comes after the end isn't part of it.
+pub(crate) fn others_before(f: &mut Builder, digits: Val<B16>, end: Var<P>, at: Val<P>, offset: usize) -> Val<X> {
+    let others = no_digits(f, digits);
+    let left = f.distance(end, at);
+    let left = if offset > 0 { f.sub_x_imm(left, offset) } else { left };
+    let nibbles = f.lsl_x(left, 2);
+    let (all, none) = (f.constant::<X>(u64::MAX), f.constant::<X>(0));
+    let after = f.lsl_x_by(all, nibbles);
+    let sixteen = f.constant::<X>(16);
+    let after = f.select_x(left, Cond::Below, sixteen, after, none);
+    f.orr_x(others, after)
+}
+
 /// The fields of a column, which can be in quotes.
 struct InLines {
     rows: Rows,
@@ -178,13 +194,19 @@ struct InLines {
     quoted: Var<X>,
 }
 
-impl Source for InLines {
+impl OfValues for InLines {
     fn new() -> (InLines, Val<P>) {
         let (mut rows, at) = Rows::new();
         let (at, quoted) = skip_quote(&mut rows.f, at);
         (InLines { rows, quoted }, at)
     }
 
+    fn into_function(self) -> Function {
+        self.rows.f.finish()
+    }
+}
+
+impl Source for InLines {
     fn f(&mut self) -> &mut Builder {
         &mut self.rows.f
     }
@@ -211,10 +233,6 @@ impl Source for InLines {
         let more = f.sub_x(more, is_usual);
         f.set(*unusual_count, more);
         self.rows.advance(width);
-    }
-
-    fn into_function(self) -> Function {
-        self.rows.f.finish()
     }
 }
 

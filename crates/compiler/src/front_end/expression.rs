@@ -321,6 +321,10 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let regex = Regex::extract(pattern, group, options).or_else(|reason| invalid(pattern, reason))?;
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)
         }
+        ("json_type", _) => json::function(expr, Form::Kind, &arguments, scope),
+        ("json_array_length", _) => json::function(expr, Form::Length, &arguments, scope),
+        ("json_exists", [value, path]) => json::exists(expr, value, path, scope),
+        ("json_valid", [value]) => json::is_valid(expr, value, scope),
         ("json_extract" | "json_extract_path", [value, path]) => json::access(expr, value, path, Form::Json, scope),
         ("json_extract_string" | "json_extract_path_text", [value, path]) => json::access(expr, value, path, Form::Text, scope),
         (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
@@ -388,7 +392,7 @@ fn certain(condition: Expr) -> Expr {
 
 /// An expression that is true or false.
 pub fn predicate(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let predicate = expression(expr, scope)?;
+    let predicate = json::as_condition(expression(expr, scope)?);
     if types::is_null(&predicate) {
         return Ok(Expr::null(Type::Boolean));
     }
@@ -425,14 +429,18 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
 
 fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     match (side(left, scope)?, side(right, scope)?) {
-        (Side::Value(left), Side::Value(right)) => types::compare(op, left, right),
+        (Side::Value(left_value), Side::Value(right_value)) => types::compare(op, left_value, right_value).or_else(|error| if is_text_of_json(left) || is_text_of_json(right) {
+            unsupported(format!("comparing `{left}` with `{right}`, because `->>` returns text. `->` compares by what the value is, and a cast works as well"))
+        } else {
+            Err(error)
+        }),
         (Side::Value(null), _) | (_, Side::Value(null)) if types::is_null(&null) => Ok(Expr::null(Type::Boolean)),
-        (Side::Value(value), Side::Huge(number)) => types::against(op, value, number, 0),
-        (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), value, number, 0),
+        (Side::Value(value), Side::Huge(number)) => types::against(op, json::as_number(value), number, 0),
+        (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), json::as_number(value), number, 0),
         (Side::Value(value), Side::String(_, text)) if types::is_day(value.ty) => types::compare(op, value.clone(), day_next_to(text, value.ty)?),
-        (Side::Value(value), Side::String(expr, text)) if value.ty == Type::Text => types::compare(op, value, literal(expr, text)?),
+        (Side::Value(value), Side::String(expr, text)) if value.ty.is_text() => types::compare(op, value, literal(expr, text)?),
         (Side::String(expr, text), Side::String(other_expr, other)) => types::compare(op, literal(expr, text)?, literal(other_expr, other)?),
-        (Side::String(expr, text), Side::Value(value)) if value.ty == Type::Text => types::compare(op, literal(expr, text)?, value),
+        (Side::String(expr, text), Side::Value(value)) if value.ty.is_text() => types::compare(op, literal(expr, text)?, value),
         (Side::String(_, text), Side::Value(value)) if types::is_day(value.ty) => types::compare(op, day_next_to(text, value.ty)?, value),
         (Side::Value(value), Side::String(_, text)) if value.ty.is_float() => types::compare(op, value.clone(), constant(text, value.ty)?),
         (Side::String(_, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, constant(text, value.ty)?, value),
@@ -440,13 +448,25 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
     }
 }
 
+/// Whether that's what an expression is right away.
+fn is_text_of_json(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Nested(inner) => is_text_of_json(inner),
+        _ => matches!(expr, ast::Expr::BinaryOp { op: BinaryOperator::LongArrow, .. }),
+    }
+}
+
 fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
+    let known = expression(value, scope)?;
+    if known.ty == Type::Json {
+        return json::one_of(known, list, scope);
+    }
     let (mut constants, mut others) = (vec![], vec![]);
     for expr in list {
         let is_constant = string(expr).is_some() || integer(expr).is_some() || types::constant(&expression(expr, scope)?).is_some();
         if is_constant { constants.push(expr) } else { others.push(expr) }
     }
-    let mut any = if constants.is_empty() { None } else { Some(one_of_constants(value, &constants, scope)?) };
+    let mut any = if constants.is_empty() { None } else { Some(one_of_constants(known, &constants, scope)?) };
     for other in others {
         let is_same = comparison(value, Comparison::Eq, other, scope)?;
         any = Some(any.map_or(is_same.clone(), |any| any.or(is_same)));
@@ -454,8 +474,7 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     Ok(any.expect("the list isn't empty"))
 }
 
-fn one_of_constants(value: &ast::Expr, list: &[&ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
-    let value = expression(value, scope)?;
+pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Boolean));
     }

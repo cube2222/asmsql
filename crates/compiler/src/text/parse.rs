@@ -8,7 +8,7 @@ use super::{Text, TextWork, WorkSize, address, json, length};
 use crate::{
     Type,
     front_end::dates,
-    lines::{Source, dates::{date, timestamp}, moment, no_digits, numbers, whole_number},
+    lines::{OfValues, Source, dates::{date, timestamp}, moment, numbers, others_before, whole_number},
 };
 use backend::{B16, Builder, Cond, Function, Label, P, Val, Var, X};
 
@@ -107,7 +107,11 @@ pub fn kernel(ty: Type) -> Function {
     match ty {
         Type::Int32 | Type::Int64 => numbers::integers::<InTexts>(ty),
         Type::Float32 | Type::Float64 => numbers::floats::<InTexts>(ty),
-        Type::Decimal { digits, scale } => numbers::decimals::<InTexts>(digits, scale),
+        Type::Decimal { digits, scale } => {
+            let (mut texts, at) = InTexts::new();
+            numbers::decimal(&mut texts, at, digits, scale);
+            texts.into_function()
+        }
         Type::Date | Type::Timestamp | Type::TimestampNs => dates_and_times(ty),
         Type::Boolean => booleans(),
         Type::Json => json::check_kernel(),
@@ -144,7 +148,7 @@ impl InTexts {
     }
 }
 
-impl Source for InTexts {
+impl OfValues for InTexts {
     fn new() -> (InTexts, Val<P>) {
         let mut f = Builder::new();
         let (input, left, out, _) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
@@ -167,22 +171,27 @@ impl Source for InTexts {
         (InTexts { f, input, left, out, len, end, next, empty, unusual }, at)
     }
 
+    fn into_function(mut self) -> Function {
+        let f = &mut self.f;
+        f.place(self.empty);
+        let (zero, error) = (f.constant::<X>(0), f.constant::<X>(EMPTY.as_ptr() as u64));
+        f.stp_x(zero, error, self.out, 0);
+        self.advance();
+        let mut f = self.f;
+        f.place(self.unusual);
+        let left = f.get(self.left);
+        f.ret(left);
+        f.finish()
+    }
+}
+
+impl Source for InTexts {
     fn f(&mut self) -> &mut Builder {
         &mut self.f
     }
 
     fn others(&mut self, digits: Val<B16>, at: Val<P>, offset: usize) -> Val<X> {
-        let f = &mut self.f;
-        let others = no_digits(f, digits);
-        // Whatever comes after the end isn't part of it.
-        let left = f.distance(self.end, at);
-        let left = if offset > 0 { f.sub_x_imm(left, offset) } else { left };
-        let nibbles = f.lsl_x(left, 2);
-        let (all, none) = (f.constant::<X>(u64::MAX), f.constant::<X>(0));
-        let after = f.lsl_x_by(all, nibbles);
-        let sixteen = f.constant::<X>(16);
-        let after = f.select_x(left, Cond::Below, sixteen, after, none);
-        f.orr_x(others, after)
+        others_before(&mut self.f, digits, self.end, at, offset)
     }
 
     fn ends_at(&mut self, at: Val<P>) -> Val<X> {
@@ -196,19 +205,6 @@ impl Source for InTexts {
         self.f.stp_x(value, zero, self.out, 0);
         self.f.branch_zero(is_usual, self.unusual);
         self.advance();
-    }
-
-    fn into_function(mut self) -> Function {
-        let f = &mut self.f;
-        f.place(self.empty);
-        let (zero, error) = (f.constant::<X>(0), f.constant::<X>(EMPTY.as_ptr() as u64));
-        f.stp_x(zero, error, self.out, 0);
-        self.advance();
-        let mut f = self.f;
-        f.place(self.unusual);
-        let left = f.get(self.left);
-        f.ret(left);
-        f.finish()
     }
 }
 

@@ -446,9 +446,8 @@ fn over_rollups() {
 /// ties can come after the others.
 #[test]
 fn ties_stay_in_order() {
-    // Fewer rows are a single part, which can already be in order, or the other way around.
-    check_ties(3000);
-    check_ties(200_000);
+    // A single batch is also a single part, which can already be in order, or the other way around.
+    [1000, 3000, 200_000].into_iter().for_each(check_ties);
 }
 
 /// Columns with many ties. `id` is the place in the table.
@@ -461,6 +460,8 @@ fn with_ties(rows: usize) -> Vec<TestColumn> {
     let mut columns = vec![column("p", 3, Type::Int32), column("o", 50, Type::Int32), column("s", 20, Type::Text), column("wide", 5, Type::Int64)];
     columns.push(TestColumn::new("down", Type::Int32, (0..rows as i64).map(|i| Some((rows as i64 - i) / 100)).collect(), false));
     columns.push(TestColumn::new("up", Type::Int32, (0..rows as i64).map(|i| Some(i / 100)).collect(), false));
+    let texts = (0..=rows / 100).map(|i| format!("a longer text {i:05}")).collect();
+    columns.push(TestColumn { texts, ..TestColumn::new("down_text", Type::Text, columns[4].values.clone(), false) });
     columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
     columns
 }
@@ -470,7 +471,7 @@ fn check_ties(rows: usize) {
     for (name, mut engine) in sorting_engines() {
         engine.add("t", table(&columns));
         for (window, all) in [
-            ("ORDER BY o", "o"), ("PARTITION BY p ORDER BY o DESC", "p, o DESC"), ("PARTITION BY s", "s"), ("ORDER BY s DESC, o", "s DESC, o"), ("ORDER BY down", "down"), ("ORDER BY up", "up"),
+            ("ORDER BY o", "o"), ("PARTITION BY p ORDER BY o DESC", "p, o DESC"), ("PARTITION BY s", "s"), ("ORDER BY s DESC, o", "s DESC, o"), ("ORDER BY down", "down"), ("ORDER BY up", "up"), ("ORDER BY down_text", "down_text"),
             ("ORDER BY up DESC", "up DESC"), ("ORDER BY wide * 1000000000000, o", "wide, o"), ("", "1"),
         ] {
             for more in ["", ", s", ", s, p, o, wide * 1000000007"] {
@@ -479,13 +480,13 @@ fn check_ties(rows: usize) {
                 let functions = format!("row_number() OVER ({window} {by} id) AS n, row_number() OVER ({window}) AS m");
                 // Others can leave the rows in another order, or join them with their groups, also if there are as many of these.
                 let others = [
-                    "", "rank() OVER (WINDOW id DESC) AS r, ", "rank() OVER (ORDER BY o + p, id DESC) AS r, ", "count(*) OVER (PARTITION BY o) AS r, ",
-                    "count(*) OVER (PARTITION BY id) + sum(o) OVER (PARTITION BY o, id) AS r, ",
+                    "", ", row_number() OVER (WINDOW id DESC) AS r", ", rank() OVER (ORDER BY o + p, id DESC) AS r", ", count(*) OVER (PARTITION BY o) AS r",
+                    ", count(*) OVER (PARTITION BY id) + sum(o) OVER (PARTITION BY o, id) AS r",
                 ];
                 for others in &others[..if more.is_empty() { others.len() } else { 1 }] {
                     let others = others.replace("WINDOW", &format!("{window} {by}"));
-                    let wrong = count(&format!("SELECT count(*) FILTER (WHERE n <> m){} FROM (SELECT {others}{functions}{more} FROM t)", if others.is_empty() { "" } else { ", sum(r)" }));
-                    assert_eq!(wrong, 0, "{name}: {others}{all}{more}");
+                    let wrong = count(&format!("SELECT count(*) FILTER (WHERE n <> m){} FROM (SELECT {functions}{others}{more} FROM t)", if others.is_empty() { "" } else { ", sum(r)" }));
+                    assert_eq!(wrong, 0, "{name}, {rows} rows: {all}{others}{more}");
                 }
             }
         }

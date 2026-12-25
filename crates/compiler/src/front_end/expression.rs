@@ -615,6 +615,14 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
         return unsupported(expr);
     }
     let name = name.to_lowercase();
+    // In standard SQL, it's then about the rows of that query, and not about those of the subquery.
+    if let FunctionArgExpr::Expr(value) = argument
+        && let names = subqueries::names(value)
+        && !names.is_empty()
+        && names.iter().all(|name| table.is_outer(name))
+    {
+        return unsupported(format!("`{expr}` in a subquery, which is only about the query around it"));
+    }
     let value = match argument {
         FunctionArgExpr::Wildcard if name == "count" && !is_distinct => return Ok(Aggregate::CountRows),
         FunctionArgExpr::Expr(value) => expression(value, table),

@@ -15,9 +15,9 @@ use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use statement::{Statement, parse};
 use std::ops::ControlFlow;
 use level::Level;
-use std::collections::BTreeSet;
+use std::{cell::RefCell, collections::BTreeSet};
 use subqueries::{Around, Carried, Context, FromValues, Outer, Part};
-use tables::{FromClause, Inputs, TableScope, Tables, inner};
+use tables::{FromClause, Inputs, TableScope, Tables};
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(Error::Unsupported(what.to_string()))
@@ -140,7 +140,7 @@ impl<'a> Clauses<'a> {
     fn columns_of_rows(&self, inputs: &mut Inputs, context: &Context, outer: Option<&dyn Outer>) -> Result<(Columns, JoinTree)> {
         let around = Around { context, named: &self.named, outer, level: None };
         let mut own = inputs.after();
-        let tables = self.from.resolve(&mut own, around)?;
+        let tables = self.from.resolve(None, &mut own, around)?;
         let level = Level::new(own, tables.tree.clone());
         let around = Around { level: Some(&level), ..around };
         self.filter(&tables, around, &BTreeSet::new())?;
@@ -161,22 +161,23 @@ impl<'a> Clauses<'a> {
         let values = carried.outer.as_ref().map(|values| {
             let names = values.types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));
             let (columns, tree) = inputs.add_table(Origin::Query(values.query), Schema::unknown(names));
-            (FromValues { values, columns: columns.supported.into_iter().map(|column| column.expr).collect() }, tree)
+            let JoinTree::Table(table) = tree else { unreachable!("it's one table") };
+            FromValues { values, columns: columns.supported.into_iter().map(|column| column.expr).collect(), table, links: RefCell::default() }
         });
-        let outer = values.as_ref().map(|(values, _)| values as &dyn Outer).or(outer);
+        let outer = values.as_ref().map(|values| values as &dyn Outer).or(outer);
         let start = |part| outer.inspect(|outer| outer.start(part));
         let around = Around { context, named: &self.named, outer, level: None };
         start(Part::Tables);
-        let tables = self.from.resolve(&mut inputs, around)?;
-        let tree = values.iter().map(|(_, tree)| tree.clone()).chain([tables.tree.clone()]);
-        let level = Level::new(inputs, inner(tree, None));
+        let before = values.as_ref().map(|values| Tables::unnamed(JoinTree::Table(values.table)));
+        let tables = self.from.resolve(before, &mut inputs, around)?.filtered(values.as_ref().and_then(|values| values.links()));
+        let level = Level::new(inputs, tables.tree.clone());
         let around = Around { level: Some(&level), ..around };
         self.filter(&tables, around, &carried.left_out)?;
 
         let mut table = tables.scope(around);
         // What has to be the same as in the outer rows.
         let own: Vec<Expr> = match &values {
-            Some((values, _)) => values.columns.clone(),
+            Some(values) => values.columns.clone(),
             None => carried.own.iter().map(|own| expression(own, &mut table)).collect::<Result<_>>()?,
         };
         let (input, mut outputs, sort, own) = if self.is_grouped()? {

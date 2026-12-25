@@ -10,7 +10,7 @@
 //! what was resolved already stays right.
 
 use super::{subqueries::{Context, Values}, tables::{Inputs, inner}};
-use crate::{Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, SubqueryId, Type};
+use crate::{Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, Type};
 use sqlparser::ast;
 use std::cell::{Cell, RefCell};
 
@@ -19,8 +19,8 @@ pub struct Level {
     tree: RefCell<JoinTree>,
     /// If the rows are groups, the plan that makes them. Then they are the first input.
     groups: RefCell<Option<Plan>>,
-    /// What the subqueries stand for that were joined already.
-    joined: RefCell<Vec<(SubqueryId, Expr)>>,
+    /// The expressions with subqueries that were joined already, and what they stand for.
+    joined: RefCell<Vec<(ast::Expr, Expr)>>,
     /// Whether no others can be joined anymore, because the rows were grouped.
     is_closed: Cell<bool>,
     /// How many of the first columns are from a query that has stored them.
@@ -61,13 +61,13 @@ impl Level {
         self.is_closed.get()
     }
 
-    /// What a subquery stands for, if it was joined already.
-    pub fn known(&self, subquery: SubqueryId) -> Option<Expr> {
-        self.joined.borrow().iter().find(|(other, _)| *other == subquery).map(|(_, value)| value.clone())
+    /// What an expression with a subquery stands for, if it was joined already. It can come several times, as in `SELECT` and `GROUP BY`.
+    pub fn known(&self, expr: &ast::Expr) -> Option<Expr> {
+        self.joined.borrow().iter().find(|(other, _)| other == expr).map(|(_, value)| value.clone())
     }
 
-    pub fn remember(&self, subquery: SubqueryId, value: Expr) {
-        self.joined.borrow_mut().push((subquery, value));
+    pub fn remember(&self, expr: &ast::Expr, value: &Expr) {
+        self.joined.borrow_mut().push((expr.clone(), value.clone()));
     }
 
     /// For the tables of a subquery, so that their columns get the numbers after these.
@@ -120,7 +120,15 @@ impl Level {
         if let Some((query, columns)) = self.stored.get().filter(|(_, columns)| needed < *columns) {
             return (query, columns);
         }
-        let (first, types) = { let inputs = self.inputs.borrow(); (inputs.first(), inputs.types()) };
+        let (first, types, only) = {
+            let inputs = self.inputs.borrow();
+            (inputs.first(), inputs.types(), inputs.only_query().filter(|_| matches!(*self.tree.borrow(), JoinTree::Table(_))))
+        };
+        if let Some(query) = only.filter(|_| self.groups.borrow().is_none()) {
+            // That's the case already.
+            self.stored.set(Some((query, first.1 + types.len())));
+            return (query, first.1 + types.len());
+        }
         let plan = self.plan(context);
         let query = context.add(Query::of_all(plan, &types));
         let mut inputs = Inputs::starting_at(first);
@@ -135,26 +143,16 @@ impl Level {
 impl Level {
     /// The different values that the rows have for some names. Also returns what the columns of the result are here.
     pub fn values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
-        let mut exprs: Vec<Expr> = vec![];
-        let mut number = |expr: Expr| exprs.iter().position(|other| *other == expr).unwrap_or_else(|| {
-            exprs.push(expr);
-            exprs.len() - 1
-        });
-        let names: Vec<(ast::Expr, usize)> = names.into_iter().map(|(name, expr)| (name, number(expr))).collect();
-        let needed = exprs.iter().flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
+        let needed = names.iter().flat_map(|(_, expr)| expr.column_numbers()).max().unwrap_or(0);
         let first = self.inputs.borrow().first().1;
         let (query, _) = self.store(context, needed);
-        let types: Vec<Type> = exprs.iter().map(|expr| expr.ty).collect();
-        let keys = exprs.iter().map(|expr| expr.map_columns(&|column| column - first)).collect();
-        let rows = Plan::Scan { origin: Origin::Query(query), schema: context.schema_of(query) };
-        let query = context.add(Query::of_all(Plan::Aggregate { input: Box::new(rows), keys, aggregates: vec![] }, &types));
-        (Values { query, types, names }, exprs)
+        context.different_values(query, first, names)
     }
 }
 
 impl Query {
     /// All columns of a plan that doesn't choose them yet.
-    fn of_all(input: Plan, types: &[Type]) -> Query {
+    pub fn of_all(input: Plan, types: &[Type]) -> Query {
         let columns = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
         let names = (0..types.len()).map(|number| number.to_string()).collect();
         Query::new(Plan::Project { input: Box::new(input), columns }, names)

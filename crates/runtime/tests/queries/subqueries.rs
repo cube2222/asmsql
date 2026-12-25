@@ -1,7 +1,7 @@
 //! Subqueries of all kinds, compared with DuckDB. Random ones are nested up to five levels deep, in every place where an expression
 //! can be.
 
-use crate::{common::*, memory::table};
+use crate::{common::*, joins::{compare_real, tpch_query}, memory::table};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type};
 use std::{
     collections::BTreeMap,
@@ -61,6 +61,8 @@ type Named = (String, Kind);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Correlated {
     Never,
+    /// Any of them, in any way.
+    Always,
 }
 
 struct Generator<'r> {
@@ -90,6 +92,13 @@ impl Generator<'_> {
     /// A column of this kind, from the query itself or one around it.
     fn column(&mut self, kind: Kind, scopes: Scopes) -> Option<String> {
         let of = |scope: &Vec<Named>| scope.iter().filter(|(_, other)| *other == kind).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        if scopes.len() > 1 && self.correlated != Correlated::Never && self.below(4) == 0 {
+            let outer = 1 + self.below(scopes.len() - 1);
+            let names = of(&scopes[outer]);
+            if !names.is_empty() {
+                return Some(self.random.pick(&names).clone());
+            }
+        }
         let own = scopes.first().map(of).unwrap_or_default();
         (!own.is_empty()).then(|| self.random.pick(&own).clone())
     }
@@ -139,17 +148,39 @@ impl Generator<'_> {
 
     fn subquery_condition(&mut self, scopes: Scopes, depth: usize) -> String {
         let not = self.pick(&["", "NOT "]);
-        let list = self.random.pick(&["*", "1", "k"]);
-        let from = self.from(depth);
-        format!("{not}EXISTS (SELECT {list} FROM {}{})", from.sql, self.filter(&from, scopes, depth))
+        if self.below(2) == 0 {
+            let list = self.random.pick(&["*", "1", "5 + 5"]);
+            let from = self.from(scopes, depth);
+            return format!("{not}EXISTS (SELECT {list} FROM {}{})", from.sql, self.filter(&from, scopes, depth));
+        }
+        let kind = self.kind();
+        let value = self.value(kind, scopes, depth / 2);
+        let from = self.from(scopes, depth);
+        let filter = self.filter(&from, scopes, depth);
+        let inner = [&[from.names.clone()], scopes].concat();
+        if self.below(6) == 0 {
+            // The groups that a key has.
+            let key = from.names[0].0.clone();
+            return format!("{} {not}IN (SELECT {key} FROM {}{filter} GROUP BY {key} HAVING count(*) > {})", self.value(Kind::Number, scopes, 0), from.sql, self.below(4));
+        }
+        let column = self.value(kind, &inner, depth / 2);
+        let subquery = format!("(SELECT {}{column} FROM {}{filter})", self.pick(&["", "", "DISTINCT "]), from.sql);
+        match self.below(6) {
+            0 => format!("{value} {} {} {subquery}", self.pick(&["=", "<>", "<", ">="]), self.pick(&["ANY", "ALL"])),
+            1 => {
+                let other = self.kind();
+                format!("({value}, {}) {not}IN (SELECT {column}, {} FROM {}{filter})", self.value(other, scopes, 0), self.value(other, &inner, 0), from.sql)
+            }
+            _ => format!("{value} {not}IN {subquery}"),
+        }
     }
 
     /// A subquery with at most one row.
     fn scalar(&mut self, kind: Kind, scopes: Scopes, depth: usize) -> String {
-        let from = self.from(depth);
+        let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
         let inner = [&[from.names.clone()], scopes].concat();
-        if self.below(5) == 0 {
+        if self.below(5) == 0 && self.correlated == Correlated::Never {
             // The order leaves no doubt which row is the first one.
             let value = self.value(kind, &inner, depth);
             let keys = from.names.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>().join(", ");
@@ -176,7 +207,7 @@ impl Generator<'_> {
     }
 
     /// A table, a subquery, or several of them that are joined.
-    fn from(&mut self, depth: usize) -> From {
+    fn from(&mut self, _scopes: Scopes, depth: usize) -> From {
         let mut first = self.table(depth);
         if self.below(4) == 0 {
             let other = self.table(depth / 2);
@@ -202,15 +233,26 @@ impl Generator<'_> {
 
     fn filter(&mut self, from: &From, scopes: Scopes, depth: usize) -> String {
         let inner = [&[from.names.clone()], scopes].concat();
-        match self.below(3) {
-            0 => String::new(),
-            _ => format!(" WHERE {}", self.condition(&inner, depth)),
+        let mut conditions = vec![];
+        // Most subqueries have the same key as the query around them.
+        if let Some(outer) = scopes.first()
+            && self.correlated != Correlated::Never
+            && self.below(4) > 0
+        {
+            let key = |of: &[Named], random: &mut Random| of.iter().filter(|(_, kind)| *kind == Kind::Number).map(|(name, _)| name.clone()).take(1 + random.below(2)).last();
+            if let (Some(own), Some(outer)) = (key(&from.names, self.random), key(outer, self.random)) {
+                conditions.push(format!("{own} = {outer}"));
+            }
         }
+        if self.below(3) > 0 {
+            conditions.push(self.condition(&inner, depth));
+        }
+        if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) }
     }
 
     /// A query with any number of rows, and the kinds of its columns. The first one is always a number.
     fn rows(&mut self, scopes: Scopes, depth: usize) -> (String, Vec<Kind>) {
-        let from = self.from(depth);
+        let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
         let inner = [&[from.names.clone()], scopes].concat();
         let mut kinds = vec![Kind::Number];
@@ -241,17 +283,24 @@ impl Generator<'_> {
         (format!("SELECT {distinct}{} FROM {}{filter}{rest}{end}", list.join(", "), from.sql), kinds)
     }
 
+    /// What subqueries can use of groups: keys that are columns.
+    fn names_of_groups(groups: Scopes) -> Vec<Vec<Named>> {
+        let is_name = |name: &str| name.chars().all(|char| char.is_ascii_alphanumeric() || char == '.');
+        let keys = groups[0].iter().filter(|(name, _)| is_name(name)).cloned().collect();
+        [&[keys], &groups[1..]].concat()
+    }
+
     /// Something about groups: only their keys and aggregates, and never a part of one.
     fn of_groups(&mut self, kind: Kind, groups: Scopes, depth: usize) -> String {
         if depth > 0 && self.below(4) == 0 {
-            return self.scalar(kind, &groups[1..], depth - 1);
+            return self.scalar(kind, &Self::names_of_groups(groups), depth - 1);
         }
         self.column(kind, groups).unwrap_or_else(|| self.constant(kind))
     }
 
     fn condition_of_groups(&mut self, groups: Scopes, depth: usize) -> String {
         if depth > 0 && self.below(4) == 0 {
-            return self.subquery_condition(&groups[1..], depth - 1);
+            return self.subquery_condition(&Self::names_of_groups(groups), depth - 1);
         }
         format!("{} {} {}", self.of_groups(Kind::Number, groups, depth), self.pick(&["<", ">=", "<>"]), self.of_groups(Kind::Number, groups, depth))
     }
@@ -368,6 +417,11 @@ fn random_subqueries_on_their_own() {
     random_subqueries(Correlated::Never);
 }
 
+#[test]
+fn random_subqueries_that_depend_on_others() {
+    random_subqueries(Correlated::Always);
+}
+
 // ---- Fixed queries ----
 
 /// Compares each of these with DuckDB, on several sets of random tables. All of them have to be supported.
@@ -475,6 +529,17 @@ fn connected_in_any_way() {
         "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k AND EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.k = a.k))",
         "SELECT id FROM a WHERE m IN (SELECT count(*) FROM b WHERE b.k = a.k GROUP BY b.m, a.m)",
         "SELECT k, (SELECT max(b.x) FROM b WHERE b.k = a.k AND b.m < a.k) FROM a GROUP BY k",
+        // Subqueries in `FROM` that depend on the outermost query.
+        "SELECT id, (SELECT max(n) + 1 FROM (SELECT count(*) AS n FROM b WHERE b.k = a.k)) FROM a",
+        "SELECT id, (SELECT max(n) FROM (SELECT count(*) AS n, sum(x) AS x FROM b WHERE b.k = a.k HAVING count(*) > 1) WHERE x > 3) FROM a",
+        "SELECT id, (SELECT count(*) FROM (SELECT * FROM b WHERE b.k = a.k) q JOIN (SELECT k, m, count(*) AS n FROM c WHERE c.x > a.x GROUP BY k, m) r ON q.m = r.m) FROM a",
+        "SELECT id, (SELECT count(r.n) + count(*) FROM b LEFT JOIN (SELECT m, count(*) AS n FROM c WHERE c.k = a.k GROUP BY m) r ON b.m = r.m) FROM a",
+        "SELECT id, (SELECT count(r.x) + count(*) FROM b LEFT JOIN (SELECT m, x FROM c WHERE c.k = a.k) r ON b.m = r.m) FROM a",
+        "SELECT id, (SELECT count(c.x) + count(*) FROM b LEFT JOIN c ON b.m = c.m AND c.k = a.k WHERE b.k = a.k) FROM a",
+        "SELECT id, (SELECT count(b.x) + count(*) FROM b RIGHT JOIN c ON b.m = c.m AND c.k = a.k) FROM a",
+        "SELECT id, (SELECT count(b.x) + count(*) FROM b RIGHT JOIN (SELECT m, count(*) AS n FROM c WHERE c.k = a.k GROUP BY m) c ON b.m = c.m) FROM a",
+        "SELECT id, (WITH q AS (SELECT * FROM b WHERE b.k = a.k), r AS (SELECT m, count(*) AS n FROM q GROUP BY m) SELECT max(r.n) FROM r JOIN q ON r.m = q.m) FROM a",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM (SELECT m, max(x) AS x FROM b WHERE b.k = a.k GROUP BY m) WHERE x > a.x)",
     ]);
 }
 
@@ -610,4 +675,12 @@ fn stored_results_need_memory() {
     };
     assert_eq!(run(200).unwrap(), [[Some(899_999)]]);
     assert_eq!(run(4).unwrap_err(), "the query needs more than the limit of 4 MB of memory");
+}
+
+// ---- Real data ----
+
+/// The ones that need them. All others are among the tests for joins and expressions.
+#[test]
+fn tpch_subqueries() {
+    compare_real(&[2, 4, 11, 13, 15, 16, 17, 18, 20, 21, 22].map(tpch_query), true);
 }

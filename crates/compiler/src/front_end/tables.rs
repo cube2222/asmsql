@@ -67,14 +67,19 @@ impl<'a> FromClause<'a> {
         Ok(FromClause { parts: from.iter().map(|part| Joined::new(part, named)).collect::<Result<_>>()? })
     }
 
-    /// Adds the tables to the inputs.
-    pub fn resolve(&self, inputs: &mut Inputs, around: Around) -> Result<Tables> {
-        let mut all: Option<Tables> = None;
+    /// Adds the tables to the inputs. `before` are others that these are combined with.
+    pub fn resolve(&self, before: Option<Tables>, inputs: &mut Inputs, around: Around) -> Result<Tables> {
+        let mut all = before;
+        let is_inner = self.parts.iter().all(|part| part.is_inner());
         for part in &self.parts {
-            all = Some(part.resolve(all, inputs, around)?);
+            all = Some(part.resolve(all, inputs, around, is_inner)?);
         }
         // Without any, there's a single row without columns.
-        Ok(all.unwrap_or(Tables { tables: vec![], tree: inner([], None) }))
+        Ok(all.unwrap_or(Tables::unnamed(inner([], None))))
+    }
+
+    fn is_inner(&self) -> bool {
+        self.parts.iter().all(|part| part.is_inner())
     }
 }
 
@@ -84,11 +89,21 @@ impl<'a> Joined<'a> {
         Ok(Joined { first: Source::new(relation, named)?, joins })
     }
 
-    /// `before` are those before it in `FROM`, which are combined with these.
-    fn resolve(&self, mut before: Option<Tables>, inputs: &mut Inputs, around: Around) -> Result<Tables> {
-        let mut all = self.first.resolve(inputs, around)?;
+    fn is_inner(&self) -> bool {
+        let of = |source: &Source| if let SourceKind::Joined(joined) = &source.of { joined.is_inner() } else { true };
+        of(&self.first) && self.joins.iter().all(|join| join.kind.is_none() && of(&join.table))
+    }
+
+    /// `before` are those before it in `FROM`, which are combined with these. `is_inner` says whether all joins in `FROM` are.
+    fn resolve(&self, mut before: Option<Tables>, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        let mut all = self.first.resolve(inputs, around, is_inner)?;
+        if let (Some(outer), Some(_)) = (around.outer, &before)
+            && let Some(links) = outer.links()
+        {
+            all = before.take().expect("it was there just now").with(all).filtered(Some(links));
+        }
         for join in &self.joins {
-            let right = join.table.resolve(inputs, around)?;
+            let right = join.table.resolve(inputs, around, is_inner)?;
             all = join.resolve(&mut before, all, right, inputs, around)?;
         }
         Ok(match before {
@@ -172,6 +187,7 @@ impl<'a> Join<'a> {
             let equality = types::compare(Comparison::Eq, left.shown(*of_left), right.shown(*of_right))?;
             on = Some(on.map_or(equality.clone(), |on| types::and(on, equality)));
         }
+        on = self.with_values(before, [&mut left, &mut right], on, inputs, around)?;
         let is_full = self.kind == Some(JoinKind::Full);
         let has_both = !matches!(self.kind, Some(JoinKind::Semi | JoinKind::Anti));
         if is_full || self.kind == Some(JoinKind::Left) {
@@ -199,6 +215,52 @@ impl<'a> Join<'a> {
             (false, true) => Tables { tree, ..right },
         })
     }
+}
+
+impl Join<'_> {
+    /// If this is in a subquery that uses values of the outer rows, these are a table before all others. The condition of a join may
+    /// need them, and so do subqueries on its right side that use them as well. Then they have to be on the side whose rows all stay.
+    fn with_values(&self, before: &mut Option<Tables>, [left, right]: [&mut Tables; 2], on: Option<Expr>, inputs: &Inputs, around: Around) -> Result<Option<Expr>> {
+        let Some((outer, table)) = around.outer.and_then(|outer| Some((outer, outer.table()?))) else { return Ok(on) };
+        let columns = inputs.columns_of(&[table]);
+        let (needs_values, others): (Vec<Expr>, Vec<Expr>) = conjuncts(&on).into_iter().partition(|on| !on.column_numbers().is_disjoint(&columns));
+        let links = outer.links();
+        if links.is_none() && needs_values.is_empty() {
+            return Ok(on);
+        }
+        let has_values = |side: &Tables| side.tree.tables().contains(&table);
+        let side = if self.is_swapped { right } else { left };
+        if !has_values(side)
+            && let Some(first) = before.take_if(|before| has_values(before))
+        {
+            *side = first.with(side.clone());
+        }
+        let all = |conditions: Vec<Expr>| conditions.into_iter().reduce(types::and);
+        match (has_values(side), &self.kind) {
+            (_, Some(JoinKind::Full)) | (false, Some(_)) => unsupported(format!("`{}` in a subquery, together with names of the query around it", self.condition_text())),
+            // They are joined later.
+            (false, None) => {
+                outer.link(needs_values.into_iter().chain(links).reduce(types::and).expect("there are some"));
+                Ok(all(others))
+            }
+            (true, _) if self.is_swapped => {
+                *side = side.clone().filtered(links);
+                Ok(on)
+            }
+            (true, _) => Ok(all(on.into_iter().chain(links).collect())),
+        }
+    }
+
+    fn condition_text(&self) -> String {
+        match self.condition {
+            JoinConstraint::On(on) => format!("ON {on}"),
+            _ => "USING".into(),
+        }
+    }
+}
+
+fn conjuncts(on: &Option<Expr>) -> Vec<Expr> {
+    on.iter().flat_map(|on| on.conjuncts()).cloned().collect()
 }
 
 impl<'a> Source<'a> {
@@ -242,7 +304,7 @@ impl<'a> Source<'a> {
         Ok(Source { of, name, columns })
     }
 
-    fn resolve(&self, inputs: &mut Inputs, around: Around) -> Result<Tables> {
+    fn resolve(&self, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
         let Around { context, outer, .. } = around;
         // What a subquery uses isn't used by the query that it's in.
         let nested = |resolve: &mut dyn FnMut() -> Result<(Columns, JoinTree)>| {
@@ -256,6 +318,10 @@ impl<'a> Source<'a> {
                 let (origin, schema) = context.table(name);
                 inputs.add_table(origin, schema.clone())
             }
+            // One that depends on the query around it can only be merged if nothing keeps rows without a match.
+            SourceKind::Subquery { query, clauses, .. } if !(is_inner && clauses.is_only_about_rows()? && clauses.from.is_inner()) && context.depends(query, clauses, around)? => {
+                context.dependent_table(query, clauses, inputs, around)?
+            }
             SourceKind::Subquery { clauses, .. } if clauses.is_only_about_rows()? => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
             SourceKind::Subquery { query, clauses, is_named } => nested(&mut || {
                 let (origin, schema) = context.table_of(query, clauses, *is_named, outer)?;
@@ -263,7 +329,7 @@ impl<'a> Source<'a> {
             })?,
             SourceKind::Rows(rows) => rows.resolve(inputs, around)?,
             SourceKind::Joined(joined) => {
-                let tables = joined.resolve(None, inputs, around)?;
+                let tables = joined.resolve(None, inputs, around, is_inner)?;
                 if let TableName::None = self.name {
                     return Ok(tables);
                 }
@@ -346,6 +412,11 @@ impl Inputs {
     pub fn types(&self) -> Vec<Type> {
         let of = |input: &JoinInput| if let JoinInput::Table { schema, .. } = input { schema.columns.iter().map(|column| column.ty).collect() } else { vec![Type::Boolean] };
         self.inputs.iter().flat_map(of).collect()
+    }
+
+    /// The query whose result this is, if there's nothing else.
+    pub fn only_query(&self) -> Option<usize> {
+        if let [JoinInput::Table { origin: Origin::Query(query), .. }] = self.inputs[..] { Some(query) } else { None }
     }
 
     /// Of the first table, where its rows come from. Returns the types of its columns.
@@ -478,6 +549,11 @@ impl Table {
 }
 
 impl Tables {
+    /// Without anything that has a name.
+    pub fn unnamed(tree: JoinTree) -> Self {
+        Tables { tables: vec![], tree }
+    }
+
     pub fn scope<'a>(&'a self, around: Around<'a>) -> TableScope<'a> {
         TableScope { tables: &self.tables, around }
     }
@@ -574,6 +650,19 @@ impl<'a> Scope<'a> for TableScope<'a> {
 }
 
 impl<'a> TableScope<'a> {
+    /// Whether a name isn't one of these tables' columns, but could be one of the query around this one.
+    pub fn is_outer(&self, name: &ast::Expr) -> bool {
+        let own = match name {
+            ast::Expr::Identifier(name) => self.named(name).map(|_| ()),
+            ast::Expr::CompoundIdentifier(names) => match self.table(&names[0]) {
+                Ok(None) => Err(Error::UnknownColumn(name.to_string())),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        };
+        self.around.outer.is_some() && matches!(own, Err(Error::UnknownColumn(_)))
+    }
+
     pub fn named(&self, name: &Ident) -> Result<Expr> {
         let is_merged = |table: &Table| table.column(name).is_some_and(|column| table.merged.contains(&column));
         let shown = |table: &Table| Some(table.named(name)?.map(|expr| table.column(name).map_or(expr, |column| table.shown(column).clone())));

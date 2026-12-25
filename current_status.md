@@ -35,6 +35,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first. (Kuba)
 - **Where a choice is open,** check PostgreSQL first, which is the [gold standard](clarifications.md#benchmarks-and-correctness), and DuckDB and DataFusion. `scripts/semantics/compare.py` does that. Then pick what's reasonable, and add it to the list below.
 - **Every build and larger test goes through `local/heavy.sh`,** with its full path. Three of them run at the same time, plus one of the main session with `MAIN=1`. Without that, the machine ran out of memory in the morning. At most four agents at a time.
+- **Never start two cargo commands in the same folder.** The second one waits for the first one, and keeps its place in the queue all that time.
 - **The disk fills up quickly.** Look at `df -h` before a full run, and clean the own `target/debug` if there's less than about 15 GB.
 - **If an agent goes quiet** for more than an hour, ask it how it's going.
 - **What needs Kuba:** deleting workspace folders, anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.

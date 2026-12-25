@@ -252,10 +252,10 @@ mod tests {
         for width in [1, 2] {
             for (spread, tables) in [(1, Tables::Adaptive), (3, Tables::Adaptive), (1 << 40, Tables::Adaptive), (3, Tables::Hashes)] {
                 let key = |i: i64| if width == 1 { vec![i * spread] } else { vec![i % 10, i * spread] };
-                // Two rows for each of 10,000 keys.
-                let chunks = [0..4000, 0..10_000, 4000..10_000].map(|rows| Chunk::with_keys(rows.flat_map(key).collect(), width, &memory));
-                let rows = vec![Rows { chunks: chunks.into(), texts: Texts::new(&memory) }];
-                let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, ..Default::default() };
+                // Two rows for each of 10,000 keys, and each chunk has some of the keys.
+                let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory);
+                let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), texts: Texts::new(&memory) }];
+                let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
                 let shape = KeyRows { pipeline: Pipeline::default(), can_be_null: false, width, texts: vec![] };
                 let table = StoredTable::new(rows, &shape, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));

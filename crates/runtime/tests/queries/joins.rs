@@ -544,7 +544,7 @@ fn large_tables() {
         // Then the different keys move to a smaller table.
         ("many rows each, far apart", (0..ROWS).map(|_| far(random.below(ROWS / 30) as i64)).collect()),
         ("one with many rows", (0..ROWS).map(|i| far(if i % 3 == 0 { 0 } else { i as i64 })).collect()),
-        ("extremes", (0..ROWS as i64).map(|i| if i % 2 == 0 { i64::MIN + i } else { i64::MAX - i }).collect()),
+        ("extremes", (0..ROWS as i64 / 3).flat_map(|i| [i64::MIN + i, i64::MAX - i, i]).collect()),
     ];
     let default = JoinOptions::default();
     let mut engines = vec![("default", default.clone())];

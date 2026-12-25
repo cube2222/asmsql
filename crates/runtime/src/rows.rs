@@ -11,8 +11,10 @@
 use crate::{
     Error, Options, Result,
     batch::{Batch, Columns, OfTable, TableKernel},
+    best::Best,
     bound::{Bound, TextBound},
     first::FirstRows,
+    kernels::compile,
     limit::{QueryMemory, Reservation},
     result::{Piece, Rows},
     schedule::{Cancel, Stop},
@@ -20,9 +22,10 @@ use crate::{
     sort,
     text::Texts,
 };
+use backend::Kernel;
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Text};
+use compiler::{FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Text, Windows};
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
@@ -51,6 +54,8 @@ pub struct Results<'a> {
     strings_stay: bool,
     /// How many numbers all writers have together, if they leave out rows.
     collected: AtomicUsize,
+    /// If only the best rows of each partition are needed.
+    best_of_each: Option<Kernel>,
 }
 
 impl<'a> Results<'a> {
@@ -80,12 +85,19 @@ impl<'a> Results<'a> {
             failed: Mutex::new(None),
             strings_stay,
             collected: AtomicUsize::new(0),
+            best_of_each: query.order.as_ref().and_then(|order| order.best_of_each.as_ref()).map(|best| compile(|| best.generate())),
         }
     }
 
     /// The order, if only the best rows are needed.
     fn best(&self) -> Option<&'a Order> {
         self.query.order.as_ref().filter(|order| order.keeps_best)
+    }
+
+    /// If the result has window functions.
+    fn windows(&self) -> Option<(&'a Order, &'a Windows)> {
+        let order = self.query.order.as_ref()?;
+        Some((order, order.windows.as_ref()?))
     }
 
     /// Once all threads together have enough rows, others can only be better than the worst of these. That's known
@@ -142,7 +154,7 @@ impl<'a> Chunk<'a> {
     }
 
     /// How many numbers there's room for.
-    fn room(&self) -> usize {
+    pub fn room(&self) -> usize {
         self.numbers.capacity() - self.numbers.len() - CHUNK_SLACK
     }
 
@@ -179,6 +191,11 @@ pub struct Writer<'a> {
     /// If only the first rows of each group are needed: with how many numbers it's worth it to look for others.
     leave_out_at: usize,
     was_worth_it: bool,
+    /// The same for the best rows of each partition, how many rows of the current morsel came so far, and how many were replaced since all strings
+    /// were copied.
+    best: Option<Best<'a>>,
+    in_morsel: u64,
+    replaced: usize,
     /// How many numbers were added since the last piece started.
     in_piece: usize,
     /// The number of the current morsel and, if rows aren't sorted, where those of each morsel are.
@@ -203,6 +220,9 @@ impl<'a> Writer<'a> {
             chunks: vec![],
             leave_out_at: if order.is_some_and(|order| order.first_of_each.is_some()) { LARGEST_CHUNK } else { usize::MAX },
             was_worth_it: true,
+            best: order.and_then(|order| order.best_of_each.as_ref()).zip(shared.best_of_each.as_ref()).map(|(of, kernel)| Best::new(of, unsafe { kernel.function() }, shared.memory)),
+            in_morsel: 0,
+            replaced: 0,
             in_piece: 0,
             morsel: 0,
             pieces: vec![],
@@ -251,6 +271,12 @@ impl<'a> Writer<'a> {
             } else if before + new >= *needed {
                 self.enough();
             }
+        } else if self.best.is_some() {
+            self.keep_best(start)?;
+        } else if self.shared.windows().is_some() {
+            // The order of the table decides about rows with the same place.
+            self.add_piece(start);
+            self.keep_texts(new)?;
         } else if let Some(order) = self.shared.best() {
             if self.shared.stop.bound() == u64::MAX {
                 self.shared.first_bound(order, &numbers[numbers.len() - new..]);
@@ -268,6 +294,33 @@ impl<'a> Writer<'a> {
             self.leave_out_others(order, of)?;
         } else {
             self.keep_texts(new)?;
+        }
+        Ok(())
+    }
+
+    /// Only keeps those of the last rows that can be among the best ones of their partition.
+    fn keep_best(&mut self, start: usize) -> Result<()> {
+        let (numbers, width) = (&mut self.chunks.last_mut().unwrap().numbers, self.width);
+        let best = self.best.as_mut().expect("this is only for these");
+        let position = (self.morsel as u64) << 32 | self.in_morsel;
+        self.in_morsel += ((numbers.len() - start) / width) as u64;
+        let kept = best.add(&mut numbers[start..], position)?;
+        numbers.truncate(start + kept);
+        if !self.shared.strings_stay && !(self.texts_at.is_empty() && self.errors_at.is_empty()) {
+            for row in best.replaced() {
+                let row = unsafe { std::slice::from_raw_parts_mut(*row, width) };
+                keep_texts(&mut self.texts, row, width, &self.texts_at, &self.errors_at)?;
+                self.replaced += 1;
+            }
+        }
+        self.add_piece(start);
+        self.keep_texts(kept)?;
+        // The strings of rows that were replaced are still there. Copying all others takes about as long as copying these did.
+        if self.replaced >= LARGEST_CHUNK.max(self.count_numbers() / width) {
+            let earlier = std::mem::replace(&mut self.texts, Texts::new(self.shared.memory));
+            self.chunks.iter_mut().try_for_each(|chunk| keep_texts(&mut self.texts, &mut chunk.numbers, width, &self.texts_at, &self.errors_at))?;
+            drop(earlier);
+            self.replaced = 0;
         }
         Ok(())
     }
@@ -327,8 +380,7 @@ impl<'a> Writer<'a> {
         }
         let all = &mut self.chunks.last_mut().unwrap().numbers;
         let start = all.len() - numbers;
-        self.texts_at.iter().try_for_each(|at| unsafe { self.texts.keep_all(&mut all[start..], self.width, *at) })?;
-        self.errors_at.iter().try_for_each(|at| unsafe { self.texts.keep_errors(&mut all[start..], self.width, *at) })
+        keep_texts(&mut self.texts, &mut all[start..], self.width, &self.texts_at, &self.errors_at)
     }
 
     /// All rows, and the strings that they have the addresses of.
@@ -418,6 +470,12 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Replaces the strings of some rows by copies that stay.
+fn keep_texts(texts: &mut Texts, rows: &mut [i64], width: usize, texts_at: &[usize], errors_at: &[usize]) -> Result<()> {
+    texts_at.iter().try_for_each(|at| unsafe { texts.keep_all(rows, width, *at) })?;
+    errors_at.iter().try_for_each(|at| unsafe { texts.keep_errors(rows, width, *at) })
+}
+
 /// The string that starts at a word of a row.
 fn string(row: &[i64], at: usize) -> Text {
     Text { first: row[at] as u64, rest: row[at + 1] as u64 }
@@ -474,6 +532,7 @@ impl Sink for Worker<'_> {
 
     fn start_morsel(&mut self, number: usize) {
         self.writer.morsel = self.writer.shared.stop.start_morsel(number);
+        self.writer.in_morsel = 0;
     }
 
     fn ends_at_errors(&self) -> bool {
@@ -514,6 +573,14 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
         texts.push(writer.texts);
     }
     let Output { order, columns, width, offset, .. } = shared.query;
+    // All rows of a morsel are from the same thread, which has them in order.
+    pieces.sort_by_key(|(morsel, _)| *morsel);
+    let pieces = pieces.into_iter().map(|(_, piece)| piece).collect();
+    if let Some((order, windows)) = shared.windows() {
+        let (parts, pieces) = sort::windows(shared, order, windows, &options.sort, chunks, pieces, options.threads, cancel)?;
+        let rows = Rows::new(columns.clone(), *width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect());
+        return Ok(rows.in_order(pieces).slice(*offset..shared.needed));
+    }
     let parts = match order {
         Some(order) => sort::sort(shared, order, &options.sort, chunks, options.threads, cancel)?,
         None => chunks.into_iter().map(|chunk| chunk.numbers).collect(),
@@ -523,9 +590,7 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
     if order.is_some() {
         return Ok(rows);
     }
-    // All rows of a morsel are from the same thread, which has them in order.
-    pieces.sort_by_key(|(morsel, _)| *morsel);
-    Ok(rows.in_order(pieces.into_iter().map(|(_, piece)| piece).collect()).slice(*offset..shared.needed))
+    Ok(rows.in_order(pieces).slice(*offset..shared.needed))
 }
 
 #[cfg(test)]

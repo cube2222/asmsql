@@ -35,7 +35,7 @@ pub struct Groups<'a> {
 }
 
 impl Groups<'_> {
-    fn same(&self, a: &[i64], b: &[i64]) -> bool {
+    pub fn same(&self, a: &[i64], b: &[i64]) -> bool {
         let (whole, rest) = (self.bits / 64, self.bits % 64);
         let same_rest = || rest == 0 || (a[whole] ^ b[whole]) as u64 >> (64 - rest) == 0;
         a[..whole] == b[..whole] && same_rest() && self.order.texts[..self.texts].iter().all(|text| same_text(a, b, text.at))

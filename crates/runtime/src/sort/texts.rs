@@ -112,9 +112,8 @@ impl Sorting<'_> {
     }
 }
 
-/// If all keys of a piece come before those of the next one, so that they can be sorted on their own, this is what's known
-/// about each of them.
-pub fn if_apart(pieces: &[&mut [i64]], order: &Order, threads: usize, cancel: &Cancel) -> Result<Option<Vec<Known>>> {
+/// See [`if_apart`](super::if_apart).
+pub fn if_apart(pieces: &[&[i64]], order: &Order, threads: usize, cancel: &Cancel) -> Result<Option<Vec<Known>>> {
     let compare = |a: &[i64], b: &[i64]| unsafe { order.compare(Place::START, a, b) };
     let are_apart = |ranges: &[(&[i64], &[i64])]| ranges.windows(2).all(|pair| compare(pair[0].1, pair[1].0).is_le());
     // For most tables, some of the rows are enough to see that they overlap.

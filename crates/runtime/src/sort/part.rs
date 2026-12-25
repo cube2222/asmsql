@@ -1,9 +1,9 @@
-//! Sorts the rows of a part, which fit in the cache, by the first digits of their keys that differ.
+//! Sorts the rows of a part, which fit in the cache, by the first digits of their keys that differ. Rows with the same key stay in their order.
 
 use super::{Known, NO_SORT_STATE, SortOptions, Task, texts::TextKernels, overlap, parts::split, run, tasks};
 use crate::{Result, kernels::sorter, limit::QueryMemory, rows::Chunk, schedule::Cancel};
-use compiler::{MOST_WORDS_TO_MOVE, Order, SortFn, SortState, Sorter};
-use std::{ops::Range, ptr::null_mut};
+use compiler::{MOST_WORDS_TO_MOVE, Order, Place, SortFn, SortState, Sorter};
+use std::{ops::Range, ptr::null_mut, slice::from_raw_parts};
 
 /// What a thread needs for sorting parts.
 pub struct Sorting<'a> {
@@ -62,7 +62,7 @@ impl<'a> Sorting<'a> {
     pub fn new(order: &'a Order, options: &'a SortOptions, memory: &'a QueryMemory) -> Self {
         let pairs = order.words > MOST_WORDS_TO_MOVE;
         let words = order.words.min(2);
-        let compared = if pairs { 1 } else { order.key_bits.div_ceil(64) };
+        let compared = if pairs { 1 } else { order.key_bits.div_ceil(64).max(1) };
         let kernels = Kernels {
             inspect: sorter(Sorter::Inspect { words }),
             count: sorter(Sorter::Count { words }),
@@ -110,6 +110,10 @@ impl<'a> Sorting<'a> {
                 Known::Constant | Known::Sorted => pairs,
                 Known::Reversed => {
                     pairs.as_chunks_mut::<2>().0.reverse();
+                    let row = |pair: &[i64; 2]| unsafe { from_raw_parts(pair[1] as *const i64, words) };
+                    let is_same = |a: &[i64; 2], b: &[i64; 2]| unsafe { self.order.compare(Place::START, row(a), row(b)) }.is_eq();
+                    // Rows with the same key stay in their order.
+                    pairs.as_chunks_mut::<2>().0.chunk_by_mut(is_same).for_each(|same| same.reverse());
                     pairs
                 }
                 Known::Nothing if self.order.texts.is_empty() => self.sort(pairs, other, 0),
@@ -162,6 +166,9 @@ impl<'a> Sorting<'a> {
             }
             if found.larger == 0 {
                 rows.chunks_exact(self.words).zip(other.rchunks_exact_mut(self.words)).for_each(|(row, to)| to.copy_from_slice(row));
+                if found.smaller + 1 < count as u64 {
+                    self.reverse_same(other, at, lowest);
+                }
                 return other;
             }
         }
@@ -186,6 +193,15 @@ impl<'a> Sorting<'a> {
         let same = Same { word, base, from: if few_moves { lowest } else { start }, ignored };
         self.sort_same(rows, other, same);
         rows
+    }
+
+    /// Rows with the same key stay in their order. So if the order of all rows was reversed, these have to be reversed again.
+    fn reverse_same(&self, rows: &mut [i64], word: usize, ignored: usize) {
+        for same in rows.chunks_exact_mut(self.words).collect::<Vec<_>>().chunk_by_mut(|a, b| (a[word] ^ b[word]) as u64 >> ignored == 0) {
+            let count = same.len();
+            let (first, last) = same.split_at_mut(count / 2);
+            first.iter_mut().zip(last.iter_mut().rev()).for_each(|(a, b)| a.swap_with_slice(b));
+        }
     }
 
     /// Sorts those rows where the bits so far are the same by the ones after them, which can be in the next word.

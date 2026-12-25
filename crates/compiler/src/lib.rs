@@ -4,12 +4,14 @@
 //! SQL → front end → Plan → pipeline builder → Pipelines (loops, as plain data) → code generator → Function
 //! ```
 
+mod best;
 mod build;
 mod calendar;
 mod decode;
 mod decode_text;
 mod finder;
 mod floats;
+mod frames;
 mod front_end;
 mod generate;
 mod hash;
@@ -25,6 +27,7 @@ mod program;
 mod snappy;
 mod sort;
 mod text;
+mod windows;
 pub mod zstd;
 
 pub use build::{CopiedLink, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Side, SideColumn, SideScan, StoredOrder, StoredStage};
@@ -37,16 +40,16 @@ pub use front_end::{Statement, parse};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
-pub use interpret::{Results, Rows};
+pub use interpret::{NumberedRows, Results, Rows};
 pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished, independent};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Concat, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Middle, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeEnd, RangeFilter, RowFilter, RunningGroups, Scan, Select, Step, TextPart, Totals, Value, Ways, merged_spread,
+    Pipelines, RangeEnd, RangeFilter, RowFilter, RunningGroups, Scan, Select, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, FirstOfKeys, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use narrow::Narrowing;
@@ -58,6 +61,9 @@ pub use text::json as json_values;
 pub use text::{
     Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
 };
+pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};
+pub use best::{BestFn, BestOfGroups, BestState, Ties};
+pub use windows::{AddedUp, KeyEnd, MOST_LEVELS, WindowFn, WindowKernel, WindowState, add_records, group_size};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

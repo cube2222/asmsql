@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. This finds out which of them can do
 //! without storing their result, and which columns nobody needs.
 
-use crate::{Expr, ExprKind, JoinInput, KeySet, Plan, Schema, SortKey, Type, plan::columns_of_keys};
+use crate::{Expr, ExprKind, JoinInput, KeySet, Plan, Schema, Type, WindowFunction, plan::columns_of_keys};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -266,7 +266,7 @@ impl Plan {
     fn into_input(self) -> Plan {
         match self {
             Plan::Scan { .. } | Plan::Join { .. } => unreachable!("nothing is below a table"),
-            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => *input,
+            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => *input,
         }
     }
 
@@ -283,7 +283,7 @@ impl Plan {
     /// The same query, but instead of reading the result of another one, both of them together. `None` if that has to be stored in
     /// between.
     ///
-    /// A plan has the form `[Filter] [Aggregate [Filter]]... [Sort] [Limit] Project` over its tables, and so does the result.
+    /// A plan has the form `[Filter] [Aggregate [Filter]]... [Window [Filter] | Sort] [Limit] Project` over its tables, and so does the result.
     fn over(&self, inner: &Plan) -> Option<Plan> {
         let Plan::Project { input, columns } = inner else { unreachable!("the front end picks columns at the end") };
         let of_inner = |expr: &Expr| expr.with_columns(&|number| columns[number].clone());
@@ -303,6 +303,9 @@ impl Plan {
             let is_kept = above.iter().all(|operator| only_picks(operator) || matches!(operator, Plan::Filter { .. }));
             sort = (is_kept || limit.is_some()).then(|| keys.clone());
             below = below.into_input();
+        }
+        if operators(&below).iter().any(|operator| matches!(operator, Plan::Window { .. })) {
+            return if limit.is_none() { below.window_with(&above, columns) } else { None };
         }
         // Medians have to read a table.
         let has_median = |operator: &&Plan| matches!(operator, Plan::Aggregate { aggregates, .. } if aggregates.iter().any(|aggregate| aggregate.middle_value().is_some()));
@@ -329,9 +332,55 @@ impl Plan {
         let mut is_inner = true;
         for operator in above {
             plan = if is_inner { operator.again(plan, &of_inner) } else { operator.again(plan, &Expr::clone) };
-            is_inner &= !matches!(operator, Plan::Aggregate { .. } | Plan::Project { .. });
+            is_inner &= !operator.has_own_columns();
         }
         Some(plan)
+    }
+
+    /// Window functions, which may have a filter, together with what comes after them. `columns` are the ones of the query that they are in.
+    fn window_with(self, above: &[&Plan], columns: &[Expr]) -> Option<Plan> {
+        let of_window = |expr: &Expr| expr.with_columns(&|number| columns[number].clone());
+        let (plan, above) = match above {
+            [Plan::Filter { predicate, .. }, above @ ..] => (self.with_condition(of_window(predicate)), above),
+            above => (self, above),
+        };
+        let (limit, outputs) = match above {
+            [Plan::Project { columns, .. }] => (None, columns),
+            [limit @ Plan::Limit { .. }, Plan::Project { columns, .. }] => (Some(limit), columns),
+            _ => return None,
+        };
+        let mut outputs: Vec<Expr> = outputs.iter().map(of_window).collect();
+        let (mut condition, window) = match plan {
+            Plan::Filter { input, predicate } => (Some(predicate), *input),
+            window => (None, window),
+        };
+        let Plan::Window { input, kept, keys, functions } = window else { unreachable!("it's a window, maybe with a filter") };
+        // Whatever isn't about the functions is calculated from their input, because some functions of text need batches of a table for that.
+        let mut others: Vec<Expr> = vec![];
+        for expr in outputs.iter().chain(&condition) {
+            for part in expr.find(|part| part.column_numbers().iter().all(|number| *number < kept.len())) {
+                if !part.columns().is_empty() && !others.contains(part) {
+                    others.push(part.clone());
+                }
+            }
+        }
+        let separate = |expr: &Expr| expr.replaced(&|part| match others.iter().position(|other| other == part) {
+            Some(number) => Some(Expr::column(number, part.ty)),
+            None => if let ExprKind::Column(number) = part.kind { Some(Expr::column(others.len() + number - kept.len(), part.ty)) } else { None },
+        });
+        for expr in outputs.iter_mut().chain(&mut condition) {
+            *expr = separate(expr);
+            if expr.needs_table() {
+                return None;
+            }
+        }
+        let kept = others.iter().map(|expr| expr.with_columns(&|number| kept[number].clone())).collect();
+        let window = Plan::Window { input, kept, keys, functions }.filtered(condition);
+        let input = match limit {
+            Some(limit) => limit.again(window, &Expr::clone),
+            None => window,
+        };
+        Some(Plan::Project { input: Box::new(input), columns: outputs })
     }
 
     /// The same operator over another input, and with other expressions.
@@ -344,10 +393,11 @@ impl Plan {
             Plan::Aggregate { keys, sets, aggregates, .. } => {
                 Plan::Aggregate { input, keys: all(keys), sets: sets.clone(), aggregates: aggregates.iter().map(|aggregate| aggregate.map(change)).collect() }
             }
-            Plan::Sort { keys, first_of_each, .. } => {
-                let keys = keys.iter().map(|key| SortKey { expr: change(&key.expr), ..key.clone() }).collect();
-                Plan::Sort { input, keys, first_of_each: *first_of_each }
+            Plan::Window { kept, keys, functions, .. } => {
+                let functions = functions.iter().map(|function| function.map(change)).collect();
+                Plan::Window { input, kept: all(kept), keys: keys.iter().map(|key| key.map(change)).collect(), functions }
             }
+            Plan::Sort { keys, first_of_each, .. } => Plan::Sort { input, keys: keys.iter().map(|key| key.map(change)).collect(), first_of_each: *first_of_each },
             Plan::Limit { offset, rows, .. } => Plan::Limit { input, offset: *offset, rows: *rows },
             Plan::Project { columns, .. } => Plan::Project { input, columns: all(columns) },
         }
@@ -359,7 +409,7 @@ impl Plan {
         let (mut plan, mut is_about_table) = (self.source().clone(), true);
         for operator in operators(self) {
             plan = if is_about_table { operator.again(plan, &moved) } else { operator.again(plan, &Expr::clone) };
-            is_about_table &= !matches!(operator, Plan::Aggregate { .. });
+            is_about_table &= !operator.has_own_columns();
         }
         plan
     }
@@ -374,7 +424,7 @@ impl Plan {
                 let condition = condition.with_columns(&|number| columns[number].clone());
                 Plan::Project { input: Box::new(input.with_condition(condition)), columns }
             }
-            Plan::Filter { input, predicate } if matches!(*input, Plan::Aggregate { .. }) => input.with_condition(predicate.and(condition)),
+            Plan::Filter { input, predicate } if input.has_own_columns() => input.with_condition(predicate.and(condition)),
             Plan::Filter { input, predicate } => input.filtered(Some(predicate.and(condition))),
             Plan::Aggregate { input, keys, sets, aggregates } => {
                 let sets = sets_that_pass(sets, keys.len(), &condition);
@@ -390,8 +440,29 @@ impl Plan {
                 };
                 Plan::Aggregate { input: Box::new(input), keys, sets, aggregates }.filtered(after)
             }
+            Plan::Window { .. } => {
+                // Whole partitions can go away before.
+                let (before, after): (Vec<Option<Expr>>, Vec<Expr>) = condition.conjuncts().into_iter().map(|part| (self.about_partitions(part).filter(|_| !part.is_fallible()), part.clone())).unzip();
+                let after = after.into_iter().zip(&before).filter(|(_, before)| before.is_none()).map(|(part, _)| part).reduce(Expr::and);
+                let Plan::Window { input, kept, keys, functions } = self else { unreachable!("it's a window") };
+                let input = match before.into_iter().flatten().reduce(Expr::and) {
+                    Some(before) => Box::new(input.with_condition(before)),
+                    None => input,
+                };
+                Plan::Window { input, kept, keys, functions }.filtered(after)
+            }
             Plan::Scan { .. } | Plan::Join { .. } => self.filtered(Some(condition)),
         }
+    }
+
+    /// An expression about the columns of window functions, in terms of their input. `None` unless it has the same value in all rows of each
+    /// partition.
+    pub(crate) fn about_partitions(&self, expr: &Expr) -> Option<Expr> {
+        let Plan::Window { kept, keys, functions, .. } = self else { unreachable!("it's a window") };
+        let partition = functions.iter().map(|function| function.partition).min().unwrap_or(0);
+        let partition: Vec<Expr> = keys[..partition].iter().map(|key| key.expr.clone()).collect();
+        let expr = expr.column_numbers().iter().all(|number| *number < kept.len()).then(|| expr.with_columns(&|number| kept[number].clone()))?;
+        (!expr.columns().is_empty() && expr.in_terms_of(&partition).is_some()).then_some(expr)
     }
 
     /// Removes the columns of the result that aren't among these, and all aggregates that aren't needed anymore. Returns which columns
@@ -447,6 +518,27 @@ impl Plan {
                 let number = move |before: usize| kept.binary_search(&before).expect("it's needed");
                 (Box::new(move |expr| expr.map_columns(&number)), needed)
             }
+            Plan::Window { input, kept, .. } if needed.range(kept.len()..).next().is_none() => {
+                // Without any function, nothing has to be sorted.
+                let (kept, input) = (kept.clone(), (**input).clone());
+                *self = input;
+                let (renumbered, needed) = self.keep_needed(needed.iter().flat_map(|number| kept[*number].column_numbers()).collect());
+                (Box::new(move |expr| renumbered(&expr.with_columns(&|number| kept[number].clone()))), needed)
+            }
+            Plan::Window { input, kept, keys, functions } => {
+                let count = kept.len();
+                let left: Vec<usize> = needed.into_iter().collect();
+                let (of_input, of_functions) = left.split_at(left.partition_point(|number| *number < count));
+                *kept = of_input.iter().map(|number| kept[*number].clone()).collect();
+                *functions = of_functions.iter().map(|number| functions[number - count].clone()).collect();
+                let exprs = kept.iter().chain(keys.iter().map(|key| &key.expr)).chain(functions.iter().flat_map(WindowFunction::exprs));
+                let (renumbered, needed) = input.keep_needed(exprs.flat_map(|expr| expr.column_numbers()).collect());
+                kept.iter_mut().for_each(|expr| *expr = renumbered(expr));
+                keys.iter_mut().for_each(|key| key.expr = renumbered(&key.expr));
+                functions.iter_mut().for_each(|function| *function = function.map(&*renumbered));
+                let number = move |before: usize| left.binary_search(&before).expect("it's needed");
+                (Box::new(move |expr| expr.map_columns(&number)), needed)
+            }
             Plan::Project { .. } => unreachable!("it's at the end"),
         }
     }
@@ -478,7 +570,7 @@ impl Plan {
 pub(crate) fn operators(plan: &Plan) -> Vec<&Plan> {
     let mut all = match plan {
         Plan::Scan { .. } | Plan::Join { .. } => return vec![],
-        Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => operators(input),
+        Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => operators(input),
     };
     all.push(plan);
     all

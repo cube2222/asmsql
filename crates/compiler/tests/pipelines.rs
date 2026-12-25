@@ -1,7 +1,7 @@
 //! Runs random pipelines in the slow interpreter for loops, in the one for instructions, which also
 //! checks all memory accesses, and as machine code.
 
-use backend::{Kernel, Pool};
+use backend::{Function, Kernel, Pool};
 use compiler::*;
 use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::null_mut, sync::LazyLock};
 
@@ -990,7 +990,9 @@ fn best_groups_with_texts() {
             errors: vec![],
             keeps_best: true,
             first_of_each: None,
+            best_of_each: None,
             first: None,
+            windows: None,
             output: Pipeline::default(),
         };
         let mut run = |bound: Option<&Vec<i64>>| {
@@ -1265,6 +1267,528 @@ fn plain_rows() {
     assert!(tested > 4900 && wide > 300 && keys > 500 && texts > 300 && (400..2000).contains(&failed));
 }
 
+// ---- Window functions ----
+
+impl Expressions<'_> {
+    /// Something that doesn't need a table to be calculated from groups or window functions.
+    fn simple_output(&mut self) -> Expr {
+        loop {
+            let expr = self.output();
+            if !expr.needs_table() {
+                return expr;
+            }
+        }
+    }
+
+    /// `growing` is a number that grows along rows with the same first keys, and how many keys that are.
+    fn frame(&mut self, growing: Option<&(Expr, usize)>) -> Frame {
+        let units = self.random.pick(&[FrameUnits::Rows, FrameUnits::Range, FrameUnits::Groups]);
+        let end = |random: &mut Random| match random.below(4) {
+            0 => FrameEnd::Unbounded,
+            _ if units == FrameUnits::Range => match growing {
+                Some((key, among)) if random.chance(70) => {
+                    let offset = random.pick(&[-1000, -10, -1, 0, 2, 10, 100_000]);
+                    let limit = Expr::arithmetic(Arithmetic::Add, key.clone(), Expr::constant(offset, Type::Int64), Type::Int64);
+                    FrameEnd::Limit(Box::new(FrameLimit { key: key.clone(), among: *among, limit, has_current_row: false }))
+                }
+                _ => FrameEnd::Offset(0),
+            },
+            1 => FrameEnd::Offset(random.pick(&[-1000, 1000, i64::MIN / 2, i64::MAX / 2])),
+            _ => FrameEnd::Offset(random.below(7) as i64 - 3),
+        };
+        let (start, end) = (end(self.random), end(self.random));
+        let excluded = if self.random.chance(80) { Excluded::Nothing } else { self.random.pick(&[Excluded::CurrentRow, Excluded::Group, Excluded::Ties]) };
+        Frame { units, start, end, excluded }
+    }
+
+    fn window(&mut self, partition: usize, order: usize, growing: Option<&(Expr, usize)>) -> WindowFunction {
+        let whole = |input: &mut Self| {
+            let columns: Vec<Expr> = input.columns.iter().filter(|column| matches!(column.ty, Type::Int32 | Type::Int64)).cloned().collect();
+            if columns.is_empty() || input.random.chance(70) { Expr::constant(input.random.below(7) as i64 - 3, Type::Int32) } else { input.random.pick(&columns) }
+        };
+        let value = match self.random.below(13) {
+            0 => WindowValue::RowNumber,
+            1 => WindowValue::Rank,
+            2 => WindowValue::DenseRank,
+            3 => WindowValue::PercentRank,
+            4 => WindowValue::CumeDist,
+            5 => WindowValue::Ntile(1 + self.random.below(20) as i64),
+            6 | 7 => {
+                let value = self.output();
+                let (rows, otherwise) = (whole(self), if self.random.chance(50) { Expr::null(value.ty) } else { value.clone() });
+                let ignores_nulls = matches!(rows.kind, ExprKind::Constant(_)) && self.random.chance(40);
+                WindowValue::Before { value, rows, otherwise, ignores_nulls }
+            }
+            8 | 9 => {
+                let place = match self.random.below(3) {
+                    0 => WindowPlace::First,
+                    1 => WindowPlace::Last,
+                    _ => WindowPlace::Nth(whole(self)),
+                };
+                WindowValue::Of { place, value: self.output(), frame: self.frame(growing), ignores_nulls: self.random.chance(40) }
+            }
+            _ => WindowValue::Aggregate(self.aggregate(), self.frame(growing)),
+        };
+        WindowFunction { partition, order, value }
+    }
+}
+
+/// Window functions over some rows, and something about them.
+fn window_plan(input: &mut Expressions, plan: Plan) -> Plan {
+    let (partition, order) = (input.random.below(3), input.random.below(3));
+    let key = |_| SortKey { expr: input.output(), descending: input.random.chance(50), nulls_first: input.random.chance(50) };
+    let mut keys: Vec<SortKey> = (0..partition + order).map(key).collect();
+    let mut growing = None;
+    if order > 0 && matches!(keys[partition].expr.ty, Type::Int32 | Type::Int64 | Type::Float32 | Type::Float64) {
+        // Nulls are apart from all others, so that they can have any number.
+        let key = keys[partition].clone();
+        let number = key.expr.clone().ordered().cast(Type::Int64);
+        let number = if key.descending { Expr::arithmetic(Arithmetic::Subtract, Expr::constant(-1, Type::Int64), number, Type::Int64) } else { number };
+        let number = Expr::case(key.expr.clone().is_null(), Expr::constant(0, Type::Int64), number);
+        keys.insert(partition, SortKey { expr: key.expr.is_null(), descending: key.nulls_first, nulls_first: false });
+        growing = Some((number, partition + 1));
+    }
+    let order = keys.len() - partition;
+    let functions: Vec<WindowFunction> = (0..1 + input.random.below(5)).map(|_| {
+        // Some only need the first keys.
+        let (partition, order) = if input.random.chance(80) { (partition, partition + order) } else {
+            let order = input.random.below(partition + order + 1);
+            (input.random.below(order + 1), order)
+        };
+        input.window(partition, order, growing.as_ref())
+    }).collect();
+    let kept: Vec<Expr> = (0..input.random.below(4)).map(|_| input.output()).collect();
+    let types: Vec<Type> = kept.iter().map(|expr| expr.ty).chain(functions.iter().map(WindowFunction::ty)).collect();
+    let mut plan = Plan::Window { input: Box::new(plan), kept, keys, functions };
+    let mut results = Expressions::new(input.random, types.into_iter());
+    if results.random.chance(30) {
+        let predicate = results.condition(2);
+        if !predicate.needs_table() {
+            plan = Plan::Filter { input: Box::new(plan), predicate };
+        }
+    }
+    Plan::Project { input: Box::new(plan), columns: (0..1 + results.random.below(6)).map(|_| results.simple_output()).collect() }
+}
+
+/// Runs a kernel for window functions in the same ways as [`run`].
+fn run_windows(kernel: &WindowKernel, input: &mut [i64], first: usize, rows: usize, state: &mut WindowState, mut memory: Vec<Range<usize>>, random: &mut Random) {
+    let function = kernel.generate().allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
+    let from = input.as_mut_ptr().wrapping_add(first);
+    if random.chance(50) {
+        memory.extend([range(input), range(std::slice::from_ref(state)), range(&TEXTS.0)]);
+        unsafe { function.interpret(&[from as u64, rows as u64, &raw mut *state as u64], &memory) };
+    } else {
+        unsafe { Kernel::new(&function).function::<WindowFn>()(from, rows, state) };
+    }
+}
+
+const NO_WINDOWS: WindowState = WindowState {
+    first: 0,
+    flags: null_mut(),
+    groups: [null_mut(); MOST_LEVELS],
+    counts: [0; MOST_LEVELS],
+    is_start: 0,
+    before: null_mut(),
+    records: null_mut(),
+    lists: null_mut(),
+    searched: null_mut(),
+    slid: null_mut(),
+};
+
+/// Runs any kernel that takes some numbers, how many times to do something, and a state.
+fn run_with<T>(function: Function, input: *const u8, count: usize, state: &T, memory: Vec<Range<usize>>, random: &mut Random) {
+    let function = function.allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
+    if random.chance(50) {
+        let memory = [memory, vec![range(std::slice::from_ref(state)), range(&TEXTS.0)]].concat();
+        unsafe { function.interpret(&[input as u64, count as u64, &raw const *state as u64], &memory) };
+    } else {
+        unsafe { Kernel::new(&function).function::<unsafe extern "C" fn(*const u8, usize, *const T) -> u64>()(input, count, state) };
+    }
+}
+
+/// The records of all rows in each frame, merged in the same order as [`slide`] does it, because that matters for floats. `middle` are the rows that
+/// it doesn't have to start with.
+fn merged(records: &[Vec<i64>], frames: &[Vec<i64>], fields: &[AddedUp], middle: Range<usize>) -> Vec<Vec<i64>> {
+    let none = vec![0; fields.len()];
+    let add = |sums: &mut Vec<i64>, record: &[i64]| add_records(fields, |_| false, sums, record);
+    let (mut pivot, mut from, mut sums) = (middle.end, middle.start, none.clone());
+    middle.for_each(|row| add(&mut sums, &records[row]));
+    let mut before: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+    frames.iter().map(|frame| {
+        let (start, end) = (frame[0] as usize, frame[1] as usize);
+        if before.is_empty() || start >= pivot {
+            if !before.is_empty() {
+                (pivot, from, sums) = (start.max(end), start.max(end), none.clone());
+            }
+            before = BTreeMap::from([(from, sums.clone())]);
+            (start..from).rev().for_each(|row| {
+                add(&mut sums, &records[row]);
+                before.insert(row, sums.clone());
+            });
+        }
+        let mut result = none.clone();
+        (pivot..end).for_each(|row| add(&mut result, &records[row]));
+        add(&mut result, &before[&start]);
+        result
+    }).collect()
+}
+
+/// Makes sure that the texts in records don't need a pipeline anymore.
+fn find_recorded(records: &mut [Vec<i64>], fields: impl Iterator<Item = Merge>) {
+    for (field, _) in fields.enumerate().filter(|(_, merge)| matches!(merge, Merge::Text { .. })) {
+        for record in records.iter_mut().filter(|record| record[field + 2] != 0) {
+            let text = found(&record[field..]);
+            record[field..field + 2].copy_from_slice(&text);
+        }
+    }
+}
+
+/// Cuts some rows into parts, one after the other.
+fn cut(rows: usize, random: &mut Random) -> Vec<Range<usize>> {
+    let mut ends: Vec<usize> = (0..random.below(3)).map(|_| random.below(rows + 1)).chain([0, rows]).collect();
+    ends.sort();
+    ends.windows(2).map(|pair| pair[0]..pair[1]).collect()
+}
+
+/// Calculates window functions for rows that are sorted already: with simple versions of the kernels and the interpreter for pipelines, and with
+/// generated code. Returns the rows of the result, or `None` if something can't be calculated.
+fn check_windows(order: &Order, windows: &Windows, width: usize, rows: Vec<Vec<i64>>, random: &mut Random, context: &dyn Fn() -> String) -> Option<Vec<Vec<i64>>> {
+    let (count, levels, size) = (rows.len(), windows.levels.len(), windows.fields.len());
+    // The simple way.
+    let is_new = |row: usize, end: &KeyEnd| {
+        row == 0 || {
+            let (before, row) = (&rows[row - 1], &rows[row]);
+            let is_same = |text: &KeyText| found(&before[text.at..]) == found(&row[text.at..]);
+            key(before, end.bits) != key(row, end.bits) || !order.texts[..end.texts].iter().all(is_same)
+        }
+    };
+    let mut counts = vec![0; levels];
+    let mut groups: Vec<Vec<Vec<i64>>> = vec![vec![]; levels];
+    let mut flags = vec![0u8; count];
+    for row in 0..count {
+        let new: Vec<bool> = windows.levels.iter().map(|end| is_new(row, end)).collect();
+        for level in (0..levels).filter(|level| new[*level]) {
+            flags[row] |= 1 << level;
+            groups[level].push([&[row as i64], &counts[level + 1..]].concat());
+        }
+        new.iter().zip(&mut counts).for_each(|(new, count)| *count += *new as i64);
+    }
+    (0..levels).for_each(|level| groups[level].push([&[count as i64], &counts[level + 1..]].concat()));
+    let mut numbered = NumberedRows { rows, range: 0..count, groups, ..NumberedRows::default() };
+    let output = |pipeline: &Pipeline, numbered: &NumberedRows| {
+        let mut results = Results::default();
+        let status = status(pipeline.interpret(Rows::Numbered(numbered), &mut results));
+        (status, results.output)
+    };
+    let (status, mut records) = windows.records.as_ref().map_or((DONE, vec![vec![]; count]), |pipeline| output(pipeline, &numbered));
+    let fields: Vec<Field> = windows.fields.iter().map(|field| Field { offset: 0, ty: FieldType::Int64, merge: field.merge }).collect();
+
+    // The same with generated code. Everything has numbers.
+    let words = order.words;
+    let mut numbers = numbered.rows.concat();
+    let bytes = |numbers: &Vec<i64>| range(numbers);
+    let mut own_flags = vec![0u8; count + 1];
+    let mut own_groups: Vec<Vec<u64>> = (0..levels).map(|level| vec![0; (count + 1) * group_size(level, levels)]).collect();
+    let mut state = WindowState { flags: own_flags.as_mut_ptr(), ..NO_WINDOWS };
+    state.groups.iter_mut().zip(&mut own_groups).for_each(|(pointer, groups)| *pointer = groups.as_mut_ptr());
+    let kernel = WindowKernel::FindGroups { words, levels: windows.levels.clone(), texts: order.texts.iter().map(|text| text.at).collect() };
+    for part in cut(count, random) {
+        (state.first, state.is_start) = (part.start as u64, (part.start == 0) as u64);
+        let memory = [vec![range(&own_flags)], own_groups.iter().map(|groups| range(groups)).collect()].concat();
+        run_windows(&kernel, &mut numbers, part.start * words, part.len(), &mut state, memory, random);
+    }
+    assert_eq!(own_flags[..count], flags, "{}", context());
+    for (level, groups) in own_groups.iter_mut().enumerate() {
+        assert_eq!(state.counts[level] as i64, counts[level]);
+        let expected: Vec<u64> = numbered.groups[level].concat().into_iter().map(|number| number as u64).collect();
+        let end = expected.len() - group_size(level, levels);
+        assert_eq!(groups[..end], expected[..end], "{}", context());
+        groups[end..expected.len()].copy_from_slice(&expected[end..]);
+    }
+
+    state.counts = [0; MOST_LEVELS];
+    let run_pipeline = |pipeline: &Pipeline, width: usize, state: &WindowState, memory: &[Range<usize>], range_of: Range<usize>, random: &mut Random| {
+        let mut memory_of = Memory::new(&Layout::default(), width, range_of.len(), random);
+        memory_of.state[0].windows = state;
+        let ranges = [memory, &[bytes(&numbers), range(&TEXTS.0), range(std::slice::from_ref(state))], &memory_of.ranges()].concat();
+        let status = run(pipeline, false, &numbers[range_of.start * words..], range_of.len(), &mut memory_of.state, ranges, random);
+        (status, memory_of.written().to_vec())
+    };
+    if let Some(pipeline) = &windows.records {
+        let (own_status, own) = run_pipeline(pipeline, size, &NO_WINDOWS, &[], 0..count, random);
+        assert_eq!(own_status, status, "{}", context());
+        if status != DONE {
+            return None;
+        }
+        assert_eq!(own, records.concat(), "{}", context());
+    }
+    // From here on, none of the texts are constants of a pipeline.
+    find_recorded(&mut records, windows.fields.iter().map(|field| field.merge));
+    let mut own_records = [vec![0; size], records.concat()].concat();
+    let mut sums = vec![0; size];
+    for row in 0..count {
+        add_records(&windows.fields, |level| flags[row] >> level & 1 == 1, &mut sums, &records[row]);
+        records[row] = sums.clone();
+    }
+    records.insert(0, vec![0; size]);
+    if size > 0 {
+        let mut before = vec![0; size];
+        for part in cut(count, random) {
+            let mut last = before.clone();
+            for writes in [false, true] {
+                last = before.clone();
+                state = WindowState { first: part.start as u64, before: last.as_mut_ptr(), ..state };
+                let kernel = WindowKernel::AddUp { fields: windows.fields.clone(), writes };
+                run_windows(&kernel, &mut own_records, (part.start + 1) * size, part.len(), &mut state, vec![range(&own_flags), range(&last)], random);
+                if !writes {
+                    let mut simple = before.clone();
+                    let own = own_records[(part.start + 1) * size..(part.end + 1) * size].chunks_exact(size);
+                    own.zip(part.clone()).for_each(|(record, row)| add_records(&windows.fields, |level| flags[row] >> level & 1 == 1, &mut simple, record));
+                    assert_eq!(same_nan(&fields, last.clone()), same_nan(&fields, simple), "{}", context());
+                }
+            }
+            before = last;
+        }
+    }
+    for (own, expected) in own_records.chunks_exact(size.max(1)).zip(&records) {
+        assert_eq!(same_nan(&fields, own.to_vec()), same_nan(&fields, expected.clone()), "{}", context());
+    }
+    numbered.records = own_records.chunks_exact(size.max(1)).map(|record| record.to_vec()).collect();
+    let mut own_lists = vec![];
+    for list in &windows.lists {
+        let (status, expected) = output(list, &numbered);
+        assert_eq!(run_pipeline(list, 1, &NO_WINDOWS, &[], 0..count, random), (status, expected.concat()), "{}", context());
+        own_lists.push(expected.concat().iter().map(|row| *row as u64).chain([i64::MAX as u64]).collect::<Vec<u64>>());
+        numbered.lists.push(expected.concat());
+    }
+
+    let lists: Vec<*const u64> = own_lists.iter().map(|list| list.as_ptr()).collect();
+    (state.first, state.records, state.lists) = (0, own_records.as_ptr().wrapping_add(size), lists.as_ptr());
+    let mut memory = vec![range(&own_flags), range(&own_records), range(&lists)];
+    memory.extend(own_groups.iter().chain(&own_lists).map(|numbers| range(numbers)));
+
+    // Ends of frames that depend on the key.
+    state.counts = [0; MOST_LEVELS];
+    let mut own_searched = vec![];
+    for Searched { rows, is_after } in &windows.searched {
+        let (words, ends) = (SEARCHED + is_after.len(), is_after.len());
+        let (status, input) = output(rows, &numbered);
+        let own = run_pipeline(rows, words, &state, &memory, 0..count, random);
+        assert_eq!(own.0, status, "{}", context());
+        if status != DONE {
+            return None;
+        }
+        assert_eq!(own.1, input.concat(), "{}", context());
+        let find = |row: &Vec<i64>, end: usize| {
+            let is_before = |other: &i64| input[*other as usize][0] < row[SEARCHED + end] || is_after[end] && input[*other as usize][0] == row[SEARCHED + end];
+            row[1] + (row[1]..row[2]).filter(is_before).count() as i64
+        };
+        let found: Vec<Vec<i64>> = input.iter().map(|row| (0..ends).map(|end| find(row, end)).collect()).collect();
+        let (all, mut own) = (input.concat(), vec![0u64; count * ends]);
+        for part in cut(count, random).into_iter().filter(|part| !part.is_empty()) {
+            // Any row before the right one is fine to start with.
+            let first: Vec<u64> = found[part.start].iter().map(|row| random.pick(&[0, *row as u64])).collect();
+            let own_state = SearchState { rows: all.as_ptr(), output: own.as_mut_ptr().wrapping_add(part.start * ends), ends: first.as_ptr() };
+            run_with(search(is_after), all.as_ptr().wrapping_add(part.start * words).cast(), part.len(), &own_state, vec![range(&all), range(&own), range(&first)], random);
+        }
+        assert_eq!(own, found.concat().iter().map(|row| *row as u64).collect::<Vec<_>>(), "{}", context());
+        numbered.searched.push(found);
+        own_searched.push(own);
+    }
+    let searched: Vec<*const u64> = own_searched.iter().map(|numbers| numbers.as_ptr()).collect();
+    state.searched = searched.as_ptr();
+    memory.push(range(&searched));
+    memory.extend(own_searched.iter().map(|numbers| range(numbers)));
+
+    // Records that are merged for each frame.
+    let mut own_slid = vec![];
+    for Slid { frames, records, fields } in &windows.slid {
+        let size = fields.len();
+        let (status, records_expected) = output(records, &numbered);
+        let own = run_pipeline(records, size, &NO_WINDOWS, &[], 0..count, random);
+        assert_eq!(own.0, status, "{}", context());
+        if status != DONE {
+            return None;
+        }
+        assert_eq!(own.1, records_expected.concat(), "{}", context());
+        let mut records_expected = records_expected;
+        find_recorded(&mut records_expected, fields.iter().copied());
+        let added: Vec<AddedUp> = fields.iter().map(|merge| AddedUp { merge: *merge, level: None }).collect();
+        let nan_fields: Vec<Field> = fields.iter().map(|merge| Field { offset: 0, ty: FieldType::Int64, merge: *merge }).collect();
+        let all = records_expected.concat();
+        let mut sums: Vec<Vec<i64>> = vec![vec![0; size]; count];
+        for frames in frames {
+            let (frames_status, frames_expected) = output(frames, &numbered);
+            assert_eq!(run_pipeline(frames, 2, &state, &memory, 0..count, random), (frames_status, frames_expected.concat()), "{}", context());
+            let pairs: Vec<[u64; 2]> = frames_expected.iter().map(|frame| [frame[0] as u64, frame[1] as u64]).collect();
+            let mut own = vec![0i64; count * size];
+            let mut expected = vec![];
+            for part in cut(count, random).into_iter().filter(|part| !part.is_empty()) {
+                let (first, last) = (&frames_expected[part.start], &frames_expected[part.end - 1]);
+                assert!(frames_expected[part.clone()].windows(2).all(|pair| pair[0][0] <= pair[1][0] && pair[0][1] <= pair[1][1]), "{}", context());
+                let pivot = first[0].max(first[1]) as usize;
+                let middle = if random.chance(50) { pivot } else { pivot.min(last[0] as usize) };
+                let mut sums = vec![0; size];
+                (middle..pivot).for_each(|row| add_records(&added, |_| false, &mut sums, &records_expected[row]));
+                let room = (middle - first[0] as usize).max((last[0].max(last[1]) as usize).saturating_sub(pivot)) + 1;
+                let mut before = vec![0i64; room * size];
+                let own_state = SlideState { records: all.as_ptr(), output: own.as_mut_ptr().wrapping_add(part.start * size), before: before.as_mut_ptr(), middle: [middle as u64, pivot as u64], sums: sums.as_ptr() };
+                let memory = vec![range(&pairs), range(&all), range(&own), range(&before), range(&sums)];
+                run_with(slide(fields), pairs[part.start..].as_ptr().cast(), part.len(), &own_state, memory, random);
+                expected.extend(merged(&records_expected, &frames_expected[part.clone()], &added, middle..pivot));
+            }
+            for (row, (own, expected)) in own.chunks_exact(size).zip(&expected).enumerate() {
+                assert_eq!(same_nan(&nan_fields, own.to_vec()), same_nan(&nan_fields, expected.clone()), "{}", context());
+                // In any order, unless it makes a difference.
+                if !fields.iter().any(|merge| matches!(merge, Merge::AddFloats | Merge::Spread)) {
+                    let mut simple = vec![0; size];
+                    (frames_expected[row][0]..frames_expected[row][1]).for_each(|other| add_records(&added, |_| false, &mut simple, &records_expected[other as usize]));
+                    assert_eq!(*expected, simple, "{}", context());
+                }
+            }
+            own.chunks_exact(size).zip(&mut sums).for_each(|(record, sums)| add_records(&added, |_| false, sums, record));
+        }
+        own_slid.push(sums.concat());
+        numbered.slid.push(sums);
+    }
+    let slid: Vec<*const i64> = own_slid.iter().map(|numbers| numbers.as_ptr()).collect();
+    state.slid = slid.as_ptr();
+    memory.push(range(&slid));
+    memory.extend(own_slid.iter().map(|numbers| range(numbers)));
+
+    let mut result = vec![];
+    for part in cut(count, random) {
+        numbered.range = part.clone();
+        state.first = part.start as u64;
+        for (level, count) in state.counts.iter_mut().take(levels).enumerate() {
+            *count = flags[..part.start].iter().filter(|flag| *flag >> level & 1 == 1).count() as u64;
+        }
+        let (status, expected) = output(&order.output, &numbered);
+        let (own_status, own) = run_pipeline(&order.output, width, &state, &memory, part, random);
+        assert_eq!(own_status, status, "{}", context());
+        if status != DONE {
+            return None;
+        }
+        assert_eq!(own, expected.concat(), "{}", context());
+        result.extend(expected);
+    }
+    Some(result)
+}
+
+/// What a window function should be, going through the rows of its partition one after the other. Only for some of them.
+fn simple_window(function: &WindowFunction, levels: &dyn Fn(usize) -> Vec<usize>, row: usize) -> Option<i64> {
+    let (partitions, places) = (levels(function.partition), levels(function.order));
+    let rows: Vec<usize> = (0..partitions.len()).filter(|other| partitions[*other] == partitions[row]).collect();
+    let before = rows.iter().filter(|other| **other < row).count() as i64;
+    let first = rows.iter().filter(|other| places[**other] < places[row]).count() as i64;
+    match &function.value {
+        WindowValue::RowNumber => Some(before + 1),
+        WindowValue::Rank => Some(first + 1),
+        WindowValue::DenseRank => {
+            let mut places: Vec<usize> = rows.iter().filter(|other| places[**other] <= places[row]).map(|other| places[*other]).collect();
+            places.dedup();
+            Some(places.len() as i64)
+        }
+        WindowValue::Ntile(parts) => {
+            // The size of each part, one after the other.
+            let (count, mut end) = (rows.len() as i64, 0);
+            (0..*parts).find(|part| {
+                end += count / parts + (*part < count % parts) as i64;
+                before < end
+            }).map(|part| part + 1)
+        }
+        WindowValue::Aggregate(Aggregate::CountRows, Frame { units, start, end, excluded }) => {
+            let distinct: Vec<usize> = places.iter().copied().collect::<std::collections::BTreeSet<usize>>().into_iter().collect();
+            let number = |other: usize| distinct.iter().position(|place| *place == places[other]).unwrap() as i64;
+            let distance = |other: usize| match units {
+                FrameUnits::Rows => other as i64 - row as i64,
+                _ => number(other) - number(row),
+            };
+            if matches!(start, FrameEnd::Limit(_)) || matches!(end, FrameEnd::Limit(_)) {
+                return None;
+            }
+            let is_after = |other: usize| if let FrameEnd::Offset(offset) = start { distance(other) >= *offset } else { true };
+            let is_before = |other: usize| if let FrameEnd::Offset(offset) = end { distance(other) <= *offset } else { true };
+            let is_excluded = |other: usize| match excluded {
+                Excluded::Nothing => false,
+                Excluded::CurrentRow => other == row,
+                Excluded::Group => places[other] == places[row],
+                Excluded::Ties => places[other] == places[row] && other != row,
+            };
+            Some(rows.iter().filter(|other| is_after(**other) && is_before(**other) && !is_excluded(**other)).count() as i64)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn window_functions() {
+    let (mut failed, mut simple, mut wide, mut levels, mut texts, mut searched, mut slid) = (0, 0, 0, 0, 0, 0, 0);
+    for seed in 0..4000 {
+        let random = &mut Random(seed);
+        let schema = with_types(schema(random), &[Type::Text], random);
+        let mut table = Expressions::over_table(random, &schema);
+        let input = scan(&mut table, &schema);
+        let plan = window_plan(&mut table, input);
+        let pipelines = Pipelines::new(&plan, u32::MAX).unwrap();
+        let Kind::Rows(select) = &pipelines.kind else { panic!() };
+        let Select { rows, output } = &**select;
+        let order = output.order.as_ref().unwrap();
+        let windows = order.windows.as_ref().unwrap();
+        let printed = |pipelines: &mut dyn Iterator<Item = &Pipeline>| pipelines.map(|pipeline| pipeline.to_string()).collect::<Vec<_>>().join("list or records:\n");
+        let context = || format!("seed {seed}\n{pipelines}{:?}\nrecords:\n{}", windows.levels, printed(&mut windows.records.iter().chain(&windows.lists)));
+        let batch = Batch::new(&pipelines.scan.columns, &schema, random.chance(50), random);
+        let mut results = Results::default();
+        if batch.interpret(&rows.all, &mut results) != DONE {
+            failed += 1;
+            continue;
+        }
+        results.output.iter_mut().for_each(|row| find_texts(row, output));
+        results.output.sort_by(|a, b| compare(order, a, b));
+        let sorted = results.output;
+        let Some(result) = check_windows(order, windows, output.width, sorted.clone(), random, &context) else {
+            failed += 1;
+            continue;
+        };
+        wide += (order.words > 2) as usize;
+        levels += (windows.levels.len() > 2) as usize;
+        texts += windows.levels.iter().any(|level| level.texts > 0) as usize;
+        searched += !windows.searched.is_empty() as usize;
+        slid += !windows.slid.is_empty() as usize;
+
+        // Some of the functions are in the result as they are.
+        let Plan::Project { input, columns } = &plan else { panic!() };
+        let Plan::Window { input, kept, functions, keys } = &**input else { continue };
+        // The number of the first row with the same first keys.
+        let same_keys = |count: usize| -> Vec<usize> {
+            let end = end_of_keys(input, keys, count);
+            let is_same = |a: &[i64], b: &[i64]| key(a, end.bits) == key(b, end.bits) && order.texts[..end.texts].iter().all(|text| found(&a[text.at..]) == found(&b[text.at..]));
+            (0..sorted.len()).map(|row| (0..=row).find(|other| is_same(&sorted[*other], &sorted[row])).unwrap()).collect()
+        };
+        for (column, place) in columns.iter().zip(&output.columns) {
+            let ExprKind::Column(number) = column.kind else { continue };
+            let Some(function) = number.checked_sub(kept.len()).map(|number| &functions[number]) else { continue };
+            for row in 0..sorted.len() {
+                if let Some(expected) = simple_window(function, &same_keys, row) {
+                    assert_eq!(result[row][place.value], expected, "row {row} of {function:?}\n{}", context());
+                    simple += 1;
+                }
+            }
+        }
+    }
+    println!("{failed} failed, {simple} values compared, {wide} with large rows, {levels} with several levels, {texts} with text, {searched} with limits, {slid} with merged frames");
+    assert!((200..2000).contains(&failed) && simple > 8000 && wide > 700 && levels > 250 && texts > 250 && searched > 200 && slid > 350);
+}
+
+/// How many bits and texts these first keys have, going by another function for the same rows.
+fn end_of_keys(input: &Plan, keys: &[SortKey], count: usize) -> KeyEnd {
+    let functions = vec![WindowFunction { partition: count, order: count, value: WindowValue::RowNumber }];
+    let window = Plan::Window { input: Box::new(input.clone()), kept: vec![], keys: keys.to_vec(), functions };
+    let plan = Plan::Project { input: Box::new(window), columns: vec![Expr::column(0, Type::Int64)] };
+    let Kind::Rows(select) = Pipelines::new(&plan, u32::MAX).unwrap().kind else { panic!() };
+    select.output.order.unwrap().windows.unwrap().levels[0]
+}
+
 const PARTITIONS: usize = 64;
 
 /// Makes sure that the texts in rows of the output don't need the batch anymore.
@@ -1352,6 +1876,7 @@ impl Memory {
             text_shift: random.pick(&[30, 32]),
             strings: null_mut(),
             valid: null_mut(),
+            windows: null_mut(),
         });
         memory
     }

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    compare_with, conversion_can_fail, hash,
+    WindowState, compare_with, conversion_can_fail, hash,
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -37,6 +37,88 @@ enum Position {
     Pointer { next: Var<P>, row: Var<P> },
     /// Where the offset of the group is, and the group itself.
     Slot { next: Var<P>, row: Var<P> },
+    /// The row, and its number.
+    Numbered { row: Var<P>, number: Var<X> },
+}
+
+/// What loops over rows with numbers need of the others. See [`WindowState`].
+struct Numbered {
+    /// The first row of all, and how large each one is.
+    rows: Var<P>,
+    size: Var<X>,
+    flags: Var<P>,
+    /// For each level that's needed, the number of the current group, and where the numbers of all groups are.
+    levels: BTreeMap<usize, Var<X>>,
+    groups: BTreeMap<usize, Var<P>>,
+    records: Var<P>,
+    lists: BTreeMap<usize, Var<P>>,
+    searched: BTreeMap<usize, Var<P>>,
+    slid: BTreeMap<usize, Var<P>>,
+}
+
+impl Numbered {
+    fn new(f: &mut Builder, steps: &[Step], layout: &Layout, Parameters { input, state, .. }: Parameters) -> (Numbered, Var<X>) {
+        let windows = f.ldr_p(state, offset_of!(GroupState, windows));
+        let windows = f.variable(windows);
+        let load = |f: &mut Builder, offset: usize| {
+            let pointer = f.ldr_p(windows, offset);
+            f.variable(pointer)
+        };
+        let number = f.ldr_x(windows, offset_of!(WindowState, first));
+        let number = f.variable(number);
+        let size = f.constant::<X>(layout.size as u64);
+        let before = f.mul_x(number, size);
+        let rows = f.sub_p(input, before);
+        let flags = f.ldr_p(windows, offset_of!(WindowState, flags));
+        let flags = f.add_p(flags, number);
+        let (rows, size, flags) = (f.variable(rows), f.variable(size), f.variable(flags));
+        let (mut levels, mut groups, [mut lists, mut searched, mut slid]) = (BTreeMap::new(), BTreeMap::new(), [const { BTreeMap::new() }; 3]);
+        let one_of = |f: &mut Builder, offset: usize, number: usize| {
+            let all = f.ldr_p(windows, offset);
+            let one = f.ldr_p(all, number * 8);
+            f.variable(one)
+        };
+        for step in steps {
+            match *step {
+                Step::GroupNumber { level, .. } => _ = levels.entry(level).or_insert_with(|| {
+                    // The last one that starts before the first row. If there's none, it's one less than the first group.
+                    let count = f.ldr_x(windows, offset_of!(WindowState, counts) + level * 8);
+                    let last = f.sub_x_imm(count, 1);
+                    f.variable(last)
+                }),
+                Step::OfGroup { level, .. } => _ = groups.entry(level).or_insert_with(|| load(f, offset_of!(WindowState, groups) + level * 8)),
+                Step::Listed { list, .. } => _ = lists.entry(list).or_insert_with(|| one_of(f, offset_of!(WindowState, lists), list)),
+                Step::Found { search, .. } => _ = searched.entry(search).or_insert_with(|| one_of(f, offset_of!(WindowState, searched), search)),
+                Step::Merged { slid: frame, .. } => _ = slid.entry(frame).or_insert_with(|| one_of(f, offset_of!(WindowState, slid), frame)),
+                _ => {}
+            }
+        }
+        let records = load(f, offset_of!(WindowState, records));
+        (Numbered { rows, size, flags, levels, groups, records, lists, searched, slid }, number)
+    }
+
+    /// Goes on to the groups of the next row.
+    fn start_row(&self, f: &mut Builder) {
+        if self.levels.is_empty() {
+            return;
+        }
+        let flag = f.ldrb(self.flags, 0);
+        for (level, group) in &self.levels {
+            let is_new = f.ubfx_x(flag, BitRange { start: *level as u32, len: 1 });
+            let next = f.add_x(*group, is_new);
+            f.set(*group, next);
+        }
+        advance(f, self.flags, 1);
+    }
+}
+
+/// The address of something that has this many numbers, each with 64 bits, and comes this many of these after the first one.
+fn at_number(f: &mut Builder, first: Var<P>, size: usize, number: Val<X>) -> Val<P> {
+    if size.is_power_of_two() && size <= 2 {
+        return f.add_p_scaled(first, number, 3 + size.ilog2() as usize);
+    }
+    let size = f.constant::<X>(size as u64 * 8);
+    f.madd_p(first, number, size)
 }
 
 struct Table {
@@ -81,6 +163,7 @@ struct Generator<'a> {
     /// The ones that this loop reads, by number.
     columns: BTreeMap<usize, Column>,
     position: Position,
+    numbered: Option<Numbered>,
     table: Option<Table>,
     search: Option<Search>,
     partitions: Option<Partitions>,
@@ -180,7 +263,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let left = f.variable(left);
     f.branch_zero(left, done);
 
-    let mut numbers = None;
+    let (mut numbers, mut numbered) = (None, None);
     let position = match body.input {
         Input::Batch | Input::NewTexts => unreachable!("these have their own kinds of loops"),
         Input::Buffer { filtered } => {
@@ -200,6 +283,12 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             Position::Pointer { next: f.variable(first), row: f.uninitialized() }
         }
         Input::Slots => Position::Slot { next: pointer(f, offset_of!(GroupState, rows)), row: f.uninitialized() },
+        Input::Numbered => {
+            let (others, number) = Numbered::new(f, steps, &pipeline.layout, parameters);
+            numbered = Some(others);
+            let first = f.get(input);
+            Position::Numbered { row: f.variable(first), number }
+        }
     };
     let start = f.place_here();
     match position {
@@ -224,6 +313,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             let pointer = f.add_p(input, offset);
             f.set(row, pointer);
         }
+        Position::Numbered { .. } => numbered.as_ref().expect("it was made for these").start_row(f),
     }
 
     let values = HashMap::new();
@@ -237,7 +327,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, buffer, strings, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, strings, bound, cells, values,
         vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -262,6 +352,11 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         Position::Group(group) => advance(f, *group, layout.size),
         Position::Pointer { next, .. } => advance(f, *next, 16),
         Position::Slot { next, .. } => advance(f, *next, 4),
+        Position::Numbered { row, number } => {
+            advance(f, *row, layout.size);
+            let after = f.add_x_imm(*number, 1);
+            f.set(*number, after);
+        }
     }
     f.branch_not_zero(left, start);
     f.jump(done);
@@ -442,7 +537,7 @@ impl Generator<'_> {
                 (out, some(f.ldr_w_at(hashes, index)))
             }
             Step::Field { out, field } => {
-                let (Position::Group(group) | Position::Pointer { row: group, .. } | Position::Slot { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
+                let (Position::Group(group) | Position::Pointer { row: group, .. } | Position::Slot { row: group, .. } | Position::Numbered { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
                 let field = self.layout.fields[*field];
                 if field.ty == FieldType::Int64 {
                     // The same as for columns.
@@ -450,6 +545,49 @@ impl Generator<'_> {
                     self.vectors.insert(*out, f.ldr_d(group, offset).cast());
                 }
                 (out, some(load(f, group, field)))
+            }
+            Step::RowNumber(out) => {
+                let Position::Numbered { number, .. } = self.position else { unreachable!("other rows have no numbers") };
+                (out, some(f.get(number)))
+            }
+            Step::GroupNumber { out, level } => {
+                let group = self.numbered.as_ref().unwrap().levels[level];
+                (out, some(f.get(group)))
+            }
+            Step::OfGroup { out, level, size, group, number } => {
+                let groups = self.numbered.as_ref().unwrap().groups[level];
+                let group = at_number(f, groups, *size, get(group).number);
+                (out, some(f.ldr_x(group, number * 8)))
+            }
+            Step::FieldOf { out, row, field } => {
+                let &Numbered { rows, size, .. } = self.numbered.as_ref().unwrap();
+                let row = f.madd_p(rows, get(row).number, size);
+                let row = f.variable(row);
+                let (row, offset) = address(f, row, self.layout.fields[*field].offset);
+                (out, some(f.ldr_x(row, offset)))
+            }
+            Step::Recorded { out, row, size, field } => {
+                let record = at_number(f, self.numbered.as_ref().unwrap().records, *size, get(row).number);
+                self.vectors.insert(*out, f.ldr_d(record, field * 8).cast());
+                (out, some(f.ldr_x(record, field * 8)))
+            }
+            Step::Found { out, search: which, size, end: field } | Step::Merged { out, slid: which, size, field } => {
+                let Position::Numbered { number, .. } = self.position else { unreachable!("other rows have no numbers") };
+                let Numbered { searched, slid, .. } = self.numbered.as_ref().unwrap();
+                let all = if let Step::Found { .. } = step { searched } else { slid };
+                let number = f.get(number);
+                let record = at_number(f, all[which], *size, number);
+                self.vectors.insert(*out, f.ldr_d(record, field * 8).cast());
+                (out, some(f.ldr_x(record, field * 8)))
+            }
+            Step::Listed { out, list, number } => {
+                let list = self.numbered.as_ref().unwrap().lists[list];
+                (out, some(f.ldr_x_at(list, get(number).number)))
+            }
+            Step::Larger { out, left, right } | Step::Smaller { out, left, right } => {
+                let (left, right) = (get(left).number, get(right).number);
+                let cond = if let Step::Larger { .. } = step { Cond::Gt } else { Cond::Lt };
+                (out, some(f.select_x(left, cond, right, left, right)))
             }
             Step::Present { out, value } => {
                 let present = get(value).present.unwrap_or_else(|| f.constant(1));

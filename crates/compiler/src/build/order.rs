@@ -1,8 +1,8 @@
 //! How rows are packed into numbers, so that sorting them only means comparing these. See [`Order`].
 
-use super::{Ending, filter::column, numbers, steps::{ColumnStep, Steps}};
+use super::{Ending, filter::column, numbers, steps::{ColumnStep, Steps}, windows::BestRows};
 use crate::{
-    BestText, Bounds, Code, Expr, ExprKind, Field, FieldType, FirstKey, FirstText, KeyText, Layout, Merge, Packed, SortKey, Step, TextFunction, Type, Value,
+    BestOfGroups, BestText, Bounds, Code, Expr, ExprKind, Field, FieldType, FirstKey, FirstText, KeyEnd, KeyText, Layout, Merge, Packed, SortKey, Step, TextFunction, Type, Value,
 };
 
 /// The bits that a value gets. More than one piece if its number and null don't fit into 64 bits.
@@ -21,6 +21,8 @@ pub struct Packing {
     ends: Vec<(usize, usize)>,
     /// See [`Order::keeps_best`](crate::Order::keeps_best).
     pub keeps_best: bool,
+    /// If only the best rows of each partition are needed, and the word where each row gets its place in the table.
+    best: Option<(BestRows, usize)>,
 }
 
 struct Key {
@@ -32,13 +34,16 @@ struct Key {
     can_fail: bool,
 }
 
+/// Adds the step that loads a word of a row, unless it's there already.
+pub type WordStep<'a> = dyn FnMut(&mut Steps, usize) -> Value + 'a;
+
 /// With fewer bits, the first bytes of a string aren't worth much, so they start in a new word.
 const FEWEST_BITS: usize = 8;
 
 impl Packing {
-    /// `None` if there's nothing to sort by, so that any order is right. `rows` is about how many there are, and
-    /// `can_fail` says whether something before sorting can fail for some of them.
-    pub fn new(ending: &Ending, rows: usize, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
+    /// `None` if there's nothing to sort by, so that any order is right, unless it's for window functions. `rows` is about how many there are,
+    /// and `can_fail` says whether something before sorting can fail for some of them. `needed` is what comes after it needs of each row.
+    pub fn new(ending: &Ending, needed: Vec<Expr>, rows: usize, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = 0;
         let mut keys: Vec<Key> = vec![];
         let mut ends = vec![];
@@ -61,12 +66,18 @@ impl Packing {
         if keys.iter().any(|key| can_fail || key.can_fail) {
             bits = bits.max(1);
         }
+        // They aren't in the order of the table anymore once some of them are replaced by others.
+        let best = ending.windows.as_ref().and_then(|windows| windows.best_rows()).map(|best| {
+            let position = bits.div_ceil(64);
+            bits = 64 * (position + 1);
+            (best, position)
+        });
         let key_bits = bits;
-        // Threads only look for the best rows once they have twice as many as needed.
-        let keeps_best = ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
+        // Threads only look for the best rows once they have twice as many as needed. Window functions can depend on all of them.
+        let keeps_best = ending.windows.is_none() && ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
         let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
-        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best };
-        for number in ending.outputs.iter().flat_map(|output| numbers(output.simplified(bounds))) {
+        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best, best };
+        for number in needed.into_iter().flat_map(|expr| numbers(expr.simplified(bounds))) {
             if packing.is_key(&number) {
                 continue;
             }
@@ -79,7 +90,11 @@ impl Packing {
             *at = packing.words;
             packing.words += 2;
         }
-        (key_bits > 0).then_some(packing)
+        if packing.words == 0 {
+            // A row can't be empty.
+            packing.words = 1;
+        }
+        (key_bits > 0 || ending.windows.is_some()).then_some(packing)
     }
 
     /// Whether it's exactly what the rows are sorted by, so that it doesn't have to be calculated again. Text isn't a single number.
@@ -129,6 +144,17 @@ impl Packing {
     /// See [`Order::errors`](crate::Order::errors).
     pub fn errors(&self) -> Vec<usize> {
         self.strings.iter().filter(|(string, _)| has_errors(string)).map(|(_, at)| at + 1).collect()
+    }
+
+    /// See [`Order::best_of_each`](crate::Order::best_of_each).
+    pub fn best_of_each(&self) -> Option<BestOfGroups> {
+        let end = |keys: usize| {
+            let (bits, texts) = self.end(keys);
+            KeyEnd { bits, texts }
+        };
+        self.best.map(|(BestRows { partition, order, rows, ties }, position)| {
+            BestOfGroups { words: self.words, group: end(partition), order: end(order), texts: self.texts(), rows, ties, position }
+        })
     }
 
     /// See [`Order::texts`](crate::Order::texts).
@@ -214,30 +240,29 @@ impl Packing {
         of
     }
 
-    /// Adds the steps that get something with these bounds back from the words of a row. `loaded` has those that were
-    /// needed so far.
-    pub fn input(&self, steps: &mut Steps, loaded: &mut [Option<Value>], input: &Expr, bounds: Bounds) -> Value {
+    /// Adds the steps that get something with these bounds back from the words of a row. `load` gets one of these.
+    pub fn input(&self, steps: &mut Steps, load: &mut WordStep, input: &Expr, bounds: Bounds) -> Value {
         if let Some(text) = text_of(input) {
             let field = self.string(text) + (text != input) as usize;
-            let value = steps.add_bounded(Bounds { nullable: false, ..bounds }, |out| Step::Field { out, field });
+            let value = load(steps, field);
+            let value = steps.add_bounded(Bounds { nullable: false, ..bounds }, |out| Step::Assume { out, value });
             let Some(pieces) = self.pieces(text).filter(|_| bounds.nullable) else { return value };
-            let count = self.present(steps, loaded, pieces);
+            let count = self.present(steps, load, pieces);
             return steps.add_bounded(bounds, |out| Step::NullIfNone { out, value, count });
         }
         let pieces = self.pieces(input).expect("everything that the result needs is packed");
-        let mut unpack = |packed: Packed, bounds| {
-            let mut load = |word: usize| *loaded[word].get_or_insert_with(|| steps.add(|out| Step::Field { out, field: word }));
-            let words = packed.words().map(&mut load).collect();
+        let mut unpack = |steps: &mut Steps, packed: Packed, bounds| {
+            let words = packed.words().map(|word| load(steps, word)).collect();
             let packed = Packed { start: packed.start % 64, ..packed };
             steps.add_bounded(bounds, |out| Step::Unpack { out, words, packed })
         };
         match pieces[..] {
-            [piece] => unpack(piece, bounds),
+            [piece] => unpack(steps, piece, bounds),
             [is_null, Packed { code: Code::Distance { from, descending, .. }, start, bits }] => {
-                let count = unpack(is_null, Type::Boolean.limits());
+                let count = unpack(steps, is_null, Type::Boolean.limits());
                 // All of its numbers are values here.
                 let packed = Packed { code: Code::Distance { from, descending, null: None }, start, bits };
-                let value = unpack(packed, Bounds { nullable: false, ..bounds });
+                let value = unpack(steps, packed, Bounds { nullable: false, ..bounds });
                 steps.add_bounded(bounds, |out| Step::NullIfNone { out, value, count })
             }
             _ => unreachable!("only null can have its own bit"),
@@ -245,10 +270,9 @@ impl Packing {
     }
 
     /// Whether a string isn't null, given the pieces of its first bytes, or the bit that it has instead.
-    fn present(&self, steps: &mut Steps, loaded: &mut [Option<Value>], pieces: &Pieces) -> Value {
+    fn present(&self, steps: &mut Steps, load: &mut WordStep, pieces: &Pieces) -> Value {
         let [piece] = pieces[..] else { unreachable!("there's room for null") };
-        let word = piece.start / 64;
-        let word = *loaded[word].get_or_insert_with(|| steps.add(|out| Step::Field { out, field: word }));
+        let word = load(steps, piece.start / 64);
         let packed = Packed { start: piece.start % 64, ..piece };
         if let Code::Null { .. } = piece.code {
             return steps.add_bounded(Type::Boolean.limits(), |out| Step::Unpack { out, words: vec![word], packed });

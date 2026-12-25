@@ -349,6 +349,7 @@ fn unusual_spreads() {
         ("SELECT n % 2 AS k, stddev(n), stddev_pop(n + 0.5) FROM t GROUP BY k ORDER BY k", "0 1.4142135623730951 1.0;1 2.0 1.632993161855452"),
         ("SELECT n FROM t GROUP BY n HAVING stddev(n) IS NULL AND stddev_pop(n) = 0 ORDER BY n LIMIT 1", "1"),
         ("SELECT stddev(n) FROM t WHERE n > 9", "NULL"),
+        ("SELECT stddev(CASE WHEN n > 3 THEN n + 5000000000 END) FROM t WHERE n < 6", "0.7071067811865476"),
         ("SELECT stddev(c) FROM (SELECT count(*) AS c FROM t GROUP BY n % 2)", "0.7071067811865476"),
     ] {
         assert_eq!(row(sql), expected, "{sql}");

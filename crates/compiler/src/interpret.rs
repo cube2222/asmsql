@@ -16,6 +16,25 @@ pub enum Rows<'a> {
     Batch(&'a [&'a [Option<[i64; 2]>]], usize),
     /// The fields of each group, or of each row that was sorted.
     Groups(&'a [Vec<i64>]),
+    /// The same for rows that have numbers.
+    Numbered(&'a NumberedRows),
+}
+
+/// Sorted rows, and what's known about them. See [`WindowState`](crate::WindowState) for how that looks in memory.
+#[derive(Clone, Debug, Default)]
+pub struct NumberedRows {
+    pub rows: Vec<Vec<i64>>,
+    /// The rows that the pipeline is about.
+    pub range: std::ops::Range<usize>,
+    /// For each level, the numbers of all groups, and of the one that would come after them.
+    pub groups: Vec<Vec<Vec<i64>>>,
+    /// Starts with the one before the first row.
+    pub records: Vec<Vec<i64>>,
+    /// Without the end.
+    pub lists: Vec<Vec<i64>>,
+    /// For each search and each frame that records are merged for, the numbers of each row.
+    pub searched: Vec<Vec<Vec<i64>>>,
+    pub slid: Vec<Vec<Vec<i64>>>,
 }
 
 /// What a pipeline changes.
@@ -51,6 +70,7 @@ impl Pipeline {
                 (Input::Batch | Input::Buffer { filtered: false }, Rows::Batch(_, rows)) => rows,
                 (Input::Buffer { filtered: true }, _) => results.buffer.len(),
                 (Input::Groups | Input::Slots | Input::Rows | Input::RowPointers, Rows::Groups(groups)) => groups.len(),
+                (Input::Numbered, Rows::Numbered(rows)) => rows.range.len(),
                 // Here, texts can stay where they are.
                 (Input::NewTexts, _) => 0,
                 _ => unreachable!("pipelines get the input that they are made for"),
@@ -90,6 +110,16 @@ impl Row<'_> {
         key
     }
 
+    fn numbered(&self) -> &NumberedRows {
+        let Rows::Numbered(rows) = self.input else { unreachable!("only sorted rows have numbers") };
+        rows
+    }
+
+    /// Of the current row.
+    fn number(&self) -> usize {
+        self.numbered().range.start + self.row
+    }
+
     fn run(&mut self, l: &Loop, results: &mut Results) -> Result<()> {
         let mut values = HashMap::new();
         for step in &l.steps {
@@ -100,10 +130,28 @@ impl Row<'_> {
                     let Rows::Batch(columns, _) = self.input else { unreachable!() };
                     (out, columns[*column][self.row].map(|value| value[*rest as usize]))
                 }
-                Step::Field { out, field } => {
-                    let Rows::Groups(groups) = self.input else { unreachable!() };
-                    (out, Some(groups[self.row][*field]))
+                Step::Field { out, field } => (out, Some(match self.input {
+                    Rows::Groups(groups) => groups[self.row][*field],
+                    Rows::Numbered(numbered) => numbered.rows[numbered.range.start + self.row][*field],
+                    Rows::Batch(..) => unreachable!(),
+                })),
+                Step::RowNumber(out) => (out, Some(self.number() as i64)),
+                Step::GroupNumber { out, level } => {
+                    let row = self.number() as i64;
+                    (out, Some(self.numbered().groups[*level].partition_point(|group| group[0] <= row) as i64 - 1))
                 }
+                Step::OfGroup { out, level, size, group, number: at } => {
+                    let group = &self.numbered().groups[*level][number(group) as usize];
+                    assert_eq!(group.len(), *size);
+                    (out, Some(group[*at]))
+                }
+                Step::FieldOf { out, row, field } => (out, Some(self.numbered().rows[number(row) as usize][*field])),
+                Step::Recorded { out, row, field, .. } => (out, Some(self.numbered().records[(number(row) + 1) as usize][*field])),
+                Step::Found { out, search, end, .. } => (out, Some(self.numbered().searched[*search][self.number()][*end])),
+                Step::Merged { out, slid, field, .. } => (out, Some(self.numbered().slid[*slid][self.number()][*field])),
+                Step::Listed { out, list, number: at } => (out, Some(self.numbered().lists[*list].get(number(at) as usize).copied().unwrap_or(i64::MAX))),
+                Step::Larger { out, left, right } => (out, Some(number(left).max(number(right)))),
+                Step::Smaller { out, left, right } => (out, Some(number(left).min(number(right)))),
                 Step::BufferedHash(out) => (out, self.hash),
                 Step::Constant { out, value, .. } => (out, Some(*value)),
                 Step::Text { out, text, rest } => (out, Some(if *rest { text.text().rest } else { text.text().first } as i64)),

@@ -6,11 +6,12 @@ use crate::{
     group_table,
     limit::QueryMemory,
     result::Rows,
+    rows::{Results, Writer, collect},
     schedule::{Cancel, Stop},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::{self, GroupTexts},
 };
-use compiler::{GroupState, Merge, Output, Totals, merged_spread};
+use compiler::{GroupState, Merge, Totals, merged_spread};
 use std::cmp::Ordering;
 
 /// The code of a query, which all threads share.
@@ -207,13 +208,12 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
         unsafe { worker.add(&kernel, group.as_ptr().cast(), 1, NO_STATE)? };
         return ending.finish(vec![worker], options, cancel);
     }
-    let Output { columns, width, offset, .. } = &query.output;
-    let mut row = Vec::with_capacity(*width);
-    let mut state = GroupState { output: row.as_mut_ptr(), ..NO_STATE };
+    let results = Results::of_groups(&query.output, memory, stop, true);
+    let mut writer = Writer::new(&results);
+    let mut state = writer.state(1)?;
     unsafe { kernel.run(group.as_ptr().cast(), 1, &mut state)? };
-    unsafe { row.set_len(state.output.offset_from(row.as_ptr()) as usize) };
-    let parts = if *offset == 0 { vec![row] } else { vec![] };
-    Ok(Rows::new(columns.clone(), *width, parts, texts))
+    writer.add(&state)?;
+    collect(&results, vec![writer], options, cancel)?.keep_texts(1, texts, memory)
 }
 
 /// Takes over the texts of a thread that are larger or smaller than the ones so far.

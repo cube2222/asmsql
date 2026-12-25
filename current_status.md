@@ -11,6 +11,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 1. **A settled state:** done at 16:20. All agents had finished, and all 467 tests passed.
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
 3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions. **Both started at 19:00,** in the workspaces `order` (windows) and `distinct` (`ROLLUP`), which were free.
+4. **The [14 queries where we're slower](research/20261225-benchmark-results.md#where-were-slower),** at the same time, with a third agent in the workspace `joins`. Only what helps in general, not just for TPC-DS. (Kuba, 19:00)
 
 **How to work:**
 
@@ -36,7 +37,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
 - **Easy wins that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test. And a `UNION ALL` that's joined with a small table stores its rows first, which takes 205 ms of CPU time against 130 in DuckDB.
-- **Where we're slower than DuckDB or DataFusion,** in [14 of 608 queries](research/20261225-benchmark-results.md#where-were-slower), and why, as far as we know. The largest gaps are in TPC-DS, up to 2.2x. Nobody works on them yet.
+- **Where we're slower than DuckDB or DataFusion,** in [14 of 608 queries](research/20261225-benchmark-results.md#where-were-slower), and why, as far as we know. The largest gaps are in TPC-DS, up to 2.2x. An agent works on them.
 - **On the laptop,** the benchmarks need `scripts/duckdb.sh` once.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **To measure on the M4:** [some limits for joins and groups](research/20261224-joins-plan.md#whats-left) come from Graviton5, or are guesses.

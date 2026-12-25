@@ -6,7 +6,8 @@
 use super::{
     building::{Building, List, prefix_sums},
     filter::{KeyFilter, KeyFilters},
-    index::{Finder, Index, NO_KEYS, Numbers},
+    index::{Finder, Index, NO_KEYS},
+    places::Places,
 };
 use crate::{Result, kernels::key_finder, sink::BATCH};
 use compiler::{BUCKET, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, Text, hash_key};
@@ -32,7 +33,7 @@ fn slot_count(keys: usize) -> usize {
 
 impl<'m> Index<'m> {
     /// A table that has the keys themselves, which are a single number between these two.
-    pub(super) fn key_table(building: &Building<'_, 'm>, (min, max): (i64, i64), shape: KeyShape, filters: KeyFilters) -> Result<(Self, Numbers<'m>)> {
+    pub(super) fn key_table(building: &Building<'_, 'm>, (min, max): (i64, i64), shape: KeyShape, filters: KeyFilters) -> Result<(Self, Places<'m>)> {
         let is_key = |number: &i64| building.chunks.iter().any(|(_, chunk)| chunk.keys.contains(number));
         let none = min.checked_sub(1).or(max.checked_add(1)).or_else(|| (0..).find(|number| !is_key(number)));
         let none = none.expect("there are more numbers than rows");
@@ -99,11 +100,11 @@ impl<'m> Index<'m> {
             stored: vec![],
             _reservations: vec![reservation],
         };
-        Ok((index, numbers))
+        Ok((index, Places::new(building, numbers, keys)?))
     }
 
     /// A table with a part of the hash in place of the key.
-    pub(super) fn hash_table(building: &Building<'_, 'm>, shape: KeyShape, filters: KeyFilters) -> Result<(Self, Numbers<'m>)> {
+    pub(super) fn hash_table(building: &Building<'_, 'm>, shape: KeyShape, filters: KeyFilters) -> Result<(Self, Places<'m>)> {
         let (rows, width) = (building.rows, shape.width);
         let mut stored = building.list::<i64>(rows * width)?;
         building.each_chunk(|first, chunk| {
@@ -162,7 +163,7 @@ impl<'m> Index<'m> {
             stored,
             _reservations: vec![slots_memory, stored_memory],
         };
-        Ok((index, numbers))
+        Ok((index, Places::new(building, numbers, keys)?))
     }
 }
 

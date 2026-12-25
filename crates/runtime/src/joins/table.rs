@@ -1,14 +1,14 @@
 //! A table that was stored. All threads build it together, from the rows that each of them has collected:
 //!
 //! 1. `index.rs` finds out which rows have the same key, and numbers the different keys.
-//! 2. If keys repeat, rows with the same one are moved next to each other. For that, threads count the rows of each key, and then know
-//!    where each of their own goes.
-//! 3. The values of all columns are moved to their places.
+//! 2. `places.rs` finds a place for each row, so that those with the same key are next to each other.
+//! 3. The values of all columns are moved to these places.
 
 use super::{
-    building::{Building, List, prefix_sums},
+    building::{Building, List},
     index::{Found, Index},
-    store::{Chunk, Kept, Rows, Values},
+    places::Places,
+    store::{Kept, Rows, Values},
     too_many_rows,
 };
 use crate::{
@@ -31,8 +31,8 @@ pub struct StoredTable<'a> {
     pub index: Index<'a>,
     /// The smallest and largest value of each number in the keys.
     key_ranges: Vec<Option<(i64, i64)>>,
-    /// Where the rows of each key start, and the end of the last ones. Empty if all keys are different.
-    starts: Vec<u32>,
+    /// See [`Places::starts`].
+    starts: Option<Vec<u32>>,
     /// What keys and columns have the addresses of.
     _texts: Vec<Texts<'a>>,
     _reservations: Vec<Reservation<'a>>,
@@ -69,18 +69,13 @@ impl<'a> StoredTable<'a> {
             return Err(too_many_rows());
         }
         let key_ranges = (0..key.width).map(|at| building.key_range(at)).collect();
-        let (index, numbers) = Index::new(&building, key, &options.joins)?;
-        let mut reservations = vec![];
-        let (mut starts, mut most_matches, mut places) = (vec![], 1, numbers);
-        if index.keys < rows {
-            let numbers = places.expect("some rows have the same key");
-            let (list, new, most) = sort(&building, &numbers, index.keys)?;
-            let (list, reservation) = unsafe { list.finish() };
+        let (index, Places { of_rows, starts, most_matches }) = Index::new(&building, key, &options.joins)?;
+        let (columns, mut reservations) = gather(&building, of_rows.as_ref())?;
+        let starts = starts.map(|starts| {
+            let (starts, reservation) = unsafe { starts.finish() };
             reservations.push(reservation);
-            (starts, most_matches, places) = (list, most, Some(new));
-        }
-        let (columns, reservation) = gather(&building, places.as_ref())?;
-        reservations.extend(reservation);
+            starts
+        });
         let (mut own, mut matches) = (vec![], vec![]);
         for (kept, values) in columns {
             match kept {
@@ -117,12 +112,12 @@ impl<'a> StoredTable<'a> {
     }
 
     pub fn is_unique(&self) -> bool {
-        self.starts.is_empty()
+        self.starts.is_none()
     }
 
     /// Where the rows of each key start, and the end of the last ones. If all keys are different, they have the numbers of their rows.
     pub fn starts(&self) -> Option<&[u32]> {
-        (!self.is_unique()).then_some(&self.starts)
+        self.starts.as_deref()
     }
 
     /// How many rows a key has on average.
@@ -139,49 +134,6 @@ impl<'a> StoredTable<'a> {
     pub fn is_needed(&self) -> bool {
         !self.columns.is_empty() || !self.matches.is_empty() || !self.is_unique()
     }
-}
-
-/// Finds a place for each row, so that those with the same key are next to each other, given the number of the key for each row.
-/// Returns where the rows of each key start, the place of each row, and the most rows that a key has.
-fn sort<'m>(building: &Building<'_, 'm>, numbers: &List<u32>, keys: usize) -> Result<(List<'m, u32>, List<'m, u32>, usize)> {
-    // Each thread counts on its own, unless that takes much more memory than the rows.
-    let groups = building.groups(building.threads.min(2 * building.rows / keys).max(1));
-    let rows_of = |chunks: &[(usize, &Chunk)]| chunks[0].0..chunks.last().map_or(0, |(first, chunk)| first + chunk.rows);
-    let counts = groups.iter().map(|_| building.list::<u32>(keys)).collect::<Result<Vec<_>>>()?;
-    building.in_parallel(building.rows, groups.iter().zip(&counts), |(chunks, counts)| {
-        let counts = unsafe { counts.part(0..keys) };
-        counts.fill(0);
-        unsafe { numbers.read(rows_of(chunks)) }.iter().for_each(|number| counts[*number as usize] += 1);
-    })?;
-    let sum = |key: usize| counts.iter().map(|counts| unsafe { counts.get(key) }).sum::<u32>();
-    let sums = building.each_range(keys, |_, keys| keys.fold((0, 0), |(rows, most), key| (rows + sum(key) as usize, sum(key).max(most))))?;
-    let most = sums.iter().map(|(_, most)| *most).max().unwrap_or(0) as usize;
-    let (before, _) = prefix_sums(&sums.iter().map(|(rows, _)| *rows).collect::<Vec<_>>());
-
-    let starts = building.list::<u32>(keys + 1)?;
-    unsafe { starts.set(keys, building.rows as u32) };
-    building.each_range(keys, |part, keys| {
-        let mut next = before[part] as u32;
-        for key in keys {
-            unsafe { starts.set(key, next) };
-            // From now on, that's where the next row of this thread goes.
-            for counts in &counts {
-                let count = unsafe { counts.get(key) };
-                unsafe { counts.set(key, next) };
-                next += count;
-            }
-        }
-    })?;
-    let places = building.list::<u32>(building.rows)?;
-    building.in_parallel(building.rows, groups.iter().zip(&counts), |(chunks, next)| {
-        let next = unsafe { next.part(0..keys) };
-        let (numbers, places) = unsafe { (numbers.read(rows_of(chunks)), places.part(rows_of(chunks))) };
-        for (number, place) in numbers.iter().zip(places) {
-            *place = next[*number as usize];
-            next[*number as usize] += 1;
-        }
-    })?;
-    Ok((starts, places, most))
 }
 
 /// Puts the values of all chunks together, in their new places if there are any.
@@ -290,7 +242,7 @@ fn scatter<const WIDTH: usize>(from: &[u8], first: usize, places: Option<&[u32]>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::joins::{JoinOptions, KeyFilters, Tables};
+    use crate::joins::{JoinOptions, store::Chunk, KeyFilters, Tables};
     use compiler::Pipeline;
 
     /// Looks up more keys than fit into a batch, without a scan.

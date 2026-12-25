@@ -21,6 +21,7 @@ mod filter;
 mod hash_tables;
 mod index;
 mod lookup;
+mod places;
 mod store;
 mod table;
 

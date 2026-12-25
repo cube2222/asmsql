@@ -48,23 +48,27 @@ impl<'a, 'm> Building<'a, 'm> {
         in_parallel(threads, tasks, self.cancel, || Ok(()), run).map(|_| ())
     }
 
-    /// Runs something for each chunk, given the number of its first row. Returns all results, in the order of the chunks.
-    pub fn each_chunk<R: Send + Default>(&self, run: impl Fn(usize, &Chunk) -> R + Sync) -> Result<Vec<R>> {
-        let results: Vec<Mutex<R>> = self.chunks.iter().map(|_| Mutex::default()).collect();
-        self.in_parallel(self.rows, self.chunks.iter().zip(&results), |((first, chunk), result)| *result.lock().unwrap() = run(*first, chunk))?;
+    /// Runs something for the numbers from 0 to a count. Returns all results in order.
+    pub fn each<R: Send + Default>(&self, size: usize, count: usize, run: impl Fn(usize) -> R + Sync) -> Result<Vec<R>> {
+        let results: Vec<Mutex<R>> = (0..count).map(|_| Mutex::default()).collect();
+        self.in_parallel(size, results.iter().enumerate(), |(number, result)| *result.lock().unwrap() = run(number))?;
         Ok(results.into_iter().map(|result| result.into_inner().unwrap()).collect())
     }
 
+    /// Runs something for each chunk, given the number of its first row.
+    pub fn each_chunk<R: Send + Default>(&self, run: impl Fn(usize, &Chunk) -> R + Sync) -> Result<Vec<R>> {
+        self.each(self.rows, self.chunks.len(), |number| {
+            let (first, chunk) = self.chunks[number];
+            run(first, chunk)
+        })
+    }
+
     /// Splits the numbers from 0 to a count into ranges, and runs something for each of them. The ranges are always the same for the
-    /// same count. Returns all results in order.
+    /// same count.
     pub fn each_range<R: Send + Default>(&self, count: usize, run: impl Fn(usize, Range<usize>) -> R + Sync) -> Result<Vec<R>> {
         let parts = (self.threads * 4).min(count.div_ceil(ENOUGH_FOR_A_THREAD / 4)).max(1);
-        let results: Vec<Mutex<R>> = (0..parts).map(|_| Mutex::default()).collect();
         let size = count.div_ceil(parts);
-        self.in_parallel(count, results.iter().enumerate(), |(number, result)| {
-            *result.lock().unwrap() = run(number, (number * size).min(count)..((number + 1) * size).min(count));
-        })?;
-        Ok(results.into_iter().map(|result| result.into_inner().unwrap()).collect())
+        self.each(count, parts, |number| run(number, (number * size).min(count)..((number + 1) * size).min(count)))
     }
 
     /// Splits the chunks into groups with about the same number of rows.

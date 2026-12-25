@@ -9,8 +9,9 @@
 
 use super::{
     JoinOptions,
-    building::{Building, List, prefix_sums},
+    building::{Building, prefix_sums},
     filter::{Choice, KeyFilter},
+    places::Places,
 };
 use crate::{Result, kernels::key_finder, limit::Reservation, sink::BATCH};
 use compiler::{KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyRows, KeyShape, KeyState, ROWS_PER_STEP};
@@ -92,12 +93,9 @@ pub(super) const NO_KEYS: KeyState = KeyState {
     passed: 0,
 };
 
-/// The number of the key for each row of a table. `None` if all keys are different, and have the number of their row.
-pub(super) type Numbers<'m> = Option<List<'m, u32>>;
-
 impl<'m> Index<'m> {
     /// The strings of the keys have to stay for as long as this is used.
-    pub fn new(building: &Building<'_, 'm>, key: &KeyRows, &JoinOptions { tables, filters, hash_mask, .. }: &JoinOptions) -> Result<(Self, Numbers<'m>)> {
+    pub fn new(building: &Building<'_, 'm>, key: &KeyRows, &JoinOptions { tables, filters, hash_mask, .. }: &JoinOptions) -> Result<(Self, Places<'m>)> {
         let shape = KeyShape { width: key.width, texts: key.texts.clone(), hash_mask };
         if key.width != 1 || building.rows == 0 || tables == Tables::Hashes {
             return Index::hash_table(building, shape, filters);
@@ -118,7 +116,7 @@ impl<'m> Index<'m> {
     }
 
     /// `None` if there are more numbers than there may be for so many different keys.
-    fn bitmap(building: &Building<'_, 'm>, min: i64, range: usize, most: impl Fn(usize) -> usize) -> Result<Option<(Self, Numbers<'m>)>> {
+    fn bitmap(building: &Building<'_, 'm>, min: i64, range: usize, most: impl Fn(usize) -> usize) -> Result<Option<(Self, Places<'m>)>> {
         // Each thread has bits of its own, unless that takes much more memory than the rows.
         let len = range.div_ceil(64);
         let threads = building.threads.min((2 * building.rows).max(SMALL_RANGE / 64) / len).max(1);
@@ -181,7 +179,7 @@ impl<'m> Index<'m> {
                 }
             }
         })?;
-        Ok(Some((index, Some(numbers))))
+        Ok(Some((index, Places::new(building, Some(numbers), keys)?)))
     }
 
     /// Roughly how many nanoseconds it takes to look up a key.

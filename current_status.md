@@ -12,7 +12,9 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
 3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions. **Both started at 19:00,** in the workspaces `order` (windows) and `distinct` (`ROLLUP`), which were free.
 4. **The [14 queries where we're slower](research/20261225-benchmark-results.md#where-were-slower),** at the same time, with a third agent in the workspace `joins`. Only what helps in general, not just for TPC-DS. (Kuba, 19:00) It leaves everything that rewrites plans to the optimizer, and has parked what it had for that in commit `54e91c44`.
-5. **[A proper optimizer](research/20261225-optimizer-plan.md),** after these. The plan has a second version after Kuba's feedback, with much more about planning again while a query runs, and about remote databases. He has to agree to it before anything is built.
+5. **SQLStorm as a test and benchmark:** a script by the main session, now, which is [step 0](research/20261225-optimizer-plan.md#steps) of the optimizer. Only a tenth of its queries may be looked at, see [how we don't overfit](research/20261225-optimizer-plan.md#how-we-dont-overfit).
+6. **A review of the whole codebase,** by an agent that only reads, for cleanups that are really worth it and make later work faster. Kuba sees the list first. The cleanups come once the agents for 3 and 4 are done, and before 7, because they'd be in each other's way otherwise.
+7. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan at about 19:51. One agent for steps 1 to 3, and maybe a second one for 4 and 5. The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
 
 **How to work:**
 
@@ -38,7 +40,6 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
 - **Easy wins that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test. And a `UNION ALL` that's joined with a small table stores its rows first, which takes 205 ms of CPU time against 130 in DuckDB.
-- **The second version of the [plan for an optimizer](research/20261225-optimizer-plan.md#choices).**
 - **On queries that we've never seen, we're slower than DuckDB in [27 of 108](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen).** Mostly because it groups rows before a join.
 - **An as-of join,** for "the latest one before", is only a loose idea so far. (Claude)
 - **Where we're slower than DuckDB or DataFusion,** in [14 of 608 queries](research/20261225-benchmark-results.md#where-were-slower), and why, as far as we know. The largest gaps are in TPC-DS, up to 2.2x. An agent works on them.
@@ -242,7 +243,11 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 12. Window functions and `ROLLUP`
 
-**Next.** Kuba agreed to the [plan](research/20261225-windows-and-rollup-plan.md) on 2026-12-25.
+**Being built.** Kuba agreed to the [plan](research/20261225-windows-and-rollup-plan.md) on 2026-12-25.
+
+### 13. Optimizer
+
+**[Planned](research/20261225-optimizer-plan.md).** Kuba agreed on 2026-12-25. Queries are planned again while they run, from exact numbers and measured time.
 
 ## Where to find things
 

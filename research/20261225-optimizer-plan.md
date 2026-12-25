@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead of only following them.
 
-**Status:** the second version, waiting for Kuba. He likes planning again while a query runs, and the [first questions](#choices) are answered. Nothing is built, apart from an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
+**Status:** Kuba agreed to the second version on 2026-12-25. Step 0 is being built, and the others start once the agents for window functions, `ROLLUP` and slower queries are done. So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -288,5 +288,3 @@ Kuba decided on 2026-12-25:
 3. **Two walks aren't a must.** Planning should take a reasonable time, and quality matters more.
 4. **Planning again while a query runs** is worth going further with, also from measured performance, and by running one part before planning another one.
 5. **Remote databases** have to stay possible.
-
-**Still open:** whether this version is good to build, and whether the script of step 0 can be written now.

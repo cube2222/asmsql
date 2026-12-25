@@ -3,12 +3,17 @@
 
 use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
 use crate::{
-    Aggregate, Arithmetic, Bounds, Column, Comparison, Exact, Expr, ExprKind, FloatFunction, GroupTable, Input, Layout, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, Spread, Step, Type, Value,
+    Aggregate, Arithmetic, Bounds, Column, Comparison, Exact, Expr, ExprKind, FloatFunction, GroupTable, Input, Layout, Middle, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, SortKey, Spread, Step, Type, Value, Ways,
 };
 use std::collections::BTreeSet;
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
+    of_some_rows(ending, None, table).0
+}
+
+/// The same for rows that also pass this condition. The filter of the table has nothing to do with it. Also returns how they are packed.
+fn of_some_rows(ending: &Ending, condition: Option<&Expr>, table: &mut Table) -> (Select, Option<Packing>) {
     let passing = table.bounds.clone();
     let bounds = |number: usize| passing[number];
     let filter_can_fail = table.filter.iter().any(|expr| expr.can_fail(&|number| table.schema.columns[number].bounds()));
@@ -40,12 +45,39 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
             loops.push(steps.build(Input::Batch));
         }
         let mut steps = Steps::default();
+        if let Some(condition) = condition {
+            steps.keep(condition, &mut |steps, input| table.passing_input(steps, input));
+        }
         output = Some(finish(&mut steps, ending, packing.as_ref(), is_checked, &mut |steps, input| table.passing_input(steps, input), &bounds));
         loops.push(steps.build(Input::Buffer { filtered }));
         loops
     });
     let output = output.expect("the loops were made");
-    Select { output: Output { can_fail: rows.all.can_fail() || table.can_fail(), ..output }, rows }
+    (Select { output: Output { can_fail: rows.all.can_fail() || table.can_fail(), ..output }, rows }, packing)
+}
+
+/// Makes the rows of a table for the middle of each group, see [`Middle`]. `then` adds those that are left to a grouping. Their columns are the keys
+/// and the value, but for floats, it's their order. That's all that they are needed for, so rows only have to have it once.
+pub fn middle(keys: &[Expr], value: &Expr, is_distinct: bool, facts: &Facts, table: &mut Table, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> Middle {
+    let outputs: Vec<Expr> = keys.iter().chain([value]).map(|expr| expr.clone().ordered()).collect();
+    let sort: Vec<SortKey> = outputs.iter().map(|expr| SortKey { expr: expr.clone(), descending: false, nulls_first: false }).collect();
+    let present = value.clone().is_null().negated();
+    let condition = Some(&present).filter(|_| facts.bounds(value).nullable);
+    let (select, packing) = of_some_rows(&Ending { sort: &sort, offset: 0, limit: None, outputs: &outputs }, condition, table);
+    let (group_bits, group_texts) = packing.map_or((0, 0), |packing| packing.end(keys.len()));
+
+    let column = |expr: &Expr| {
+        let Bounds { min, max, nullable } = facts.bounds(expr);
+        Column { name: String::new(), ty: expr.ty, nullable, min, max }
+    };
+    let schema = Schema { most_rows: facts.most_rows, estimated_rows: facts.estimated_rows, columns: outputs.iter().map(column).collect(), unsupported: vec![] };
+    let mut left = Table::new(&schema, None);
+    let then = then(&mut left);
+    let scan = left.scan();
+    let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
+    let columns = select.output.columns.iter().copied().enumerate().filter(|(number, _)| needed.contains(number)).collect();
+    let table = GroupTable { scan, columns, width: select.output.width, then };
+    Middle { select, group_bits, group_texts, is_distinct, table }
 }
 
 /// For queries about groups, once they are complete.
@@ -133,14 +165,15 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_chec
         packing.append(steps, is_checked, column);
         let mut steps = Steps::default();
         let mut loaded = vec![None; packing.words];
-        (columns, width) = row(&mut steps, ending, &mut |steps, input| packing.input(steps, &mut loaded, input, input.bounds(bounds)), bounds);
+        let is_there = |number: &Expr| packing.is_key(number);
+        (columns, width) = row(&mut steps, ending, &mut |steps, input| packing.input(steps, &mut loaded, input, input.bounds(bounds)), bounds, &is_there);
         // Moving rows around costs more than following pointers if they are large.
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let Packing { words, key_bits, keeps_best, .. } = *packing;
         order = Some(Order { words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), output });
     } else {
-        (columns, width) = row(steps, ending, column, bounds);
+        (columns, width) = row(steps, ending, column, bounds, &|_| false);
         order = None;
     }
     Output { can_fail: false, order, offset: ending.offset, limit: ending.limit, columns, width }
@@ -149,11 +182,13 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_chec
 /// The largest rows that are moved when they are sorted. For others, it's a pointer to them.
 pub const MOST_WORDS_TO_MOVE: usize = 2;
 
-/// Adds the steps that append a row to the result, and returns where each column is in it.
-fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn Fn(usize) -> Bounds) -> (Vec<OutputColumn>, usize) {
+/// Adds the steps that append a row to the result, and returns where each column is in it. `is_there` says whether something can be read like a
+/// column.
+fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn Fn(usize) -> Bounds, is_there: &dyn Fn(&Expr) -> bool) -> (Vec<OutputColumn>, usize) {
     let (mut cells, mut columns) = (vec![], vec![]);
     for expr in ending.outputs {
-        let values: Vec<Value> = numbers(expr.simplified(bounds)).iter().map(|number| steps.expression(number, column)).collect();
+        let mut value = |number: &Expr| if is_there(number) { column(steps, number) } else { steps.expression(number, column) };
+        let values: Vec<Value> = numbers(expr.simplified(bounds)).iter().map(&mut value).collect();
         columns.push(add_cells(steps, &mut cells, expr.ty, &values));
     }
     let width = cells.len();
@@ -191,7 +226,7 @@ fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         // A single value isn't enough for a sample.
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
         Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, facts.bounds(&expr.clone().ordered())),
-        Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
+        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
 
@@ -365,7 +400,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &S
             let result = steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value: result, count });
             from_order(steps, result)
         }
-        Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
+        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
 

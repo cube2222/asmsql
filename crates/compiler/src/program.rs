@@ -254,6 +254,11 @@ impl Plan {
             sort = (is_kept || limit.is_some()).then(|| keys.clone());
             below = below.into_input();
         }
+        // Medians have to read a table.
+        let has_median = |operator: &&Plan| matches!(operator, Plan::Aggregate { aggregates, .. } if aggregates.iter().any(|aggregate| aggregate.middle_value().is_some()));
+        if above.iter().any(has_median) && operators(&below).iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) {
+            return None;
+        }
         let mut plan = below;
         if let Some(Plan::Filter { predicate, .. }) = above.first() {
             plan = plan.with_condition(of_inner(predicate));

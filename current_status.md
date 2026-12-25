@@ -726,6 +726,7 @@ While several agents work at once (Kuba, 2026-12-23):
 - **Agents only run the tests and benchmarks that matter most for their part,** because they share 4 cores on the remote machine. They never run the whole benchmark, and compare with other engines only at the end. (Kuba) The main session runs all tests, and the careful benchmarks, after each merge. (Kuba, 2026-12-24)
 - **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`. Changes can merge without a conflict and still not fit together: one track narrowed the bounds of values, and another one relied on the old ones. So after each merge, look for what one side assumes and the other one changes, and test both together.
 - **Tracks shouldn't change the same files.** Expressions and rows overlapped in 20 of them, and moving one on top of the other was a good part of the work. A smaller base with more of the shared parts would have helped.
+- **Never build on the working copy of another agent.** In `jj`, that's a commit as well, but it changes with every edit, and everything on top of it is rebased along. This rewrote four commits of an agent on 2026-12-25, which was undone with `jj op revert`. So agents start a new commit before they pass one on, and look at other workspaces with `--ignore-working-copy`.
 - **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.
 
 ### Other notes

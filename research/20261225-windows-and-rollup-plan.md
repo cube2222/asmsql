@@ -181,7 +181,7 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 
 ## `ROLLUP`, as built
 
-**The first step works** since 2026-12-25: `ROLLUP`, `CUBE`, `GROUPING SETS`, several of them in one `GROUP BY`, and `grouping()`. They can be used with everything else, such as `HAVING`, distinct counts, medians, joins and subqueries. **84 of TPC-DS's 99 queries run now,** and the others only wait for window functions.
+**The first step works** since 2026-12-25: `ROLLUP`, `CUBE`, `GROUPING SETS`, several of them in one `GROUP BY`, and `grouping()`. They can be used with everything else, such as `HAVING`, distinct counts, medians, joins and subqueries. With them, 84 of TPC-DS's 99 queries ran, and 90 since the first step of [windows](#windows-as-built).
 
 **It's fast** since the evening of the same day (steps 2 and 3):
 

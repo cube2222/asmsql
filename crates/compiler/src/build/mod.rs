@@ -20,7 +20,7 @@ mod windows;
 
 use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
 use facts::Facts;
-pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
+pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;

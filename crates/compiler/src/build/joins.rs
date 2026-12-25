@@ -4,7 +4,7 @@ use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{Cop
 use crate::{
     Bounds, Column, ColumnSource, Comparison, Error, Expr, ExprKind, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
     PipelineColumn, Pipelines, Result, Scan, Schema, Stage, TextCondition, Type,
-    joins::{ColumnOf, JoinTable, Running, find, plan_over, without_failing},
+    joins::{ByRow, ColumnOf, JoinTable, Running, find, plan_over, without_failing},
 };
 use std::borrow::Cow;
 
@@ -64,6 +64,18 @@ pub struct LastStage {
     pub most_rows: Option<usize>,
 }
 
+/// Reads finished groups, which only have the numbers of the rows that they belong to in some tables.
+#[derive(Debug)]
+pub struct Fetching {
+    /// Of the table with the groups.
+    pub scan: Scan,
+    /// The rest of the query, as if that table also had the columns of the others.
+    pub pipelines: Pipelines,
+    pub sources: Vec<ColumnSource>,
+    /// These tables, each with the position of the numbers in the scan.
+    pub rows: Vec<(usize, usize)>,
+}
+
 /// The table whose rows are the groups, and whether a row counts for the last one of its matches and all before it, instead of the first one
 /// and all after it.
 #[derive(Clone, Copy, Debug)]
@@ -114,8 +126,8 @@ impl Joins {
     }
 
     /// The pipelines for the last stage. All others are finished, so it's known how many rows there can be.
-    /// `can_run` says whether it may do without some pairs.
-    pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32, can_run: bool) -> Result<LastStage> {
+    /// `can_run` says whether it may do without some pairs. With `by_row`, it's only up to the groups.
+    pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32, can_run: bool, by_row: Option<&ByRow>) -> Result<LastStage> {
         let own_schema = self.stage_schema(stage, finished);
         let mut table = self.scan_with_lookups(&own_schema, stage, finished, vec![]);
         let (matches, marks) = self.matches(&mut table, stage, finished);
@@ -133,7 +145,7 @@ impl Joins {
                     let schema = self.schema_of_running(running, schema, finished);
                     Pipelines::with_running(&plan_over(&running.rest, schema, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
                 }
-                None => Pipelines::new(&plan_over(&self.rest, schema, left_for_the_end.iter().cloned()), hash_mask),
+                None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), schema, left_for_the_end.iter().cloned()), hash_mask),
             }
         };
         let possible = match running {
@@ -160,6 +172,31 @@ impl Joins {
         let scan = Scan { can_end_early: pipelines.scan.can_end_early, best_first, ..table.scan() };
         let running = running.map(|(_, stage)| stage);
         Ok(LastStage { scan, pipelines, sources, matches, links, rest_of, running, most_rows })
+    }
+
+    /// The pipelines for what comes after the groups of the last stage, which are a table with these columns.
+    pub fn fetching(&self, by_row: &ByRow, groups: &Schema, finished: &[Finished], hash_mask: u32) -> Result<Fetching> {
+        let own = groups.columns.len();
+        let fetched = by_row.fetched.iter().map(|(table, number)| {
+            let Bounds { min, max, nullable } = find(*table, finished).columns[number];
+            Column { min, max, nullable: nullable || self.can_be_missing(*table), ..self.tables[*table].schema.columns[*number].clone() }
+        });
+        let schema = Schema { columns: groups.columns.iter().cloned().chain(fetched).collect(), unsupported: vec![], ..*groups };
+        let pipelines = Pipelines::new(&by_row.then_over(schema), hash_mask)?;
+        let columns = &pipelines.scan.columns;
+        let mut table = Table::new(groups, None);
+        let source = |position: usize| match columns[position].number.checked_sub(own) {
+            _ if columns[position].is_calculated(columns) => ColumnSource::Calculated,
+            None => ColumnSource::Scan(table.same_column(columns, position, 0)),
+            Some(number) => {
+                let (table, column) = by_row.fetched[number];
+                ColumnSource::Stored { table, column }
+            }
+        };
+        let sources = (0..columns.len()).map(source).collect();
+        let rows = by_row.tables.iter().enumerate().map(|(number, rows)| (rows.table, table.column(&Expr::column(number, Type::Int32)))).collect();
+        let scan = Scan { enough: pipelines.scan.enough, can_end_early: pipelines.scan.can_end_early, ..table.scan() };
+        Ok(Fetching { scan, pipelines, sources, rows })
     }
 
     /// All other tables have no row for the rows of that table on their own.
@@ -348,6 +385,14 @@ impl Joins {
         }
         let own = self.tables[last.table].schema.columns.len();
         table.bounds[..own].iter().enumerate().for_each(|(number, bounds)| set(last.table, number, *bounds));
+        for (column, of) in schema.columns.iter_mut().zip(&self.columns) {
+            if let ColumnOf::Row(table) = of
+                && let Some(finished) = finished.iter().rfind(|finished| finished.stage.table == *table)
+            {
+                // There can also be the one that stands for no match.
+                column.max = finished.rows as i64;
+            }
+        }
         Schema { most_rows, estimated_rows: self.tables[last.table].schema.estimated_rows.min(most_rows), ..schema }
     }
 

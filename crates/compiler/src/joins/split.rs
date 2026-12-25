@@ -498,7 +498,7 @@ impl Split {
         let without_rows = pipelines(&[&others[..], &late].concat())?;
         // Knowing more about the columns later can only mean that fewer of them are needed. Conditions may be checked before the end.
         let needed = pipelines(&late)?.scan.columns.iter().map(|column| column.number).collect();
-        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, running: None, filters_early }.with_running())
+        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, running: None, filters_early }.with_rows().with_running())
     }
 
     /// Finds the keys of a link, and the tables that have them.

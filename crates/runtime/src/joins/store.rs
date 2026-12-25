@@ -98,13 +98,13 @@ impl<'a> Chunk<'a> {
     }
 }
 
-#[cfg(test)]
 impl<'a> Chunk<'a> {
     /// Rows that only have a key, given its numbers.
-    pub fn with_keys(keys: Vec<i64>, width: usize, memory: &'a QueryMemory) -> Self {
+    pub fn with_keys(keys: Vec<i64>, width: usize, memory: &'a QueryMemory) -> Result<Self> {
         let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
         let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
-        Chunk { rows, room: rows, keys, ranges, order: vec![], columns: vec![], _reservation: memory.reserve(0).unwrap() }
+        let _reservation = memory.reserve(size_of_val(&keys[..]))?;
+        Ok(Chunk { rows, room: rows, keys, ranges, order: vec![], columns: vec![], _reservation })
     }
 }
 

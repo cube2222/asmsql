@@ -23,6 +23,7 @@
 
 mod across;
 mod building;
+mod by_row;
 mod check;
 mod copies;
 mod estimates;
@@ -80,8 +81,19 @@ pub struct JoinOptions {
     /// Whether to first try it with [all conditions of single tables](compiler::Joins::filters_early) before the joins, even if they can fail.
     pub filters_early: bool,
     pub at_once: AtOnce,
+    pub by_row: ByRows,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
+}
+
+/// Whether to group by the rows of a table instead of by its columns, see [`ByRow`](compiler::ByRow).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ByRows {
+    Never,
+    /// If that's probably faster.
+    #[default]
+    Adaptive,
+    Always,
 }
 
 /// Which tables are read at the same time, if none of them needs another one.
@@ -105,6 +117,7 @@ impl Default for JoinOptions {
             running: true,
             filters_early: true,
             at_once: AtOnce::default(),
+            by_row: ByRows::default(),
             hash_mask: u64::MAX,
         }
     }
@@ -158,14 +171,19 @@ impl Engine {
         }
         let samples = Samples::default();
         loop {
-            let stages = (self.options.joins.rule)(joins, &run.finished, &Asked { run: &run, samples: &samples });
+            let asked = Asked { run: &run, samples: &samples };
+            let stages = (self.options.joins.rule)(joins, &run.finished, &asked);
             if !joins.is_valid(&run.finished, &stages) {
                 debug_assert!(false, "{stages:?} after {:?}", run.finished);
                 return Err(compiler::Error::Unsupported("these joins, because no order for them was found".into()).into());
             }
             let stage = &stages[0];
             if stages.len() == 1 {
-                let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask, self.options.joins.running)?;
+                let grouped = asked.grouped_rows(stage);
+                if !grouped.is_empty() {
+                    return run.by_row(stage, &joins.by_row(grouped, &run.finished));
+                }
+                let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask, self.options.joins.running, None)?;
                 return self.run(&LastTable { run: &run, stage, last: &last }, &[(&last.pipelines, self.options.filtering)], memory, cancel);
             }
             if let Some(table) = stage.marks {

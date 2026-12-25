@@ -12,6 +12,7 @@ use crate::{
     limit::{QueryMemory, Reservation},
     sink::{BATCH, NO_STATE, Sink},
 };
+use compiler::Bounds;
 use std::{
     ops::Range,
     slice::from_raw_parts,
@@ -119,7 +120,7 @@ impl<'m> Marks<'m> {
     /// The same as a column of the table, and how many rows are marked.
     pub fn column(&self, table: &StoredTable) -> (StoredColumn, usize) {
         let marks = self.of_rows(table);
-        (StoredColumn::of_marks(&marks), marks.iter().sum::<u32>() as usize)
+        (StoredColumn::of_numbers(&marks, Bounds::new(0, 1)), marks.iter().sum::<u32>() as usize)
     }
 
     /// The rows without a mark.

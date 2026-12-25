@@ -1,6 +1,6 @@
 //! What a query computes, with resolved columns and known types.
 
-use crate::{ConstantText, TextFunction, TextRange, calendar::{self, DateFunction}};
+use crate::{ConstantText, FloatFunction, TextFunction, TextRange, calendar::{self, DateFunction}};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -256,8 +256,12 @@ pub enum ExprKind {
     Cast(Box<Expr>),
     /// Of a date. Fails if the result is one that doesn't exist.
     OfDate { function: DateFunction, value: Box<Expr> },
+    /// A number without its sign. Fails if the type can't have it, which is only possible for the smallest integer.
+    Abs(Box<Expr>),
     /// Of two floats that have its type.
     FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
+    /// Of one of them.
+    OfFloat { function: FloatFunction, value: Box<Expr> },
     /// The closest value of another type, where at least one of the two is a float. See [`converted`].
     Convert(Box<Expr>),
     /// An integer that compares to others of its kind like the float does. Both kinds of zero are the same, and
@@ -383,6 +387,14 @@ impl Expr {
         Expr { ty: left.ty, kind: ExprKind::FloatArithmetic { op, left: Box::new(left), right: Box::new(right) } }
     }
 
+    pub fn abs(self) -> Expr {
+        Expr { ty: self.ty, kind: ExprKind::Abs(Box::new(self)) }
+    }
+
+    pub fn of_float(function: FloatFunction, value: Expr) -> Expr {
+        Expr { ty: value.ty, kind: ExprKind::OfFloat { function, value: Box::new(value) } }
+    }
+
     pub fn convert(self, ty: Type) -> Expr {
         Expr { ty, kind: ExprKind::Convert(Box::new(self)) }
     }
@@ -416,7 +428,7 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
-            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } => vec![value],
+            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
         }
@@ -436,7 +448,9 @@ impl Expr {
             ExprKind::Or(left, right) => ExprKind::Or(change(left), change(right)),
             ExprKind::Cast(value) => ExprKind::Cast(change(value)),
             ExprKind::FloatArithmetic { op, left, right } => ExprKind::FloatArithmetic { op: *op, left: change(left), right: change(right) },
+            ExprKind::OfFloat { function, value } => ExprKind::OfFloat { function: *function, value: change(value) },
             ExprKind::Convert(value) => ExprKind::Convert(change(value)),
+            ExprKind::Abs(value) => ExprKind::Abs(change(value)),
             ExprKind::OfDate { function, value } => ExprKind::OfDate { function: *function, value: change(value) },
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
@@ -466,13 +480,14 @@ impl Expr {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
             ExprKind::Rest(_) | ExprKind::FromFloatOrder(_) => Bounds { nullable, ..self.ty.limits() },
-            ExprKind::FloatArithmetic { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Text(_) => self.ty.limits(),
             ExprKind::Null => Bounds::NULL,
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
             ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.results(bounds[0], bounds[1]).within(self.ty.limits()) },
+            ExprKind::Abs(_) => Bounds { nullable, ..Exact::from(bounds[0]).abs().within(self.ty.limits()) },
             ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
             ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
             ExprKind::FloatOrder(value) => {
@@ -508,6 +523,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Arithmetic { op, left, right } => !op.range(left.bounds(input), right.bounds(input)).fits(self.ty.limits()),
             ExprKind::Cast(value) => !Exact::from(value.bounds(input)).fits(self.ty.limits()),
+            ExprKind::Abs(value) => !Exact::from(value.bounds(input)).abs().fits(self.ty.limits()),
             ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty),
             ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
             _ => false,
@@ -691,9 +707,9 @@ pub fn float_order(bits: i64, ty: ColumnType) -> i64 {
     }
 }
 
-/// 10 to the power of the scale.
-pub fn power_of_ten(scale: u8) -> f64 {
-    format!("1e{scale}").parse().unwrap()
+/// The closest float to it.
+pub fn power_of_ten(exponent: impl Into<u32>) -> f64 {
+    format!("1e{}", exponent.into()).parse().unwrap()
 }
 
 /// Whether some value of a type has no counterpart in another one, where at least one of the two is a float.
@@ -832,6 +848,12 @@ impl From<Bounds> for Exact {
 impl Exact {
     pub fn fits(self, limits: Bounds) -> bool {
         limits.contains(self.min) && limits.contains(self.max)
+    }
+
+    /// The same numbers without their signs.
+    pub fn abs(self) -> Exact {
+        let [a, b] = [self.min.abs(), self.max.abs()];
+        Exact { min: if self.min <= 0 && self.max >= 0 { 0 } else { a.min(b) }, max: a.max(b) }
     }
 
     /// What's left once everything outside of the limits has failed.

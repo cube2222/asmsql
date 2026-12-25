@@ -128,6 +128,17 @@ impl Steps {
                 let bounds = Bounds { nullable: bounds.nullable, ..exact.within(expr.ty.limits()) };
                 self.add_bounded(bounds, |out| Step::Limit { out, value, check })
             }
+            ExprKind::Abs(value) => {
+                let mut value = self.expression(value, column);
+                let (nullable, Bounds { max, .. }) = (self.bounds(value).nullable, expr.ty.limits());
+                if !Exact::from(self.bounds(value)).abs().fits(expr.ty.limits()) {
+                    let (before, check) = (value, Check { min: -max, max, when: self.when() });
+                    let bounds = Bounds { nullable, ..Exact::from(self.bounds(value)).within(Bounds::new(-max, max)) };
+                    value = self.add_bounded(bounds, |out| Step::Limit { out, value: before, check });
+                }
+                let bounds = Bounds { nullable, ..Exact::from(self.bounds(value)).abs().within(Bounds::ANY) };
+                self.add_bounded(bounds, |out| Step::Abs { out, value })
+            }
             ExprKind::OfDate { function, value } => {
                 let mut value = self.expression(value, column);
                 let bounds = self.bounds(value);
@@ -142,6 +153,11 @@ impl Steps {
             ExprKind::FloatArithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
                 self.float_arithmetic(*op, left, right, expr.ty)
+            }
+            ExprKind::OfFloat { function, value } => {
+                let value = self.expression(value, column);
+                let bounds = Bounds { nullable: self.any_nullable(&[value]), ..expr.ty.limits() };
+                self.add_bounded(bounds, |out| Step::OfFloat { out, function: *function, value, ty: expr.ty.stored() })
             }
             ExprKind::Convert(from) => {
                 let value = self.expression(from, column);

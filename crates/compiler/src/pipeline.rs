@@ -43,7 +43,10 @@
 //!
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, KeyCondition, TextCondition, TextFunction, Type, conversion_can_fail};
+use crate::{
+    Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, FloatFunction, KeyCondition, TextCondition, TextFunction, Type,
+    conversion_can_fail,
+};
 use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
@@ -621,8 +624,12 @@ pub enum Step {
     Arithmetic { out: Value, op: Arithmetic, left: Value, right: Value, check: Option<Check> },
     /// The same value, if it passes the check.
     Limit { out: Value, value: Value, check: Check },
+    /// The number without its sign, which certainly fits.
+    Abs { out: Value, value: Value },
     /// With the bits of floats that are stored like this, and so is the result. Null if either side is.
     FloatArithmetic { out: Value, op: Arithmetic, left: Value, right: Value, ty: ColumnType },
+    /// The same for a single float.
+    OfFloat { out: Value, function: FloatFunction, value: Value, ty: ColumnType },
     /// See [`converted`](crate::converted). Fails if there's no such value, but only where `when` is true, if it's set.
     Convert { out: Value, value: Value, from: Type, to: Type, when: Option<Value> },
     /// Of a date. The result certainly fits.
@@ -766,6 +773,7 @@ impl Step {
             Step::Arithmetic { check, .. } => check.is_some(),
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
+            Step::Abs { .. } | Step::OfFloat { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
             Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
@@ -793,7 +801,9 @@ impl Step {
             | Step::Assume { out, .. }
             | Step::Arithmetic { out, .. }
             | Step::Limit { out, .. }
+            | Step::Abs { out, .. }
             | Step::FloatArithmetic { out, .. }
+            | Step::OfFloat { out, .. }
             | Step::Convert { out, .. }
             | Step::OfDate { out, .. }
             | Step::CompareFloats { out, .. }
@@ -838,7 +848,7 @@ impl Step {
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
             Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
-            Step::Extreme { value, .. } => vec![*value],
+            Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::OfFloat { value, .. } => vec![*value],
             Step::Assume { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
@@ -944,6 +954,8 @@ impl fmt::Display for Step {
             Step::Arithmetic { out, op, left, right, check: Some(check) } => write!(f, "{out} = {left} {op:?} {right}{check}"),
             Step::Limit { out, value, check } => write!(f, "{out} = {value}{check}"),
             Step::FloatArithmetic { out, op, left, right, ty } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),
+            Step::Abs { out, value } => write!(f, "{out} = {value} without its sign"),
+            Step::OfFloat { out, function, value, ty } => write!(f, "{out} = {function:?} of {value} as float in {ty:?}"),
             Step::Convert { out, value, from, to, when } => {
                 write!(f, "{out} = {value} from {from} to {to}")?;
                 when.map_or(Ok(()), |when| write!(f, ", can only fail if {when}"))

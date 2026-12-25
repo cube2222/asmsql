@@ -2,6 +2,20 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 06:26: an hour lost
+
+**The machine ran out of memory, and nothing moved from 05:33 to 06:25.** I had started a fifth agent. Together, they ran six compilers and several large tests at once, which is too much for 15 GB. Builds of two minutes took 50.
+
+That was my mistake, and I also noticed it late. Now only two builds or large tests run at the same time, and the others wait for their turn. Nothing is lost except for the time.
+
+**Where things are:**
+
+- **Subqueries:** all 22 TPC-H queries run in the agent's version, and 52 of TPC-DS's 99, all with DuckDB's results. That waits for the joins.
+- **Joins:** all kinds work, also without an equality. The agent is testing, and merging the newest `main`.
+- **Casts from text** are done, and being tested for `main`.
+- **zstd:** our own decompressor is close to done.
+- **The JSON type** has just started.
+
 ## 05:03: subqueries, `WITH`, `VALUES` and `SELECT 42`
 
 **Every subquery that doesn't depend on the outer query works now:**

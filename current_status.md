@@ -13,7 +13,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Running in the workspace `order`. The agent first defines how a plan describes them, which has to be passed on to the agent for 3 |
 | 3 | **All other subqueries:** the column "Subqueries" there | Running in the workspace `joins`. Both report after each step, and each step is merged on its own. The first one, [subqueries on their own](research/20261225-subqueries-plan.md#subqueries-on-their-own-as-built), is done. The second one needs the agent for 2 to be merged first |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
-| 5 | **The [JSON type](#10-json-type)** | Has a [detailed plan](research/20261225-json-type-plan.md). Needs the casts from 9 |
+| 5 | **The [JSON type](#10-json-type)** | Running in the workspace `json-type`, with this [plan](research/20261225-json-type-plan.md) |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
 | 7 | **`WITH RECURSIVE`** at the very end. All other kinds of `WITH` work | |
 | 8 | **[zstd](#6-zstd)** in Parquet files | Files can be read with the C library since 2026-12-25. An agent in the workspace `json` measures it, and tries [our own decompressor](research/20261225-zstd-plan.md#2-our-own-decompressor) |
@@ -24,8 +24,9 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **Don't wait for an agreement.** For 5 to 9, Kuba asked for the features, so write a detailed plan into the notes as usual, say in it that Kuba hasn't seen the details, and build it. Where there's a choice, check DuckDB and DataFusion, and pick what's reasonable.
 - **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first, and push it with `main`. Kuba looks at it from time to time. (Kuba)
 - **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
-- **Three or four agents at a time,** if they don't change the same files. 4 needs a quiet machine.
-- **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, and `a460597e9dba9dc30` for zstd. The two for joins from before are finished.
+- **At most four agents at a time,** if they don't change the same files. 4 needs a quiet machine.
+- **Every build and larger test goes through `local/heavy.sh`,** with its full path, also those of the main session: `/home/ubuntu/sql-asm-compiler/local/heavy.sh cargo test -j 2 ...`. Only two of them run at the same time. Without that, the machine ran out of memory with five agents, and nothing moved from 05:33 to 06:25.
+- **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, `a460597e9dba9dc30` for zstd, and `af22dba75e16f3eea` for the JSON type. The two for joins from before are finished.
 - **What Kuba decided** on 2026-12-25, before leaving:
   - **`main` can be pushed** from time to time during these hours, after merges that pass all tests. After that, each push needs a yes again.
   - **zstd:** first with the usual C library, so that such files can be read. Then an agent tries a decompressor of our own, which only goes in if whole queries get faster, as for Snappy.
@@ -741,6 +742,7 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Things that cost time before:**
 
+- With too many builds at once, the remote machine runs out of memory without any error. Programs then get read from the disk again and again, and a build of 2 minutes takes 50. `cat /proc/pressure/io` shows it right away: `full avg60` was above 50. `local/heavy.sh` prevents it, and isn't checked in.
 - On the remote machine, `/tmp` is in memory, with a quota of 7.7 GB for everything together. Several Cargo build folders in there filled it, and tests failed. Put them under `target/` instead.
 - `scripts/compare/compare.py` can't show differences below about 3%, because each process is a bit faster or slower than others. For less, start at least 10 processes per version, compare their medians, and include the old version twice to see the noise. A single thread (`taskset -c 2`) shows extra work best, but hides waiting.
 - With 16 GB of memory, `cargo bench -p cli -- all` keeps so much in memory that large files can drop out of the page cache. `csv, count` then took 2,287 instead of 76 ms, in DuckDB as well. If a time looks strange, repeat that query on its own.

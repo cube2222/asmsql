@@ -52,7 +52,7 @@ mod tests {
         for (words, bits, key_bits) in [(1, 8, 40), (1, 0, 20), (2, 64, 100), (2, 70, 128), (3, 5, 64), (5, 66, 130)] {
             for (rows, groups, most) in [(0, 1, 1), (1, 1, 5), (3000, 4, 2), (3000, 200, 1), (100_000, 30, 7), (100_000, 3, 40_000)] {
                 let of = FirstOfGroups { bits, texts: 0, rows: most };
-                let order = Order { words, key_bits, texts: vec![], strings: vec![], errors: vec![], keeps_best: false, first_of_each: Some(of), first: None, output: Pipeline::default() };
+                let order = Order { words, key_bits, texts: vec![], strings: vec![], errors: vec![], keeps_best: false, first_of_each: Some(of), first: None, windows: None, output: Pipeline::default() };
                 let query = Output { can_fail: false, order: None, offset: 0, limit: None, columns: vec![], width: 1 };
                 let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
                 let stop = Stop::new(&cancel);

@@ -86,7 +86,7 @@ impl Joins {
         let (mut plan, mut is_first) = (groups.filtered(Some(having)), true);
         for operator in above {
             plan = if is_first { operator.again(plan, &moved) } else { operator.again(plan, &Expr::clone) };
-            is_first &= !matches!(operator, Plan::Aggregate { .. } | Plan::Project { .. });
+            is_first &= !operator.has_own_columns();
         }
         Running { table, rest: plan, key }
     }

@@ -79,7 +79,8 @@ impl Plan {
         Some(plan)
     }
 
-    /// An expression about the columns of the result, in terms of the tables. `None` if it's about aggregates, or if there's a limit.
+    /// An expression about the columns of the result, in terms of the tables. `None` if it's about aggregates or window functions, or if there's a
+    /// limit.
     fn before_grouping(&self, expr: Expr) -> Option<Expr> {
         match self {
             Plan::Scan { .. } | Plan::Join { .. } => Some(expr),
@@ -90,6 +91,7 @@ impl Plan {
                 let is_about_keys = expr.column_numbers().iter().all(|number| *number < keys.len() && sets.iter().all(|set| set.contains(number)));
                 is_about_keys.then(|| expr.with_columns(&|number| keys[number].clone())).and_then(|expr| input.before_grouping(expr))
             }
+            Plan::Window { input, .. } => self.about_partitions(&expr).and_then(|expr| input.before_grouping(expr)),
         }
     }
 
@@ -102,7 +104,7 @@ impl Plan {
                 Some(predicate)
             }
             Plan::Scan { .. } | Plan::Join { .. } => None,
-            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.take_filter(),
+            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.take_filter(),
         }
     }
 

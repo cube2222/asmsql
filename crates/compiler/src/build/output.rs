@@ -1,7 +1,7 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
+use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}, windows::NumberedRows};
 use crate::{
     Aggregate, Arithmetic, Bounds, Column, Comparison, Exact, Expr, ExprKind, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, Layout, Middle, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, SortKey, Spread, Step, Type, Value, Ways,
 };
@@ -16,7 +16,7 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
 fn of_some_rows(ending: &Ending, condition: Option<&Expr>, table: &mut Table) -> (Select, Option<Packing>) {
     let passing = table.facts();
     let bounds = |number: usize| passing.bounds[number];
-    let packing = Packing::new(ending, passing.estimated_rows, table.filter_can_fail(), &bounds);
+    let packing = Packing::new(ending, ending.needed(&passing), passing.estimated_rows, table.filter_can_fail(), &bounds);
     let best = packing.as_ref().filter(|packing| packing.keeps_best);
     if let Some(best) = best {
         let mut steps = Steps::default();
@@ -47,7 +47,7 @@ fn of_some_rows(ending: &Ending, condition: Option<&Expr>, table: &mut Table) ->
         if let Some(condition) = condition {
             steps.keep(condition, &mut |steps, input| table.passing_input(steps, input));
         }
-        output = Some(finish(&mut steps, ending, packing.as_ref(), is_checked, &mut |steps, input| table.passing_input(steps, input), &bounds));
+        output = Some(finish(&mut steps, ending, packing.as_ref(), is_checked, &mut |steps, input| table.passing_input(steps, input), &passing));
         loops.push(steps.build(Input::Buffer { filtered }));
         loops
     });
@@ -62,7 +62,7 @@ pub fn middle(keys: &[Expr], value: &Expr, is_distinct: bool, facts: &Facts, tab
     let sort: Vec<SortKey> = outputs.iter().map(|expr| SortKey { expr: expr.clone(), descending: false, nulls_first: false }).collect();
     let present = value.clone().is_null().negated();
     let condition = Some(&present).filter(|_| facts.bounds(value).nullable);
-    let (select, packing) = of_some_rows(&Ending { sort: &sort, first_of_each: None, offset: 0, limit: None, outputs: &outputs }, condition, table);
+    let (select, packing) = of_some_rows(&Ending { sort: &sort, first_of_each: None, offset: 0, limit: None, windows: None, outputs: &outputs }, condition, table);
     let (group_bits, group_texts) = packing.map_or((0, 0), |packing| packing.end(keys.len()));
 
     let column = |expr: &Expr| {
@@ -106,9 +106,9 @@ impl Complete<'_> {
         self.view.map_or(self.query.having.as_ref(), |view| view.having.as_ref())
     }
 
-    fn rows(&self) -> [usize; 2] {
-        let known = |facts: &Facts| [facts.most_rows, facts.estimated_rows];
-        self.view.map_or_else(|| known(&facts(self.query, self.facts)), |view| known(&view.facts))
+    /// What's known about the groups, by the columns of the query.
+    fn facts(&self) -> Facts {
+        self.view.map_or_else(|| facts(self.query, self.facts), |view| view.facts.clone())
     }
 
     /// Whether there's only one, which isn't in a hash table.
@@ -123,7 +123,7 @@ impl Complete<'_> {
 
 /// For queries about groups, once they are complete.
 pub fn of_groups(complete: Complete, ending: &Ending) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
-    if ending.sort.iter().map(|key| &key.expr).chain(ending.outputs).chain(complete.having()).any(|expr| expr.needs_table()) {
+    if ending.exprs().into_iter().chain(complete.having()).any(|expr| expr.needs_table()) {
         return through_table(complete, ending);
     }
     let mut steps = Steps::default();
@@ -131,16 +131,18 @@ pub fn of_groups(complete: Complete, ending: &Ending) -> (Pipeline, Option<Box<G
     let bounds = |number: usize| complete.bounds(number);
     // A single row doesn't have to be sorted.
     let having_can_fail = complete.having().is_some_and(|having| having.can_fail(&bounds));
-    let packing = if complete.is_single() { None } else { Packing::new(ending, complete.rows()[1], having_can_fail, &bounds) };
+    let is_sorted = !complete.is_single() || ending.windows.is_some();
+    let facts = complete.facts();
+    let packing = if is_sorted { Packing::new(ending, ending.needed(&facts), facts.estimated_rows, having_can_fail, &bounds) } else { None };
     // Before filtering, because a sum that doesn't fit is an error for every group. If nothing is filtered, most
     // aggregates can wait until they're needed, so that not all of them need a register at the same time.
     let is_filtered = complete.having().is_some() || packing.as_ref().is_some_and(|packing| packing.keeps_best);
-    let needed = columns(ending.sort.iter().map(|key| &key.expr).chain(ending.outputs), &bounds);
+    let needed = columns(ending.exprs(), &bounds);
     for number in (0..complete.types().len()).filter(|number| is_filtered || !needed.contains(number)) {
         groups.column(&mut steps, number);
     }
     groups.filter(&mut steps);
-    let output = finish(&mut steps, ending, packing.as_ref(), false, &mut |steps, input| groups.input(steps, input), &bounds);
+    let output = finish(&mut steps, ending, packing.as_ref(), false, &mut |steps, input| groups.input(steps, input), &facts);
     let rows = Pipeline { layout: complete.stored.layout.clone(), loops: vec![steps.build(complete.input())], ..Pipeline::default() };
     let output = Output { can_fail: rows.can_fail(), ..output };
     (rows, None, output)
@@ -151,7 +153,7 @@ fn through_table(complete: Complete, ending: &Ending) -> (Pipeline, Option<Box<G
     let schema = as_table(complete);
     let mut table = Table::new(&schema, complete.having());
     // A single row doesn't have to be sorted.
-    let sort = if complete.is_single() { &[][..] } else { ending.sort };
+    let sort = if complete.is_single() && ending.windows.is_none() { &[][..] } else { ending.sort };
     let Select { rows, output } = of_rows(&Ending { sort, ..*ending }, &mut table);
     let (pipeline, table) = group_table(complete, table, rows);
     let can_fail = output.can_fail || pipeline.can_fail();
@@ -164,7 +166,7 @@ pub fn as_table(complete: Complete) -> Schema {
         let Bounds { min, max, nullable } = complete.bounds(number);
         Column { name: String::new(), ty, nullable, min, max }
     };
-    let [most_rows, estimated_rows] = complete.rows();
+    let Facts { most_rows, estimated_rows, .. } = complete.facts();
     Schema { most_rows, estimated_rows, columns: complete.types().into_iter().enumerate().map(column).collect(), unsupported: vec![] }
 }
 
@@ -192,24 +194,38 @@ pub fn group_table<T>(complete: Complete, table: Table, then: T) -> (Pipeline, G
     (rows, GroupTable { scan, columns, width, then })
 }
 
-/// Adds the steps that make a row. `is_checked` says whether something before has skipped all rows that aren't good enough.
-fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_checked: bool, column: &mut ColumnStep, bounds: &dyn Fn(usize) -> Bounds) -> Output {
+/// Adds the steps that make a row. `is_checked` says whether something before has skipped all rows that aren't good enough. The facts are about
+/// the columns here.
+fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_checked: bool, column: &mut ColumnStep, facts: &Facts) -> Output {
+    let bounds = &|number: usize| facts.bounds[number];
     let (columns, width, order);
     if let Some(packing) = packing {
         packing.append(steps, is_checked, column);
         let mut steps = Steps::default();
-        let mut loaded = vec![None; packing.words];
-        let is_there = |number: &Expr| packing.is_key(number);
-        (columns, width) = row(&mut steps, ending, &mut |steps, input| packing.input(steps, &mut loaded, input, input.bounds(bounds)), bounds, &is_there);
-        // Moving rows around costs more than following pointers if they are large.
-        let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
+        let (input, windows);
+        if let Some(plan) = &ending.windows {
+            let mut rows = NumberedRows::new(plan, packing, facts);
+            windows = Some(rows.windows());
+            rows.filter(&mut steps);
+            let known = rows.all_bounds();
+            (columns, width) = row(&mut steps, ending, &mut |steps, input| rows.input(steps, input), &|number| known[number], &|_| false);
+            input = Input::Numbered;
+        } else {
+            let mut loaded = vec![None; packing.words];
+            let mut load = |steps: &mut Steps, word: usize| *loaded[word].get_or_insert_with(|| steps.add(|out| Step::Field { out, field: word }));
+            let is_there = |number: &Expr| packing.is_key(number);
+            (columns, width) = row(&mut steps, ending, &mut |steps, input| packing.input(steps, &mut load, input, input.bounds(bounds)), bounds, &is_there);
+            // Moving rows around costs more than following pointers if they are large.
+            input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
+            windows = None;
+        }
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let Packing { words, key_bits, keeps_best, .. } = *packing;
         let first_of_each = ending.first_of_each.map(|FirstOfKeys { keys, rows }| {
             let (bits, texts) = packing.end(keys);
             FirstOfGroups { bits, texts, rows }
         });
-        order = Some(Order { first_of_each, words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), output });
+        order = Some(Order { first_of_each, words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), windows, output });
     } else {
         (columns, width) = row(steps, ending, column, bounds, &|_| false);
         order = None;
@@ -251,7 +267,7 @@ fn add_cells(steps: &mut Steps, cells: &mut Vec<Value>, ty: Type, values: &[Valu
 
 /// What's known about a key or an aggregate, which are numbered in this order. As for the columns of a table, that's about
 /// the order of floats.
-fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
+pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
     let Some(aggregate) = number.checked_sub(query.keys.len()).map(|number| &query.aggregates[number]) else {
         return facts.bounds(&query.keys[number].clone().ordered());
     };
@@ -391,8 +407,21 @@ fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
     keys
 }
 
+/// What was kept of some rows, for the aggregates of these.
+pub trait Kept {
+    /// Adds the steps that read the numbers of a state, which must be kept.
+    fn read_all(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Vec<Value>;
+
+    /// The same for a state with a single number.
+    fn read(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Value {
+        let numbers = self.read_all(steps, state, bounds);
+        assert_eq!(numbers.len(), 1, "{state:?}");
+        numbers[0]
+    }
+}
+
 /// The value of an aggregate, or both of its numbers if it's text.
-fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, aggregate: &Aggregate) -> [Value; 2] {
+pub fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, aggregate: &Aggregate) -> [Value; 2] {
     if let Aggregate::Min(value) | Aggregate::Max(value) = aggregate
         && value.ty.is_text()
     {
@@ -406,7 +435,7 @@ fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, 
     [aggregated_number(steps, query, facts, stored, aggregate); 2]
 }
 
-fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, aggregate: &Aggregate) -> Value {
+fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, aggregate: &Aggregate) -> Value {
     let count = |steps: &mut Steps, expr: &Expr| stored.read(steps, &State::count(expr, facts), facts.count_bounds());
     let null_if_none = |steps: &mut Steps, value, count| {
         let bounds = Bounds { nullable: true, ..steps.bounds(value) };
@@ -470,7 +499,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &S
 }
 
 /// The average square of the distance from the average, or the root of that.
-fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, of: &Expr, kind: Spread) -> Value {
+fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, of: &Expr, kind: Spread) -> Value {
     let float = Type::Float64;
     let as_float = |steps: &mut Steps, number| steps.convert(number, Type::Int64, float);
     let (count, squares, mut divisor);
@@ -511,7 +540,7 @@ fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &Stored, of: 
 }
 
 /// The sum of an expression. If that may not fit in 64 bits, it has two halves, as in `Step::Whole`.
-fn sum(steps: &mut Steps, facts: &Facts, stored: &Stored, expr: &Expr) -> (Value, Option<Value>) {
+fn sum(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, expr: &Expr) -> (Value, Option<Value>) {
     let sum = Sum::of(expr, facts);
     let Sum { factor, offset, .. } = sum;
     let (low, high) = match sum.state(facts) {
@@ -557,17 +586,9 @@ fn unchecked(steps: &mut Steps, op: Arithmetic, left: Value, right: Value) -> Va
     steps.add_bounded(bounds, |out| Step::Arithmetic { out, op, left, right, check: None })
 }
 
-impl Stored {
-    /// Adds the steps that read the numbers of a state, which must be kept.
+impl Kept for Stored {
     fn read_all(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Vec<Value> {
         let fields = self.fields(state).unwrap_or_else(|| unreachable!("{state:?} is kept"));
         fields.map(|field| steps.add_bounded(bounds, |out| Step::Field { out, field })).collect()
-    }
-
-    /// The same for a state with a single number.
-    fn read(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Value {
-        let numbers = self.read_all(steps, state, bounds);
-        assert_eq!(numbers.len(), 1, "{state:?}");
-        numbers[0]
     }
 }

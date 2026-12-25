@@ -95,6 +95,11 @@ impl Dialect for QueryDialect {
         false
     }
 
+    /// As in `lag(x IGNORE NULLS)`. DuckDB only has that, and the parser only knows the one after the brackets there.
+    fn supports_window_function_null_treatment_arg(&self) -> bool {
+        true
+    }
+
     fn is_identifier_start(&self, char: char) -> bool {
         DuckDbDialect.is_identifier_start(char)
     }

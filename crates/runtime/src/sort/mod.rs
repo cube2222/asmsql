@@ -18,6 +18,7 @@ mod middles;
 mod part;
 mod parts;
 mod texts;
+mod windows;
 
 use crate::{
     Result,
@@ -29,6 +30,7 @@ use crate::{
 use compiler::{GroupState, Order, Place, SortState, Sorter};
 pub use firsts::firsts;
 pub use middles::middles;
+pub use windows::windows;
 use part::{Sorted, Sorting};
 use parts::{Part, split};
 use std::{ops::Range, ptr::{null, null_mut}};
@@ -118,13 +120,12 @@ fn with_tasks<T>(
     let piece_size = options.part_size.next_multiple_of(words);
     let mut pieces: Vec<&mut [i64]> = chunks.iter_mut().flat_map(|chunk| chunk.pieces(piece_size)).collect();
     // If the table is in this order already, or in the opposite one, then so are the parts.
-    let known = if order.texts.is_empty() {
+    if order.texts.is_empty() {
         pieces.sort_unstable_by_key(|piece| piece[0] as u64);
-        are_apart(&pieces, order, threads, cancel)?.then(|| vec![Known::Nothing; pieces.len()])
     } else {
         pieces.sort_unstable_by(|a, b| unsafe { order.compare(Place::START, a, b) });
-        texts::if_apart(&pieces, order, threads, cancel)?
-    };
+    }
+    let known = if_apart(&pieces.iter().map(|piece| &**piece).collect::<Vec<_>>(), order, threads, cancel)?;
     let mut all;
     let mut tasks: Vec<Task> = if let Some(known) = known {
         let mut start = 0;
@@ -143,8 +144,16 @@ fn with_tasks<T>(
     run(tasks)
 }
 
-/// Whether all keys of a piece come before those of the next one, so that they can be sorted on their own.
-fn are_apart(pieces: &[&mut [i64]], order: &Order, threads: usize, cancel: &Cancel) -> Result<bool> {
+/// If all keys of a piece come before those of the next one, so that they can be sorted on their own, this is what's known about each of them.
+fn if_apart(pieces: &[&[i64]], order: &Order, threads: usize, cancel: &Cancel) -> Result<Option<Vec<Known>>> {
+    if order.texts.is_empty() {
+        return Ok(are_apart(pieces, order, threads, cancel)?.then(|| vec![Known::Nothing; pieces.len()]));
+    }
+    texts::if_apart(pieces, order, threads, cancel)
+}
+
+/// The same if there's no text.
+fn are_apart(pieces: &[&[i64]], order: &Order, threads: usize, cancel: &Cancel) -> Result<bool> {
     let words = order.words;
     let ignored = 64 - order.key_bits.min(64);
     // Rows with the same first word are only the same if there are no other words to compare.
@@ -156,7 +165,7 @@ fn are_apart(pieces: &[&mut [i64]], order: &Order, threads: usize, cancel: &Canc
         })
     };
     // For most tables, some of the rows are enough to see that they overlap.
-    let some_rows = |piece: &&mut [i64]| {
+    let some_rows = |piece: &&[i64]| {
         let last = piece.len() / words - 1;
         let words = (0..=SOME_ROWS).map(|i| piece[last * i / SOME_ROWS * words] as u64);
         words.fold((u64::MAX, 0), |(least, largest), word| (least.min(word), largest.max(word)))

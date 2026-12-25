@@ -22,7 +22,7 @@ use crate::{
 };
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Text};
+use compiler::{FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Text, Windows};
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
@@ -88,6 +88,12 @@ impl<'a> Results<'a> {
         self.query.order.as_ref().filter(|order| order.keeps_best)
     }
 
+    /// If the result has window functions.
+    fn windows(&self) -> Option<(&'a Order, &'a Windows)> {
+        let order = self.query.order.as_ref()?;
+        Some((order, order.windows.as_ref()?))
+    }
+
     /// Once all threads together have enough rows, others can only be better than the worst of these. That's known
     /// long before a single thread has enough to find a better bound.
     fn first_bound(&self, order: &Order, rows: &[i64]) {
@@ -142,7 +148,7 @@ impl<'a> Chunk<'a> {
     }
 
     /// How many numbers there's room for.
-    fn room(&self) -> usize {
+    pub fn room(&self) -> usize {
         self.numbers.capacity() - self.numbers.len() - CHUNK_SLACK
     }
 
@@ -251,6 +257,10 @@ impl<'a> Writer<'a> {
             } else if before + new >= *needed {
                 self.enough();
             }
+        } else if self.shared.windows().is_some() {
+            // The order of the table decides about rows with the same place.
+            self.add_piece(start);
+            self.keep_texts(new)?;
         } else if let Some(order) = self.shared.best() {
             if self.shared.stop.bound() == u64::MAX {
                 self.shared.first_bound(order, &numbers[numbers.len() - new..]);
@@ -514,6 +524,14 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
         texts.push(writer.texts);
     }
     let Output { order, columns, width, offset, .. } = shared.query;
+    // All rows of a morsel are from the same thread, which has them in order.
+    pieces.sort_by_key(|(morsel, _)| *morsel);
+    let pieces = pieces.into_iter().map(|(_, piece)| piece).collect();
+    if let Some((order, windows)) = shared.windows() {
+        let (parts, pieces) = sort::windows(shared, order, windows, &options.sort, chunks, pieces, options.threads, cancel)?;
+        let rows = Rows::new(columns.clone(), *width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect());
+        return Ok(rows.in_order(pieces).slice(*offset..shared.needed));
+    }
     let parts = match order {
         Some(order) => sort::sort(shared, order, &options.sort, chunks, options.threads, cancel)?,
         None => chunks.into_iter().map(|chunk| chunk.numbers).collect(),
@@ -523,9 +541,7 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
     if order.is_some() {
         return Ok(rows);
     }
-    // All rows of a morsel are from the same thread, which has them in order.
-    pieces.sort_by_key(|(morsel, _)| *morsel);
-    Ok(rows.in_order(pieces.into_iter().map(|(_, piece)| piece).collect()).slice(*offset..shared.needed))
+    Ok(rows.in_order(pieces).slice(*offset..shared.needed))
 }
 
 #[cfg(test)]

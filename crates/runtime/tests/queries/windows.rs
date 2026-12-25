@@ -1,7 +1,8 @@
 //! Window functions, compared with DuckDB.
 
-use crate::{common::*, subqueries::compare_fixed};
+use crate::{common::*, memory::table, subqueries::compare_fixed};
 use compiler::Error;
+use runtime::{Engine, Options, Type};
 
 /// Aggregates over all rows of a partition, which are groupings that are joined with their own rows.
 #[test]
@@ -69,11 +70,212 @@ fn whole_partitions_within_other_queries() {
     ]);
 }
 
+#[test]
+fn with_an_order() {
+    compare_fixed("with-an-order", &[
+        "SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) FROM a",
+        "SELECT id, rank() OVER w, dense_rank() OVER w, percent_rank() OVER w, cume_dist() OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY x)",
+        "SELECT id, rank() OVER (ORDER BY x DESC NULLS FIRST, s), dense_rank() OVER (ORDER BY s, day DESC) FROM a",
+        "SELECT id, ntile(4) OVER (PARTITION BY k ORDER BY id), ntile(1000) OVER (ORDER BY id), ntile(1) OVER (ORDER BY id) FROM a",
+        "SELECT id, lag(x) OVER w, lead(x) OVER w, lag(s, 2) OVER w, lead(s, 3, 'none') OVER w, lag(money, 0) OVER w, lag(day, -1) OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY id)",
+        "SELECT id, lag(x, 1, y) OVER (ORDER BY id), lag(x, k) OVER (ORDER BY id), lead(x + 1, m, 7) OVER (PARTITION BY s ORDER BY id), lag(x, NULL) OVER (ORDER BY id) FROM a",
+        "SELECT id, lag(x IGNORE NULLS) OVER w, lead(s IGNORE NULLS) OVER w, lag(x, 2, 7 IGNORE NULLS) OVER w, lead(x, 3 IGNORE NULLS) OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY id)",
+        "SELECT id, first_value(x) OVER w, last_value(x) OVER w, nth_value(s, 2) OVER w, nth_value(x, k) OVER w FROM a WINDOW w AS (PARTITION BY m ORDER BY id)",
+        "SELECT id, first_value(x IGNORE NULLS) OVER w, last_value(x IGNORE NULLS) OVER w, nth_value(s, 2 IGNORE NULLS) OVER w FROM a WINDOW w AS (PARTITION BY m ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING)",
+        // Up to the last row with the same place, or up to the current one.
+        "SELECT id, sum(x) OVER w, count(*) OVER w, avg(money) OVER w, min(s) OVER w, max(day) OVER w, count(s) OVER w, stddev(x) OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY x)",
+        "SELECT id, sum(x) OVER w, count(*) OVER w, avg(money) OVER w, min(s) OVER w, max(day) OVER w, count(s) OVER w, stddev(x) OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY id ROWS UNBOUNDED PRECEDING)",
+        "SELECT id, sum(x) FILTER (WHERE s <> 'x') OVER (ORDER BY id), max(x) FILTER (WHERE x < 20) OVER (ORDER BY id) FROM a",
+        // Frames that end somewhere else, or are empty.
+        "SELECT id, sum(x) OVER (ORDER BY id ROWS 3 PRECEDING), sum(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING), count(*) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 5 PRECEDING) FROM a",
+        "SELECT id, count(*) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), avg(x) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM a",
+        "SELECT id, sum(x) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING), count(*) OVER (PARTITION BY s ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND 3 FOLLOWING), sum(x) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM a",
+        "SELECT id, max(x) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING), min(s) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING) FROM a",
+        "SELECT id, first_value(id) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING), last_value(id) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) FROM a",
+        // Without an order, all rows have the same place.
+        "SELECT id, rank() OVER (PARTITION BY k), dense_rank() OVER (), percent_rank() OVER (), cume_dist() OVER (PARTITION BY k), sum(x) OVER (PARTITION BY k RANGE CURRENT ROW) FROM a",
+        "SELECT id, rank() OVER (ORDER BY 1), rank() OVER (PARTITION BY k ORDER BY k) FROM a",
+        // Several sorts, next to whole partitions, and what comes after that.
+        "SELECT id, rank() OVER (ORDER BY x), rank() OVER (PARTITION BY k ORDER BY m), sum(x) OVER (PARTITION BY k), count(DISTINCT x) OVER (PARTITION BY k), rank() OVER (PARTITION BY k ORDER BY m, x DESC) FROM a",
+        "SELECT upper(s) || '!', rank() OVER (ORDER BY upper(s)), upper(lag(s) OVER (ORDER BY id)) FROM a",
+        "SELECT id, x, row_number() OVER (PARTITION BY k ORDER BY x, id) AS n FROM a QUALIFY n <= 2 ORDER BY id",
+        "SELECT id FROM a QUALIFY row_number() OVER (PARTITION BY k ORDER BY x DESC, id) = 1",
+        "SELECT id FROM a ORDER BY lag(x) OVER (ORDER BY id), id LIMIT 7",
+        "SELECT DISTINCT dense_rank() OVER (ORDER BY k) FROM a WHERE x > 0",
+        "SELECT k, sum(x), rank() OVER (ORDER BY sum(x)), sum(sum(x)) OVER (ORDER BY k) FROM a GROUP BY k HAVING count(*) > 1",
+        "SELECT count(*), rank() OVER (ORDER BY count(*)), lag(count(*)) OVER () FROM a",
+        "SELECT a.id, b.id, rank() OVER (PARTITION BY a.k ORDER BY b.x) FROM a LEFT JOIN b ON a.k = b.k AND a.m = b.m",
+        "SELECT n, count(*) FROM (SELECT rank() OVER (PARTITION BY k ORDER BY x) AS n FROM a) AS t GROUP BY n",
+        "SELECT * FROM (SELECT id, k, sum(x) OVER (PARTITION BY k ORDER BY id) AS n FROM a) AS t WHERE k IN (2, 3) AND n > 5",
+        "SELECT count(*) FROM (SELECT rank() OVER (PARTITION BY k ORDER BY x) AS n FROM a) AS t",
+        "SELECT id, (SELECT max(n) FROM (SELECT rank() OVER (ORDER BY x) AS n FROM b WHERE b.k = a.k) AS t) FROM a",
+        "SELECT id, (SELECT lag(id) OVER (ORDER BY id) FROM b WHERE b.k = a.k ORDER BY id DESC LIMIT 1) FROM a",
+    ]);
+}
+
+// ---- Random queries ----
+
+/// A window function with a random window, about some of these columns. The table also has an `id`, which is different in all rows. Everything that
+/// depends on the order of rows with the same place gets it as the last key.
+fn random_window(columns: &[TestColumn], windows: &[String], random: &mut Random) -> String {
+    let name = |random: &mut Random| random.pick(columns).name.clone();
+    let window = random.pick(windows).clone();
+    let with_id = format!("{window}{} id", if window.contains("ORDER BY") { "," } else { " ORDER BY" });
+    let order = if random.below(2) == 0 { window.clone() } else { with_id.clone() };
+    let count = |random: &mut Random| random.pick(&["0", "1", "2", "7", "100"]).to_string();
+    let mut frame = |units: &str, starts_with_partition: bool| {
+        let end = |end: usize, random: &mut Random| match end {
+            0 => "UNBOUNDED PRECEDING".to_string(),
+            1 => format!("{} PRECEDING", count(random)),
+            2 => "CURRENT ROW".into(),
+            3 => format!("{} FOLLOWING", count(random)),
+            _ => "UNBOUNDED FOLLOWING".into(),
+        };
+        let start = if starts_with_partition { 0 } else { random.below(4) };
+        let last = start.max(1) + random.below(5 - start.max(1));
+        let (start, last) = if units == "RANGE" { (start / 2 * 2, last.div_ceil(2) * 2) } else { (start, last) };
+        format!(" {units} BETWEEN {} AND {}", end(start, random), end(last, random))
+    };
+    let (rows, rows_from_start, groups) = (frame("ROWS", false), frame("ROWS", true), frame("GROUPS", false));
+    let range = frame("RANGE", false);
+    let has_order = order.contains("ORDER BY");
+    let any_frame = random.pick(&[format!("({with_id}{rows})"), if has_order { format!("({order}{groups})") } else { format!("({order})") }, format!("({order}{range})"), format!("({order})")]).clone();
+    let nulls = *random.pick(&["", " IGNORE NULLS"]);
+    match random.below(12) {
+        0 => format!("row_number() OVER ({with_id})"),
+        1 => format!("{}() OVER ({order})", random.pick(&["rank", "dense_rank", "percent_rank", "cume_dist"])),
+        2 => format!("ntile({}) OVER ({with_id})", 1 + random.below(40)),
+        3 | 4 => {
+            let (function, column) = (*random.pick(&["lag", "lead"]), name(random));
+            let rows = count(random);
+            let others = random.pick(&["".to_string(), format!(", {rows}"), format!(", {rows}, {column}")]).clone();
+            // Without any rows in between, nulls count in DuckDB.
+            let nulls = if others.starts_with(", 0") { "" } else { nulls };
+            format!("{function}({column}{others}{nulls}) OVER ({with_id})")
+        }
+        5 | 6 => {
+            let (function, column) = (*random.pick(&["first_value", "last_value", "nth_value"]), name(random));
+            let number = if function == "nth_value" { format!(", {}", 1 + random.below(5)) } else { String::new() };
+            format!("{function}({column}{number}{nulls}) OVER ({with_id}{rows})")
+        }
+        7 => format!("count(*) OVER {any_frame}"),
+        8 => format!("count({}) OVER {any_frame}", name(random)),
+        kind => {
+            let can_add: Vec<&TestColumn> = columns.iter().filter(|column| matches!(column.ty, Type::Int32 | Type::Int64)).collect();
+            let floats: Vec<&TestColumn> = columns.iter().filter(|column| column.ty.is_float() && !column.name.starts_with("extreme")).collect();
+            match kind {
+                9 if !can_add.is_empty() => format!("{}({}) OVER {any_frame}", random.pick(&["sum", "avg"]), random.pick(&can_add).name),
+                10 if !floats.is_empty() => format!("sum({}) OVER ({with_id}{rows_from_start})", random.pick(&floats).name),
+                _ => format!("{}({}) OVER ({with_id}{rows_from_start})", random.pick(&["min", "max"]), name(random)),
+            }
+        }
+    }
+}
+
+fn random_query(columns: &[TestColumn], random: &mut Random) -> String {
+    let some: Vec<TestColumn> = (0..3 + random.below(4)).map(|_| random.pick(columns).clone()).collect();
+    let keys = |count: usize, random: &mut Random| -> Vec<String> { (0..count).map(|_| random.pick(columns).name.clone()).collect() };
+    let windows: Vec<String> = (0..1 + random.below(2)).map(|_| {
+        let (partition, order) = (keys(random.below(3), random), random.below(3));
+        let order: Vec<String> = keys(order, random).iter().map(|key| format!("{key}{}{}", random.pick(&["", " DESC"]), random.pick(&["", " NULLS FIRST", " NULLS LAST"]))).collect();
+        let part = |words: &str, keys: Vec<String>| if keys.is_empty() { String::new() } else { format!("{words} {} ", keys.join(", ")) };
+        format!("{}{}", part("PARTITION BY", partition), part("ORDER BY", order)).trim_end().to_string()
+    }).collect();
+    let functions: Vec<String> = (0..1 + random.below(4)).map(|i| format!("{} AS f{i}", random_window(&some, &windows, random))).collect();
+    let kept: Vec<String> = some.iter().take(random.below(4)).enumerate().map(|(i, column)| format!("{} AS c{i}", column.name)).collect();
+    let mut sql = format!("SELECT {} FROM t", ["id".to_string()].into_iter().chain(kept).chain(functions.iter().cloned()).collect::<Vec<_>>().join(", "));
+    if random.below(4) == 0 {
+        sql += &format!(" WHERE {}", random.pick(&["id % 3 = 0", "id > 100", "small32_some > 20", "id < 0", "repeated64_none = 1001"]));
+    }
+    if random.below(4) == 0 {
+        // A sum that doesn't fit is an error, also in a row that this removes.
+        let filters = ["row_number() OVER (PARTITION BY repeated32_never ORDER BY id) = 1", "f0 IS NOT NULL", "f0 IS NULL OR id % 2 = 0"];
+        sql += &format!(" QUALIFY {}", random.pick(&filters[..if functions.iter().any(|function| function.starts_with("sum")) { 1 } else { 3 }]));
+    }
+    sql
+}
+
+/// Random windows over all kinds of columns. With tiny parts, most partitions go over many of these.
+#[test]
+fn random_windows() {
+    let seed = std::env::var("WINDOW_SEED").map_or(1, |seed| seed.parse().unwrap());
+    let tables: u64 = std::env::var("WINDOW_TABLES").map_or(6, |count| count.parse().unwrap());
+    let mut compared = 0;
+    for seed in seed..seed + tables {
+        let mut random = Random(seed);
+        let rows = *random.pick(&[0, 1, 2, 300, 3000, 9000]);
+        let mut columns = columns(rows, seed);
+        columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
+        let directory = Directory::new(&format!("windows-{seed}"));
+        let setup = create_table(&columns, &directory.0);
+        let queries: Vec<String> = (0..80).map(|_| random_query(&columns, &mut random)).collect();
+        let expected = expected(&setup, &queries);
+        for (name, mut engine) in sorting_engines() {
+            engine.add("t", table(&columns));
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+                compared += 1;
+            }
+        }
+    }
+    println!("compared {compared} results");
+}
+
+/// Rows with the same place stay in the order of the table, whatever the threads do.
+#[test]
+fn ties_stay_in_order() {
+    let rows = 200_000;
+    let mut random = Random(1);
+    let mut column = |name: &str, values: usize, ty: Type| TestColumn {
+        texts: (0..values).map(|i| format!("a longer text {i}")).collect(),
+        ..TestColumn::new(name, ty, (0..rows).map(|_| Some(random.below(values) as i64)).collect(), false)
+    };
+    let mut columns = vec![column("p", 3, Type::Int32), column("o", 50, Type::Int32), column("s", 20, Type::Text), column("wide", 5, Type::Int64)];
+    columns.push(TestColumn::new("down", Type::Int32, (0..rows as i64).map(|i| Some((rows as i64 - i) / 100)).collect(), false));
+    columns.push(TestColumn::new("up", Type::Int32, (0..rows as i64).map(|i| Some(i / 100)).collect(), false));
+    columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
+    for (name, mut engine) in sorting_engines() {
+        engine.add("t", table(&columns));
+        for (window, all) in [
+            ("ORDER BY o", "o"), ("PARTITION BY p ORDER BY o DESC", "p, o DESC"), ("PARTITION BY s", "s"), ("ORDER BY s DESC, o", "s DESC, o"), ("ORDER BY down", "down"), ("ORDER BY up", "up"),
+            ("ORDER BY up DESC", "up DESC"), ("ORDER BY wide * 1000000000000, o", "wide, o"), ("", "1"),
+        ] {
+            for more in ["", ", s", ", s, p, o, wide * 1000000007"] {
+                let count = |sql: &str| rows_of(&engine, sql);
+                let wrong = count(&format!("SELECT count(*) FROM (SELECT id, lag(id) OVER ({window}) AS before, row_number() OVER ({window} {} id) AS n, row_number() OVER ({window}) AS m{more} FROM t) WHERE n <> m", if window.contains("ORDER") { "," } else { "ORDER BY" }));
+                assert_eq!(wrong, 0, "{name}: {all}{more}");
+            }
+        }
+    }
+}
+
+/// The only number of a result.
+fn rows_of(engine: &Engine, sql: &str) -> i128 {
+    let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    rows(&result)[0][0].unwrap()
+}
+
+/// A running sum that doesn't fit into 64 bits is an error, even if a later one would fit again.
+#[test]
+fn running_sums_that_do_not_fit() {
+    let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+    let values = [i64::MAX, 1, -5].map(Some).to_vec();
+    engine.add("t", table(&[TestColumn::new("x", Type::Int64, values, false), TestColumn::new("id", Type::Int64, (0..3).map(Some).collect(), false)]));
+    let run = |window: &str| engine.query(&format!("SELECT sum(x) OVER ({window}) FROM t"));
+    for window in ["ORDER BY id", "ORDER BY id ROWS 1 PRECEDING", "ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"] {
+        assert!(matches!(run(window), Err(runtime::Error::Compiler(Error::SumOverflow))), "{window}");
+    }
+    // The sum up to each row doesn't matter if the frame starts later.
+    for window in ["", "ORDER BY id ROWS CURRENT ROW", "PARTITION BY id", "ORDER BY 1"] {
+        assert_eq!(run(window).unwrap().rows.len(), 3, "{window}");
+    }
+}
+
 /// What can't be right, or isn't possible yet, has an error that says so.
 #[test]
 fn errors() {
     let mut engine = engine();
-    engine.add("t", crate::memory::table(&columns(10, 1)));
+    engine.add("t", table(&[columns(10, 1), vec![TestColumn::new("id", Type::Int64, (0..10).map(Some).collect(), false)]].concat()));
     let error = |sql: &str| match engine.query(sql) {
         Err(runtime::Error::Compiler(error)) => error,
         other => panic!("{sql}: {:?}", other.map(|result| result.names)),
@@ -91,6 +293,26 @@ fn errors() {
         "SELECT count(*) OVER (w) FROM t WINDOW w AS (ROWS 1 PRECEDING)",
         "SELECT count(*) OVER () FROM t WINDOW w AS (), W AS ()",
         "SELECT nothing(1) OVER () FROM t",
+        "SELECT rank() FROM t",
+        "SELECT rank(1) OVER () FROM t",
+        "SELECT ntile(0) OVER (ORDER BY 1) FROM t",
+        "SELECT ntile(id) OVER (ORDER BY 1) FROM t",
+        "SELECT nth_value(id, 0) OVER () FROM t",
+        "SELECT rank() FILTER (WHERE id > 1) OVER () FROM t",
+        "SELECT rank() IGNORE NULLS OVER () FROM t",
+        "SELECT sum(id) IGNORE NULLS OVER () FROM t",
+        "SELECT lag(DISTINCT id) OVER () FROM t",
+        "SELECT lag(id, id IGNORE NULLS) OVER () FROM t",
+        "SELECT lag(id, 1, 'x') OVER () FROM t",
+        "SELECT median(id) OVER (ORDER BY id) FROM t",
+        "SELECT count(DISTINCT id) OVER (ORDER BY id) FROM t",
+        "SELECT count(*) OVER (GROUPS 1 PRECEDING) FROM t",
+        "SELECT count(*) OVER (ORDER BY id ROWS -1 PRECEDING) FROM t",
+        "SELECT count(*) OVER (ORDER BY id ROWS id PRECEDING) FROM t",
+        "SELECT count(*) OVER (ORDER BY id ROWS 1.5 PRECEDING) FROM t",
+        "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t",
+        "SELECT count(*) OVER (ORDER BY id ROWS 1 FOLLOWING) FROM t",
+        "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING) FROM t",
     ] {
         assert!(matches!(error(sql), Error::Unsupported(_)), "{sql}: {:?}", error(sql));
     }

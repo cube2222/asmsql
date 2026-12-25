@@ -400,7 +400,7 @@ enum Way {
 }
 
 /// Where the rows come from that are grouped.
-trait Source {
+pub trait Source {
     /// An expression of the grouping, in terms of the columns that this has.
     fn own(&self, expr: &Expr) -> Expr;
 
@@ -413,7 +413,7 @@ trait Source {
     }
 }
 
-enum Origin {
+pub enum Origin {
     /// It's calculated from the values of the row.
     Values,
     /// The row is a part of a group, which already has it in these fields.
@@ -474,6 +474,11 @@ impl Source for CompleteGroups<'_> {
     }
 }
 
+/// Adds the steps that calculate what's kept of a single row.
+pub fn states_of_row(steps: &mut Steps, source: &mut impl Source, facts: &Facts, stored: &Stored) -> Vec<Value> {
+    Builder { source, facts, stored, hash_mask: 0 }.states_of_row(steps)
+}
+
 /// Makes the steps that add the rows of a source to a grouping.
 struct Builder<'a, S> {
     source: &'a mut S,
@@ -511,10 +516,7 @@ impl<S: Source> Builder<'_, S> {
     fn row(&mut self, steps: &mut Steps, hash: Value, way: Way) {
         let mut keys = self.key_of_row(steps, hash);
         if way == Way::Partition {
-            for kept in &self.stored.states {
-                let state = self.state_of_row(steps, &kept.state);
-                keys.extend(state.unwrap_or_else(|| kept.fields.clone().map(|_| steps.constant(0, Type::Int64)).collect()));
-            }
+            keys.extend(self.states_of_row(steps));
             return steps.push(Step::Push { hash, fields: keys });
         }
         steps.push(Step::FindGroup { hash, keys, often_new: way == Way::AggregateNew });
@@ -544,6 +546,16 @@ impl<S: Source> Builder<'_, S> {
     /// The number of an expression in the current row, or both of them if it's text.
     fn numbers_of_row(&mut self, steps: &mut Steps, expr: &Expr) -> Vec<Value> {
         numbers(self.source.own(expr)).iter().map(|number| self.source.expression(steps, number)).collect()
+    }
+
+    /// All numbers of the states of a group that only has the current row.
+    fn states_of_row(&mut self, steps: &mut Steps) -> Vec<Value> {
+        let mut numbers = vec![];
+        for kept in &self.stored.states {
+            let state = self.state_of_row(steps, &kept.state);
+            numbers.extend(state.unwrap_or_else(|| kept.fields.clone().map(|_| steps.constant(0, Type::Int64)).collect()));
+        }
+        numbers
     }
 
     /// The state of a group that only has the current row. `None` if it's the one without any rows.

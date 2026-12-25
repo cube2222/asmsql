@@ -134,6 +134,15 @@ impl Stored {
         Ok(Stored { layout: Layout { fields, keys: first, texts, marker, size }, hash, tag, keys, derived, states })
     }
 
+    /// For records of single rows, whose fields all have 64 bits. There are no keys, and nothing says whether there's a row.
+    pub fn recorded(states: Vec<State>, facts: &Facts) -> Stored {
+        let mut types = vec![];
+        let states = keep(states, facts, &mut types);
+        let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
+        let (size, texts) = (fields.len() * 8, texts(&[], &states));
+        Stored { layout: Layout { fields, keys: 0, texts, marker: 0, size }, hash: None, tag: None, keys: vec![], derived: vec![], states }
+    }
+
     /// The fields with a state, if it's kept.
     pub fn fields(&self, state: &State) -> Option<Range<usize>> {
         self.states.iter().find(|kept| kept.state == *state).map(|kept| kept.fields.clone())
@@ -203,6 +212,16 @@ fn derive(keys: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
 }
 
 impl State {
+    /// What it's calculated from.
+    pub fn exprs(&self) -> &[Expr] {
+        match self {
+            State::Rows => &[],
+            State::Values(values) => values,
+            State::Sum(value) | State::FloatSum(value) | State::Spread(value) | State::Halves(value) => std::slice::from_ref(value),
+            State::Extreme { value, .. } | State::ExtremeText { value, .. } => std::slice::from_ref(value),
+        }
+    }
+
     /// How its numbers are stored, and what happens to them when two parts of a group are merged.
     fn fields(&self, facts: &Facts) -> Vec<(FieldType, Merge)> {
         let unsigned = |is_small| if is_small { FieldType::Unsigned32 } else { FieldType::Int64 };

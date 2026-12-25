@@ -1,19 +1,15 @@
 //! TPC-DS: 99 queries over 24 tables, most of which have subqueries in all kinds of places.
 
 use super::common::{check, results};
-use compiler::Error;
 use runtime::{Engine, Options};
-use std::{collections::BTreeMap, path::PathBuf};
-
-/// What some queries need that we don't have, and their numbers. The first thing counts that we don't support in each of them.
-const MISSING: [(&str, &[usize]); 1] = [("window functions", &[36, 44, 47, 49, 51, 57, 67, 70, 86])];
+use std::path::PathBuf;
 
 fn queries() -> Vec<(usize, &'static str)> {
     let parts = include_str!("tpcds.sql").split("-- query ").skip(1);
     parts.map(|part| part.split_once('\n').unwrap()).map(|(number, sql)| (number.parse().unwrap(), sql)).collect()
 }
 
-/// All that we support have the same results as in DuckDB, and these are all but the ones above.
+/// All of them have the same results as in DuckDB.
 #[test]
 fn tpcds() {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/data/tpcds/export").canonicalize().unwrap();
@@ -25,26 +21,8 @@ fn tpcds() {
         engine.add(name, engine.open(&[&file]).unwrap());
         setup += &format!("CREATE VIEW {name} AS SELECT * FROM '{}';\n", file.display());
     }
-    let mut missing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut supported = vec![];
-    for (number, sql) in queries() {
-        match engine.query(sql) {
-            Err(runtime::Error::Compiler(Error::Unsupported(what))) => missing.entry(reason(&what)).or_default().push(number),
-            ours => supported.push((number, sql, ours)),
-        }
-    }
-    let sql: Vec<String> = supported.iter().map(|(_, sql, _)| sql.trim_end().to_string()).collect();
-    for ((number, _, ours), expected) in supported.into_iter().zip(results(&setup, &sql)) {
-        check(&format!("query {number}"), ours, &expected.unwrap());
-    }
-    assert_eq!(missing, MISSING.map(|(what, numbers)| (what, numbers.to_vec())).into());
-}
-
-/// What's not supported, from the text of the error.
-fn reason(text: &str) -> &'static str {
-    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    match () {
-        _ if has(&[" OVER ("]) => "window functions",
-        _ => panic!("not supported: {text}"),
+    let sql: Vec<String> = queries().iter().map(|(_, sql)| sql.trim_end().to_string()).collect();
+    for ((number, sql), expected) in queries().into_iter().zip(results(&setup, &sql)) {
+        check(&format!("query {number}"), engine.query(sql), &expected.unwrap());
     }
 }

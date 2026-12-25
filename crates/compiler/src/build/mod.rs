@@ -15,6 +15,7 @@ mod sides;
 mod states;
 mod steps;
 mod totals;
+mod windows;
 
 use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
 use facts::Facts;
@@ -25,6 +26,7 @@ pub use sides::Side;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};
 use steps::Steps;
+use windows::WindowPlan;
 
 /// In 64-bit numbers. That's as far from a pointer as instructions can load from.
 const LARGEST_ROW: usize = 4095;
@@ -67,10 +69,14 @@ impl<'a> Parts<'a> {
             Plan::Sort { input, keys, first_of_each } => (&keys[..], *first_of_each, &**input),
             input => (&[][..], None, input),
         };
+        let (sort, windows, input) = match below_filter(input) {
+            (filter, Plan::Window { input, kept, keys, functions }) => (&keys[..], Some(WindowPlan { kept, functions, filter }), &**input),
+            _ => (sort, None, input),
+        };
         if sort.len() > MOST_SORT_KEYS {
             return Err(Error::Unsupported(format!("sorting by more than {MOST_SORT_KEYS} keys")));
         }
-        let ending = Ending { sort, first_of_each, offset, limit, outputs };
+        let ending = Ending { sort, first_of_each, offset, limit, windows, outputs };
         // Below that, there are groupings, each with a filter for its groups, and the filter of the table.
         let (mut last_filter, mut input) = below_filter(input);
         let mut queries = vec![];
@@ -140,7 +146,22 @@ struct Ending<'a> {
     first_of_each: Option<FirstOfKeys>,
     offset: usize,
     limit: Option<usize>,
+    /// If there are any, the rows are sorted for these, and the outputs are about their columns.
+    windows: Option<WindowPlan<'a>>,
     outputs: &'a [Expr],
+}
+
+impl Ending<'_> {
+    /// What it needs of the rows or groups.
+    fn exprs(&self) -> Vec<&Expr> {
+        let results = self.windows.as_ref().map_or_else(|| self.outputs.iter().collect(), WindowPlan::exprs);
+        self.sort.iter().map(|key| &key.expr).chain(results).collect()
+    }
+
+    /// What it needs of each row after sorting. The facts are about the rows before that.
+    fn needed(&self, facts: &Facts) -> Vec<Expr> {
+        self.windows.as_ref().map_or_else(|| self.outputs.to_vec(), |windows| windows.needed(facts))
+    }
 }
 
 /// The columns that are needed for expressions, by number.

@@ -1,0 +1,616 @@
+//! Calculates window functions. The rows are sorted by their partition and then by the order, and after that, a few passes over neighboring rows
+//! give the values of all functions, see [`Windows`].
+//!
+//! Every part is sorted by one thread, which goes right on with the partitions that are completely inside. Partitions that go over several parts
+//! have to wait until all of these are sorted:
+//!
+//! ```text
+//! part 1        part 2     part 3
+//! a a b b c c | c c c c | c c d d e
+//!     ↑                       ↑      right after sorting
+//! ↑ ↑     ↑ ↑   ↑ ↑ ↑ ↑   ↑ ↑     ↑  once everything is sorted
+//! ```
+//!
+//! If there are many rows in one of those, several threads take some of them each. First, each one only finds out how many groups its rows have, and
+//! what they add up to. Then it's quick to go through these in order, and after that, every thread knows where its rows start.
+//!
+//! Rows with the same place in the order stay in the one that they came in, so the same query always has the same result.
+
+use super::{Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task, if_apart, middles::Groups, parts::split, run, tasks};
+use crate::{
+    Result,
+    kernels::compile,
+    limit::{QueryMemory, Reservation},
+    result::Piece,
+    rows::{Chunk, Results},
+    schedule::{Cancel, in_parallel},
+    sink::{GroupKernel, NO_STATE},
+};
+use backend::Kernel;
+use compiler::{GroupState, MOST_LEVELS, Order, Place, SortState, Sorter, WindowFn, WindowKernel, WindowState, Windows, add_records, group_size};
+use std::{
+    cmp::Reverse,
+    ops::Range,
+    ptr::{null, null_mut},
+    slice::{from_raw_parts, from_raw_parts_mut},
+    sync::OnceLock,
+};
+
+/// How many rows a thread works on at once, if they are in several partitions. Everything about them stays in the cache then.
+const AT_ONCE: usize = 1 << 12;
+
+/// Pieces of the table with fewer numbers are put together before they are sorted.
+const SMALL_PIECE: usize = 1 << 12;
+
+/// The largest size of a new chunk of the result, in numbers, unless a few rows need more.
+const LARGEST_CHUNK: usize = 1 << 17;
+
+/// All rows of the result, and where they are in there, in order. `pieces` says where the rows are in the chunks, in the order of the table.
+pub fn windows(shared: &Results, order: &Order, windows: &Windows, options: &SortOptions, chunks: Vec<Chunk>, pieces: Vec<Piece>, threads: usize, cancel: &Cancel) -> Result<(Vec<Vec<i64>>, Vec<Piece>)> {
+    let words = order.words;
+    let count = pieces.iter().map(|piece| piece.numbers.len()).sum::<usize>() / words;
+    if count == 0 {
+        return Ok((vec![], vec![]));
+    }
+    let calculation = &Calculation::new(shared, order, windows);
+    let small = joined(&chunks, &pieces, shared.memory)?;
+    let pieces: Vec<&[i64]> = small.iter().flat_map(|piece| piece.numbers(&chunks).chunks(options.part_size.next_multiple_of(words))).collect();
+    let is_sorted = order.key_bits == 0 && order.texts.is_empty();
+    let known = if is_sorted { Some(vec![Known::Constant; pieces.len()]) } else { if_apart(&pieces, order, threads, cancel)? };
+    let mut all;
+    let mut to_sort: Vec<(Task, Option<&[i64]>)> = if let Some(known) = known {
+        // They only have to be next to each other.
+        all = Chunk::new(count * words, shared.memory)?;
+        let parts = pieces.iter().zip(known).map(|(piece, known)| Part { size: piece.len(), known, place: Place::START }).collect();
+        let place = unsafe { from_raw_parts_mut(all.numbers.as_mut_ptr(), count * words) };
+        tasks(0, place, words, parts).zip(&pieces).map(|(task, piece)| (task, Some(*piece))).collect()
+    } else {
+        let parts;
+        (all, parts) = split(&pieces, order, Place::START, options, shared.memory, threads, cancel)?;
+        tasks(0, &mut all.numbers, words, parts).flat_map(|task| task.divide(options.part_size.next_multiple_of(words), words)).map(|task| (task, None)).collect()
+    };
+    let rows = Rows { first: to_sort[0].0.rows.as_mut_ptr(), words };
+    to_sort.sort_by_key(|(task, _)| Reverse(task.rows.len()));
+    let start = || Ok((Sorting::new(order, options, shared.memory), Worker::new(calculation), vec![]));
+    let sorted = in_parallel(threads.min(to_sort.len()), to_sort.into_iter(), cancel, start, |(sorting, worker, edges), (task, source)| {
+        if let Some(source) = source {
+            task.rows.copy_from_slice(source);
+        }
+        let mut done = |start: usize, sorted: Sorted| {
+            let count = worker.put(sorted, rows.from(start));
+            worker.part(start, rows.from(start), count, edges)
+        };
+        match task.known {
+            Known::Constant | Known::Sorted => done(task.start, Sorted::Rows(task.rows)),
+            Known::Nothing | Known::Reversed => sorting.run(task, &(0..usize::MAX), &mut done),
+        }
+    })?;
+    drop((small, chunks));
+
+    let mut made = Made::default();
+    let mut edges: Vec<Range<usize>> = vec![];
+    for (_, worker, more) in sorted {
+        made.append(worker.made);
+        edges.extend(more);
+    }
+    edges.sort_by_key(|edge| edge.start);
+    let is_same = |a: &Range<usize>, b: &Range<usize>| a.end == b.start && calculation.partition.same(rows.row(a.end - 1), rows.row(b.start));
+    let partitions = edges.chunk_by(is_same).map(|edges| edges[0].start..edges[edges.len() - 1].end).collect();
+    calculation.whole_partitions(partitions, rows, options.part_size.div_ceil(words), threads, cancel, &mut made)?;
+    Ok(made.in_order())
+}
+
+// ---- Rows ----
+
+/// Rows that are next to each other. They have numbers, starting with 0.
+#[derive(Clone, Copy)]
+struct Rows {
+    first: *mut i64,
+    words: usize,
+}
+
+// Threads only change different ones.
+unsafe impl Send for Rows {}
+unsafe impl Sync for Rows {}
+
+impl Rows {
+    fn from(self, row: usize) -> Rows {
+        Rows { first: self.first.wrapping_add(row * self.words), ..self }
+    }
+
+    fn row(&self, row: usize) -> &[i64] {
+        unsafe { from_raw_parts(self.from(row).first, self.words) }
+    }
+}
+
+/// Some rows as they came in, or copies of them.
+enum Joined<'a> {
+    Direct(Piece),
+    Copied(Chunk<'a>),
+}
+
+impl Joined<'_> {
+    fn numbers<'c>(&'c self, chunks: &'c [Chunk]) -> &'c [i64] {
+        match self {
+            Joined::Direct(Piece { part, numbers }) => &chunks[*part].numbers[numbers.clone()],
+            Joined::Copied(chunk) => &chunk.numbers,
+        }
+    }
+}
+
+/// Puts small pieces together. If few rows pass a filter, there can be very many of them.
+fn joined<'a>(chunks: &[Chunk], pieces: &[Piece], memory: &'a QueryMemory) -> Result<Vec<Joined<'a>>> {
+    let is_small = |piece: &Piece| piece.numbers.len() < SMALL_PIECE;
+    let mut joined = vec![];
+    for same in pieces.chunk_by(|a, b| is_small(a) && is_small(b)) {
+        if let [only] = same {
+            joined.push(Joined::Direct(only.clone()));
+            continue;
+        }
+        let mut chunk = Chunk::new(same.iter().map(|piece| piece.numbers.len()).sum(), memory)?;
+        same.iter().for_each(|Piece { part, numbers }| chunk.numbers.extend_from_slice(&chunks[*part].numbers[numbers.clone()]));
+        joined.push(Joined::Copied(chunk));
+    }
+    Ok(joined)
+}
+
+/// Rows of the result, and the numbers of the first row that each piece is about.
+#[derive(Default)]
+struct Made<'a> {
+    chunks: Vec<Chunk<'a>>,
+    pieces: Vec<(usize, Piece)>,
+}
+
+impl<'a> Made<'a> {
+    /// Where the next rows go, which need this many numbers at most.
+    fn room(&mut self, numbers: usize, memory: &'a QueryMemory) -> Result<*mut i64> {
+        if self.chunks.last().is_none_or(|chunk| chunk.room() < numbers) {
+            let last = self.chunks.last().map_or(0, |chunk| chunk.numbers.capacity());
+            self.chunks.push(Chunk::new(numbers.max((2 * last).min(LARGEST_CHUNK)), memory)?);
+        }
+        Ok(self.chunks.last_mut().expect("it was just added").numbers.spare_capacity_mut().as_mut_ptr().cast())
+    }
+
+    /// Adds the rows that were written there, given the end.
+    fn add(&mut self, first_row: usize, end: *const i64) {
+        let part = self.chunks.len() - 1;
+        let numbers = &mut self.chunks[part].numbers;
+        let start = numbers.len();
+        unsafe { numbers.set_len(end.offset_from(numbers.as_ptr()) as usize) };
+        if numbers.len() > start {
+            self.pieces.push((first_row, Piece { part, numbers: start..numbers.len() }));
+        }
+    }
+
+    fn append(&mut self, more: Made<'a>) {
+        let before = self.chunks.len();
+        self.pieces.extend(more.pieces.into_iter().map(|(row, piece)| (row, Piece { part: before + piece.part, ..piece })));
+        self.chunks.extend(more.chunks);
+    }
+
+    fn in_order(mut self) -> (Vec<Vec<i64>>, Vec<Piece>) {
+        self.pieces.sort_unstable_by_key(|(row, _)| *row);
+        (self.chunks.into_iter().map(|chunk| chunk.numbers).collect(), self.pieces.into_iter().map(|(_, piece)| piece).collect())
+    }
+}
+
+// ---- Calculating ----
+
+/// What's the same for all threads.
+struct Calculation<'a, 'q> {
+    shared: &'q Results<'a>,
+    windows: &'q Windows,
+    /// Tells whether two rows are in the same partition.
+    partition: Groups<'q>,
+    /// How many numbers a record has.
+    fields: usize,
+    find_groups: Kernel,
+    /// Adds up records, and either puts the sum up to each of them in its place, or only returns the last one.
+    add_up: OnceLock<Kernel>,
+    total: OnceLock<Kernel>,
+    records: Option<GroupKernel<'q>>,
+    lists: Vec<GroupKernel<'q>>,
+    output: GroupKernel<'q>,
+}
+
+/// Where groups start among some rows.
+#[derive(Default)]
+struct Found {
+    /// See [`WindowState::flags`] and [`WindowState::groups`].
+    flags: Vec<u8>,
+    groups: Vec<Vec<u64>>,
+    /// How many groups there are at each level.
+    counts: [u64; MOST_LEVELS],
+}
+
+const NO_WINDOW_STATE: WindowState =
+    WindowState { first: 0, flags: null_mut(), groups: [null_mut(); MOST_LEVELS], counts: [0; MOST_LEVELS], is_start: 0, before: null_mut(), records: null(), lists: null() };
+
+/// Comes after the last row of a list.
+const AFTER_ALL: u64 = i64::MAX as u64;
+
+impl<'a, 'q> Calculation<'a, 'q> {
+    fn new(shared: &'q Results<'a>, order: &'q Order, windows: &'q Windows) -> Self {
+        let Windows { levels, records, fields, lists } = windows;
+        let find_groups = WindowKernel::FindGroups { words: order.words, levels: levels.clone(), texts: order.texts.iter().map(|text| text.at).collect() };
+        Calculation {
+            shared,
+            windows,
+            partition: Groups { order, bits: levels[0].bits, texts: levels[0].texts },
+            fields: fields.len(),
+            find_groups: compile(|| find_groups.generate()),
+            add_up: OnceLock::new(),
+            total: OnceLock::new(),
+            records: records.as_ref().map(GroupKernel::new),
+            lists: lists.iter().map(GroupKernel::new).collect(),
+            output: GroupKernel::new(&order.output),
+        }
+    }
+
+    fn levels(&self) -> usize {
+        self.windows.levels.len()
+    }
+
+    /// Finds the groups of some rows. The first one starts new groups if that's set, and is compared with the one before it otherwise. The numbers of
+    /// groups start with 0 here.
+    ///
+    /// # Safety
+    /// There has to be room for the flags of these rows.
+    unsafe fn find_groups(&self, rows: Rows, range: Range<usize>, is_start: bool, flags: *mut u8, groups: &mut Vec<Vec<u64>>) -> [u64; MOST_LEVELS] {
+        groups.resize_with(self.levels(), Vec::new);
+        let mut state = WindowState { first: range.start as u64, flags, is_start: is_start as u64, ..NO_WINDOW_STATE };
+        for (level, groups) in groups.iter_mut().enumerate() {
+            groups.clear();
+            // One more is written after each group, and the end comes last.
+            groups.reserve((range.len() + 1) * group_size(level, self.levels()));
+            state.groups[level] = groups.as_mut_ptr();
+        }
+        unsafe { self.find_groups.function::<WindowFn>()(rows.from(range.start).first, range.len(), &mut state) };
+        for (level, groups) in groups.iter_mut().enumerate() {
+            unsafe { groups.set_len(state.counts[level] as usize * group_size(level, self.levels())) };
+        }
+        state.counts
+    }
+
+    /// Makes the records of some rows.
+    ///
+    /// # Safety
+    /// There has to be room for these.
+    unsafe fn records(&self, rows: Rows, range: Range<usize>, output: *mut i64) -> Result<()> {
+        let Some(kernel) = &self.records else { return Ok(()) };
+        let windows = WindowState { first: range.start as u64, ..NO_WINDOW_STATE };
+        unsafe { kernel.run(rows.from(range.start).first.cast(), range.len(), &mut GroupState { output, windows: &windows, ..NO_STATE }) }
+    }
+
+    /// Adds up the records of some rows, starting with those that `before` has. In the end, that's what all of them add up to. `writes` says whether
+    /// the records are replaced by the sums up to them.
+    ///
+    /// # Safety
+    /// They have to be there, and so do the flags of all rows.
+    unsafe fn add_up(&self, records: *mut i64, range: Range<usize>, flags: *mut u8, before: &mut [i64], writes: bool) {
+        if before.is_empty() {
+            return;
+        }
+        let kernel = if writes { &self.add_up } else { &self.total };
+        let kernel = kernel.get_or_init(|| compile(|| WindowKernel::AddUp { fields: self.windows.fields.clone(), writes }.generate()));
+        let mut state = WindowState { first: range.start as u64, flags, before: before.as_mut_ptr(), ..NO_WINDOW_STATE };
+        unsafe { kernel.function::<WindowFn>()(records, range.len(), &mut state) };
+    }
+
+    /// The rows for each list, without an end.
+    fn lists(&self, rows: Rows, range: Range<usize>, lists: &mut Vec<Vec<u64>>) -> Result<()> {
+        lists.resize_with(self.lists.len(), Vec::new);
+        let windows = WindowState { first: range.start as u64, ..NO_WINDOW_STATE };
+        for (kernel, list) in self.lists.iter().zip(lists) {
+            list.clear();
+            list.reserve(range.len() + 1);
+            let mut state = GroupState { output: list.as_mut_ptr().cast(), windows: &windows, ..NO_STATE };
+            unsafe {
+                kernel.run(rows.from(range.start).first.cast(), range.len(), &mut state)?;
+                list.set_len(state.output.offset_from(list.as_ptr().cast()) as usize);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the rows of the result, once everything that they need is known.
+    fn output(&self, start: usize, rows: Rows, range: Range<usize>, known: WindowState, lists: &[Vec<u64>], made: &mut Made<'a>) -> Result<()> {
+        let output = made.room(range.len() * self.shared.query.width, self.shared.memory)?;
+        let lists: Vec<*const u64> = lists.iter().map(|list| list.as_ptr()).collect();
+        let windows = WindowState { first: range.start as u64, lists: lists.as_ptr(), ..known };
+        let mut state = GroupState { output, windows: &windows, ..NO_STATE };
+        unsafe { self.output.run(rows.from(range.start).first.cast(), range.len(), &mut state)? };
+        made.add(start + range.start, state.output);
+        Ok(())
+    }
+
+    /// Partitions that go over several parts, or that could have. Large ones are split between threads.
+    fn whole_partitions(&self, partitions: Vec<Range<usize>>, rows: Rows, at_once: usize, threads: usize, cancel: &Cancel, made: &mut Made<'a>) -> Result<()> {
+        let mut large = vec![];
+        let mut steps: Vec<Step> = vec![];
+        for partition in partitions {
+            if partition.len() <= at_once {
+                steps.push(Step::Small(partition));
+                continue;
+            }
+            let ranges = (0..partition.len()).step_by(at_once).map(|start| start..partition.len().min(start + at_once));
+            steps.extend(ranges.map(|range| Step::Large(large.len(), range)));
+            large.push(Large::new(self, partition)?);
+        }
+        let start = || Ok((Worker::new(self), vec![]));
+        let done = in_parallel(threads.min(steps.len()), steps.into_iter(), cancel, start, |(worker, segments), step| match step {
+            Step::Small(partition) => worker.partition(partition.start, rows.from(partition.start), partition.len()),
+            Step::Large(number, range) => {
+                segments.push((number, large[number].start_segment(self, rows, range)?));
+                Ok(())
+            }
+        })?;
+        let mut segments: Vec<(usize, Segment)> = vec![];
+        for (worker, more) in done {
+            made.append(worker.made);
+            segments.extend(more);
+        }
+        if segments.is_empty() {
+            return Ok(());
+        }
+        segments.sort_by_key(|(number, segment)| (*number, segment.rows.start));
+        for (number, segment) in &mut segments {
+            large[*number].add_segment(self, segment);
+        }
+        large.iter_mut().for_each(Large::finish);
+        // What the records add up to is needed for all rows before the first one of them is done.
+        let segments = &segments;
+        in_parallel(threads.min(segments.len()), segments.iter(), cancel, || Ok(()), |(), (number, segment)| {
+            large[*number].add_up(self, segment);
+            Ok(())
+        })?;
+        let done = in_parallel(threads.min(segments.len()), segments.iter(), cancel, || Ok(Made::default()), |made, (number, segment)| {
+            large[*number].output(self, rows, segment, made)
+        })?;
+        done.into_iter().for_each(|more| made.append(more));
+        Ok(())
+    }
+}
+
+/// What a thread does next.
+enum Step {
+    /// All of a partition.
+    Small(Range<usize>),
+    /// Some rows of a large one.
+    Large(usize, Range<usize>),
+}
+
+/// What a thread has for the rows that it's working on.
+struct Worker<'a, 'q, 'c> {
+    calculation: &'c Calculation<'a, 'q>,
+    found: Found,
+    /// Starts with a record that only has zeros.
+    records: Vec<i64>,
+    lists: Vec<Vec<u64>>,
+    /// Rows in the right order, before they can go to their place.
+    gathered: Vec<i64>,
+    made: Made<'a>,
+}
+
+impl<'a, 'q, 'c> Worker<'a, 'q, 'c> {
+    fn new(calculation: &'c Calculation<'a, 'q>) -> Self {
+        Worker { calculation, found: Found::default(), records: vec![], lists: vec![], gathered: vec![], made: Made::default() }
+    }
+
+    /// Moves sorted rows to where they stay, unless they are there already. Returns how many there are.
+    fn put(&mut self, sorted: Sorted, place: Rows) -> usize {
+        let words = place.words;
+        let sorted = match sorted {
+            Sorted::Rows(rows) => rows,
+            Sorted::Pairs(pairs) => {
+                let numbers = pairs.len() / 2 * words;
+                self.gathered.clear();
+                self.gathered.reserve(numbers);
+                let mut state = SortState { output: self.gathered.as_mut_ptr().cast(), ..NO_SORT_STATE };
+                unsafe {
+                    run(Sorter::Gather { words }, pairs, 2, &mut state);
+                    self.gathered.set_len(numbers);
+                }
+                &self.gathered
+            }
+        };
+        if sorted.as_ptr() != place.first {
+            unsafe { place.first.copy_from_nonoverlapping(sorted.as_ptr(), sorted.len()) };
+        }
+        sorted.len() / words
+    }
+
+    fn find_groups(&mut self, rows: Rows, count: usize) {
+        let Found { flags, groups, counts } = &mut self.found;
+        flags.clear();
+        flags.reserve(count);
+        *counts = unsafe { self.calculation.find_groups(rows, 0..count, true, flags.as_mut_ptr(), groups) };
+        end_groups(groups, *counts, count);
+    }
+
+    /// The partitions that are completely inside of these rows. The first and the last one may not be, so they are added to the edges.
+    fn part(&mut self, start: usize, rows: Rows, count: usize, edges: &mut Vec<Range<usize>>) -> Result<()> {
+        let is_same = |a: usize, b: usize| self.calculation.partition.same(rows.row(a), rows.row(b));
+        let first = first_different(count, |row| is_same(0, row));
+        edges.push(start..start + first);
+        if first == count {
+            return Ok(());
+        }
+        let last = count - first_different(count - first, |row| is_same(count - 1, count - 1 - row));
+        edges.push(start + last..start + count);
+        if first == last {
+            return Ok(());
+        }
+        let (start, rows) = (start + first, rows.from(first));
+        self.find_groups(rows, last - first);
+        let size = group_size(0, self.calculation.levels());
+        let partitions = self.found.counts[0] as usize;
+        let first_row = |found: &Found, partition: usize| found.groups[0][partition * size] as usize;
+        let mut next = 0;
+        while next < partitions {
+            let most = first_row(&self.found, next) + AT_ONCE;
+            // At least one of them.
+            let more = first_different(partitions - next, |more| first_row(&self.found, next + more + 1) <= most);
+            self.output(start, rows, next..next + more)?;
+            next += more;
+        }
+        Ok(())
+    }
+
+    /// The same for the rows of a single partition.
+    fn partition(&mut self, start: usize, rows: Rows, count: usize) -> Result<()> {
+        self.find_groups(rows, count);
+        self.output(start, rows, 0..1)
+    }
+
+    fn output(&mut self, start: usize, rows: Rows, partitions: Range<usize>) -> Result<()> {
+        let Worker { calculation, found, records, lists, made, .. } = self;
+        let (levels, fields) = (calculation.levels(), calculation.fields);
+        let partition = |number: usize| &found.groups[0][number * levels..][..levels];
+        let range = partition(partitions.start)[0] as usize..partition(partitions.end)[0] as usize;
+        let mut counts = [0; MOST_LEVELS];
+        counts[0] = partitions.start as u64;
+        counts[1..levels].copy_from_slice(&partition(partitions.start)[1..]);
+
+        records.clear();
+        records.reserve((range.len() + 1) * fields);
+        records.resize(fields, 0);
+        let first = unsafe { records.as_mut_ptr().add(fields) };
+        let flags = found.flags.as_ptr().cast_mut();
+        unsafe {
+            calculation.records(rows, range.clone(), first)?;
+            calculation.add_up(first, range.clone(), flags, &mut vec![0; fields], true);
+        }
+        calculation.lists(rows, range.clone(), lists)?;
+        lists.iter_mut().for_each(|list| list.push(AFTER_ALL));
+        let known = found.state(counts, first.wrapping_sub(range.start * fields));
+        calculation.output(start, rows, range, known, lists, made)
+    }
+}
+
+impl Found {
+    /// What pipelines need to know about rows. `counts` are the groups that start before them.
+    fn state(&self, counts: [u64; MOST_LEVELS], records: *const i64) -> WindowState {
+        let mut groups = [null_mut(); MOST_LEVELS];
+        groups.iter_mut().zip(&self.groups).for_each(|(pointer, groups)| *pointer = groups.as_ptr().cast_mut());
+        WindowState { flags: self.flags.as_ptr().cast_mut(), groups, counts, records, ..NO_WINDOW_STATE }
+    }
+}
+
+/// Adds the group that would start after the last row.
+fn end_groups(groups: &mut [Vec<u64>], counts: [u64; MOST_LEVELS], rows: usize) {
+    let levels = groups.len();
+    for (level, groups) in groups.iter_mut().enumerate() {
+        groups.push(rows as u64);
+        groups.extend(&counts[level + 1..levels]);
+    }
+}
+
+/// How many of the first ones are the same, if all after these are different. Looks further and further away, so it's quick for a few as well as for
+/// many. The first one is always the same.
+fn first_different(count: usize, is_same: impl Fn(usize) -> bool) -> usize {
+    let (mut same, mut step) = (0, 1);
+    while same + step < count && is_same(same + step) {
+        (same, step) = (same + step, step * 2);
+    }
+    let mut different = count.min(same + step);
+    while same + 1 < different {
+        let middle = same + (different - same) / 2;
+        if is_same(middle) { same = middle } else { different = middle }
+    }
+    different
+}
+
+// ---- Partitions for several threads ----
+
+/// A partition with so many rows that several threads work on it.
+struct Large<'a> {
+    rows: Range<usize>,
+    found: Found,
+    /// Like in [`Worker`].
+    records: Chunk<'a>,
+    lists: Vec<Vec<u64>>,
+    /// What all records so far add up to.
+    sums: Vec<i64>,
+    _reservation: Reservation<'a>,
+}
+
+/// Some of its rows.
+struct Segment {
+    rows: Range<usize>,
+    /// Without numbers for what's before them.
+    groups: Vec<Vec<u64>>,
+    counts: [u64; MOST_LEVELS],
+    lists: Vec<Vec<u64>>,
+    /// First what its own records add up to, and then what those before it do.
+    sums: Vec<i64>,
+}
+
+impl<'a> Large<'a> {
+    fn new(calculation: &Calculation<'a, '_>, rows: Range<usize>) -> Result<Self> {
+        let (count, memory) = (rows.len(), calculation.shared.memory);
+        let mut records = Chunk::new((count + 1) * calculation.fields, memory)?;
+        records.numbers.resize(calculation.fields, 0);
+        let found = Found { flags: Vec::with_capacity(count), groups: vec![vec![]; calculation.levels()], counts: [0; MOST_LEVELS] };
+        Ok(Large { rows, found, records, lists: vec![vec![]; calculation.lists.len()], sums: vec![0; calculation.fields], _reservation: memory.reserve(count)? })
+    }
+
+    /// The record of a row, which only one thread uses at a time.
+    fn record(&self, row: usize) -> *mut i64 {
+        let fields = self.sums.len();
+        self.records.numbers.as_ptr().cast_mut().wrapping_add((row + 1) * fields)
+    }
+
+    fn flags(&self) -> *mut u8 {
+        self.found.flags.as_ptr().cast_mut()
+    }
+
+    /// Finds out what the rows are like on their own.
+    fn start_segment(&self, calculation: &Calculation<'a, '_>, rows: Rows, range: Range<usize>) -> Result<Segment> {
+        let rows = rows.from(self.rows.start);
+        let (mut groups, mut lists, mut sums) = (vec![], vec![], vec![0; calculation.fields]);
+        let counts = unsafe { calculation.find_groups(rows, range.clone(), range.start == 0, self.flags(), &mut groups) };
+        groups.iter_mut().for_each(Vec::shrink_to_fit);
+        unsafe {
+            calculation.records(rows, range.clone(), self.record(range.start))?;
+            calculation.add_up(self.record(range.start), range.clone(), self.flags(), &mut sums, false);
+        }
+        calculation.lists(rows, range.clone(), &mut lists)?;
+        Ok(Segment { rows: range, groups, counts, lists, sums })
+    }
+
+    /// Finds out what's before the rows. The segments come in order.
+    fn add_segment(&mut self, calculation: &Calculation, segment: &mut Segment) {
+        let levels = calculation.levels();
+        for (level, (all, groups)) in self.found.groups.iter_mut().zip(&mut segment.groups).enumerate() {
+            let size = group_size(level, levels);
+            if size > 1 {
+                // The groups at later levels have other numbers among all rows.
+                groups.chunks_exact_mut(size).for_each(|group| group[1..].iter_mut().zip(&self.found.counts[level + 1..]).for_each(|(number, before)| *number += before));
+            }
+            all.append(groups);
+        }
+        let own = segment.counts;
+        segment.counts = self.found.counts;
+        self.found.counts.iter_mut().zip(own).for_each(|(all, own)| *all += own);
+        self.lists.iter_mut().zip(&mut segment.lists).for_each(|(all, list)| all.append(list));
+        let before = self.sums.clone();
+        add_records(&calculation.windows.fields, |level| own[level] > 0, &mut self.sums, &segment.sums);
+        segment.sums = before;
+    }
+
+    /// Once all segments are there.
+    fn finish(&mut self) {
+        let rows = self.rows.len();
+        end_groups(&mut self.found.groups, self.found.counts, rows);
+        self.lists.iter_mut().for_each(|list| list.push(AFTER_ALL));
+    }
+
+    fn add_up(&self, calculation: &Calculation, segment: &Segment) {
+        unsafe { calculation.add_up(self.record(segment.rows.start), segment.rows.clone(), self.flags(), &mut segment.sums.clone(), true) };
+    }
+
+    fn output(&self, calculation: &Calculation<'a, '_>, rows: Rows, segment: &Segment, made: &mut Made<'a>) -> Result<()> {
+        calculation.output(self.rows.start, rows.from(self.rows.start), segment.rows.clone(), self.found.state(segment.counts, self.record(0)), &self.lists, made)
+    }
+}

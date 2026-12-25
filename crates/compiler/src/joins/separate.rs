@@ -89,8 +89,8 @@ impl Plan {
         // What the others need of it.
         let above = operators(self);
         let used_later = above.iter().scan(true, |is_first, operator| {
-            let exprs = is_first.then(|| own_exprs(operator));
-            *is_first &= !matches!(operator, Plan::Aggregate { .. } | Plan::Project { .. });
+            let exprs = is_first.then(|| operator.own_exprs());
+            *is_first &= !operator.has_own_columns();
             exprs
         });
         let mut outside = tree.clone();
@@ -161,20 +161,9 @@ impl Plan {
         let (mut plan, mut is_first) = (tables, true);
         for operator in operators(self) {
             plan = if is_first { operator.again(plan, change) } else { operator.again(plan, &Expr::clone) };
-            is_first &= !matches!(operator, Plan::Aggregate { .. } | Plan::Project { .. });
+            is_first &= !operator.has_own_columns();
         }
         plan
-    }
-}
-
-/// The expressions of just this operator.
-fn own_exprs(operator: &Plan) -> Vec<&Expr> {
-    match operator {
-        Plan::Scan { .. } | Plan::Join { .. } | Plan::Limit { .. } => vec![],
-        Plan::Filter { predicate, .. } => vec![predicate],
-        Plan::Aggregate { keys, aggregates, .. } => keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).collect(),
-        Plan::Sort { keys, .. } => keys.iter().map(|key| &key.expr).collect(),
-        Plan::Project { columns, .. } => columns.iter().collect(),
     }
 }
 

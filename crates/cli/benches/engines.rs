@@ -474,9 +474,52 @@ fn queries() -> Vec<Query> {
     join_queries(&mut queries);
     subquery_queries(&mut queries);
     set_queries(&mut queries);
+    window_queries(&mut queries);
     tpcds_queries(&mut queries);
     join_order_queries(&mut queries);
     queries
+}
+
+/// Window functions over partitions of all sizes. `repeated` has 100 values, half of the rows have the same `skewed`, and `a` has a million values.
+fn window_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: String, sql: String, source| queries.push(Query { name: format!("windows, {name}"), sql, source });
+    let kinds = || Source::Files(synthetic("duckdb_v2"));
+    let partitions = [("few partitions", "PARTITION BY repeated"), ("skewed", "PARTITION BY skewed"), ("many partitions", "PARTITION BY a"), ("one partition", "")];
+    for (name, partition) in partitions {
+        add(format!("whole, {name}"), format!("SELECT a, sum(random) OVER ({partition}) FROM {{}}"), kinds());
+        add(format!("rank, {name}"), format!("SELECT a, rank() OVER ({partition} ORDER BY random) FROM {{}}"), kinds());
+        add(format!("running sum, {name}"), format!("SELECT a, sum(random) OVER ({partition} ORDER BY sorted) FROM {{}}"), kinds());
+        add(format!("previous row, {name}"), format!("SELECT a, sorted - lag(sorted) OVER ({partition} ORDER BY sorted) FROM {{}}"), kinds());
+    }
+    for (name, sql) in [
+        ("whole, different values", "SELECT a, count(DISTINCT sorted % 1000) OVER (PARTITION BY repeated) FROM {}"),
+        ("whole, share of the total", "SELECT skewed, 100.0 * sum(random) / sum(sum(random)) OVER () FROM {} GROUP BY skewed"),
+        ("row numbers without an order", "SELECT a, row_number() OVER () FROM {}"),
+        ("rank, many ties", "SELECT a, rank() OVER (PARTITION BY skewed ORDER BY repeated) FROM {}"),
+        ("running sum, many ties", "SELECT a, sum(random) OVER (PARTITION BY skewed ORDER BY repeated) FROM {}"),
+        ("five functions", "SELECT a, row_number() OVER w, sum(random) OVER w, avg(a) OVER w, max(random) OVER w, lead(random) OVER w FROM {} WINDOW w AS (PARTITION BY skewed ORDER BY sorted)"),
+        ("two orders", "SELECT a, rank() OVER (PARTITION BY repeated ORDER BY random), rank() OVER (PARTITION BY skewed ORDER BY a) FROM {}"),
+        ("large rows", "SELECT *, row_number() OVER (PARTITION BY skewed ORDER BY random) FROM {}"),
+        ("nulls", "SELECT a, last_value(some_nulls) OVER (PARTITION BY repeated ORDER BY sorted) FROM {}"),
+        ("into groups", "SELECT n, count(*) FROM (SELECT row_number() OVER (PARTITION BY a ORDER BY sorted) AS n FROM {}) AS t GROUP BY n"),
+        ("latest, few partitions", "SELECT repeated, a FROM {} QUALIFY row_number() OVER (PARTITION BY repeated ORDER BY sorted DESC) = 1"),
+        ("latest, many partitions", "SELECT a, random FROM {} QUALIFY row_number() OVER (PARTITION BY a ORDER BY sorted DESC) = 1"),
+        ("best 10, skewed", "SELECT skewed, random FROM {} QUALIFY rank() OVER (PARTITION BY skewed ORDER BY random) <= 10"),
+        ("moving average, 7 rows", "SELECT a, avg(random) OVER (PARTITION BY repeated ORDER BY sorted ROWS 6 PRECEDING) FROM {}"),
+        ("moving average, 1,000 rows", "SELECT a, avg(random) OVER (ORDER BY sorted ROWS BETWEEN 500 PRECEDING AND 499 FOLLOWING) FROM {}"),
+    ] {
+        add(name.into(), sql.into(), kinds());
+    }
+    for (name, sql) in [
+        ("text as the partition", "SELECT n, rank() OVER (PARTITION BY repeated_urls ORDER BY n) FROM {}"),
+        ("text as the order", "SELECT n, rank() OVER (PARTITION BY few ORDER BY urls) FROM {}"),
+        ("previous text", "SELECT n, lag(urls) OVER (PARTITION BY few ORDER BY n) FROM {}"),
+    ] {
+        add(name.into(), sql.into(), Source::Files(texts()));
+    }
+    for (name, sql) in [("floats, running sum", "SELECT a, sum(x) OVER (PARTITION BY b ORDER BY a) FROM {}"), ("floats, running maximum", "SELECT a, max(x) OVER (PARTITION BY b ORDER BY a ROWS UNBOUNDED PRECEDING) FROM {}")] {
+        add(name.into(), sql.into(), Source::Files(floats("duckdb_v2")));
+    }
 }
 
 /// TPC-DS, whose 99 queries need nearly everything. Those that we can't run yet are left out.

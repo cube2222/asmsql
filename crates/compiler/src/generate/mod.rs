@@ -16,7 +16,7 @@ pub use batch::active_lanes;
 pub use concat::CONCAT_SLACK;
 pub use texts::{branch_if_different, first_bytes};
 
-use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text};
+use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState};
 use backend::{Builder, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
@@ -92,6 +92,8 @@ pub struct GroupState {
     /// written there.
     pub strings: *mut u8,
     pub valid: *mut u64,
+    /// For [`Input::Numbered`].
+    pub windows: *const WindowState,
 }
 
 /// A text that has to be copied.

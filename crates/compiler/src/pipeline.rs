@@ -44,7 +44,7 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, TextCondition, TextFunction, Type,
+    Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, AddedUp, TextCondition, TextFunction, Type,
     conversion_can_fail,
 };
 use std::{collections::BTreeSet, fmt, sync::Arc};
@@ -442,8 +442,30 @@ pub struct Order {
     pub first_of_each: Option<FirstOfGroups>,
     /// The first key that isn't the same for all rows, if it's a column.
     pub first: Option<FirstKey>,
+    /// If the result has window functions. The output is then about these as well.
+    pub windows: Option<Windows>,
     /// From sorted rows to rows of the result.
     pub output: Pipeline,
+}
+
+/// How window functions are calculated once the rows are sorted, by the partition and then the order. Every row of a part has a number, and
+/// so do the groups that these belong to, see [`WindowState`](crate::WindowState).
+///
+/// ```text
+///              records               kernels
+/// sorted rows ─────────→ one for each ───────→ added up, up to each row ─┐
+///      │                                                                 ├─ output of the order ─→ rows of the result
+///      └─────────────────→ where groups start ───────────────────────────┘
+/// ```
+#[derive(Debug)]
+pub struct Windows {
+    /// Which rows belong together. First come the partitions that all others are in, and then what splits these further.
+    pub levels: Vec<KeyEnd>,
+    /// Makes a record for each row, with what aggregates keep of it. Nothing if they don't need any.
+    pub records: Option<Pipeline>,
+    pub fields: Vec<AddedUp>,
+    /// Each of these makes a list of rows: those where a value isn't null.
+    pub lists: Vec<Pipeline>,
 }
 
 /// Groups of rows whose first keys are the same, and how many of the first rows are needed of each.
@@ -631,7 +653,7 @@ pub struct Field {
 }
 
 /// What happens to a field when two parts of a group are merged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Merge {
     /// It's in the key, so it's the same in both.
     Same,
@@ -714,6 +736,8 @@ pub enum Input {
     Rows,
     /// The same, but the input has pairs of a number and a pointer to the row.
     RowPointers,
+    /// The same for rows that are next to each other in memory and have numbers, so that steps can also look at others.
+    Numbered,
     /// The texts of groups that earlier loops have written down, because they still point into the batch.
     NewTexts,
 }
@@ -923,6 +947,25 @@ pub enum Step {
     CopyText,
     /// Appends a group with these fields to a partition.
     Push { hash: Value, fields: Vec<Value> },
+    // ---- Only in loops over rows with numbers, see [`Windows`] ----
+
+    /// The number of the current row.
+    RowNumber(Value),
+    /// The number of the group that it belongs to at a level.
+    GroupNumber { out: Value, level: usize },
+    /// One of the numbers of a group, see [`WindowState::groups`](crate::WindowState::groups). There are `size` of them at this level. The first
+    /// one is where it starts, and the one after the last group starts after the last row.
+    OfGroup { out: Value, level: usize, size: usize, group: Value, number: usize },
+    /// A word of any row, like [`Step::Field`].
+    FieldOf { out: Value, row: Value, field: usize },
+    /// A number in the record of any row, which has `size` of them. The one before the first row, which is -1, only has zeros.
+    Recorded { out: Value, row: Value, size: usize, field: usize },
+    /// The number of a row in one of the lists. The one after the last row in there is larger than any other.
+    Listed { out: Value, list: usize, number: Value },
+
+    /// The larger one of two numbers that aren't null, or the smaller one.
+    Larger { out: Value, left: Value, right: Value },
+    Smaller { out: Value, left: Value, right: Value },
     /// The value that was packed into a row, given all words of the row.
     Unpack { out: Value, words: Vec<Value>, packed: Packed },
     /// Appends a row to the result, or to the rows to sort.
@@ -1010,6 +1053,8 @@ impl Step {
             Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
             Step::OfText { .. } | Step::Concat { .. } | Step::CompareTexts { .. } => false,
+            Step::RowNumber(_) | Step::GroupNumber { .. } | Step::OfGroup { .. } => false,
+            Step::FieldOf { .. } | Step::Recorded { .. } | Step::Listed { .. } | Step::Larger { .. } | Step::Smaller { .. } => false,
         }
     }
 
@@ -1041,6 +1086,14 @@ impl Step {
             | Step::OrZero { out, .. }
             | Step::Hash { out, .. }
             | Step::BufferedHash(out)
+            | Step::RowNumber(out)
+            | Step::GroupNumber { out, .. }
+            | Step::OfGroup { out, .. }
+            | Step::FieldOf { out, .. }
+            | Step::Recorded { out, .. }
+            | Step::Listed { out, .. }
+            | Step::Larger { out, .. }
+            | Step::Smaller { out, .. }
             | Step::Field { out, .. }
             | Step::Low { out, .. }
             | Step::High { out, .. }
@@ -1096,6 +1149,10 @@ impl Step {
             Step::Average { low, high, count, .. } => [*low, *count].into_iter().chain(*high).collect(),
             Step::FindGroup { hash, keys: values, .. } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
             Step::Output { cells } => cells.clone(),
+            Step::RowNumber(_) | Step::GroupNumber { .. } => vec![],
+            Step::OfGroup { group, .. } => vec![*group],
+            Step::FieldOf { row, .. } | Step::Recorded { row, .. } | Step::Listed { number: row, .. } => vec![*row],
+            Step::Larger { left, right, .. } | Step::Smaller { left, right, .. } => vec![*left, *right],
             Step::OfText { text, .. } => text.to_vec(),
             Step::Concat { parts } => parts.iter().flat_map(TextPart::uses).collect(),
             Step::CompareTexts { left, right, .. } => [*left, *right].concat(),
@@ -1142,7 +1199,7 @@ impl fmt::Display for Pipeline {
                 Input::Buffer { filtered: true } => writeln!(f, "loop over buffered rows")?,
                 Input::Buffer { filtered: false } => writeln!(f, "loop over rows")?,
                 Input::Groups | Input::Slots => writeln!(f, "loop over groups")?,
-                Input::Rows | Input::RowPointers => writeln!(f, "loop over sorted rows")?,
+                Input::Rows | Input::RowPointers | Input::Numbered => writeln!(f, "loop over sorted rows")?,
                 Input::NewTexts => writeln!(f, "loop over new texts")?,
             }
             l.steps.iter().try_for_each(|step| writeln!(f, "  {step}"))?;
@@ -1263,6 +1320,15 @@ impl fmt::Display for Step {
                 write!(f, "output text of {}", parts.iter().map(part).collect::<Vec<_>>().join(" || "))
             }
             Step::CompareTexts { out, op, left, right } => write!(f, "{out} = {} {op:?} {}", list(left), list(right)),
+            Step::RowNumber(out) => write!(f, "{out} = number of the row"),
+            Step::GroupNumber { out, level } => write!(f, "{out} = number of the group at level {level}"),
+            Step::OfGroup { out, level, group, number: 0, .. } => write!(f, "{out} = first row of group {group} at level {level}"),
+            Step::OfGroup { out, level, group, number, .. } => write!(f, "{out} = first group at level {} in group {group} at level {level}", level + number),
+            Step::FieldOf { out, row, field } => write!(f, "{out} = field {field} of row {row}"),
+            Step::Recorded { out, row, field, .. } => write!(f, "{out} = record {row}.{field}"),
+            Step::Listed { out, list, number } => write!(f, "{out} = row {number} in list {list}"),
+            Step::Larger { out, left, right } => write!(f, "{out} = max({left}, {right})"),
+            Step::Smaller { out, left, right } => write!(f, "{out} = min({left}, {right})"),
         }
     }
 }

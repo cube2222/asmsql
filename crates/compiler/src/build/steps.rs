@@ -9,6 +9,8 @@ pub struct Steps {
     bounds: Vec<Bounds>,
     /// What has been calculated already.
     known: HashMap<Expr, Known>,
+    /// The same about the input of window functions, by the number of the row. The current one doesn't need any.
+    of_input: HashMap<Option<Value>, HashMap<Expr, Known>>,
     /// Calculations may only fail in rows where all of these are true, or false if the second part is set.
     when: Vec<(Value, bool)>,
     /// How many of the calculations so far could fail.
@@ -77,6 +79,24 @@ impl Steps {
     /// Forgets what was calculated, because columns have other numbers from here on.
     pub fn change_input(&mut self) {
         self.known.clear();
+    }
+
+    /// Everything in there is about the input of window functions, for the row with this number, or for the current one.
+    pub fn about_input<T>(&mut self, row: Option<Value>, add: impl FnOnce(&mut Steps) -> T) -> T {
+        let known = self.of_input.remove(&row).unwrap_or_default();
+        let before = std::mem::replace(&mut self.known, known);
+        let result = add(self);
+        let known = std::mem::replace(&mut self.known, before);
+        self.of_input.insert(row, known);
+        result
+    }
+
+    /// Nothing in there may fail unless this is true.
+    pub fn only_if<T>(&mut self, condition: Value, add: impl FnOnce(&mut Steps) -> T) -> T {
+        self.when.push((condition, false));
+        let result = add(self);
+        self.when.pop();
+        result
     }
 
     /// Adds the steps for an expression, unless it's known.
@@ -313,7 +333,7 @@ impl Steps {
     }
 
     /// Adds a step for a condition that is null if it depends on one of these being null.
-    fn boolean(&mut self, of: &[Value], step: impl FnOnce(Value) -> Step) -> Value {
+    pub fn boolean(&mut self, of: &[Value], step: impl FnOnce(Value) -> Step) -> Value {
         self.add_bounded(Bounds { nullable: self.any_nullable(of), ..Type::Boolean.limits() }, step)
     }
 

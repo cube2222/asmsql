@@ -39,6 +39,8 @@ pub enum Sorter {
     KeepBetweenInGroups { words: usize, bits: usize },
     /// Makes a pair for each row: its first word, and a pointer to it.
     Refer { words: usize },
+    /// Copies the rows that pairs point to, in the order of the pairs.
+    Gather { words: usize },
     /// Counts how often each value of two digits occurs.
     Count { words: usize },
     /// Moves rows to where they belong by a digit. Those with the same digit stay in their order.
@@ -217,6 +219,7 @@ impl Sorter {
             Sorter::KeepBetween => keep_between(),
             Sorter::KeepBetweenInGroups { words, bits } => keep_between_in_groups(words, bits),
             Sorter::Refer { words } => refer(words),
+            Sorter::Gather { words } => gather(words),
             Sorter::Count { words } => count(words),
             Sorter::Scatter { words } => scatter(words),
             Sorter::Insert { words, compared } => insert(words, compared),
@@ -311,6 +314,7 @@ fn distribute(words: usize) -> Function {
     l.finish()
 }
 
+/// Rows have at most 4,095 words, which loads and stores can reach.
 fn copy(f: &mut Builder, from: Var<P>, to: Val<P>, words: usize) {
     let mut at = 0;
     while words - at >= 4 && at * 8 <= 1000 {
@@ -428,6 +432,18 @@ fn refer(words: usize) -> Function {
     f.set(output, next);
     l.next(words);
     l.f.str_p(output, l.state, offset_of!(SortState, output));
+    l.finish()
+}
+
+fn gather(words: usize) -> Function {
+    let (mut l, output) = Loop::new(|f, state| pointer(f, state, offset_of!(SortState, output)));
+    let f = &mut l.f;
+    let from = f.ldr_p(l.row, 8);
+    let from = f.variable(from);
+    copy(f, from, output.fixed(), words);
+    let next = f.add_bytes(output, words * 8);
+    f.set(output, next);
+    l.next(2);
     l.finish()
 }
 

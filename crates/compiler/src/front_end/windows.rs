@@ -9,16 +9,24 @@
 //! t ─┬───────────────────────────────────────→ joined by p → x, sum
 //!    └→ SELECT p, sum(x) FROM t GROUP BY p ──┘
 //! ```
+//!
+//! For everything else, the rows are sorted by the partition and the order, and all functions that need the same one are calculated together,
+//! see [`Plan::Window`](crate::Plan::Window). If there are others, they come after that. Each time, the rows are stored in between.
 
 use super::{
     Clauses,
-    expression::{Scope, aggregate_value, aggregates, expression, is_aggregate},
+    expression::{Scope, aggregate_value, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
     level::Level,
-    unsupported,
+    sort_key,
+    subqueries::Context,
+    types, unsupported,
     walk::{walk, walk_mut},
 };
-use crate::{Aggregate, Error, Expr, Result};
-use sqlparser::ast::{self, NamedWindowExpr, SetExpr, Visit, Visitor, VisitorMut, WindowFrameBound, WindowSpec, WindowType};
+use crate::{Aggregate, Error, Expr, Frame, FrameEnd, FrameUnits, Result, SortKey, Type, WindowFunction, WindowPlace, WindowValue};
+use sqlparser::ast::{
+    self, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, NamedWindowExpr, NullTreatment, SetExpr, Visit, Visitor, VisitorMut, WindowFrameBound, WindowFrameUnits,
+    WindowSpec, WindowType,
+};
 use std::ops::ControlFlow;
 
 // ---- Names from `WINDOW` ----
@@ -178,10 +186,25 @@ pub fn has_window(part: &impl Visit) -> bool {
 struct Call {
     /// What it's called in the query.
     expr: ast::Expr,
-    /// Each key once. The order makes no difference.
+    /// Each key once. The order of these makes no difference.
     partition: Vec<Expr>,
+    /// Without keys that are the same for all rows of a partition.
+    order: Vec<SortKey>,
+    of: Of,
+}
+
+enum Of {
     /// Most aggregates are a single one, but a median can be between two values.
-    aggregates: Vec<Aggregate>,
+    Aggregates(Vec<Aggregate>, Frame),
+    /// Everything that isn't an aggregate.
+    Function(WindowValue),
+}
+
+/// What the rows are sorted by for some functions.
+struct Sort {
+    partition: Vec<Expr>,
+    order: Vec<SortKey>,
+    calls: Vec<Call>,
 }
 
 impl Clauses<'_> {
@@ -195,22 +218,21 @@ impl Clauses<'_> {
         }
         let calls = windows.into_iter().map(|expr| Call::new(expr, scope, own)).collect::<Result<Vec<Call>>>()?;
         let context = scope.around().context;
-        let mut left = calls;
-        while let Some(first) = left.first() {
-            let partition = first.partition.clone();
-            let is_same = |call: &mut Call| call.partition.len() == partition.len() && call.partition.iter().all(|key| partition.contains(key));
-            let calls: Vec<Call> = left.extract_if(.., is_same).collect();
-            let mut aggregates: Vec<Aggregate> = vec![];
-            for aggregate in calls.iter().flat_map(|call| &call.aggregates) {
-                if !aggregates.contains(aggregate) {
-                    aggregates.push(aggregate.clone());
-                }
-            }
-            let columns = level.join_groups(context, &partition, &aggregates);
-            for Call { expr, aggregates: own, .. } in calls {
-                let columns = own.iter().map(|aggregate| columns[aggregates.iter().position(|other| other == aggregate).expect("it was added")].clone());
-                level.remember(&expr, &aggregate_value(&own, columns));
-            }
+        let (whole, others): (Vec<Call>, Vec<Call>) = calls.into_iter().partition(Call::is_whole);
+        let mut sorts = Sort::for_all(others);
+        // If the rows are sorted by the same partition anyway, that's faster than grouping them.
+        let mut groups: Vec<Call> = vec![];
+        for call in whole {
+            let sort = sorts.iter_mut().find(|sort| !call.needs_groups() && are_same(&sort.partition, &call.partition));
+            sort.map_or(&mut groups, |sort| &mut sort.calls).push(call);
+        }
+        // Everything reads the rows once more. If they have to be stored for that, it's better if that's the result of the last sort.
+        if level.is_cheap(context) {
+            add_groups(level, context, groups);
+            sorts.into_iter().for_each(|sort| sort.add(level, context));
+        } else {
+            sorts.into_iter().for_each(|sort| sort.add(level, context));
+            add_groups(level, context, groups);
         }
         Ok(())
     }
@@ -229,13 +251,73 @@ impl Clauses<'_> {
     }
 }
 
+/// Whether both have the same keys, in any order.
+fn are_same(a: &[Expr], b: &[Expr]) -> bool {
+    a.len() == b.len() && a.iter().all(|key| b.contains(key))
+}
+
+/// Joins the rows with the aggregates of their partitions.
+fn add_groups(level: &Level, context: &Context, mut calls: Vec<Call>) {
+    while let Some(first) = calls.first() {
+        let partition = first.partition.clone();
+        let same: Vec<Call> = calls.extract_if(.., |call| are_same(&call.partition, &partition)).collect();
+        let mut all: Vec<Aggregate> = vec![];
+        for aggregate in same.iter().flat_map(Call::aggregates) {
+            if !all.contains(aggregate) {
+                all.push(aggregate.clone());
+            }
+        }
+        let columns = level.join_groups(context, &partition, &all);
+        for call in same {
+            let columns = call.aggregates().iter().map(|aggregate| columns[all.iter().position(|other| other == aggregate).expect("it was added")].clone());
+            level.remember(&call.expr, &aggregate_value(call.aggregates(), columns));
+        }
+    }
+}
+
+impl Sort {
+    /// Finds out which functions can share one.
+    fn for_all(mut calls: Vec<Call>) -> Vec<Sort> {
+        // Longer orders first, because these can also be good for shorter ones.
+        calls.sort_by_key(|call| std::cmp::Reverse(call.order.len()));
+        let mut sorts: Vec<Sort> = vec![];
+        for call in calls {
+            let fits = |sort: &&mut Sort| {
+                let is_same = sort.order.len() == call.order.len() || !call.depends_on_ties();
+                is_same && are_same(&sort.partition, &call.partition) && sort.order.starts_with(&call.order)
+            };
+            match sorts.iter_mut().find(fits) {
+                Some(sort) => sort.calls.push(call),
+                None => sorts.push(Sort { partition: call.partition.clone(), order: call.order.clone(), calls: vec![call] }),
+            }
+        }
+        sorts
+    }
+
+    fn add(self, level: &Level, context: &Context) {
+        let Sort { partition, order, calls } = self;
+        let mut functions: Vec<WindowFunction> = vec![];
+        let of_calls: Vec<usize> = calls.iter().map(|call| {
+            let value = match &call.of {
+                Of::Aggregates(aggregates, frame) => WindowValue::Aggregate(aggregates[0].clone(), *frame),
+                Of::Function(value) => value.clone(),
+            };
+            let function = WindowFunction { partition: partition.len(), order: partition.len() + call.order.len(), value };
+            functions.iter().position(|other| *other == function).unwrap_or_else(|| {
+                functions.push(function);
+                functions.len() - 1
+            })
+        }).collect();
+        let keys = partition.into_iter().map(|expr| SortKey { expr, descending: false, nulls_first: false }).chain(order).collect();
+        let columns = level.sort_for(context, keys, functions);
+        calls.iter().zip(of_calls).for_each(|(call, number)| level.remember(&call.expr, &columns[number]));
+    }
+}
+
 impl Call {
     fn new(expr: ast::Expr, scope: &mut dyn Scope, own: &[Expr]) -> Result<Call> {
         let ast::Expr::Function(function) = &expr else { unreachable!("it's a window function") };
         let Some(WindowType::WindowSpec(window)) = &function.over else { unreachable!("names were replaced") };
-        if !is_aggregate_name(function) || !is_whole_partition(window) {
-            return unsupported(&expr);
-        }
         let mut partition = own.to_vec();
         for key in &window.partition_by {
             let key = expression(key, scope)?;
@@ -244,20 +326,186 @@ impl Call {
                 partition.push(key);
             }
         }
-        let aggregate = ast::Function { over: None, ..function.clone() };
-        let aggregates = aggregates(&ast::Expr::Function(aggregate.clone()), &aggregate, scope)?;
-        Ok(Call { partition, aggregates, expr })
+        let mut order: Vec<SortKey> = vec![];
+        for ast::OrderByExpr { expr, options, .. } in &window.order_by {
+            let key = sort_key(expression(expr, scope)?, options)?;
+            let is_new = !partition.contains(&key.expr) && order.iter().all(|other| other.expr != key.expr);
+            if !key.expr.columns().is_empty() && is_new {
+                order.push(key);
+            }
+        }
+        let frame = frame(window, scope)?;
+        // The same without a window, and without what says whether nulls count.
+        let mut plain = ast::Function { over: None, ..function.clone() };
+        let nulls = take_null_treatment(&mut plain);
+        let of = if is_aggregate(&plain) {
+            if nulls.is_some() {
+                return unsupported(&expr);
+            }
+            let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
+            check_frame(&expr, &aggregates[0], frame)?;
+            Of::Aggregates(aggregates, frame)
+        } else {
+            Of::Function(value_of(&expr, plain, nulls, frame, scope)?)
+        };
+        Ok(Call { partition, order, of, expr })
+    }
+
+    /// Whether it's the same for all rows of a partition, in any order.
+    fn is_whole(&self) -> bool {
+        matches!(self.of, Of::Aggregates(_, Frame::WHOLE))
+    }
+
+    fn aggregates(&self) -> &[Aggregate] {
+        if let Of::Aggregates(aggregates, _) = &self.of { aggregates } else { &[] }
+    }
+
+    /// Whether it's not enough to go through the rows once.
+    fn needs_groups(&self) -> bool {
+        self.aggregates().iter().any(needs_groups)
+    }
+
+    /// Whether it makes a difference in which order rows are that have the same place.
+    fn depends_on_ties(&self) -> bool {
+        match &self.of {
+            Of::Aggregates(_, frame) => frame.units == FrameUnits::Rows,
+            Of::Function(value) => !matches!(value, WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist),
+        }
     }
 }
 
-fn is_aggregate_name(function: &ast::Function) -> bool {
-    is_aggregate(&ast::Function { over: None, ..function.clone() })
+fn needs_groups(aggregate: &Aggregate) -> bool {
+    aggregate.distinct_value().is_some() || aggregate.middle_value().is_some()
 }
 
-/// Whether all rows of a partition have the same frame.
-fn is_whole_partition(window: &WindowSpec) -> bool {
-    match &window.window_frame {
-        None => window.order_by.is_empty(),
-        Some(frame) => matches!((&frame.start_bound, &frame.end_bound), (WindowFrameBound::Preceding(None), Some(WindowFrameBound::Following(None)))),
+/// Some aggregates only work for some frames.
+fn check_frame(expr: &ast::Expr, aggregate: &Aggregate, frame: Frame) -> Result<()> {
+    if frame != Frame::WHOLE && needs_groups(aggregate) {
+        return unsupported(format!("`{expr}`, because medians and different values are only possible for whole partitions"));
     }
+    let is_exact = match aggregate {
+        Aggregate::CountRows | Aggregate::Count(_) => true,
+        Aggregate::Sum(value) | Aggregate::Average(value) => !value.ty.is_float(),
+        _ => false,
+    };
+    if frame.start != FrameEnd::Unbounded && !is_exact {
+        return unsupported(expr);
+    }
+    Ok(())
+}
+
+/// `IGNORE NULLS` or `RESPECT NULLS`, which can be after the arguments, or after the brackets.
+fn take_null_treatment(function: &mut ast::Function) -> Option<NullTreatment> {
+    let within = match &mut function.args {
+        FunctionArguments::List(FunctionArgumentList { clauses, .. }) if let [FunctionArgumentClause::IgnoreOrRespectNulls(nulls)] = clauses[..] => {
+            clauses.clear();
+            Some(nulls)
+        }
+        _ => None,
+    };
+    function.null_treatment.take().or(within)
+}
+
+/// A window function that isn't an aggregate. `plain` is only its name and its arguments.
+fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>, frame: Frame, scope: &mut dyn Scope) -> Result<WindowValue> {
+    let name = plain.name.to_string().to_lowercase();
+    let plain = ast::Expr::Function(plain);
+    let ast::Expr::Function(function) = &plain else { unreachable!("it was just made") };
+    let arguments = unnamed_arguments(&plain, function)?;
+    let ignores_nulls = nulls == Some(NullTreatment::IgnoreNulls);
+    let simple = match (&name[..], &arguments[..]) {
+        ("row_number", []) => Some(WindowValue::RowNumber),
+        ("rank", []) => Some(WindowValue::Rank),
+        ("dense_rank", []) => Some(WindowValue::DenseRank),
+        ("percent_rank", []) => Some(WindowValue::PercentRank),
+        ("cume_dist", []) => Some(WindowValue::CumeDist),
+        ("ntile", [parts]) => {
+            let parts = expression(parts, scope)?;
+            match types::constant(&parts) {
+                Some(parts @ 1..) => Some(WindowValue::Ntile(parts)),
+                _ => return unsupported(format!("`{expr}`, because the number of parts has to be a constant that's larger than 0")),
+            }
+        }
+        _ => None,
+    };
+    if let Some(simple) = simple {
+        return if nulls.is_some() { unsupported(expr) } else { Ok(simple) };
+    }
+    let of = |place: WindowPlace, value: &ast::Expr, scope: &mut dyn Scope| Ok(WindowValue::Of { place, value: expression(value, scope)?, frame, ignores_nulls });
+    let whole = |number: &ast::Expr, scope: &mut dyn Scope| {
+        let number = expression(number, scope)?;
+        if types::is_null(&number) || matches!(number.ty, Type::Int32 | Type::Int64) { Ok(number) } else { unsupported(format!("`{expr}`, because it needs a whole number")) }
+    };
+    match (&name[..], &arguments[..]) {
+        ("first_value", [value]) => of(WindowPlace::First, value, scope),
+        ("last_value", [value]) => of(WindowPlace::Last, value, scope),
+        ("nth_value", [value, number]) => {
+            let number = whole(number, scope)?;
+            if types::constant(&number).is_some_and(|number| number < 1) {
+                return unsupported(format!("`{expr}`, because rows are counted from 1"));
+            }
+            of(WindowPlace::Nth(number), value, scope)
+        }
+        ("lag" | "lead", [value, others @ ..]) if others.len() <= 2 => {
+            let rows = others.first().map_or(Ok(Expr::constant(1, Type::Int32)), |rows| whole(rows, scope))?;
+            let otherwise = others.get(1).copied();
+            if ignores_nulls && types::constant(&rows).is_none() {
+                return unsupported(format!("`{expr}`, because the number of rows has to be a constant if nulls are ignored"));
+            }
+            let rows = if name == "lag" { rows } else { types::negative(rows)? };
+            let mut values = alternatives(&[Some(*value), otherwise], scope)?.into_iter();
+            let (value, otherwise) = (values.next().expect("there are two"), values.next().expect("there are two"));
+            Ok(WindowValue::Before { value, rows, otherwise, ignores_nulls })
+        }
+        _ => unsupported(expr),
+    }
+}
+
+// ---- Frames ----
+
+/// The frame of a window. All functions check it, also those that don't have one.
+fn frame(window: &WindowSpec, scope: &mut dyn Scope) -> Result<Frame> {
+    let has_order = !window.order_by.is_empty();
+    let Some(frame) = &window.window_frame else {
+        return Ok(if has_order { Frame { units: FrameUnits::Range, start: FrameEnd::Unbounded, end: FrameEnd::Offset(0) } } else { Frame::WHOLE });
+    };
+    let units = match frame.units {
+        WindowFrameUnits::Rows => FrameUnits::Rows,
+        WindowFrameUnits::Range => FrameUnits::Range,
+        WindowFrameUnits::Groups => FrameUnits::Groups,
+    };
+    if units == FrameUnits::Groups && !has_order {
+        return unsupported(format!("`({window})`, because groups need an order"));
+    }
+    let last = frame.end_bound.as_ref().unwrap_or(&WindowFrameBound::CurrentRow);
+    // As in standard SQL, this doesn't depend on the numbers.
+    let place = |bound: &WindowFrameBound| match bound {
+        WindowFrameBound::Preceding(None) => 0,
+        WindowFrameBound::Preceding(_) => 1,
+        WindowFrameBound::CurrentRow => 2,
+        WindowFrameBound::Following(Some(_)) => 3,
+        WindowFrameBound::Following(None) => 4,
+    };
+    if place(&frame.start_bound) > place(last) || place(&frame.start_bound) == 4 || place(last) == 0 {
+        return unsupported(format!("`({window})`, because the frame ends before it starts"));
+    }
+    let mut end = |bound: &WindowFrameBound| {
+        let (offset, sign) = match bound {
+            WindowFrameBound::Preceding(None) | WindowFrameBound::Following(None) => return Ok(FrameEnd::Unbounded),
+            WindowFrameBound::CurrentRow => return Ok(FrameEnd::Offset(0)),
+            WindowFrameBound::Preceding(Some(offset)) => (offset, -1),
+            WindowFrameBound::Following(Some(offset)) => (offset, 1),
+        };
+        if units == FrameUnits::Range {
+            return unsupported(format!("`({window})`"));
+        }
+        let value = expression(offset, scope)?;
+        match types::constant(&value).filter(|_| matches!(value.ty, Type::Int32 | Type::Int64)) {
+            Some(offset @ 0..) => Ok(FrameEnd::Offset(sign * offset)),
+            _ => unsupported(format!("`({window})`, because the number of rows has to be a constant that isn't negative")),
+        }
+    };
+    let (start, end) = (end(&frame.start_bound)?, end(last)?);
+    let is_whole = |end: FrameEnd| end == FrameEnd::Unbounded || units == FrameUnits::Range && !has_order;
+    Ok(if is_whole(start) && is_whole(end) { Frame::WHOLE } else { Frame { units, start, end } })
 }

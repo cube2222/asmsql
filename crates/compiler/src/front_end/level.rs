@@ -10,7 +10,7 @@
 //! what was resolved already stays right.
 
 use super::{subqueries::{Context, Values}, tables::{Inputs, inner}, types};
-use crate::{Aggregate, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, Type};
+use crate::{Aggregate, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, SortKey, Type, WindowFunction};
 use sqlparser::ast;
 use std::cell::{Cell, RefCell};
 
@@ -99,10 +99,41 @@ impl Level {
         self.tree.replace(JoinTree::Other { kind, left, right: Box::new(right), on });
     }
 
+    /// Whether reading the rows again is faster than storing them.
+    pub fn is_cheap(&self, context: &Context) -> bool {
+        self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some_and(|origin| context.is_cheap(origin))
+    }
+
+    /// Sorts the rows by these keys, and stores them together with some window functions. Returns the columns that these are. All others keep
+    /// their numbers.
+    pub fn sort_for(&self, context: &Context, keys: Vec<SortKey>, functions: Vec<WindowFunction>) -> Vec<Expr> {
+        let (first, types) = (self.inputs.borrow().first(), self.inputs.borrow().types());
+        let own = |expr: &Expr| expr.map_columns(&|column| column - first.1);
+        let of_functions: Vec<Type> = functions.iter().map(WindowFunction::ty).collect();
+        let plan = Plan::Window {
+            input: Box::new(self.plan(context)),
+            kept: types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect(),
+            keys: keys.iter().map(|key| key.map(own)).collect(),
+            functions: functions.iter().map(|function| function.map(&own)).collect(),
+        };
+        self.replace_with(context, plan, first, &[types.clone(), of_functions.clone()].concat());
+        of_functions.into_iter().zip(first.1 + types.len()..).map(|(ty, number)| Expr::column(number, ty)).collect()
+    }
+
+    /// From now on, the rows are the stored ones of a query with this plan. Returns the number of the query.
+    fn replace_with(&self, context: &Context, plan: Plan, first: (usize, usize), types: &[Type]) -> usize {
+        let query = context.add(Query::of_all(plan, types));
+        let mut inputs = Inputs::starting_at(first);
+        let (_, tree) = inputs.add_table(Origin::Query(query), unknown_rows(types.iter().copied()));
+        self.inputs.replace(inputs);
+        self.tree.replace(tree);
+        self.stored.set(Some((query, first.1 + types.len())));
+        query
+    }
+
     /// Adds the aggregates of each group to its rows, where null is the same as null. Returns the columns that these are.
     pub fn join_groups(&self, context: &Context, keys: &[Expr], aggregates: &[Aggregate]) -> Vec<Expr> {
-        let is_cheap = self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some_and(|origin| context.is_cheap(origin));
-        if !is_cheap {
+        if !self.is_cheap(context) {
             let needed = keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
             self.store(context, needed);
         }
@@ -179,13 +210,7 @@ impl Level {
             return (query, first.1 + types.len());
         }
         let plan = self.plan(context);
-        let query = context.add(Query::of_all(plan, &types));
-        let mut inputs = Inputs::starting_at(first);
-        let (_, tree) = inputs.add_table(Origin::Query(query), unknown_rows(types.iter().copied()));
-        self.inputs.replace(inputs);
-        self.tree.replace(tree);
-        self.stored.set(Some((query, first.1 + types.len())));
-        (query, first.1 + types.len())
+        (self.replace_with(context, plan, first, &types), first.1 + types.len())
     }
 }
 

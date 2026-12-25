@@ -88,6 +88,20 @@ impl Rows {
         self
     }
 
+    /// Each row several times. The last column says how often, and no row has less than 1 there.
+    pub(crate) fn repeated(mut self) -> Self {
+        let times = self.columns.last().expect("there's the number").value;
+        let mut repeated = vec![];
+        for Piece { part, numbers } in &self.pieces {
+            for start in numbers.clone().step_by(self.width) {
+                let piece = Piece { part: *part, numbers: start..start + self.width };
+                repeated.extend(vec![piece; self.parts[*part][start + times] as usize]);
+            }
+        }
+        self.pieces = repeated;
+        self
+    }
+
     /// The same rows in another order.
     pub(crate) fn in_order(self, pieces: Vec<Piece>) -> Self {
         Rows { pieces, ..self }

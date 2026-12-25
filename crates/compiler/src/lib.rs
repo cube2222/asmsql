@@ -71,6 +71,8 @@ pub enum Error {
     AmbiguousName(String),
     #[error("column `{0}` is neither in `GROUP BY` nor in an aggregate")]
     NotGrouped(String),
+    #[error("one side of `UNION`, `INTERSECT` or `EXCEPT` has {0} columns, and the other one {1}")]
+    DifferentColumns(usize, usize),
     #[error("a subquery that's used as a value has more than one row")]
     SeveralRows,
     #[error("the result of a sum doesn't fit in 64 bits")]

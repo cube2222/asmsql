@@ -13,7 +13,7 @@
 //! In the last two, whatever comes after the aggregates is calculated in the query around it.
 
 use super::{
-    AliasScope, Clauses, Columns, NoColumns, Output,
+    AliasScope, Body, Clauses, Columns, NoColumns, Output,
     expression::{Scope, expression, not, predicate},
     level::Level,
     outside::{is_name, known, name_outside, names, seen_from_outside},
@@ -157,8 +157,8 @@ fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
     }
     // Whatever it uses is used by a subquery of this query, and not by the query itself.
     outer.inspect(|outer| outer.nest(true));
-    let clauses = Clauses::new(query, scope.around().named)?;
-    let look = context.look(query, &clauses, scope);
+    let body = Body::new(query, scope.around().named)?;
+    let look = context.look(query, &body, scope);
     outer.inspect(|outer| outer.nest(false));
     let look = look?;
     let ty = match &asked {
@@ -191,7 +191,8 @@ fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
     let Some(level) = level.filter(|level| !level.is_closed()) else {
         return unsupported("a subquery here that depends on the query around it, or one in `IN`");
     };
-    Joining { context, level, look: &look, clauses: &clauses, id: id(query) }.join(asked, scope)
+    let Body::Select(clauses) = &body else { unreachable!("all others were turned into a `SELECT`") };
+    Joining { context, level, look: &look, clauses, id: id(query) }.join(asked, scope)
 }
 
 /// A subquery that's about to be joined with the rows of the query around it.
@@ -218,6 +219,7 @@ pub struct Carried<'a> {
 }
 
 /// All different values that some rows have for the names that a subquery uses.
+#[derive(Clone)]
 pub struct Values {
     /// The query that returns them.
     pub query: usize,
@@ -705,16 +707,21 @@ struct State {
     outside: Option<Location>,
 }
 
-/// Goes by the place of the first `SELECT`, which stays the same if a part of the statement is copied.
+/// Goes by the place of a `SELECT`, which stays the same if a part of the statement is copied. For `UNION` and so on, it's the one after
+/// that, with a line that doesn't exist.
 pub fn id(query: &ast::Query) -> SubqueryId {
     let mut body = &*query.body;
+    let mut operations = 0;
     loop {
         body = match body {
             SetExpr::Select(select) => {
                 let Location { line, column } = select.select_token.0.span.start;
-                return (line as usize, column as usize);
+                return ((operations << 32) + line as usize, column as usize);
             }
-            SetExpr::SetOperation { left, .. } => left,
+            SetExpr::SetOperation { right, .. } => {
+                operations += 1;
+                right
+            }
             SetExpr::Query(query) => &query.body,
             // Those in `FROM` stay as they are, and all others were turned into a `SELECT`.
             _ => return (0, 0),
@@ -765,7 +772,7 @@ impl<'a> Context<'a> {
 
     /// A subquery in `FROM` that needs a query of its own. If it has a name from `WITH`, there's only one for all places where it's
     /// used.
-    pub fn table_of(&self, query: &ast::Query, clauses: &Clauses, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
+    pub fn table_of(&self, query: &ast::Query, body: &Body, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
         let id = id(query);
         if let Some(schema) = self.known.results.get(&id) {
             return Ok((Origin::Known(id), schema.clone()));
@@ -777,7 +784,7 @@ impl<'a> Context<'a> {
                 number
             }
             None => {
-                let number = self.add(clauses.resolve(self, outer, &Carried::default())?);
+                let number = self.add(body.resolve(self, outer)?);
                 if is_named {
                     self.state.borrow_mut().named.insert(id, number);
                 }
@@ -788,27 +795,27 @@ impl<'a> Context<'a> {
     }
 
     /// Whether a subquery in `FROM` uses values of the outer rows, which are a table of the query that it's in.
-    pub fn depends(&self, query: &ast::Query, clauses: &Clauses, around: Around) -> Result<bool> {
+    pub fn depends(&self, query: &ast::Query, body: &Body, around: Around) -> Result<bool> {
         if around.outer.is_none_or(|outer| outer.table().is_none()) {
             return Ok(false);
         }
-        Ok(!self.look(query, clauses, &mut NoColumns(around))?.outer.is_empty())
+        Ok(!self.look(query, body, &mut NoColumns(around))?.outer.is_empty())
     }
 
     /// Such a subquery runs for all of these values as well, and is joined with them.
-    pub fn dependent_table(&self, query: &ast::Query, clauses: &Clauses, inputs: &mut Inputs, around: Around) -> Result<(Columns, JoinTree)> {
+    pub fn dependent_table(&self, query: &ast::Query, body: &Body, inputs: &mut Inputs, around: Around) -> Result<(Columns, JoinTree)> {
         let outer = around.outer.expect("it depends on something");
-        let look = self.look(query, clauses, &mut NoColumns(around))?;
+        let look = self.look(query, body, &mut NoColumns(around))?;
         let names = look.outer.iter().map(|used| Ok((used.name.clone(), outer.column(&seen_from_outside(&used.name))?))).collect::<Result<Vec<_>>>()?;
         let (values, exprs) = outer.some_values(self, names);
-        let (columns, tree, on) = self.joined_with(query, clauses, &look, values, exprs, inputs)?;
+        let (columns, tree, on) = self.joined_with(query, body, values, exprs, inputs)?;
         outer.link(on);
         Ok((columns, tree))
     }
 
     /// The names that a subquery in `FROM` uses from the tables before it, or from the query around these.
-    pub fn names_from(&self, query: &ast::Query, clauses: &Clauses, scope: &mut dyn Scope) -> Result<Vec<ast::Expr>> {
-        let names: Vec<ast::Expr> = self.look(query, clauses, scope)?.outer.iter().map(|used| seen_from_outside(&used.name)).collect();
+    pub fn names_from(&self, query: &ast::Query, body: &Body, scope: &mut dyn Scope) -> Result<Vec<ast::Expr>> {
+        let names: Vec<ast::Expr> = self.look(query, body, scope)?.outer.iter().map(|used| seen_from_outside(&used.name)).collect();
         if self.is_looking() {
             // If the subquery was known already, nobody has asked for them just now.
             names.iter().try_for_each(|name| scope.column(name).map(|_| ()))?;
@@ -818,15 +825,20 @@ impl<'a> Context<'a> {
 
     /// A subquery in `FROM` that uses the tables before it. The scope is theirs, and the level has their rows. If all joins are inner
     /// ones, `can_merge` is set. Also returns what has to be true for its rows to match.
-    pub fn lateral(&self, query: &ast::Query, clauses: &Clauses, can_merge: bool, level: &Level, scope: &mut dyn Scope) -> Result<(Inputs, Columns, JoinTree, Option<Expr>)> {
-        let look = self.look(query, clauses, scope)?;
+    pub fn lateral(&self, query: &ast::Query, body: &Body, can_merge: bool, level: &Level, scope: &mut dyn Scope) -> Result<(Inputs, Columns, JoinTree, Option<Expr>)> {
+        let look = self.look(query, body, scope)?;
         let mut inputs = level.next_inputs();
         if self.is_looking() {
             let schema = Schema::unknown(look.names.iter().cloned().zip(look.types.iter().copied()));
             let (columns, tree) = inputs.add_table(Origin::Joined, schema);
             return Ok((inputs, columns, tree, None));
         }
-        if can_merge && !clauses.has_subqueries() && clauses.is_only_about_rows()? && clauses.from.is_inner() && look.outer.iter().all(|used| !used.elsewhere) {
+        if can_merge
+            && look.outer.iter().all(|used| !used.elsewhere)
+            && let Some(clauses) = body.about_rows()?
+            && !clauses.has_subqueries()
+            && clauses.from.is_inner()
+        {
             let (columns, tree) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
             return Ok((inputs, columns, tree, None));
         }
@@ -834,15 +846,14 @@ impl<'a> Context<'a> {
         let (values, exprs) = level.values(self, names);
         // The rows before it may have been stored just now.
         let mut inputs = level.next_inputs();
-        let (columns, tree, on) = self.joined_with(query, clauses, &look, values, exprs, &mut inputs)?;
+        let (columns, tree, on) = self.joined_with(query, body, values, exprs, &mut inputs)?;
         Ok((inputs, columns, tree, Some(on)))
     }
 
     /// Adds the result of a subquery for some values. Also returns the condition that these are the same as the ones of the outer rows,
     /// given what they are there.
-    fn joined_with(&self, query: &ast::Query, clauses: &Clauses, look: &Look, values: Values, exprs: Vec<Expr>, inputs: &mut Inputs) -> Result<(Columns, JoinTree, Expr)> {
-        let is_single = clauses.is_grouped()? && super::keys(clauses.select)?.is_empty();
-        let query = if is_single { self.only_row(id(query), clauses, look, &values)? } else { clauses.resolve(self, None, &Carried { outer: Some(values), ..Carried::default() })? };
+    fn joined_with(&self, query: &ast::Query, body: &Body, values: Values, exprs: Vec<Expr>, inputs: &mut Inputs) -> Result<(Columns, JoinTree, Expr)> {
+        let query = self.for_values(query, body, &values)?;
         let schema = query.schema();
         let (Columns { supported: mut columns, unsupported }, tree) = inputs.add_table(Origin::Query(self.add(query)), schema);
         let own = columns.split_off(columns.len() - exprs.len());
@@ -850,11 +861,24 @@ impl<'a> Context<'a> {
         Ok((Columns { supported: columns, unsupported }, tree, on.expect("it depends on something")))
     }
 
-    /// A query with aggregates but without groups, for each of some values. There's a row for all of them.
-    fn only_row(&self, id: SubqueryId, clauses: &Clauses, look: &Look, values: &Values) -> Result<Query> {
+    /// A subquery for each of some values, which are the last columns of its result.
+    fn for_values(&self, query: &ast::Query, body: &Body, values: &Values) -> Result<Query> {
+        match body {
+            Body::Select(clauses) if clauses.is_grouped()? && super::keys(clauses.select)?.is_empty() => self.only_row(query, body, clauses, values),
+            Body::Select(clauses) => clauses.resolve(self, None, &Carried { outer: Some(values.clone()), ..Carried::default() }),
+            Body::Set(operation) => operation.resolve(self, values.types.len(), &mut |side| self.for_values(side.query, &side.body, values)),
+        }
+    }
+
+    /// The same for one with aggregates but without groups. There's a row for all of the values.
+    fn only_row(&self, query: &ast::Query, body: &Body, clauses: &Clauses, values: &Values) -> Result<Query> {
+        // The values are those of a query around it then.
+        let names = values.names.iter().map(|(name, number)| (seen_from_outside(name), *number)).collect();
+        let values = Values { names, ..values.clone() };
         let (level, outer) = values.rows();
         let mut scope = NoColumns(Around { context: self, named: &clauses.named, outer: Some(&outer), level: Some(&level) });
-        let (columns, exists) = Joining { context: self, level: &level, look, clauses, id }.only_group(true, &mut scope)?;
+        let look = &self.look(query, body, &mut scope)?;
+        let (columns, exists) = Joining { context: self, level: &level, look, clauses, id: id(query) }.only_group(true, &mut scope)?;
         exists.into_iter().for_each(|exists| level.filter(exists));
         let carried = outer.columns.iter().map(|expr| Output { expr: expr.clone(), name: String::new() });
         let (columns, names) = columns.into_iter().chain(carried).map(|column| (column.expr, column.name)).unzip();
@@ -862,11 +886,11 @@ impl<'a> Context<'a> {
     }
 
     /// Finds out what a subquery is like, without keeping anything else of it.
-    fn look(&self, query: &ast::Query, clauses: &Clauses, scope: &mut dyn Scope) -> Result<Rc<Look>> {
+    fn look(&self, query: &ast::Query, body: &Body, scope: &mut dyn Scope) -> Result<Rc<Look>> {
         if let Some(look) = self.state.borrow().looks.get(&id(query)) {
             return Ok(look.clone());
         }
-        let (outer, resolved) = self.names_used(scope, |recorder| clauses.resolve(self, Some(recorder), &Carried::default()))?;
+        let (outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
         let look = Rc::new(Look { outer, types: resolved.types(), names: resolved.names });
         self.state.borrow_mut().looks.insert(id(query), look.clone());
         Ok(look)

@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25: joining strings with `||`, `upper` and `lower`, `round` and `abs`, and `median` and `stddev`. The other functions are in the [plan from the day before](20261224-functions-plan.md).
 
-**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done, and so are `upper`, `lower`, `||`, `concat`, and casts to and from text. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done, and so are `upper`, `lower`, `||`, `concat`, casts to and from text, `stddev` and the variance. `median` is being tested. Kuba is away and hasn't seen the details, which are from Claude.
 
 ## What they do
 
@@ -73,12 +73,22 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **`TRY_CAST`** doesn't work yet between numbers where it can fail, such as from `BIGINT` to `INTEGER`.
 - **Speed, a first look:** 1.3 to 15 times less CPU time than DuckDB for whole queries over 5M rows. The weakest are floats with 16 or more digits.
 
-**`stddev` and the variance** need the number of values, their average, and how far they are from it. Adding up squares is simple but inexact: with 1000000001, 1000000002 and 1000000003, the result has to be exactly 1. There are two ways, and which one is better has to be measured:
+**`stddev` and the variance** need the number of values, their average, and how far they are from it. Adding up squares is simple but inexact: with 1000000001, 1000000002 and 1000000003, the result has to be exactly 1.
 
-- **Subtract a constant first** that's close to all values, such as the middle between the smallest and largest one from the statistics. Then the two sums can be added up in any order, with SIMD.
-- **Keep the average and update it with every value,** as DuckDB probably does. That's exact without statistics, but slower, and needs its own way to merge groups.
+**Built** on 2026-12-25, as `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp` and `var_pop`, also with `DISTINCT` and in groups. There are two ways, and the type and the statistics decide:
 
-Whole numbers and decimals can use exact sums if these fit.
+- **Whole numbers and decimals use exact sums** of the values and their squares, if the smallest and largest value are at most 2^32 apart. If they're large, the middle between these two is subtracted first. In the tests, results are within 1e-14 of the exact ones.
+- **Floats, and whole numbers that are further apart,** are measured from a number that's close to them. In a group, that's its first value. Without groups, it's the average of the first batch of a thread, which then runs a second time. The sums of the distances and their squares can be added up in any order, with SIMD, and parts from several threads can be merged.
+- **The usual way is to update the average with every value,** and DuckDB probably does that. In a small program with a million values, ours was as fast or faster, and more exact if values are close together but far from 0:
+
+  | | Error of the usual way | Ours |
+  |---|---|---|
+  | Normal values around a billion | 5e-8 | 3e-13 |
+  | Growing values | 9e-5 | 4e-14 |
+
+- **It's worse if the first value is a huge outlier:** up to 2e-5, with 1e15 among values around 0.
+- **Squares that are too large for a float** give `NaN` or infinity, and not an error. (Claude)
+- **Not measured yet:** how fast whole queries are, compared with DuckDB and DataFusion.
 
 **`median` needs all values of a group.** Two ways, and again both have to be measured:
 

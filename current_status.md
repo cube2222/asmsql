@@ -11,10 +11,10 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | | What | State |
 |---|---|---|
 | 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. The agent in the workspace `order` makes range joins faster and tests more. After that: a single inequality for aggregates, once the general method of 3 is there |
-| 3 | **All other subqueries:** the column "Subqueries" there | Running in the workspace `joins`. Both report after each step, and each step is merged on its own. The first one, [subqueries on their own](research/20261225-subqueries-plan.md#subqueries-on-their-own-as-built), is done. The second one, which all of TPC-H needs, is being tested |
+| 3 | **All other subqueries:** the column "Subqueries" there | [Merged](research/20261225-subqueries-plan.md#all-other-subqueries-as-built). The agent in the workspace `joins` measures them, breaks the code on purpose, and then adds the few kinds that are missing |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
 | 5 | **The [JSON type](#10-json-type)** | Running in the workspace `json-type`, with this [plan](research/20261225-json-type-plan.md) |
-| 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
+| 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Next, by the agent for 3, because it changes the same files |
 | 7 | **`WITH RECURSIVE`** at the very end. All other kinds of `WITH` work | |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
 
@@ -45,7 +45,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### Good to know
 
-- **GitHub** has everything up to all kinds of joins, casts from text, and zstd. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
+- **GitHub** has everything up to subqueries of all kinds, and `stddev`. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
@@ -87,8 +87,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After the third slice | 13 | 1 |
 | After strings and floats | 31 | 2 |
 | After the [functions](research/20261224-functions-plan.md) | 35 | 2 |
-| Today, with [distinct counts](research/20261224-distinct-plan.md), inner [joins](research/20261224-joins-plan.md) and subqueries that don't depend on others | 43 | 14 |
-| After subqueries | 43 | 22 |
+| Today, with [distinct counts](research/20261224-distinct-plan.md), [joins](research/20261224-joins-plan.md) and [subqueries](research/20261225-subqueries-plan.md) | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
 
@@ -176,7 +175,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. **[Done](research/20261224-distinct-plan.md#results)** on 2026-12-24, together with `SELECT DISTINCT`, and `sum` and `avg` with `DISTINCT`.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
-- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them, and five of these run since 2026-12-25: with [simple subqueries](research/20261224-joins-plan.md#simple-subqueries), and with those that [don't depend on the outer query](research/20261225-subqueries-plan.md#subqueries-on-their-own-as-built). How to handle the others is in a [detailed plan](research/20261225-subqueries-plan.md), which Kuba agreed to.
+- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. **[Done](research/20261225-subqueries-plan.md#all-other-subqueries-as-built)** on 2026-12-25, apart from a few rare kinds and a faster way for inequalities.
 
 **Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.
 
@@ -297,7 +296,8 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
   src/front_end/subqueries.rs, values.rs  subqueries, and `VALUES`
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
-  src/program.rs              a statement as several queries, and merging these where that's possible
+  src/front_end/level.rs        the rows of a query while subqueries are joined with them
+  src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
   src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), and the rule that decides which table is read when
   src/build/mod.rs            plan → pipelines
@@ -365,7 +365,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
-  tests/queries/subqueries.rs   random subqueries within others, and fixed ones
+  tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool

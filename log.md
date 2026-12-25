@@ -2,6 +2,26 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 08:48: subqueries, and all of TPC-H
+
+- **All 22 TPC-H queries run,** and all of them return the same as DuckDB. So do 61 of TPC-DS's 99, which are part of the tests now. The other 38 need `UNION` and the like (23), window functions (11), or `ROLLUP` (4).
+- **Subqueries work nearly everywhere:** as values, with `EXISTS`, `IN`, `ANY` and `ALL`, in `ON`, as `LATERAL`, with a `LIMIT` for each outer row, nested to any depth, and also if they're only connected by an inequality.
+- **5,000 random queries** match DuckDB, each run in four different ways.
+- **Three rare kinds** are still missing, and `(SELECT a.x)` without a `FROM` crashes. All of that is written and being tested.
+- **To check: TPC-H's Q6 may have got slower today,** by 5% in one measurement and 30% in another. The machine is too busy to say, so that's being measured more carefully.
+- **Next:** `median`, which works and is in its last test run, and then `UNION`, `INTERSECT` and `EXCEPT`.
+
+[How it works](research/20261225-subqueries-plan.md#all-other-subqueries-as-built)
+
+## 08:24: `stddev` and the variance
+
+- **`stddev`, `variance` and their variants work,** for whole numbers, decimals and floats, also with `DISTINCT` and in groups. All tests pass, and it's pushed.
+- **They're more exact than the usual way** if values are close together but far from 0. For values around a billion, the error is 3e-13 instead of 5e-8. For whole numbers and decimals, the sums are exact unless the values are more than 2^32 apart.
+- **How fast whole queries are** hasn't been measured yet.
+- **Next to merge:** all other subqueries. That merge is being tested now. `median` is written, and its agent is testing it.
+
+[Details](research/20261225-more-functions-plan.md#how-they-work)
+
 ## 08:01: the joins are right, and everything is pushed
 
 - **Three wrong results in the new joins are fixed.** Besides the one with `EXISTS`, there were two where outer joins lost rows in special cases. All three were found by random tests, which got a lot harder: 1,439 random queries pass, each in 17 different orders, compared with DuckDB.

@@ -61,7 +61,7 @@ impl Pipelines {
         let mut table = Table::new(schema, filter.as_ref());
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
-            [query] if query.keys.is_empty() && !query.has_distinct() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
+            [query] if query.keys.is_empty() && !query.has_values_of_its_own() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
             _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask)?)),
         };
         let output = kind.output();
@@ -116,8 +116,9 @@ impl Query {
         self.keys.is_empty() || facts.bounds(expr).nullable
     }
 
-    fn has_distinct(&self) -> bool {
-        self.aggregates.iter().any(|aggregate| aggregate.distinct_value().is_some())
+    /// Whether some values have to be sorted or grouped before.
+    fn has_values_of_its_own(&self) -> bool {
+        self.aggregates.iter().any(|aggregate| aggregate.distinct_value().is_some() || aggregate.middle_value().is_some())
     }
 
     /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys.

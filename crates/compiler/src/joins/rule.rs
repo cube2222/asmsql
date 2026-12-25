@@ -93,10 +93,15 @@ impl Progress<'_> {
         false
     }
 
-    /// The links that aren't done yet, and that only this table can do, because all others with their keys are looked up already.
+    /// The links that aren't done yet, and that only this table can do, because all others with their keys are looked up already. If several
+    /// could, but all of them are stored, one has to be read again for that. That's the one that was stored last.
     fn own_links(&self, joins: &Joins, table: usize) -> Vec<usize> {
         let unfinished = self.unfinished();
-        let is_own = |link: &usize| joins.links[*link].left.iter().filter(|left| unfinished.contains(left)).eq([&table]);
+        let is_own = |link: &usize| {
+            let possible: Vec<usize> = joins.links[*link].left.iter().copied().filter(|left| unfinished.contains(left)).collect();
+            let are_stored = possible.iter().all(|table| self.waiting.contains(table));
+            possible == [table] || are_stored && self.waiting.iter().rfind(|table| possible.contains(table)) == Some(&table)
+        };
         (0..joins.links.len()).filter(|link| !self.done.contains(link)).filter(is_own).collect()
     }
 }
@@ -112,7 +117,7 @@ impl Joins {
         while !progress.is_done() {
             let stage = if stages.is_empty() { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last) };
             let is_possible = progress.add(&stage);
-            debug_assert!(is_possible && stages.len() < 5 * self.tables.len(), "{stage:?} after {stages:?} and {finished:?}");
+            debug_assert!(is_possible && stages.len() < 5 * self.tables.len(), "{stage:?} after {stages:?} and {:?}, for {}", finished.iter().map(|finished| &finished.stage).collect::<Vec<_>>(), self.shape());
             stages.push(stage);
         }
         stages

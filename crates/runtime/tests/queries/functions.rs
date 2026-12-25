@@ -335,3 +335,118 @@ fn unusual_spreads() {
         assert_eq!(row(sql), expected, "{sql}");
     }
 }
+
+/// The median of values of one type, as the engine prints it. Floats are given by their order.
+fn simple_median(ty: Type, values: &[i64]) -> String {
+    if values.is_empty() {
+        return "NULL".into();
+    }
+    let mut values = values.to_vec();
+    values.sort();
+    let [lower, upper] = [values[(values.len() - 1) / 2], values[values.len() / 2]];
+    let float = |float: f64| compiler::printed(float.to_bits() as i64, Type::Float64);
+    match ty {
+        Type::Decimal { scale, .. } => float((lower + upper) as f64 / 10f64.powi(scale as i32) / 2.0),
+        Type::Date => compiler::printed((lower + upper) * 43_200_000_000, Type::Timestamp),
+        Type::Timestamp => compiler::printed((lower + upper).div_euclid(2), ty),
+        Type::Float64 => {
+            let [lower, upper] = [lower, upper].map(|order| f64::from_bits(compiler::from_float_order(order, ty.stored()) as u64));
+            float(if lower == upper { lower } else { lower / 2.0 + upper / 2.0 })
+        }
+        Type::Boolean => compiler::printed(lower, ty),
+        _ => float((lower + upper) as f64 / 2.0),
+    }
+}
+
+/// With one group, a few, many, and one that has most of the rows. The values repeat, or not, or are sorted already, and some are null.
+#[test]
+fn medians() {
+    let mut random = Random(21);
+    for (rows, groups) in [(0, 1), (1, 1), (2, 1), (9, 3), (3000, 1), (3000, 700), (40_000, 1), (40_000, 7), (40_000, 15_000)] {
+        // Most rows have the first key.
+        let is_skewed = groups == 7;
+        let keys: Vec<Option<i64>> = (0..rows).map(|_| Some(if is_skewed && random.below(3) > 0 { 0 } else { random.below(groups) as i64 }).filter(|key| *key != 2)).collect();
+        let texts: Vec<Option<String>> = keys.iter().map(|key| key.map(|key| format!("the key with number {key}"))).collect();
+        let any = |random: &mut Random, most: usize| random.below(most) as i64 - most as i64 / 2;
+        let kinds: [(&str, Type, Box<dyn Fn(usize, &mut Random) -> i64>); 9] = [
+            ("small", Type::Int32, Box::new(move |_, random| any(random, 20))), ("large", Type::Int64, Box::new(move |_, random| any(random, 1 << 50))), ("sorted", Type::Int64, Box::new(|row, _| row as i64)),
+            ("same", Type::Int64, Box::new(|_, _| 5)), ("price", Type::Decimal { digits: 15, scale: 2 }, Box::new(move |_, random| any(random, 100_000))), ("day", Type::Date, Box::new(move |_, random| any(random, 20_000))),
+            ("moment", Type::Timestamp, Box::new(move |_, random| any(random, 1 << 52))), ("flag", Type::Boolean, Box::new(|_, random| random.below(3).min(1) as i64)),
+            ("f", Type::Float64, Box::new(move |_, random| {
+                let float = [any(random, 1000) as f64 / 8.0, random.next() as f64, f64::NAN, f64::INFINITY, -0.0, f64::NEG_INFINITY][random.below(100).saturating_sub(94).max(random.below(2))];
+                compiler::float_order(float.to_bits() as i64, Type::Float64.stored())
+            })),
+        ];
+        let mut columns = vec![("k".to_string(), MemoryColumn::nullable(Type::Int64, &keys)), ("t".to_string(), MemoryColumn::text(&texts))];
+        let mut all = vec![];
+        for (name, ty, value) in &kinds {
+            for has_nulls in [false, true] {
+                let numbers: Vec<Option<i64>> = (0..rows).map(|row| value(row, &mut random)).collect::<Vec<_>>().into_iter().map(|number| (!has_nulls || random.below(4) > 0).then_some(number)).collect();
+                let bits = |number: i64| if *ty == Type::Float64 { compiler::from_float_order(number, ty.stored()) } else { number };
+                let name = format!("{name}{}", if has_nulls { "_n" } else { "" });
+                columns.push((name.clone(), MemoryColumn::nullable(*ty, &numbers.iter().map(|number| number.map(bits)).collect::<Vec<_>>())));
+                all.push((name, *ty, numbers));
+            }
+        }
+        for (engine_name, mut engine) in grouping_engines().into_iter().chain(sorting_engines()) {
+            engine.add("t", MemoryTable::new(columns.clone()));
+            for (name, ty, numbers) in &all {
+                for distinct in ["", "DISTINCT "] {
+                    let expected = |of: Option<Option<i64>>| {
+                        let rows = keys.iter().zip(numbers).filter(|(key, _)| of.is_none_or(|of| of == **key));
+                        let mut values: Vec<i64> = rows.filter_map(|(_, number)| *number).collect();
+                        if !distinct.is_empty() {
+                            values.sort();
+                            values.dedup();
+                        }
+                        simple_median(*ty, &values)
+                    };
+                    let query = |sql: &str| {
+                        let result = engine.query(sql).unwrap();
+                        result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<String>>()).collect::<Vec<_>>()
+                    };
+                    let context = format!("{engine_name}, {rows} rows, {groups} groups, {distinct}{name}");
+                    assert_eq!(query(&format!("SELECT median({distinct}{name}) FROM t")), [[expected(None)]], "{context}");
+                    // With other aggregates, which can need rows without a value as well, and a key that is text.
+                    let others = random.pick(&["", ", count(*)", ", count(DISTINCT small)", ", sum(small), median(large_n)", ", median(t)"]);
+                    let key = random.pick(&["k", "k", "t"]);
+                    let mut groups_of: BTreeMap<Option<i64>, usize> = BTreeMap::new();
+                    keys.iter().for_each(|key| *groups_of.entry(*key).or_default() += 1);
+                    let result = query(&format!("SELECT {key}, median({distinct}{name}) AS m{others} FROM t GROUP BY {key}"));
+                    assert_eq!(result.len(), groups_of.len(), "{context}{others} by {key}");
+                    // Each group takes a while to check.
+                    for row in result.iter().filter(|_| groups < 100 || random.below(100) == 0) {
+                        let of = row[0].rsplit(' ').next().unwrap().parse::<i64>().ok();
+                        assert_eq!(row[1], expected(Some(of)), "{context}{others} by {key}, group {of:?}");
+                        if *others == ", count(*)" {
+                            assert_eq!(row[2], groups_of[&of].to_string(), "{context}");
+                        }
+                        if *others == ", median(t)" {
+                            assert_eq!(row[2], if of.is_some() { format!("the key with number {}", of.unwrap()) } else { "NULL".into() }, "{context}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unusual_medians() {
+    let words = ["b", "a", "a much longer string than others", "a much longer string", "é", ""].map(Some);
+    let columns = [("s", MemoryColumn::text(&words)), ("n", MemoryColumn::int64(&[1, 2, 3, 4, i64::MAX, i64::MAX])), ("f", float_column([1e308, 1.5e308, 5e-324, 5e-324, 0.1, 0.1]))];
+    let list = |sql: &str| column(&columns, sql).map(|values| values.join(";"));
+    for (sql, expected) in [
+        ("SELECT median(s) FROM t", "a much longer string"), ("SELECT median(s) FROM t WHERE n < 4", "a much longer string than others"), ("SELECT median(s || n) FROM t WHERE n < 3", "a2"),
+        ("SELECT median(n) FROM t WHERE n > 4", "9.223372036854776e18"), ("SELECT median(DISTINCT n) FROM t WHERE n > 3", "4.611686018427388e18"), ("SELECT median(f) FROM t WHERE n < 3", "1.25e308"),
+        ("SELECT median(f) FROM t WHERE n = 3 OR n = 4", "5e-324"), ("SELECT median(n) + 1 FROM t WHERE n < 4", "3.0"), ("SELECT median(n) FROM t WHERE n < 0", "NULL"), ("SELECT median(7) FROM t", "7.0"),
+        ("SELECT n FROM t GROUP BY n HAVING median(length(s)) > 5 ORDER BY median(length(s)) LIMIT 1", "4"),
+        ("SELECT median(c) FROM (SELECT count(*) AS c FROM t GROUP BY n)", "1.0"), ("SELECT median(m) FROM (SELECT median(n) AS m FROM t WHERE n < 5 GROUP BY n % 2)", "2.5"),
+        ("SELECT median(a.n * b.n) FROM t AS a, t AS b WHERE a.n < 4 AND b.n < 4 AND a.n = b.n", "4.0"),
+        ("SELECT stddev(n) || ' ' || median(n) || ' ' || median(DISTINCT n) || ' ' || avg(n) FROM t WHERE n < 4", "1.0 2.0 2.0 2.0"),
+        ("SELECT median(CAST(s AS INT)) FROM t WHERE s = 'x'", "NULL"),
+    ] {
+        assert_eq!(list(sql).unwrap(), expected.replace("e18", "e+18").replace("e308", "e+308"), "{sql}");
+    }
+    assert!(matches!(list("SELECT median(CAST(s AS INT)) FROM t"), Err(Error::Compiler(compiler::Error::NotConverted(_)))));
+}

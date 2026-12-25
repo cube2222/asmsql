@@ -13,6 +13,7 @@
 //!
 //! If some keys are strings, pairs with the same word go on with the next bytes of their strings, see `texts.rs`.
 
+mod middles;
 mod part;
 mod parts;
 mod texts;
@@ -25,6 +26,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE},
 };
 use compiler::{GroupState, Order, Place, SortState, Sorter};
+pub use middles::middles;
 use part::{Sorted, Sorting};
 use parts::{Part, split};
 use std::{ops::Range, ptr::{null, null_mut}};
@@ -74,7 +76,7 @@ fn overlap(range: &Range<usize>, start: usize, count: usize) -> bool {
 }
 
 /// The result, in several parts.
-pub fn sort(shared: &Results, order: &Order, options: &SortOptions, mut chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
+pub fn sort(shared: &Results, order: &Order, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
     let words = order.words;
     let count = chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>() / words;
     let end = shared.query.limit.map_or(count, |limit| limit.saturating_add(shared.query.offset).min(count));
@@ -82,7 +84,35 @@ pub fn sort(shared: &Results, order: &Order, options: &SortOptions, mut chunks: 
     if wanted.is_empty() {
         return Ok(vec![]);
     }
+    let kernel = GroupKernel::new(&order.output);
+    let mut done = with_tasks(shared, order, options, chunks, threads, cancel, |mut tasks| {
+        tasks.retain(|task| overlap(&wanted, task.start, task.rows.len() / words));
+        let threads = threads.min(tasks.len());
+        let start = || Ok((Sorting::new(order, options, shared.memory), vec![]));
+        let done = in_parallel(threads, tasks.into_iter(), cancel, start, |(sorting, done), task| {
+            sorting.run(task, &wanted, &mut |start, sorted| {
+                let wanted = wanted.start.saturating_sub(start)..wanted.end - start;
+                done.push((start, output(shared, &kernel, sorted, words, wanted)?));
+                Ok(())
+            })
+        })?;
+        Ok(done.into_iter().flat_map(|(_, done)| done).collect::<Vec<(usize, Chunk)>>())
+    })?;
+    done.sort_unstable_by_key(|(start, _)| *start);
+    Ok(done.into_iter().map(|(_, chunk)| chunk.numbers).collect())
+}
 
+/// Splits rows into parts that can be sorted on their own, unless they are that already. `run` gets these, with the largest ones first.
+fn with_tasks<T>(
+    shared: &Results,
+    order: &Order,
+    options: &SortOptions,
+    mut chunks: Vec<Chunk>,
+    threads: usize,
+    cancel: &Cancel,
+    run: impl FnOnce(Vec<Task>) -> Result<T>,
+) -> Result<T> {
+    let words = order.words;
     let piece_size = options.part_size.next_multiple_of(words);
     let mut pieces: Vec<&mut [i64]> = chunks.iter_mut().flat_map(|chunk| chunk.pieces(piece_size)).collect();
     // If the table is in this order already, or in the opposite one, then so are the parts.
@@ -107,21 +137,8 @@ pub fn sort(shared: &Results, order: &Order, options: &SortOptions, mut chunks: 
         drop(chunks);
         tasks(0, &mut all.numbers, words, parts).flat_map(|task| task.divide(piece_size, words)).collect()
     };
-    tasks.retain(|task| overlap(&wanted, task.start, task.rows.len() / words));
     tasks.sort_by_key(|task| std::cmp::Reverse(task.rows.len()));
-    let kernel = GroupKernel::new(&order.output);
-    let threads = threads.min(tasks.len());
-    let start = || Ok((Sorting::new(order, options, shared.memory), vec![]));
-    let done = in_parallel(threads, tasks.into_iter(), cancel, start, |(sorting, done), task| {
-        sorting.run(task, &wanted, &mut |start, sorted| {
-            let wanted = wanted.start.saturating_sub(start)..wanted.end - start;
-            done.push((start, output(shared, &kernel, sorted, words, wanted)?));
-            Ok(())
-        })
-    })?;
-    let mut done: Vec<(usize, Chunk)> = done.into_iter().flat_map(|(_, done)| done).collect();
-    done.sort_unstable_by_key(|(start, _)| *start);
-    Ok(done.into_iter().map(|(_, chunk)| chunk.numbers).collect())
+    run(tasks)
 }
 
 /// Whether all keys of a piece come before those of the next one, so that they can be sorted on their own.

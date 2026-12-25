@@ -89,13 +89,20 @@ impl<'a> Progress<'a> {
             let is_compared_later = tables[other].side.is_none() && !links.iter().any(|link| link.kind == LinkKind::Full);
             let is_root = tables[other].side.is_some_and(|link| links[link].right == other);
             let has_all = is_compared_later || !is_root && self.shared(other).is_subset(keys);
-            return (keys.is_subset(&self.joins.keys_of(table)) && has_all).then_some(None);
+            return (keys.is_subset(&self.joins.keys_of(table)) && has_all && !self.is_needed_for_link(other, table)).then_some(None);
         }
         let link = self.joins.link_between(table, other)?;
         let Link { kind, ref left, right, ref keys, outer, .. } = links[link];
         let is_forward = right == other;
         let is_possible = if is_forward { left.contains(&table) } else { self.joins.can_come_last(link, other) && outer.is_none() && matches!(kind, LinkKind::Left | LinkKind::Full) };
         (is_possible && self.is_ready(link) && !self.done.contains(&link) && self.stored(other)?.keys == *keys).then_some(Some(link))
+    }
+
+    /// Whether a table is the only one left that can do some link. If its rows are looked up from another one, nothing can do that anymore.
+    fn is_needed_for_link(&self, table: usize, from: usize) -> bool {
+        let unfinished = self.unfinished();
+        let is_left = |other: &usize| *other == from || *other != table && unfinished.contains(other);
+        (0..self.joins.links.len()).filter(|link| !self.done.contains(link)).map(|link| &self.joins.links[link].left).any(|left| left.contains(&table) && !left.iter().any(is_left))
     }
 
     /// All stored tables that the next stage can look up, if it's about this table. `is_wanted` gets each of them with its link.

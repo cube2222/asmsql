@@ -15,7 +15,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Value};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Value};
 use facts::Facts;
 pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
@@ -62,14 +62,14 @@ impl<'a> Parts<'a> {
             Plan::Limit { input, offset, rows } => (*offset, *rows, &**input),
             input => (0, None, input),
         };
-        let (sort, input) = match input {
-            Plan::Sort { input, keys } => (&keys[..], &**input),
-            input => (&[][..], input),
+        let (sort, first_of_each, input) = match input {
+            Plan::Sort { input, keys, first_of_each } => (&keys[..], *first_of_each, &**input),
+            input => (&[][..], None, input),
         };
         if sort.len() > MOST_SORT_KEYS {
             return Err(Error::Unsupported(format!("sorting by more than {MOST_SORT_KEYS} keys")));
         }
-        let ending = Ending { sort, offset, limit, outputs };
+        let ending = Ending { sort, first_of_each, offset, limit, outputs };
         // Below that, there are groupings, each with a filter for its groups, and the filter of the table.
         let (mut last_filter, mut input) = below_filter(input);
         let mut queries = vec![];
@@ -133,6 +133,7 @@ struct Query {
 /// What happens to the rows or groups that pass all filters.
 struct Ending<'a> {
     sort: &'a [SortKey],
+    first_of_each: Option<FirstOfKeys>,
     offset: usize,
     limit: Option<usize>,
     outputs: &'a [Expr],

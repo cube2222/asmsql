@@ -196,10 +196,18 @@ pub enum Plan {
     /// Makes a row for each distinct combination of the keys, or a single one if there are no keys.
     /// Its columns are the keys, and then the aggregates.
     Aggregate { input: Box<Plan>, keys: Vec<Expr>, aggregates: Vec<Aggregate> },
-    Sort { input: Box<Plan>, keys: Vec<SortKey> },
+    /// With `first_of_each`, some rows can already be left out, but don't have to be.
+    Sort { input: Box<Plan>, keys: Vec<SortKey>, first_of_each: Option<FirstOfKeys> },
     /// Skips `offset` rows, and keeps at most `rows` of the others. If the input is sorted, the first ones.
     Limit { input: Box<Plan>, offset: usize, rows: Option<usize> },
     Project { input: Box<Plan>, columns: Vec<Expr> },
+}
+
+/// For each combination of values that this many of the first sort keys have, only this many of the first rows are needed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirstOfKeys {
+    pub keys: usize,
+    pub rows: usize,
 }
 
 /// Something that has columns in a join.

@@ -1186,8 +1186,24 @@ fn outer_rows_are_filtered_first() {
     // combinations of `t` and `u`.
     let nested = "(SELECT count(*) FROM t AS u, LATERAL (SELECT * FROM t AS s WHERE s.id < u.id AND s.v < t.v ORDER BY s.id DESC LIMIT 2) AS s WHERE u.id = t.id)";
     assert_eq!(count(&format!("SELECT sum({nested}) FROM t WHERE t.id < 200")), 397);
-    // This one needs all pairs.
-    assert!(engine.query(&format!("SELECT count(*) FROM t, LATERAL {first_two}")).is_err());
+}
+
+/// Of 12.5 million pairs, only the first two of each outer row are kept while they are made. All of them together don't fit.
+#[test]
+fn only_the_first_rows_of_each_value_are_kept() {
+    let mut engine = Engine::new(Options { threads: 3, query_memory: 60 << 20, ..Default::default() });
+    let numbers: Vec<i64> = (0..5000).collect();
+    let texts: Vec<Option<String>> = numbers.iter().map(|number| (number % 7 > 0).then(|| format!("a text that's too long for a number: {}", number % 100))).collect();
+    engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&numbers)), ("s".into(), MemoryColumn::text(&texts))]));
+    let run = |sql: &str| engine.query(sql).map(|result| rows(&result)).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let first = "(SELECT s.id, s.s FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 2)";
+    assert_eq!(run(&format!("SELECT count(*), sum(t.id - s.id), count(s.s) FROM t, LATERAL {first} AS s")), [[Some(9997), Some(4999 + 2 * 4998), Some(8568)]]);
+    // One value has 12.5 million rows, and the other three have 10,000 to 15,000.
+    let of_groups = "(SELECT s.id, u.id AS other FROM t AS s, t AS u WHERE s.id + u.id < 5000 AND CASE WHEN s.id < 10 THEN s.id % 4 ELSE 0 END = v.id ORDER BY s.id, u.id DESC LIMIT 3 OFFSET 1)";
+    assert_eq!(run(&format!("SELECT count(*), sum(s.id * 10000 + s.other) FROM (SELECT id FROM t WHERE id < 4) AS v, LATERAL {of_groups} AS s")), [[Some(12), Some(239_946)]]);
+    // Sorted by text, and with text as the value from outside.
+    let by_text = "(SELECT s.id FROM t AS s, t AS u WHERE s.s = v.s AND u.id < 1000 ORDER BY s.s, s.id LIMIT 1)";
+    assert_eq!(run(&format!("SELECT count(*), sum(s.id) FROM (SELECT DISTINCT s FROM t WHERE id < 50) AS v, LATERAL {by_text} AS s")), [[Some(42), Some(1029)]]);
 }
 
 // ---- Real data ----

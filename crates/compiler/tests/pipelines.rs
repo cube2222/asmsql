@@ -560,7 +560,7 @@ fn ending(input: &mut Expressions, mut plan: Plan) -> Plan {
     if input.random.chance(75) {
         let count = 1 + input.random.below(4);
         let key = |_| SortKey { expr: input.output(), descending: input.random.chance(50), nulls_first: input.random.chance(50) };
-        plan = Plan::Sort { input: Box::new(plan), keys: (0..count).map(key).collect() };
+        plan = Plan::Sort { input: Box::new(plan), keys: (0..count).map(key).collect(), first_of_each: None };
     }
     if input.random.chance(50) {
         plan = Plan::Limit { input: Box::new(plan), offset: 0, rows: Some(10) };
@@ -987,6 +987,7 @@ fn best_groups_with_texts() {
             strings: vec![1],
             errors: vec![],
             keeps_best: true,
+            first_of_each: None,
             first: None,
             output: Pipeline::default(),
         };

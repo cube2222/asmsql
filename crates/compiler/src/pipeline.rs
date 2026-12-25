@@ -432,10 +432,21 @@ pub struct Order {
     /// Whether the pipeline that makes the rows skips those that aren't within a bound. Only with a limit, and if
     /// it's small enough for a single thread to have many more rows.
     pub keeps_best: bool,
+    /// If only the first rows of some groups are needed. The others can be left out at any time.
+    pub first_of_each: Option<FirstOfGroups>,
     /// The first key that isn't the same for all rows, if it's a column.
     pub first: Option<FirstKey>,
     /// From sorted rows to rows of the result.
     pub output: Pipeline,
+}
+
+/// Groups of rows whose first keys are the same, and how many of the first rows are needed of each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirstOfGroups {
+    /// How many of the first bits of a row belong to these keys, and how many of the first keys that are text.
+    pub bits: usize,
+    pub texts: usize,
+    pub rows: usize,
 }
 
 impl Order {

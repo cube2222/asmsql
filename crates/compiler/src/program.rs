@@ -295,7 +295,7 @@ impl Plan {
             above.remove(0);
         }
         if let Some(keys) = sort {
-            plan = Plan::Sort { input: Box::new(plan), keys };
+            plan = Plan::Sort { input: Box::new(plan), keys, first_of_each: None };
         }
         if let Some((mut offset, mut rows)) = limit {
             if let Some(Plan::Limit { offset: skipped, rows: most, .. }) = above.first() {
@@ -324,7 +324,10 @@ impl Plan {
             Plan::Aggregate { keys, aggregates, .. } => {
                 Plan::Aggregate { input, keys: all(keys), aggregates: aggregates.iter().map(|aggregate| aggregate.map(change)).collect() }
             }
-            Plan::Sort { keys, .. } => Plan::Sort { input, keys: keys.iter().map(|key| SortKey { expr: change(&key.expr), ..key.clone() }).collect() },
+            Plan::Sort { keys, first_of_each, .. } => {
+                let keys = keys.iter().map(|key| SortKey { expr: change(&key.expr), ..key.clone() }).collect();
+                Plan::Sort { input, keys, first_of_each: *first_of_each }
+            }
             Plan::Limit { offset, rows, .. } => Plan::Limit { input, offset: *offset, rows: *rows },
             Plan::Project { columns, .. } => Plan::Project { input, columns: all(columns) },
         }
@@ -346,7 +349,7 @@ impl Plan {
     fn with_condition(self, condition: Expr) -> Plan {
         match self {
             Plan::Limit { .. } => unreachable!("a limit comes first"),
-            Plan::Sort { input, keys } => Plan::Sort { input: Box::new(input.with_condition(condition)), keys },
+            Plan::Sort { input, keys, first_of_each } => Plan::Sort { input: Box::new(input.with_condition(condition)), keys, first_of_each },
             Plan::Project { input, columns } => {
                 let condition = condition.with_columns(&|number| columns[number].clone());
                 Plan::Project { input: Box::new(input.with_condition(condition)), columns }
@@ -405,7 +408,7 @@ impl Plan {
                 *predicate = renumbered(predicate);
                 (renumbered, needed)
             }
-            Plan::Sort { input, keys } => {
+            Plan::Sort { input, keys, .. } => {
                 needed.extend(keys.iter().flat_map(|key| key.expr.column_numbers()));
                 let (renumbered, needed) = input.keep_needed(needed);
                 keys.iter_mut().for_each(|key| key.expr = renumbered(&key.expr));

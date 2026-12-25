@@ -1,6 +1,6 @@
 //! What a query computes, with resolved columns and known types.
 
-use crate::{ConstantText, TextFunction, TextRange, calendar::{self, DateFunction}};
+use crate::{ConstantText, TextFunction, TextRange, calendar::{self, DateFunction}, front_end::compare_texts};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -204,6 +204,19 @@ impl Plan {
         }
     }
 
+    /// The expressions of all operators.
+    pub fn exprs(&self) -> Vec<&Expr> {
+        let (input, own): (&Plan, Vec<&Expr>) = match self {
+            Plan::Scan { .. } | Plan::Join { .. } => return vec![],
+            Plan::Filter { input, predicate } => (input, vec![predicate]),
+            Plan::Aggregate { input, keys, aggregates } => (input, keys.iter().chain(aggregates.iter().filter_map(Aggregate::value)).collect()),
+            Plan::Sort { input, keys } => (input, keys.iter().map(|key| &key.expr).collect()),
+            Plan::Limit { input, .. } => (input, vec![]),
+            Plan::Project { input, columns } => (input, columns.iter().collect()),
+        };
+        [own, input.exprs()].concat()
+    }
+
     /// The strings in the query that can be part of its result.
     pub fn constant_texts(&self) -> Vec<ConstantText> {
         let (input, exprs) = match self {
@@ -246,6 +259,9 @@ pub enum ExprKind {
     Text(ConstantText),
     /// The constant that isn't there, of any type.
     Null,
+    /// A value that isn't known yet: the one of a subquery that has to run first. While a subquery is looked at, it's also one from
+    /// the query around it. Nothing with this in it can run.
+    Unknown,
     /// The first value where the condition is true, and otherwise the second one, also where it's null. Only what's picked
     /// can fail. If it's text, both of its numbers are picked on their own.
     Case { condition: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
@@ -293,6 +309,10 @@ impl Expr {
 
     pub fn null(ty: Type) -> Expr {
         Expr { ty, kind: ExprKind::Null }
+    }
+
+    pub fn unknown(ty: Type) -> Expr {
+        Expr { ty, kind: ExprKind::Unknown }
     }
 
     /// Both values have the same type.
@@ -411,7 +431,7 @@ impl Expr {
     /// The expressions that it's made of, one level down.
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
-            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null => vec![],
+            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => vec![],
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
@@ -426,7 +446,7 @@ impl Expr {
     pub fn map_parts(&self, mut change: impl FnMut(&Expr) -> Expr) -> Expr {
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
-            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null => self.kind.clone(),
+            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => self.kind.clone(),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -457,6 +477,21 @@ impl Expr {
         }
     }
 
+    /// The same expression where columns are replaced by others, which may be about something else.
+    pub fn with_columns(&self, columns: &dyn Fn(usize) -> Expr) -> Expr {
+        let part = |part: &Expr| part.with_columns(columns);
+        match &self.kind {
+            ExprKind::Column(number) => columns(*number),
+            // These have a simpler form for constants and for what a `CASE` picks.
+            ExprKind::Rest(value) => part(value).rest(),
+            ExprKind::OfText { function, value } => Expr::of_text(function.clone(), part(value)),
+            ExprKind::Compare { op, left, right } if left.ty == Type::Text => compare_texts(*op, part(left), part(right)),
+            ExprKind::FloatOrder(value) => part(value).float_order(),
+            ExprKind::IsNull(value) => part(value).is_null(),
+            _ => self.map_parts(part),
+        }
+    }
+
     /// What's known about the numbers that stand for its values, given the columns of its input. For columns with
     /// floats, `input` is about their order, so it only says something about [`ExprKind::FloatOrder`].
     pub fn bounds(&self, input: &dyn Fn(usize) -> Bounds) -> Bounds {
@@ -471,6 +506,7 @@ impl Expr {
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Text(_) => self.ty.limits(),
             ExprKind::Null => Bounds::NULL,
+            ExprKind::Unknown => Bounds { nullable: true, ..self.ty.limits() },
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
             ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.results(bounds[0], bounds[1]).within(self.ty.limits()) },
             ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
@@ -1013,6 +1049,28 @@ impl Aggregate {
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) => value.ty,
+        }
+    }
+
+    /// What it's about, unless it only counts rows.
+    pub fn value(&self) -> Option<&Expr> {
+        match self {
+            Aggregate::CountRows => None,
+            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) => Some(value),
+            Aggregate::Distinct(of) => of.value(),
+        }
+    }
+
+    /// The same about something else.
+    pub fn map(&self, change: &dyn Fn(&Expr) -> Expr) -> Aggregate {
+        match self {
+            Aggregate::CountRows => Aggregate::CountRows,
+            Aggregate::Count(value) => Aggregate::Count(change(value)),
+            Aggregate::Sum(value) => Aggregate::Sum(change(value)),
+            Aggregate::Average(value) => Aggregate::Average(change(value)),
+            Aggregate::Min(value) => Aggregate::Min(change(value)),
+            Aggregate::Max(value) => Aggregate::Max(change(value)),
+            Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),
         }
     }
 

@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, tables::TableScope, types, unsupported};
+use super::{Columns, Output, dates, subqueries::{self, Around}, tables::TableScope, types, unsupported};
 use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
@@ -8,7 +8,10 @@ use sqlparser::ast::{
 };
 
 /// What expressions in some part of a query are made of.
-pub trait Scope {
+pub trait Scope<'a> {
+    /// What it can use apart from its own columns.
+    fn around(&self) -> Around<'a>;
+
     /// The column of the input that has the value of this expression. `None` if it has to be calculated.
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>>;
 
@@ -26,7 +29,11 @@ pub struct GroupScope<'a> {
     pub aggregates: Vec<Aggregate>,
 }
 
-impl Scope for GroupScope<'_> {
+impl<'a> Scope<'a> for GroupScope<'a> {
+    fn around(&self) -> Around<'a> {
+        self.table.around()
+    }
+
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         if let ast::Expr::Function(function) = expr
             && is_aggregate(function)
@@ -44,6 +51,10 @@ impl Scope for GroupScope<'_> {
         let key = match expr {
             ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => {
                 let column = self.table.column(expr)?.expect("it's a column");
+                if column.kind == ExprKind::Unknown {
+                    // It's from the query around this one, so it's the same for all rows.
+                    return Ok(Some(column));
+                }
                 Some(key(column).ok_or_else(|| Error::NotGrouped(expr.to_string()))?)
             }
             // Contains aggregates if this fails.
@@ -63,16 +74,20 @@ impl Scope for GroupScope<'_> {
 }
 
 /// Names can also be those of columns in the result, which are mostly aliases.
-pub struct AliasScope<'a> {
-    pub input: &'a mut dyn Scope,
-    pub outputs: &'a [Output],
+pub struct AliasScope<'s, 'a> {
+    pub input: &'s mut dyn Scope<'a>,
+    pub outputs: &'s [Output],
     /// Whether an alias is meant if the input has a column with the same name. That's the case in `ORDER BY`, which
     /// is about the result. DuckDB and DataFusion agree if the name is all there is. In larger expressions, only
     /// DataFusion does the same, but the name shouldn't suddenly mean something else there.
     pub alias_first: bool,
 }
 
-impl Scope for AliasScope<'_> {
+impl<'a> Scope<'a> for AliasScope<'_, 'a> {
+    fn around(&self) -> Around<'a> {
+        self.input.around()
+    }
+
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         let ast::Expr::Identifier(name) = expr else { return self.input.column(expr) };
         let is_named = |output: &&Output| output.name.eq_ignore_ascii_case(&name.value);
@@ -95,13 +110,18 @@ impl Scope for AliasScope<'_> {
     }
 }
 
-/// For expressions that don't depend on any rows.
-pub struct NoColumns;
+/// For expressions that don't depend on any rows of the query.
+pub struct NoColumns<'a>(pub Around<'a>);
 
-impl Scope for NoColumns {
+impl<'a> Scope<'a> for NoColumns<'a> {
+    fn around(&self) -> Around<'a> {
+        self.0
+    }
+
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
-        match expr {
-            ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => Err(Error::UnknownColumn(expr.to_string())),
+        match (expr, self.0.outer) {
+            (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_), Some(outer)) => outer.column(expr).map(Some),
+            (ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_), None) => Err(Error::UnknownColumn(expr.to_string())),
             _ => Ok(None),
         }
     }
@@ -167,6 +187,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             of_text(expr, TextFunction::Substring(Substring::new(start, len)), text, scope)
         }
         ast::Expr::Function(function) => self::function(expr, function, scope),
+        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } => subqueries::value(expr, scope),
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
         ast::Expr::IsTrue(value) => Ok(certain(predicate(value, scope)?)),
@@ -306,7 +327,7 @@ fn invalid<T>(pattern: &str, reason: String) -> Result<T> {
 }
 
 /// Values of which one is picked. Strings between dates or timestamps are such as well.
-fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Result<Vec<Expr>> {
+pub fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Result<Vec<Expr>> {
     let mut results = vec![];
     for value in values {
         results.push(value.filter(|value| !is_null(value)).map(|value| expression(value, scope)).transpose()?);
@@ -321,7 +342,7 @@ fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Result<
     types::alternatives(results)
 }
 
-fn is_null(expr: &ast::Expr) -> bool {
+pub fn is_null(expr: &ast::Expr) -> bool {
     matches!(expr, ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Null, .. }))
 }
 
@@ -347,7 +368,7 @@ pub fn predicate(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     if predicate.ty == Type::Boolean { Ok(predicate) } else { unsupported(format!("`{expr}` as a condition")) }
 }
 
-fn not(predicate: Expr) -> Expr {
+pub fn not(predicate: Expr) -> Expr {
     match predicate.kind {
         ExprKind::Compare { op, left, right } => Expr::compare(op.negated(), *left, *right),
         ExprKind::Not(inner) => *inner,
@@ -549,7 +570,7 @@ fn sql_type(ty: &DataType) -> Result<Type> {
     }
 }
 
-fn is_aggregate(function: &ast::Function) -> bool {
+pub fn is_aggregate(function: &ast::Function) -> bool {
     ["count", "sum", "avg", "min", "max"].contains(&&function.name.to_string().to_lowercase()[..])
 }
 

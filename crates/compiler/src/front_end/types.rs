@@ -553,7 +553,7 @@ pub fn float(number: f64, ty: Type) -> Expr {
 }
 
 /// Compares text with a constant.
-fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
+pub fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
     let is_same = |value| Expr::of_text(TextFunction::Equals(text.into()), value);
     match op {
         Comparison::Eq => is_same(value),

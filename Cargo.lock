@@ -123,6 +123,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "sqlparser",
+ "stacker",
  "thiserror",
 ]
 

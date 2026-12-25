@@ -50,8 +50,9 @@ impl Pipelines {
         queries.reverse();
         let Plan::Scan { schema } = input else { unreachable!("the front end starts with a table") };
 
-        // If only the different values of the whole table matter, rows without one don't.
-        let present = queries.first().and_then(Query::only_value).map(|value| value.clone().is_null().negated());
+        // If only the different values of the whole table matter, rows without one don't, unless the filter fails for them.
+        let can_fail = last_filter.is_some_and(|filter| filter.can_fail(&|number| schema.columns[number].bounds()));
+        let present = queries.first().and_then(Query::only_value).filter(|_| !can_fail).map(|value| value.clone().is_null().negated());
         let filter = last_filter.cloned().into_iter().chain(present).reduce(Expr::and);
         let mut table = Table::new(schema, filter.as_ref());
         let kind = match &queries[..] {

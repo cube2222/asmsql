@@ -314,6 +314,10 @@ fn sums_with_distinct_values_that_overflow() {
     let sql = "SELECT count(DISTINCT v + 1), count(DISTINCT v) FROM t WHERE k = 1";
     assert_eq!(run(&[(1, 0, 7), (2, 0, max), (1, 0, 7)], sql).unwrap(), [[Some(1), Some(1)]]);
     assert!(run(&[(1, 0, 7), (1, 0, max)], sql).is_err());
+    // A row without a value doesn't count, but the filter can still fail for it.
+    let sql = "SELECT count(DISTINCT CASE WHEN v < 5 THEN d END) FROM t WHERE v + k > 0";
+    assert_eq!(run(&[(1, 3, 1), (1, 4, 2), (1, 5, 7)], sql).unwrap(), [[Some(2)]]);
+    assert!(run(&[(1, 3, 1), (1, 4, 2), (1, 5, max)], sql).is_err());
 }
 
 /// Nulls are no values, but they are rows and keys.

@@ -40,7 +40,7 @@ impl Plan {
         let change = |expr: &Expr, is_tree: bool| expr.with_columns(&|column| match found.iter().find(|(of, _)| *of == column) {
             Some((_, nulls)) => {
                 let boolean = |number: usize| Expr::column(number, Type::Boolean);
-                let is_unknown = nulls.iter().map(|null| boolean(*null)).reduce(Expr::or).expect("there's at least one");
+                let Some(is_unknown) = nulls.iter().map(|null| boolean(*null)).reduce(Expr::or) else { return boolean(column) };
                 let otherwise = Expr::case(is_unknown, Expr::null(Type::Boolean), Expr::constant(0, Type::Boolean));
                 Expr::case(boolean(column), Expr::constant(1, Type::Boolean), otherwise)
             }

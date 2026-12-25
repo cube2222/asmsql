@@ -136,10 +136,15 @@ fn comparison(op: &ast::BinaryOperator) -> Option<Comparison> {
 
 /// The left side can also be several values in brackets.
 fn any(left: &ast::Expr, op: Comparison, query: &ast::Query, scope: &mut dyn Scope) -> Result<Expr> {
+    // The join with that subquery needs them, so it's as if they were used in there.
+    let outer = scope.around().outer;
+    outer.inspect(|outer| outer.nest(true));
     let values = match left {
-        ast::Expr::Tuple(values) if op == Comparison::Eq => values.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?,
-        value => vec![expression(value, scope)?],
+        ast::Expr::Tuple(values) if op == Comparison::Eq => values.iter().map(|value| expression(value, scope)).collect::<Result<_>>(),
+        value => expression(value, scope).map(|value| vec![value]),
     };
+    outer.inspect(|outer| outer.nest(false));
+    let values = values?;
     of(query, Asked::Any(values, op), scope)
 }
 

@@ -2,6 +2,16 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 06:58: all kinds of joins, and casts from text
+
+- **`LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI` and `NATURAL JOIN` work,** in any mix, with any conditions. So do joins without an equality, such as `ON a.x < b.x`.
+- **Most of them are faster than in both other engines,** by up to 3.2x. Inner joins didn't get slower.
+- **We lose where there's no equality:** `ON a.x < b.x` takes us 52 ms, and DuckDB 30. The agent is working on that now.
+- **Casts from text work,** also as `TRY_CAST`. The error names the value that couldn't be converted.
+- **One bug found while merging:** a kernel for decimals could read 32 bytes before its own table, for text with exactly 16 digits before the point. Results were right, but it could have crashed. It's fixed.
+
+It isn't pushed yet, because one test still fails. The mistake is in the test, which sometimes can't make up another order for a join of nine tables, and its fix is nearly done.
+
 ## 06:26: an hour lost
 
 **The machine ran out of memory, and nothing moved from 05:33 to 06:25.** I had started a fifth agent. Together, they ran six compilers and several large tests at once, which is too much for 15 GB. Builds of two minutes took 50.

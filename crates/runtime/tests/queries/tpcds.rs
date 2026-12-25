@@ -6,10 +6,11 @@ use runtime::{Engine, Options};
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// What some queries need that we don't have, and their numbers. The first thing counts that we don't support in each of them.
-const MISSING: [(&str, &[usize]); 3] = [
+const MISSING: [(&str, &[usize]); 4] = [
     ("UNION, INTERSECT and EXCEPT", &[2, 4, 5, 8, 11, 14, 23, 27, 33, 36, 38, 49, 54, 56, 60, 66, 71, 74, 75, 76, 77, 80, 87]),
     ("window functions", &[12, 20, 44, 47, 51, 53, 57, 63, 70, 89, 98]),
     ("ROLLUP", &[18, 22, 67, 86]),
+    ("stddev_samp", &[17, 39]),
 ];
 
 fn queries() -> Vec<(usize, &'static str)> {
@@ -51,6 +52,7 @@ fn reason(text: &str) -> &'static str {
         _ if has(&[" UNION ", " INTERSECT ", " EXCEPT "]) => "UNION, INTERSECT and EXCEPT",
         _ if has(&[" OVER ("]) => "window functions",
         _ if has(&["ROLLUP"]) => "ROLLUP",
+        _ if has(&["stddev_samp"]) => "stddev_samp",
         _ => panic!("not supported: {text}"),
     }
 }

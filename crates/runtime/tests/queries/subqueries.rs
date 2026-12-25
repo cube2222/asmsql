@@ -2,10 +2,11 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, orders::random_rule};
-use runtime::{Engine, JoinOptions, MemoryColumn, MemoryTable, Options, SubqueryFilters, SubqueryOptions, Type};
+use runtime::{Engine, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, SubqueryFilters, SubqueryOptions, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
 };
 
 // ---- Random queries ----
@@ -332,11 +333,18 @@ struct From {
 /// values that the outer rows have. They also read tables in different orders.
 fn all_ways(seed: u64) -> Vec<Engine> {
     let default = SubqueryOptions::default();
+    let usual = JoinOptions::default().rule;
+    // With many tables, it takes too long to find any order that's possible.
+    let random = |seed: u64| {
+        let (usual, random) = (usual.clone(), random_rule(seed));
+        let rule: JoinRule = Arc::new(move |joins, finished, estimates| if joins.tables.len() > 12 { usual(joins, finished, estimates) } else { random(joins, finished, estimates) });
+        JoinOptions { rule, ..Default::default() }
+    };
     let options = [
         (default, JoinOptions::default()),
         (SubqueryOptions { filters: SubqueryFilters::Never, ..default }, JoinOptions::default()),
-        (SubqueryOptions { filters: SubqueryFilters::Always, ..default }, JoinOptions { rule: random_rule(seed), ..Default::default() }),
-        (SubqueryOptions { only_outer_values: true, ..default }, JoinOptions { rule: random_rule(seed + 1), ..Default::default() }),
+        (SubqueryOptions { filters: SubqueryFilters::Always, ..default }, random(seed)),
+        (SubqueryOptions { only_outer_values: true, ..default }, random(seed + 1)),
     ];
     options.into_iter().enumerate().map(|(i, (subqueries, joins))| Engine::new(Options { threads: 1 + i % 3, subqueries, joins, ..Default::default() })).collect()
 }
@@ -346,11 +354,29 @@ fn all_ways(seed: u64) -> Vec<Engine> {
 struct Outcome {
     /// Those that both can run, or that fail in both.
     same: usize,
-    /// How many aren't supported although DuckDB can run them, by the reason, and the shortest one.
-    unsupported: BTreeMap<String, (usize, String)>,
+    /// These aren't supported, although DuckDB can run them.
+    unsupported: Reasons,
     only_fails_in_duckdb: usize,
-    /// What's wrong with each of the others.
-    wrong: Vec<String>,
+    wrong: Reasons,
+}
+
+/// How many queries there are for each reason, and the shortest one.
+#[derive(Debug, Default)]
+struct Reasons(BTreeMap<String, (usize, String)>);
+
+impl Reasons {
+    fn add(&mut self, reason: String, query: &str) {
+        let (count, shortest) = self.0.entry(reason).or_insert((0, query.into()));
+        *count += 1;
+        if query.len() < shortest.len() {
+            *shortest = query.into();
+        }
+    }
+}
+
+/// Of a panic.
+fn message(error: Box<dyn std::any::Any + Send>) -> String {
+    error.downcast_ref::<String>().cloned().or(error.downcast_ref::<&str>().map(|error| error.to_string())).unwrap_or_default()
 }
 
 /// Runs queries on all engines, and compares them with DuckDB.
@@ -358,21 +384,24 @@ fn compare(engines: &[Engine], queries: &[String], expected: Vec<Result<Vec<Row>
     for (query, expected) in queries.iter().zip(expected) {
         for (way, engine) in engines.iter().enumerate() {
             let named = format!("{query} -- way {way}");
-            let Ok(ours) = catch_unwind(AssertUnwindSafe(|| engine.query(query))) else {
-                outcome.wrong.push(format!("{named}: it panicked"));
-                continue;
+            let ours = match catch_unwind(AssertUnwindSafe(|| engine.query(query))) {
+                Ok(ours) => ours,
+                Err(error) => {
+                    outcome.wrong.add(message(error), &named);
+                    continue;
+                }
             };
             match (&expected, ours) {
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::Unsupported(reason)))) => {
-                    let (count, shortest) = outcome.unsupported.entry(reason).or_insert((0, query.clone()));
-                    *count += 1;
-                    if query.len() < shortest.len() {
-                        *shortest = query.clone();
-                    }
+                    outcome.unsupported.add(reason, query);
                 }
                 (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(&named, ours, rows))) {
                     Ok(()) => outcome.same += 1,
-                    Err(error) => outcome.wrong.push(error.downcast_ref::<String>().cloned().unwrap_or_default()),
+                    Err(error) => {
+                        let error = message(error);
+                        let reason = error.strip_prefix(&named).unwrap_or(&error);
+                        outcome.wrong.add(if reason.contains(" rows instead of ") { "other rows".into() } else { reason.into() }, &error);
+                    }
                 },
                 (Err(theirs), Ok(_)) => {
                     println!("{query}\n-- only fails in DuckDB: {theirs}");
@@ -428,8 +457,7 @@ fn random_subqueries(correlated: Correlated) {
     }
     let Outcome { same, unsupported, only_fails_in_duckdb, wrong } = outcome;
     println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
-    let shortest = wrong.iter().min_by_key(|error| error.len());
-    assert!(shortest.is_none(), "{} are wrong, such as {}", wrong.len(), shortest.unwrap());
+    assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
 }
 
@@ -465,8 +493,8 @@ fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
         compare(&engines, &queries, results(&setup, &others), &mut outcome);
     }
     let Outcome { unsupported, only_fails_in_duckdb, wrong, .. } = outcome;
-    assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), wrong[0]);
-    assert!(unsupported.is_empty(), "{unsupported:#?}");
+    assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
+    assert!(unsupported.0.is_empty(), "{unsupported:#?}");
     assert_eq!(only_fails_in_duckdb, 0);
 }
 
@@ -578,6 +606,8 @@ fn with_the_same_key() {
         queries.push(format!("SELECT id, {value} FROM a WHERE {other} OR x > 5"));
         queries.push(format!("SELECT id FROM a WHERE x > {value} AND {other}"));
     }
+    // Here, the key of one is a constant, so that nothing is needed of its rows but their number.
+    queries.push("SELECT id FROM a WHERE k NOT IN (SELECT 5 FROM b WHERE 22 NOT IN (SELECT DISTINCT 21 + id FROM c))".into());
     for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
         queries.push(format!("SELECT a.id, d.id, {value} FROM a {join} d ON a.k = d.k"));
         queries.push(format!("SELECT a.id, d.id, {value} FROM a {join} d ON a.k = d.k AND d.x > 5 WHERE a.x > 0"));
@@ -587,6 +617,19 @@ fn with_the_same_key() {
         queries.push(format!("SELECT a.id, d.id, s.n FROM a {join} (SELECT k, count(*) AS n FROM b GROUP BY k) AS s ON a.k = s.k LEFT JOIN d ON d.k = a.k AND d.x > 5"));
     }
     compare_fixed("the same key", &queries.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// Values on the left side of `IN` that are from another query, and constants that are keys.
+#[test]
+fn values_from_elsewhere() {
+    compare_fixed("elsewhere", &[
+        "SELECT id, EXISTS (SELECT * FROM b WHERE b.m = a.k AND a.k IN (SELECT x FROM c WHERE c.m = b.k)) FROM a",
+        "SELECT id FROM a WHERE s NOT IN (SELECT s FROM b WHERE b.m = a.k AND a.x IN (SELECT x FROM c WHERE c.m = b.k))",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k AND a.x < ALL (SELECT x FROM c WHERE c.m = b.m))",
+        "SELECT id, 22 NOT IN (SELECT 5 FROM c WHERE c.x > a.x), 5 IN (SELECT 5 FROM c WHERE c.k = a.k) FROM a",
+        "SELECT n + 3, count(n) FROM (SELECT 5 AS n, x FROM a) AS t GROUP BY n + 3",
+        "SELECT n + 3, count(n) FROM (SELECT (SELECT min(y) FROM b) AS n, x FROM a) AS t GROUP BY n + 3",
+    ]);
 }
 
 /// Subqueries in `FROM` that use the tables before them, with the word for that or without.

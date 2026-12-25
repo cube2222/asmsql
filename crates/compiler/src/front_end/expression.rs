@@ -59,8 +59,12 @@ impl<'a> Scope<'a> for GroupScope<'a> {
                 }
                 Some(key(column).ok_or_else(|| Error::NotGrouped(expr.to_string()))?)
             }
-            // Contains aggregates if this fails. Constants stay constants, also if one is a key.
-            _ => expression(expr, &mut self.table).ok().filter(|value| types::constant(value).is_none()).and_then(key),
+            // Contains aggregates if this fails.
+            _ => match expression(expr, &mut self.table).ok().and_then(|value| Some((key(value.clone())?, value))) {
+                // Constants stay constants, also if one is a key.
+                Some((_, value)) if types::constant(&value).is_some() => return Ok(Some(value)),
+                found => found.map(|(number, _)| number),
+            },
         };
         Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
     }

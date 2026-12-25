@@ -8,7 +8,7 @@
 //!
 //! That's only worth it if few rows of the table are left. Whoever runs the plan decides that.
 
-use crate::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Joins, Origin, Plan, Schema};
+use crate::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Joins, Origin, Plan, Schema, Type};
 use std::collections::BTreeSet;
 
 /// A table of a join that can filter another one, which is the result of a subquery. Both are numbered as in [`Joins::tables`].
@@ -98,7 +98,11 @@ impl Plan {
 
     /// The rows of a table that pass some conditions, or some of these if there are more than `most`. Only with these of its columns.
     pub fn some_rows(origin: Origin, schema: Schema, conditions: &[Expr], columns: &[usize], most: Option<usize>) -> Plan {
-        let columns = columns.iter().map(|number| Expr::column(*number, schema.columns[*number].ty)).collect();
+        let mut columns: Vec<Expr> = columns.iter().map(|number| Expr::column(*number, schema.columns[*number].ty)).collect();
+        if columns.is_empty() {
+            // Then only the number of rows matters, but a row can't be empty.
+            columns.push(Expr::constant(1, Type::Int32));
+        }
         let rows = Plan::Scan { origin, schema }.filtered(conditions.iter().cloned().reduce(Expr::and));
         let input = if most.is_some() { Plan::Limit { input: Box::new(rows), offset: 0, rows: most } } else { rows };
         Plan::Project { input: Box::new(input), columns }
@@ -108,7 +112,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, Known, Program, Statement, Type};
+    use crate::{Column, Known, Program, Statement};
 
     /// All tables have the numbers `k` and `x`. Also returns the names of the tables.
     fn program(sql: &str) -> (Program, Vec<String>) {

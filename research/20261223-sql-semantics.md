@@ -192,6 +192,8 @@ Tried on 2026-12-24, while building the base for [joins](20261224-joins-plan.md#
 | The same table twice without names of their own | Error once its name is used | Always an error | Error once its name is used |
 | A row without a match, whose calculation fails | Error | Not tested | Never an error |
 
+**Since 2026-12-25,** the third row is history: `JOIN b` without any condition works and returns all combinations, as in DataFusion.
+
 They agree that a name in two tables is an error, also in `ORDER BY x` after `SELECT a.x, b.x`, and that columns in `USING` come once in `*`. In a join, null never matches, `NaN` matches `NaN`, and 0 matches -0.
 
 ### Subqueries

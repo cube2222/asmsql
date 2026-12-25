@@ -94,9 +94,13 @@ fn random_stage(joins: &Joins, progress: &Progress, random: &mut Choices) -> Sta
     let marks = mark.filter(|other| *other != table);
     let is_last = marks.is_none() && left.iter().all(|other| *other == table) && random.below(2) == 0;
     // Either what it has in common with another table on the same side, or the keys of a link.
-    let mut ways: Vec<BTreeSet<usize>> = (0..joins.tables.len()).filter(|other| *other != table && joins.tables[*other].side == joins.tables[table].side).map(|other| {
-        // Going through all pairs of rows is only an option if there's no other way.
-        let all: Vec<usize> = joins.without_constants(&joins.keys_of(table) & &joins.keys_of(other)).into_iter().collect();
+    let shared = |other: usize| joins.without_constants(&joins.keys_of(table) & &joins.keys_of(other));
+    let is_constant = |keys: &BTreeSet<usize>| keys.iter().all(|key| joins.keys[*key].is_constant);
+    let same_side: Vec<usize> = (0..joins.tables.len()).filter(|other| *other != table && joins.tables[*other].side == joins.tables[table].side).collect();
+    // Going through all pairs of rows is only an option if nothing with another key is left. Otherwise, there can be billions of them.
+    let has_key = same_side.iter().any(|other| progress.left.contains(other) && !is_constant(&shared(*other)));
+    let mut ways: Vec<BTreeSet<usize>> = same_side.into_iter().map(shared).filter(|keys| !has_key || !is_constant(keys)).map(|all| {
+        let all: Vec<usize> = all.into_iter().collect();
         // Leaves out some of the keys now and then, which have to be compared at the end.
         let first = if all.is_empty() { 0 } else { random.pick(&all) };
         all.iter().copied().filter(|key| *key == first || random.below(4) > 0).collect()

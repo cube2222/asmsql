@@ -1,6 +1,6 @@
 # Query optimizer
 
-What we know so far about the optimizer that the engine will eventually need. There is none yet, and building one isn't planned for now.
+What we know so far about the optimizer that the engine will eventually need. There's no general one yet, and building one isn't planned for now. What exists since 2026-12-24 is for [joins](20261224-joins-plan.md): moving conditions to their tables, and a rule for the order.
 
 **How to read this:** *Plan* is what we agreed on, and *Loose ideas* are things we might try, with no commitment. *Facts* have a source. Decisions are in [clarifications.md](../clarifications.md).
 
@@ -10,7 +10,9 @@ What we know so far about the optimizer that the engine will eventually need. Th
 
 **Where we are.** For the queries we support, this already works, but not because of an optimizer. A pipeline only lists the columns that its steps ask for, and only those are read from a file. `SELECT count(*)` without a filter reads none. The test `only_used_columns_are_read` counts the reads. The one exception is a Parquet file's footer, which describes all columns and is always read as a whole.
 
-This won't be enough once a query has subqueries, joins or `SELECT *` in the middle of a plan. The columns that a scan needs then depend on operators far away from it.
+**For joins,** the columns that the rest of the query needs are collected first, and each table only reads its own part of them, together with its keys and conditions. (`needed` in `crates/compiler/src/joins/mod.rs`)
+
+This won't be enough for subqueries that can't be merged into the query around them, or `SELECT *` in the middle of a plan. The columns that a scan needs then depend on operators far away from it.
 
 ### How OctoSQL does it
 

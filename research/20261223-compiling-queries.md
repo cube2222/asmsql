@@ -144,7 +144,7 @@ Kuba likes these, but there's no commitment to build them, and hardly any of it 
 - **Search for the best kernels offline.** For small, hot pieces like bit unpacking and hashing, agents try many instruction sequences on the M4, check that they are correct, and keep the winners as templates. Compiling a query stays fast, because the search is already done. A tuner like this gave Kuba's [FNV project](20261223-fast-fnv-lessons.md) its last 12%, but only 3% for [Snappy](20261223-snappy-experiments.md#what-didnt-help).
 - **Interleave several stages in one loop,** so that the CPU always has independent work. This was a big part of the FNV project's speedup, and needs loop bodies without branches, which ours mostly are. It only helps loops limited by dependencies, not by memory.
 - **Specialize for the file, not just the query.** If min/max statistics prove that a sum can't overflow, use 64 bits and leave out the checks. If keys span a small range, skip hashing. The first of these is built for sums in `GROUP BY`, and null counts are [used in the same way](20261223-grouping-results.md#what-made-it-faster).
-- **Compile a probe pipeline after its build side has finished,** when the hash table's size is known.
+- **Compile a probe pipeline after its build side has finished,** when the hash table's size is known. Built for [joins](20261224-joins-plan.md#the-base) since 2026-12-24.
 
 ## Open questions
 

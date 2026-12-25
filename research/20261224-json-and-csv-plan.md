@@ -84,7 +84,7 @@ So a field that's only needed in the result is only converted for the rows that 
 
 Source: `cargo bench -p cli -- json,` and the same with `csv,`
 
-**What's still missing:** errors don't say in which line they are, and invalid UTF-8 isn't noticed. Nothing was measured on S3 or on the M4.
+**What's still missing:** errors about broken lines say at which byte of the file they are, but not in which line, and invalid UTF-8 isn't noticed. Nothing was measured on S3 or on the M4.
 
 ## Fast CSV
 

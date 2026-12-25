@@ -1,6 +1,6 @@
 # Operators architecture
 
-How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, filters, calculations, aggregates with or without groups, sorting, and limits. See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), of [sorting](20261223-sorting-results.md), and of [expressions](20261224-expressions-results.md).
+How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, filters, calculations, aggregates with or without groups, sorting, limits, and since 2026-12-24 inner [joins](20261224-joins-plan.md#the-base). See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), of [sorting](20261223-sorting-results.md), and of [expressions](20261224-expressions-results.md).
 
 **How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 
@@ -237,9 +237,7 @@ There's a [detailed plan](20261224-joins-plan.md) since 2026-12-24, which Kuba a
 
 If a row can have several matches, the probe goes in rounds. Each round follows every chain by one entry, so it never produces more than a batch. The steps after the join run in the same round. This worked in the [loop experiment](20261223-compiling-queries.md#lists-of-loops), which only checked correctness, not speed.
 
-**Loose ideas.** One way to decide between the two is to compile the probe pipeline only after the build finishes, when the table's exact size is known.
-
-A finished build could also publish a runtime predicate to the probe-side scan.
+**Built** with the [base for joins](20261224-joins-plan.md#the-base): the code for the last table is only generated once all others are finished, when their exact sizes are known. That finished tables also filter the scans of others is part of the plan for joins.
 
 **Facts.** When updating a hash table for grouping, prefetching only paid off from about 16 MB, the size of the L2 cache. In the engine, where all cores are busy, it hardly helped with tables of 4 MB per thread, and keeping them small [worked much better](20261223-grouping-results.md#what-didnt-help). Join probes weren't tested there, but in a later [experiment](20261224-joins-plan.md#the-strategy), which compares different tables. ([Numbers](20261223-prototype-results.md#prefetching-in-hash-tables))
 

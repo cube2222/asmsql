@@ -193,7 +193,7 @@ impl<'a> TextWriter<'a> {
             Type::Timestamp => self.timestamp(number, 6),
             Type::TimestampNs => self.timestamp(number, 9),
             Type::Float32 | Type::Float64 => self.float(number, ty),
-            Type::Text => unreachable!("text has two numbers"),
+            Type::Text | Type::Json => unreachable!("text has two numbers"),
         }
         self.present = None;
     }

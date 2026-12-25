@@ -148,14 +148,14 @@ fn types() {
         (&["\"2020-01-31\"", "\"2020\\u002d01-31 01:20:30+02:00\""], Type::Timestamp, &["2020-01-31 00:00:00", "2020-01-30 23:20:30"]),
         (&["\"2020-01-31 10:20:30\"", "\"2020-01-31T10:20:30.123456789\""], Type::TimestampNs, &["2020-01-31 10:20:30", "2020-01-31 10:20:30.123456789"]),
         (&["\"2020-01-31 10:20:30\"", "\"10:20:30\""], Type::Text, &["2020-01-31 10:20:30", "10:20:30"]),
-        (&["\"2020-01-31 10:20:30\"", "5"], Type::Text, &["\"2020-01-31 10:20:30\"", "5"]),
+        (&["\"2020-01-31 10:20:30\"", "5"], Type::Json, &["\"2020-01-31 10:20:30\"", "5"]),
         (&["\"1\"", "\"2\""], Type::Text, &["1", "2"]),
         // Values of several kinds stay as they are in the file.
-        (&["1", "\"x \\\"y\\\"\"", "2.50", "null"], Type::Text, &["1", "\"x \\\"y\\\"\"", "2.50", "NULL"]),
-        (&["true", "1"], Type::Text, &["true", "1"]),
-        (&["\"2020-01-31\"", "5"], Type::Text, &["\"2020-01-31\"", "5"]),
-        (&["{\"b\" :1}", "[1, \"a\\\"]\"]", "\"s\""], Type::Text, &["{\"b\" :1}", "[1, \"a\\\"]\"]", "\"s\""]),
-        (&["null", "null"], Type::Text, &["NULL", "NULL"]),
+        (&["1", "\"x \\\"y\\\"\"", "2.50", "null"], Type::Json, &["1", "\"x \\\"y\\\"\"", "2.50", "NULL"]),
+        (&["true", "1"], Type::Json, &["true", "1"]),
+        (&["\"2020-01-31\"", "5"], Type::Json, &["\"2020-01-31\"", "5"]),
+        (&["{\"b\" :1}", "[1, \"a\\\"]\"]", "\"s\""], Type::Json, &["{\"b\" :1}", "[1, \"a\\\"]\"]", "\"s\""]),
+        (&["null", "null"], Type::Json, &["NULL", "NULL"]),
     ] {
         assert_eq!(of(values), (ty, expected.iter().map(|text| text.to_string()).collect()), "{values:?}");
     }
@@ -213,7 +213,7 @@ fn keys_that_are_written_differently_later() {
         let table = open(&engine, LineFormat::Json, &[&file], false).unwrap();
         let name = table.schema().columns[1].name.replace('"', "\"\"");
         engine.add("t", table);
-        for (filter, sum) in [("", 115), ("WHERE y <> '[1]'", 110)] {
+        for (filter, sum) in [("", 115), ("WHERE y::VARCHAR <> '[1]'", 110)] {
             let sql = format!("SELECT sum(\"{name}\"), count(*) - count(\"{name}\") FROM t {filter}");
             assert_eq!(crate::common::rows(&engine.query(&sql).unwrap()), [[Some(sum), Some(1)]], "{first} and then {later}");
         }

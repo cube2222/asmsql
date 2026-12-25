@@ -1,6 +1,7 @@
 //! Strings, and functions of them. While a column is read, a kernel calculates a function for many strings at once.
 
 mod case;
+pub mod json;
 mod like;
 mod order;
 mod parse;
@@ -11,6 +12,7 @@ mod substring;
 use crate::{Bounds, ColumnType, Type, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use case::Case;
+pub use json::JsonFunction;
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, parse as parse_text};
@@ -131,6 +133,8 @@ pub enum TextFunction {
     /// The value that it stands for. This gives two numbers, like a string: the second one isn't 0 if it doesn't stand for one. See
     /// [`Expr::parsed`](crate::Expr::parsed).
     Parse(Type),
+    /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
+    Json(JsonFunction),
 }
 
 /// Takes strings, how many there are, and where to write the results. It must be possible to read [`TEXT_SLACK`] bytes after the
@@ -153,10 +157,11 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
     while left > 0 {
         let now = most.min(left);
         let start = texts.len() - left;
-        if let TextFunction::Parse(ty) = function {
-            parse::parse_unusual(&texts[start..start + now], *ty, results.wrapping_add(start * width), work);
-        } else {
-            unsafe { other()(texts[start..].as_ptr(), now, results.add(start * width), work) };
+        let (some, to) = (&texts[start..start + now], results.wrapping_add(start * width));
+        match function {
+            TextFunction::Parse(ty) => parse::parse_unusual(some, *ty, to, work),
+            TextFunction::Json(function) => function.find_unusual(some, to, work),
+            _ => _ = unsafe { other()(some.as_ptr(), now, to, work) },
         }
         let before = left - now;
         left = if before > 0 { run(texts.len() - before, work) } else { 0 };
@@ -187,6 +192,7 @@ impl TextFunction {
             TextFunction::Substring(_) | TextFunction::Case(_) => Type::Text,
             TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
             TextFunction::Parse(ty) => *ty,
+            TextFunction::Json(function) => function.ty(),
         }
     }
 
@@ -194,7 +200,7 @@ impl TextFunction {
     pub fn stored(&self) -> ColumnType {
         match self.ty() {
             _ if let TextFunction::Parse(_) = self => ColumnType::Text,
-            Type::Text => ColumnType::Text,
+            Type::Text | Type::Json => ColumnType::Text,
             _ if self.bounds().is_narrow() => ColumnType::Int32,
             _ => ColumnType::Int64,
         }
@@ -207,7 +213,7 @@ impl TextFunction {
             TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
             TextFunction::Prefix(64) | TextFunction::Substring(_) | TextFunction::Case(_) => Bounds::ANY,
-            TextFunction::Regex(_) | TextFunction::Parse(_) => self.ty().limits(),
+            TextFunction::Regex(_) | TextFunction::Parse(_) | TextFunction::Json(_) => self.ty().limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
         }
     }
@@ -228,7 +234,7 @@ impl TextFunction {
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Regex(regex) => regex.apply(text),
             TextFunction::Parse(ty) => parse_text(text, *ty).unwrap_or(0),
-            TextFunction::Substring(_) | TextFunction::Case(_) => unreachable!("the result is a string"),
+            TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::Json(_) => unreachable!("the result is a string"),
         }
     }
 
@@ -238,6 +244,7 @@ impl TextFunction {
             TextFunction::Substring(substring) => substring.apply(text).to_vec(),
             TextFunction::Case(case) => case.apply(text),
             TextFunction::Regex(regex) => regex.apply_text(text),
+            TextFunction::Json(_) => unreachable!("there may be no result"),
             _ => unreachable!("the result is a number"),
         }
     }
@@ -254,6 +261,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => return regex.generate(),
             TextFunction::Case(case) => return case::kernel(*case),
             TextFunction::Parse(ty) => return parse::kernel(*ty),
+            TextFunction::Json(function) => return json::find_kernel(function),
             _ => {}
         }
         let mut f = Builder::new();
@@ -286,7 +294,7 @@ impl TextFunction {
 
     /// Whether its kernel gets a [`TextWork`].
     pub fn needs_work(&self) -> bool {
-        matches!(self, TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_))
+        matches!(self, TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_))
     }
 
     /// How much memory that needs for strings with these lengths.
@@ -295,6 +303,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.work_size(lens),
             TextFunction::Case(case) => case.work_size(lens),
             TextFunction::Parse(_) => parse::work_size(lens),
+            TextFunction::Json(function) => function.work_size(lens),
             _ => WorkSize::default(),
         }
     }
@@ -311,7 +320,7 @@ impl TextFunction {
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => hash::emit_text(f, first, rest),
-            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) => unreachable!("it has a kernel of its own"),
+            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_) => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Substring(_) => unreachable!("the result is a string"),
         }
@@ -336,7 +345,7 @@ impl TextFunction {
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
             TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) | TextFunction::Substring(_) => None,
-            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) => None,
+            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) | TextFunction::Json(_) => None,
         }
     }
 
@@ -352,6 +361,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.memory(),
             TextFunction::Case(case) => case.memory(),
             TextFunction::Parse(_) => Converter::memory(),
+            TextFunction::Json(_) => crate::lines::json::memory().to_vec(),
             _ => vec![],
         };
         parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_kernel).chain([constants()]).collect()
@@ -632,6 +642,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
             TextFunction::Case(case) => write!(f, "{case:?}"),
             TextFunction::Parse(ty) => write!(f, "Parse({ty})"),
+            TextFunction::Json(function) => write!(f, "{function:?}"),
             TextFunction::Regex(regex) => write!(f, "{regex:?}"),
         }
     }

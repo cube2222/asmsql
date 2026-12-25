@@ -13,7 +13,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Type, Value};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Value};
 use facts::Facts;
 pub use joins::{ColumnSource, LastStage, SampledTable, StoredStage};
 pub use output::MOST_WORDS_TO_MOVE;
@@ -105,7 +105,7 @@ fn columns<'a>(exprs: impl IntoIterator<Item = &'a Expr>, bounds: &dyn Fn(usize)
 
 /// The number that stands for a value, or both of them if it's text.
 fn numbers(value: Expr) -> Vec<Expr> {
-    if value.ty == Type::Text { vec![value.clone(), value.rest()] } else { vec![value] }
+    if value.ty.is_text() { vec![value.clone(), value.rest()] } else { vec![value] }
 }
 
 impl Query {

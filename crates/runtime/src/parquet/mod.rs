@@ -227,7 +227,7 @@ impl ParquetTable {
         // them have to get here.
         const START: usize = 64 << 10;
         let (stored, is_remote) = (stored_columns(&scan.columns), self.is_remote());
-        let most = |number: usize| if is_remote || self.columns[number].ty == Type::Text { usize::MAX } else { START };
+        let most = |number: usize| if is_remote || self.columns[number].ty.is_text() { usize::MAX } else { START };
         let bytes = |range: &Range<u64>, number: usize| ((range.end - range.start) as usize).min(most(number));
         let bytes = morsels.iter().flat_map(|(_, fetch)| fetch.ranges.iter().zip(&stored).map(|(range, (number, _))| bytes(range, *number))).sum();
         let all = std::mem::take(morsels);
@@ -296,7 +296,7 @@ impl ParquetTable {
             let in_file = &column.files[morsel.file];
             let mut pages = row_group.pages(in_file.leaf, in_file.optional, bytes)?;
             pages.iter_mut().for_each(|page| page.is_sampled = morsel.places.is_some());
-            let kind = if column.ty == Type::Text {
+            let kind = if column.ty.is_text() {
                 ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, &mut buffers.text, columns, outputs)))
             } else {
                 let InFile { physical, unit, optional, .. } = *in_file;

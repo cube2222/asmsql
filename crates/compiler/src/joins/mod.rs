@@ -22,7 +22,7 @@ mod split;
 
 pub use rule::{Estimates, Left};
 
-use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange, Type};
+use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -114,7 +114,7 @@ impl Joins {
         let needed = self.needed.iter().copied().chain(self.others.iter().flat_map(|condition| condition.column_numbers()));
         let of_table = needed.filter(|column| self.owner(*column) == table).map(|column| column - first);
         let is_filtered = |column: usize| filter.iter().any(|condition| condition.column_numbers().contains(&column));
-        of_table.filter(|column| schema.columns[*column].ty == Type::Text && !is_filtered(*column)).collect()
+        of_table.filter(|column| schema.columns[*column].ty.is_text() && !is_filtered(*column)).collect()
     }
 
     /// The keys that a table has together with at least one of these.
@@ -152,7 +152,7 @@ impl Joins {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, ColumnSource, Comparison, Error, JoinedValue};
+    use crate::{Column, ColumnSource, Comparison, Error, JoinedValue, Type};
 
     /// Tables with these names and numbers of rows. They have the whole numbers `x`, `y` and `z`, and `x` can be null.
     fn joins(from: &str, rows: &[(&str, usize)]) -> Joins {

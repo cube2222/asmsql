@@ -69,6 +69,7 @@ impl Random {
     }
 }
 
+#[derive(Clone)]
 pub struct TestColumn {
     pub name: String,
     pub ty: Type,
@@ -194,7 +195,7 @@ impl TestColumn {
     }
 
     pub fn value(&self, row: usize) -> Option<Value<'_>> {
-        self.values[row].map(|number| if self.ty == Type::Text { Value::Text(self.texts[number as usize].as_bytes()) } else { Value::new(number, self.ty) })
+        self.values[row].map(|number| if self.ty.is_text() { Value::Text(self.texts[number as usize].as_bytes()) } else { Value::new(number, self.ty) })
     }
 
     /// A constant that occurs in the column, if possible.
@@ -592,6 +593,7 @@ fn sql_type(ty: Type) -> String {
         Type::Float32 => "FLOAT".into(),
         Type::Float64 => "DOUBLE".into(),
         Type::Text => "VARCHAR".into(),
+        Type::Json => "JSON".into(),
     }
 }
 

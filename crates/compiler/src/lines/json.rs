@@ -2,10 +2,11 @@
 
 mod escapes;
 mod finder;
-mod nested;
-mod tokens;
+pub(crate) mod nested;
+pub(crate) mod tokens;
 
 pub use escapes::{EscapedTexts, UnescapeFn, memory, unescape};
+pub(crate) use escapes::unescape_string;
 pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key};
 
 use super::{Fields, Rows, nibbles};

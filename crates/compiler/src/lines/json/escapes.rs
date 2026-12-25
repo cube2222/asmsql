@@ -150,8 +150,8 @@ fn part(f: &mut Builder, char: Val<X>, start: u32, byte: usize) -> Val<X> {
     f.lsl_x(part, 8 * byte)
 }
 
-struct Code {
-    f: Builder,
+struct Code<'a> {
+    f: &'a mut Builder,
     /// Where the current 64 bytes start.
     at: Var<P>,
     /// How many of them are done.
@@ -164,10 +164,10 @@ struct Code {
     unusual: Label,
 }
 
-impl Code {
+impl Code<'_> {
     /// Writes a character with up to four bytes, and copies what comes after it. `taken` is how many bytes stand for it.
     fn write(&mut self, bytes: Val<X>, len: Val<X>, slash: Val<X>, taken: usize) {
-        let f = &mut self.f;
+        let f = &mut *self.f;
         f.str_w(bytes, self.to, 0);
         let to = f.add_p(self.to, len);
         f.set(self.to, to);
@@ -182,7 +182,7 @@ impl Code {
     fn slashes(&mut self, end: Label) {
         let [special, common, half, replace] = from_fn(|_| self.f.label());
         let [slash, char]: [Var<X>; 2] = from_fn(|_| self.f.uninitialized());
-        let f = &mut self.f;
+        let f = &mut *self.f;
         f.place(self.next_slash);
         f.branch_zero(self.slashes, end);
         let next = f.trailing_zeros_x(self.slashes);
@@ -201,7 +201,7 @@ impl Code {
         let one = f.constant::<X>(1);
         self.write(simple, one, next, 2);
 
-        let f = &mut self.f;
+        let f = &mut *self.f;
         f.place(special);
         let place = f.add_p(self.at, slash);
         let kind = f.ldrb(place, 1);
@@ -217,7 +217,7 @@ impl Code {
         self.write(bytes, len, here, 6);
 
         // Either half of a character that takes two of them, or one of the last ones, or not a number.
-        let f = &mut self.f;
+        let f = &mut *self.f;
         f.place(half);
         let largest = f.constant::<X>(0xffff);
         f.branch_x(char, Cond::Above, largest, self.unusual);
@@ -250,7 +250,7 @@ impl Code {
         let (len, here) = (f.constant::<X>(4), f.get(slash));
         self.write(bytes, len, here, 12);
 
-        let f = &mut self.f;
+        let f = &mut *self.f;
         f.place(replace);
         let bytes = f.constant::<X>(u32::from_le_bytes([0xef, 0xbf, 0xbd, 0]) as u64);
         let (len, here) = (f.constant::<X>(3), f.get(slash));
@@ -353,41 +353,22 @@ fn replace_all(f: &mut Builder, [at, to]: [Var<P>; 2], [carry, done, ends]: [Var
     f.set(at, next);
 }
 
-/// See [`UnescapeFn`]. There's one version for few escaped characters, and one for many of them.
-pub fn unescape(has_many: bool) -> Function {
-    let mut f = Builder::new();
-    let (arguments, count) = (f.parameter::<P>(), f.parameter::<X>());
-    let offsets = [offset_of!(EscapedTexts, start), offset_of!(EscapedTexts, places), offset_of!(EscapedTexts, rows), offset_of!(EscapedTexts, to), offset_of!(EscapedTexts, texts)];
-    let [start, places, rows, to, texts] = offsets.map(|offset| {
-        let pointer = f.ldr_p(arguments, offset);
-        f.variable(pointer)
-    });
-    let zero = f.mov_x_imm(0);
-    // How many rows were looked at, and how many of them are left.
-    let (next, left) = (f.variable(zero), f.variable(zero));
-    let [row, done, slashes, ends]: [Var<X>; 4] = from_fn(|_| f.uninitialized());
-    let (at, text): (Var<P>, Var<P>) = (f.uninitialized(), f.uninitialized());
-    let [next_block, has_slashes, last, next_slash, end_of_slashes, unusual, advance] = from_fn(|_| f.label());
-    let carry = f.variable(zero);
-
-    let next_row = f.place_here();
-    let number = f.ldr_w_at(rows, next);
-    f.set(row, number);
-    let place = f.ldr_w_at(places, number);
-    let place = f.add_p(start, place);
-    let first = f.ldrb(place, 0);
-    let from = f.add_p_imm(place, 1);
-    f.set(at, from);
-    f.set(text, to.fixed());
-    f.branch_x_imm(first, Cond::Ne, b'"' as usize, unusual);
-
+/// Copies a string, and replaces its escaped characters by what they stand for. `at` is behind its first quote, and ends up at the
+/// last one, or at a line break if that comes first. One of them has to come. `to` is where the characters go, and ends up behind them.
+/// There has to be room for another 64 bytes, both to read and to write. Jumps to `unusual` if something isn't valid. This starts new
+/// blocks.
+///
+/// There's one version for few escaped characters, and one for many of them.
+pub fn unescape_string(f: &mut Builder, has_many: bool, at: Var<P>, to: Var<P>, unusual: Label) {
+    let [done, slashes, ends]: [Var<X>; 3] = from_fn(|_| f.uninitialized());
+    let [next_block, has_slashes, last, next_slash, end_of_slashes] = from_fn(|_| f.label());
     let mut go_on = next_block;
     if has_many {
         let special = f.label();
         let zero = f.constant::<X>(0);
-        f.set(carry, zero);
+        let carry = f.variable(zero);
         go_on = f.place_here();
-        replace_all(&mut f, [at, to], [carry, done, ends], special, last);
+        replace_all(f, [at, to], [carry, done, ends], special, last);
         f.jump(go_on);
         // The first version looks at these 64 bytes, starting with the backslash if it's in the ones before.
         f.place(special);
@@ -397,17 +378,17 @@ pub fn unescape(has_many: bool) -> Function {
         f.set(carry, zero);
     }
     f.place(next_block);
-    let bytes = load(&mut f, at.fixed());
+    let bytes = load(f, at.fixed());
     let [a, b, c, d] = bytes;
     f.stp_q(a, b, to, 0);
     f.stp_q(c, d, to, 32);
-    let backslashes = is(&mut f, bytes, b'\\');
-    let (quotes, breaks) = (is(&mut f, bytes, b'"'), is(&mut f, bytes, b'\n'));
+    let backslashes = is(f, bytes, b'\\');
+    let (quotes, breaks) = (is(f, bytes, b'"'), is(f, bytes, b'\n'));
     // The line ends with a line break at the latest, so this never goes further.
     let hits: [Val<B16>; 4] = from_fn(|i| f.orr(quotes[i], breaks[i]));
-    let all_ends = bits(&mut f, hits);
+    let all_ends = bits(f, hits);
     f.set(ends, all_ends);
-    let backslashes = bits(&mut f, backslashes);
+    let backslashes = bits(f, backslashes);
     f.set(slashes, backslashes);
     let zero = f.constant::<X>(0);
     f.set(done, zero);
@@ -420,17 +401,15 @@ pub fn unescape(has_many: bool) -> Function {
     f.jump(go_on);
 
     f.place(has_slashes);
-    let escapes = escapes(&mut f, slashes.fixed());
+    let escapes = escapes(f, slashes.fixed());
     let escaped = f.lsl_x(escapes, 1);
     let real = f.bic_x(ends, escaped);
-    let before = before_first(&mut f, real);
+    let before = before_first(f, real);
     let escapes = f.and_x(escapes, before);
     f.set(slashes, escapes);
     f.set(ends, real);
-    let mut code = Code { f, at, done, to, slashes, next_slash, unusual };
-    code.slashes(end_of_slashes);
+    Code { f, at, done, to, slashes, next_slash, unusual }.slashes(end_of_slashes);
 
-    let mut f = code.f;
     f.place(end_of_slashes);
     f.branch_not_zero(ends, last);
     // Usually, the next 64 bytes start right after these. They can be loaded before the CPU knows what's in these.
@@ -456,6 +435,35 @@ pub fn unescape(has_many: bool) -> Function {
     f.set(to, next_to);
     let from = f.add_p(at, end);
     f.set(at, from);
+}
+
+/// See [`UnescapeFn`], and [`unescape_string`] for the two versions.
+pub fn unescape(has_many: bool) -> Function {
+    let mut f = Builder::new();
+    let (arguments, count) = (f.parameter::<P>(), f.parameter::<X>());
+    let offsets = [offset_of!(EscapedTexts, start), offset_of!(EscapedTexts, places), offset_of!(EscapedTexts, rows), offset_of!(EscapedTexts, to), offset_of!(EscapedTexts, texts)];
+    let [start, places, rows, to, texts] = offsets.map(|offset| {
+        let pointer = f.ldr_p(arguments, offset);
+        f.variable(pointer)
+    });
+    let zero = f.mov_x_imm(0);
+    // How many rows were looked at, and how many of them are left.
+    let (next, left) = (f.variable(zero), f.variable(zero));
+    let row = f.uninitialized::<X>();
+    let (at, text): (Var<P>, Var<P>) = (f.uninitialized(), f.uninitialized());
+    let [unusual, advance] = from_fn(|_| f.label());
+
+    let next_row = f.place_here();
+    let number = f.ldr_w_at(rows, next);
+    f.set(row, number);
+    let place = f.ldr_w_at(places, number);
+    let place = f.add_p(start, place);
+    let first = f.ldrb(place, 0);
+    let from = f.add_p_imm(place, 1);
+    f.set(at, from);
+    f.set(text, to.fixed());
+    f.branch_x_imm(first, Cond::Ne, b'"' as usize, unusual);
+    unescape_string(&mut f, has_many, at, to, unusual);
 
     let end = f.ldrb(at, 0);
     f.branch_x_imm(end, Cond::Ne, b'"' as usize, unusual);

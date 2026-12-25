@@ -1,9 +1,9 @@
 //! What a query computes, with resolved columns and known types.
 
 use crate::{
-    ConstantText, End, FloatFunction, Origin, TextFunction, TextRange,
+    ConstantText, End, FloatFunction, JsonFunction, Origin, TextFunction, TextRange,
     calendar::{self, DateFunction},
-    parse_text,
+    json_values, parse_text,
     print::printed,
     text::unreadable,
 };
@@ -74,6 +74,8 @@ pub enum Type {
     Float32,
     Float64,
     Text,
+    /// Any value in JSON, as text. It's compared, sorted and grouped as that, so `1` and `1.0` are different.
+    Json,
 }
 
 impl Type {
@@ -82,12 +84,17 @@ impl Type {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
             Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
-            Type::Text => ColumnType::Text,
+            Type::Text | Type::Json => ColumnType::Text,
         }
     }
 
     pub fn is_float(self) -> bool {
         matches!(self, Type::Float32 | Type::Float64)
+    }
+
+    /// Whether it's stored as text.
+    pub fn is_text(self) -> bool {
+        self.stored() == ColumnType::Text
     }
 
     /// How many digits come after the point.
@@ -97,7 +104,7 @@ impl Type {
 
     /// Whether the numbers of its values are also in the order of the values.
     fn has_order(self) -> bool {
-        !self.is_float() && self != Type::Text
+        !self.is_float() && !self.is_text()
     }
 
     /// The numbers that it can have.
@@ -377,7 +384,8 @@ pub enum ExprKind {
     Rest(Box<Expr>),
     /// Of the same. For everything else that is text, see [`Expr::of_text`].
     OfText { function: TextFunction, value: Box<Expr> },
-    /// The value that a text stands for. Fails if `error` isn't 0, and then it's the address of what's wrong. See [`Expr::parsed`].
+    /// The value that a text stands for. Fails if `error` is neither 0 nor null, and then it's the address of what's wrong, even if the value
+    /// is null. See [`Expr::parsed`].
     Parsed { value: Box<Expr>, error: Box<Expr> },
     Constant(i64),
     /// A constant that is text. As for a column, this also stands for the first of its two numbers.
@@ -451,9 +459,13 @@ impl Expr {
         Expr { ty: then.ty, kind: ExprKind::Case { condition: Box::new(condition), then: Box::new(then), otherwise: Box::new(otherwise) } }
     }
 
-    /// If it's a `CASE`, this does something with each of its values instead.
+    /// If it's a `CASE`, this does something with each of its values instead. The same goes for text that may turn out to be wrong.
     fn for_each_case(self, change: &dyn Fn(Expr) -> Expr) -> Expr {
         match self.kind {
+            ExprKind::Parsed { value, error } if value.ty.is_text() => {
+                let value = value.for_each_case(change);
+                Expr { ty: value.ty, kind: ExprKind::Parsed { value: Box::new(value), error } }
+            }
             ExprKind::Case { condition, then, otherwise } => Expr::case(*condition, then.for_each_case(change), otherwise.for_each_case(change)),
             _ => change(self),
         }
@@ -495,22 +507,65 @@ impl Expr {
         let ty = function.ty();
         value.for_each_case(&|text| match text.kind {
             ExprKind::Null => Expr::null(ty),
+            ExprKind::Text(text) if let TextFunction::Json(function) = &function => {
+                function.apply(text.bytes()).map_or(Expr::null(ty), |found| Expr { ty, ..Expr::text(&found) })
+            }
+            // Both paths together only take one kernel.
+            ExprKind::OfText { function: TextFunction::Json(first), value } if first.ty() == Type::Json && let TextFunction::Json(function) = &function => {
+                Expr { ty, kind: ExprKind::OfText { function: TextFunction::Json(first.then(function)), value } }
+            }
             ExprKind::Text(text) if ty == Type::Text => Expr::text(&function.apply_text(text.bytes())),
             ExprKind::Text(text) => Expr::constant(function.apply(text.bytes()), ty),
             _ => Expr { ty, kind: ExprKind::OfText { function: function.clone(), value: Box::new(text) } },
         })
     }
 
+    /// What a function finds in JSON. Null if there's nothing.
+    pub fn json(function: JsonFunction, value: Expr) -> Expr {
+        let (value, function) = match value.as_json() {
+            Some((first, value)) if first.ty() == Type::Json => (value.clone(), first.then(&function)),
+            _ => (value, function),
+        };
+        let ty = function.ty();
+        value.for_each_case(&|json| {
+            let found = Expr::of_text(TextFunction::Json(function.clone()), json);
+            if !found.is_like_column() {
+                return found;
+            }
+            let is_there = Expr::compare(Comparison::Ne, found.clone().rest(), Expr::constant(json_values::MISSING as i64, Type::Int64));
+            Expr::case(is_there, found, Expr::null(ty))
+        })
+    }
+
+    /// If that made it: the function, and what it's about.
+    fn as_json(&self) -> Option<(&JsonFunction, &Expr)> {
+        let ExprKind::Case { condition, then, otherwise } = &self.kind else { return None };
+        let ExprKind::OfText { function: TextFunction::Json(function), value } = &then.kind else { return None };
+        let is_there = matches!(&condition.kind, ExprKind::Compare { op: Comparison::Ne, left, .. } if matches!(&left.kind, ExprKind::Rest(found) if found == then));
+        (is_there && otherwise.kind == ExprKind::Null).then_some((function, value))
+    }
+
+    /// The same text as another type that is stored like this.
+    pub fn as_text(self, ty: Type) -> Expr {
+        self.for_each_case(&|text| Expr { ty, ..text })
+    }
+
     /// The value that a text stands for, as another type. Fails if it doesn't stand for one.
     pub fn parsed(text: Expr, ty: Type) -> Expr {
         let error = Expr::parse_error(text.clone(), ty);
-        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::of_text(TextFunction::Parse(ty), text)), error: Box::new(error) } }
+        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::parsed_value(text, ty)), error: Box::new(error) } }
+    }
+
+    /// Any value if it doesn't.
+    fn parsed_value(text: Expr, ty: Type) -> Expr {
+        // JSON stays as it is, so it's only checked.
+        if ty == Type::Json { text.as_text(ty) } else { Expr::of_text(TextFunction::Parse(ty), text) }
     }
 
     /// The same, but null instead of a failure.
     pub fn parsed_or_null(text: Expr, ty: Type) -> Expr {
         let is_fine = Expr::compare(Comparison::Eq, Expr::parse_error(text.clone(), ty), Expr::constant(0, Type::Int64));
-        Expr::case(is_fine, Expr::of_text(TextFunction::Parse(ty), text), Expr::null(ty))
+        Expr::case(is_fine, Expr::parsed_value(text, ty), Expr::null(ty))
     }
 
     /// 0 if a text stands for a value of this type, and otherwise the address of an error.
@@ -530,7 +585,7 @@ impl Expr {
         for part in parts {
             let part = match part.kind {
                 ExprKind::Null => return Expr::null(Type::Text),
-                ExprKind::Constant(number) if part.ty != Type::Text => Expr::text(printed(number, part.ty).as_bytes()),
+                ExprKind::Constant(number) if !part.ty.is_text() => Expr::text(printed(number, part.ty).as_bytes()),
                 _ => part,
             };
             match (part.kind, all.last_mut().map(|last| &mut last.kind)) {
@@ -542,7 +597,7 @@ impl Expr {
         }
         match &all[..] {
             [] => Expr::text(b""),
-            [only] if only.ty == Type::Text => only.clone(),
+            [only] if only.ty.is_text() => only.clone().as_text(Type::Text),
             _ => Expr { ty: Type::Text, kind: ExprKind::Concat(all) },
         }
     }
@@ -551,8 +606,15 @@ impl Expr {
         Expr::boolean(ExprKind::Compare { op, left: Box::new(left), right: Box::new(right) })
     }
 
-    /// The same for text. Comparing it with a constant is a function of it.
+    /// The same for text. Comparing it with a constant is a function of it. If neither side is one, an equality stays whole, because it can be
+    /// what connects two tables.
     pub fn compare_texts(op: Comparison, left: Expr, right: Expr) -> Expr {
+        let is_constant = |text: &Expr| matches!(text.kind, ExprKind::Null | ExprKind::Text(_));
+        if op == Comparison::Eq && !is_constant(&left) && !is_constant(&right) { Expr::compare(op, left, right) } else { Expr::compare_each_text(op, left, right) }
+    }
+
+    /// Compares everything that `CASE` can pick on its own.
+    fn compare_each_text(op: Comparison, left: Expr, right: Expr) -> Expr {
         left.for_each_case(&|left| {
             right.clone().for_each_case(&|right| match (&left.kind, &right.kind) {
                 (ExprKind::Null, _) | (_, ExprKind::Null) => Expr::null(Type::Boolean),
@@ -676,10 +738,11 @@ impl Expr {
         let part = |part: &Expr| part.with_columns(columns);
         match &self.kind {
             ExprKind::Column(number) => columns(*number),
+            _ if let Some((function, value)) = self.as_json() => Expr::json(function.clone(), part(value)),
             // These have a simpler form for constants and for what a `CASE` picks.
             ExprKind::Rest(value) => part(value).rest(),
             ExprKind::OfText { function, value } => Expr::of_text(function.clone(), part(value)),
-            ExprKind::Compare { op, left, right } if left.ty == Type::Text => Expr::compare_texts(*op, part(left), part(right)),
+            ExprKind::Compare { op, left, right } if left.ty.is_text() => Expr::compare_texts(*op, part(left), part(right)),
             ExprKind::FloatOrder(value) => part(value).float_order(),
             ExprKind::IsNull(value) => part(value).is_null(),
             _ => self.map_parts(part),
@@ -802,7 +865,7 @@ impl Expr {
             ExprKind::Rest(text) if !text.is_like_column() => return (**text).clone().rest(),
             ExprKind::OfText { function, value } if !value.is_like_column() => return Expr::of_text(function.clone(), (**value).clone()),
             ExprKind::Compare { op, left, right } if expr.compares_texts() && !(left.is_like_column() && right.is_like_column()) => {
-                return Expr::compare_texts(*op, (**left).clone(), (**right).clone());
+                return Expr::compare_each_text(*op, (**left).clone(), (**right).clone());
             }
             // All that matters is whether one of the columns is null.
             ExprKind::IsNull(value) if value.is_strict() && !matches!(value.kind, ExprKind::Column(_)) => {
@@ -850,7 +913,7 @@ impl Expr {
     }
 
     pub fn compares_texts(&self) -> bool {
-        matches!(&self.kind, ExprKind::Compare { left, .. } if left.ty == Type::Text)
+        matches!(&self.kind, ExprKind::Compare { left, .. } if left.ty.is_text())
     }
 
     /// Whether it can only be calculated for the columns of a table, because some of it is text that's put together, or a function of text
@@ -1354,6 +1417,7 @@ impl fmt::Display for Type {
             Type::Float32 => write!(f, "FLOAT"),
             Type::Float64 => write!(f, "DOUBLE"),
             Type::Text => write!(f, "VARCHAR"),
+            Type::Json => write!(f, "JSON"),
         }
     }
 }

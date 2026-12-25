@@ -3,9 +3,9 @@
 
 use super::{dates::Interval, unsupported};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, Expr, ExprKind, FloatFunction, Pattern, Result, TextFunction, TextList, Type,
+    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, Pattern, Result, TextFunction, TextList, Type,
     calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
-    from_float_order, plan::power_of_ten,
+    from_float_order, parse_text, plan::power_of_ten, text::cannot_convert,
 };
 use std::{cmp::Ordering, sync::Arc};
 
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Float32 | Type::Float64 | Type::Text => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Float32 | Type::Float64 | Type::Text | Type::Json => None,
     }
 }
 
@@ -274,6 +274,11 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
+        (Json, Text) => Ok(value.as_text(ty)),
+        (Text, Json) if let ExprKind::Text(text) = &value.kind => match parse_text(text.bytes(), ty) {
+            Some(_) => Ok(value.as_text(ty)),
+            None => Err(Error::NotConverted(cannot_convert(text.bytes(), ty))),
+        },
         (_, Text) => concat(vec![value]),
         (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
         (from, to) => unsupported(format!("casting {from} to {to}")),
@@ -616,7 +621,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             Ok(Expr::compare(op, left, right))
         }
         (Some(_), None) if left.ty == right.ty => compare(op.swapped(), right, left),
-        _ if left.ty == Type::Text && right.ty == Type::Text => Ok(Expr::compare_texts(op, left, right)),
+        _ if left.ty.is_text() && left.ty == right.ty => Ok(Expr::compare_texts(op, left, right)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
     }
@@ -751,6 +756,8 @@ fn common(left: Type, right: Type) -> Result<Type> {
     match (left, right) {
         _ if is_day(left) && is_day(right) => Ok(if length_of_day(left) > length_of_day(right) { left } else { right }),
         (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
+        // Any text can stay what it is, but not all of it is JSON.
+        (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
         _ => {
             let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };
             let scale = l.1.max(r.1);

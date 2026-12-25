@@ -208,6 +208,7 @@ enum Meaning {
     /// Itself. Unsigned integers count as well if they are small enough to be the same.
     Itself,
     Text,
+    Json,
     Date,
     /// Microseconds, unless there's another unit.
     Timestamp(Option<TimeUnit>),
@@ -225,8 +226,9 @@ struct Decimal {
 impl Meaning {
     fn converted(number: i64, decimal: Decimal) -> Self {
         match number {
-            // Also enumerations and JSON.
-            0 | 4 | 19 => Meaning::Text,
+            // Also enumerations.
+            0 | 4 => Meaning::Text,
+            19 => Meaning::Json,
             5 => Meaning::Decimal(decimal),
             6 => Meaning::Date,
             9 => Meaning::Timestamp(Some(TimeUnit::Milliseconds)),
@@ -243,7 +245,7 @@ impl Meaning {
         while r.next(&mut field) {
             match field.id {
                 1 | 4 | 12 => {
-                    meaning = Meaning::Text;
+                    meaning = if field.id == 12 { Meaning::Json } else { Meaning::Text };
                     r.skip(field.kind);
                 }
                 5 => meaning = Meaning::decimal(r),
@@ -362,6 +364,7 @@ impl SchemaElement {
             (DOUBLE, Meaning::Itself) => Ok(Type::Float64),
             // Many files don't say that it's text.
             (BYTE_ARRAY, Meaning::Text | Meaning::Itself) => Ok(Type::Text),
+            (BYTE_ARRAY, Meaning::Json) => Ok(Type::Json),
             (INT32, Meaning::Date) => Ok(Type::Date),
             // Nothing else was ever stored like the latter.
             (INT64, Meaning::Timestamp(_)) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
@@ -476,7 +479,7 @@ impl RowGroup {
         let widest = Column::widest(ty);
         match (nulls, ty) {
             _ if nulls == Some(self.rows) => None,
-            (_, Type::Text) => Some(widest),
+            _ if ty.is_text() => Some(widest),
             // Others rely on these bounds, so they have to include a NaN that the writer didn't mention.
             _ if ty.is_float() => Some((min.unwrap_or(widest.0), widest.1)),
             _ => Some((min.unwrap_or(widest.0), max.unwrap_or(widest.1))),

@@ -12,7 +12,7 @@ use super::{
     too_many_rows,
 };
 use crate::{
-    Options, Result, Type,
+    Options, Result,
     limit::{QueryMemory, Reservation},
     schedule::Cancel,
     sink::BATCH,
@@ -224,7 +224,7 @@ fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>) -> Result
 fn range(Values { kept, values, present }: &Values) -> Option<(i64, i64)> {
     let ty = match kept {
         Kept::Match(_) => return Some((Bounds::ANY.min, Bounds::ANY.max)),
-        Kept::Column(_, Type::Text) => return Some(Column::widest(Type::Text)),
+        Kept::Column(_, ty) if ty.is_text() => return Some(Column::widest(*ty)),
         Kept::Column(_, ty) => ty,
     };
     fn reduce(numbers: impl Iterator<Item = i64>) -> Option<(i64, i64)> {

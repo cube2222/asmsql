@@ -4,7 +4,7 @@
 //! simple version in Rust. They can't fail, because nothing knows yet whether a row matters. Instead, each string gets two numbers: its
 //! value, and 0 or the address of an [`error`]. The code that uses the value looks at both.
 
-use super::{Text, TextWork, WorkSize, address, length};
+use super::{Text, TextWork, WorkSize, address, json, length};
 use crate::{
     Type,
     front_end::dates,
@@ -71,6 +71,8 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
             // If there's a time, that has to exist as well.
             dates::date(text).or_else(|| moment(text, dates::timestamp, 1).and_then(|_| dates::date(text.split([' ', 'T']).next()?)))
         }
+        // The text itself is the value.
+        Type::Json => return json::is_valid(text).then_some(0),
         Type::Text => unreachable!("it's text already"),
     };
     value.filter(|value| ty.limits().contains(*value as i128))
@@ -108,6 +110,7 @@ pub fn kernel(ty: Type) -> Function {
         Type::Decimal { digits, scale } => numbers::decimals::<InTexts>(digits, scale),
         Type::Date | Type::Timestamp | Type::TimestampNs => dates_and_times(ty),
         Type::Boolean => booleans(),
+        Type::Json => json::check_kernel(),
         Type::Text => unreachable!("it's text already"),
     }
 }

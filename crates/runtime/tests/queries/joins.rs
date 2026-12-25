@@ -662,6 +662,20 @@ fn many_tables() {
     assert_eq!(run(&|i| format!("t0.next = t{i}.i")), [[Some(99), Some(0), Some(99)]]);
 }
 
+/// Text that a `CASE` picks can also be a key.
+#[test]
+fn keys_with_a_case() {
+    let column = |values: &[Option<&str>]| MemoryColumn::text(values);
+    let tables = [
+        ("a", vec![("i", MemoryColumn::int64(&[1, 2, 3, 4])), ("s", column(&[Some("x"), Some("a string that's longer"), None, Some("1")]))]),
+        ("b", vec![("i", MemoryColumn::int64(&[10, 20, 30, 40])), ("s", column(&[None, Some("1"), Some("a string that's longer"), Some("y")]))]),
+    ];
+    for sql in ["SELECT a.i, b.i FROM a JOIN b ON a.s = coalesce(b.s, 'x')", "SELECT a.i, c.i FROM a JOIN (SELECT i, coalesce(s, 'x') AS s FROM b) AS c USING (s)"] {
+        let numbers = |a, b| vec![Some(a), Some(b)];
+        assert_eq!(run(&tables, sql).unwrap(), [numbers(1, 10), numbers(2, 30), numbers(4, 20)], "{sql}");
+    }
+}
+
 #[test]
 fn unsupported_joins() {
     let tables = || [
@@ -675,9 +689,6 @@ fn unsupported_joins() {
         ("SELECT a.i FROM a, b WHERE a.i = 1 AND b.i = 1", equality),
         ("SELECT a.i FROM a, b WHERE a.i = b.i OR a.s = b.s", equality),
         ("SELECT a.i FROM a, b, b AS c WHERE a.i = b.i", equality),
-        // Each value of a `CASE` is compared on its own, so this isn't an equality anymore.
-        ("SELECT a.i FROM a JOIN b ON a.s = coalesce(b.s, 'x')", equality),
-        ("SELECT a.i FROM a JOIN (SELECT coalesce(s, 'x') AS s FROM b) AS c USING (s)", equality),
         ("SELECT a.i FROM a JOIN b ON a.m = b.i", "joining DECIMAL(15, 2) with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.i + 1 = b.i", "joining BIGINT with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.s = b.i", "comparing VARCHAR with BIGINT"),

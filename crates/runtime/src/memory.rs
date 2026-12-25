@@ -64,6 +64,11 @@ impl MemoryColumn {
     }
 
     pub fn text<T: AsRef<[u8]>>(values: &[Option<T>]) -> Self {
+        Self::text_as(Type::Text, values)
+    }
+
+    /// Of any type that is stored as text.
+    pub fn text_as<T: AsRef<[u8]>>(ty: Type, values: &[Option<T>]) -> Self {
         let mut bytes = Vec::with_capacity(values.iter().flatten().map(|text| text.as_ref().len()).sum::<usize>() + TEXT_SLACK);
         values.iter().flatten().for_each(|text| bytes.extend_from_slice(text.as_ref()));
         bytes.resize(bytes.len() + TEXT_SLACK, 0);
@@ -75,8 +80,8 @@ impl MemoryColumn {
         };
         let views: Vec<Text> = values.iter().map(&mut view).collect();
         let numbers = views.iter().flat_map(|text| [text.first, text.rest]).flat_map(u64::to_le_bytes);
-        let mut column = Self::new(Type::Text, values.len(), numbers, std::iter::empty());
-        (column.min, column.max) = Column::widest(Type::Text);
+        let mut column = Self::new(ty, values.len(), numbers, std::iter::empty());
+        (column.min, column.max) = Column::widest(ty);
         column.set_valid(values.iter().map(|v| v.is_some()));
         column._texts = Arc::new(bytes);
         column
@@ -206,7 +211,7 @@ impl MemoryTable {
         for ((((number, ty), values), valid), found) in outputs.iter().zip(types).zip(values).zip(valid).zip(found) {
             let all = found.into_iter().fold(nothing, |a, b| Found { min: a.min.min(b.min), max: a.max.max(b.max), has_nulls: a.has_nulls || b.has_nulls });
             let (min, max) = match ty {
-                Type::Text => Column::widest(ty),
+                _ if ty.is_text() => Column::widest(ty),
                 // Without any values, all bounds are right.
                 _ if all.min > all.max => (0, 0),
                 _ => (all.min, all.max),

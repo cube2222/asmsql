@@ -271,7 +271,7 @@ impl Writer<'_> {
             Type::Decimal { digits, .. } => digits,
             Type::Boolean => return Physical::Bit,
             Type::Int64 | Type::TimestampNs => return Physical::Int64,
-            Type::Text => return Physical::Text(&column.texts),
+            Type::Text | Type::Json => return Physical::Text(&column.texts),
             Type::Timestamp => {
                 let all = |is_possible: fn(i64) -> bool| column.values.iter().flatten().all(|value| is_possible(*value));
                 let mut possible = vec![Physical::Int64, Physical::Int96];
@@ -318,11 +318,9 @@ impl Writer<'_> {
                 converted.map(|converted| (converted, 8, detail))
             }
             Type::Decimal { digits, scale } => Some((5, 5, Struct::new().i32(1, scale as i64).i32(2, digits as i64))),
-            // It can also be an enumeration, or JSON, which DuckDB doesn't treat like text. Some files don't say anything.
-            Type::Text => {
-                let kinds = [None, Some((0, 1)), Some((4, 4)), Some((19, 12))];
-                self.random.pick(&kinds[..if self.exotic { 4 } else { 3 }]).map(|(older, newer)| (older, newer, Struct::new()))
-            }
+            // It can also be an enumeration. Some files don't say anything.
+            Type::Text => self.random.pick(&[None, Some((0, 1)), Some((4, 4))]).map(|(older, newer)| (older, newer, Struct::new())),
+            Type::Json => Some((19, 12, Struct::new())),
             Type::Boolean => None,
             _ => self.integer(column),
         };
@@ -606,7 +604,7 @@ impl Writer<'_> {
             let is_new = entries.is_empty() || self.chance(2);
             entries.push(match column.ty {
                 _ if !is_new => *self.random.pick(&entries),
-                Type::Text => self.random.below(column.texts.len()) as i64,
+                Type::Text | Type::Json => self.random.below(column.texts.len()) as i64,
                 ty => (self.random.next() as i64 % limits(ty).1).max(limits(ty).0),
             });
         }

@@ -2,13 +2,13 @@
 
 use super::{Clauses, subqueries::{Context, id}, unsupported};
 use crate::{Error, Known, Origin, Program, Query, Result, Schema, SubqueryId};
-use dialect::QueryDialect;
 use sqlparser::{
     ast::{self, ObjectNamePart, SetExpr, Visit, VisitMut, Visitor, VisitorMut},
+    dialect::{Dialect, DuckDbDialect, Precedence},
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
 };
-use std::{collections::HashMap, ops::ControlFlow};
+use std::{any::TypeId, collections::HashMap, ops::ControlFlow};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
 pub struct Statement {
@@ -51,21 +51,76 @@ pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::resu
     if is_only { Ok(query) } else { Ok(unsupported("subqueries that have to run on their own")?) }
 }
 
-/// In a module of its own, because the macro needs the usual `Result`.
-mod dialect {
-    use sqlparser::{derive_dialect, dialect::DuckDbDialect};
+/// SQL as in DuckDB, with a few exceptions. Everything else that a query could need is the same as in [`DuckDbDialect`].
+#[derive(Debug)]
+struct QueryDialect;
 
-    derive_dialect!(QueryDialect, DuckDbDialect, preserve_type_id = true, overrides = {
-        // Otherwise, `count(a = 1)` is a function with an argument that's called `a`. DuckDB itself doesn't have that either.
-        supports_named_fn_args_with_eq_operator = false,
-    });
+macro_rules! as_in_duckdb {
+    ($($name:ident)*) => {$(
+        fn $name(&self) -> bool {
+            DuckDbDialect.$name()
+        }
+    )*};
+}
+
+impl Dialect for QueryDialect {
+    /// Parts of the parser ask for the type.
+    fn dialect(&self) -> TypeId {
+        TypeId::of::<DuckDbDialect>()
+    }
+
+    /// `->` and `->>` come before all other operators, also before `::`. So `n->>'x' = 'a'` compares the field, and `n->'x'::INTEGER` casts
+    /// it. In DuckDB, they come last, and in PostgreSQL somewhere in the middle, where both would cast the key.
+    fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
+        let is_arrow = matches!(parser.peek_token_ref().token, Token::Arrow | Token::LongArrow);
+        is_arrow.then(|| Ok(self.prec_value(Precedence::DoubleColon) + 1))
+    }
+
+    /// Otherwise, `count(a = 1)` is a function with an argument that's called `a`. DuckDB itself doesn't have that either.
+    fn supports_named_fn_args_with_eq_operator(&self) -> bool {
+        false
+    }
+
+    /// Otherwise, `n->'x'` is one.
+    fn supports_lambda_functions(&self) -> bool {
+        false
+    }
+
+    fn is_identifier_start(&self, char: char) -> bool {
+        DuckDbDialect.is_identifier_start(char)
+    }
+
+    fn is_identifier_part(&self, char: char) -> bool {
+        DuckDbDialect.is_identifier_part(char)
+    }
+
+    fn identifier_quote_style(&self, name: &str) -> Option<char> {
+        DuckDbDialect.identifier_quote_style(name)
+    }
+
+    fn supports_string_literal_column_alias(&self, explicit: bool) -> bool {
+        DuckDbDialect.supports_string_literal_column_alias(explicit)
+    }
+
+    fn supports_string_literal_table_alias(&self, explicit: bool) -> bool {
+        DuckDbDialect.supports_string_literal_table_alias(explicit)
+    }
+
+    as_in_duckdb! {
+        allow_extract_single_quotes support_map_literal_syntax supports_aggregate_order_by_with_empty_args supports_array_typedef_with_brackets
+        supports_bitwise_shift_operators supports_comma_separated_trim supports_comparison_in_between_low_bound supports_cte_materialization
+        supports_dictionary_syntax supports_filter_during_aggregation supports_from_first_select supports_group_by_expr
+        supports_named_fn_args_with_assignment_operator supports_nested_comments supports_notnull_operator supports_numeric_literal_underscores
+        supports_order_by_all supports_select_wildcard_exclude supports_select_wildcard_replace supports_tilde_like_match_operator
+        supports_trailing_commas
+    }
 }
 
 /// How deep expressions and subqueries can be. Each subquery takes about three of these.
 const DEEPEST: usize = 500;
 
 fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError> {
-    let tokens = Tokenizer::new(&QueryDialect::new(), sql).tokenize_with_location()?;
+    let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location()?;
     // The parser doesn't know this type in front of a string, but it knows another name for it.
     let is_name = |token: &Token| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("timestamp_ns"));
     let mut result = vec![];
@@ -78,7 +133,7 @@ fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError
             result.push(token.clone());
         }
     }
-    Parser::new(&QueryDialect::new()).with_recursion_limit(DEEPEST).with_tokens_with_locations(result).parse_statements()
+    Parser::new(&QueryDialect).with_recursion_limit(DEEPEST).with_tokens_with_locations(result).parse_statements()
 }
 
 /// Turns everything that isn't a `SELECT` into one. So `VALUES (1), (2) LIMIT 1` becomes `SELECT * FROM (VALUES (1), (2)) LIMIT 1`.

@@ -46,10 +46,10 @@ impl<'a> Body<'a> {
     }
 
     /// If it only chooses, calculates and filters rows, so that it can be merged into the query around it.
-    pub fn about_rows(&self) -> Result<Option<&Clauses<'a>>> {
+    pub fn about_rows(&self) -> Option<&Clauses<'a>> {
         match self {
-            Body::Select(clauses) if clauses.is_only_about_rows()? => Ok(Some(clauses)),
-            _ => Ok(None),
+            Body::Select(clauses) if clauses.is_only_about_rows() => Some(clauses),
+            _ => None,
         }
     }
 

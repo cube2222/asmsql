@@ -8,7 +8,7 @@
 //! the whole statement is resolved again. There's one mark for each query that it's further out. For the subquery, it's then a name like
 //! the one of a column.
 
-use super::{expression::is_aggregate, subqueries::Context, unsupported};
+use super::{expression::{is_aggregate, is_grouping}, subqueries::Context, unsupported};
 use crate::{Error, Result};
 use sqlparser::{
     ast::{self, Ident, ObjectNamePart, SetExpr, Visit, VisitMut, Visitor, VisitorMut},
@@ -80,7 +80,7 @@ pub fn mark(query: &mut ast::Query, at: Location) {
 
         fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
             if let ast::Expr::Function(function) = expr
-                && (marks(function) > 0 || is_aggregate(function))
+                && (marks(function) > 0 || is_aggregate(function) || is_grouping(function))
                 && place(function) == self.0
             {
                 function.name.0.insert(0, ObjectNamePart::Identifier(Ident::new(MARK)));

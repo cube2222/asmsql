@@ -2,6 +2,7 @@
 
 pub(crate) mod dates;
 mod expression;
+mod grouping;
 mod json;
 mod level;
 mod outside;
@@ -17,6 +18,7 @@ use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, 
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use statement::{Statement, parse};
 use std::ops::ControlFlow;
+use grouping::{GroupBy, Keys};
 use level::Level;
 use sets::Body;
 use std::{cell::RefCell, collections::BTreeSet};
@@ -31,6 +33,7 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
 struct Clauses<'a> {
     select: &'a ast::Select,
     from: FromClause<'a>,
+    group_by: GroupBy<'a>,
     /// The subqueries from `WITH` that it can use.
     named: Vec<&'a ast::Cte>,
     order_by: Option<&'a ast::OrderByKind>,
@@ -73,8 +76,8 @@ impl<'a> Clauses<'a> {
         let filter = select.selection.as_ref().map_or(String::new(), |s| format!(" WHERE {s}"));
         let with = list(own.iter().map(|query| format!("{} AS ({})", query.alias, query.query)).collect());
         let with = if own.is_empty() { with } else { format!("WITH {with} ") };
-        let keys = list(keys(select)?.iter().map(|k| k.to_string()).collect());
-        let group_by = if keys.is_empty() { keys } else { format!(" GROUP BY {keys}") };
+        let group_by = GroupBy::new(select)?;
+        let keys = if group_by.is_there { format!(" {}", select.group_by) } else { String::new() };
         let having = select.having.as_ref().map_or(String::new(), |h| format!(" HAVING {h}"));
         let order = match order_by {
             Some(ast::OrderByKind::Expressions(keys)) => {
@@ -87,7 +90,7 @@ impl<'a> Clauses<'a> {
         let first = limit.as_ref().map_or(String::new(), |limit| format!(" LIMIT {limit}"));
         let skip = offset.as_ref().map_or(String::new(), |offset| format!(" OFFSET {offset}"));
         let from = if from.is_empty() { from } else { format!(" FROM {from}") };
-        if text != format!("{with}SELECT {distinct}{items}{from}{filter}{group_by}{having}{order}{first}{skip}") {
+        if text != format!("{with}SELECT {distinct}{items}{from}{filter}{keys}{having}{order}{first}{skip}") {
             return unsupported(format!("a clause in `{text}`"));
         }
         let name = |query: &ast::Cte| query.alias.name.value.to_lowercase();
@@ -95,13 +98,13 @@ impl<'a> Clauses<'a> {
             return unsupported(format!("two subqueries with the name `{}`", twice.1.alias.name));
         }
         let named = [named, &own].concat();
-        Ok(Clauses { select, from: FromClause::new(&select.from, &named)?, named, order_by, limit, offset })
+        Ok(Clauses { select, from: FromClause::new(&select.from, &named)?, group_by, named, order_by, limit, offset })
     }
 
     /// Whether it can be merged into the query around it, because it only chooses, calculates and filters rows. Everything else needs
     /// a query of its own.
-    fn is_only_about_rows(&self) -> Result<bool> {
-        Ok(!self.is_grouped()? && self.select.distinct.is_none() && self.order_by.is_none() && self.limit.is_none() && self.offset.is_none())
+    fn is_only_about_rows(&self) -> bool {
+        !self.is_grouped() && self.select.distinct.is_none() && self.order_by.is_none() && self.limit.is_none() && self.offset.is_none()
     }
 
     /// Whether there's a subquery in `SELECT` or `WHERE`. To join it, the rows here may have to be stored. That isn't possible anymore if
@@ -111,8 +114,13 @@ impl<'a> Clauses<'a> {
     }
 
     /// Whether it's about groups, or about all rows as a single one.
-    fn is_grouped(&self) -> Result<bool> {
-        Ok(!keys(self.select)?.is_empty() || self.select.having.is_some() || !self.aggregates().is_empty())
+    fn is_grouped(&self) -> bool {
+        self.group_by.is_there || self.select.having.is_some() || !self.aggregates().is_empty()
+    }
+
+    /// Whether there's always a single group, also without any rows.
+    fn has_only_total(&self) -> bool {
+        self.is_grouped() && self.group_by.is_total()
     }
 
     /// The aggregates in `SELECT`, `HAVING` and `ORDER BY`, each of them once.
@@ -202,30 +210,21 @@ impl<'a> Clauses<'a> {
             Some(values) => values.columns.clone(),
             None => carried.own.iter().map(|own| expression(own, &mut table)).collect::<Result<_>>()?,
         };
-        let (input, mut outputs, sort, own) = if self.is_grouped()? {
+        let (input, mut outputs, sort, own) = if self.is_grouped() {
             start(Part::Groups);
-            let mut keys: Vec<Expr> = vec![];
-            for key in self::keys(self.select)? {
-                let key = expression(self.grouped_by(key, &table)?, &mut table)?;
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
-            let mut number = |key: Expr| {
-                let number = keys.iter().position(|other| *other == key).unwrap_or_else(|| {
-                    keys.push(key.clone());
-                    keys.len() - 1
-                });
-                Expr::column(number, key.ty)
-            };
-            let own: Vec<Expr> = own.into_iter().map(&mut number).collect();
+            let mut keys = Keys::new(&self.group_by, |key| {
+                let key = self.grouped_by(key, &table)?;
+                Ok((table.with_places(key), expression(key, &mut table)?))
+            })?;
+            let own: Vec<Expr> = own.into_iter().map(|key| keys.carry(key)).collect();
             let mut groups = GroupScope { table, keys, aggregates: vec![], level: None };
             let aggregates = self.aggregates().iter().map(|aggregate| expression(aggregate, &mut groups)).collect::<Result<Vec<Expr>>>()?;
             // From here on, subqueries are joined with the groups.
             level.close();
-            let types = groups.keys.iter().map(|key| key.ty).chain(groups.aggregates.iter().map(|aggregate| aggregate.ty())).collect::<Vec<_>>();
+            let types = groups.types();
             let count = types.len();
-            let plan = Plan::Aggregate { input: Box::new(level.plan(context)), keys: groups.keys.clone(), aggregates: groups.aggregates.clone() };
+            let row_types = level.types();
+            let plan = groups.keys.groups(level.plan(context), &row_types, &groups.aggregates, carried.outer.as_ref(), context);
             let of_groups = Level::of_groups(plan, types.into_iter());
             groups.level = Some(&of_groups);
             start(Part::Results);
@@ -234,7 +233,7 @@ impl<'a> Clauses<'a> {
             } else {
                 self.results_of_groups(&mut groups, &of_groups)?
             };
-            assert_eq!(groups.keys.len() + groups.aggregates.len(), count, "all aggregates were found before");
+            assert_eq!(groups.types().len(), count, "all aggregates were found before");
             (of_groups.plan(context), outputs, sort, own)
         } else {
             start(Part::Results);
@@ -439,13 +438,6 @@ fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
         Some(ast::OrderBySort::Using(_)) => return unsupported(format!("`ORDER BY ...{options}`")),
     };
     Ok(SortKey { expr, descending, nulls_first: options.nulls_first.unwrap_or(false) })
-}
-
-fn keys(select: &ast::Select) -> Result<&[ast::Expr]> {
-    match &select.group_by {
-        ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => Ok(keys),
-        other => unsupported(other),
-    }
 }
 
 fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
@@ -1193,9 +1185,11 @@ mod tests {
             "select sum(a) from ints group by 1.5",
             "select sum(a) from ints group by url",
             "select sum(a) from ints group by all",
-            "select sum(a) from ints group by ()",
-            "select sum(a) from ints group by rollup (a)",
-            "select sum(a) from ints group by grouping sets ((a), ())",
+            "select sum(a) from ints group by cube (a, v, d, t, a + 1, a + 2, a + 3), cube (a, v, d, t, a + 1, a + 2)",
+            "select grouping(a) from ints",
+            "select grouping() from ints group by a",
+            "select sum(grouping(a)) from ints group by rollup (a)",
+            "select a from ints where grouping(a) = 0 group by rollup (a)",
             "select sum(ints.a) from ints left join ints as b",
             "select sum(a) from ints as t (x, y)",
             "select sum(a) from main.ints",

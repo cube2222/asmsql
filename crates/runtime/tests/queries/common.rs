@@ -228,7 +228,7 @@ impl TestColumn {
     }
 
     /// Something to calculate with the column, and its type.
-    fn aggregate(&self, random: &mut Random) -> (String, Type) {
+    pub fn aggregate(&self, random: &mut Random) -> (String, Type) {
         let name = &self.name;
         let can_add = !(self.ty.is_float() && name.starts_with("extreme") || matches!(self.ty, Type::Text | Type::Date | Type::Timestamp | Type::TimestampNs));
         match random.below(14) {

@@ -1,0 +1,158 @@
+//! `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping`. Random ones within other queries are among the [`subqueries`].
+//!
+//! [`subqueries`]: super::subqueries
+
+use crate::{common::*, memory::table, subqueries::compare_fixed};
+use runtime::Type;
+
+#[test]
+fn on_their_own() {
+    compare_fixed("grouping", &[
+        "SELECT k, m, sum(x), count(*) FROM a GROUP BY ROLLUP (k, m)",
+        "SELECT k, m, sum(x), count(*) FROM a GROUP BY CUBE (k, m)",
+        "SELECT k, m, sum(x), count(*) FROM a GROUP BY GROUPING SETS ((k, m), (k), (m), ())",
+        "SELECT k, m, x, count(*) FROM a GROUP BY ROLLUP ((k, m), x)",
+        "SELECT k, m, x, count(*) FROM a GROUP BY k, ROLLUP (m), CUBE (x)",
+        "SELECT k, m, x, count(*) FROM a GROUP BY GROUPING SETS (ROLLUP (k, (m, x)), CUBE (m), x)",
+        "SELECT k, count(*) FROM a GROUP BY (), k",
+        "SELECT k, m, count(*) FROM a GROUP BY (k, m)",
+        "SELECT 5, count(*) FROM a GROUP BY ()",
+        "SELECT 5 FROM a WHERE x > 1000 GROUP BY ()",
+        "SELECT 5 FROM a WHERE x > 1000 GROUP BY (), ()",
+        // The same set twice.
+        "SELECT k, count(*) FROM a GROUP BY GROUPING SETS ((k), (k), (), ())",
+        "SELECT k, grouping(k), count(*) FROM a GROUP BY ROLLUP (k), k",
+        "SELECT k, count(*) FROM a GROUP BY ROLLUP (k, k)",
+        // No rows.
+        "SELECT k, m, sum(x), count(*), grouping(k, m) FROM a WHERE x > 1000 GROUP BY CUBE (k, m)",
+        "SELECT k, m, sum(x), count(*) FROM a WHERE x > 1000 GROUP BY GROUPING SETS ((k, m), (m))",
+        // Keys of all types, and aggregates of all kinds.
+        "SELECT s, day, money, y, sum(money), avg(x), min(s), max(day), stddev(x), count(DISTINCT m), median(x) FROM a GROUP BY ROLLUP (s, day, money, y)",
+        "SELECT x > 3, y / 2, count(*) FROM a GROUP BY CUBE (x > 3, y / 2)",
+        "SELECT s FROM a GROUP BY ROLLUP (s)",
+        // Which keys are missing.
+        "SELECT k, m, x, grouping(k), grouping(m), grouping(x), grouping(k, m, x), grouping(x, k), grouping(m, k, x, k) FROM a GROUP BY CUBE (k, m, x)",
+        "SELECT k, grouping(k), count(*) FROM a GROUP BY k",
+        "SELECT k, m, sum(x) FROM a GROUP BY ROLLUP (k, m) HAVING grouping(m) = 1",
+        "SELECT CASE WHEN grouping(k) = 1 THEN 'all' WHEN k IS NULL THEN 'null' ELSE 'one' END AS what, sum(x) FROM a GROUP BY ROLLUP (k)",
+        "SELECT grouping(k) + grouping(m) AS level, sum(x) FROM a GROUP BY ROLLUP (k, m) HAVING grouping(k) + grouping(m) < 2",
+        // Expressions as keys, and over keys that are missing.
+        "SELECT k + 1, k, coalesce(k, 0), k IS NULL, count(*) FROM a GROUP BY ROLLUP (k)",
+        "SELECT k + 1, grouping(k + 1), count(*) FROM a GROUP BY ROLLUP (k + 1)",
+        "SELECT (k + 1) * 2, (m + 1) * (x + 1), count(*) FROM a GROUP BY CUBE ((k + 1) * 2, (m + 1) * (x + 1))",
+        "SELECT (k + 1) * 2, m, x, count(*) FROM a GROUP BY GROUPING SETS (((k + 1) * 2, m), ((k + 1) * 2), (x), (m) , ())",
+        "SELECT (SELECT max(x) FROM b) + k, count(*) FROM a GROUP BY ROLLUP ((SELECT max(x) FROM b) + k)",
+        "SELECT (SELECT max(x) FROM b WHERE b.k = a.k), count(*) FROM a GROUP BY GROUPING SETS ((SELECT max(x) FROM b WHERE b.k = a.k), ())",
+        "SELECT k, k + 1, count(*) FROM a GROUP BY CUBE (k, k + 1)",
+        "SELECT k + 1, count(*) FROM a GROUP BY GROUPING SETS ((k), (k + 1))",
+        "SELECT length(s), s, upper(s) || 'x', count(*) FROM a GROUP BY ROLLUP (s, length(s))",
+        "SELECT k AS n, m, count(*) FROM a GROUP BY ROLLUP (n, 2)",
+        "SELECT ((k)), count(*) FROM a GROUP BY ROLLUP ((k))",
+        "SELECT * FROM (SELECT k, m FROM a) AS t GROUP BY ROLLUP (k, m)",
+        // Constants, and two columns that are the same.
+        "SELECT 'x', count(*) FROM a GROUP BY ROLLUP (1)",
+        "SELECT n, coalesce(n, 5), 5, count(*) FROM (SELECT 5 AS n FROM a) AS t GROUP BY ROLLUP (n)",
+        "SELECT n, count(*) FROM (SELECT 5 AS n FROM a) AS t WHERE n = 5 GROUP BY ROLLUP (n)",
+        "SELECT p, q, grouping(p), grouping(q), count(*) FROM (SELECT k AS p, k AS q FROM a) AS t GROUP BY ROLLUP (p, q)",
+        "SELECT p + 1, q + 1, count(*) FROM (SELECT k AS p, k AS q FROM a) AS t GROUP BY CUBE (p + 1, q + 1)",
+        "SELECT * FROM (SELECT k AS p, k AS q FROM a) AS t GROUP BY ROLLUP (p, q)",
+        // What comes after groups.
+        "SELECT DISTINCT k FROM a GROUP BY ROLLUP (k, m)",
+        "SELECT k, m, sum(x) AS n FROM a GROUP BY ROLLUP (k, m) ORDER BY grouping(k), grouping(m), n, k, m LIMIT 7",
+        "SELECT k, m, count(*) FROM a GROUP BY CUBE (k, m) ORDER BY 3 DESC, 1, 2 LIMIT 5 OFFSET 2",
+        "SELECT k, m, count(*) FROM a GROUP BY CUBE (k, m) HAVING k > 3",
+        "SELECT k, count(*) FROM a GROUP BY ROLLUP (k) UNION ALL SELECT m, count(*) FROM b GROUP BY ROLLUP (m)",
+    ]);
+}
+
+#[test]
+fn within_others() {
+    compare_fixed("grouping-within", &[
+        "SELECT a.k, b.m, count(*), sum(a.x) FROM a JOIN b USING (k) GROUP BY ROLLUP (a.k, b.m)",
+        "SELECT a.k, b.m, count(*) FROM a LEFT JOIN b ON a.k = b.k AND b.x > 5 GROUP BY CUBE (a.k, b.m)",
+        "SELECT k, sum(n) FROM (SELECT k, m, count(*) AS n FROM a GROUP BY k, m) AS t GROUP BY ROLLUP (k)",
+        "SELECT * FROM (SELECT k, m, count(*) AS n FROM a GROUP BY ROLLUP (k, m)) AS t WHERE k = 3",
+        "SELECT * FROM (SELECT k, m, count(*) AS n FROM a GROUP BY ROLLUP (k, m)) AS t WHERE k IS NULL AND n > 2",
+        "SELECT m, max(n) FROM (SELECT k, m, count(*) AS n FROM a GROUP BY CUBE (k, m)) AS t GROUP BY m",
+        "SELECT m, max(n), grouping(m) FROM (SELECT k, m, count(*) AS n FROM a GROUP BY CUBE (k, m)) AS t GROUP BY ROLLUP (m)",
+        "SELECT t.k, t.n, b.id FROM (SELECT k, count(*) AS n FROM a GROUP BY ROLLUP (k)) AS t JOIN b ON b.k = t.k",
+        "WITH t AS (SELECT k, m, sum(x) AS n FROM a GROUP BY ROLLUP (k, m)) SELECT p.k, p.n, q.n FROM t AS p JOIN t AS q ON p.k = q.k WHERE p.m IS NOT NULL AND q.m IS NULL",
+        "SELECT id FROM a WHERE k IN (SELECT m FROM b GROUP BY ROLLUP (m))",
+        "SELECT id, (SELECT count(*) FROM (SELECT m FROM b GROUP BY CUBE (m, k)) AS t) FROM a",
+        // Subqueries in keys and aggregates, and after them.
+        "SELECT (SELECT max(b.x) FROM b WHERE b.k = a.k) AS n, m, count(*) FROM a GROUP BY ROLLUP (n, m)",
+        "SELECT k, sum((SELECT count(*) FROM b WHERE b.k = a.k)) FROM a GROUP BY ROLLUP (k)",
+        "SELECT k, m, (SELECT count(*) FROM b WHERE b.k = a.k) FROM a GROUP BY ROLLUP (k, m)",
+        "SELECT k, (SELECT grouping(a.k)), (SELECT max(b.x) + grouping(a.k) FROM b) FROM a GROUP BY ROLLUP (k)",
+        "SELECT k, sum(x) FROM a GROUP BY ROLLUP (k) HAVING EXISTS (SELECT * FROM b WHERE b.k = a.k AND grouping(a.k) = 0)",
+        // For each row of another query. The total has a row even if nothing matches.
+        "SELECT id, (SELECT count(*) FROM (SELECT m, count(*) FROM b WHERE b.k = a.k GROUP BY ROLLUP (m)) AS t) FROM a",
+        "SELECT id, (SELECT sum(n) FROM (SELECT m, count(*) AS n FROM b WHERE b.k = a.k GROUP BY CUBE (m, x)) AS t) FROM a",
+        "SELECT id FROM a WHERE EXISTS (SELECT m FROM b WHERE b.k = a.k GROUP BY ROLLUP (m))",
+        "SELECT id FROM a WHERE EXISTS (SELECT m FROM b WHERE b.k = a.k GROUP BY GROUPING SETS ((m), (x)))",
+        "SELECT id FROM a WHERE x IN (SELECT max(x) FROM b WHERE b.k = a.k GROUP BY ROLLUP (m))",
+        "SELECT id FROM a WHERE x NOT IN (SELECT max(x) FROM b WHERE b.k = a.k GROUP BY GROUPING SETS ((m), (k)))",
+        "SELECT a.id, t.* FROM a, LATERAL (SELECT k, m, count(*), sum(x), grouping(k, m) FROM b WHERE b.k = a.k GROUP BY ROLLUP (k, m)) AS t",
+        "SELECT a.id, t.* FROM a, LATERAL (SELECT m, count(*) AS n, max(s) FROM b WHERE b.k < a.k GROUP BY ROLLUP (m) ORDER BY n DESC, m LIMIT 2) AS t",
+        "SELECT a.id, t.* FROM a LEFT JOIN LATERAL (SELECT m, count(*) FROM b WHERE b.k = a.k GROUP BY CUBE (m) HAVING count(*) > 1) AS t ON true",
+        "SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k GROUP BY ()) FROM a",
+    ]);
+}
+
+/// Any number of keys with any sets of them, for each strategy.
+#[test]
+fn random_sets() {
+    let columns = columns(5000, 11);
+    let directory = Directory::new("grouping-sets");
+    let mut random = Random(12);
+    let queries: Vec<String> = (0..150).map(|_| random_query(&columns, &mut random)).collect();
+    let all = expected(&create_table(&columns, &directory.0), &queries);
+    let mut engines = grouping_engines();
+    engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
+    for (i, (sql, expected)) in queries.iter().zip(&all).enumerate() {
+        for (name, engine) in engines.iter().skip(i % 3).step_by(3) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+fn random_query(columns: &[TestColumn], random: &mut Random) -> String {
+    let keys: Vec<&str> = (0..1 + random.below(4)).map(|_| &random.pick(columns).name[..]).collect();
+    let part = |keys: &[&str]| if let [key] = keys { key.to_string() } else { format!("({})", keys.join(", ")) };
+    // Neighbours can be a single part.
+    let mut parts: Vec<Vec<&str>> = vec![];
+    for key in &keys {
+        match parts.last_mut() {
+            Some(last) if random.below(4) == 0 => last.push(key),
+            _ => parts.push(vec![key]),
+        }
+    }
+    let list = |parts: &[Vec<&str>]| parts.iter().map(|keys| part(keys)).collect::<Vec<_>>().join(", ");
+    let sets = match random.below(5) {
+        0 | 1 => format!("ROLLUP ({})", list(&parts)),
+        2 => format!("CUBE ({})", list(&parts)),
+        3 if parts.len() > 1 => format!("{}, ROLLUP ({})", list(&parts[..1]), list(&parts[1..])),
+        _ => {
+            let mut set = || part(&keys.iter().copied().filter(|_| random.below(2) == 0).collect::<Vec<_>>());
+            format!("GROUPING SETS ({})", (0..4).map(|_| set()).collect::<Vec<_>>().join(", "))
+        }
+    };
+    // The keys that are in none of the sets can't be used.
+    let known: Vec<&str> = keys.iter().copied().filter(|key| sets.contains(key)).collect();
+    let mut outputs: Vec<String> = known.iter().filter(|_| random.below(5) > 0).map(|key| key.to_string()).collect();
+    if !known.is_empty() {
+        outputs.push(format!("grouping({})", known.join(", ")));
+    }
+    // `HAVING` hides groups, but they still fail if their sum doesn't fit.
+    let has_having = random.below(4) == 0;
+    let is_small = |column: &&TestColumn| !has_having || column.name.starts_with("small");
+    let values: Vec<&TestColumn> = columns.iter().filter(is_small).collect();
+    for _ in 0..random.below(4) {
+        outputs.push(random.pick(&values).aggregate(random).0);
+    }
+    outputs.push("count(*)".into());
+    let filters: Vec<&TestColumn> = columns.iter().filter(|column| column.ty == Type::Int32).collect();
+    let filter = if random.below(3) == 0 { format!(" WHERE {} >= 0", random.pick(&filters).name) } else { String::new() };
+    let having = if has_having { format!(" HAVING count(*) {} 3", random.pick(&["<", ">"])) } else { String::new() };
+    format!("SELECT {} FROM t{filter} GROUP BY {sets}{having}", outputs.join(", "))
+}

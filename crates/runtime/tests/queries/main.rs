@@ -4,6 +4,7 @@ mod common;
 mod csv;
 mod expressions;
 mod functions;
+mod grouping_sets;
 mod join_order;
 mod joins;
 mod json;

@@ -315,10 +315,24 @@ impl Generator<'_> {
                 for _ in 0..1 + self.below(2) {
                     of_groups.push((format!("{}({})", self.pick(&["sum", "min", "max", "count"]), self.random.pick(&numbers)), Kind::Number));
                 }
+                let keys: Vec<String> = keys.into_iter().map(|(key, _)| key).collect();
+                let group_by = match self.below(3) {
+                    0 => {
+                        let sets = self.pick(&["ROLLUP ({0}{1})", "CUBE ({0}{1})", "{0}, ROLLUP ({0}{1})", "GROUPING SETS (({0}{1}), {0})"]);
+                        // If it's only about the query around this one, it belongs there.
+                        if from.names.iter().any(|(name, _)| *name == keys[0]) {
+                            of_groups.push((format!("grouping({})", keys[0]), Kind::Number));
+                        }
+                        // DuckDB can tell two of the same key apart.
+                        let second = keys.get(1).filter(|key| **key != keys[0]).map_or(String::new(), |key| format!(", {key}"));
+                        sets.replace("{0}", &keys[0]).replace("{1}", &second)
+                    }
+                    _ => keys.join(", "),
+                };
                 let groups = [&[of_groups], scopes].concat();
                 let list: Vec<String> = kinds.iter().map(|kind| self.of_groups(*kind, &groups, depth)).collect();
                 let having = if self.below(3) == 0 { format!(" HAVING {}", self.condition_of_groups(&groups, depth)) } else { String::new() };
-                (list, format!(" GROUP BY {}{having}", keys.into_iter().map(|(key, _)| key).collect::<Vec<_>>().join(", ")))
+                (list, format!(" GROUP BY {group_by}{having}"))
             }
             _ => (kinds.iter().map(|kind| self.value(*kind, &inner, depth)).collect(), String::new()),
         };
@@ -328,7 +342,7 @@ impl Generator<'_> {
 
     /// What subqueries can use of groups: keys that are columns, and aggregates.
     fn names_of_groups(groups: Scopes) -> Vec<Vec<Named>> {
-        let is_name = |name: &str| ["sum(", "min(", "max(", "count("].iter().any(|start| name.starts_with(start)) || name.chars().all(|char| char.is_ascii_alphanumeric() || char == '.');
+        let is_name = |name: &str| ["sum(", "min(", "max(", "count(", "grouping("].iter().any(|start| name.starts_with(start)) || name.chars().all(|char| char.is_ascii_alphanumeric() || char == '.');
         let keys = groups[0].iter().filter(|(name, _)| is_name(name)).cloned().collect();
         [&[keys], &groups[1..]].concat()
     }
@@ -399,6 +413,8 @@ struct Outcome {
     /// These aren't supported, although DuckDB can run them.
     unsupported: Reasons,
     only_fails_in_duckdb: usize,
+    /// A subquery had several rows for a value. It's up to us what happens if no row of the outer query needs that.
+    has_several_rows: usize,
     wrong: Reasons,
 }
 
@@ -437,6 +453,7 @@ fn compare(engines: &[Engine], queries: &[String], expected: Vec<Result<Vec<Row>
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::Unsupported(reason)))) => {
                     outcome.unsupported.add(reason, query);
                 }
+                (Ok(_), Err(runtime::Error::Compiler(compiler::Error::SeveralRows))) => outcome.has_several_rows += 1,
                 (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(&named, ours, rows))) {
                     Ok(()) => outcome.same += 1,
                     Err(error) => {
@@ -497,10 +514,11 @@ fn random_subqueries(correlated: Correlated) {
         println!("seed {seed}");
         compare(&engines, &queries, results(&setup, &queries), &mut outcome);
     }
-    let Outcome { same, unsupported, only_fails_in_duckdb, wrong } = outcome;
+    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, wrong } = outcome;
     println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
+    assert!(same > 100 * has_several_rows, "{has_several_rows} of them fail because of several rows");
 }
 
 #[test]
@@ -534,10 +552,10 @@ fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
         }
         compare(&engines, &queries, results(&setup, &others), &mut outcome);
     }
-    let Outcome { unsupported, only_fails_in_duckdb, wrong, .. } = outcome;
+    let Outcome { unsupported, only_fails_in_duckdb, has_several_rows, wrong, .. } = outcome;
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(unsupported.0.is_empty(), "{unsupported:#?}");
-    assert_eq!(only_fails_in_duckdb, 0);
+    assert_eq!([only_fails_in_duckdb, has_several_rows], [0; 2]);
 }
 
 /// Everything that DuckDB can do with subqueries, apart from window functions, `WITH RECURSIVE` and arrays, which we don't have

@@ -274,11 +274,34 @@ pub enum WindowPlace {
 }
 
 /// The rows of a partition that a window function is about, which can be other ones for each row.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     pub units: FrameUnits,
     pub start: FrameEnd,
     pub end: FrameEnd,
+    pub excluded: Excluded,
+}
+
+/// Which rows don't count, although they are between both ends of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Excluded {
+    Nothing,
+    CurrentRow,
+    /// All rows with the same place in the order.
+    Group,
+    /// The same without the current row.
+    Ties,
+}
+
+impl Excluded {
+    /// How many parts are left of a frame at most.
+    pub fn parts(self) -> usize {
+        match self {
+            Excluded::Nothing => 1,
+            Excluded::CurrentRow | Excluded::Group => 2,
+            Excluded::Ties => 3,
+        }
+    }
 }
 
 /// What a frame goes by.
@@ -291,21 +314,49 @@ pub enum FrameUnits {
     Groups,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FrameEnd {
     /// The start or the end of the partition.
     Unbounded,
     /// This many rows or groups after the current one, or before it if it's negative.
     Offset(i64),
+    /// Where the values of the key reach a limit.
+    Limit(Box<FrameLimit>),
+}
+
+/// An end of a frame that depends on the value of the key, and not on how many rows there are.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameLimit {
+    /// A number that grows along these rows: those with the same values in this many of the first keys.
+    pub key: Expr,
+    pub among: usize,
+    /// Rows whose number is smaller aren't in the frame, or if it's the end, those whose number is larger.
+    pub limit: Expr,
+    /// Whether the current row can't be on the other side of it.
+    pub has_current_row: bool,
 }
 
 impl Frame {
     /// All rows of the partition.
-    pub const WHOLE: Frame = Frame { units: FrameUnits::Range, start: FrameEnd::Unbounded, end: FrameEnd::Unbounded };
+    pub const WHOLE: Frame = Frame { units: FrameUnits::Range, start: FrameEnd::Unbounded, end: FrameEnd::Unbounded, excluded: Excluded::Nothing };
 
     /// Whether the current row is always one of them.
     pub fn has_current_row(&self) -> bool {
-        !matches!(self.start, FrameEnd::Offset(1..)) && !matches!(self.end, FrameEnd::Offset(..=-1))
+        let is_beyond = |end: &FrameEnd| matches!(end, FrameEnd::Limit(limit) if !limit.has_current_row);
+        !matches!(self.start, FrameEnd::Offset(1..)) && !matches!(self.end, FrameEnd::Offset(..=-1)) && !is_beyond(&self.start) && !is_beyond(&self.end) && matches!(self.excluded, Excluded::Nothing | Excluded::Ties)
+    }
+
+    /// What its limits are about.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        [&self.start, &self.end].into_iter().flat_map(|end| if let FrameEnd::Limit(limit) = end { vec![&limit.key, &limit.limit] } else { vec![] })
+    }
+
+    fn map(&self, change: &dyn Fn(&Expr) -> Expr) -> Frame {
+        let [start, end] = [&self.start, &self.end].map(|end| match end {
+            FrameEnd::Limit(limit) => FrameEnd::Limit(Box::new(FrameLimit { key: change(&limit.key), limit: change(&limit.limit), ..**limit })),
+            end => end.clone(),
+        });
+        Frame { start, end, ..*self }
     }
 }
 
@@ -323,9 +374,11 @@ impl WindowFunction {
     pub fn exprs(&self) -> Vec<&Expr> {
         match &self.value {
             WindowValue::Before { value, rows, otherwise, .. } => vec![value, rows, otherwise],
-            WindowValue::Of { value, place: WindowPlace::Nth(number), .. } => vec![value, number],
-            WindowValue::Of { value, .. } => vec![value],
-            WindowValue::Aggregate(aggregate, _) => aggregate.value().into_iter().collect(),
+            WindowValue::Of { value, place, frame, .. } => {
+                let number = if let WindowPlace::Nth(number) = place { Some(number) } else { None };
+                [value].into_iter().chain(number).chain(frame.exprs()).collect()
+            }
+            WindowValue::Aggregate(aggregate, frame) => aggregate.value().into_iter().chain(frame.exprs()).collect(),
             _ => vec![],
         }
     }
@@ -338,9 +391,9 @@ impl WindowFunction {
             }
             WindowValue::Of { place, value, frame, ignores_nulls } => {
                 let place = if let WindowPlace::Nth(number) = place { WindowPlace::Nth(change(number)) } else { place.clone() };
-                WindowValue::Of { place, value: change(value), frame: *frame, ignores_nulls: *ignores_nulls }
+                WindowValue::Of { place, value: change(value), frame: frame.map(change), ignores_nulls: *ignores_nulls }
             }
-            WindowValue::Aggregate(aggregate, frame) => WindowValue::Aggregate(aggregate.map(change), *frame),
+            WindowValue::Aggregate(aggregate, frame) => WindowValue::Aggregate(aggregate.map(change), frame.map(change)),
             value => value.clone(),
         };
         WindowFunction { value, ..self.clone() }

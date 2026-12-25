@@ -469,6 +469,29 @@ pub struct Windows {
     pub fields: Vec<AddedUp>,
     /// Each of these makes a list of rows: those where a value isn't null.
     pub lists: Vec<Pipeline>,
+    /// Ends of frames that depend on the values of the key, by the key.
+    pub searched: Vec<Searched>,
+    /// Frames for which records are merged.
+    pub slid: Vec<Slid>,
+}
+
+/// Finds ends of frames for each row, see [`search`](crate::search).
+#[derive(Debug)]
+pub struct Searched {
+    /// Makes the rows for that.
+    pub rows: Pipeline,
+    /// For each end, whether rows with the limit itself are before it.
+    pub is_after: Vec<bool>,
+}
+
+/// Merges records for the frame of each row, see [`slide`](crate::slide).
+#[derive(Debug)]
+pub struct Slid {
+    /// Makes the two numbers of each frame, once everything was searched. If something in the middle is excluded, these are several parts, which are
+    /// merged after that.
+    pub frames: Vec<Pipeline>,
+    pub records: Pipeline,
+    pub fields: Vec<Merge>,
 }
 
 /// Groups of rows whose first keys are the same, and how many of the first rows are needed of each.
@@ -965,6 +988,10 @@ pub enum Step {
     Recorded { out: Value, row: Value, size: usize, field: usize },
     /// The number of a row in one of the lists. The one after the last row in there is larger than any other.
     Listed { out: Value, list: usize, number: Value },
+    /// What was found for the current row, see [`Windows::searched`]. There are `size` ends in this search.
+    Found { out: Value, search: usize, size: usize, end: usize },
+    /// A number in the merged record of the current row's frame, see [`Windows::slid`].
+    Merged { out: Value, slid: usize, size: usize, field: usize },
 
     /// The larger one of two numbers that aren't null, or the smaller one.
     Larger { out: Value, left: Value, right: Value },
@@ -1057,7 +1084,7 @@ impl Step {
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
             Step::OfText { .. } | Step::Concat { .. } | Step::CompareTexts { .. } => false,
             Step::RowNumber(_) | Step::GroupNumber { .. } | Step::OfGroup { .. } => false,
-            Step::FieldOf { .. } | Step::Recorded { .. } | Step::Listed { .. } | Step::Larger { .. } | Step::Smaller { .. } => false,
+            Step::FieldOf { .. } | Step::Recorded { .. } | Step::Listed { .. } | Step::Found { .. } | Step::Merged { .. } | Step::Larger { .. } | Step::Smaller { .. } => false,
         }
     }
 
@@ -1095,6 +1122,8 @@ impl Step {
             | Step::FieldOf { out, .. }
             | Step::Recorded { out, .. }
             | Step::Listed { out, .. }
+            | Step::Found { out, .. }
+            | Step::Merged { out, .. }
             | Step::Larger { out, .. }
             | Step::Smaller { out, .. }
             | Step::Field { out, .. }
@@ -1152,7 +1181,7 @@ impl Step {
             Step::Average { low, high, count, .. } => [*low, *count].into_iter().chain(*high).collect(),
             Step::FindGroup { hash, keys: values, .. } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
             Step::Output { cells } => cells.clone(),
-            Step::RowNumber(_) | Step::GroupNumber { .. } => vec![],
+            Step::RowNumber(_) | Step::GroupNumber { .. } | Step::Found { .. } | Step::Merged { .. } => vec![],
             Step::OfGroup { group, .. } => vec![*group],
             Step::FieldOf { row, .. } | Step::Recorded { row, .. } | Step::Listed { number: row, .. } => vec![*row],
             Step::Larger { left, right, .. } | Step::Smaller { left, right, .. } => vec![*left, *right],
@@ -1330,6 +1359,8 @@ impl fmt::Display for Step {
             Step::FieldOf { out, row, field } => write!(f, "{out} = field {field} of row {row}"),
             Step::Recorded { out, row, field, .. } => write!(f, "{out} = record {row}.{field}"),
             Step::Listed { out, list, number } => write!(f, "{out} = row {number} in list {list}"),
+            Step::Found { out, search, end, .. } => write!(f, "{out} = end {end} of search {search}"),
+            Step::Merged { out, slid, field, .. } => write!(f, "{out} = frame {slid}.{field}"),
             Step::Larger { out, left, right } => write!(f, "{out} = max({left}, {right})"),
             Step::Smaller { out, left, right } => write!(f, "{out} = min({left}, {right})"),
         }

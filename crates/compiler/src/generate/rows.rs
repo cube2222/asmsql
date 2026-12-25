@@ -52,6 +52,8 @@ struct Numbered {
     groups: BTreeMap<usize, Var<P>>,
     records: Var<P>,
     lists: BTreeMap<usize, Var<P>>,
+    searched: BTreeMap<usize, Var<P>>,
+    slid: BTreeMap<usize, Var<P>>,
 }
 
 impl Numbered {
@@ -70,7 +72,12 @@ impl Numbered {
         let flags = f.ldr_p(windows, offset_of!(WindowState, flags));
         let flags = f.add_p(flags, number);
         let (rows, size, flags) = (f.variable(rows), f.variable(size), f.variable(flags));
-        let (mut levels, mut groups, mut lists) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let (mut levels, mut groups, [mut lists, mut searched, mut slid]) = (BTreeMap::new(), BTreeMap::new(), [const { BTreeMap::new() }; 3]);
+        let one_of = |f: &mut Builder, offset: usize, number: usize| {
+            let all = f.ldr_p(windows, offset);
+            let one = f.ldr_p(all, number * 8);
+            f.variable(one)
+        };
         for step in steps {
             match *step {
                 Step::GroupNumber { level, .. } => _ = levels.entry(level).or_insert_with(|| {
@@ -80,16 +87,14 @@ impl Numbered {
                     f.variable(last)
                 }),
                 Step::OfGroup { level, .. } => _ = groups.entry(level).or_insert_with(|| load(f, offset_of!(WindowState, groups) + level * 8)),
-                Step::Listed { list, .. } => _ = lists.entry(list).or_insert_with(|| {
-                    let all = f.ldr_p(windows, offset_of!(WindowState, lists));
-                    let list = f.ldr_p(all, list * 8);
-                    f.variable(list)
-                }),
+                Step::Listed { list, .. } => _ = lists.entry(list).or_insert_with(|| one_of(f, offset_of!(WindowState, lists), list)),
+                Step::Found { search, .. } => _ = searched.entry(search).or_insert_with(|| one_of(f, offset_of!(WindowState, searched), search)),
+                Step::Merged { slid: frame, .. } => _ = slid.entry(frame).or_insert_with(|| one_of(f, offset_of!(WindowState, slid), frame)),
                 _ => {}
             }
         }
         let records = load(f, offset_of!(WindowState, records));
-        (Numbered { rows, size, flags, levels, groups, records, lists }, number)
+        (Numbered { rows, size, flags, levels, groups, records, lists, searched, slid }, number)
     }
 
     /// Goes on to the groups of the next row.
@@ -563,6 +568,15 @@ impl Generator<'_> {
             }
             Step::Recorded { out, row, size, field } => {
                 let record = at_number(f, self.numbered.as_ref().unwrap().records, *size, get(row).number);
+                self.vectors.insert(*out, f.ldr_d(record, field * 8).cast());
+                (out, some(f.ldr_x(record, field * 8)))
+            }
+            Step::Found { out, search: which, size, end: field } | Step::Merged { out, slid: which, size, field } => {
+                let Position::Numbered { number, .. } = self.position else { unreachable!("other rows have no numbers") };
+                let Numbered { searched, slid, .. } = self.numbered.as_ref().unwrap();
+                let all = if let Step::Found { .. } = step { searched } else { slid };
+                let number = f.get(number);
+                let record = at_number(f, all[which], *size, number);
                 self.vectors.insert(*out, f.ldr_d(record, field * 8).cast());
                 (out, some(f.ldr_x(record, field * 8)))
             }

@@ -625,18 +625,21 @@ fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
 
 /// A date or a timestamp plus or minus an interval.
 fn moved(expr: &ast::Expr, value: Expr, interval: &ast::Interval, op: Arithmetic) -> Result<Expr> {
+    let interval = self::interval(interval)?;
+    let interval = if op == Arithmetic::Subtract { interval.negated() } else { interval };
+    let moved = if types::is_day(value.ty) { types::moved(value, interval) } else { None };
+    moved.map_or_else(|| unsupported(expr), Ok)
+}
+
+pub fn interval(interval: &ast::Interval) -> Result<dates::Interval> {
     let text = match &*interval.value {
         ast::Expr::Nested(inner) => inner.to_string(),
         ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }) => text.clone(),
         other => other.to_string(),
     };
     let is_plain = interval.leading_precision.is_none() && interval.last_field.is_none() && interval.fractional_seconds_precision.is_none();
-    let Some(interval) = dates::Interval::new(&text, interval.leading_field.as_ref()).filter(|_| is_plain) else {
-        return unsupported(format!("`{interval}`"));
-    };
-    let interval = if op == Arithmetic::Subtract { interval.negated() } else { interval };
-    let moved = if types::is_day(value.ty) { types::moved(value, interval) } else { None };
-    moved.map_or_else(|| unsupported(expr), Ok)
+    let known = dates::Interval::new(&text, interval.leading_field.as_ref()).filter(|_| is_plain);
+    known.map_or_else(|| unsupported(format!("`{interval}`")), Ok)
 }
 
 fn sql_type(ty: &DataType) -> Result<Type> {

@@ -11,6 +11,7 @@ mod decode;
 mod decode_text;
 mod finder;
 mod floats;
+mod frames;
 mod front_end;
 mod generate;
 mod hash;
@@ -45,10 +46,10 @@ pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, 
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Concat, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Middle, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeEnd, RangeFilter, RowFilter, RunningGroups, Scan, Select, Step, TextPart, Totals, Value, Ways, Windows, merged_spread,
+    Pipelines, RangeEnd, RangeFilter, RowFilter, RunningGroups, Scan, Select, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use narrow::Narrowing;
@@ -60,6 +61,7 @@ pub use text::json as json_values;
 pub use text::{
     Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
 };
+pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};
 pub use best::{BestFn, BestOfGroups, BestState, Ties};
 pub use windows::{AddedUp, KeyEnd, MOST_LEVELS, WindowFn, WindowKernel, WindowState, add_records, group_size};
 

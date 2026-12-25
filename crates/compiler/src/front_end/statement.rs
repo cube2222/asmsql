@@ -147,7 +147,8 @@ fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError
             result.push(token.clone());
         }
     }
-    Parser::new(&QueryDialect).with_recursion_limit(DEEPEST).with_tokens_with_locations(with_brackets_around_keys(result)).parse_statements()
+    let tokens = windows::with_marked_exclusions(with_brackets_around_keys(result));
+    Parser::new(&QueryDialect).with_recursion_limit(DEEPEST).with_tokens_with_locations(tokens).parse_statements()
 }
 
 /// For the parser, a bracket at the start of a key in `ROLLUP`, `CUBE` and `GROUPING SETS` always has several keys in it, also the first one of

@@ -27,7 +27,10 @@ use crate::{
     sink::{GroupKernel, NO_STATE},
 };
 use backend::Kernel;
-use compiler::{GroupState, MOST_LEVELS, Order, Place, SortState, Sorter, WindowFn, WindowKernel, WindowState, Windows, add_records, group_size};
+use compiler::{
+    AddedUp, GroupState, MOST_LEVELS, Order, Place, SEARCHED, SearchFn, SearchState, Searched, Slid, SlideFn, SlideState, SortState, Sorter, WindowFn, WindowKernel, WindowState,
+    Windows, add_records, group_size, search, slide,
+};
 use std::{
     cmp::Reverse,
     ops::Range,
@@ -210,7 +213,45 @@ struct Calculation<'a, 'q> {
     total: OnceLock<Kernel>,
     records: Option<GroupKernel<'q>>,
     lists: Vec<GroupKernel<'q>>,
+    searches: Vec<Searching<'q>>,
+    slides: Vec<Sliding<'q>>,
     output: GroupKernel<'q>,
+}
+
+/// Finds ends of frames that depend on the values of the key. See [`Searched`].
+struct Searching<'q> {
+    rows: GroupKernel<'q>,
+    /// How many numbers each of these rows has.
+    words: usize,
+    is_after: &'q [bool],
+    search: Kernel,
+}
+
+impl Searching<'_> {
+    /// An end that's found for a row among all of a partition, given their rows for the search.
+    fn first_end(&self, all: *const i64, row: usize, end: usize) -> u64 {
+        let word = |row: usize, word: usize| unsafe { *all.add(row * self.words + word) };
+        let limit = word(row, SEARCHED + end);
+        let (mut first, mut last) = (word(row, 1) as usize, word(row, 2) as usize);
+        while first < last {
+            let middle = first + (last - first) / 2;
+            let key = word(middle, 0);
+            if key < limit || self.is_after[end] && key == limit { first = middle + 1 } else { last = middle }
+        }
+        first as u64
+    }
+}
+
+/// Merges records for the frame of each row. See [`Slid`].
+struct Sliding<'q> {
+    /// One for each part of a frame.
+    frames: Vec<GroupKernel<'q>>,
+    records: GroupKernel<'q>,
+    /// None of them starts again.
+    fields: Vec<AddedUp>,
+    slide: Kernel,
+    /// What several records add up to.
+    total: OnceLock<Kernel>,
 }
 
 /// Where groups start among some rows.
@@ -223,15 +264,25 @@ struct Found {
     counts: [u64; MOST_LEVELS],
 }
 
-const NO_WINDOW_STATE: WindowState =
-    WindowState { first: 0, flags: null_mut(), groups: [null_mut(); MOST_LEVELS], counts: [0; MOST_LEVELS], is_start: 0, before: null_mut(), records: null(), lists: null() };
+const NO_WINDOW_STATE: WindowState = WindowState {
+    first: 0,
+    flags: null_mut(),
+    groups: [null_mut(); MOST_LEVELS],
+    counts: [0; MOST_LEVELS],
+    is_start: 0,
+    before: null_mut(),
+    records: null(),
+    lists: null(),
+    searched: null(),
+    slid: null(),
+};
 
 /// Comes after the last row of a list.
 const AFTER_ALL: u64 = i64::MAX as u64;
 
 impl<'a, 'q> Calculation<'a, 'q> {
     fn new(shared: &'q Results<'a>, order: &'q Order, windows: &'q Windows) -> Self {
-        let Windows { levels, records, fields, lists } = windows;
+        let Windows { levels, records, fields, lists, searched, slid } = windows;
         let find_groups = WindowKernel::FindGroups { words: order.words, levels: levels.clone(), texts: order.texts.iter().map(|text| text.at).collect() };
         Calculation {
             shared,
@@ -243,6 +294,16 @@ impl<'a, 'q> Calculation<'a, 'q> {
             total: OnceLock::new(),
             records: records.as_ref().map(GroupKernel::new),
             lists: lists.iter().map(GroupKernel::new).collect(),
+            searches: searched.iter().map(|Searched { rows, is_after }| {
+                Searching { rows: GroupKernel::new(rows), words: SEARCHED + is_after.len(), is_after, search: compile(|| search(is_after)) }
+            }).collect(),
+            slides: slid.iter().map(|Slid { frames, records, fields }| Sliding {
+                frames: frames.iter().map(GroupKernel::new).collect(),
+                records: GroupKernel::new(records),
+                fields: fields.iter().map(|merge| AddedUp { merge: *merge, level: None }).collect(),
+                slide: compile(|| slide(fields)),
+                total: OnceLock::new(),
+            }).collect(),
             output: GroupKernel::new(&order.output),
         }
     }
@@ -278,8 +339,7 @@ impl<'a, 'q> Calculation<'a, 'q> {
     /// There has to be room for these.
     unsafe fn records(&self, rows: Rows, range: Range<usize>, output: *mut i64) -> Result<()> {
         let Some(kernel) = &self.records else { return Ok(()) };
-        let windows = WindowState { first: range.start as u64, ..NO_WINDOW_STATE };
-        unsafe { kernel.run(rows.from(range.start).first.cast(), range.len(), &mut GroupState { output, windows: &windows, ..NO_STATE }) }
+        unsafe { make(kernel, rows, range, &NO_WINDOW_STATE, output) }
     }
 
     /// Adds up the records of some rows, starting with those that `before` has. In the end, that's what all of them add up to. `writes` says whether
@@ -295,6 +355,85 @@ impl<'a, 'q> Calculation<'a, 'q> {
         let kernel = kernel.get_or_init(|| compile(|| WindowKernel::AddUp { fields: self.windows.fields.clone(), writes }.generate()));
         let mut state = WindowState { first: range.start as u64, flags, before: before.as_mut_ptr(), ..NO_WINDOW_STATE };
         unsafe { kernel.function::<WindowFn>()(records, range.len(), &mut state) };
+    }
+
+    /// Finds everything about the frames of some rows, before their results can be made. `known` is what's known about all rows, and for large
+    /// partitions, `shared` has what other threads have found.
+    fn frames(&self, rows: Rows, range: Range<usize>, known: &WindowState, shared: Option<&LargeFrames>, own: &mut Frames<'a>) -> Result<()> {
+        let count = range.len();
+        own.found.resize_with(self.searches.len(), Vec::new);
+        for (number, (searching, found)) in self.searches.iter().zip(&mut own.found).enumerate() {
+            let Searching { rows: kernel, words, is_after, search } = searching;
+            let ends = is_after.len();
+            let (first, starts): (*const i64, Vec<u64>) = if let Some(shared) = shared {
+                let all = shared.searched[number].numbers.as_ptr();
+                (all, (0..ends).map(|end| searching.first_end(all, range.start, end)).collect())
+            } else {
+                own.searched.clear();
+                own.searched.reserve(count * words);
+                unsafe { make(kernel, rows, range.clone(), known, own.searched.as_mut_ptr())? };
+                (own.searched.as_ptr().wrapping_sub(range.start * words), vec![range.start as u64; ends])
+            };
+            found.clear();
+            found.reserve(count * ends);
+            let state = SearchState { rows: first, output: found.as_mut_ptr(), ends: starts.as_ptr() };
+            unsafe {
+                search.function::<SearchFn>()(first.wrapping_add(range.start * words), count, &state);
+                found.set_len(count * ends);
+            }
+        }
+        own.searched_at.clear();
+        own.searched_at.extend(self.searches.iter().zip(&own.found).map(|(searching, found)| found.as_ptr().wrapping_sub(range.start * searching.is_after.len())));
+        let known = WindowState { searched: own.searched_at.as_ptr(), ..known.clone() };
+
+        own.merged.resize_with(self.slides.len(), Vec::new);
+        for (number, (sliding, merged)) in self.slides.iter().zip(&mut own.merged).enumerate() {
+            let size = sliding.fields.len();
+            let records = if let Some(shared) = shared { shared.slid[number].records.numbers.as_ptr() } else {
+                own.records.clear();
+                own.records.reserve(count * size);
+                unsafe { make(&sliding.records, rows, range.clone(), &NO_WINDOW_STATE, own.records.as_mut_ptr())? };
+                own.records.as_ptr().wrapping_sub(range.start * size)
+            };
+            merged.clear();
+            for frames in &sliding.frames {
+                own.frames.clear();
+                own.frames.reserve(count);
+                unsafe {
+                    make(frames, rows, range.clone(), &known, own.frames.as_mut_ptr().cast())?;
+                    own.frames.set_len(count);
+                }
+                let ([start, end], [last_start, last_end]) = (own.frames[0], own.frames[count - 1]);
+                let pivot = start.max(end);
+                let mut sums = vec![0; size];
+                // If several threads work on the partition, each one could otherwise start by adding up nearly all of it.
+                let middle = shared.map_or(pivot, |shared| {
+                    let middle = last_start.min(pivot);
+                    shared.slid[number].add_up(sliding, middle as usize..pivot as usize, &mut sums);
+                    middle
+                });
+                let room = (middle - start).max(last_start.max(last_end).saturating_sub(pivot)) as usize + 1;
+                if own.before.as_ref().is_none_or(|before| before.room() < room * size) {
+                    own.before = Some(Chunk::new(room * size, self.shared.memory)?);
+                }
+                let before = own.before.as_mut().expect("it was just made").numbers.as_mut_ptr();
+                merged.reserve(count * size);
+                let state = SlideState { records, output: merged.spare_capacity_mut().as_mut_ptr().cast(), before, middle: [middle, pivot], sums: sums.as_ptr() };
+                unsafe {
+                    sliding.slide.function::<SlideFn>()(own.frames.as_ptr(), count, &state);
+                    merged.set_len(merged.len() + count * size);
+                }
+            }
+            // It's rare that there are several parts.
+            let (first, others) = merged.split_at_mut(count * size);
+            for part in others.chunks_exact(count * size) {
+                first.chunks_exact_mut(size).zip(part.chunks_exact(size)).for_each(|(sums, record)| add_records(&sliding.fields, |_| false, sums, record));
+            }
+            merged.truncate(count * size);
+        }
+        own.slid_at.clear();
+        own.slid_at.extend(self.slides.iter().zip(&own.merged).map(|(sliding, merged)| merged.as_ptr().wrapping_sub(range.start * sliding.fields.len())));
+        Ok(())
     }
 
     /// The rows for each list, without an end.
@@ -314,10 +453,12 @@ impl<'a, 'q> Calculation<'a, 'q> {
     }
 
     /// Makes the rows of the result, once everything that they need is known.
-    fn output(&self, start: usize, rows: Rows, range: Range<usize>, known: WindowState, lists: &[Vec<u64>], made: &mut Made<'a>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn output(&self, start: usize, rows: Rows, range: Range<usize>, known: WindowState, lists: &[Vec<u64>], shared: Option<&LargeFrames>, own: &mut Frames<'a>, made: &mut Made<'a>) -> Result<()> {
+        self.frames(rows, range.clone(), &known, shared, own)?;
         let output = made.room(range.len() * self.shared.query.width, self.shared.memory)?;
         let lists: Vec<*const u64> = lists.iter().map(|list| list.as_ptr()).collect();
-        let windows = WindowState { first: range.start as u64, lists: lists.as_ptr(), ..known };
+        let windows = WindowState { first: range.start as u64, lists: lists.as_ptr(), searched: own.searched_at.as_ptr(), slid: own.slid_at.as_ptr(), ..known };
         let mut state = GroupState { output, windows: &windows, ..NO_STATE };
         unsafe { self.output.run(rows.from(range.start).first.cast(), range.len(), &mut state)? };
         made.add(start + range.start, state.output);
@@ -326,6 +467,8 @@ impl<'a, 'q> Calculation<'a, 'q> {
 
     /// Partitions that go over several parts, or that could have. Large ones are split between threads.
     fn whole_partitions(&self, partitions: Vec<Range<usize>>, rows: Rows, at_once: usize, threads: usize, cancel: &Cancel, made: &mut Made<'a>) -> Result<()> {
+        // Every block belongs to a single thread.
+        let at_once = if self.slides.is_empty() { at_once } else { at_once.next_multiple_of(BLOCK) };
         let mut large = vec![];
         let mut steps: Vec<Step> = vec![];
         for partition in partitions {
@@ -357,20 +500,45 @@ impl<'a, 'q> Calculation<'a, 'q> {
         for (number, segment) in &mut segments {
             large[*number].add_segment(self, segment);
         }
-        large.iter_mut().for_each(Large::finish);
+        large.iter_mut().for_each(|large| large.finish(self));
         // What the records add up to is needed for all rows before the first one of them is done.
         let segments = &segments;
-        in_parallel(threads.min(segments.len()), segments.iter(), cancel, || Ok(()), |(), (number, segment)| {
-            large[*number].add_up(self, segment);
-            Ok(())
+        in_parallel(threads.min(segments.len()), segments.iter(), cancel, || Ok(()), |(), (number, segment)| large[*number].prepare(self, rows, segment))?;
+        let done = in_parallel(threads.min(segments.len()), segments.iter(), cancel, || Ok((Frames::default(), Made::default())), |(own, made), (number, segment)| {
+            large[*number].output(self, rows, segment, own, made)
         })?;
-        let done = in_parallel(threads.min(segments.len()), segments.iter(), cancel, || Ok(Made::default()), |made, (number, segment)| {
-            large[*number].output(self, rows, segment, made)
-        })?;
-        done.into_iter().for_each(|more| made.append(more));
+        done.into_iter().for_each(|(_, more)| made.append(more));
         Ok(())
     }
 }
+
+/// Runs a pipeline that makes numbers for some rows.
+///
+/// # Safety
+/// There has to be room for these.
+unsafe fn make(kernel: &GroupKernel, rows: Rows, range: Range<usize>, known: &WindowState, output: *mut i64) -> Result<()> {
+    let windows = WindowState { first: range.start as u64, ..known.clone() };
+    unsafe { kernel.run(rows.from(range.start).first.cast(), range.len(), &mut GroupState { output, windows: &windows, ..NO_STATE }) }
+}
+
+/// What a thread needs for the frames of the rows that it's working on.
+#[derive(Default)]
+struct Frames<'a> {
+    /// The rows for a search, and for each search what was found.
+    searched: Vec<i64>,
+    found: Vec<Vec<u64>>,
+    searched_at: Vec<*const u64>,
+    /// The numbers of the first row of each frame, and the one after the last. The records that are merged for these, and the results.
+    frames: Vec<[u64; 2]>,
+    records: Vec<i64>,
+    merged: Vec<Vec<i64>>,
+    slid_at: Vec<*const i64>,
+    /// See [`SlideState::before`].
+    before: Option<Chunk<'a>>,
+}
+
+// The pointers are to memory that it owns.
+unsafe impl Send for Frames<'_> {}
 
 /// What a thread does next.
 enum Step {
@@ -387,6 +555,7 @@ struct Worker<'a, 'q, 'c> {
     /// Starts with a record that only has zeros.
     records: Vec<i64>,
     lists: Vec<Vec<u64>>,
+    frames: Frames<'a>,
     /// Rows in the right order, before they can go to their place.
     gathered: Vec<i64>,
     made: Made<'a>,
@@ -394,7 +563,7 @@ struct Worker<'a, 'q, 'c> {
 
 impl<'a, 'q, 'c> Worker<'a, 'q, 'c> {
     fn new(calculation: &'c Calculation<'a, 'q>) -> Self {
-        Worker { calculation, found: Found::default(), records: vec![], lists: vec![], gathered: vec![], made: Made::default() }
+        Worker { calculation, found: Found::default(), records: vec![], lists: vec![], frames: Frames::default(), gathered: vec![], made: Made::default() }
     }
 
     /// Moves sorted rows to where they stay, unless they are there already. Returns how many there are.
@@ -464,7 +633,7 @@ impl<'a, 'q, 'c> Worker<'a, 'q, 'c> {
     }
 
     fn output(&mut self, start: usize, rows: Rows, partitions: Range<usize>) -> Result<()> {
-        let Worker { calculation, found, records, lists, made, .. } = self;
+        let Worker { calculation, found, records, lists, frames, made, .. } = self;
         let (levels, fields) = (calculation.levels(), calculation.fields);
         let partition = |number: usize| &found.groups[0][number * levels..][..levels];
         let range = partition(partitions.start)[0] as usize..partition(partitions.end)[0] as usize;
@@ -484,7 +653,7 @@ impl<'a, 'q, 'c> Worker<'a, 'q, 'c> {
         calculation.lists(rows, range.clone(), lists)?;
         lists.iter_mut().for_each(|list| list.push(AFTER_ALL));
         let known = found.state(counts, first.wrapping_sub(range.start * fields));
-        calculation.output(start, rows, range, known, lists, made)
+        calculation.output(start, rows, range, known, lists, None, frames, made)
     }
 }
 
@@ -532,7 +701,80 @@ struct Large<'a> {
     lists: Vec<Vec<u64>>,
     /// What all records so far add up to.
     sums: Vec<i64>,
+    frames: LargeFrames<'a>,
     _reservation: Reservation<'a>,
+}
+
+/// How many rows have a common sum, so that finding out what many of them add up to doesn't take long.
+const BLOCK: usize = 128;
+
+/// What threads share for the frames of a large partition.
+struct LargeFrames<'a> {
+    /// For each search, its rows.
+    searched: Vec<Chunk<'a>>,
+    slid: Vec<LargeSlide<'a>>,
+}
+
+struct LargeSlide<'a> {
+    records: Chunk<'a>,
+    /// First what each block of records adds up to, and then what each two of those before do, until there's only one left.
+    blocks: Vec<Vec<i64>>,
+}
+
+impl LargeSlide<'_> {
+    /// Adds the records of some rows to others.
+    fn add_up(&self, sliding: &Sliding, rows: Range<usize>, sums: &mut [i64]) {
+        let size = sums.len();
+        let blocks = rows.start.div_ceil(BLOCK)..rows.end / BLOCK;
+        if blocks.is_empty() {
+            return sliding.add_up(self.records.numbers.as_ptr(), rows, sums);
+        }
+        sliding.add_up(self.records.numbers.as_ptr(), rows.start..blocks.start * BLOCK, sums);
+        sliding.add_up(self.records.numbers.as_ptr(), blocks.end * BLOCK..rows.end, sums);
+        let Range { mut start, mut end } = blocks;
+        for level in &self.blocks {
+            let mut add = |block: usize| add_records(&sliding.fields, |_| false, sums, &level[block * size..][..size]);
+            if start % 2 == 1 && start < end {
+                add(start);
+                start += 1;
+            }
+            if end % 2 == 1 && start < end {
+                end -= 1;
+                add(end);
+            }
+            if start == end {
+                break;
+            }
+            (start, end) = (start / 2, end / 2);
+        }
+    }
+
+    /// Once all blocks are there.
+    fn finish(&mut self, fields: &[AddedUp]) {
+        let size = fields.len();
+        while let Some(last) = self.blocks.last()
+            && last.len() > size
+        {
+            let next = last.chunks(2 * size).flat_map(|pair| {
+                let mut sums = pair[..size].to_vec();
+                if pair.len() > size {
+                    add_records(fields, |_| false, &mut sums, &pair[size..]);
+                }
+                sums
+            });
+            let next = next.collect();
+            self.blocks.push(next);
+        }
+    }
+}
+
+impl Sliding<'_> {
+    /// Adds the records of some rows to others.
+    fn add_up(&self, records: *const i64, rows: Range<usize>, sums: &mut [i64]) {
+        let kernel = self.total.get_or_init(|| compile(|| WindowKernel::AddUp { fields: self.fields.clone(), writes: false }.generate()));
+        let mut state = WindowState { before: sums.as_mut_ptr(), ..NO_WINDOW_STATE };
+        unsafe { kernel.function::<WindowFn>()(records.add(rows.start * self.fields.len()).cast_mut(), rows.len(), &mut state) };
+    }
 }
 
 /// Some of its rows.
@@ -544,6 +786,8 @@ struct Segment {
     lists: Vec<Vec<u64>>,
     /// First what its own records add up to, and then what those before it do.
     sums: Vec<i64>,
+    /// For each frame that records are merged for, what each block adds up to.
+    blocks: Vec<Vec<i64>>,
 }
 
 impl<'a> Large<'a> {
@@ -552,7 +796,11 @@ impl<'a> Large<'a> {
         let mut records = Chunk::new((count + 1) * calculation.fields, memory)?;
         records.numbers.resize(calculation.fields, 0);
         let found = Found { flags: Vec::with_capacity(count), groups: vec![vec![]; calculation.levels()], counts: [0; MOST_LEVELS] };
-        Ok(Large { rows, found, records, lists: vec![vec![]; calculation.lists.len()], sums: vec![0; calculation.fields], _reservation: memory.reserve(count)? })
+        let frames = LargeFrames {
+            searched: calculation.searches.iter().map(|search| Chunk::new(count * search.words, memory)).collect::<Result<_>>()?,
+            slid: calculation.slides.iter().map(|slide| Ok(LargeSlide { records: Chunk::new(count * slide.fields.len(), memory)?, blocks: vec![vec![]] })).collect::<Result<_>>()?,
+        };
+        Ok(Large { rows, found, records, lists: vec![vec![]; calculation.lists.len()], sums: vec![0; calculation.fields], frames, _reservation: memory.reserve(count)? })
     }
 
     /// The record of a row, which only one thread uses at a time.
@@ -576,7 +824,18 @@ impl<'a> Large<'a> {
             calculation.add_up(self.record(range.start), range.clone(), self.flags(), &mut sums, false);
         }
         calculation.lists(rows, range.clone(), &mut lists)?;
-        Ok(Segment { rows: range, groups, counts, lists, sums })
+        let mut blocks = vec![];
+        for (slide, of_all) in calculation.slides.iter().zip(&self.frames.slid) {
+            let size = slide.fields.len();
+            let records = of_all.records.numbers.as_ptr();
+            unsafe { make(&slide.records, rows, range.clone(), &NO_WINDOW_STATE, records.cast_mut().add(range.start * size))? };
+            blocks.push(range.clone().step_by(BLOCK).flat_map(|start| {
+                let mut sums = vec![0; size];
+                slide.add_up(records, start..range.end.min(start + BLOCK), &mut sums);
+                sums
+            }).collect());
+        }
+        Ok(Segment { rows: range, groups, counts, lists, sums, blocks })
     }
 
     /// Finds out what's before the rows. The segments come in order.
@@ -594,23 +853,35 @@ impl<'a> Large<'a> {
         segment.counts = self.found.counts;
         self.found.counts.iter_mut().zip(own).for_each(|(all, own)| *all += own);
         self.lists.iter_mut().zip(&mut segment.lists).for_each(|(all, list)| all.append(list));
+        self.frames.slid.iter_mut().zip(&mut segment.blocks).for_each(|(all, blocks)| all.blocks[0].append(blocks));
         let before = self.sums.clone();
         add_records(&calculation.windows.fields, |level| own[level] > 0, &mut self.sums, &segment.sums);
         segment.sums = before;
     }
 
     /// Once all segments are there.
-    fn finish(&mut self) {
+    fn finish(&mut self, calculation: &Calculation) {
         let rows = self.rows.len();
         end_groups(&mut self.found.groups, self.found.counts, rows);
         self.lists.iter_mut().for_each(|list| list.push(AFTER_ALL));
+        self.frames.slid.iter_mut().zip(&calculation.slides).for_each(|(slid, sliding)| slid.finish(&sliding.fields));
     }
 
-    fn add_up(&self, calculation: &Calculation, segment: &Segment) {
+    fn state(&self, segment: &Segment) -> WindowState {
+        self.found.state(segment.counts, self.record(0))
+    }
+
+    /// Everything that's needed for all rows before the first one of them is done.
+    fn prepare(&self, calculation: &Calculation<'a, '_>, rows: Rows, segment: &Segment) -> Result<()> {
         unsafe { calculation.add_up(self.record(segment.rows.start), segment.rows.clone(), self.flags(), &mut segment.sums.clone(), true) };
+        for (search, all) in calculation.searches.iter().zip(&self.frames.searched) {
+            let output = all.numbers.as_ptr().cast_mut().wrapping_add(segment.rows.start * search.words);
+            unsafe { make(&search.rows, rows.from(self.rows.start), segment.rows.clone(), &self.state(segment), output)? };
+        }
+        Ok(())
     }
 
-    fn output(&self, calculation: &Calculation<'a, '_>, rows: Rows, segment: &Segment, made: &mut Made<'a>) -> Result<()> {
-        calculation.output(self.rows.start, rows.from(self.rows.start), segment.rows.clone(), self.found.state(segment.counts, self.record(0)), &self.lists, made)
+    fn output(&self, calculation: &Calculation<'a, '_>, rows: Rows, segment: &Segment, own: &mut Frames<'a>, made: &mut Made<'a>) -> Result<()> {
+        calculation.output(self.rows.start, rows.from(self.rows.start), segment.rows.clone(), self.state(segment), &self.lists, Some(&self.frames), own, made)
     }
 }

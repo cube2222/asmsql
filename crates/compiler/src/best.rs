@@ -179,8 +179,9 @@ impl BestOfGroups {
         f.place(found);
         let count = f.ldr_x(group, COUNT);
         let count = f.variable(count);
-        let has_room = f.label();
-        if self.rows > 1 {
+        // Without a second one, a group is always full.
+        let has_room = (self.rows > 1).then(|| f.label());
+        if let Some(has_room) = has_room {
             f.branch_x_imm(count, Cond::Below, self.rows, has_room);
         }
         let better = f.label();
@@ -212,7 +213,7 @@ impl BestOfGroups {
         f.jump(next);
 
         // ---- As one more ----
-        if self.rows > 1 {
+        if let Some(has_room) = has_room {
             f.place(has_room);
             if self.ties == Ties::One {
                 self.branch_if_known(&mut f, row, group, count, append);

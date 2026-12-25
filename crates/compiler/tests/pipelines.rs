@@ -1,7 +1,7 @@
 //! Runs random pipelines in the slow interpreter for loops, in the one for instructions, which also
 //! checks all memory accesses, and as machine code.
 
-use backend::{Kernel, Pool};
+use backend::{Function, Kernel, Pool};
 use compiler::*;
 use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::null_mut, sync::LazyLock};
 
@@ -1280,19 +1280,28 @@ impl Expressions<'_> {
         }
     }
 
-    fn frame(&mut self, starts_with_partition: bool) -> Frame {
+    /// `growing` is a number that grows along rows with the same first keys, and how many keys that are.
+    fn frame(&mut self, growing: Option<&(Expr, usize)>) -> Frame {
         let units = self.random.pick(&[FrameUnits::Rows, FrameUnits::Range, FrameUnits::Groups]);
         let end = |random: &mut Random| match random.below(4) {
             0 => FrameEnd::Unbounded,
-            _ if units == FrameUnits::Range => FrameEnd::Offset(0),
+            _ if units == FrameUnits::Range => match growing {
+                Some((key, among)) if random.chance(70) => {
+                    let offset = random.pick(&[-1000, -10, -1, 0, 2, 10, 100_000]);
+                    let limit = Expr::arithmetic(Arithmetic::Add, key.clone(), Expr::constant(offset, Type::Int64), Type::Int64);
+                    FrameEnd::Limit(Box::new(FrameLimit { key: key.clone(), among: *among, limit, has_current_row: false }))
+                }
+                _ => FrameEnd::Offset(0),
+            },
             1 => FrameEnd::Offset(random.pick(&[-1000, 1000, i64::MIN / 2, i64::MAX / 2])),
             _ => FrameEnd::Offset(random.below(7) as i64 - 3),
         };
         let (start, end) = (end(self.random), end(self.random));
-        Frame { units, start: if starts_with_partition { FrameEnd::Unbounded } else { start }, end }
+        let excluded = if self.random.chance(80) { Excluded::Nothing } else { self.random.pick(&[Excluded::CurrentRow, Excluded::Group, Excluded::Ties]) };
+        Frame { units, start, end, excluded }
     }
 
-    fn window(&mut self, partition: usize, order: usize) -> WindowFunction {
+    fn window(&mut self, partition: usize, order: usize, growing: Option<&(Expr, usize)>) -> WindowFunction {
         let whole = |input: &mut Self| {
             let columns: Vec<Expr> = input.columns.iter().filter(|column| matches!(column.ty, Type::Int32 | Type::Int64)).cloned().collect();
             if columns.is_empty() || input.random.chance(70) { Expr::constant(input.random.below(7) as i64 - 3, Type::Int32) } else { input.random.pick(&columns) }
@@ -1316,17 +1325,9 @@ impl Expressions<'_> {
                     1 => WindowPlace::Last,
                     _ => WindowPlace::Nth(whole(self)),
                 };
-                WindowValue::Of { place, value: self.output(), frame: self.frame(false), ignores_nulls: self.random.chance(40) }
+                WindowValue::Of { place, value: self.output(), frame: self.frame(growing), ignores_nulls: self.random.chance(40) }
             }
-            _ => {
-                let aggregate = self.aggregate();
-                let is_exact = match &aggregate {
-                    Aggregate::CountRows | Aggregate::Count(_) => true,
-                    Aggregate::Sum(value) | Aggregate::Average(value) => !value.ty.is_float(),
-                    _ => false,
-                };
-                WindowValue::Aggregate(aggregate, self.frame(!is_exact))
-            }
+            _ => WindowValue::Aggregate(self.aggregate(), self.frame(growing)),
         };
         WindowFunction { partition, order, value }
     }
@@ -1336,14 +1337,25 @@ impl Expressions<'_> {
 fn window_plan(input: &mut Expressions, plan: Plan) -> Plan {
     let (partition, order) = (input.random.below(3), input.random.below(3));
     let key = |_| SortKey { expr: input.output(), descending: input.random.chance(50), nulls_first: input.random.chance(50) };
-    let keys: Vec<SortKey> = (0..partition + order).map(key).collect();
+    let mut keys: Vec<SortKey> = (0..partition + order).map(key).collect();
+    let mut growing = None;
+    if order > 0 && matches!(keys[partition].expr.ty, Type::Int32 | Type::Int64 | Type::Float32 | Type::Float64) {
+        // Nulls are apart from all others, so that they can have any number.
+        let key = keys[partition].clone();
+        let number = key.expr.clone().ordered().cast(Type::Int64);
+        let number = if key.descending { Expr::arithmetic(Arithmetic::Subtract, Expr::constant(-1, Type::Int64), number, Type::Int64) } else { number };
+        let number = Expr::case(key.expr.clone().is_null(), Expr::constant(0, Type::Int64), number);
+        keys.insert(partition, SortKey { expr: key.expr.is_null(), descending: key.nulls_first, nulls_first: false });
+        growing = Some((number, partition + 1));
+    }
+    let order = keys.len() - partition;
     let functions: Vec<WindowFunction> = (0..1 + input.random.below(5)).map(|_| {
         // Some only need the first keys.
         let (partition, order) = if input.random.chance(80) { (partition, partition + order) } else {
             let order = input.random.below(partition + order + 1);
             (input.random.below(order + 1), order)
         };
-        input.window(partition, order)
+        input.window(partition, order, growing.as_ref())
     }).collect();
     let kept: Vec<Expr> = (0..input.random.below(4)).map(|_| input.output()).collect();
     let types: Vec<Type> = kept.iter().map(|expr| expr.ty).chain(functions.iter().map(WindowFunction::ty)).collect();
@@ -1379,7 +1391,47 @@ const NO_WINDOWS: WindowState = WindowState {
     before: null_mut(),
     records: null_mut(),
     lists: null_mut(),
+    searched: null_mut(),
+    slid: null_mut(),
 };
+
+/// Runs any kernel that takes some numbers, how many times to do something, and a state.
+fn run_with<T>(function: Function, input: *const u8, count: usize, state: &T, memory: Vec<Range<usize>>, random: &mut Random) {
+    let function = function.allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
+    if random.chance(50) {
+        let memory = [memory, vec![range(std::slice::from_ref(state)), range(&TEXTS.0)]].concat();
+        unsafe { function.interpret(&[input as u64, count as u64, &raw const *state as u64], &memory) };
+    } else {
+        unsafe { Kernel::new(&function).function::<unsafe extern "C" fn(*const u8, usize, *const T) -> u64>()(input, count, state) };
+    }
+}
+
+/// The records of all rows in each frame, merged in the same order as [`slide`] does it, because that matters for floats. `middle` are the rows that
+/// it doesn't have to start with.
+fn merged(records: &[Vec<i64>], frames: &[Vec<i64>], fields: &[AddedUp], middle: Range<usize>) -> Vec<Vec<i64>> {
+    let none = vec![0; fields.len()];
+    let add = |sums: &mut Vec<i64>, record: &[i64]| add_records(fields, |_| false, sums, record);
+    let (mut pivot, mut from, mut sums) = (middle.end, middle.start, none.clone());
+    middle.for_each(|row| add(&mut sums, &records[row]));
+    let mut before: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+    frames.iter().map(|frame| {
+        let (start, end) = (frame[0] as usize, frame[1] as usize);
+        if before.is_empty() || start >= pivot {
+            if !before.is_empty() {
+                (pivot, from, sums) = (start.max(end), start.max(end), none.clone());
+            }
+            before = BTreeMap::from([(from, sums.clone())]);
+            (start..from).rev().for_each(|row| {
+                add(&mut sums, &records[row]);
+                before.insert(row, sums.clone());
+            });
+        }
+        let mut result = none.clone();
+        (pivot..end).for_each(|row| add(&mut result, &records[row]));
+        add(&mut result, &before[&start]);
+        result
+    }).collect()
+}
 
 /// Makes sure that the texts in records don't need a pipeline anymore.
 fn find_recorded(records: &mut [Vec<i64>], fields: impl Iterator<Item = Merge>) {
@@ -1511,7 +1563,99 @@ fn check_windows(order: &Order, windows: &Windows, width: usize, rows: Vec<Vec<i
     }
 
     let lists: Vec<*const u64> = own_lists.iter().map(|list| list.as_ptr()).collect();
-    (state.records, state.lists) = (own_records.as_ptr().wrapping_add(size), lists.as_ptr());
+    (state.first, state.records, state.lists) = (0, own_records.as_ptr().wrapping_add(size), lists.as_ptr());
+    let mut memory = vec![range(&own_flags), range(&own_records), range(&lists)];
+    memory.extend(own_groups.iter().chain(&own_lists).map(|numbers| range(numbers)));
+
+    // Ends of frames that depend on the key.
+    state.counts = [0; MOST_LEVELS];
+    let mut own_searched = vec![];
+    for Searched { rows, is_after } in &windows.searched {
+        let (words, ends) = (SEARCHED + is_after.len(), is_after.len());
+        let (status, input) = output(rows, &numbered);
+        let own = run_pipeline(rows, words, &state, &memory, 0..count, random);
+        assert_eq!(own.0, status, "{}", context());
+        if status != DONE {
+            return None;
+        }
+        assert_eq!(own.1, input.concat(), "{}", context());
+        let find = |row: &Vec<i64>, end: usize| {
+            let is_before = |other: &i64| input[*other as usize][0] < row[SEARCHED + end] || is_after[end] && input[*other as usize][0] == row[SEARCHED + end];
+            row[1] + (row[1]..row[2]).filter(is_before).count() as i64
+        };
+        let found: Vec<Vec<i64>> = input.iter().map(|row| (0..ends).map(|end| find(row, end)).collect()).collect();
+        let (all, mut own) = (input.concat(), vec![0u64; count * ends]);
+        for part in cut(count, random).into_iter().filter(|part| !part.is_empty()) {
+            // Any row before the right one is fine to start with.
+            let first: Vec<u64> = found[part.start].iter().map(|row| random.pick(&[0, *row as u64])).collect();
+            let own_state = SearchState { rows: all.as_ptr(), output: own.as_mut_ptr().wrapping_add(part.start * ends), ends: first.as_ptr() };
+            run_with(search(is_after), all.as_ptr().wrapping_add(part.start * words).cast(), part.len(), &own_state, vec![range(&all), range(&own), range(&first)], random);
+        }
+        assert_eq!(own, found.concat().iter().map(|row| *row as u64).collect::<Vec<_>>(), "{}", context());
+        numbered.searched.push(found);
+        own_searched.push(own);
+    }
+    let searched: Vec<*const u64> = own_searched.iter().map(|numbers| numbers.as_ptr()).collect();
+    state.searched = searched.as_ptr();
+    memory.push(range(&searched));
+    memory.extend(own_searched.iter().map(|numbers| range(numbers)));
+
+    // Records that are merged for each frame.
+    let mut own_slid = vec![];
+    for Slid { frames, records, fields } in &windows.slid {
+        let size = fields.len();
+        let (status, records_expected) = output(records, &numbered);
+        let own = run_pipeline(records, size, &NO_WINDOWS, &[], 0..count, random);
+        assert_eq!(own.0, status, "{}", context());
+        if status != DONE {
+            return None;
+        }
+        assert_eq!(own.1, records_expected.concat(), "{}", context());
+        let mut records_expected = records_expected;
+        find_recorded(&mut records_expected, fields.iter().copied());
+        let added: Vec<AddedUp> = fields.iter().map(|merge| AddedUp { merge: *merge, level: None }).collect();
+        let nan_fields: Vec<Field> = fields.iter().map(|merge| Field { offset: 0, ty: FieldType::Int64, merge: *merge }).collect();
+        let all = records_expected.concat();
+        let mut sums: Vec<Vec<i64>> = vec![vec![0; size]; count];
+        for frames in frames {
+            let (frames_status, frames_expected) = output(frames, &numbered);
+            assert_eq!(run_pipeline(frames, 2, &state, &memory, 0..count, random), (frames_status, frames_expected.concat()), "{}", context());
+            let pairs: Vec<[u64; 2]> = frames_expected.iter().map(|frame| [frame[0] as u64, frame[1] as u64]).collect();
+            let mut own = vec![0i64; count * size];
+            let mut expected = vec![];
+            for part in cut(count, random).into_iter().filter(|part| !part.is_empty()) {
+                let (first, last) = (&frames_expected[part.start], &frames_expected[part.end - 1]);
+                assert!(frames_expected[part.clone()].windows(2).all(|pair| pair[0][0] <= pair[1][0] && pair[0][1] <= pair[1][1]), "{}", context());
+                let pivot = first[0].max(first[1]) as usize;
+                let middle = if random.chance(50) { pivot } else { pivot.min(last[0] as usize) };
+                let mut sums = vec![0; size];
+                (middle..pivot).for_each(|row| add_records(&added, |_| false, &mut sums, &records_expected[row]));
+                let room = (middle - first[0] as usize).max((last[0].max(last[1]) as usize).saturating_sub(pivot)) + 1;
+                let mut before = vec![0i64; room * size];
+                let own_state = SlideState { records: all.as_ptr(), output: own.as_mut_ptr().wrapping_add(part.start * size), before: before.as_mut_ptr(), middle: [middle as u64, pivot as u64], sums: sums.as_ptr() };
+                let memory = vec![range(&pairs), range(&all), range(&own), range(&before), range(&sums)];
+                run_with(slide(fields), pairs[part.start..].as_ptr().cast(), part.len(), &own_state, memory, random);
+                expected.extend(merged(&records_expected, &frames_expected[part.clone()], &added, middle..pivot));
+            }
+            for (row, (own, expected)) in own.chunks_exact(size).zip(&expected).enumerate() {
+                assert_eq!(same_nan(&nan_fields, own.to_vec()), same_nan(&nan_fields, expected.clone()), "{}", context());
+                // In any order, unless it makes a difference.
+                if !fields.iter().any(|merge| matches!(merge, Merge::AddFloats | Merge::Spread)) {
+                    let mut simple = vec![0; size];
+                    (frames_expected[row][0]..frames_expected[row][1]).for_each(|other| add_records(&added, |_| false, &mut simple, &records_expected[other as usize]));
+                    assert_eq!(*expected, simple, "{}", context());
+                }
+            }
+            own.chunks_exact(size).zip(&mut sums).for_each(|(record, sums)| add_records(&added, |_| false, sums, record));
+        }
+        own_slid.push(sums.concat());
+        numbered.slid.push(sums);
+    }
+    let slid: Vec<*const i64> = own_slid.iter().map(|numbers| numbers.as_ptr()).collect();
+    state.slid = slid.as_ptr();
+    memory.push(range(&slid));
+    memory.extend(own_slid.iter().map(|numbers| range(numbers)));
+
     let mut result = vec![];
     for part in cut(count, random) {
         numbered.range = part.clone();
@@ -1520,8 +1664,6 @@ fn check_windows(order: &Order, windows: &Windows, width: usize, rows: Vec<Vec<i
             *count = flags[..part.start].iter().filter(|flag| *flag >> level & 1 == 1).count() as u64;
         }
         let (status, expected) = output(&order.output, &numbered);
-        let mut memory = vec![range(&own_flags), range(&own_records), range(&lists)];
-        memory.extend(own_groups.iter().chain(&own_lists).map(|numbers| range(numbers)));
         let (own_status, own) = run_pipeline(&order.output, width, &state, &memory, part, random);
         assert_eq!(own_status, status, "{}", context());
         if status != DONE {
@@ -1555,16 +1697,25 @@ fn simple_window(function: &WindowFunction, levels: &dyn Fn(usize) -> Vec<usize>
                 before < end
             }).map(|part| part + 1)
         }
-        WindowValue::Aggregate(Aggregate::CountRows, Frame { units, start, end }) => {
+        WindowValue::Aggregate(Aggregate::CountRows, Frame { units, start, end, excluded }) => {
             let distinct: Vec<usize> = places.iter().copied().collect::<std::collections::BTreeSet<usize>>().into_iter().collect();
             let number = |other: usize| distinct.iter().position(|place| *place == places[other]).unwrap() as i64;
             let distance = |other: usize| match units {
                 FrameUnits::Rows => other as i64 - row as i64,
                 _ => number(other) - number(row),
             };
+            if matches!(start, FrameEnd::Limit(_)) || matches!(end, FrameEnd::Limit(_)) {
+                return None;
+            }
             let is_after = |other: usize| if let FrameEnd::Offset(offset) = start { distance(other) >= *offset } else { true };
             let is_before = |other: usize| if let FrameEnd::Offset(offset) = end { distance(other) <= *offset } else { true };
-            Some(rows.iter().filter(|other| is_after(**other) && is_before(**other)).count() as i64)
+            let is_excluded = |other: usize| match excluded {
+                Excluded::Nothing => false,
+                Excluded::CurrentRow => other == row,
+                Excluded::Group => places[other] == places[row],
+                Excluded::Ties => places[other] == places[row] && other != row,
+            };
+            Some(rows.iter().filter(|other| is_after(**other) && is_before(**other) && !is_excluded(**other)).count() as i64)
         }
         _ => None,
     }
@@ -1572,7 +1723,7 @@ fn simple_window(function: &WindowFunction, levels: &dyn Fn(usize) -> Vec<usize>
 
 #[test]
 fn window_functions() {
-    let (mut failed, mut simple, mut wide, mut levels, mut texts) = (0, 0, 0, 0, 0);
+    let (mut failed, mut simple, mut wide, mut levels, mut texts, mut searched, mut slid) = (0, 0, 0, 0, 0, 0, 0);
     for seed in 0..4000 {
         let random = &mut Random(seed);
         let schema = with_types(schema(random), &[Type::Text], random);
@@ -1602,6 +1753,8 @@ fn window_functions() {
         wide += (order.words > 2) as usize;
         levels += (windows.levels.len() > 2) as usize;
         texts += windows.levels.iter().any(|level| level.texts > 0) as usize;
+        searched += !windows.searched.is_empty() as usize;
+        slid += !windows.slid.is_empty() as usize;
 
         // Some of the functions are in the result as they are.
         let Plan::Project { input, columns } = &plan else { panic!() };
@@ -1623,8 +1776,8 @@ fn window_functions() {
             }
         }
     }
-    println!("{failed} failed, {simple} values compared, {wide} with large rows, {levels} with several levels, {texts} with text");
-    assert!((200..1500).contains(&failed) && simple > 10_000 && wide > 1000 && levels > 300 && texts > 500);
+    println!("{failed} failed, {simple} values compared, {wide} with large rows, {levels} with several levels, {texts} with text, {searched} with limits, {slid} with merged frames");
+    assert!((200..2000).contains(&failed) && simple > 10_000 && wide > 1000 && levels > 300 && texts > 500 && searched > 100 && slid > 300);
 }
 
 /// How many bits and texts these first keys have, going by another function for the same rows.

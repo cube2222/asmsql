@@ -32,6 +32,9 @@ pub struct NumberedRows {
     pub records: Vec<Vec<i64>>,
     /// Without the end.
     pub lists: Vec<Vec<i64>>,
+    /// For each search and each frame that records are merged for, the numbers of each row.
+    pub searched: Vec<Vec<Vec<i64>>>,
+    pub slid: Vec<Vec<Vec<i64>>>,
 }
 
 /// What a pipeline changes.
@@ -144,6 +147,8 @@ impl Row<'_> {
                 }
                 Step::FieldOf { out, row, field } => (out, Some(self.numbered().rows[number(row) as usize][*field])),
                 Step::Recorded { out, row, field, .. } => (out, Some(self.numbered().records[(number(row) + 1) as usize][*field])),
+                Step::Found { out, search, end, .. } => (out, Some(self.numbered().searched[*search][self.number()][*end])),
+                Step::Merged { out, slid, field, .. } => (out, Some(self.numbered().slid[*slid][self.number()][*field])),
                 Step::Listed { out, list, number: at } => (out, Some(self.numbered().lists[*list].get(number(at) as usize).copied().unwrap_or(i64::MAX))),
                 Step::Larger { out, left, right } => (out, Some(number(left).max(number(right)))),
                 Step::Smaller { out, left, right } => (out, Some(number(left).min(number(right)))),

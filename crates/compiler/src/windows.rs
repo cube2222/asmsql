@@ -63,6 +63,10 @@ pub struct WindowState {
     pub records: *const i64,
     /// For each list, the numbers of its rows, and a last one that's larger than any other.
     pub lists: *const *const u64,
+    /// For each [`Searched`](crate::Searched), the numbers that were found for the row with the number 0.
+    pub searched: *const *const u64,
+    /// For each [`Slid`](crate::Slid), the merged record of the frame of this row.
+    pub slid: *const *const i64,
 }
 
 /// Takes rows or records, how many there are, and everything else.
@@ -118,12 +122,12 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
     }
 }
 
-fn load_x(f: &mut Builder, from: Var<P>, offset: usize) -> Var<X> {
+pub fn load_x(f: &mut Builder, from: Var<P>, offset: usize) -> Var<X> {
     let number = f.ldr_x(from, offset);
     f.variable(number)
 }
 
-fn load_p(f: &mut Builder, from: Var<P>, offset: usize) -> Var<P> {
+pub fn load_p(f: &mut Builder, from: Var<P>, offset: usize) -> Var<P> {
     let pointer = f.ldr_p(from, offset);
     f.variable(pointer)
 }
@@ -257,7 +261,7 @@ fn find_groups(words: usize, levels: &[KeyEnd], texts: &[usize]) -> Function {
 }
 
 /// What was added up so far for one or more fields.
-enum Sum {
+pub enum Sum {
     Number(Var<X>),
     Largest(Var<X>),
     Float(Var<D2>),
@@ -267,7 +271,7 @@ enum Sum {
 }
 
 impl Sum {
-    fn load(f: &mut Builder, merge: Merge, from: Var<P>, field: usize) -> Sum {
+    pub fn load(f: &mut Builder, merge: Merge, from: Var<P>, field: usize) -> Sum {
         let mut number = |field: usize| load_x(f, from, field * 8);
         match merge {
             Merge::Add => Sum::Number(number(field)),
@@ -279,7 +283,59 @@ impl Sum {
         }
     }
 
-    fn store(&self, f: &mut Builder, to: Var<P>, field: usize) {
+    /// Without any rows, all fields are 0.
+    pub fn empty(f: &mut Builder, merge: Merge) -> Sum {
+        let sum = match merge {
+            Merge::Add => Sum::Number(f.uninitialized()),
+            Merge::Max => Sum::Largest(f.uninitialized()),
+            Merge::Text { largest } => Sum::Text { numbers: [(); 3].map(|()| f.uninitialized()), largest },
+            Merge::AddFloats => Sum::Float(f.uninitialized()),
+            Merge::Spread => Sum::Spread(f.uninitialized(), [(); 3].map(|()| f.uninitialized())),
+            Merge::Same | Merge::Rest | Merge::OfSpread => unreachable!("keys aren't kept, and the others belong to the first one"),
+        };
+        sum.clear(f);
+        sum
+    }
+
+    pub fn clear(&self, f: &mut Builder) {
+        let (numbers, floats) = self.variables();
+        let zero = f.constant::<X>(0);
+        numbers.into_iter().for_each(|number| f.set(number, zero));
+        if !floats.is_empty() {
+            let zero = f.fmov_d_x(zero).cast::<D2>();
+            floats.into_iter().for_each(|number| f.set(number, zero));
+        }
+    }
+
+    /// Another one that starts like this.
+    pub fn copy(&self, f: &mut Builder) -> Sum {
+        let number = |f: &mut Builder, number: &Var<X>| {
+            let number = f.get(*number);
+            f.variable(number)
+        };
+        let float = |f: &mut Builder, number: &Var<D2>| {
+            let number = f.get(*number);
+            f.variable(number)
+        };
+        match self {
+            Sum::Number(sum) => Sum::Number(number(f, sum)),
+            Sum::Largest(sum) => Sum::Largest(number(f, sum)),
+            Sum::Float(sum) => Sum::Float(float(f, sum)),
+            Sum::Text { numbers, largest } => Sum::Text { numbers: numbers.each_ref().map(|sum| number(f, sum)), largest: *largest },
+            Sum::Spread(count, floats) => Sum::Spread(number(f, count), floats.each_ref().map(|sum| float(f, sum))),
+        }
+    }
+
+    fn variables(&self) -> (Vec<Var<X>>, Vec<Var<D2>>) {
+        match self {
+            Sum::Number(number) | Sum::Largest(number) => (vec![*number], vec![]),
+            Sum::Float(number) => (vec![], vec![*number]),
+            Sum::Text { numbers, .. } => (numbers.to_vec(), vec![]),
+            Sum::Spread(count, floats) => (vec![*count], floats.to_vec()),
+        }
+    }
+
+    pub fn store(&self, f: &mut Builder, to: Var<P>, field: usize) {
         match self {
             Sum::Number(number) | Sum::Largest(number) => f.str_x(number.fixed(), to, field * 8),
             Sum::Float(number) => f.str_d(number.fixed().cast::<D>(), to, field * 8),
@@ -322,7 +378,7 @@ impl Sum {
     }
 
     /// See [`add_records`]. This can start new blocks.
-    fn add(&self, f: &mut Builder, record: Var<P>, field: usize) {
+    pub fn add(&self, f: &mut Builder, record: Var<P>, field: usize) {
         let load = |f: &mut Builder, i: usize| f.ldr_d(record, (field + i) * 8).cast::<D2>();
         match self {
             Sum::Number(number) => {

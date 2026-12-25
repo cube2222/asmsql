@@ -260,7 +260,7 @@ impl State {
             return State::Rows;
         }
         if !expr.is_strict() {
-            return State::Values(vec![expr.clone()]);
+            return State::Values(vec![without_constants(expr).clone()]);
         }
         // Several expressions over the same columns can share it, and it can't fail.
         let mut nullable: Vec<Expr> = expr.columns().into_iter().filter(|column| facts.bounds(column).nullable).cloned().collect();
@@ -319,6 +319,19 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             None => vec![State::Spread(as_float(of))],
         },
         Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
+    }
+}
+
+/// Something that's null for the same rows, so that `x` and `x - 5` share a count.
+fn without_constants(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Cast(value) => without_constants(value),
+        ExprKind::Arithmetic { op: Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply, left, right } => match (&left.kind, &right.kind) {
+            (_, ExprKind::Constant(_)) => without_constants(left),
+            (ExprKind::Constant(_), _) => without_constants(right),
+            _ => expr,
+        },
+        _ => expr,
     }
 }
 

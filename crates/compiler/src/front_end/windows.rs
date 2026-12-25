@@ -15,18 +15,19 @@
 
 use super::{
     Clauses,
-    expression::{Scope, aggregate_value, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
+    expression::{self, Scope, aggregate_value, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
     level::Level,
     sort_key,
     subqueries::Context,
     types, unsupported,
     walk::{walk, walk_mut},
 };
-use crate::{Aggregate, Error, Expr, Frame, FrameEnd, FrameUnits, Result, SortKey, Type, WindowFunction, WindowPlace, WindowValue};
+use crate::{Aggregate, Arithmetic, Error, Excluded, Expr, Frame, FrameEnd, FrameLimit, FrameUnits, Result, SortKey, Type, WindowFunction, WindowPlace, WindowValue};
 use sqlparser::ast::{
     self, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, NamedWindowExpr, NullTreatment, SetExpr, Visit, Visitor, VisitorMut, WindowFrameBound, WindowFrameUnits,
     WindowSpec, WindowType,
 };
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 use std::ops::ControlFlow;
 
 // ---- Names from `WINDOW` ----
@@ -125,6 +126,86 @@ impl VisitorMut for Names {
     }
 }
 
+// ---- `EXCLUDE` ----
+
+/// What the end of a frame is within, if something is excluded.
+const MARKS: [(&str, Excluded); 3] = [("exclude current row", Excluded::CurrentRow), ("exclude group", Excluded::Group), ("exclude ties", Excluded::Ties)];
+
+/// The parser doesn't know `EXCLUDE` in frames, so it becomes a part of the end:
+///
+/// ```text
+/// ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING EXCLUDE TIES     ROWS BETWEEN 2 PRECEDING AND "exclude ties"(3) FOLLOWING
+/// ROWS 2 PRECEDING EXCLUDE TIES                             ROWS BETWEEN 2 PRECEDING AND "exclude ties"('CURRENT ROW') FOLLOWING
+/// ```
+pub fn with_marked_exclusions(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &TokenWithSpan, name: &str| matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name));
+    let is_space = |token: &TokenWithSpan| matches!(token.token, Token::Whitespace(_));
+    let mut result: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    while at < tokens.len() {
+        let next: Vec<usize> = (at..tokens.len()).filter(|other| !is_space(&tokens[*other])).take(4).collect();
+        let words = |names: &[&str]| {
+            let are_same = next.iter().zip(names).all(|(token, name)| is(&tokens[*token], name));
+            (are_same && next.get(names.len()).is_some_and(|end| tokens[*end].token == Token::RParen)).then(|| next[names.len()])
+        };
+        let found = [("CURRENT ROW", &["EXCLUDE", "CURRENT", "ROW"][..]), ("GROUP", &["EXCLUDE", "GROUP"]), ("TIES", &["EXCLUDE", "TIES"]), ("", &["EXCLUDE", "NO", "OTHERS"])];
+        let found = found.into_iter().find_map(|(what, names)| Some((what, words(names)?)));
+        // It could also be about columns, as in `* EXCLUDE a`.
+        let start = result.iter().rposition(|token| ["ROWS", "RANGE", "GROUPS"].iter().any(|units| is(token, units)));
+        let (Some((what, end)), Some(start)) = (found, start) else {
+            result.push(tokens[at].clone());
+            at += 1;
+            continue;
+        };
+        at = end;
+        if what.is_empty() {
+            continue;
+        }
+        let new = |token: Token| TokenWithSpan::new(token, tokens[at].span);
+        let mark = [Token::make_word(&format!("exclude {}", what.to_lowercase()), Some('"')), Token::LParen].map(new);
+        let is_between = result[start + 1..].iter().find(|token| !is_space(token)).is_some_and(|token| is(token, "BETWEEN"));
+        if !is_between {
+            result.insert(start + 1, new(Token::make_keyword("BETWEEN")));
+            result.push(new(Token::make_keyword("AND")));
+            result.extend(["CURRENT", "ROW"].map(|word| new(Token::make_keyword(word))));
+        }
+        let last = result.iter().rposition(|token| is(token, "AND")).expect("it's before the end of the frame");
+        let bound: Vec<TokenWithSpan> = result.split_off(last + 1).into_iter().filter(|token| !is_space(token)).collect();
+        result.extend(mark);
+        let mut direction = Token::make_keyword("FOLLOWING");
+        match &bound[..] {
+            [first, second] if is(first, "CURRENT") || is(first, "UNBOUNDED") => result.push(new(Token::SingleQuotedString(format!("{first} {second}").to_uppercase()))),
+            [offset @ .., last] => {
+                result.extend_from_slice(offset);
+                direction = last.token.clone();
+            }
+            [] => {}
+        }
+        result.extend([Token::RParen, direction].map(new));
+    }
+    result
+}
+
+/// The end of a frame, and what's excluded from it.
+fn without_mark(bound: &WindowFrameBound) -> (WindowFrameBound, Excluded) {
+    let (WindowFrameBound::Preceding(Some(offset)) | WindowFrameBound::Following(Some(offset))) = bound else { return (bound.clone(), Excluded::Nothing) };
+    let ast::Expr::Function(function) = &**offset else { return (bound.clone(), Excluded::Nothing) };
+    let name = function.name.to_string();
+    let Some((_, excluded)) = MARKS.into_iter().find(|(mark, _)| name == format!("\"{mark}\"")) else { return (bound.clone(), Excluded::Nothing) };
+    let Ok(arguments) = unnamed_arguments(offset, function) else { unreachable!("it was put there") };
+    let end = match arguments[..] {
+        [ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. })] => match &text[..] {
+            "CURRENT ROW" => WindowFrameBound::CurrentRow,
+            "UNBOUNDED PRECEDING" => WindowFrameBound::Preceding(None),
+            _ => WindowFrameBound::Following(None),
+        },
+        [offset] if let WindowFrameBound::Preceding(_) = bound => WindowFrameBound::Preceding(Some(Box::new(offset.clone()))),
+        [offset] => WindowFrameBound::Following(Some(Box::new(offset.clone()))),
+        _ => unreachable!("it has a single one"),
+    };
+    (end, excluded)
+}
+
 // ---- Finding them ----
 
 /// The value of a window function, which is a column of the rows by now.
@@ -190,6 +271,8 @@ struct Call {
     partition: Vec<Expr>,
     /// Without keys that are the same for all rows of a partition.
     order: Vec<SortKey>,
+    /// Whether its frame has any, see [`FrameLimit`].
+    has_limits: bool,
     of: Of,
 }
 
@@ -218,7 +301,8 @@ impl Clauses<'_> {
         }
         let calls = windows.into_iter().map(|expr| Call::new(expr, scope, own)).collect::<Result<Vec<Call>>>()?;
         let context = scope.around().context;
-        let (whole, others): (Vec<Call>, Vec<Call>) = calls.into_iter().partition(Call::is_whole);
+        let (whole, mut others): (Vec<Call>, Vec<Call>) = calls.into_iter().partition(Call::is_whole);
+        share_order(&mut others);
         let mut sorts = Sort::for_all(others);
         // If the rows are sorted by the same partition anyway, that's faster than grouping them.
         let mut groups: Vec<Call> = vec![];
@@ -248,6 +332,18 @@ impl Clauses<'_> {
     /// Whether some of what it returns depends on other rows, although it has no groups.
     pub(super) fn has_windows(&self) -> bool {
         self.select.qualify.is_some() || !self.windows().is_empty()
+    }
+}
+
+/// Some functions are sorted by whether the key is null before anything else, see [`frame`]. That makes no difference for others with the same key, so
+/// they can have the same order.
+fn share_order(calls: &mut [Call]) {
+    let with_nulls: Vec<(Vec<Expr>, Vec<SortKey>)> = calls.iter().filter(|call| call.has_limits).map(|call| (call.partition.clone(), call.order.clone())).collect();
+    for call in calls.iter_mut().filter(|call| !call.has_limits) {
+        let same = with_nulls.iter().find(|(partition, order)| are_same(partition, &call.partition) && call.order.first() == Some(&order[1]));
+        if let Some((_, order)) = same {
+            call.order.insert(0, order[0].clone());
+        }
     }
 }
 
@@ -299,7 +395,7 @@ impl Sort {
         let mut functions: Vec<WindowFunction> = vec![];
         let of_calls: Vec<usize> = calls.iter().map(|call| {
             let value = match &call.of {
-                Of::Aggregates(aggregates, frame) => WindowValue::Aggregate(aggregates[0].clone(), *frame),
+                Of::Aggregates(aggregates, frame) => WindowValue::Aggregate(aggregates[0].clone(), frame.clone()),
                 Of::Function(value) => value.clone(),
             };
             let function = WindowFunction { partition: partition.len(), order: partition.len() + call.order.len(), value };
@@ -327,6 +423,17 @@ impl Call {
             }
         }
         let mut order: Vec<SortKey> = vec![];
+        let frame = if has_limits(window) {
+            // Also if the key is the same in all rows of a partition, because they can still be outside of the frame.
+            let [key] = &window.order_by[..] else { return unsupported(format!("`({window})`, because offsets of `RANGE` need a single key to add them to")) };
+            let key = sort_key(expression(&key.expr, scope)?, &key.options)?;
+            // Nulls are only in the frame of each other.
+            order.push(SortKey { expr: key.expr.clone().is_null(), descending: key.nulls_first, nulls_first: false });
+            order.push(key.clone());
+            frame(window, scope, Some((&key, partition.len() + 1)))?
+        } else {
+            frame(window, scope, None)?
+        };
         for ast::OrderByExpr { expr, options, .. } in &window.order_by {
             let key = sort_key(expression(expr, scope)?, options)?;
             let is_new = !partition.contains(&key.expr) && order.iter().all(|other| other.expr != key.expr);
@@ -334,7 +441,6 @@ impl Call {
                 order.push(key);
             }
         }
-        let frame = frame(window, scope)?;
         // The same without a window, and without what says whether nulls count.
         let mut plain = ast::Function { over: None, ..function.clone() };
         let nulls = take_null_treatment(&mut plain);
@@ -343,12 +449,14 @@ impl Call {
                 return unsupported(&expr);
             }
             let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
-            check_frame(&expr, &aggregates[0], frame)?;
+            if frame != Frame::WHOLE && needs_groups(&aggregates[0]) {
+                return unsupported(format!("`{expr}`, because medians and different values are only possible for whole partitions"));
+            }
             Of::Aggregates(aggregates, frame)
         } else {
             Of::Function(value_of(&expr, plain, nulls, frame, scope)?)
         };
-        Ok(Call { partition, order, of, expr })
+        Ok(Call { partition, order, has_limits: has_limits(window), of, expr })
     }
 
     /// Whether it's the same for all rows of a partition, in any order.
@@ -368,7 +476,7 @@ impl Call {
     /// Whether it makes a difference in which order rows are that have the same place.
     fn depends_on_ties(&self) -> bool {
         match &self.of {
-            Of::Aggregates(_, frame) => frame.units == FrameUnits::Rows,
+            Of::Aggregates(_, frame) => frame.units == FrameUnits::Rows || frame.excluded == Excluded::CurrentRow,
             Of::Function(value) => !matches!(value, WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist),
         }
     }
@@ -376,22 +484,6 @@ impl Call {
 
 fn needs_groups(aggregate: &Aggregate) -> bool {
     aggregate.distinct_value().is_some() || aggregate.middle_value().is_some()
-}
-
-/// Some aggregates only work for some frames.
-fn check_frame(expr: &ast::Expr, aggregate: &Aggregate, frame: Frame) -> Result<()> {
-    if frame != Frame::WHOLE && needs_groups(aggregate) {
-        return unsupported(format!("`{expr}`, because medians and different values are only possible for whole partitions"));
-    }
-    let is_exact = match aggregate {
-        Aggregate::CountRows | Aggregate::Count(_) => true,
-        Aggregate::Sum(value) | Aggregate::Average(value) => !value.ty.is_float(),
-        _ => false,
-    };
-    if frame.start != FrameEnd::Unbounded && !is_exact {
-        return unsupported(expr);
-    }
-    Ok(())
 }
 
 /// `IGNORE NULLS` or `RESPECT NULLS`, which can be after the arguments, or after the brackets.
@@ -411,7 +503,7 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
     let name = plain.name.to_string().to_lowercase();
     let plain = ast::Expr::Function(plain);
     let ast::Expr::Function(function) = &plain else { unreachable!("it was just made") };
-    let arguments = unnamed_arguments(&plain, function)?;
+    let Ok(arguments) = unnamed_arguments(&plain, function) else { return unsupported(expr) };
     let ignores_nulls = nulls == Some(NullTreatment::IgnoreNulls);
     let simple = match (&name[..], &arguments[..]) {
         ("row_number", []) => Some(WindowValue::RowNumber),
@@ -463,11 +555,19 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
 
 // ---- Frames ----
 
-/// The frame of a window. All functions check it, also those that don't have one.
-fn frame(window: &WindowSpec, scope: &mut dyn Scope) -> Result<Frame> {
+/// Whether an end of the frame depends on the values of the key.
+fn has_limits(window: &WindowSpec) -> bool {
+    let is_limit = |bound: &WindowFrameBound| matches!(bound, WindowFrameBound::Preceding(Some(_)) | WindowFrameBound::Following(Some(_)));
+    let is_end_limit = |frame: &ast::WindowFrame| frame.end_bound.as_ref().is_some_and(|end| is_limit(&without_mark(end).0));
+    window.window_frame.as_ref().is_some_and(|frame| frame.units == WindowFrameUnits::Range && (is_limit(&frame.start_bound) || is_end_limit(frame)))
+}
+
+/// The frame of a window. All functions check it, also those that don't have one. `key` is what limits are about, with how many of the first keys
+/// the rows have in common that it grows in.
+fn frame(window: &WindowSpec, scope: &mut dyn Scope, key: Option<(&SortKey, usize)>) -> Result<Frame> {
     let has_order = !window.order_by.is_empty();
     let Some(frame) = &window.window_frame else {
-        return Ok(if has_order { Frame { units: FrameUnits::Range, start: FrameEnd::Unbounded, end: FrameEnd::Offset(0) } } else { Frame::WHOLE });
+        return Ok(if has_order { Frame { end: FrameEnd::Offset(0), ..Frame::WHOLE } } else { Frame::WHOLE });
     };
     let units = match frame.units {
         WindowFrameUnits::Rows => FrameUnits::Rows,
@@ -477,7 +577,7 @@ fn frame(window: &WindowSpec, scope: &mut dyn Scope) -> Result<Frame> {
     if units == FrameUnits::Groups && !has_order {
         return unsupported(format!("`({window})`, because groups need an order"));
     }
-    let last = frame.end_bound.as_ref().unwrap_or(&WindowFrameBound::CurrentRow);
+    let (last, excluded) = without_mark(frame.end_bound.as_ref().unwrap_or(&WindowFrameBound::CurrentRow));
     // As in standard SQL, this doesn't depend on the numbers.
     let place = |bound: &WindowFrameBound| match bound {
         WindowFrameBound::Preceding(None) => 0,
@@ -486,26 +586,72 @@ fn frame(window: &WindowSpec, scope: &mut dyn Scope) -> Result<Frame> {
         WindowFrameBound::Following(Some(_)) => 3,
         WindowFrameBound::Following(None) => 4,
     };
-    if place(&frame.start_bound) > place(last) || place(&frame.start_bound) == 4 || place(last) == 0 {
+    if place(&frame.start_bound) > place(&last) || place(&frame.start_bound) == 4 || place(&last) == 0 {
         return unsupported(format!("`({window})`, because the frame ends before it starts"));
     }
-    let mut end = |bound: &WindowFrameBound| {
-        let (offset, sign) = match bound {
+    let mut end = |bound: &WindowFrameBound, is_start: bool| {
+        let (offset, is_before) = match bound {
             WindowFrameBound::Preceding(None) | WindowFrameBound::Following(None) => return Ok(FrameEnd::Unbounded),
             WindowFrameBound::CurrentRow => return Ok(FrameEnd::Offset(0)),
-            WindowFrameBound::Preceding(Some(offset)) => (offset, -1),
-            WindowFrameBound::Following(Some(offset)) => (offset, 1),
+            WindowFrameBound::Preceding(Some(offset)) => (offset, true),
+            WindowFrameBound::Following(Some(offset)) => (offset, false),
         };
-        if units == FrameUnits::Range {
-            return unsupported(format!("`({window})`"));
+        if let Some((key, among)) = key {
+            let Some((key, limit)) = limit(key, offset, is_before, scope)? else {
+                return unsupported(format!("`({window})`, because offsets of `RANGE` have to be constants that aren't negative, and that can be added to the key"));
+            };
+            return Ok(FrameEnd::Limit(Box::new(FrameLimit { key, among, limit, has_current_row: is_before == is_start })));
         }
         let value = expression(offset, scope)?;
         match types::constant(&value).filter(|_| matches!(value.ty, Type::Int32 | Type::Int64)) {
-            Some(offset @ 0..) => Ok(FrameEnd::Offset(sign * offset)),
+            Some(offset @ 0..) => Ok(FrameEnd::Offset(if is_before { -offset } else { offset })),
             _ => unsupported(format!("`({window})`, because the number of rows has to be a constant that isn't negative")),
         }
     };
-    let (start, end) = (end(&frame.start_bound)?, end(last)?);
-    let is_whole = |end: FrameEnd| end == FrameEnd::Unbounded || units == FrameUnits::Range && !has_order;
-    Ok(if is_whole(start) && is_whole(end) { Frame::WHOLE } else { Frame { units, start, end } })
+    let (start, end) = (end(&frame.start_bound, true)?, end(&last, false)?);
+    let is_whole = |end: &FrameEnd| *end == FrameEnd::Unbounded || units == FrameUnits::Range && !has_order;
+    Ok(if is_whole(&start) && is_whole(&end) { Frame { excluded, ..Frame::WHOLE } } else { Frame { units, start, end, excluded } })
+}
+
+/// The number for a key that grows with the order, and the same for the value that's this far before the current one, or after it. As in PostgreSQL,
+/// nulls are next to each other, and nothing else is next to them. `None` if there's no such value.
+fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, scope: &mut dyn Scope) -> Result<Option<(Expr, Expr)>> {
+    let value = key.expr.clone();
+    // In a descending order, values are larger before the current one.
+    let op = if is_before != key.descending { Arithmetic::Subtract } else { Arithmetic::Add };
+    let number = |value: Expr| if value.ty == Type::Int64 { value } else { value.cast(Type::Int64) };
+    let (value, limit) = if let ast::Expr::Interval(interval) = offset {
+        let interval = expression::interval(interval)?;
+        if interval.months < 0 || interval.days < 0 || interval.micros < 0 || !types::is_day(value.ty) {
+            return Ok(None);
+        }
+        let Some(limit) = types::moved(value.clone(), if op == Arithmetic::Subtract { interval.negated() } else { interval }) else { return Ok(None) };
+        // A date becomes a timestamp if the interval has a time.
+        (number(types::cast(value, limit.ty)?), number(limit))
+    } else {
+        let offset = expression(offset, scope)?;
+        // Dates are numbers of days.
+        let value = if value.ty == Type::Date { number(value) } else { value };
+        if [value.ty, offset.ty].into_iter().any(|ty| !types::is_number(ty) && !ty.is_float()) {
+            return Ok(None);
+        }
+        let mut both = types::alternatives(vec![Some(value), Some(offset)])?.into_iter();
+        let (value, offset) = (both.next().expect("there are two"), both.next().expect("there are two"));
+        if value.ty.is_float() {
+            let (value, offset) = (types::cast(value, Type::Float64)?, types::cast(offset, Type::Float64)?);
+            if !types::constant(&offset).is_some_and(|bits| (0.0..f64::INFINITY).contains(&f64::from_bits(bits as u64))) {
+                return Ok(None);
+            }
+            (value.clone().ordered(), types::arithmetic(op, value, offset)?.ordered())
+        } else {
+            let Some(offset @ 0..) = types::constant(&offset) else { return Ok(None) };
+            (number(value.clone()), types::limited_sum(op, number(value), offset))
+        }
+    };
+    let constant = |number: i64| Expr::constant(number, Type::Int64);
+    let growing = |number: Expr| {
+        let number = if key.descending { Expr::arithmetic(Arithmetic::Subtract, constant(-1), number, Type::Int64) } else { number };
+        types::first_present(vec![number, constant(0)])
+    };
+    Ok(Some((growing(value), growing(limit))))
 }

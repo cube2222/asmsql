@@ -53,6 +53,15 @@ fn with_same_type([left, right]: [Expr; 2]) -> [Expr; 2] {
     [if is_null(&left) { Expr::null(right_ty) } else { left }, if is_null(&right) { Expr::null(left_ty) } else { right }]
 }
 
+/// The number that's stored for a value with 64 bits plus or minus an offset that isn't negative. If the result doesn't fit, it's the last number in
+/// that direction.
+pub fn limited_sum(op: Arithmetic, value: Expr, offset: i64) -> Expr {
+    let (is_beyond, last, most) = if op == Arithmetic::Add { (Comparison::Gt, i64::MAX, i64::MAX - offset) } else { (Comparison::Lt, i64::MIN, i64::MIN + offset) };
+    let number = |number: i64| Expr::constant(number, Type::Int64);
+    let is_too_far = Expr::compare(is_beyond, value.clone(), number(most));
+    case(is_too_far, number(last), calculation(op, value, number(offset), Type::Int64))
+}
+
 /// Calculates it right away if both sides are constants, unless that fails.
 fn calculation(op: Arithmetic, left: Expr, right: Expr, ty: Type) -> Expr {
     if is_null(&left) || is_null(&right) {

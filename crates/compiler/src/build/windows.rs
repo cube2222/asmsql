@@ -24,7 +24,7 @@ use super::{
     steps::Steps,
 };
 use crate::{
-    AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Expr, ExprKind, Frame, FrameEnd, FrameUnits, Input, KeyEnd, Merge, Pipeline, Step, Ties, Type, Value, WindowFunction,
+    AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Excluded, Expr, ExprKind, Frame, FrameEnd, FrameLimit, FrameUnits, Input, KeyEnd, Merge, Pipeline, Searched, Slid, Step, Ties, Type, Value, WindowFunction,
     WindowPlace, WindowValue, Windows, plan::either_bounds, windows::group_size,
 };
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ impl WindowPlan<'_> {
     pub fn needed(&self, facts: &Facts) -> Vec<Expr> {
         let of_function = |function: &WindowFunction| -> Vec<Expr> {
             match &function.value {
-                WindowValue::Aggregate(aggregate, frame) => states(&query_of(aggregate, frame), facts).iter().flat_map(State::exprs).cloned().collect(),
+                WindowValue::Aggregate(aggregate, frame) => states(&query_of(aggregate, frame), facts).iter().flat_map(State::exprs).chain(frame.exprs()).cloned().collect(),
                 _ => function.exprs().into_iter().cloned().collect(),
             }
         };
@@ -109,10 +109,29 @@ pub struct NumberedRows<'a> {
     starts_again: Vec<Option<usize>>,
     /// The values of which only those count that aren't null.
     lists: Vec<Expr>,
+    searches: Vec<Search<'a>>,
+    slides: Vec<Slide<'a>>,
     /// The words that were loaded, by the row that they are from.
     words: HashMap<(Option<Value>, usize), Value>,
     places: HashMap<Place, Value>,
     functions: Vec<Option<[Value; 2]>>,
+}
+
+/// Limits for the same key.
+struct Search<'a> {
+    key: &'a Expr,
+    /// The level of the groups that the key grows in.
+    level: usize,
+    /// Each one with whether rows with the limit itself are before it.
+    limits: Vec<(&'a Expr, bool)>,
+}
+
+/// States that have to be merged for each frame, because nothing can be taken away from them again.
+struct Slide<'a> {
+    /// A function with this frame.
+    function: &'a WindowFunction,
+    frame: &'a Frame,
+    stored: Stored,
 }
 
 /// The state that counts the values that aren't null.
@@ -128,21 +147,36 @@ fn query_of(aggregate: &Aggregate, frame: &Frame) -> Query {
 
 impl<'a> NumberedRows<'a> {
     pub fn new(plan: &'a WindowPlan<'a>, packing: &'a Packing, facts: &'a Facts) -> Self {
-        let end = |keys: usize| {
+        let end_of = |keys: usize| {
             let (bits, texts) = packing.end(keys);
             KeyEnd { bits, texts }
         };
         let mut levels: Vec<KeyEnd> = vec![];
         for function in plan.functions {
-            levels.push(end(function.partition));
-            levels.extend(function.needs_order().then(|| end(function.order)));
+            levels.push(end_of(function.partition));
+            levels.extend(function.needs_order().then(|| end_of(function.order)));
+            levels.extend(function.limits().map(|limit| end_of(limit.among)));
         }
         levels.sort_by_key(|end| (end.bits, end.texts));
         levels.dedup();
         let mut lists: Vec<Expr> = vec![];
         let mut kept: Vec<(State, Option<usize>)> = vec![];
+        let mut searches: Vec<Search> = vec![];
+        let mut merged: Vec<(&WindowFunction, &Frame, Vec<State>)> = vec![];
         for function in plan.functions {
-            let level = levels.iter().position(|level| *level == end(function.partition)).expect("it was added");
+            for (is_after, end) in function.frame().into_iter().flat_map(|frame| [(false, &frame.start), (true, &frame.end)]) {
+                let FrameEnd::Limit(limit) = end else { continue };
+                let level = levels.iter().position(|level| *level == end_of(limit.among)).expect("it was added");
+                let search = searches.iter().position(|search| *search.key == limit.key && search.level == level).unwrap_or_else(|| {
+                    searches.push(Search { key: &limit.key, level, limits: vec![] });
+                    searches.len() - 1
+                });
+                let (limits, limit) = (&mut searches[search].limits, (&limit.limit, is_after));
+                if !limits.contains(&limit) {
+                    limits.push(limit);
+                }
+            }
+            let level = levels.iter().position(|level| *level == end_of(function.partition)).expect("it was added");
             let of_function = match &function.value {
                 WindowValue::Aggregate(aggregate, frame) => states(&query_of(aggregate, frame), facts),
                 _ => match function.value_without_nulls().filter(|value| facts.bounds(value).nullable) {
@@ -156,6 +190,17 @@ impl<'a> NumberedRows<'a> {
             // How many rows a frame has is known without counting.
             for state in of_function.into_iter().filter(|state| *state != State::Rows) {
                 let is_exact = Stored::recorded(vec![state.clone()], facts).layout.fields.iter().all(|field| field.merge == Merge::Add);
+                if let WindowValue::Aggregate(_, frame) = &function.value
+                    && !is_exact
+                    && (frame.start != FrameEnd::Unbounded || frame.excluded != Excluded::Nothing)
+                {
+                    let same = |(other, of, _): &&mut (&WindowFunction, &Frame, Vec<State>)| (other.partition, other.order, *of) == (function.partition, function.order, frame);
+                    match merged.iter_mut().find(same) {
+                        Some((_, _, states)) => states.extend((!states.contains(&state)).then_some(state)),
+                        None => merged.push((function, frame, vec![state])),
+                    }
+                    continue;
+                }
                 let state = (state, (!is_exact).then_some(level));
                 if !kept.contains(&state) {
                     kept.push(state);
@@ -163,34 +208,59 @@ impl<'a> NumberedRows<'a> {
             }
         }
         let (states, starts_again) = kept.into_iter().unzip();
+        let slides = merged.into_iter().map(|(function, frame, states)| Slide { function, frame, stored: Stored::recorded(states, facts) }).collect();
         let functions = vec![None; plan.functions.len()];
-        NumberedRows { plan, packing, facts, levels, stored: Stored::recorded(states, facts), starts_again, lists, words: HashMap::new(), places: HashMap::new(), functions }
+        let (words, places) = (HashMap::new(), HashMap::new());
+        NumberedRows { plan, packing, facts, levels, stored: Stored::recorded(states, facts), starts_again, lists, searches, slides, words, places, functions }
+    }
+
+    /// A pipeline that makes something else for each row, where nothing is loaded yet.
+    fn pipeline<const N: usize>(&self, cells: impl FnOnce(&mut Self, &mut Steps) -> [Vec<Value>; N]) -> Pipeline {
+        let mut rows = NumberedRows::new(self.plan, self.packing, self.facts);
+        let mut steps = Steps::default();
+        let cells = cells(&mut rows, &mut steps).concat();
+        steps.push(Step::Output { cells });
+        Pipeline { layout: self.packing.layout(), loops: vec![steps.build(Input::Numbered)], ..Pipeline::default() }
     }
 
     /// Everything that has to happen before the rows of the result can be made.
     pub fn windows(&self) -> Windows {
-        let pipeline = |steps: Steps| Pipeline { layout: self.packing.layout(), loops: vec![steps.build(Input::Numbered)], ..Pipeline::default() };
-        let records = (!self.stored.states.is_empty()).then(|| {
-            let mut steps = Steps::default();
-            let cells = states_of_row(&mut steps, &mut SortedRows { packing: self.packing, facts: self.facts, words: HashMap::new() }, self.facts, &self.stored);
-            steps.push(Step::Output { cells });
-            pipeline(steps)
-        });
+        let records = |stored: &Stored| {
+            self.pipeline(|_, steps| [states_of_row(steps, &mut SortedRows { packing: self.packing, facts: self.facts, words: HashMap::new() }, self.facts, stored)])
+        };
         let mut fields = vec![];
         for (kept, level) in self.stored.states.iter().zip(&self.starts_again) {
             fields.extend(self.stored.layout.fields[kept.fields.clone()].iter().map(|field| AddedUp { merge: field.merge, level: *level }));
         }
         let list = |value: &Expr| {
-            let mut steps = Steps::default();
-            let mut words = HashMap::new();
-            let value = of_row(&mut steps, self.packing, self.facts, &mut words, None, value);
-            let present = steps.boolean(&[], |out| Step::Present { out, value });
-            steps.push(Step::Keep(present));
-            let row = steps.add_bounded(Bounds::new(0, FAR), Step::RowNumber);
-            steps.push(Step::Output { cells: vec![row] });
-            pipeline(steps)
+            self.pipeline(|rows, steps| {
+                let value = rows.of_row(steps, None, value);
+                let present = steps.boolean(&[], |out| Step::Present { out, value });
+                steps.push(Step::Keep(present));
+                [vec![rows.place(steps, Place::Row)]]
+            })
         };
-        Windows { levels: self.levels.clone(), records, fields, lists: self.lists.iter().map(list).collect() }
+        let search = |Search { key, level, limits }: &Search| {
+            let rows = self.pipeline(|rows, steps| {
+                let key = rows.of_row(steps, None, key);
+                let among = [rows.start(steps, *level), rows.end(steps, *level)];
+                [vec![key], among.to_vec(), limits.iter().map(|(limit, _)| rows.of_row(steps, None, limit)).collect()]
+            });
+            Searched { rows, is_after: limits.iter().map(|(_, is_after)| *is_after).collect() }
+        };
+        let slide = |Slide { function, frame, stored }: &Slide| Slid {
+            frames: (0..frame.excluded.parts()).map(|part| self.pipeline(|rows, steps| [rows.parts(steps, function, frame)[part].to_vec()])).collect(),
+            records: records(stored),
+            fields: stored.layout.fields.iter().map(|field| field.merge).collect(),
+        };
+        Windows {
+            levels: self.levels.clone(),
+            records: (!self.stored.states.is_empty()).then(|| records(&self.stored)),
+            fields,
+            lists: self.lists.iter().map(list).collect(),
+            searched: self.searches.iter().map(search).collect(),
+            slid: self.slides.iter().map(slide).collect(),
+        }
     }
 
     /// Only the rows that pass the filter.
@@ -305,14 +375,22 @@ impl<'a> NumberedRows<'a> {
     }
 
     /// The number of the first row of a frame, and the one after its last row.
-    fn frame(&mut self, steps: &mut Steps, function: &WindowFunction, frame: Frame) -> [Value; 2] {
+    fn frame(&mut self, steps: &mut Steps, function: &WindowFunction, frame: &Frame) -> [Value; 2] {
         let partition = self.level(function.partition);
         let ends = [self.start(steps, partition), self.end(steps, partition)];
-        let [start, end] = [(frame.start, 0), (frame.end, 1)].map(|(offset, is_end)| match (frame.units, offset) {
+        let [start, end] = [(&frame.start, 0), (&frame.end, 1)].map(|(offset, is_end)| match (frame.units, offset) {
             (_, FrameEnd::Unbounded) => ends[is_end],
+            (_, FrameEnd::Limit(limit)) => {
+                let wanted = (&limit.limit, is_end == 1);
+                let place = |search: &Search| if *search.key == limit.key { search.limits.iter().position(|limit| *limit == wanted) } else { None };
+                let level = self.level(limit.among);
+                let (search, end) = self.searches.iter().enumerate().filter(|(_, search)| search.level == level).find_map(|(number, search)| Some((number, place(search)?))).expect("it was added");
+                let size = self.searches[search].limits.len();
+                steps.add_bounded(Bounds::new(0, FAR), |out| Step::Found { out, search, size, end })
+            }
             (FrameUnits::Rows, FrameEnd::Offset(offset)) => {
                 let row = self.place(steps, Place::Row);
-                let by = offset.clamp(-FAR / 4, FAR / 4) + is_end as i64;
+                let by = (*offset).clamp(-FAR / 4, FAR / 4) + is_end as i64;
                 let row = moved(steps, row, by);
                 // The current row is always in the partition.
                 if by < is_end as i64 { larger(steps, row, ends[0]) } else if by > is_end as i64 { smaller(steps, row, ends[1]) } else { row }
@@ -324,7 +402,7 @@ impl<'a> NumberedRows<'a> {
             (FrameUnits::Groups, FrameEnd::Offset(offset)) => {
                 let level = self.level(function.order);
                 let group = self.place(steps, Place::Group { level });
-                let by = offset.clamp(-FAR / 4, FAR / 4) + is_end as i64;
+                let by = (*offset).clamp(-FAR / 4, FAR / 4) + is_end as i64;
                 let mut group = moved(steps, group, by);
                 if by != is_end as i64 {
                     let of = if by < is_end as i64 { self.place(steps, Place::Group { level: partition }) } else { self.next_group(steps, partition) };
@@ -335,8 +413,38 @@ impl<'a> NumberedRows<'a> {
             }
         });
         // Such as from 2 to 3 rows before.
-        let is_backwards = matches!((frame.start, frame.end), (FrameEnd::Offset(start), FrameEnd::Offset(end)) if start > end);
+        let is_backwards = match (&frame.start, &frame.end) {
+            (FrameEnd::Offset(start), FrameEnd::Offset(end)) => start > end,
+            (FrameEnd::Unbounded, _) | (_, FrameEnd::Unbounded) => false,
+            _ => !frame.has_current_row(),
+        };
         [start, if is_backwards { larger(steps, start, end) } else { end }]
+    }
+
+    /// The parts of a frame that count, one after the other, each like [`NumberedRows::frame`]. They can be empty. From one row to the next, neither end
+    /// of a part moves backwards.
+    fn parts(&mut self, steps: &mut Steps, function: &WindowFunction, frame: &Frame) -> Vec<[Value; 2]> {
+        let [start, end] = self.frame(steps, function, frame);
+        let row = self.place(steps, Place::Row);
+        let [first, after] = match frame.excluded {
+            Excluded::Nothing => return vec![[start, end]],
+            Excluded::CurrentRow => [row, moved(steps, row, 1)],
+            Excluded::Group | Excluded::Ties => {
+                let level = self.level(function.order);
+                [self.start(steps, level), self.end(steps, level)]
+            }
+        };
+        let mut parts = vec![[start, first], [after, end]];
+        if frame.excluded == Excluded::Ties {
+            parts.insert(1, [row, moved(steps, row, 1)]);
+        }
+        // Only what's in the frame.
+        parts.into_iter().map(|[from, to]| {
+            let from = smaller(steps, from, end);
+            let from = larger(steps, from, start);
+            let to = smaller(steps, to, end);
+            [from, larger(steps, to, from)]
+        }).collect()
     }
 
     // ---- Functions ----
@@ -388,11 +496,12 @@ impl<'a> NumberedRows<'a> {
                 ntile(steps, before, rows, *parts)
             }
             WindowValue::Before { value, rows, otherwise, ignores_nulls } => return self.before(steps, function, value, rows, otherwise, *ignores_nulls),
-            WindowValue::Of { value, place, frame, ignores_nulls } => return self.of_frame(steps, function, place, value, *frame, *ignores_nulls),
+            WindowValue::Of { value, place, frame, ignores_nulls } => return self.of_frame(steps, function, place, value, frame, *ignores_nulls),
             WindowValue::Aggregate(aggregate, frame) => {
-                let [start, end] = self.frame(steps, function, *frame);
-                let (has_rows, from_start) = (frame.has_current_row(), frame.start == FrameEnd::Unbounded);
-                let kept = Within { stored: &self.stored, starts_again: &self.starts_again, partition, start, end, has_rows, from_start };
+                let parts = self.parts(steps, function, frame);
+                let is_same = |slide: &&(usize, &Slide)| (slide.1.function.partition, slide.1.function.order, slide.1.frame) == (function.partition, function.order, frame);
+                let slid = self.slides.iter().enumerate().find(|slide| is_same(&slide)).map(|(number, slide)| (number, &slide.stored));
+                let kept = Within { stored: &self.stored, starts_again: &self.starts_again, slid, partition, parts, has_rows: frame.has_current_row() };
                 return aggregated(steps, &query_of(aggregate, frame), self.facts, &kept, aggregate);
             }
         };
@@ -485,29 +594,51 @@ impl<'a> NumberedRows<'a> {
     }
 
     /// `first_value` and the like.
-    fn of_frame(&mut self, steps: &mut Steps, function: &WindowFunction, place: &WindowPlace, value: &Expr, frame: Frame, ignores_nulls: bool) -> [Value; 2] {
-        let [mut start, mut end] = self.frame(steps, function, frame);
+    fn of_frame(&mut self, steps: &mut Steps, function: &WindowFunction, place: &WindowPlace, value: &Expr, frame: &Frame, ignores_nulls: bool) -> [Value; 2] {
+        let mut parts = self.parts(steps, function, frame);
         let list = if ignores_nulls { self.lists.iter().position(|other| other == value) } else { None };
         if list.is_some() {
             // From here on, these are the places in the list.
-            [start, end] = [start, end].map(|row| self.count_before(steps, value, row));
+            parts.iter_mut().flatten().for_each(|row| *row = self.count_before(steps, value, *row));
         }
-        let mut is_there = (!frame.has_current_row() || list.is_some()).then(|| steps.compare(Comparison::Gt, end, start));
-        let mut number = match place {
-            WindowPlace::First => start,
-            WindowPlace::Last => moved(steps, end, -1),
-            WindowPlace::Nth(expr) => {
-                let nth = self.of_row(steps, None, expr);
-                let nth = steps.add(|out| Step::OrZero { out, value: nth });
-                let nth = limited(steps, nth, 0, FAR / 4);
-                let number = steps.add_bounded(Bounds::new(-1, FAR), |out| Step::Arithmetic { out, op: Arithmetic::Add, left: start, right: nth, check: None });
-                let number = moved(steps, number, -1);
-                // It's 0 if the number is null.
-                let (left, right) = (steps.compare(Comparison::Ge, number, start), steps.compare(Comparison::Lt, number, end));
-                is_there = Some(steps.boolean(&[], |out| Step::And { out, left, right }));
-                number
-            }
+        // If there are several parts, the last one counts that has such a row.
+        if *place == WindowPlace::First {
+            parts.reverse();
+        }
+        let mut nth = if let WindowPlace::Nth(expr) = place {
+            let nth = self.of_row(steps, None, expr);
+            // 0 if the number is null, which isn't in any part.
+            let nth = steps.add(|out| Step::OrZero { out, value: nth });
+            limited(steps, nth, 0, FAR / 4)
+        } else {
+            steps.constant(1, Type::Int64)
         };
+        let mut found: Option<(Value, Value)> = None;
+        for [start, end] in parts {
+            let calculate = |steps: &mut Steps, op, left, right| steps.add_bounded(Bounds::new(-FAR, FAR), |out| Step::Arithmetic { out, op, left, right, check: None });
+            let both = |steps: &mut Steps, left, right| steps.boolean(&[], |out| Step::And { out, left, right });
+            let (number, is_in) = match place {
+                WindowPlace::First => (start, steps.compare(Comparison::Gt, end, start)),
+                WindowPlace::Last => (moved(steps, end, -1), steps.compare(Comparison::Gt, end, start)),
+                WindowPlace::Nth(_) => {
+                    let number = calculate(steps, Arithmetic::Add, start, nth);
+                    let number = moved(steps, number, -1);
+                    let (is_after, is_before) = (steps.compare(Comparison::Ge, number, start), steps.compare(Comparison::Lt, number, end));
+                    let rows = distance(steps, start, end);
+                    nth = calculate(steps, Arithmetic::Subtract, nth, rows);
+                    (number, both(steps, is_after, is_before))
+                }
+            };
+            found = Some(match found {
+                Some((other, is_there)) => {
+                    let number = steps.add_bounded(Bounds::new(-FAR, FAR), |out| Step::Select { out, condition: is_in, then: number, otherwise: other });
+                    (number, steps.boolean(&[], |out| Step::Or { out, left: is_there, right: is_in }))
+                }
+                None => (number, is_in),
+            });
+        }
+        let (mut number, is_there) = found.expect("there's always a part");
+        let is_there = (!frame.has_current_row() || list.is_some() || matches!(place, WindowPlace::Nth(_))).then_some(is_there);
         if let (Some(list), Some(condition)) = (list, is_there) {
             let zero = steps.constant(0, Type::Int64);
             number = steps.add_bounded(Bounds::new(0, FAR), |out| Step::Select { out, condition, then: number, otherwise: zero });
@@ -611,35 +742,49 @@ struct Within<'a> {
     starts_again: &'a [Option<usize>],
     /// The level of its partition.
     partition: usize,
-    start: Value,
-    end: Value,
-    /// Whether it always has some rows, and whether it starts with the partition.
+    /// Several if some rows in the middle don't count.
+    parts: Vec<[Value; 2]>,
+    /// Whether it always has some rows.
     has_rows: bool,
-    from_start: bool,
+    /// What was merged for the frame itself.
+    slid: Option<(usize, &'a Stored)>,
 }
 
 impl Kept for Within<'_> {
     fn read_all(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Vec<Value> {
         if *state == State::Rows {
-            let rows = distance(steps, self.start, self.end);
+            let rows: Vec<Value> = self.parts.iter().map(|[start, end]| distance(steps, *start, *end)).collect();
+            let rows = sum(steps, rows, Bounds::new(0, FAR));
             return vec![steps.add_bounded(bounds, |out| Step::Assume { out, value: rows })];
+        }
+        if let Some((slid, stored)) = self.slid
+            && let Some(kept) = stored.states.iter().find(|kept| kept.state == *state)
+        {
+            let size = stored.layout.fields.len();
+            return kept.fields.clone().map(|field| steps.add(|out| Step::Merged { out, slid, size, field })).collect();
         }
         // It can be there for several partitions.
         let is_own = |level: &Option<usize>| level.is_none_or(|level| level == self.partition);
         let found = self.stored.states.iter().zip(self.starts_again).find(|(kept, level)| kept.state == *state && is_own(level));
         let (fields, is_exact) = found.map(|(kept, level)| (kept.fields.clone(), level.is_none())).unwrap_or_else(|| unreachable!("{state:?} is kept"));
-        let last = moved(steps, self.end, -1);
         let size = self.stored.layout.fields.len();
         let read = |steps: &mut Steps, row: Value, field: usize| steps.add(|out| Step::Recorded { out, row, size, field });
         if is_exact {
-            let before = moved(steps, self.start, -1);
+            let ends: Vec<[Value; 2]> = self.parts.iter().map(|part| part.map(|row| moved(steps, row, -1))).collect();
             return fields.map(|field| {
-                let [left, right] = [last, before].map(|row| read(steps, row, field));
-                steps.add_bounded(bounds, |out| Step::Arithmetic { out, op: Arithmetic::Subtract, left, right, check: None })
+                let of_parts: Vec<Value> = ends.iter().map(|[before, last]| {
+                    let [left, right] = [last, before].map(|row| read(steps, *row, field));
+                    // The sum of all parts is what fits.
+                    let bounds = if ends.len() == 1 { bounds } else { Bounds::ANY };
+                    steps.add_bounded(bounds, |out| Step::Arithmetic { out, op: Arithmetic::Subtract, left, right, check: None })
+                }).collect();
+                sum(steps, of_parts, bounds)
             }).collect();
         }
-        assert!(self.from_start, "the front end only lets these through");
-        let is_there = (!self.has_rows).then(|| steps.compare(Comparison::Gt, self.end, self.start));
+        // These frames start with the partition, and nothing is excluded.
+        let [[start, end]] = self.parts[..] else { unreachable!("they are merged on their own") };
+        let is_there = (!self.has_rows).then(|| steps.compare(Comparison::Gt, end, start));
+        let last = moved(steps, end, -1);
         fields.map(|field| {
             let value = read(steps, last, field);
             let Some(condition) = is_there else { return value };
@@ -649,12 +794,32 @@ impl Kept for Within<'_> {
     }
 }
 
+/// What several numbers add up to. That has these bounds, but it can wrap around on the way.
+fn sum(steps: &mut Steps, numbers: Vec<Value>, bounds: Bounds) -> Value {
+    let (last, others) = numbers.split_last().expect("there's always one");
+    let Some((first, others)) = others.split_first() else { return *last };
+    let add = |steps: &mut Steps, left, right, bounds| steps.add_bounded(bounds, |out| Step::Arithmetic { out, op: Arithmetic::Add, left, right, check: None });
+    let before = others.iter().fold(*first, |sum, number| add(steps, sum, *number, Bounds::ANY));
+    add(steps, before, *last, bounds)
+}
+
 impl WindowFunction {
+    fn frame(&self) -> Option<&Frame> {
+        if let WindowValue::Of { frame, .. } | WindowValue::Aggregate(_, frame) = &self.value { Some(frame) } else { None }
+    }
+
+    fn limits(&self) -> impl Iterator<Item = &FrameLimit> {
+        self.frame().into_iter().flat_map(|frame| [&frame.start, &frame.end]).filter_map(|end| if let FrameEnd::Limit(limit) = end { Some(&**limit) } else { None })
+    }
+
     /// Whether it makes a difference which rows have the same place in the order.
     fn needs_order(&self) -> bool {
         match &self.value {
             WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist => true,
-            WindowValue::Of { frame, .. } | WindowValue::Aggregate(_, frame) => frame.units != FrameUnits::Rows && [frame.start, frame.end].iter().any(|end| *end != FrameEnd::Unbounded),
+            WindowValue::Of { frame, .. } | WindowValue::Aggregate(_, frame) => {
+                let has_offset = [&frame.start, &frame.end].iter().any(|end| matches!(end, FrameEnd::Offset(_)));
+                frame.units != FrameUnits::Rows && has_offset || matches!(frame.excluded, Excluded::Group | Excluded::Ties)
+            }
             WindowValue::RowNumber | WindowValue::Ntile(_) | WindowValue::Before { .. } => false,
         }
     }
@@ -663,9 +828,10 @@ impl WindowFunction {
     fn only_needs(&self, best: &BestRows) -> bool {
         // Then either all rows with the same place are left, or none.
         let has_all_ties = best.ties != Ties::InOrder && self.order >= best.order;
-        let ends_there = |frame: &Frame| match frame.end {
+        let ends_there = |frame: &Frame| frame.excluded == Excluded::Nothing && match frame.end {
             FrameEnd::Unbounded => false,
             FrameEnd::Offset(end) => end <= 0 && (frame.units == FrameUnits::Rows || has_all_ties),
+            FrameEnd::Limit(_) => false,
         };
         let only_looks_back = match &self.value {
             WindowValue::RowNumber | WindowValue::Rank | WindowValue::DenseRank => true,

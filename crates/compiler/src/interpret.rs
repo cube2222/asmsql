@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    error_at, float_order, from_float_order, hash, plan::NO_RESULT, print::printed,
+    error_at, float_order, from_float_order, hash, merged_spread, plan::NO_RESULT, print::printed,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
@@ -177,6 +177,12 @@ impl Row<'_> {
                     let sum = ((number(high) as i128) << 32) + number(low) as u64 as i128;
                     (out, Some(sum.try_into().map_err(|_| Error::SumOverflow)?))
                 }
+                Step::Spread { out, count, sum, squares } => {
+                    let [sum, squares] = [sum, squares].map(|(low, high)| number(low) as i128 + high.as_ref().map_or(0, |high| (number(high) as i128) << 32));
+                    let exact = number(count) as i128 * squares - sum.pow(2);
+                    let float = (exact >> 64) as u64 as f64 * 2f64.powi(64) + exact as u64 as f64;
+                    (out, Some(float.to_bits() as i64))
+                }
                 Step::Average { out, low, high, count, scale } => {
                     // Rounds in the same places as generated code. With halves, both sides are 2^32 times smaller.
                     let part = |number: i64| number as u64 as f64 / (1u64 << 32) as f64;
@@ -215,6 +221,7 @@ impl Row<'_> {
                     results.slots[*slot] = added(results.slots[*slot], get(value).unwrap_or(0));
                     continue;
                 }
+                Step::Slot { out, slot } => (out, Some(results.slots[*slot])),
                 Step::SumLow { value, slot } => {
                     results.slots[*slot] += get(value).unwrap_or(0) as u32 as i64;
                     continue;
@@ -277,6 +284,13 @@ impl Row<'_> {
                 Step::AddFloat { field, value } => {
                     let field = &mut results.table.get_mut(self.group.as_ref().unwrap()).unwrap()[field - self.layout.keys];
                     *field = added(*field, number(value));
+                    continue;
+                }
+                Step::MergeSpread { field, count, start, sums } => {
+                    let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
+                    let fields: &mut [i64; 4] = (&mut group[field - self.layout.keys..][..4]).try_into().unwrap();
+                    let [sum, squares] = sums.as_ref().map_or([0; 2], |sums| sums.each_ref().map(number));
+                    *fields = merged_spread(*fields, [number(count), number(start), sum, squares]);
                     continue;
                 }
                 Step::Raise { field, value } => {

@@ -229,7 +229,7 @@ pub fn decimal(source: &mut impl Source, at: Val<P>, digits: u8, scale: u8) {
     let count_nibbles = f.lsl_x(count, 2);
     let number = combine(f, characters, count_nibbles);
 
-    // Without a point, there are 0 after it. If it comes after 16 digits, it doesn't count, and the number is unusual.
+    // Without a point, there are 0 after it. If it's right after these characters, the value is unusual, but this must not be negative.
     let after_point = f.sub_or_zero_x(count, first);
     let scale = f.constant::<X>(scale as u64);
     let (missing, too_many) = (f.sub_or_zero_x(scale, after_point), f.sub_or_zero_x(after_point, scale));

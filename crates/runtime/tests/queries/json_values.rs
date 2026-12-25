@@ -120,6 +120,22 @@ fn queries(random: &mut Random) -> Vec<String> {
         "SELECT a.id, b.id FROM t a JOIN t b ON a.m = b.m WHERE a.id < 100 AND b.id < 100".into(),
         "SELECT id FROM t WHERE m LIKE '%text%' OR length(m) = 2".into(),
         "SELECT id, n.a, n['b'], n.list[0], n.list[-1], t.n.a.b, n['list'][1]['a'] FROM t".into(),
+        // Stored by joins and as results of subqueries.
+        "SELECT a.id, a.n, b.id, b.n, b.m FROM t a LEFT JOIN t b ON a.id = b.id * 2".into(),
+        "SELECT a.id, a.m, b.id, b.n FROM t a FULL JOIN t b ON a.id = b.id + 7 AND a.m = b.m".into(),
+        "SELECT id, (SELECT max(m) FROM t), (SELECT n FROM t WHERE id = 5) FROM t WHERE id < 20".into(),
+        "SELECT id, (SELECT s.m FROM t s WHERE s.id = t.id + 3) FROM t".into(),
+        "SELECT id, (SELECT max(s.m) FROM t s WHERE s.id < t.id) FROM t WHERE id < 300".into(),
+        "SELECT id FROM t WHERE m IN (SELECT m FROM t WHERE id < 7)".into(),
+        "SELECT id FROM t WHERE m NOT IN (SELECT m FROM t WHERE id < 7 AND m IS NOT NULL)".into(),
+        "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t s WHERE s.m = t.m AND s.id > t.id)".into(),
+        "SELECT t.id, c, k FROM t JOIN (SELECT m AS k, count(*) AS c FROM t GROUP BY m) s ON m = k".into(),
+        "WITH w AS (SELECT id, n, m FROM t WHERE id % 3 = 0) SELECT a.id, a.m, b.n, b.m FROM w a JOIN w b ON a.id = b.id + 3".into(),
+        "WITH w AS (SELECT m, count(*) AS c FROM t GROUP BY m) SELECT m, c FROM w WHERE c = (SELECT max(c) FROM w)".into(),
+        "SELECT id, (SELECT s.m FROM t s WHERE s.id > t.id AND s.m IS NOT NULL ORDER BY s.id LIMIT 1) FROM t WHERE id < 200".into(),
+        "SELECT t.id, s.id, s.n FROM t, LATERAL (SELECT * FROM t s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 2) s WHERE t.id < 200".into(),
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.m < b.m WHERE a.id < 60 AND b.id < 60".into(),
+        "SELECT a.id, b.id, a.m, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 1 AND a.m >= b.m".into(),
     ];
     for _ in 0..8 {
         let json = |random: &mut Random| if random.below(3) == 0 { format!("(n->'{}')", path(random)) } else { access("n", "->", random) };
@@ -148,6 +164,17 @@ fn queries(random: &mut Random) -> Vec<String> {
             format!("SELECT id, (j->'a'), (j->>'b') FROM (SELECT id, {a} AS j FROM t) s"),
             format!("SELECT k, upper(k), length(k) FROM (SELECT {x} AS k FROM t GROUP BY 1) s"),
             format!("SELECT k->'a', k->>'b', c FROM (SELECT {a} AS k, count(*) AS c FROM t GROUP BY 1) s"),
+            format!("SELECT id, (SELECT {a} FROM t WHERE id = 9), ((SELECT {b} FROM t WHERE id = 8)->>'a') FROM t WHERE id < 20"),
+            format!("SELECT id, (SELECT {} FROM t s WHERE s.id = t.id + 1) FROM t", a.replace("n->", "s.n->")),
+            format!("SELECT id FROM t WHERE {a} IN (SELECT {b} FROM t WHERE id < 50)"),
+            format!("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE {} = {} AND s.id <> t.id)", x.replace("n->", "s.n->"), y.replace("n->", "t.n->")),
+            format!("SELECT t.id, c, (k->'a') FROM t JOIN (SELECT {a} AS k, count(*) AS c FROM t GROUP BY 1) s ON {a} = k"),
+            format!("SELECT a.id, {}, {}, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 2 AND {} = 'x'", a.replace("n->", "a.n->"), b.replace("n->", "b.n->"), x.replace("n->", "b.n->")),
+            format!("SELECT id, (SELECT count(*) FROM t s WHERE {} = {}) FROM t", x.replace("n->", "s.n->"), y.replace("n->", "t.n->")),
+            format!("SELECT id, (SELECT min({}) FROM t s WHERE s.m = t.m) FROM t", a.replace("n->", "s.n->")),
+            format!("SELECT id, (SELECT {} FROM t s WHERE s.id <= t.id AND s.n IS NOT NULL ORDER BY s.id DESC LIMIT 1 OFFSET 1) FROM t WHERE id < 200", b.replace("n->", "s.n->")),
+            format!("SELECT a.id, b.id FROM t a FULL JOIN t b ON a.id = b.id AND {} < {} WHERE a.id < 100 OR b.id < 100", x.replace("n->", "a.n->"), y.replace("n->", "b.n->")),
+            format!("WITH w AS (SELECT id, {a} AS j, {x} AS k FROM t) SELECT a.id, (a.j->'a'), b.j, b.k FROM w a JOIN w b ON a.id = b.id + 1"),
         ]);
     }
     queries
@@ -177,7 +204,7 @@ fn random_values() {
         // Casts of text come before everything else. Joins don't support keys that can fail yet.
         let mut engine = engine();
         engine.add("texts", data.texts());
-        for (query, expected) in queries.iter().zip(&expected).filter(|(query, _)| !query.contains(" t.") && !query.contains("JOIN")) {
+        for (query, expected) in queries.iter().zip(&expected).filter(|(query, _)| [" t.", "(t.", "JOIN"].iter().all(|part| !query.contains(part))) {
             let cast = query.replace("FROM t", "FROM (SELECT id, n::JSON AS n, m::JSON AS m FROM texts)");
             check(&cast, engine.query(&cast), expected);
         }

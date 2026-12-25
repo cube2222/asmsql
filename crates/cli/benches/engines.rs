@@ -284,6 +284,97 @@ fn join_queries(queries: &mut Vec<Query>) {
         ("null keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON CASE WHEN l.a < 300000 THEN l.medium_id END = m.id"),
         ("short text keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON substring(l.name, 17, 12) = substring(m.name, 17, 12)"),
         ("two large tables", "SELECT count(*), sum(a.v) FROM {large} a JOIN {large} b ON a.rare = b.rare"),
+        // Other kinds, with either side as the smaller one.
+        ("semi, small right side", "SELECT sum(v), count(*) FROM {large} l SEMI JOIN {small} s ON l.small_id = s.id AND s.name = 'group 7'"),
+        ("semi, small left side", "SELECT sum(w), count(*) FROM {medium} m SEMI JOIN {large} l ON l.medium_id = m.id AND l.v < 100 WHERE m.w < 50"),
+        ("semi, more conditions", "SELECT sum(w), count(*) FROM {medium} m SEMI JOIN {large} l ON l.medium_id = m.id AND l.v < m.w"),
+        ("anti, small right side", "SELECT sum(v), count(*) FROM {large} l ANTI JOIN {medium} m ON l.rare = m.id"),
+        ("anti, small left side", "SELECT sum(w), count(*) FROM {medium} m ANTI JOIN {large} l ON l.medium_id = m.id AND l.v < 100 WHERE m.w < 50"),
+        ("left, few match", "SELECT sum(v), sum(w), count(*) FROM {large} l LEFT JOIN {medium} m ON l.rare = m.id"),
+        ("left, small left side", "SELECT m.id, count(l.v) AS n FROM {medium} m LEFT JOIN {large} l ON l.medium_id = m.id WHERE m.w < 50 GROUP BY m.id ORDER BY n DESC, m.id LIMIT 10"),
+        ("left, more conditions", "SELECT sum(v), sum(w), count(*) FROM {large} l LEFT JOIN {medium} m ON l.medium_id = m.id AND l.v < m.w"),
+        ("full", "SELECT sum(v), sum(w), count(*) FROM {large} l FULL JOIN {medium} m ON l.rare = m.id"),
+        // Without an equality, or with a range next to it.
+        ("less than", "SELECT count(*), sum(m.w) FROM {medium} m JOIN {small} s ON m.few < s.id"),
+        ("between", "SELECT count(*), sum(s.w) FROM {large} l JOIN {small} s ON l.v BETWEEN s.id AND s.id + 2"),
+        ("equal and between", "SELECT count(*), sum(m.w) FROM {large} l JOIN {medium} m ON l.v = m.w AND m.id BETWEEN l.a AND l.a + 1000 WHERE l.a < 10000"),
+        ("semi, less than", "SELECT count(*), sum(m.w) FROM {medium} m SEMI JOIN {large} l ON l.a > m.id * 2 AND l.v = 7 WHERE m.w < 5"),
+        ("either of two", "SELECT count(*), sum(m.w) FROM {medium} m JOIN {small} s ON m.id = s.id OR m.few = s.id WHERE m.w < 50"),
+    ] {
+        add(name, sql, joined());
+    }
+    // As long as they need subqueries, these are written by hand.
+    let lineitem = "SEMI JOIN {lineitem} l2 ON l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey \
+        ANTI JOIN {lineitem} l3 ON l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate";
+    let q21 = format!(
+        "SELECT s_name, count(*) AS numwait FROM {{supplier}} s JOIN {{lineitem}} l1 ON s_suppkey = l1.l_suppkey JOIN {{orders}} o ON o_orderkey = l1.l_orderkey \
+         JOIN {{nation}} n ON s_nationkey = n_nationkey {lineitem} \
+         WHERE o_orderstatus = 'F' AND l1.l_receiptdate > l1.l_commitdate AND n_name = 'SAUDI ARABIA' GROUP BY s_name ORDER BY numwait DESC, s_name LIMIT 100"
+    );
+    for (name, sql) in [
+        (
+            "by hand, q4",
+            "SELECT o_orderpriority, count(*) AS order_count FROM {orders} o SEMI JOIN {lineitem} l ON l_orderkey = o_orderkey AND l_commitdate < l_receiptdate \
+             WHERE o_orderdate >= DATE '1993-07-01' AND o_orderdate < DATE '1993-10-01' GROUP BY o_orderpriority ORDER BY o_orderpriority",
+        ),
+        (
+            "by hand, q13",
+            "SELECT c_custkey, count(o_orderkey) AS c_count FROM {customer} c LEFT JOIN {orders} o ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' \
+             GROUP BY c_custkey ORDER BY c_count DESC, c_custkey LIMIT 10",
+        ),
+        (
+            "by hand, q16",
+            "SELECT p_brand, p_type, p_size, count(DISTINCT ps_suppkey) AS supplier_cnt FROM {partsupp} ps JOIN {part} p ON p_partkey = ps_partkey \
+             ANTI JOIN {supplier} s ON ps_suppkey = s_suppkey AND s_comment LIKE '%Customer%Complaints%' \
+             WHERE p_brand <> 'Brand#45' AND p_type NOT LIKE 'MEDIUM POLISHED%' AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9) \
+             GROUP BY p_brand, p_type, p_size ORDER BY supplier_cnt DESC, p_brand, p_type, p_size",
+        ),
+        ("by hand, q21", &q21),
+        (
+            "by hand, q22",
+            "SELECT substring(c_phone, 1, 2) AS cntrycode, count(*) AS numcust, sum(c_acctbal) AS totacctbal FROM {customer} c ANTI JOIN {orders} o ON o_custkey = c_custkey \
+             WHERE substring(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acctbal > 5004.27 GROUP BY substring(c_phone, 1, 2) ORDER BY cntrycode",
+        ),
+    ] {
+        add(name, sql, data().join("tpch/tables"));
+    }
+}
+
+/// TPC-H's other queries, and synthetic ones where the outer query needs a different share of what a subquery could calculate.
+fn subquery_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, folder: PathBuf| {
+        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        queries.push(Query { name: format!("subqueries, {name}"), sql, source: Source::Folder(folder) });
+    };
+    for (name, sql) in [
+        ("tpch q2", include_str!("tpch/q02.sql")),
+        ("tpch q4", include_str!("tpch/q04.sql")),
+        ("tpch q11", include_str!("tpch/q11.sql")),
+        ("tpch q13", include_str!("tpch/q13.sql")),
+        ("tpch q15", include_str!("tpch/q15.sql")),
+        ("tpch q16", include_str!("tpch/q16.sql")),
+        ("tpch q17", include_str!("tpch/q17.sql")),
+        ("tpch q18", include_str!("tpch/q18.sql")),
+        ("tpch q20", include_str!("tpch/q20.sql")),
+        ("tpch q21", include_str!("tpch/q21.sql")),
+        ("tpch q22", include_str!("tpch/q22.sql")),
+    ] {
+        add(name, sql, data().join("tpch/tables"));
+    }
+    for (keys, outer, inner) in [("numbers", "id", "medium_id"), ("wide keys", "wide", "wide"), ("text keys", "name", "name")] {
+        for share in [1, 100, 300, 500, 1000] {
+            let sql = format!("SELECT count(*), sum(w) FROM {{medium}} m WHERE m.w < {share} AND m.w < (SELECT avg(l.v) FROM {{large}} l WHERE l.{inner} = m.{outer})");
+            add(&format!("{keys}, {} of 1000 needed", share), &sql, joined());
+        }
+    }
+    for (name, sql) in [
+        ("exists", "SELECT count(*) FROM {medium} m WHERE EXISTS (SELECT * FROM {large} l WHERE l.medium_id = m.id AND l.v > 900)"),
+        ("not exists, few", "SELECT count(*) FROM {medium} m WHERE m.w < 10 AND NOT EXISTS (SELECT * FROM {large} l WHERE l.medium_id = m.id)"),
+        ("in, groups", "SELECT sum(w) FROM {medium} WHERE id IN (SELECT medium_id FROM {large} GROUP BY medium_id HAVING count(*) > 15)"),
+        ("a single value", "SELECT sum(v), count(*) FROM {large} WHERE a < (SELECT avg(a) FROM {large})"),
+        ("groups in from", "SELECT n, count(*) FROM (SELECT medium_id, count(*) AS n FROM {large} GROUP BY medium_id) AS s GROUP BY n"),
+        ("groups in a join", "SELECT sum(w * n) FROM {medium} m JOIN (SELECT medium_id, count(*) AS n FROM {large} GROUP BY medium_id) AS s ON s.medium_id = m.id"),
+        ("used twice", "WITH s AS (SELECT medium_id, sum(v) AS n FROM {large} GROUP BY medium_id) SELECT medium_id, n FROM s WHERE n = (SELECT max(n) FROM s)"),
     ] {
         add(name, sql, joined());
     }
@@ -342,6 +433,7 @@ fn queries() -> Vec<Query> {
     clickbench_queries(&mut queries);
     line_queries(&mut queries);
     join_queries(&mut queries);
+    subquery_queries(&mut queries);
     queries
 }
 
@@ -811,6 +903,7 @@ fn time_datafusion(query: &Query, warmups: usize) -> Times {
     };
     // It has no `//`, but its `/` does the same for whole numbers. Some functions have other names.
     let sql = query.over_files().replace(" // ", " / ").replace("regexp_matches(", "regexp_like(").replace("make_timestamp(", "to_timestamp_micros(");
+    let sql = sql.replace(" SEMI JOIN ", " LEFT SEMI JOIN ").replace(" ANTI JOIN ", " LEFT ANTI JOIN ");
     let queries = format!("{sql};\n").repeat(warmups + RUNS);
     let setup = format!("SET datafusion.execution.parquet.binary_as_string = true;\n{setup}");
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));

@@ -5,6 +5,7 @@ use super::{
     column::{Codes, Encoded, Values, gather},
     content::{Content, PADDING},
     metadata::{Encoding, Page, PageKind},
+    pages::{Ahead, Pages},
     runs::{Levels, find_present},
     strings::{StringBuffers, Strings},
 };
@@ -14,7 +15,7 @@ use crate::{
     sink::BATCH,
 };
 use compiler::{ColumnBatch, ColumnType, DECODE_SLACK, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text};
-use std::{iter::Peekable, ptr::null, vec::IntoIter};
+use std::ptr::null;
 
 const _: () = assert!(TEXT_SLACK <= PADDING && DECODE_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
 
@@ -30,6 +31,7 @@ pub struct TextBuffers {
     dictionary: Vec<Text>,
     /// The current page, if it was compressed.
     page: Vec<u8>,
+    ahead: Ahead,
     /// Earlier pages whose strings are still in use, and strings that had to be put together.
     strings: StringBuffers,
     levels: Vec<u8>,
@@ -76,7 +78,7 @@ pub struct TextReader<'a> {
     dictionary_page: Option<Page<'a>>,
     dictionary_buffer: Option<&'a mut Vec<u8>>,
     /// The pages after `open`.
-    pages: Peekable<IntoIter<Page<'a>>>,
+    pages: Pages<'a>,
     open: Option<OpenPage<'a>>,
     dictionary: &'a mut Vec<Text>,
     page: &'a mut Vec<u8>,
@@ -112,20 +114,20 @@ enum PageValues<'a> {
 impl<'a> TextReader<'a> {
     /// The outputs are columns of the query, by number.
     pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, kernels: &'a TextKernels<'a>, outputs: &[usize]) -> Self {
-        let TextBuffers { dictionary_page, dictionary, page, strings, levels, codes, texts, valid, positions, some_valid, all_codes, outputs: output_buffers } = buffers;
+        let TextBuffers { dictionary_page, dictionary, page, ahead, strings, levels, codes, texts, valid, positions, some_valid, all_codes, outputs: output_buffers } = buffers;
         codes.resize(ROOM, 0);
         texts.resize(ROOM, Text::default());
         valid.resize(BATCH / 8 + 8, 0);
         all_codes.resize(ROOM, 0);
         output_buffers.resize_with(outputs.len(), Default::default);
-        let mut pages = pages.into_iter().peekable();
+        let mut pages = Pages::new(pages, ahead);
         let output = |(&column, buffers): (&usize, &'a mut OutputBuffers)| {
             let of = kernels.columns[column].of.map(|of| outputs.iter().position(|column| *column == of).expect("it's about the same column"));
             Output { function: kernels.get(column), of, ty: kernels.columns[column].ty, has_entries: false, calculated: 0, buffers }
         };
         TextReader {
             optional,
-            dictionary_page: pages.next_if(|page| matches!(page.kind, PageKind::Dictionary)),
+            dictionary_page: pages.dictionary(),
             dictionary_buffer: Some(dictionary_page),
             pages,
             open: None,
@@ -148,12 +150,12 @@ impl<'a> TextReader<'a> {
     }
 
     fn next_page(&mut self) -> OpenPage<'a> {
-        let page = self.pages.next().expect("the pages have as many rows as the row group");
-        let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
         if !self.has_codes && self.present > 0 {
             // The buffer still has strings of this batch.
             self.strings.keep(self.page);
         }
+        let page = self.pages.next(self.page);
+        let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
         // Long literals can stay where they are. But they are at most 64 KB long, and wherever Snappy found something to
         // compress, it needs about as much of what came before. So that's only faster if this hardly ever happened.
         let is_literal = encoding == Encoding::DeltaLength && page.data.len() + page.data.len() / (32 << 10) >= page.uncompressed_len;
@@ -191,9 +193,7 @@ impl<'a> TextReader<'a> {
             let Some(page) = self.open.as_mut().filter(|page| page.rows > rows) else {
                 rows -= self.open.take().map_or(0, |page| page.rows);
                 // Pages where nothing is needed don't even have to be decompressed.
-                while let Some(page) = self.pages.next_if(|page| page.values <= rows) {
-                    rows -= page.values;
-                }
+                rows = self.pages.skip(rows);
                 if rows > 0 {
                     self.open = Some(self.next_page());
                 }

@@ -1,0 +1,24 @@
+//! Generates the parts of a zstd decompressor that take the most time.
+//!
+//! A block has two parts. The first one are literals, which are bytes of output, usually with Huffman codes. The second one are
+//! sequences: how many literals to copy, and how many bytes of earlier output after that. Their numbers have codes with a state each,
+//! which depends on all bits so far. So decoding both mostly means waiting for the previous code.
+//!
+//! That's why these kernels work on several streams at once, from the same block or from several ones, and why copying is a loop of its
+//! own. Everything else is in the runtime: headers, tables, and what's left at the end of a stream.
+
+mod copy;
+mod huffman;
+mod sequences;
+
+pub use copy::{COPY_SLACK, Copier, CopyFn, CopyState};
+pub use huffman::{
+    Huffman, HuffmanFn, MOST_IN_ROUND, PAIR_BITS, PairHuffman, PairHuffmanFn, PairStream, STRIDE, SYMBOLS, Stream, huffman, pair, pair_huffman,
+};
+pub use sequences::{Entry, LANES, Lane, Sequence, SequencesFn, sequences};
+
+use backend::BitRange;
+
+const fn bits(start: u32, len: u32) -> BitRange {
+    BitRange { start, len }
+}

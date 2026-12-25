@@ -107,12 +107,85 @@ impl Scan {
     }
 }
 
-/// Only keeps the rows that have a match in a table that was stored before. Which rows these are can be asked for like a
-/// column, whose position is the one after all columns of the scan, plus the number of the lookup.
+/// Looks up rows in a table that was stored before. What it finds can be asked for like a column, whose position is the one after all
+/// columns of the scan, plus the number of the lookup.
 #[derive(Debug)]
 pub struct Lookup {
     pub table: usize,
     pub key: KeyRows,
+    pub keeps: Keeps,
+    /// What else a row and one with the same key have to pass, so that they match.
+    pub condition: Option<PairFilter>,
+}
+
+/// Conditions about a row of the table that is scanned, and one of a table that was stored. At least one of the two is there.
+#[derive(Debug)]
+pub struct PairFilter {
+    /// If the rows with the same key are sorted, this says which of them can match.
+    pub range: Option<RangeFilter>,
+    /// All conditions that this doesn't cover.
+    pub filter: Option<RowFilter>,
+}
+
+/// Conditions about rows that are joined.
+#[derive(Debug)]
+pub struct RowFilter {
+    /// Its columns and filters, as if a single table had the columns of all.
+    pub scan: Scan,
+    /// Where each of its columns comes from.
+    pub sources: Vec<ColumnSource>,
+}
+
+/// Between which two numbers the one that a stored table is sorted by has to be. Each end can be missing, but not both.
+#[derive(Debug)]
+pub struct RangeFilter {
+    /// Makes the ends, first the smaller one. Where one of them is null, nothing matches.
+    pub ends: KeyRows,
+    /// Where each column of that comes from.
+    pub sources: Vec<ColumnSource>,
+    pub from: Option<RangeEnd>,
+    pub to: Option<RangeEnd>,
+    /// Rows with this number or a larger one are never in the range. See [`StoredOrder`](crate::StoredOrder).
+    pub null: Option<i64>,
+}
+
+/// One end of a range.
+#[derive(Clone, Copy, Debug)]
+pub struct RangeEnd {
+    /// Whether it's a part of the range itself.
+    pub is_included: bool,
+    /// What the number of each stored row needs to be increased by, before it's compared with the end. This never overflows.
+    pub offset: i64,
+}
+
+/// Which rows are left after a lookup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keeps {
+    /// Those with a match. The value is the number of the matching key.
+    Matched,
+    /// Those without one.
+    Unmatched,
+    /// All of them. The value is the number of the matching key, or the one after the last key if there's none.
+    All,
+    /// All of them. The value is 1 if there's a match, and 0 if there's none.
+    Marked,
+}
+
+/// Where a column of rows that are joined comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColumnSource {
+    /// The position of the same column, or of the same function of one, in the scan of the last table.
+    Scan(usize),
+    /// What a lookup of that scan has found, by its number.
+    Lookup(usize),
+    /// A column by its number in a table that was stored. If the query needs a function of it, that isn't calculated yet.
+    Stored { table: usize, column: usize },
+    /// Whether a link had a match, which this table has stored.
+    Mark { table: usize, link: usize },
+    /// Whether there's a row of this table.
+    Present(usize),
+    /// It's not read, because it's made from others.
+    Calculated,
 }
 
 /// A value for each row that isn't only from the table that is scanned.
@@ -525,6 +598,22 @@ pub enum Merge {
     Text { largest: bool },
     /// The other two.
     Rest,
+    /// The first of four fields, which stay together: how many values there are, and for the sake of exact results, any number that is close
+    /// to them, the sum of their distances from it, and the sum of the squares of these. The last three are 64-bit floats. See
+    /// [`merged_spread`].
+    Spread,
+    /// The other three.
+    OfSpread,
+}
+
+/// Puts two parts of a [`Merge::Spread`] together. Distances from different numbers can be converted exactly, up to rounding.
+pub fn merged_spread(fields: [i64; 4], more: [i64; 4]) -> [i64; 4] {
+    let [[start, sum, squares], [other, more_sum, more_squares]] = [fields, more].map(|[_, a, b, c]| [a, b, c].map(|bits| f64::from_bits(bits as u64)));
+    let start = if fields[0] == 0 { other } else { start };
+    let distance = if more[0] == 0 { start - start } else { other - start };
+    let moved = more[0] as f64 * distance;
+    let sums = [sum + more_sum + moved, squares + more_squares + (more_sum + more_sum + moved) * distance];
+    [fields[0] + more[0], start.to_bits() as i64, sums[0].to_bits() as i64, sums[1].to_bits() as i64]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -719,6 +808,8 @@ pub enum Step {
     Sum { value: Value, slot: usize },
     /// The same for the bits of floats with 64 bits.
     SumFloats { value: Value, slot: usize },
+    /// What's in a slot before the batch.
+    Slot { out: Value, slot: usize },
     /// The same for their low 32 bits, without a sign.
     SumLow { value: Value, slot: usize },
     /// The same for their high 32 bits, with their sign. Neither of the two can overflow.
@@ -760,6 +851,9 @@ pub enum Step {
     /// The bits of a float: the sum, divided by `count` and by 10 for each digit of the scale. `high` is as
     /// in `Whole`, but there, everything fits.
     Average { out: Value, low: Value, high: Option<Value>, count: Value, scale: u8 },
+    /// The bits of a float: `count` times the sum of some squares, minus the square of the sum of the numbers. It's exact up to that. Both
+    /// sums are given like in `Average`.
+    Spread { out: Value, count: Value, sum: (Value, Option<Value>), squares: (Value, Option<Value>) },
     /// Skips groups that belong to another partition than the one that is being merged.
     KeepPartition { hash: Value },
     /// Looks up the group with these key fields in the hash table, or adds it. `often_new` avoids a
@@ -771,6 +865,8 @@ pub enum Step {
     AddFloat { field: usize, value: Value },
     /// Makes such a field at least this large, as unsigned numbers.
     Raise { field: usize, value: Value },
+    /// Merges the four fields of a [`Merge::Spread`]. Without the last two, it's about a single value, or none.
+    MergeSpread { field: usize, count: Value, start: Value, sums: Option<[Value; 2]> },
     /// The same for the three fields of a [`Merge::Text`].
     RaiseText { field: usize, value: [Value; 3], largest: bool },
     /// Without keys, there's only one group, in the first slot.
@@ -852,7 +948,7 @@ impl Step {
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::Parsed { .. } => true,
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
-            Step::Abs { .. } | Step::OfFloat { .. } => false,
+            Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
             Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
@@ -885,6 +981,8 @@ impl Step {
             | Step::OfFloat { out, .. }
             | Step::Convert { out, .. }
             | Step::Parsed { out, .. }
+            | Step::Slot { out, .. }
+            | Step::Spread { out, .. }
             | Step::OfDate { out, .. }
             | Step::CompareFloats { out, .. }
             | Step::Compare { out, .. }
@@ -925,6 +1023,9 @@ impl Step {
             Step::Convert { value, when, .. } => [*value].into_iter().chain(*when).collect(),
             Step::Parsed { value, error, when, .. } => [*value, *error].into_iter().chain(*when).collect(),
             Step::SumFloats { value, .. } | Step::AddFloat { value, .. } => vec![*value],
+            Step::Slot { .. } => vec![],
+            Step::Spread { count, sum, squares, .. } => [*count, sum.0, squares.0].into_iter().chain(sum.1).chain(squares.1).collect(),
+            Step::MergeSpread { count, start, sums, .. } => [*count, *start].into_iter().chain(sums.iter().flatten().copied()).collect(),
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
             Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
@@ -1058,6 +1159,9 @@ impl fmt::Display for Step {
             Step::CountValues { values, slot } => write!(f, "slot {slot} += 1 if not null: {}", list(values)),
             Step::Sum { value, slot } => write!(f, "slot {slot} += {value}"),
             Step::SumFloats { value, slot } => write!(f, "slot {slot} += {value} as floats"),
+            Step::Slot { out, slot } => write!(f, "{out} = slot {slot}"),
+            Step::Spread { out, count, sum, squares } => write!(f, "{out} = {count} * {squares:?} - {sum:?}^2"),
+            Step::MergeSpread { field, count, start, sums } => write!(f, "group.{field} merges {count} values close to {start} with {sums:?}"),
             Step::SumLow { value, slot } => write!(f, "slot {slot} += low half of {value}"),
             Step::SumHigh { value, slot } => write!(f, "slot {slot} += high half of {value}"),
             Step::Extreme { value, slot, start, largest: true } => write!(f, "slot {slot} = largest {value}, from {start}"),

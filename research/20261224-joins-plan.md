@@ -310,11 +310,8 @@ SQL → conditions are split → the rule makes stages → pipelines for the nex
 
 Source: `cargo bench -p cli -- "joins,"`
 
-**What's missing,** apart from the parts for the next three agents:
+**What was missing at first** came with the [other kinds of joins](#all-kinds-of-joins-as-built): keys whose calculation or conversion can fail, `NATURAL JOIN`, brackets, and text from `CASE` or `coalesce` as a key. These are still open:
 
-- **Keys whose calculation or conversion can fail,** such as `a.x + 1 = b.y`, or a `BIGINT` with a `DECIMAL(18, 3)`. DuckDB and DataFusion can do these.
-- **`NATURAL JOIN`,** and joins in brackets.
-- **Text from `CASE` or `coalesce` as a key,** such as `a.s = coalesce(b.s, 'x')`. Each value of a `CASE` is compared on its own, so it isn't an equality anymore. The error then says that there's no condition with an equality, which is confusing.
 - **Conditions on one table that can fail** are only checked at the end, so they don't make a stored table smaller.
 - **Stages run one after the other.** Reading small tables at the same time would save about 0.1 to 0.5 ms for each of them. (Estimated)
 
@@ -429,6 +426,38 @@ So it only pays off clearly if most rows pass, but not all of them.
 The M4, whose caches are different, and S3. Some limits, such as the 100 numbers per key, are from Graviton5.
 
 **Which rows a `LIMIT` without `ORDER BY` returns** can now differ between two runs of a join. We [never promised](../clarifications.md#order-of-rows) an order for joins.
+
+## All kinds of joins, as built
+
+**Built** on 2026-12-25: `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI` and `NATURAL JOIN`, `USING`, brackets, and any mix of them, with any conditions. Joins without an equality work as well, such as `ON a.x < b.x`, `BETWEEN`, `OR`, or no condition. In plans, there are three more kinds for [subqueries](20261225-subqueries-plan.md): whether there's a match as a value, the same for `IN` with nulls, and at most one match.
+
+- **Tables that are only connected by inner joins form a group,** and can be read in any order, as before. Every other join is a link between two such groups, a left and a right one.
+- **Either side can be stored.** If it's the right one, the left one looks up its rows, and keeps those with a match, without one, or all. If it's the left one, the right one marks what it finds, and then the stored rows are read again, with their marks.
+- **Everything that makes a scan smaller asks first whether that's allowed:** filters from finished tables, and [skipping by whole tables](#whole-tables-rule-each-other-out). A table whose rows are all kept can't be filtered by the other side.
+- **Outer joins become simpler ones where that's possible.** If a condition after a `LEFT JOIN` can't be true for null, it's an inner join, and `WHERE b.x IS NULL` makes it an anti join.
+- **If one part has to run first,** such as for `a LEFT JOIN b JOIN c ON coalesce(b.y, a.y) = c.y`, it becomes a query of its own, whose result is a table.
+- **Without an equality,** all rows have the same key. If a key has at least 8 rows on average, they are sorted by one of the ranges, and a binary search finds which ones can match. A kernel checks the other conditions.
+- **Tests:** 51 joins that are difficult for some reason, in all orders, and random ones with up to 9 tables in 17 orders each, all against DuckDB. For `IN` with nulls, every combination.
+- **Conditions about several tables calculate with 64 bits,** so `a.i + 1 >= b.i` can't overflow for 32-bit integers. They're about pairs of rows, and most of these aren't in the result, so an error would depend on how the join runs. That's how it is in DuckDB, which fails for some of them and not for others.
+- **Null in a range:** if a stored table is sorted by a range, rows with null there stay with their key, with a number above the largest value. Other joins with the same key still have to find them.
+
+**How fast they are,** best times in ms, measured by the agent that built them, on a busy Graviton5 with 4 cores. The same query differed by up to 1.8x between two runs, so anything up to about 1.3x could be a tie:
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| Left join, few rows match | 225 | 232 | 70 | 3.2x |
+| Anti join, small right side | 163 | 110 | 42 | 2.6x |
+| Full join | 176 | 135 | 56 | 2.4x |
+| TPC-H's Q13, by hand | 206 | 151 | 76 | 2.0x |
+| Semi join with more conditions | 380 | 227 | 112 | 2.0x |
+| An equality and `BETWEEN` | 550 | 688 | 283 | 1.9x |
+| TPC-H's Q22, by hand | 34 | 28 | 20 | 1.4x |
+| Left join with more conditions | 440 | 173 | 171 | 1.0x |
+| **Only `<`** | 30 | 262 | 52 | **0.6x** |
+| **Semi join, only `<`** | 40 | 53 | 73 | **0.6x** |
+| **`OR` of two equalities** | 59 | 29 | 31 | **0.9x** |
+
+**Inner joins didn't get slower:** 1.00 times the CPU time of before on average, over 32 queries, and at most 1.04.
 
 ## Simple subqueries
 

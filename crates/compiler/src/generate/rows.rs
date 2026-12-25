@@ -488,6 +488,33 @@ impl Generator<'_> {
                 f.branch_x(kept, Cond::Ne, high, self.failures.sum);
                 (out, some(sum))
             }
+            Step::Spread { out, count, sum, squares } => {
+                // With 128 bits, in two halves. The sum of the numbers has at most 64 bits, without its sign.
+                let [sum, squares] = [sum, squares].map(|(low, high)| {
+                    let low = get(low).number;
+                    let Some(high) = high.as_ref().map(|high| get(high).number) else { return (low, f.asr_x(low, 63)) };
+                    let sum = f.add_x_lsl(low, high, 32);
+                    let carry = f.compare_x(sum, Cond::Below, low);
+                    let high = f.asr_x(high, 32);
+                    (sum, f.add_x(high, carry))
+                });
+                let count = get(count).number;
+                let size = f.eor_x(sum.0, sum.1);
+                let size = f.sub_x(size, sum.1);
+                let square = (f.mul_x(size, size), f.umulh_x(size, size));
+                let product = (f.mul_x(count, squares.0), f.umulh_x(count, squares.0));
+                let high = f.madd_x(count, squares.1, product.1);
+                let low = f.sub_x(product.0, square.0);
+                let borrow = f.compare_x(product.0, Cond::Below, square.0);
+                let high = f.sub_x(high, square.1);
+                let high = f.sub_x(high, borrow);
+                let (low, high) = (f.ucvtf_d(low), f.ucvtf_d(high));
+                let unit = f.constant::<X>(2f64.powi(64).to_bits());
+                let unit = f.fmov_d_x(unit);
+                let high = f.fmul_d(high, unit);
+                let result = f.fadd_d(high, low);
+                (out, some(f.fmov_x_d(result)))
+            }
             Step::Average { out, low, high, count, scale } => {
                 let (low, count) = (get(low).number, get(count).number);
                 // With halves, both sides of the division are 2^32 times smaller.
@@ -558,6 +585,40 @@ impl Generator<'_> {
                 let after = self.f.fadd_d(before, value);
                 return self.f.str_d(after, group, offset);
             }
+            Step::MergeSpread { field, count, start, sums } => {
+                let group = self.table.as_ref().unwrap().group;
+                let (group, offset) = address(f, group, self.made.fields[*field].offset);
+                let (more, other) = (get(count).number, get(start).number);
+                let sums = sums.as_ref().map(|sums| sums.each_ref().map(|sum| get(sum).number));
+                // See `merged_spread`.
+                let (before, start) = (f.ldr_x(group, offset), f.ldr_x(group, offset + 8));
+                let zero = f.constant::<X>(0);
+                let start = f.select_x(before, Cond::Eq, zero, other, start);
+                // Without any more values, the distance is 0.
+                let is_certain = self.bounds[count.0].min > 0;
+                let other = if is_certain { other } else { f.select_x(more, Cond::Eq, zero, start, other) };
+                let count = f.add_x(before, more);
+                f.str_x(count, group, offset);
+                f.str_x(start, group, offset + 8);
+                let float = |f: &mut Builder, bits: Val<X>| f.fmov_d_x(bits).cast::<D2>();
+                let (start, other) = (float(f, start), float(f, other));
+                let distance = f.fsub_2d(other, start);
+                let [mut sum, mut squares] = [16, 24].map(|field| f.ldr_d(group, offset + field).cast::<D2>());
+                let (mut moved, mut factor) = (distance, distance);
+                if let Some(sums) = sums {
+                    let [more_sum, more_squares] = sums.map(|bits| float(f, bits));
+                    let more = f.scvtf_d(more);
+                    moved = f.fmul_2d(more.cast(), distance);
+                    let twice = f.fadd_2d(more_sum, more_sum);
+                    factor = f.fadd_2d(twice, moved);
+                    sum = f.fadd_2d(sum, more_sum);
+                    squares = f.fadd_2d(squares, more_squares);
+                }
+                let product = f.fmul_2d(factor, distance);
+                let results = [f.fadd_2d(sum, moved), f.fadd_2d(squares, product)];
+                f.str_d(results[0].cast::<D>(), group, offset + 16);
+                return f.str_d(results[1].cast::<D>(), group, offset + 24);
+            }
             Step::Raise { field, value } => {
                 let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);
                 let (before, value) = (load(f, group, field), get(value).number);
@@ -624,6 +685,7 @@ impl Generator<'_> {
             | Step::CountValues { .. }
             | Step::Sum { .. }
             | Step::SumFloats { .. }
+            | Step::Slot { .. }
             | Step::SumLow { .. }
             | Step::SumHigh { .. }
             | Step::Extreme { .. }

@@ -1,18 +1,26 @@
 //! Makes the rows of a join: every combination of a row of the last table and its matches in the stored ones. They go to the rest
 //! of the query in batches, like the rows of a single table that has the columns of all.
 //!
-//! A row is a list of numbers, one for each table. The columns are only put together when something asks for them.
+//! For outer joins, rows without a match are combined with one that stands for that. If they are rows of a stored table, they come at the
+//! very end, once it's known which ones these are.
 
-use super::{Stored, find, table::{StoredColumn, StoredTable, size_of_values}};
+use super::{
+    Stored,
+    check::{Check, Checker},
+    find,
+    joined::{Combinations, JoinedBatch, Matches, Sources, pick},
+    marks::Marks,
+    position,
+    table::{StoredColumn, StoredTable},
+};
 use crate::{
     Result,
-    batch::{Batch, Columns, Picked, TextKernels, WorkBuffers, gather},
-    kernels::match_copier,
-    limit::{QueryMemory, Reservation},
+    batch::{Batch, Columns, Picked, TextKernels},
+    limit::QueryMemory,
     schedule::Stop,
-    sink::{BATCH, NO_STATE, Sink},
+    sink::{NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, ColumnSource, ColumnType, CopyState, LastStage, ROWS_PER_STEP, Stage};
+use compiler::{CopiedLink, LastStage};
 use std::{
     slice::from_raw_parts,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -20,25 +28,28 @@ use std::{
 
 /// What all threads share.
 pub struct Copies<'a> {
-    /// The tables whose rows are needed, in the order in which their matches are copied.
+    /// The tables whose rows are needed, in the order in which their matches are copied. If rows without a match have to be added at the
+    /// end, their table is the first one.
     branches: Vec<Branch<'a>>,
-    /// Where each column of the query comes from.
-    sources: Vec<Source>,
-    types: Vec<ColumnType>,
+    sources: Sources<'a>,
+    /// Which rows of the first table have a match, if the others have to be added.
+    pub marks: Option<Marks<'a>>,
     /// How many rows there were so far, if there mustn't be more than some number.
     most_rows: Option<usize>,
     count: AtomicUsize,
-    /// Results of functions of text, for all rows of a table.
-    _results: Vec<(Vec<u8>, WorkBuffers)>,
-    _reservations: Vec<Reservation<'a>>,
+    /// The number of the largest morsel so far.
+    last_morsel: AtomicUsize,
 }
-
-// The pointers are to the results, and to columns of the stored tables.
-unsafe impl Sync for Copies<'_> {}
 
 struct Branch<'a> {
     table: &'a StoredTable<'a>,
     first: First<'a>,
+    /// What a match has to pass, apart from having the same key.
+    check: Option<Check<'a>>,
+    /// Whether rows without a match stay.
+    keeps_all: bool,
+    /// Whether several matches are an error.
+    is_single: bool,
 }
 
 /// Where the number of the key is that matches in a table.
@@ -50,94 +61,54 @@ enum First<'a> {
     Branch(usize, &'a StoredColumn),
 }
 
-enum Source {
-    /// The position in the scan.
-    Scan(usize),
-    /// The values for all rows of a table, given the number of its branch.
-    Branch(usize, ColumnBatch),
-    /// Nobody asks for it.
-    None,
-}
-
 impl<'a> Copies<'a> {
     /// `functions` are those of the query after the joins.
-    pub fn new(plan: &LastStage, last: &Stage, functions: &TextKernels, stored: &'a Stored, memory: &'a QueryMemory) -> Result<Self> {
-        let LastStage { scan, sources, most_rows, .. } = plan;
+    pub fn new(plan: &'a LastStage, functions: &TextKernels, stored: &'a Stored, memory: &'a QueryMemory) -> Result<Self> {
+        let LastStage { scan, sources, matches, links, rest_of, most_rows, .. } = plan;
         // The tables that are looked up by those that have a branch.
-        let mut next: Vec<(usize, First)> = last.lookups.iter().enumerate().map(|(i, table)| (*table, First::Scan(scan.columns.len() + i))).collect();
-        next.retain(|(table, _)| find(stored, *table).is_needed());
-        let (mut branches, mut tables): (Vec<Branch>, Vec<usize>) = (vec![], vec![]);
-        // Those with the fewest matches first, so that there are fewer rows for as long as possible.
+        let mut next: Vec<(usize, First)> = matches.iter().map(|(table, source)| (*table, First::Scan(position(scan, *source)))).collect();
+        next.retain(|(table, _)| find(stored, *table).is_needed || Some(*table) == *rest_of);
+        let (mut tables, mut firsts): (Vec<usize>, Vec<First>) = (vec![], vec![]);
+        // Those with the fewest matches first, so that there are fewer rows for as long as possible. But conditions of outer joins can
+        // need rows of other tables.
+        let waits = |table: usize, tables: &[usize]| links.iter().filter(|link| link.table == table).flat_map(|link| &link.condition).any(|condition| {
+            let sources = condition.range.iter().flat_map(|range| &range.sources).chain(condition.filter.iter().flat_map(|filter| &filter.sources));
+            let others = sources.filter_map(|source| if let compiler::ColumnSource::Stored { table, .. } = source { Some(*table) } else { None });
+            others.into_iter().any(|other| other != table && !tables.contains(&other))
+        });
         while let Some(best) = (0..next.len()).min_by(|a, b| {
+            let order = |i: usize| (Some(next[i].0) != *rest_of, waits(next[i].0, &tables));
             let matches = |i: usize| find(stored, next[i].0).matches_per_key();
-            matches(*a).total_cmp(&matches(*b))
+            order(*a).cmp(&order(*b)).then(matches(*a).total_cmp(&matches(*b)))
         }) {
             let (number, first) = next.remove(best);
-            let table = find(stored, number);
-            next.extend(table.matches.iter().map(|(other, column)| (*other, First::Branch(branches.len(), column))));
-            branches.push(Branch { table, first });
+            next.extend(find(stored, number).matches.iter().map(|(other, column)| (*other, First::Branch(tables.len(), column))));
             tables.push(number);
+            firsts.push(first);
         }
-
-        let (mut all, mut results, mut reservations): (Vec<Source>, Vec<(Vec<u8>, WorkBuffers)>, _) = (vec![], vec![], vec![]);
-        for (position, source) in sources.iter().enumerate() {
-            let source = match *source {
-                ColumnSource::Scan(position) => Source::Scan(position),
-                ColumnSource::Calculated => Source::None,
-                ColumnSource::Stored { table, column } => {
-                    let branch = tables.iter().position(|other| *other == table).expect("a table with columns is needed");
-                    let StoredTable { rows, .. } = *branches[branch].table;
-                    let stored = branches[branch].table.column(column).all();
-                    let values = match functions.get(position) {
-                        None => stored,
-                        // This way, it's only calculated once for each row, however often that matches.
-                        Some(function) => {
-                            let texts = functions.columns[position].of.map_or(&stored, |of| match &all[of] {
-                                Source::Branch(_, texts) => texts,
-                                _ => unreachable!("it's about the same column"),
-                            });
-                            let size = size_of_values(rows, functions.columns[position].ty);
-                            reservations.push(memory.reserve(size)?);
-                            let (mut values, mut work) = (vec![0; size], WorkBuffers::default());
-                            unsafe { function.run(texts.values.cast(), rows, values.as_mut_ptr(), &mut work) };
-                            results.push((values, work));
-                            ColumnBatch { values: results.last().expect("it was just added").0.as_ptr(), ..stored }
-                        }
-                    };
-                    Source::Branch(branch, values)
-                }
-            };
-            all.push(source);
-        }
-        let types = functions.columns.iter().map(|column| column.ty).collect();
-        Ok(Copies { branches, sources: all, types, most_rows: *most_rows, count: AtomicUsize::new(0), _results: results, _reservations: reservations })
+        let branch = |(i, (table, first)): (usize, (&usize, First<'a>))| {
+            let link = links.iter().find(|link| link.table == *table);
+            let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, find(stored, *table), scan, &tables[..=i], stored, memory)).transpose()?;
+            let (keeps_all, is_single) = link.map_or((false, false), |CopiedLink { keeps_all, is_single, .. }| (*keeps_all, *is_single));
+            Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single })
+        };
+        let branches = tables.iter().zip(firsts).enumerate().map(branch).collect::<Result<Vec<Branch>>>()?;
+        let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
+        let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.as_ref(), memory)).transpose()?;
+        Ok(Copies { branches, sources, marks, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0) })
     }
 
     /// What is needed after all filters, by its position in the scan.
     pub fn reads(&self) -> Vec<usize> {
         let firsts = self.branches.iter().filter_map(|branch| if let First::Scan(position) = branch.first { Some(position) } else { None });
-        firsts.chain(self.sources.iter().filter_map(|source| if let Source::Scan(position) = source { Some(*position) } else { None })).collect()
+        let checks = self.branches.iter().flat_map(|branch| &branch.check).flat_map(|check| check.reads());
+        firsts.chain(checks).chain(self.sources.reads()).collect()
     }
-}
 
-/// Some rows of the join, as far as their matches are copied.
-#[derive(Default)]
-struct Combinations {
-    count: usize,
-    /// The number of the row in the scan, among those that are left after filtering. `None` if it's the same as here.
-    scanned: Option<Vec<u32>>,
-    /// The rows of each branch.
-    rows: Vec<Vec<u32>>,
-}
-
-/// Replaces a list by numbers from another one, given their positions.
-///
-/// # Safety
-/// There have to be numbers at all of these positions.
-unsafe fn pick(list: &mut Vec<u32>, from: *const u32, positions: &[u32]) {
-    list.resize(BATCH + ROWS_PER_STEP, 0);
-    unsafe { gather(ColumnType::Int32, from.cast(), positions, list.align_to_mut().1) };
-    list.truncate(positions.len());
+    /// The number of the first morsel after all others.
+    pub fn next_morsel(&self) -> usize {
+        self.last_morsel.load(Relaxed) + 1
+    }
 }
 
 /// A thread's end of the scan of the last table. The rest of the query is behind another sink.
@@ -148,69 +119,195 @@ pub struct Worker<'a, S> {
     morsel: usize,
     /// The combinations before the matches of each branch are copied, and after all of them.
     steps: Vec<Combinations>,
-    /// For each branch, the numbers of the keys that these match.
-    keys: Vec<Vec<u32>>,
-    /// Which combination each of the next ones is a copy of.
-    copies: Vec<u32>,
+    /// What's needed for each branch.
+    branches: Vec<BranchBuffers<'a>>,
     picked: Vec<Picked>,
     positions: Vec<u32>,
     pub inner: S,
 }
 
+struct BranchBuffers<'a> {
+    /// The numbers of the keys that the combinations match.
+    keys: Vec<u32>,
+    matches: Matches,
+    checker: Option<Checker<'a>>,
+    /// How many matches each of them has that pass everything, or 2 if there are more.
+    passed: Vec<u8>,
+    left: Vec<u32>,
+    unused: Vec<u32>,
+}
+
+/// If there's nothing to read.
+struct NoColumns;
+
+impl Columns for NoColumns {
+    fn all(&mut self, _: usize) -> Result<compiler::ColumnBatch> {
+        unreachable!("rows without a match only have columns of stored tables")
+    }
+
+    fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<compiler::ColumnBatch>> {
+        unreachable!("rows without a match only have columns of stored tables")
+    }
+}
+
 impl<'a, S: Sink> Worker<'a, S> {
     pub fn new(shared: &'a Copies<'a>, batch: Batch<'a>, stop: &'a Stop, inner: S) -> Self {
-        let branches = shared.branches.len();
-        let steps = (0..=branches).map(|_| Combinations { rows: vec![vec![]; branches], ..Default::default() }).collect();
-        let picked = shared.sources.iter().map(|_| Picked::default()).collect();
-        Worker { shared, batch, stop, morsel: 0, steps, keys: vec![vec![]; branches], copies: vec![], picked, positions: vec![], inner }
+        let count = shared.branches.len();
+        let steps = (0..=count).map(|_| Combinations { rows: vec![vec![]; count], ..Default::default() }).collect();
+        let picked = (0..shared.sources.len()).map(|_| Picked::default()).collect();
+        let buffers = |branch: &'a Branch<'a>| BranchBuffers {
+            keys: vec![],
+            matches: Matches::default(),
+            checker: branch.check.as_ref().map(Checker::new),
+            passed: vec![],
+            left: vec![],
+            unused: vec![],
+        };
+        Worker { shared, batch, stop, morsel: 0, steps, branches: shared.branches.iter().map(buffers).collect(), picked, positions: vec![], inner }
+    }
+
+    /// Adds rows of the first branch that have no match in the table that was scanned. They are a morsel of their own.
+    pub fn add_without_match(&mut self, morsel: usize, rows: impl Iterator<Item = Vec<u32>>) -> Result<()> {
+        self.start_morsel(morsel);
+        for rows in rows {
+            if self.is_done() {
+                break;
+            }
+            if !rows.is_empty() {
+                let first = &mut self.steps[1];
+                (first.count, first.scanned, first.without_scanned) = (rows.len(), None, true);
+                first.rows[0] = rows;
+                self.copy(&mut NoColumns, 1)?;
+            }
+        }
+        self.end_morsel();
+        Ok(())
     }
 
     /// Copies the matches of a branch and of all after it. If there are many, this happens in several parts, so that each step never
     /// has more than a batch.
     fn copy(&mut self, source: &mut dyn Columns, number: usize) -> Result<()> {
-        let Some(Branch { table, first }) = self.shared.branches.get(number) else { return self.pass_on(source) };
+        let Some(Branch { table, first, check, keeps_all, is_single }) = self.shared.branches.get(number) else { return self.pass_on(source) };
         self.find_keys(source, number, *first)?;
-        let count = self.steps[number].count;
-        let Some(starts) = table.starts() else {
-            // Keys have the numbers of their rows.
-            let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
-            std::mem::swap(before, after);
-            std::mem::swap(&mut after.rows[number], &mut self.keys[number]);
-            return self.copy(source, number + 1);
-        };
-        let kernel = match_copier();
-        let (mut at, mut row) = (0, starts[self.keys[number][0] as usize] as u64);
-        while at < count && !self.is_done() {
-            let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
-            let rows = &mut after.rows[number];
-            for list in [&mut self.copies, rows] {
-                list.resize(BATCH + ROWS_PER_STEP, 0);
+        let marks = self.shared.marks.as_ref().filter(|_| number == 0);
+        let is_checked = check.is_some() || *is_single && table.starts().is_some();
+        // Without this, it's enough to know how many rows match.
+        let has_filter = check.as_ref().is_some_and(|check| check.has_filter());
+        if let Some(marks) = marks.filter(|_| !is_checked) {
+            marks.add(&self.branches[number].keys, table.no_match());
+        }
+        if is_checked {
+            self.branches[number].passed.clear();
+            self.branches[number].passed.resize(self.steps[number].count, 0);
+        }
+        // If the rows with each key are sorted, only a part of them can match.
+        let mut starts = table.starts();
+        let ranges;
+        let BranchBuffers { keys, checker, .. } = &mut self.branches[number];
+        if let Some(checker) = checker {
+            let (keys, batch) = (std::mem::take(keys), &mut self.batch);
+            let (new_keys, new_starts) = checker.candidates(&mut |position| batch.column(source, position), &self.steps[number], &keys)?;
+            if new_starts.map(|starts| starts.as_ptr()) != starts.map(|starts| starts.as_ptr()) {
+                (ranges, self.branches[number].keys) = (new_starts.expect("it's sorted").to_vec(), new_keys.to_vec());
+                starts = Some(&ranges);
+            } else {
+                self.branches[number].keys = keys;
             }
-            let mut state = CopyState {
-                keys: self.keys[number].as_ptr(),
-                count: count as u64,
-                at: at as u64,
-                row,
-                starts: starts.as_ptr(),
-                copies: self.copies.as_mut_ptr(),
-                rows: rows.as_mut_ptr(),
-                room: BATCH as u64,
-            };
-            let len = unsafe { kernel(&mut state) } as usize;
-            (at, row) = (state.at as usize, state.row);
-            for list in [&mut self.copies, rows] {
-                list.truncate(len);
+        }
+        match starts {
+            None => {
+                // Keys have the numbers of their rows.
+                let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
+                if is_checked {
+                    after.count = before.count;
+                    after.scanned.clone_from(&before.scanned);
+                    after.without_scanned = before.without_scanned;
+                    after.rows[..number].clone_from_slice(&before.rows[..number]);
+                    after.rows[number].clone_from(&self.branches[number].keys);
+                    self.check(source, number, None)?;
+                } else {
+                    std::mem::swap(before, after);
+                    std::mem::swap(&mut after.rows[number], &mut self.branches[number].keys);
+                }
+                if self.steps[number + 1].count > 0 {
+                    self.copy(source, number + 1)?;
+                }
             }
-            after.count = len;
-            let scanned = after.scanned.get_or_insert_default();
-            match &before.scanned {
-                None => scanned.clone_from(&self.copies),
-                Some(before) => unsafe { pick(scanned, before.as_ptr(), &self.copies) },
+            Some(starts) => {
+                let BranchBuffers { keys, matches, passed, .. } = &mut self.branches[number];
+                if is_checked && !has_filter {
+                    for (key, passed) in keys.iter().zip(passed) {
+                        let (start, end) = (starts[*key as usize], starts[*key as usize + 1]);
+                        *passed = (end - start).min(2) as u8;
+                        if *is_single && *passed > 1 {
+                            return Err(compiler::Error::SeveralRows.into());
+                        }
+                        if let Some(marks) = marks {
+                            marks.add_range(start, end);
+                        }
+                    }
+                }
+                matches.start(keys, starts);
+                while !self.is_done() {
+                    let BranchBuffers { keys, matches, .. } = &mut self.branches[number];
+                    if !matches.next(keys, starts) {
+                        break;
+                    }
+                    let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
+                    after.pick(before, &matches.copies, 0..number);
+                    std::mem::swap(&mut after.rows[number], &mut matches.rows);
+                    if has_filter {
+                        self.check(source, number, Some(()))?;
+                    }
+                    if self.steps[number + 1].count > 0 {
+                        self.copy(source, number + 1)?;
+                    }
+                }
             }
-            for (to, from) in after.rows.iter_mut().zip(&before.rows).take(number) {
-                unsafe { pick(to, from.as_ptr(), &self.copies) };
+        }
+        if is_checked && *keeps_all && !self.is_done() {
+            let BranchBuffers { passed, left, .. } = &mut self.branches[number];
+            left.clear();
+            left.extend(passed.iter().enumerate().filter(|(_, passed)| **passed == 0).map(|(i, _)| i as u32));
+            if !left.is_empty() {
+                let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
+                after.pick(before, left, 0..number);
+                after.rows[number].clear();
+                after.rows[number].resize(left.len(), table.rows as u32);
+                self.copy(source, number + 1)?;
             }
-            self.copy(source, number + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Only keeps the matches of a branch that pass its condition. `are_copies` tells whether a combination can have several.
+    fn check(&mut self, source: &mut dyn Columns, number: usize, are_copies: Option<()>) -> Result<()> {
+        let Branch { table, is_single, .. } = &self.shared.branches[number];
+        let BranchBuffers { matches, checker, passed, unused, .. } = &mut self.branches[number];
+        let after = &mut self.steps[number + 1];
+        let (batch, checker) = (&mut self.batch, checker.as_mut().expect("there's a condition"));
+        let rows = checker.run(&mut |position| batch.column(source, position), after)?;
+        let marks = self.shared.marks.as_ref().filter(|_| number == 0);
+        for row in rows {
+            let of_table = after.rows[number][*row as usize];
+            // If nothing has the same key, there's nothing to check.
+            if of_table == table.rows as u32 {
+                continue;
+            }
+            let copy = are_copies.map_or(*row, |()| matches.copies[*row as usize]) as usize;
+            passed[copy] = (passed[copy] + 1).min(2);
+            if *is_single && passed[copy] > 1 {
+                return Err(compiler::Error::SeveralRows.into());
+            }
+            if let Some(marks) = marks {
+                marks.add_row(of_table);
+            }
+        }
+        if rows.len() < after.count || after.rows[number].contains(&(table.rows as u32)) {
+            // Those without any match are added later.
+            let is_match = |row: &&u32| after.rows[number][**row as usize] != table.rows as u32;
+            let rows: Vec<u32> = rows.iter().filter(is_match).copied().collect();
+            after.keep(&rows, 0..number + 1, unused);
         }
         Ok(())
     }
@@ -221,9 +318,13 @@ impl<'a, S: Sink> Worker<'a, S> {
     }
 
     fn find_keys(&mut self, source: &mut dyn Columns, number: usize, first: First) -> Result<()> {
-        let Combinations { count, scanned, rows } = &self.steps[number];
-        let keys = &mut self.keys[number];
+        let Combinations { count, scanned, without_scanned, rows } = &self.steps[number];
+        let keys = &mut self.branches[number].keys;
         match first {
+            First::Scan(_) if *without_scanned => {
+                keys.clear();
+                keys.resize(*count, self.shared.branches[number].table.no_match());
+            }
             First::Scan(position) => {
                 let matches = self.batch.column(source, position)?.values.cast::<u32>();
                 match scanned {
@@ -247,63 +348,23 @@ impl<'a, S: Sink> Worker<'a, S> {
         {
             return Err(compiler::Error::Unsupported(format!("this query if there are more than {most} rows after joining")).into());
         }
-        let mut joined = JoinedBatch { shared, batch, source, rows, picked, positions };
+        let mut joined = JoinedBatch { sources: &shared.sources, scan: &mut |position| batch.column(source, position), rows, picked, positions };
         unsafe { inner.batch(&mut joined, rows.count) }
-    }
-}
-
-/// A batch with the columns of all tables.
-struct JoinedBatch<'a, 'b> {
-    shared: &'b Copies<'a>,
-    batch: &'b mut Batch<'a>,
-    source: &'b mut dyn Columns,
-    rows: &'b Combinations,
-    picked: &'b mut [Picked],
-    positions: &'b mut Vec<u32>,
-}
-
-impl JoinedBatch<'_, '_> {
-    /// The values of a column in some of the rows, or in all of them.
-    fn read(&mut self, column: usize, some: Option<&[u32]>) -> Result<ColumnBatch> {
-        let (values, rows) = match &self.shared.sources[column] {
-            Source::Scan(position) => (self.batch.column(self.source, *position)?, self.rows.scanned.as_ref()),
-            Source::Branch(branch, values) => (*values, Some(&self.rows.rows[*branch])),
-            Source::None => unreachable!("calculated columns aren't read"),
-        };
-        let positions = match (some, rows) {
-            (None, None) => return Ok(values),
-            (None, Some(rows)) => rows,
-            (Some(some), None) => some,
-            (Some(some), Some(rows)) => {
-                unsafe { pick(self.positions, rows.as_ptr(), some) };
-                &*self.positions
-            }
-        };
-        Ok(self.picked[column].pick(values, self.shared.types[column], positions))
-    }
-}
-
-impl Columns for JoinedBatch<'_, '_> {
-    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        self.read(column, None)
-    }
-
-    fn some(&mut self, column: usize, rows: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
-        self.read(column, Some(rows)).map(Some)
     }
 }
 
 impl<S: Sink> Sink for Worker<'_, S> {
     fn start_morsel(&mut self, number: usize) {
         self.morsel = number;
+        self.shared.last_morsel.fetch_max(number, Relaxed);
         self.inner.start_morsel(number);
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
         if left > 0 {
-            self.steps[0].count = left;
-            self.steps[0].scanned = None;
+            let first = &mut self.steps[0];
+            (first.count, first.scanned, first.without_scanned) = (left, None, false);
             self.copy(columns, 0)?;
         }
         self.batch.end(left);

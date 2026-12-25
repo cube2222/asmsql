@@ -54,6 +54,7 @@ pub fn of_narrow(f: &mut Builder, function: FloatFunction, floats: Val<S4>) -> V
         FloatFunction::Abs => f.fabs_4s(floats),
         FloatFunction::Floor => f.frintm_4s(floats),
         FloatFunction::Ceil => f.frintp_4s(floats),
+        FloatFunction::SquareRoot => f.fsqrt_4s(floats),
         FloatFunction::Round(0) => f.frinta_4s(floats),
         // In between, 32 bits aren't enough.
         FloatFunction::Round(_) => {
@@ -68,6 +69,7 @@ pub fn of_wide(f: &mut Builder, function: FloatFunction, floats: Val<D2>) -> Val
         FloatFunction::Abs => f.fabs_2d(floats),
         FloatFunction::Floor => f.frintm_2d(floats),
         FloatFunction::Ceil => f.frintp_2d(floats),
+        FloatFunction::SquareRoot => f.fsqrt_2d(floats),
         FloatFunction::Round(0) => f.frinta_2d(floats),
         FloatFunction::Round(digits) => rounded(f, floats, digits),
     }

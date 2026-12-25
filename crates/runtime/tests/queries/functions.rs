@@ -1,7 +1,8 @@
 //! Functions where random queries aren't enough, because single values matter.
 
 use crate::{common::*, expressions::check_rows_and_batches};
-use runtime::{Error, MemoryColumn, MemoryTable, Type};
+use runtime::{Error, MemoryColumn, MemoryTable, Type, Value};
+use std::collections::BTreeMap;
 
 fn float_column(values: impl IntoIterator<Item = f64>) -> MemoryColumn {
     MemoryColumn::typed(Type::Float64, &values.into_iter().map(|float| float.to_bits() as i64).collect::<Vec<_>>())
@@ -215,4 +216,122 @@ fn casting_text() {
     assert_eq!(wrong("SELECT CAST((SELECT max(s) FROM t) AS INT) + n FROM t"), "'yes' to INTEGER");
     assert_eq!(wrong("SELECT CAST(max(s) AS INT) FROM t"), "'yes' to INTEGER");
     assert_eq!(wrong("SELECT CAST('x' AS INT) FROM t WHERE FALSE"), "'x' to INTEGER");
+}
+
+const SPREADS: [&str; 4] = ["stddev", "stddev_pop", "variance", "var_pop"];
+
+/// What these are for whole numbers, each of which stands for `unit`. The sums are exact.
+fn exact_spreads(numbers: &[i64], unit: f64) -> [Option<f64>; 4] {
+    let count = numbers.len() as i128;
+    let distances = || numbers.iter().map(|number| *number as i128 - numbers[0] as i128);
+    let squares = count * distances().map(|distance| distance * distance).sum::<i128>() - distances().sum::<i128>().pow(2);
+    let variance = |least: i128, by: i128| (count >= least).then(|| squares as f64 / (count * by) as f64 * unit * unit);
+    let [sample, all] = [variance(2, count - 1), variance(1, count)];
+    [sample.map(f64::sqrt), all.map(f64::sqrt), sample, all]
+}
+
+fn check_spreads(context: &str, ours: &[Option<Value>], expected: [Option<f64>; 4], error: f64) {
+    for ((ours, expected), name) in ours.iter().zip(expected).zip(SPREADS) {
+        let ours = ours.as_ref().map(|value| if let Value::Float64(float) = value { *float } else { panic!("{value} is not a float") });
+        let is_close = match (ours, expected) {
+            // If all values are the same, the result is exactly 0.
+            (Some(ours), Some(expected)) => (ours - expected).abs() <= error * expected,
+            (ours, expected) => ours.is_none() && expected.is_none(),
+        };
+        assert!(is_close, "{context}: {name} is {ours:?} instead of {expected:?}");
+    }
+}
+
+/// Values of all types that are close to 0 or far away from it, close together or not, and with nulls. In one group, a few, or many.
+#[test]
+fn spreads() {
+    let mut random = Random(20);
+    let decimal = |digits, scale| Type::Decimal { digits, scale };
+    // Where the values are, how far apart, and what one of them stands for. Floats are whole numbers of 1024ths, which are exact.
+    let kinds = [
+        ("small", Type::Int32, 0, 100, 1.0), ("whole", Type::Int32, 0, i32::MAX as i64, 1.0), ("far", Type::Int64, 1_000_000_000_000, 1000, 1.0), ("wide", Type::Int64, 0, 1 << 40, 1.0), ("same", Type::Int64, 77, 0, 1.0),
+        ("price", decimal(15, 2), 50_000, 49_999, 0.01), ("long", decimal(18, 6), 1 << 58, 1 << 30, 1e-6), ("float", Type::Float64, 0, 1 << 20, 1.0 / 1024.0), ("far_float", Type::Float64, 1 << 40, 1 << 12, 1.0 / 1024.0),
+        ("same_float", Type::Float64, 12_345, 0, 1.0 / 1024.0), ("small_float", Type::Float32, 0, 1 << 20, 1.0 / 1024.0),
+    ];
+    for rows in [0, 1, 2, 9, 3000, 30_000] {
+        for groups in [1, 5, 2000] {
+            let keys: Vec<i64> = (0..rows).map(|_| random.below(groups) as i64).collect();
+            let mut columns = vec![("k".to_string(), MemoryColumn::int64(&keys)), ("n".to_string(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>()))];
+            let mut all = vec![];
+            for (name, ty, middle, distance, unit) in kinds {
+                for has_nulls in [false, true] {
+                    let mut value = || middle + (random.next() as i128 % (2 * distance as i128 + 1) - distance as i128) as i64;
+                    let numbers: Vec<i64> = (0..rows).map(|_| value()).collect();
+                    let numbers: Vec<Option<i64>> = numbers.into_iter().map(|number| (!has_nulls || random.below(4) > 0).then_some(number)).collect();
+                    let bits = |number: i64| match ty {
+                        Type::Float64 => (number as f64 * unit).to_bits() as i64,
+                        Type::Float32 => ((number as f64 * unit) as f32).to_bits() as i32 as i64,
+                        _ => number,
+                    };
+                    let name = format!("{name}{}", if has_nulls { "_n" } else { "" });
+                    let values: Vec<Option<i64>> = numbers.iter().map(|number| number.map(bits)).collect();
+                    columns.push((name.clone(), MemoryColumn::nullable(ty, &values)));
+                    // The others have exact sums. Squares of floats all end with the same few bits here, so adding up many of them always rounds in the
+                    // same direction.
+                    all.push((name, numbers, unit, if ty.is_float() || distance > 1 << 32 { 1e-11 } else { 1e-14 }));
+                }
+            }
+            for (engine_name, mut engine) in grouping_engines() {
+                engine.add("t", MemoryTable::new(columns.clone()));
+                for (name, numbers, unit, error) in &all {
+                    for (distinct, filter) in [("", 1), ("DISTINCT ", 1), ("", 3)] {
+                        let list = SPREADS.map(|function| format!("{function}({distinct}{name})")).join(", ");
+                        let passes = |row: usize| row.is_multiple_of(filter);
+                        let mut by_key: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+                        for (row, number) in numbers.iter().enumerate().filter(|(row, _)| passes(*row)) {
+                            by_key.entry(keys[row]).or_default().extend(number);
+                        }
+                        let mut everything: Vec<i64> = by_key.values().flatten().copied().collect();
+                        if !distinct.is_empty() {
+                            for values in by_key.values_mut().chain([&mut everything]) {
+                                values.sort();
+                                values.dedup();
+                            }
+                        }
+                        let context = format!("{engine_name}, {rows} rows, {groups} groups, {list}, every {filter}. row");
+                        let total = engine.query(&format!("SELECT {list} FROM t WHERE n % {filter} = 0")).unwrap();
+                        check_spreads(&context, &total.rows.iter().next().unwrap().collect::<Vec<_>>(), exact_spreads(&everything, *unit), *error);
+                        let result = engine.query(&format!("SELECT k, {list}, count(*) FROM t WHERE n % {filter} = 0 GROUP BY k ORDER BY k")).unwrap();
+                        assert_eq!(result.rows.iter().count(), by_key.len(), "{context}");
+                        for (row, (key, values)) in result.rows.iter().zip(&by_key) {
+                            let row: Vec<Option<Value>> = row.collect();
+                            assert_eq!(row[0].as_ref().map(|key| key.to_string()), Some(key.to_string()), "{context}");
+                            check_spreads(&format!("{context}, group {key}"), &row[1..5], exact_spreads(values, *unit), *error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unusual_spreads() {
+    let floats = [f64::INFINITY, 1e200, f64::NAN, 3.0, 5.0];
+    let columns = [("f", float_column(floats)), ("n", MemoryColumn::int64(&[1, 2, 3, 4, 5])), ("m", MemoryColumn::int64(&[1000000001, 1000000002, 1000000003, i64::MIN, i64::MAX]))];
+    let row = |sql: &str| {
+        let mut engine = engine();
+        engine.add("t", MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
+        let result = engine.query(sql).unwrap();
+        result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(";")
+    };
+    for (sql, expected) in [
+        ("SELECT stddev(m), stddev(m::DOUBLE), var_pop(m) * 3 FROM t WHERE n < 4", "1.0 1.0 2.0"),
+        ("SELECT stddev(f), stddev_pop(f) FROM t WHERE n = 1 OR n = 4", "nan nan"),
+        ("SELECT stddev_pop(f), stddev(f) FROM t WHERE n = 1", "nan NULL"),
+        ("SELECT var_pop(f) FROM t WHERE n > 2", "nan"),
+        ("SELECT stddev(f), variance(f), var_samp(f), stddev_samp(f) FROM t WHERE n > 3", "1.4142135623730951 2.0 2.0 1.4142135623730951"),
+        ("SELECT var_pop(m) > 8.5e37 AND var_pop(m) < 8.6e37 FROM t WHERE n > 3", "true"),
+        ("SELECT n % 2 AS k, stddev(n), stddev_pop(n + 0.5) FROM t GROUP BY k ORDER BY k", "0 1.4142135623730951 1.0;1 2.0 1.632993161855452"),
+        ("SELECT n FROM t GROUP BY n HAVING stddev(n) IS NULL AND stddev_pop(n) = 0 ORDER BY n LIMIT 1", "1"),
+        ("SELECT stddev(n) FROM t WHERE n > 9", "NULL"),
+        ("SELECT stddev(c) FROM (SELECT count(*) AS c FROM t GROUP BY n % 2)", "0.7071067811865476"),
+    ] {
+        assert_eq!(row(sql), expected, "{sql}");
+    }
 }

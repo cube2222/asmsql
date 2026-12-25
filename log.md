@@ -2,6 +2,89 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 09:11: a type for JSON, step 1 of 3
+
+- **Nested JSON has a type of its own now,** and you can get values out: `n->'x'`, `n->>'x'`, `n.x.y`, `n['x']`, `n->'$.list[1]'`, in any depth. It works in filters, groups, joins and subqueries.
+- **`text::JSON`** works as well, and checks that the text is valid.
+- **Reading JSON files without nested fields** is as fast as before, within 0.6%.
+- **A choice for you to look at:** `n->>'x'::INTEGER` casts the field for us, while DuckDB casts `'x'`. With brackets, both do the same.
+- **Next for JSON:** comparing fields that have several types, such as `m = 5`, and casts right from the field.
+
+**Not merged yet, but close:**
+
+- **Range joins** such as `l.v BETWEEN s.id AND s.id + 2` went from 18.6 s of CPU time to 0.27 s, and DuckDB takes 12.1. On the five queries that were measured, we take 2 to 46 times less than DuckDB now.
+- **`median`** works, with 1.9 to 14 times less CPU time than in DuckDB.
+
+[How the JSON type works](research/20261225-json-type-plan.md#the-first-step-as-built)
+
+## 08:48: subqueries, and all of TPC-H
+
+- **All 22 TPC-H queries run,** and all of them return the same as DuckDB. So do 61 of TPC-DS's 99, which are part of the tests now. The other 38 need `UNION` and the like (23), window functions (11), or `ROLLUP` (4).
+- **Subqueries work nearly everywhere:** as values, with `EXISTS`, `IN`, `ANY` and `ALL`, in `ON`, as `LATERAL`, with a `LIMIT` for each outer row, nested to any depth, and also if they're only connected by an inequality.
+- **5,000 random queries** match DuckDB, each run in four different ways.
+- **Three rare kinds** are still missing, and `(SELECT a.x)` without a `FROM` crashes. All of that is written and being tested.
+- **To check: TPC-H's Q6 may have got slower today,** by 5% in one measurement and 30% in another. The machine is too busy to say, so that's being measured more carefully.
+- **Next:** `median`, which works and is in its last test run, and then `UNION`, `INTERSECT` and `EXCEPT`.
+
+[How it works](research/20261225-subqueries-plan.md#all-other-subqueries-as-built)
+
+## 08:24: `stddev` and the variance
+
+- **`stddev`, `variance` and their variants work,** for whole numbers, decimals and floats, also with `DISTINCT` and in groups. All tests pass, and it's pushed.
+- **They're more exact than the usual way** if values are close together but far from 0. For values around a billion, the error is 3e-13 instead of 5e-8. For whole numbers and decimals, the sums are exact unless the values are more than 2^32 apart.
+- **How fast whole queries are** hasn't been measured yet.
+- **Next to merge:** all other subqueries. That merge is being tested now. `median` is written, and its agent is testing it.
+
+[Details](research/20261225-more-functions-plan.md#how-they-work)
+
+## 08:01: the joins are right, and everything is pushed
+
+- **Three wrong results in the new joins are fixed.** Besides the one with `EXISTS`, there were two where outer joins lost rows in special cases. All three were found by random tests, which got a lot harder: 1,439 random queries pass, each in 17 different orders, compared with DuckDB.
+- **None of these was ever on GitHub.** Now everything is: all kinds of joins, casts from text, and our own zstd.
+- **14 of TPC-H's 22 queries run,** with Q13 as the newest one. In the subquery agent's version, it's all 22, and 59 of TPC-DS's 99. That comes next.
+- **Something to look at:** `ON a.x * 2 > b.y` calculates with 64 bits now, so it doesn't overflow like other calculations with 32-bit integers. An error would depend on the order of the join. A test had to change for that.
+- **Next to merge:** `stddev` and the variance, which are done. `median` is being tested.
+
+## 07:28: our own zstd is in
+
+**Whole queries on zstd files take 1.34 times less CPU time than with the C library,** and none takes more. That holds at all compression levels that were tried, and for files from DuckDB and PyArrow.
+
+- **We're ahead of DuckDB and DataFusion on all 33 queries,** by 1.38 to 2.82x. With the C library, some were ties.
+- **The trick:** up to four blocks at once on one core. Within a block, each step has to wait for the one before, so the CPU has time for others. The same idea made our first Snappy version fast.
+- **The C library is only used in tests now.**
+- **A bug in our register allocator came up on the way:** a constant that only unreachable code uses could overwrite a parameter. It's fixed, and 390,000 random programs passed after that.
+
+[All results](research/20261225-zstd-plan.md#results)
+
+It's on `main`, but not pushed, because of the wrong result in the joins that's described below. The fix for that is being tested.
+
+## 06:58: all kinds of joins, and casts from text
+
+- **`LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI` and `NATURAL JOIN` work,** in any mix, with any conditions. So do joins without an equality, such as `ON a.x < b.x`.
+- **Most of them are faster than in both other engines,** by up to 3.2x. Inner joins didn't get slower.
+- **We lose where there's no equality:** `ON a.x < b.x` takes us 52 ms, and DuckDB 30. The agent is working on that now.
+- **Casts from text work,** also as `TRY_CAST`. The error names the value that couldn't be converted.
+- **One bug found while merging:** a kernel for decimals could read 32 bytes before its own table, for text with exactly 16 digits before the point. Results were right, but it could have crashed. It's fixed.
+
+**It isn't pushed yet, for two reasons:**
+
+- **A wrong result in the new joins,** which the subquery agent's random tests found. If a table is marked by two joins with the same key, and one of them also has a range, rows with null there can lose their match in the other one. For example, with two `EXISTS` in the same `SELECT`. The fix is being tested.
+- **One test fails,** but that's a mistake in the test, which sometimes can't make up another order for a join of nine tables.
+
+## 06:26: an hour lost
+
+**The machine ran out of memory, and nothing moved from 05:33 to 06:25.** I had started a fifth agent. Together, they ran six compilers and several large tests at once, which is too much for 15 GB. Builds of two minutes took 50.
+
+That was my mistake, and I also noticed it late. Now only two builds or large tests run at the same time, and the others wait for their turn. Nothing is lost except for the time.
+
+**Where things are:**
+
+- **Subqueries:** all 22 TPC-H queries run in the agent's version, and 52 of TPC-DS's 99, all with DuckDB's results. That waits for the joins.
+- **Joins:** all kinds work, also without an equality. The agent is testing, and merging the newest `main`.
+- **Casts from text** are done, and being tested for `main`.
+- **zstd:** our own decompressor is close to done.
+- **The JSON type** has just started.
+
 ## 05:03: subqueries, `WITH`, `VALUES` and `SELECT 42`
 
 **Every subquery that doesn't depend on the outer query works now:**

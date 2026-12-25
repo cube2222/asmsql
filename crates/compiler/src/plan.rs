@@ -233,6 +233,13 @@ pub enum JoinTree {
     Other { kind: JoinKind, left: Box<JoinTree>, right: Box<JoinTree>, on: Option<Expr> },
 }
 
+/// A single row without columns.
+impl Default for JoinTree {
+    fn default() -> Self {
+        JoinTree::Inner { parts: vec![], on: None }
+    }
+}
+
 /// Which rows a join returns. If it's `Semi`, `Anti`, `Mark` or `In`, the columns of the right side can only be used in its condition.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinKind {
@@ -260,6 +267,36 @@ impl JoinTree {
             JoinTree::Table(input) => vec![*input],
             JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.tables()).collect(),
             JoinTree::Other { left, right, .. } => [left.tables(), right.tables()].concat(),
+        }
+    }
+
+    /// The inputs that say whether there's a match.
+    pub fn marks(&self) -> Vec<usize> {
+        match self {
+            JoinTree::Table(_) => vec![],
+            JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.marks()).collect(),
+            JoinTree::Other { kind, left, right, .. } => {
+                let own = if let JoinKind::Mark(input) | JoinKind::In(input, _) = kind { vec![*input] } else { vec![] };
+                [left.marks(), right.marks(), own].concat()
+            }
+        }
+    }
+
+    /// The same tree where inputs and columns have other numbers.
+    pub fn renumbered(self, input: &dyn Fn(usize) -> usize, column: &dyn Fn(usize) -> usize) -> JoinTree {
+        let of = |expr: Expr| expr.map_columns(column);
+        match self {
+            JoinTree::Table(number) => JoinTree::Table(input(number)),
+            JoinTree::Inner { parts, on } => JoinTree::Inner { parts: parts.into_iter().map(|part| part.renumbered(input, column)).collect(), on: on.map(of) },
+            JoinTree::Other { kind, left, right, on } => {
+                let kind = match kind {
+                    JoinKind::Mark(number) => JoinKind::Mark(input(number)),
+                    JoinKind::In(number, value) => JoinKind::In(input(number), of(value)),
+                    kind => kind,
+                };
+                let [left, right] = [left, right].map(|side| Box::new(side.renumbered(input, column)));
+                JoinTree::Other { kind, left, right, on: on.map(of) }
+            }
         }
     }
 
@@ -664,15 +701,8 @@ impl Expr {
         Expr::boolean(ExprKind::Compare { op, left: Box::new(left), right: Box::new(right) })
     }
 
-    /// The same for text. Comparing it with a constant is a function of it. If neither side is one, an equality stays whole, because it can be
-    /// what connects two tables.
+    /// The same for text. Comparing it with a constant is a function of it.
     pub fn compare_texts(op: Comparison, left: Expr, right: Expr) -> Expr {
-        let is_constant = |text: &Expr| matches!(text.kind, ExprKind::Null | ExprKind::Text(_));
-        if op == Comparison::Eq && !is_constant(&left) && !is_constant(&right) { Expr::compare(op, left, right) } else { Expr::compare_each_text(op, left, right) }
-    }
-
-    /// Compares everything that `CASE` can pick on its own.
-    fn compare_each_text(op: Comparison, left: Expr, right: Expr) -> Expr {
         left.for_each_case(&|left| {
             right.clone().for_each_case(&|right| match (&left.kind, &right.kind) {
                 (ExprKind::Null, _) | (_, ExprKind::Null) => Expr::null(Type::Boolean),
@@ -924,7 +954,7 @@ impl Expr {
             ExprKind::Rest(text) if !text.is_like_column() => return (**text).clone().rest(),
             ExprKind::OfText { function, value } if !value.is_like_column() => return Expr::of_text(function.clone(), (**value).clone()),
             ExprKind::Compare { op, left, right } if expr.compares_texts() && !(left.is_like_column() && right.is_like_column()) => {
-                return Expr::compare_each_text(*op, (**left).clone(), (**right).clone());
+                return Expr::compare_texts(*op, (**left).clone(), (**right).clone());
             }
             // All that matters is whether one of the columns is null.
             ExprKind::IsNull(value) if value.is_strict() && !matches!(value.kind, ExprKind::Column(_)) => {
@@ -1408,6 +1438,14 @@ impl TextCondition {
     }
 }
 
+/// The variance, or its square root, which is the standard deviation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spread {
+    /// Whether the values are only some of those that it should be about. Then it's a bit larger, and there have to be two of them.
+    pub of_sample: bool,
+    pub is_root: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Aggregate {
     CountRows,
@@ -1418,7 +1456,9 @@ pub enum Aggregate {
     Average(Expr),
     Min(Expr),
     Max(Expr),
-    /// A count, a sum or an average where each value only counts once.
+    /// How far the values are from their average. That's a float with 64 bits, and null if there are too few values.
+    Spread { of: Expr, kind: Spread },
+    /// A count, a sum, an average or a spread where each value only counts once.
     Distinct(Box<Aggregate>),
 }
 
@@ -1429,7 +1469,7 @@ impl Aggregate {
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
-            Aggregate::Average(_) => Type::Float64,
+            Aggregate::Average(_) | Aggregate::Spread { .. } => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) => value.ty,
         }
     }
@@ -1439,6 +1479,7 @@ impl Aggregate {
         match self {
             Aggregate::CountRows => None,
             Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) => Some(value),
+            Aggregate::Spread { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
         }
     }
@@ -1450,6 +1491,7 @@ impl Aggregate {
             Aggregate::Count(value) => Aggregate::Count(change(value)),
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
+            Aggregate::Spread { of, kind } => Aggregate::Spread { of: change(of), kind: *kind },
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
             Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),

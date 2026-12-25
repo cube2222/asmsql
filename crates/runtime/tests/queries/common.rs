@@ -573,6 +573,8 @@ fn duckdb_with_errors(script: &str) -> (String, String) {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
+    // Several tests run at the same time, and each of them can start this.
+    let script = &format!("SET threads = 1;\nSET memory_limit = '2GB';\n{script}");
     // Both sides would wait for each other if nobody reads the output meanwhile.
     let output = std::thread::scope(|scope| {
         scope.spawn(move || input.write_all(script.as_bytes()).unwrap());

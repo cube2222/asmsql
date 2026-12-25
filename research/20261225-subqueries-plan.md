@@ -2,7 +2,7 @@
 
 For the last part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries). Kuba asked for this plan on 2026-12-25.
 
-**Status:** Kuba agreed to it on 2026-12-25, including all of the [choices](#choices). It's the second version. The first one left some kinds of subqueries out, but Kuba wants it done properly right away, with support for everything that DuckDB can do. The [first step](#subqueries-on-their-own-as-built) for subqueries is built, and two agents are working on the others.
+**Status:** Kuba agreed to it on 2026-12-25, including all of the [choices](#choices). It's the second version. The first one left some kinds of subqueries out, but Kuba wants it done properly right away, with support for everything that DuckDB can do. [Subqueries on their own](#subqueries-on-their-own-as-built) are built, and so are [those that depend on the outer query](#all-other-subqueries-as-built). What's left is the way for a single inequality, and measuring everything.
 
 Simple subqueries in `FROM`, which only choose, calculate and filter rows, are [merged into the query around them](20261224-joins-plan.md#simple-subqueries) already. This plan is about all others.
 
@@ -310,6 +310,35 @@ Subqueries within subqueries are part of every step for the second agent, as far
 - **Errors:** if a condition of the outer query removes a group by its key, an error in that group doesn't count, as [planned](#what-has-to-be-right).
 
 **Not measured yet:** how fast they are, and whether very short queries got slower.
+
+## All other subqueries, as built
+
+**Built** on 2026-12-25: single values, `EXISTS`, `IN`, `ANY` and `ALL`, in every place, at any depth, and connected with the outer query in any way. Also `LIMIT` for each outer row, `LATERAL`, also without the word, and subqueries in `ON`.
+
+- **All 22 TPC-H queries run,** and 61 of TPC-DS's 99. The other 38 need `UNION` and the like (23), window functions (11) or `ROLLUP` (4). All that run return the same rows as DuckDB.
+- **5,000 random queries** gave the same results as DuckDB, each in four ways: with and without filters from outside, for all keys or only for the outer values, and with the tables in other orders.
+- **Each subquery adds columns to the rows of the query around it,** such as its value, or whether it has a match. Everything after that sees them as normal columns.
+- **Filters from outside:** a table with a condition is read first if it isn't larger than the subquery's own tables. If at most a third of its rows are left, its keys filter the subquery, as [planned](#only-whats-needed). If there turn out to be more, that stops right there, and the subquery runs without the filter.
+- **If a subquery fails for a key that maybe nobody needs,** the statement is planned again, and it only runs for the values that outer rows have. What was calculated before that is kept.
+- **A result that's used several times** is calculated once, without conditions from any of its uses.
+
+**What the filters save, a first look:** CPU time of whole processes in ms, on a busy machine:
+
+| | Without | With |
+|---|---|---|
+| Q2 | 34 | 26 |
+| Q17 | 121 | 88 |
+| Q20 | 80 | 53 |
+
+On synthetic data, it's up to 3 times less if 0.1% of the keys are needed, and about the same from 30% on.
+
+**What isn't supported yet,** with a clear error. DuckDB can do all three, and they're being added:
+
+- a subquery in `ON` of a `FULL JOIN` that is about both sides
+- a `FULL JOIN` within a subquery whose condition uses the outer query
+- an aggregate that's only about the outer query, such as `(SELECT sum(a.x) FROM b)`
+
+`LATERAL` on the right of a `RIGHT JOIN` or `FULL JOIN` doesn't work in DuckDB either.
 
 ## Testing
 

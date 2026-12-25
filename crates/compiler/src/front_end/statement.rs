@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, subqueries::{Context, id}, unsupported};
+use super::{Clauses, subqueries::{Carried, Context, id}, unsupported};
 use crate::{Error, Known, Origin, Program, Query, Result, Schema, SubqueryId};
 use sqlparser::{
     ast::{self, ObjectNamePart, SetExpr, Visit, VisitMut, Visitor, VisitorMut},
@@ -33,7 +33,7 @@ impl Statement {
     /// Everything that has to run. The schemas are in the order of the tables.
     pub fn program(&self, schemas: &[Schema], known: &Known) -> Result<Program> {
         let context = Context::new(&self.tables, schemas, known);
-        let root = Clauses::new(&self.query, &[])?.resolve(&context, None)?;
+        let root = Clauses::new(&self.query, &[])?.resolve(&context, None, &Carried::default())?;
         let root = context.add(root);
         let (queries, first) = context.into_queries();
         Ok(Program::new(queries, root, first))

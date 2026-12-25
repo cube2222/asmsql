@@ -13,7 +13,7 @@
 
 use crate::{Expr, ExprKind, JoinInput, Plan, Schema, SortKey, Type};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::Arc,
 };
@@ -38,8 +38,24 @@ pub struct Query {
     pub names: Vec<String>,
     /// Which of these its plan really makes.
     pub outputs: Vec<usize>,
-    /// If others can read its result as well, now or in a later program.
+    /// How many others read its result.
+    pub uses: usize,
+    /// If its result can be needed by a later program as well.
     pub shared: Option<SubqueryId>,
+    /// If only some rows of each group are needed.
+    pub first_of_each: Option<FirstOfEach>,
+    /// If it calculates more than what's needed, so that it may fail for no reason. Then the subquery has to run in another way, see
+    /// [`Known::failed`].
+    pub can_fail_without_reason: Option<SubqueryId>,
+}
+
+/// A limit for all rows that have the same values in the last columns of the result. They come after each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirstOfEach {
+    /// How many columns that are.
+    pub columns: usize,
+    pub offset: usize,
+    pub rows: Option<usize>,
 }
 
 /// Where the rows of a table come from.
@@ -93,11 +109,15 @@ pub struct Known {
     pub values: HashMap<SubqueryId, Expr>,
     /// Results that are still there, with the columns that these have.
     pub results: HashMap<SubqueryId, Schema>,
+    /// Those that failed when they ran for all of their keys. They only run for the ones that outer rows have then.
+    pub failed: HashSet<SubqueryId>,
+    /// Whether all of them should do that. For tests.
+    pub all_failed: bool,
 }
 
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, shared: None }
+        Query { plan, outputs: (0..names.len()).collect(), names, uses: 0, shared: None, first_of_each: None, can_fail_without_reason: None }
     }
 
     /// Of the columns that its plan makes.
@@ -128,6 +148,7 @@ impl Program {
             // What several ones read is only calculated once.
             if uses[inner] == 1
                 && queries[inner].shared.is_none()
+                && queries[inner].first_of_each.is_none()
                 && let Some(plan) = queries[number].plan.over(&queries[inner].plan)
             {
                 queries[number].plan = plan;
@@ -144,16 +165,22 @@ impl Program {
     /// Goes backwards from what's needed in the end.
     fn remove_unused(&mut self) {
         let mut used: Vec<Option<BTreeSet<usize>>> = vec![None; self.queries.len()];
+        let mut uses = vec![0; self.queries.len()];
         for number in self.first.iter().map(|first| first.query).chain([self.root]) {
             used[number] = Some((0..self.queries[number].names.len()).collect());
         }
         for number in (0..self.queries.len()).rev() {
             let query = &mut self.queries[number];
             // Nothing asks for the others.
-            let Some(outputs) = used[number].take() else { continue };
+            let Some(mut outputs) = used[number].take() else { continue };
+            if let Some(FirstOfEach { columns, .. }) = query.first_of_each {
+                outputs.extend(query.names.len() - columns..query.names.len());
+            }
             let columns = query.plan.keep_columns(&outputs);
             query.outputs = outputs.into_iter().collect();
+            query.uses = uses[number];
             for (number, range) in query.plan.queries() {
+                uses[number] += 1;
                 used[number].get_or_insert_default().extend(columns.range(range.clone()).map(|column| column - range.start));
             }
         }
@@ -253,7 +280,7 @@ impl Plan {
     }
 
     /// The same operator over another input, and with other expressions.
-    fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
+    pub(crate) fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
         let input = Box::new(input);
         let all = |exprs: &[Expr]| exprs.iter().map(change).collect();
         match self {
@@ -298,7 +325,7 @@ impl Plan {
 
     /// Removes the columns of the result that aren't among these, and all aggregates that aren't needed anymore. Returns which columns
     /// of the tables still are.
-    fn keep_columns(&mut self, outputs: &BTreeSet<usize>) -> BTreeSet<usize> {
+    pub(crate) fn keep_columns(&mut self, outputs: &BTreeSet<usize>) -> BTreeSet<usize> {
         let Plan::Project { input, columns } = self else { unreachable!("the front end picks columns at the end") };
         let mut number = 0;
         columns.retain(|_| {
@@ -355,11 +382,78 @@ impl Plan {
 }
 
 /// All operators but the tables, starting with the one next to them.
-fn operators(plan: &Plan) -> Vec<&Plan> {
+pub(crate) fn operators(plan: &Plan) -> Vec<&Plan> {
     let mut all = match plan {
         Plan::Scan { .. } | Plan::Join { .. } => return vec![],
         Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => operators(input),
     };
     all.push(plan);
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Column, Statement};
+
+    /// All tables have the numbers `k` and `x`.
+    fn program(sql: &str) -> Program {
+        let statement = Statement::new(sql).unwrap();
+        let columns = ["k", "x"].map(|name| Column::new(name, Type::Int64, true)).to_vec();
+        let schemas = vec![Schema { most_rows: 100, estimated_rows: 100, columns, unsupported: vec![] }; statement.tables().len()];
+        statement.program(&schemas, &Known::default()).unwrap()
+    }
+
+    /// The operators of a query, from its tables on. `Query` is the result of another one.
+    fn shape(program: &Program, number: usize) -> String {
+        let plan = &program.queries[number].plan;
+        let start = match plan.source() {
+            Plan::Scan { origin: Origin::Query(_), .. } => "Query",
+            Plan::Scan { .. } => "Scan",
+            _ => "Join",
+        };
+        let name = |operator: &&Plan| format!("{operator:?}").split(' ').next().unwrap().to_string();
+        [start.to_string()].into_iter().chain(operators(plan).iter().map(name)).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn queries_are_merged() {
+        let root = |sql: &str| {
+            let program = program(sql);
+            shape(&program, program.root)
+        };
+        assert_eq!(root("SELECT max(n) FROM (SELECT count(*) AS n FROM a GROUP BY k) AS t"), "Scan Aggregate Aggregate Project");
+        assert_eq!(root("SELECT n FROM (SELECT count(*) AS n FROM a GROUP BY k) AS t WHERE n > 5"), "Scan Aggregate Filter Project");
+        assert_eq!(root("SELECT x FROM (SELECT x FROM a ORDER BY k LIMIT 10) AS t LIMIT 5"), "Scan Sort Limit Project");
+        // Which rows the limit leaves is decided before the filter.
+        assert_eq!(root("SELECT x FROM (SELECT x FROM a ORDER BY k LIMIT 10) AS t WHERE x > 5"), "Query Filter Project");
+        assert_eq!(root("SELECT max(x) FROM (SELECT x FROM a LIMIT 10) AS t"), "Query Aggregate Project");
+        // Both read the same result.
+        assert_eq!(root("WITH t AS (SELECT k, count(*) AS n FROM a GROUP BY k) SELECT p.k FROM t AS p JOIN t AS q USING (k)"), "Join Project");
+    }
+
+    #[test]
+    fn unused_columns_are_removed() {
+        let program = program("SELECT n FROM (SELECT k, count(*) AS n, max(x) AS most FROM a GROUP BY k LIMIT 5) AS t WHERE n > 5");
+        let query = program.queries.iter().find(|query| query.uses == 1).unwrap();
+        assert_eq!(query.outputs, [1]);
+        let Some(Plan::Aggregate { aggregates, .. }) = operators(&query.plan).into_iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) else { panic!("{query:?}") };
+        assert_eq!(aggregates.len(), 1);
+    }
+
+    #[test]
+    fn conditions_go_below_groups() {
+        let shape = |sql: &str, column: usize| {
+            let mut program = program(sql);
+            let condition = Expr::compare(crate::Comparison::Gt, Expr::column(column, Type::Int64), Expr::constant(5, Type::Int64));
+            let root = &mut program.queries[program.root];
+            root.plan = root.plan.with_conditions(&[condition]);
+            self::shape(&program, program.root)
+        };
+        assert_eq!(shape("SELECT k, max(x) FROM a GROUP BY k", 0), "Scan Filter Aggregate Project");
+        assert_eq!(shape("SELECT k, max(x) FROM a GROUP BY k", 1), "Scan Aggregate Filter Project");
+        assert_eq!(shape("SELECT max(x) FROM a", 0), "Scan Aggregate Filter Project");
+        // It isn't possible after a limit, so the query around it checks it.
+        assert_eq!(shape("SELECT k FROM a LIMIT 5", 0), "Scan Limit Project");
+    }
 }

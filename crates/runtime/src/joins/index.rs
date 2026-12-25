@@ -14,7 +14,7 @@ use super::{
     places::Places,
 };
 use crate::{Result, kernels::key_finder, limit::Reservation, sink::BATCH};
-use compiler::{KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyRows, KeyShape, KeyState, ROWS_PER_STEP};
+use compiler::{KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, ROWS_PER_STEP};
 use std::{
     ptr::{null, null_mut},
     sync::{OnceLock, atomic::AtomicU64},
@@ -95,9 +95,9 @@ pub(super) const NO_KEYS: KeyState = KeyState {
 
 impl<'m> Index<'m> {
     /// The strings of the keys have to stay for as long as this is used.
-    pub fn new(building: &Building<'_, 'm>, key: &KeyRows, &JoinOptions { tables, filters, hash_mask, .. }: &JoinOptions) -> Result<(Self, Places<'m>)> {
-        let shape = KeyShape { width: key.width, texts: key.texts.clone(), hash_mask };
-        if key.width != 1 || building.rows == 0 || tables == Tables::Hashes {
+    pub fn new(building: &Building<'_, 'm>, width: usize, texts: &[usize], &JoinOptions { tables, filters, hash_mask, .. }: &JoinOptions) -> Result<(Self, Places<'m>)> {
+        let shape = KeyShape { width, texts: texts.to_vec(), hash_mask };
+        if width != 1 || building.rows == 0 || tables == Tables::Hashes {
             return Index::hash_table(building, shape, filters);
         }
         let (min, max) = building.key_range(0).expect("there are rows");

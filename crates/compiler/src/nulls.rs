@@ -39,20 +39,21 @@ impl Possible {
 impl Expr {
     /// Whether it's certainly null if these columns are.
     pub fn is_null_without(&self, is_missing: &dyn Fn(usize) -> bool) -> bool {
-        self.without(is_missing) == NULL
+        self.with(&|column| if is_missing(column) { NULL } else { ANY }) == NULL
     }
 
-    /// Whether a condition is never true if these columns are null.
-    pub fn needs(&self, is_missing: &dyn Fn(usize) -> bool) -> bool {
-        !self.without(is_missing).yes
+    /// Whether a condition is never true if some columns are null, and others are false.
+    pub fn needs(&self, is_missing: &dyn Fn(usize) -> bool, is_false: &dyn Fn(usize) -> bool) -> bool {
+        !self.with(&|column| if is_missing(column) { NULL } else if is_false(column) { NO } else { ANY }).yes
     }
 
-    fn without(&self, is_missing: &dyn Fn(usize) -> bool) -> Possible {
-        let of = |part: &Expr| part.without(is_missing);
+    /// What it can be, given the same for columns.
+    fn with(&self, column: &dyn Fn(usize) -> Possible) -> Possible {
+        let of = |part: &Expr| part.with(column);
         match &self.kind {
             ExprKind::Null => NULL,
-            ExprKind::Column(number) if is_missing(*number) => NULL,
-            ExprKind::Column(_) => ANY,
+            ExprKind::Column(number) => column(*number),
+            ExprKind::Unknown => ANY,
             ExprKind::Constant(0) if self.ty == Type::Boolean => NO,
             ExprKind::Constant(_) | ExprKind::Text(_) => YES,
             ExprKind::IsNull(value) => {
@@ -113,7 +114,7 @@ mod tests {
             (Expr::case(b.clone().is_null(), is(&a, 1), is(&a, 2)), false),
             (Expr::case(b.clone().is_present(), is(&a, 1), Expr::null(Type::Boolean)), true),
         ] {
-            assert_eq!(condition.needs(&is_missing), needs, "{condition:?}");
+            assert_eq!(condition.needs(&is_missing, &|_| false), needs, "{condition:?}");
         }
         let first = |first: &Expr, second: Expr| Expr::case(first.clone().is_present(), first.clone(), second);
         assert!(first(&b, Expr::null(Type::Int32)).is_null_without(&is_missing));

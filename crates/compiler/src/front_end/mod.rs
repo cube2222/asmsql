@@ -3,18 +3,21 @@
 pub(crate) mod dates;
 mod expression;
 mod json;
+mod level;
 mod statement;
 mod subqueries;
 mod tables;
 mod types;
 mod values;
 
-use crate::{Error, Expr, ExprKind, JoinTree, Plan, Query, Result, SortKey, Type, UnsupportedColumn};
+use crate::{Error, Expr, ExprKind, FirstOfEach, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, is_aggregate, predicate};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use statement::{Statement, parse};
 use std::ops::ControlFlow;
-use subqueries::{Around, Context, Outer};
+use level::Level;
+use std::{cell::RefCell, collections::BTreeSet};
+use subqueries::{Around, Carried, Context, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
 
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
@@ -100,58 +103,161 @@ impl<'a> Clauses<'a> {
 
     /// Whether it's about groups, or about all rows as a single one.
     fn is_grouped(&self) -> Result<bool> {
-        let mut aggregates = FindAggregate { subqueries: 0 };
-        let is_grouped = !keys(self.select)?.is_empty() || self.select.having.is_some();
-        Ok(is_grouped || self.select.projection.visit(&mut aggregates).is_break() || self.order_by.is_some_and(|keys| keys.visit(&mut aggregates).is_break()))
+        Ok(!keys(self.select)?.is_empty() || self.select.having.is_some() || !self.aggregates().is_empty())
     }
 
-    /// The tables with all conditions.
-    fn tables(&self, inputs: &mut Inputs, around: Around) -> Result<Tables> {
-        let tables = self.from.resolve(inputs, around)?;
-        let filter = self.select.selection.as_ref().map(|filter| predicate(filter, &mut tables.scope(around))).transpose()?;
-        Ok(tables.filtered(filter))
+    /// The aggregates in `SELECT`, `HAVING` and `ORDER BY`, each of them once.
+    fn aggregates(&self) -> Vec<ast::Expr> {
+        let mut aggregates = FindAggregates::default();
+        _ = self.select.projection.visit(&mut aggregates);
+        _ = self.select.having.visit(&mut aggregates);
+        _ = self.order_by.map(|keys| keys.visit(&mut aggregates));
+        aggregates.found
+    }
+
+    /// The conditions in `WHERE`, all of which have to be true.
+    fn conditions(&self) -> Vec<&'a ast::Expr> {
+        self.select.selection.iter().flat_map(conjuncts).collect()
+    }
+
+    /// Keeps the rows that pass all conditions but these. The ones without a subquery come first, so that there are fewer rows for the
+    /// others.
+    fn filter(&self, tables: &Tables, around: Around, left_out: &BTreeSet<usize>) -> Result<()> {
+        around.outer.inspect(|outer| outer.start(Part::Conditions));
+        let level = around.level.expect("the tables are known");
+        let conditions = self.conditions().into_iter().enumerate().filter(|(number, _)| !left_out.contains(number)).map(|(_, condition)| condition);
+        let (others, first): (Vec<&ast::Expr>, Vec<&ast::Expr>) = conditions.partition(|condition| has_subquery(condition));
+        first.into_iter().chain(others).try_for_each(|condition| {
+            level.filter(predicate(condition, &mut tables.scope(around))?);
+            Ok(())
+        })
     }
 
     /// The columns of a subquery that is only about rows, for the query around it, and where its rows come from.
     fn columns_of_rows(&self, inputs: &mut Inputs, context: &Context, outer: Option<&dyn Outer>) -> Result<(Columns, JoinTree)> {
-        let around = Around { context, named: &self.named, outer };
-        let tables = self.tables(inputs, around)?;
-        Ok((self.columns(&mut tables.scope(around))?, tables.tree))
+        let around = Around { context, named: &self.named, outer, level: None };
+        let mut own = inputs.after();
+        let tables = self.from.resolve(None, &mut own, around)?;
+        let level = Level::new(own, tables.tree.clone());
+        let around = Around { level: Some(&level), ..around };
+        self.filter(&tables, around, &BTreeSet::new())?;
+        let columns = self.columns(&mut tables.scope(around))?;
+        let (own, tree) = level.into_parts();
+        inputs.append(own);
+        Ok((columns, tree))
     }
 
-    fn resolve(&self, context: &Context, outer: Option<&dyn Outer>) -> Result<Query> {
+    /// The query that returns its columns, and after them the ones that it carries.
+    fn resolve(&self, context: &Context, outer: Option<&dyn Outer>, carried: &Carried) -> Result<Query> {
         // Subqueries can be nested deeper than what fits on the stack of a thread.
-        stacker::maybe_grow(256 << 10, 4 << 20, || self.resolve_here(context, outer))
+        stacker::maybe_grow(256 << 10, 4 << 20, || self.resolve_here(context, outer, carried))
     }
 
-    fn resolve_here(&self, context: &Context, outer: Option<&dyn Outer>) -> Result<Query> {
-        let around = Around { context, named: &self.named, outer };
+    fn resolve_here(&self, context: &Context, outer: Option<&dyn Outer>, carried: &Carried) -> Result<Query> {
         let mut inputs = Inputs::default();
-        let tables = self.tables(&mut inputs, around)?;
+        let values = carried.outer.as_ref().map(|values| {
+            let names = values.types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));
+            let (columns, tree) = inputs.add_table(Origin::Query(values.query), Schema::unknown(names));
+            let JoinTree::Table(table) = tree else { unreachable!("it's one table") };
+            FromValues { values, columns: columns.supported.into_iter().map(|column| column.expr).collect(), table, links: RefCell::default() }
+        });
+        let outer = values.as_ref().map(|values| values as &dyn Outer).or(outer);
+        let start = |part| outer.inspect(|outer| outer.start(part));
+        let around = Around { context, named: &self.named, outer, level: None };
+        start(Part::Tables);
+        let before = values.as_ref().map(|values| Tables::unnamed(JoinTree::Table(values.table)));
+        let tables = self.from.resolve(before, &mut inputs, around)?.filtered(values.as_ref().and_then(|values| values.links()));
+        let level = Level::new(inputs, tables.tree.clone());
+        let around = Around { level: Some(&level), ..around };
+        self.filter(&tables, around, &carried.left_out)?;
+
         let mut table = tables.scope(around);
-        let (input, (outputs, sort)) = if self.is_grouped()? {
-            let mut keys = vec![];
+        // What has to be the same as in the outer rows.
+        let own: Vec<Expr> = match &values {
+            Some(values) => values.columns.clone(),
+            None => carried.own.iter().map(|own| expression(own, &mut table)).collect::<Result<_>>()?,
+        };
+        let (input, mut outputs, sort, own) = if self.is_grouped()? {
+            start(Part::Groups);
+            let mut keys: Vec<Expr> = vec![];
             for key in self::keys(self.select)? {
                 let key = expression(self.grouped_by(key, &table)?, &mut table)?;
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
             }
-            let mut groups = GroupScope { table, keys, aggregates: vec![] };
-            let result = self.outputs(&mut groups)?;
-            let mut scope = AliasScope { input: &mut groups, outputs: &result.0, alias_first: false };
-            let having = self.select.having.as_ref().map(|having| predicate(having, &mut scope)).transpose()?;
-            let GroupScope { keys, aggregates, .. } = groups;
-            (Plan::Aggregate { input: Box::new(inputs.into_plan(tables.tree.clone())), keys, aggregates }.filtered(having), result)
+            let mut number = |key: Expr| {
+                let number = keys.iter().position(|other| *other == key).unwrap_or_else(|| {
+                    keys.push(key.clone());
+                    keys.len() - 1
+                });
+                Expr::column(number, key.ty)
+            };
+            let own: Vec<Expr> = own.into_iter().map(&mut number).collect();
+            let mut groups = GroupScope { table, keys, aggregates: vec![], level: None };
+            let aggregates = self.aggregates().iter().map(|aggregate| expression(aggregate, &mut groups)).collect::<Result<Vec<Expr>>>()?;
+            // From here on, subqueries are joined with the groups.
+            level.close();
+            let types = groups.keys.iter().map(|key| key.ty).chain(groups.aggregates.iter().map(|aggregate| aggregate.ty())).collect::<Vec<_>>();
+            let count = types.len();
+            let plan = Plan::Aggregate { input: Box::new(level.plan(context)), keys: groups.keys.clone(), aggregates: groups.aggregates.clone() };
+            let of_groups = Level::of_groups(plan, types.into_iter());
+            groups.level = Some(&of_groups);
+            start(Part::Results);
+            let (outputs, sort) = if carried.only_aggregates {
+                (aggregates.into_iter().enumerate().map(|(number, expr)| Output { expr, name: number.to_string() }).collect(), vec![])
+            } else {
+                self.results_of_groups(&mut groups, &of_groups)?
+            };
+            assert_eq!(groups.keys.len() + groups.aggregates.len(), count, "all aggregates were found before");
+            (of_groups.plan(context), outputs, sort, own)
         } else {
-            let result = self.outputs(&mut table)?;
-            (inputs.into_plan(tables.tree.clone()), result)
+            start(Part::Results);
+            let (outputs, sort) = self.outputs(&mut table)?;
+            (level.plan(context), outputs, sort, own)
         };
-        let (input, outputs, sort) = if self.select.distinct.is_some() { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
+        let count = own.len();
+        outputs.extend(own.into_iter().map(|expr| Output { expr, name: String::new() }));
+        let has_limit = !carried.only_aggregates && (self.limit.is_some() || self.offset.is_some());
+        let sort = match (count, has_limit) {
+            (0, _) => sort,
+            // The order of a table that others join with makes no difference.
+            (_, false) => vec![],
+            // The first rows are needed for all values that it carries, so these come after each other.
+            (_, true) => {
+                let same = outputs[outputs.len() - count..].iter().map(|output| SortKey { expr: output.expr.clone(), descending: false, nulls_first: false });
+                same.chain(sort).collect()
+            }
+        };
+        let is_distinct = self.select.distinct.is_some() && !carried.only_aggregates;
+        let (input, outputs, sort) = if is_distinct { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
         let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort } };
-        let input = self.limited(input, around)?;
+        let (offset, rows) = if has_limit { self.numbers_of_rows(around)? } else { (0, None) };
+        let input = if has_limit && count == 0 { Plan::Limit { input: Box::new(input), offset, rows } } else { input };
         let (columns, names) = outputs.into_iter().map(|output| (output.expr, output.name)).unzip();
-        Ok(Query::new(Plan::Project { input: Box::new(input), columns }, names))
+        let first_of_each = (has_limit && count > 0).then_some(FirstOfEach { columns: count, offset, rows });
+        Ok(Query { first_of_each, ..Query::new(Plan::Project { input: Box::new(input), columns }, names) })
+    }
+
+    /// The columns of the result, and what it's sorted by, for the groups that pass `HAVING`.
+    fn results_of_groups(&self, groups: &mut GroupScope, level: &Level) -> Result<(Vec<Output>, Vec<SortKey>)> {
+        // As for `WHERE`, but a name can also be one of the result, and those aren't known yet.
+        let mut others = vec![];
+        for condition in self.select.having.iter().flat_map(conjuncts) {
+            if has_subquery(condition) {
+                others.push(condition);
+                continue;
+            }
+            match predicate(condition, groups) {
+                Err(Error::UnknownColumn(_)) => others.push(condition),
+                passes => level.filter(passes?),
+            }
+        }
+        let (outputs, sort) = self.outputs(groups)?;
+        for condition in others {
+            level.filter(predicate(condition, &mut AliasScope { input: groups, outputs: &outputs, alias_first: false })?);
+        }
+        Ok((outputs, sort))
     }
 
     /// What a key in `GROUP BY` stands for, which can also be an alias or the position of a column in the result.
@@ -203,22 +309,52 @@ impl<'a> Clauses<'a> {
         Ok((outputs, sort))
     }
 
-    fn limited(&self, input: Plan, around: Around) -> Result<Plan> {
-        if self.limit.is_none() && self.offset.is_none() {
-            return Ok(input);
-        }
+    /// How many rows to skip, and how many of the others to return at most.
+    fn numbers_of_rows(&self, around: Around) -> Result<(usize, Option<usize>)> {
         let rows = |expr: Option<&ast::Expr>| expr.map_or(Ok(None), |expr| number_of_rows(expr, around));
-        Ok(Plan::Limit { input: Box::new(input), offset: rows(self.offset)?.unwrap_or(0), rows: rows(self.limit)? })
+        Ok((rows(self.offset)?.unwrap_or(0), rows(self.limit)?))
     }
 }
 
-/// Looks for aggregates that belong to a query, and not to a subquery in it.
-struct FindAggregate {
-    /// How many of them it's in.
-    subqueries: usize,
+/// Splits a condition at every `AND` that isn't inside of something else.
+fn conjuncts(condition: &ast::Expr) -> Vec<&ast::Expr> {
+    match condition {
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => [conjuncts(left), conjuncts(right)].concat(),
+        ast::Expr::Nested(inner) => conjuncts(inner),
+        _ => vec![condition],
+    }
 }
 
-impl Visitor for FindAggregate {
+/// The values of the result's columns, all of which have to be supported.
+fn outputs_of(clauses: &Clauses, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
+    let Columns { supported, unsupported: others } = clauses.columns(scope)?;
+    match others.first() {
+        Some(column) => unsupported(format!("column `{}`, {}", column.name, column.reason)),
+        None => Ok(supported.into_iter().map(|output| output.expr).collect()),
+    }
+}
+
+fn has_subquery(expr: &ast::Expr) -> bool {
+    struct FindSubquery;
+    impl Visitor for FindSubquery {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+    expr.visit(&mut FindSubquery).is_break()
+}
+
+/// Looks for aggregates that belong to a query, and not to a subquery in it.
+#[derive(Default)]
+struct FindAggregates {
+    /// How many of them it's in.
+    subqueries: usize,
+    found: Vec<ast::Expr>,
+}
+
+impl Visitor for FindAggregates {
     type Break = ();
 
     fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
@@ -232,10 +368,14 @@ impl Visitor for FindAggregate {
     }
 
     fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-        match expr {
-            ast::Expr::Function(function) if self.subqueries == 0 && is_aggregate(function) => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
+        if let ast::Expr::Function(function) = expr
+            && self.subqueries == 0
+            && is_aggregate(function)
+            && !self.found.contains(expr)
+        {
+            self.found.push(expr.clone());
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -985,8 +1125,9 @@ mod tests {
         // The first one of two with the same name.
         same("select k from (select * from a, b where a.k = b.k)", "select a.k from a, b where a.k = b.k");
         assert!(matches!(joined("select k from (select k from a) as s, (select k from b) as t"), Err(Error::AmbiguousName(_))));
-        // A subquery can't see the tables next to it.
-        assert!(matches!(joined("select a.k from a, (select b.k from b where a.k = b.k) as s"), Err(Error::UnknownColumn(_))));
+        // A subquery can use the tables before it, but not the ones after it.
+        assert_eq!(joined("select a.k from a, (select b.k from b where a.k = b.k) as s").unwrap(), joined("select a.k from a, b where a.k = b.k").unwrap());
+        assert!(matches!(joined("select a.k from (select b.k from b where a.k = b.k) as s, a"), Err(Error::UnknownColumn(_))));
     }
 
     #[test]
@@ -1055,9 +1196,7 @@ mod tests {
             "select sum(a) from (select a, url from ints)",
             "select sum(a) from (select a from ints) as t (a, v)",
             "select sum(a) from (select a from ints union all select a from ints)",
-            "select sum(a) from lateral (select a from ints)",
             "select sum(a) from (from ints)",
-            "select sum(a) from ints where a in (select a from ints)",
             "with recursive t as (select a from ints) select sum(a) from t",
             "with t as materialized (select a from ints) select sum(a) from t",
             "with t as (select a from ints), T as (select a from ints) select sum(a) from t",
@@ -1085,7 +1224,6 @@ mod tests {
             "select max(epoch_ms(price)) from ints",
             "select max(epoch_ms(t)) from ints",
             "select sum(a) from ints where (a > 1) = 1",
-            "select sum(a) from ints where a in (select 1)",
             "select sum(a) from ints where a is true",
             "select sum(a) from ints where a is distinct from 1",
             "select sum(price // 2) from ints",

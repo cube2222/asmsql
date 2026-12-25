@@ -1,32 +1,36 @@
-//! Splits the conditions of a query with joins.
+//! Splits the tree and the conditions of a query with joins: into what single tables have to pass, what has to be the same in several
+//! of them, and what's left.
 
-use super::{JoinKey, JoinTable, Joins, implied::{for_some_tables, for_the_same, without_common}};
-use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Schema};
+use super::{
+    ColumnOf, JoinKey, JoinTable, Joins, Link, LinkKind,
+    equal::{equal_sides, null_safe, with_more_bits, without_failing},
+    implied::{for_some_tables, for_the_same, is_same_number, without_common},
+    tree::{Known, Simplified, conjuncts, simplified},
+};
+use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Schema, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expressions that have to be the same, each with its table.
 type Same = Vec<(usize, Expr)>;
 
+/// The number of the link that some tables are on the right side of, or `None` for the rows that the query starts with.
+type Side = Option<usize>;
+
 impl Joins {
     /// `None` if there's only one table. For the mask, see [`Pipelines::new`].
     pub fn new(plan: &Plan, hash_mask: u32) -> Result<Option<Joins>> {
         let Plan::Join { inputs, tree } = plan.source() else { return Ok(None) };
-        let mut first = 0;
-        let table = |input: &JoinInput| {
-            let JoinInput::Table { schema, .. } = input else { return Err(Error::Unsupported("whether an outer join has found a match".into())) };
-            let table = JoinTable { schema: schema.clone(), first, filter: vec![] };
-            first += input.width();
-            Ok(table)
-        };
-        let mut split = Split { tables: inputs.iter().map(table).collect::<Result<_>>()?, same: vec![], others: vec![] };
-        let conditions = conditions(tree)?;
-        conditions.iter().for_each(|condition| split.add(condition));
-        split.finish(&conditions, plan.clone(), hash_mask).map(Some)
+        let (mut split, tree) = Split::new(inputs, tree);
+        match split.run(&tree) {
+            Ok(keys) => split.finish(keys, plan.clone(), hash_mask).map(Some),
+            Err(Stop::Failed(error)) => Err(error),
+            Err(Stop::Separate(_)) => Err(Error::Unsupported("this combination of joins".into())),
+        }
     }
 
-    /// The table that has a column, given its number among those of all tables.
+    /// The table that a column is from, given its number among those of all inputs.
     pub fn owner(&self, column: usize) -> usize {
-        owner(&self.tables, column)
+        if let ColumnOf::Table(table) = self.columns[column] { table } else { unreachable!("it's not from a table") }
     }
 
     /// An expression with columns of just this table, for the columns of all tables.
@@ -34,9 +38,11 @@ impl Joins {
         expr.map_columns(&|column| column + self.tables[table].first)
     }
 
-    /// The columns of all tables, as far as they are known without the others.
-    pub(crate) fn schema(&self) -> Schema {
-        schema(&self.tables)
+    /// The columns of all inputs, as far as they are known without the other tables. If `is_joined` is set, that's after the joins, where
+    /// some rows may not have one of each table.
+    pub(crate) fn schema(&self, is_joined: bool) -> Schema {
+        let missing = |table: usize| is_joined && self.can_be_missing(table);
+        schema(&self.tables, &self.columns, &missing)
     }
 
     /// The query after all joins, where the rows still have to pass some conditions.
@@ -48,15 +54,61 @@ impl Joins {
     pub(super) fn are_connected(&self, tables: &[usize]) -> bool {
         are_connected(&self.keys, tables)
     }
+
+    /// The links that a side is on the right of, from the inside out.
+    pub(super) fn links_around(&self, side: Side) -> Vec<usize> {
+        links_around(&self.links, side)
+    }
 }
 
-fn owner(tables: &[JoinTable], column: usize) -> usize {
-    tables.partition_point(|table| table.first <= column) - 1
+fn links_around(links: &[Link], side: Side) -> Vec<usize> {
+    std::iter::successors(side, |link| links[*link].outer).collect()
 }
 
-fn schema(tables: &[JoinTable]) -> Schema {
+/// Whether there can be rows without one of a table on this side.
+fn can_be_missing(links: &[Link], side: Side) -> bool {
+    links.iter().any(|link| link.kind == LinkKind::Full) || links_around(links, side).iter().any(|link| links[*link].kind.adds_right())
+}
+
+/// Whether rows of a table that have no match in another one, by a key that both have, are never needed.
+fn can_filter(links: &[Link], by: Side, other: Side) -> bool {
+    let (by, other) = (links_around(links, by), links_around(links, other));
+    // Everything that one of them is on the right of, but the other one isn't.
+    let mut only_by = by.iter().filter(|link| !other.contains(link));
+    let mut only_other = other.iter().filter(|link| !by.contains(link));
+    only_by.all(|link| links[*link].kind == LinkKind::Semi) && only_other.all(|link| links[*link].kind != LinkKind::Full)
+}
+
+impl Joins {
+    /// Whether a stored table can filter another one that has all of its keys.
+    pub(crate) fn can_filter(&self, by: usize, other: usize) -> bool {
+        can_filter(&self.links, self.tables[by].side, self.tables[other].side)
+    }
+
+    /// Whether there can be rows without one of a table, because it has no match.
+    pub fn can_be_missing(&self, table: usize) -> bool {
+        can_be_missing(&self.links, self.tables[table].side)
+    }
+
+    /// Whether the rows of a table become a part of the result, and not only whether there are some that match.
+    pub(crate) fn is_copied(&self, table: usize) -> bool {
+        self.links_around(self.tables[table].side).iter().all(|link| self.links[*link].kind.adds_right())
+    }
+}
+
+fn schema(tables: &[JoinTable], columns: &[ColumnOf], is_missing: &dyn Fn(usize) -> bool) -> Schema {
     let most = |rows: fn(&Schema) -> usize| tables.iter().map(|table| rows(&table.schema)).max().expect("there are tables");
-    let columns: Vec<Column> = tables.iter().flat_map(|table| table.schema.columns.iter().cloned()).collect();
+    let boolean = |min: bool, max: bool| Column { min: min as i64, max: max as i64, ..Column::new("", Type::Boolean, false) };
+    let column = |(number, of): (usize, &ColumnOf)| match *of {
+        ColumnOf::Table(table) => {
+            let column = &tables[table].schema.columns[number - tables[table].first];
+            Column { nullable: column.nullable || is_missing(table), ..column.clone() }
+        }
+        ColumnOf::Present(table) => boolean(!is_missing(table), true),
+        ColumnOf::Mark(_) => boolean(false, true),
+        ColumnOf::Nothing => boolean(false, false),
+    };
+    let columns = columns.iter().enumerate().map(column).collect();
     Schema { most_rows: most(|schema| schema.most_rows), estimated_rows: most(|schema| schema.estimated_rows), columns, unsupported: vec![] }
 }
 
@@ -80,83 +132,115 @@ fn are_connected(keys: &[JoinKey], tables: &[usize]) -> bool {
     }
 }
 
-/// All conditions of inner joins.
-fn conditions(tree: &JoinTree) -> Result<Vec<Expr>> {
-    let of = |on: &Option<Expr>| on.iter().flat_map(|on| on.conjuncts()).flat_map(without_common).collect::<Vec<_>>();
-    match tree {
-        JoinTree::Table(_) => Ok(vec![]),
-        JoinTree::Inner { parts, on } => Ok([parts.iter().map(conditions).collect::<Result<Vec<_>>>()?.concat(), of(on)].concat()),
-        JoinTree::Other { kind, .. } => {
-            let name = match kind {
-                JoinKind::Left => "`LEFT JOIN` and `RIGHT JOIN`",
-                JoinKind::Full => "`FULL JOIN`",
-                JoinKind::Single => "a join with at most one match for each row",
-                JoinKind::Semi => "`SEMI JOIN`",
-                JoinKind::Anti => "`ANTI JOIN`",
-                JoinKind::Mark(_) | JoinKind::In(..) => "whether a row has a match in a join, as a value",
-            };
-            Err(Error::Unsupported(name.into()))
-        }
+/// Why a tree can't be split.
+pub(super) enum Stop {
+    Failed(Error),
+    /// The joins of these inputs have to run first.
+    Separate(BTreeSet<usize>),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Stop::Failed(error)
     }
 }
 
+type Splitting<T> = std::result::Result<T, Stop>;
+
 /// What was found so far.
-struct Split {
+pub(super) struct Split {
     tables: Vec<JoinTable>,
+    columns: Vec<ColumnOf>,
+    types: Vec<Type>,
+    /// What conditions have decided about columns, for everything after the joins.
+    known: BTreeMap<usize, Known>,
+    /// For each input that's a table, its number among these.
+    numbers: BTreeMap<usize, usize>,
+    /// The first column of each input.
+    first: Vec<usize>,
+    /// What rows of each side have to pass.
+    conditions: Vec<(Side, Expr)>,
     /// Each of these becomes a key.
     same: Vec<Same>,
     others: Vec<Expr>,
+    late: Vec<Expr>,
+    links: Vec<Link>,
+    /// The conditions of each link, as long as they aren't split.
+    on: Vec<Vec<Expr>>,
+    /// The inputs on both sides of each link.
+    sides: Vec<[BTreeSet<usize>; 2]>,
+    /// The parts of the first inner join.
+    parts: Vec<BTreeSet<usize>>,
 }
 
 impl Split {
-    /// The tables that an expression is about.
-    fn tables_of(&self, expr: &Expr) -> Vec<usize> {
-        let tables: BTreeSet<usize> = expr.column_numbers().into_iter().map(|column| owner(&self.tables, column)).collect();
-        tables.into_iter().collect()
-    }
-
-    /// The same expression, for the columns of just this table.
-    fn within(&self, table: usize, expr: &Expr) -> Expr {
-        expr.map_columns(&|column| column - self.tables[table].first)
-    }
-
-    fn add(&mut self, condition: &Expr) {
-        if condition.is_fallible() {
-            // Only rows that have a match everywhere may cause an error.
-            return self.others.push(condition.clone());
+    /// Also returns a simpler tree.
+    pub fn new(inputs: &[JoinInput], tree: &JoinTree) -> (Self, JoinTree) {
+        let mut numbers = BTreeMap::new();
+        for (input, _) in inputs.iter().enumerate().filter(|(_, input)| matches!(input, JoinInput::Table { .. })) {
+            numbers.insert(input, numbers.len());
         }
-        match self.tables_of(condition)[..] {
-            // It's the same for all rows.
-            [] => self.tables.iter_mut().for_each(|table| table.filter.push(condition.clone())),
-            [table] => {
-                let condition = self.within(table, condition);
-                self.tables[table].filter.push(condition);
-            }
-            _ => match self.equality(condition) {
-                Some(sides) => merge(&mut self.same, sides),
-                None => {
-                    for table in self.tables_of(condition) {
-                        if let Some(implied) = for_some_tables(condition, &|part| self.tables_of(part) == [table]) {
-                            let implied = self.within(table, &implied);
-                            self.tables[table].filter.push(implied);
-                        }
-                    }
-                    self.others.push(condition.clone());
+        let (mut tables, mut columns, mut first) = (vec![], vec![], vec![]);
+        for input in inputs {
+            first.push(columns.len());
+            match input {
+                JoinInput::Table { schema, .. } => {
+                    columns.extend((0..input.width()).map(|_| ColumnOf::Table(tables.len())));
+                    tables.push(JoinTable { schema: schema.clone(), first: first[first.len() - 1], filter: vec![], side: None });
                 }
-            },
+                JoinInput::Present(table) => columns.push(ColumnOf::Present(numbers[table])),
+                // The tree says of which join it is, unless a condition has decided about it.
+                JoinInput::Match => columns.push(ColumnOf::Nothing),
+            }
+        }
+        let types = inputs.iter().flat_map(|input| match input {
+            JoinInput::Table { schema, .. } => schema.columns.iter().map(|column| column.ty).collect(),
+            JoinInput::Present(_) | JoinInput::Match => vec![Type::Boolean],
+        });
+        let types = types.collect();
+        let Simplified { tree, known } = simplified(tree, inputs);
+        let split = Split {
+            tables,
+            columns,
+            types,
+            known,
+            numbers,
+            first,
+            conditions: vec![],
+            same: vec![],
+            others: vec![],
+            late: vec![],
+            links: vec![],
+            on: vec![],
+            sides: vec![],
+            parts: vec![],
+        };
+        (split, tree)
+    }
+
+    /// A column, or what conditions say about it.
+    pub fn column(&self, number: usize) -> Expr {
+        match self.known.get(&number) {
+            Some(Known::Match(value)) => Expr::constant(*value as i64, Type::Boolean),
+            Some(Known::Null) => Expr::null(self.types[number]),
+            None => Expr::column(number, self.types[number]),
         }
     }
 
-    /// The two sides, if each of them is about another table.
-    fn equality(&self, condition: &Expr) -> Option<[(usize, Expr); 2]> {
-        let ExprKind::Compare { op: Comparison::Eq, left, right } = &condition.kind else { return None };
-        let side = |side: &Expr| if let [table] = self.tables_of(side)[..] { Some((table, self.within(table, side))) } else { None };
-        Some([side(left)?, side(right)?])
-    }
-
-    fn finish(mut self, conditions: &[Expr], rest: Plan, hash_mask: u32) -> Result<Joins> {
+    /// Finds out what has to be the same in which tables.
+    pub fn run(&mut self, tree: &JoinTree) -> Splitting<Vec<JoinKey>> {
+        if let JoinTree::Inner { parts, .. } = tree {
+            self.parts = parts.iter().map(|part| part.tables().into_iter().collect()).collect();
+        }
+        self.add(tree, None)?;
+        let conditions = std::mem::take(&mut self.conditions);
+        conditions.iter().try_for_each(|(side, condition)| self.split(*side, condition))?;
+        for number in 0..self.links.len() {
+            self.connect(number)?;
+        }
+        let same = std::mem::take(&mut self.same);
         let mut keys = vec![];
-        for all in std::mem::take(&mut self.same) {
+        for all in same {
             let mut of = BTreeMap::<usize, Expr>::new();
             for (table, expr) in all {
                 match of.get(&table) {
@@ -165,30 +249,399 @@ impl Split {
                     None => _ = of.insert(table, expr),
                 }
             }
-            keys.push(JoinKey { of });
+            let is_constant = !of.is_empty() && of.values().all(|value| matches!(value.kind, ExprKind::Constant(_)));
+            keys.push(JoinKey { of, is_constant });
         }
         self.share_filters(&keys);
-        if !are_connected(&keys, &(0..self.tables.len()).collect::<Vec<_>>()) {
-            return Err(self.not_connected(conditions));
+        for side in [None].into_iter().chain((0..self.links.len()).map(Some)) {
+            self.check_side(side, &mut keys)?;
         }
-        let without_rows = Pipelines::new(&plan_over(&rest, schema(&self.tables), self.others.iter().cloned()), hash_mask)?;
+        Ok(keys)
+    }
+
+    fn separate<T>(&self, inputs: &BTreeSet<usize>) -> Splitting<T> {
+        Err(Stop::Separate(inputs.clone()))
+    }
+
+    /// Adds a part of the tree to a side.
+    fn add(&mut self, tree: &JoinTree, side: Side) -> Splitting<()> {
+        match tree {
+            JoinTree::Table(input) => self.tables[self.numbers[input]].side = side,
+            JoinTree::Inner { parts, on } => {
+                // Then the conditions are about rows that may only have one side.
+                if let [full @ JoinTree::Other { kind: JoinKind::Full, .. }] = &parts[..]
+                    && side.is_none()
+                {
+                    self.late.extend(conjuncts(on));
+                    return self.add(full, side);
+                }
+                parts.iter().try_for_each(|part| self.add(part, side))?;
+                let conditions = self.parts_of(on).into_iter().map(|condition| (side, condition));
+                self.conditions.extend(conditions);
+            }
+            JoinTree::Other { kind, left, right, on } => {
+                let kind = match kind {
+                    JoinKind::Left => LinkKind::Left,
+                    JoinKind::Full => LinkKind::Full,
+                    JoinKind::Single => LinkKind::Single,
+                    JoinKind::Semi => LinkKind::Semi,
+                    JoinKind::Anti => LinkKind::Anti,
+                    JoinKind::Mark(input) => {
+                        self.columns[self.first[*input]] = ColumnOf::Mark(self.links.len());
+                        LinkKind::Mark
+                    }
+                    JoinKind::In(..) => unreachable!("only marks are left"),
+                };
+                // The rows that a full join adds don't have a row of each side, so nothing else can be joined at the same time.
+                if kind == LinkKind::Full && (side.is_some() || !self.links.is_empty() || self.parts.len() > 1) {
+                    return self.separate(&tree.tables().into_iter().collect());
+                }
+                // A right side has the number of its link, so this has to come before what's in there.
+                let number = self.links.len();
+                self.links.push(Link { kind, outer: side, left: vec![], right: 0, keys: BTreeSet::new(), rest: vec![] });
+                self.on.push(vec![]);
+                self.sides.push([left, right].map(|side| side.tables().into_iter().collect()));
+                self.add(left, side)?;
+                self.add(right, Some(number))?;
+                let of_right: BTreeSet<usize> = right.tables().iter().map(|input| self.numbers[input]).collect();
+                for condition in self.parts_of(on) {
+                    let tables = self.tables_of(&condition);
+                    let is_own = !condition.is_fallible() && kind != LinkKind::Full && self.is_of_tables(&condition);
+                    if is_own && tables.iter().all(|table| of_right.contains(table)) {
+                        self.conditions.push((Some(number), condition));
+                    } else if is_own && kind == LinkKind::Semi && tables.iter().all(|table| !of_right.contains(table)) {
+                        self.conditions.push((side, condition));
+                    } else {
+                        self.on[number].push(condition);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Conditions that all have to be true for this one to be true.
+    fn parts_of(&self, on: &Option<Expr>) -> Vec<Expr> {
+        let parts = conjuncts(on).iter().flat_map(without_common).collect::<Vec<_>>().into_iter();
+        parts.map(|part| if self.tables_of(&part).len() > 1 { with_more_bits(&part) } else { part }).collect()
+    }
+
+    /// If this is one of both sides of a full join, all of its tables. Then nothing can wait until everything is joined, because rows without
+    /// a match only have the columns of the other side.
+    fn side_of_full(&self, side: Side) -> Option<&BTreeSet<usize>> {
+        let is_full = self.links.first().is_some_and(|link| link.kind == LinkKind::Full);
+        match side {
+            None if is_full => Some(&self.sides[0][0]),
+            Some(0) if is_full => Some(&self.sides[0][1]),
+            _ => None,
+        }
+    }
+
+    /// The tables that an expression is about.
+    fn tables_of(&self, expr: &Expr) -> Vec<usize> {
+        let tables: BTreeSet<usize> = expr.column_numbers().into_iter().filter_map(|column| match self.columns[column] {
+            ColumnOf::Table(table) | ColumnOf::Present(table) => Some(table),
+            ColumnOf::Mark(_) | ColumnOf::Nothing => None,
+        }).collect();
+        tables.into_iter().collect()
+    }
+
+    /// Whether it only needs what's in the tables, and not whether there's a match.
+    fn is_of_tables(&self, expr: &Expr) -> bool {
+        expr.column_numbers().into_iter().all(|column| matches!(self.columns[column], ColumnOf::Table(_)))
+    }
+
+    /// The same expression, for the columns of just this table.
+    fn within(&self, table: usize, expr: &Expr) -> Expr {
+        expr.map_columns(&|column| column - self.tables[table].first)
+    }
+
+    /// The tables of a side.
+    fn of_side(&self, side: Side) -> Vec<usize> {
+        (0..self.tables.len()).filter(|table| self.tables[*table].side == side).collect()
+    }
+
+    /// Decides what a condition means for a side.
+    fn split(&mut self, side: Side, condition: &Expr) -> Splitting<()> {
+        let tables = self.tables_of(condition);
+        let is_own = self.is_of_tables(condition) && tables.iter().all(|table| self.tables[*table].side == side);
+        if let Some(sides) = self.equality(condition).filter(|_| is_own) {
+            // Rows for which it fails have no match, so they never cause an error.
+            merge(&mut self.same, sides);
+            return Ok(());
+        }
+        let of_full = self.side_of_full(side);
+        // Every row of a full join is needed, so any of them may cause an error.
+        let is_alone = is_own && of_full.is_some_and(|tables| tables.len() == 1);
+        if (condition.is_fallible() || !is_own) && !is_alone {
+            return match side {
+                _ if let Some(tables) = of_full => self.separate(tables),
+                // Only rows that have a match everywhere may cause an error.
+                None => {
+                    self.late.push(condition.clone());
+                    if self.is_of_tables(condition) && !condition.is_fallible() {
+                        self.imply(side, condition, &tables);
+                    }
+                    Ok(())
+                }
+                Some(link) if self.is_of_tables(condition) => {
+                    self.on[link].push(condition.clone());
+                    Ok(())
+                }
+                Some(link) => self.separate(&self.sides[link][1]),
+            };
+        }
+        match tables[..] {
+            // It's the same for all rows.
+            [] => {
+                for table in self.of_side(side) {
+                    self.tables[table].filter.push(condition.clone());
+                }
+            }
+            [table] => {
+                let condition = self.within(table, condition);
+                self.tables[table].filter.push(condition);
+            }
+            _ => {
+                let same = null_safe(condition, &|column| self.is_nullable(column));
+                if let Some(sides) = same.and_then(|same| same.iter().map(|condition| self.equality(condition)).collect::<Option<Vec<_>>>()) {
+                    sides.into_iter().for_each(|sides| merge(&mut self.same, sides));
+                    return Ok(());
+                }
+                if let Some(tables) = of_full {
+                    return self.separate(tables);
+                }
+                self.imply(side, condition, &tables);
+                match side {
+                    None => self.others.push(condition.clone()),
+                    Some(link) => return self.separate(&self.sides[link][1]),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds what follows from a condition about several tables for each of them.
+    fn imply(&mut self, side: Side, condition: &Expr, tables: &[usize]) {
+        for &table in tables {
+            if self.tables[table].side == side
+                && let Some(implied) = for_some_tables(condition, &|part| self.tables_of(part) == [table])
+            {
+                let implied = self.within(table, &implied);
+                self.tables[table].filter.push(implied);
+            }
+        }
+    }
+
+    fn is_nullable(&self, column: usize) -> bool {
+        match self.columns[column] {
+            ColumnOf::Table(table) => {
+                let is_missing = links_around(&self.links, self.tables[table].side).iter().any(|link| self.links[*link].kind.adds_right());
+                is_missing || self.tables[table].schema.columns[column - self.tables[table].first].nullable
+            }
+            _ => false,
+        }
+    }
+
+    /// The two sides, if each of them is about another table. Neither of them can fail.
+    fn equality(&self, condition: &Expr) -> Option<[(usize, Expr); 2]> {
+        if !self.is_of_tables(condition) {
+            return None;
+        }
+        let side = |side: &Expr| if let [table] = self.tables_of(side)[..] { Some((table, without_failing(&self.within(table, side))?)) } else { None };
+        let sides = |[left, right]: [Expr; 2]| Some([side(&left)?, side(&right)?]).filter(|[left, right]| left.0 != right.0);
+        equal_sides(condition).into_iter().find_map(sides)
+    }
+
+    fn finish(self, keys: Vec<JoinKey>, rest: Plan, hash_mask: u32) -> Result<Joins> {
+        let source = rest.source().clone();
+        let rest = rest.over_tables(source, &|expr| expr.with_columns(&|column| self.column(column)));
+        let Split { tables, columns, others, late, links, .. } = self;
+        let schema = schema(&tables, &columns, &|table| can_be_missing(&links, tables[table].side));
+        let pipelines = |conditions: &[Expr]| Pipelines::new(&plan_over(&rest, schema.clone(), conditions.iter().cloned()), hash_mask);
+        let without_rows = pipelines(&[&others[..], &late].concat())?;
         // Knowing more about the columns later can only mean that fewer of them are needed. Conditions may be checked before the end.
-        let columns = |pipelines: &Pipelines| pipelines.scan.columns.iter().map(|column| column.number).collect();
-        let at_the_end = || self.others.iter().filter(|condition| condition.is_fallible());
-        let needed = if at_the_end().count() == self.others.len() {
-            columns(&without_rows)
-        } else {
-            columns(&Pipelines::new(&plan_over(&rest, schema(&self.tables), at_the_end().cloned()), hash_mask)?)
+        let needed = pipelines(&late)?.scan.columns.iter().map(|column| column.number).collect();
+        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed })
+    }
+
+    /// Finds the keys of a link, and the tables that have them.
+    fn connect(&mut self, number: usize) -> Splitting<()> {
+        let (kind, outer) = (self.links[number].kind, self.links[number].outer);
+        let is_right = |split: &Split, table: usize| links_around(&split.links, split.tables[table].side).contains(&number);
+        // Each one with what it says about two things that are the same.
+        let mut conditions: Vec<(Expr, Option<[(usize, Expr); 2]>)> = vec![];
+        for condition in std::mem::take(&mut self.on[number]) {
+            match null_safe(&condition, &|column| self.is_nullable(column)) {
+                Some(same) => conditions.extend(same.iter().map(|same| (condition.clone(), self.equality(same)))),
+                None => conditions.push((condition.clone(), self.equality(&condition))),
+            }
+        }
+        // The side that needs more than its tables first.
+        for column in conditions.iter().flat_map(|(condition, _)| condition.column_numbers()) {
+            let is_on_right = match self.columns[column] {
+                ColumnOf::Table(_) => continue,
+                ColumnOf::Present(table) => is_right(self, table),
+                ColumnOf::Mark(link) => links_around(&self.links, self.links[link].outer).contains(&number),
+                ColumnOf::Nothing => false,
+            };
+            return self.separate(&self.sides[number][is_on_right as usize]);
+        }
+        // Pairs of an expression on the left and one on the right.
+        let pair = |split: &Split, sides: &Option<[(usize, Expr); 2]>| {
+            let [a, b] = sides.clone()?;
+            match [is_right(split, a.0), is_right(split, b.0)] {
+                [false, true] => Some([a, b]),
+                [true, false] => Some([b, a]),
+                _ => None,
+            }
         };
-        Ok(Joins { tables: self.tables, keys, others: self.others, rest, without_rows, needed })
+        // Everything that's the same as one side within its own side.
+        let same = |split: &Split, (table, expr): &(usize, Expr)| -> Same {
+            let is_in = |same: &&Same| same.iter().any(|(other, value)| other == table && is_same_number(value, expr));
+            let side = split.tables[*table].side;
+            let mut all: Same = split.same.iter().filter(is_in).flatten().filter(|(other, _)| split.tables[*other].side == side).cloned().collect();
+            all.push((*table, expr.clone()));
+            all
+        };
+        let has = |same: &Same, table: usize| same.iter().find(|(other, _)| *other == table).map(|(_, expr)| expr.clone());
+        let pairs: Vec<Option<[Same; 2]>> = conditions.iter().map(|(_, sides)| pair(self, sides).map(|[a, b]| [same(self, &a), same(self, &b)])).collect();
+        let of_rest = |split: &Split, tables: [usize; 2], is_wanted_right: bool| -> BTreeSet<usize> {
+            let is_rest = |same: &Option<[Same; 2]>| same.as_ref().is_none_or(|[a, b]| has(a, tables[0]).is_none() || has(b, tables[1]).is_none());
+            let rest = conditions.iter().zip(&pairs).filter(|(_, same)| is_rest(same));
+            rest.flat_map(|((condition, _), _)| split.tables_of(condition)).filter(|table| is_right(split, *table) == is_wanted_right).collect()
+        };
+        // The tables that could be looked up, and those that could do that. The more keys the better.
+        let mut best: Option<(usize, [usize; 2])> = None;
+        let own = self.of_side(Some(number));
+        for right in own {
+            for left in (0..self.tables.len()).filter(|table| !is_right(self, *table)) {
+                // Other sides are only possible if they are below this one, and if rows without a match stay.
+                let around = links_around(&self.links, self.tables[left].side);
+                let is_below = around.iter().take_while(|link| Some(**link) != outer).all(|link| self.links[*link].kind.adds_right());
+                let is_possible = self.tables[left].side == outer || matches!(kind, LinkKind::Left | LinkKind::Single) && is_below && (outer.is_none() || around.contains(&outer.unwrap()));
+                // Without a row there, nothing is looked up, so that must never be a match.
+                let is_strict = |same: &Same| has(same, left).is_none_or(|expr| expr.is_null_without(&|_| true));
+                let is_possible = is_possible && (self.tables[left].side == outer || pairs.iter().flatten().all(|[a, _]| is_strict(a)));
+                let count = pairs.iter().flatten().filter(|[a, b]| has(a, left).is_some() && has(b, right).is_some()).count();
+                if !is_possible || count == 0 || !of_rest(self, [left, right], true).is_subset(&BTreeSet::from([right])) {
+                    continue;
+                }
+                // Only what's added to rows can wait until everything else is there.
+                if !matches!(kind, LinkKind::Left | LinkKind::Single) && !of_rest(self, [left, right], false).is_subset(&BTreeSet::from([left])) {
+                    continue;
+                }
+                if best.is_none_or(|(most, _)| count > most) {
+                    best = Some((count, [left, right]));
+                }
+            }
+        }
+        let Some((_, [left, right])) = best else {
+            // The one with several tables, first on the right.
+            let [left, right] = &self.sides[number];
+            let separate = if right.len() > 1 { right } else { left };
+            if pairs.iter().flatten().next().is_some() {
+                return self.separate(separate);
+            }
+            let of = |is_wanted_right: bool| -> BTreeSet<usize> {
+                let tables = conditions.iter().flat_map(|(condition, _)| self.tables_of(condition));
+                tables.filter(|table| is_right(self, *table) == is_wanted_right).collect()
+            };
+            let (of_left, of_right) = (of(false), of(true));
+            let is_own = |table: &usize| self.tables[*table].side == Some(number);
+            if of_right.len() > 1 || !of_right.iter().all(is_own) {
+                return self.separate(right);
+            }
+            let is_outer = |table: &usize| self.tables[*table].side == outer;
+            if !matches!(kind, LinkKind::Left | LinkKind::Single) && (of_left.len() > 1 || !of_left.iter().all(is_outer)) {
+                return self.separate(left);
+            }
+            let right = of_right.first().copied().unwrap_or(self.of_side(Some(number))[0]);
+            let lefts = match of_left.iter().copied().find(is_outer) {
+                Some(table) => vec![table],
+                None => self.of_side(outer),
+            };
+            self.same.push(lefts.iter().chain([&right]).map(|table| (*table, constant())).collect());
+            let mut rest: Vec<Expr> = vec![];
+            for (condition, _) in conditions {
+                if !rest.contains(&condition) {
+                    rest.push(condition);
+                }
+            }
+            let link = &mut self.links[number];
+            (link.left, link.right, link.rest) = (lefts, right, rest);
+            link.keys.insert(self.same.len() - 1);
+            return Ok(());
+        };
+        let (mut of_keys, mut rest): (Vec<[Expr; 2]>, Vec<Expr>) = (vec![], vec![]);
+        for ((condition, _), same) in conditions.into_iter().zip(pairs) {
+            let of = same.and_then(|[a, b]| Some([has(&a, left)?, has(&b, right)?]));
+            match of {
+                Some([a, b]) if !of_keys.iter().any(|[known_a, known_b]| is_same_number(known_a, &a) && is_same_number(known_b, &b)) => of_keys.push([a, b]),
+                Some(_) => {}
+                // Two of them can be from the same condition.
+                None if !rest.contains(&condition) => rest.push(condition),
+                None => {}
+            }
+        }
+        // The other tables that have all keys, if the rest of the condition doesn't need this one.
+        let mut lefts = vec![left];
+        if self.tables[left].side == outer && !rest.iter().any(|condition| self.tables_of(condition).contains(&left)) {
+            let has_all = |other: &usize| of_keys.iter().all(|[a, _]| has(&same(self, &(left, a.clone())), *other).is_some());
+            lefts.extend(self.of_side(outer).into_iter().filter(|other| *other != left && has_all(other)));
+        }
+        for [a, b] in of_keys {
+            let of_left = same(self, &(left, a.clone()));
+            let others = lefts.iter().filter(|other| **other != left).filter_map(|other| Some((*other, has(&of_left, *other)?)));
+            let key = self.linked(number, [(left, a)].into_iter().chain(others).collect(), (right, b));
+            self.links[number].keys.insert(key);
+        }
+        let link = &mut self.links[number];
+        (link.left, link.right, link.rest) = (lefts, right, rest);
+        Ok(())
+    }
+
+    /// Finds or makes the key for expressions that are the same if a link has a match: those on the left side, and the one on the right.
+    /// Returns its number.
+    fn linked(&mut self, link: usize, a: Same, b: (usize, Expr)) -> usize {
+        let find = |same: &[Same], (table, expr): &(usize, Expr)| same.iter().position(|same| same.iter().any(|(other, value)| other == table && is_same_number(value, expr)));
+        let known = |same: &Same, table: usize| same.iter().any(|(other, _)| *other == table);
+        let (of_a, of_b) = (find(&self.same, &a[0]), find(&self.same, &b));
+        let both = [&a[..], std::slice::from_ref(&b)].concat();
+        // Tables on different sides can filter each other if they have the same key.
+        match (of_a, of_b) {
+            _ if self.links[link].kind == LinkKind::Full => self.same.push(both),
+            (Some(first), Some(second)) if first == second => return first,
+            (Some(first), Some(second)) if !self.same[second].iter().any(|(table, _)| known(&self.same[first], *table)) => {
+                // The numbers of keys mustn't change.
+                let mut other = std::mem::take(&mut self.same[second]);
+                self.same[first].append(&mut other);
+                self.same[second] = vec![];
+                for link in &mut self.links {
+                    if link.keys.remove(&second) {
+                        link.keys.insert(first);
+                    }
+                }
+                return first;
+            }
+            (Some(first), _) if !known(&self.same[first], b.0) => {
+                self.same[first].push(b);
+                return first;
+            }
+            _ => self.same.push(both),
+        }
+        self.same.len() - 1
     }
 
     /// If a key has to be in some range or list in one table, it does in the others as well.
     fn share_filters(&mut self, keys: &[JoinKey]) {
         let known: Vec<Vec<Expr>> = self.tables.iter().map(|table| table.filter.clone()).collect();
-        for JoinKey { of } in keys {
+        for JoinKey { of, .. } in keys {
             for (from, value) in of {
                 for (to, other) in of.iter().filter(|(to, _)| *to != from) {
+                    if !can_filter(&self.links, self.tables[*from].side, self.tables[*to].side) {
+                        continue;
+                    }
                     let shared = known[*from].iter().filter_map(|condition| for_the_same(condition, value, other));
                     for condition in shared.collect::<Vec<_>>() {
                         if !self.tables[*to].filter.contains(&condition) {
@@ -200,18 +653,48 @@ impl Split {
         }
     }
 
-    fn not_connected(&self, conditions: &[Expr]) -> Error {
-        // For example, a large number may not have room for more digits after the point, and `a.x + 1` may not fit.
-        let types = |condition: &Expr| {
-            let ExprKind::Compare { op: Comparison::Eq, left, right } = &condition.kind else { return None };
-            let [left, right] = [left, right].map(|side| side.columns().first().map(|column| column.ty));
-            (self.tables_of(condition).len() == 2 && condition.is_fallible()).then_some((left?, right?))
-        };
-        Error::Unsupported(match conditions.iter().find_map(types) {
-            Some((left, right)) => format!("joining {left} with {right}, where a calculation or a conversion can fail"),
-            None => "joining tables without a condition that something in one of them equals something in another one".into(),
-        })
+    /// The tables of a side need keys that connect them. If it's the right side of a link, nothing may be left to compare later, so the
+    /// joins mustn't form a cycle.
+    fn check_side(&self, side: Side, keys: &mut Vec<JoinKey>) -> Splitting<()> {
+        let mut left = self.of_side(side);
+        if !are_connected(keys, &left) {
+            // Tables of other sides may connect them, but only once these are joined.
+            let is_of_others = |tables: &&BTreeSet<usize>| {
+                let own: Vec<usize> = tables.iter().map(|input| self.numbers[input]).collect();
+                let is_about = |condition: &Expr| self.tables_of(condition).iter().any(|table| own.contains(table) && self.tables[*table].side.is_some());
+                own.len() > 1 && self.late.iter().any(is_about)
+            };
+            if let Some(part) = self.parts.iter().filter(|_| side.is_none() && self.parts.len() > 1).find(is_of_others) {
+                return self.separate(part);
+            }
+            keys.push(JoinKey { of: left.iter().map(|table| (*table, constant())).collect(), is_constant: true });
+        }
+        let Some((all, right)) = (match side {
+            None => self.side_of_full(None).map(|all| (all, None)),
+            Some(link) => Some((&self.sides[link][1], Some(self.links[link].right))),
+        }) else { return Ok(()) };
+        // Each table needs all keys that it has in common with the others for just one of them. Otherwise, a key can only be compared at the
+        // end.
+        let keys_of = |table: usize| (0..keys.len()).filter(|key| keys[*key].of.contains_key(&table)).collect::<BTreeSet<_>>();
+        while left.len() > 1 {
+            let can_go = |table: &usize| {
+                let others: Vec<usize> = left.iter().copied().filter(|other| other != table).collect();
+                let of_others: BTreeSet<usize> = others.iter().flat_map(|other| keys_of(*other)).collect();
+                let shared = &keys_of(*table) & &of_others;
+                Some(*table) != right && others.iter().any(|other| shared.is_subset(&keys_of(*other)))
+            };
+            match left.iter().position(can_go) {
+                Some(at) => _ = left.remove(at),
+                None => return self.separate(all),
+            }
+        }
+        Ok(())
     }
+}
+
+/// A key that all rows have.
+fn constant() -> Expr {
+    Expr::constant(0, Type::Int32)
 }
 
 /// Adds two expressions that have to be the same, together with everything that has to be the same as one of them.

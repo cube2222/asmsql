@@ -3,36 +3,45 @@
 //! They are checked as soon as a row has a single match in each of these tables. Then that's one more filter, which runs after the
 //! lookups. If there can be several matches, it's too early for that, and they have to wait until these are copied at the end.
 
-use super::{Table, joins::find, steps::Steps};
-use crate::{Comparison, Expr, ExprKind, Finished, Input, JoinedColumn, JoinedValue, Joins, Pipeline, PipelineColumn, Schema, Stage, Step};
+use super::{Table, steps::Steps};
+use crate::{Comparison, Expr, ExprKind, Finished, Input, JoinedColumn, JoinedValue, Joins, Pipeline, PipelineColumn, Schema, Stage, Step, Type, joins::find};
 use std::collections::BTreeSet;
 
 impl Joins {
+    /// The tables that a row of a stage has been joined with by inner joins.
+    fn joined(&self, stage: &Stage, finished: &[Finished]) -> Vec<usize> {
+        let children = self.children(stage, finished).into_iter();
+        children.filter(|table| self.tables[*table].side == self.tables[stage.table].side).collect()
+    }
+
     /// The tables in which every row of a stage has exactly one match, and its own one.
     fn single(&self, stage: &Stage, finished: &[Finished]) -> BTreeSet<usize> {
-        let others = stage.lookups.iter().map(|table| find(*table, finished)).filter(|other| other.most_matches <= 1);
+        let others = self.joined(stage, finished).into_iter().map(|table| find(table, finished)).filter(|other| other.most_matches <= 1);
         others.flat_map(|other| self.single(&other.stage, finished)).chain([stage.table]).collect()
     }
 
-    fn tables_of(&self, expr: &Expr) -> BTreeSet<usize> {
+    pub(super) fn tables_of(&self, expr: &Expr) -> BTreeSet<usize> {
         expr.column_numbers().into_iter().map(|column| self.owner(column)).collect()
     }
 
     /// Whether a condition was checked once a stage is done, by itself or by one below it.
-    fn is_checked(&self, condition: &Expr, stage: &Stage, finished: &[Finished]) -> bool {
-        // Only rows that have a match everywhere may cause an error. And text is only put together in a query's last stage, if it's from
-        // several tables, or compared with something in another one.
-        !condition.is_fallible() && !condition.has_concat() && self.tables_of(condition).is_subset(&self.single(stage, finished))
+    pub(super) fn is_checked(&self, condition: &Expr, stage: &Stage, finished: &[Finished]) -> bool {
+        // Text is only put together in a query's last stage, if it's from several tables, or compared with something in another one.
+        !condition.has_concat() && self.tables_of(condition).is_subset(&self.single(stage, finished))
     }
 
     /// The tables below a stage, and its own one, that may still have other values of a key. The first one is always the stage's own
     /// if it has the key. Also returns the conditions for all that it can compare.
     fn different(&self, key: usize, stage: &Stage, finished: &[Finished]) -> (Vec<usize>, Vec<Expr>) {
+        // On the right side of a link, there's nothing left to compare.
+        if self.tables[stage.table].side.is_some() || self.keys[key].is_constant {
+            return (vec![stage.table], vec![]);
+        }
         let of = &self.keys[key].of;
         let mut tables = Vec::from_iter(of.contains_key(&stage.table).then_some(stage.table));
-        for table in &stage.lookups {
-            let other = &find(*table, finished).stage;
-            let is_same = |below: &usize| below == table && other.keys.contains(&key);
+        for table in self.joined(stage, finished) {
+            let other = &find(table, finished).stage;
+            let is_same = |below: &usize| *below == table && other.keys.contains(&key);
             tables.extend(self.different(key, other, finished).0.into_iter().filter(|below| !is_same(below)));
         }
         let single = self.single(stage, finished);
@@ -50,34 +59,62 @@ impl Joins {
 
     /// The conditions that a stage checks, for the columns of all tables.
     fn checks(&self, stage: &Stage, finished: &[Finished]) -> Vec<Expr> {
-        let below = |condition: &Expr| stage.lookups.iter().any(|table| self.is_checked(condition, &find(*table, finished).stage, finished));
+        // What an earlier stage of the same table has checked.
+        let before = stage.again.then(|| self.all_checks(&find(stage.table, finished).stage, finished)).unwrap_or_default();
+        self.all_checks(stage, finished).into_iter().filter(|condition| !before.contains(condition)).collect()
+    }
+
+    /// The same, also those that an earlier stage of the same table has checked already.
+    fn all_checks(&self, stage: &Stage, finished: &[Finished]) -> Vec<Expr> {
+        let below = |condition: &Expr| self.joined(stage, finished).into_iter().any(|table| self.is_checked(condition, &find(table, finished).stage, finished));
         let others = self.others.iter().filter(|condition| self.is_checked(condition, stage, finished) && !below(condition));
         others.cloned().chain((0..self.keys.len()).flat_map(|key| self.different(key, stage, finished).1)).collect()
     }
 
-    /// The conditions that are left for the end.
-    pub(super) fn left_for_the_end(&self, last: &Stage, finished: &[Finished]) -> Vec<Expr> {
-        let stages = || finished.iter().map(|finished| &finished.stage).chain([last]);
-        let others = self.others.iter().filter(|condition| !stages().any(|stage| self.is_checked(condition, stage, finished)));
-        let keys = (0..self.keys.len()).flat_map(|key| {
-            let (tables, _) = self.different(key, last, finished);
-            tables[1..].iter().map(|other| self.is_same_key(key, tables[0], *other)).collect::<Vec<_>>()
-        });
-        others.cloned().chain(keys).collect()
+    /// Whether some stage checks a condition, also the last one.
+    pub(super) fn is_checked_before_the_end(&self, condition: &Expr, last: &Stage, finished: &[Finished]) -> bool {
+        let mut stages = finished.iter().map(|finished| &finished.stage).chain([last]).filter(|stage| self.tables[stage.table].side.is_none());
+        stages.any(|stage| self.is_checked(condition, stage, finished))
     }
 
-    /// The columns that something needs after the stage: the rest of the query, a condition, or comparing a key.
+    /// The conditions that are left for the end. `covered` are those that hold anyway, because of how matches are copied.
+    pub(super) fn left_for_the_end(&self, last: &Stage, finished: &[Finished], covered: &[Expr]) -> Vec<Expr> {
+        let others = self.others.iter().filter(|condition| !self.is_checked_before_the_end(condition, last, finished) && !covered.contains(condition));
+        // If the right side of a link comes last, everything else is below the table that it looks up.
+        let last = if self.tables[last.table].side.is_some() { &find(self.rest_of(last).expect("it's an outer join"), finished).stage } else { last };
+        let keys = (0..self.keys.len()).flat_map(|key| {
+            let tables = self.different(key, last, finished).0;
+            let others = tables.iter().skip(1);
+            others.map(|other| self.is_same_key(key, tables[0], *other)).collect::<Vec<_>>()
+        });
+        others.chain(&self.late).cloned().chain(keys).collect()
+    }
+
+    /// The columns that something needs after the stage: the rest of the query, a condition, comparing a key, or another join.
     pub(super) fn needed_later(&self, stage: &Stage, finished: &[Finished]) -> BTreeSet<usize> {
         let first = self.tables[stage.table].first;
-        let range = first..first + self.tables[stage.table].schema.columns.len();
-        let later = self.others.iter().filter(|condition| !self.is_checked(condition, stage, finished));
-        let of_conditions = later.flat_map(|condition| condition.column_numbers());
-        let mut needed: BTreeSet<usize> = self.needed.iter().copied().chain(of_conditions).filter(|column| range.contains(column)).map(|column| column - first).collect();
+        let own = first..first + self.tables[stage.table].schema.columns.len();
+        let mut needed = self.needed.clone();
+        let is_first = self.tables[stage.table].side.is_none();
+        for condition in self.others.iter().filter(|condition| is_first && !self.is_checked(condition, stage, finished)) {
+            needed.append(&mut condition.column_numbers());
+        }
+        // Outer joins only check them at the end, and others when they look up the right side.
+        let pending: Vec<usize> = self.pending(stage, finished).collect();
+        for link in self.links.iter().enumerate().filter(|(number, link)| link.kind.adds_right() || pending.contains(number)).map(|(_, link)| link) {
+            link.rest.iter().for_each(|condition| needed.append(&mut condition.column_numbers()));
+        }
+        let mut needed: BTreeSet<usize> = needed.into_iter().filter(|column| own.contains(column)).map(|column| column - first).collect();
+        // Then it's read again, and can be looked up by any other key after that.
+        let is_read_again = pending.iter().any(|link| self.links[*link].left.contains(&stage.table));
         let below = self.below(stage, finished);
-        for key in &self.keys_of(stage.table) - &stage.keys {
+        for key in self.keys_of(stage.table) {
             let of = &self.keys[key].of;
-            let is_done = self.different(key, stage, finished).0.len() == 1 && of.keys().all(|table| below.contains(table));
-            if !is_done {
+            let is_done = stage.keys.contains(&key) || !is_first || {
+                let mut others = of.keys().filter(|table| self.tables[**table].side.is_none());
+                self.different(key, stage, finished).0.len() == 1 && others.all(|table| below.contains(table))
+            };
+            if !is_done || is_read_again {
                 needed.append(&mut of[&stage.table].column_numbers());
             }
         }
@@ -86,7 +123,7 @@ impl Joins {
 
     /// All tables that are looked up by a stage or by those below it, and its own one.
     fn below(&self, stage: &Stage, finished: &[Finished]) -> BTreeSet<usize> {
-        stage.lookups.iter().flat_map(|table| self.below(&find(*table, finished).stage, finished)).chain([stage.table]).collect()
+        self.children(stage, finished).into_iter().flat_map(|table| self.below(&find(table, finished).stage, finished)).chain([stage.table]).collect()
     }
 
     /// Adds the filters for what a stage can check. Everything else that needs columns or lookups has to be there already. `schema` has
@@ -144,8 +181,12 @@ impl Joins {
         if let Some(lookup) = stage.lookups.iter().position(|table| *table == other) {
             return table.columns.len() + lookup;
         }
-        // Another one has stored them.
-        let parent = finished.iter().find(|finished| finished.stage.lookups.contains(&other)).expect("something looks it up");
+        // Another one has stored them, or an earlier stage of the same table. Its columns are there already.
+        let parent = finished.iter().rfind(|finished| finished.matches.contains(&other)).expect("something looks it up");
+        if parent.stage.table == stage.table {
+            let number = parent.matches.iter().position(|table| *table == other).expect("it's one of these");
+            return table.column(&Expr::column(self.tables[stage.table].schema.columns.len() + number, Type::Int32));
+        }
         let rows = self.stored_rows(table, stage, finished, parent.stage.table);
         let value = JoinedValue::Match { rows, table: parent.stage.table, other };
         table.joined_position(JoinedColumn { value, ty: crate::ColumnType::Int32, nullable: false })

@@ -1,5 +1,9 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
+// Tests in here share some code with those outside.
+#[cfg(test)]
+extern crate self as runtime;
+
 mod batch;
 mod bound;
 mod first;
@@ -28,7 +32,7 @@ mod totals;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Schema, Stage, Type};
+pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use joins::{JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
@@ -36,6 +40,7 @@ pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use process::{allow_many_files, use_large_regions};
+pub use program::{SubqueryFilters, SubqueryOptions};
 pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;
@@ -164,6 +169,7 @@ pub struct Options {
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub joins: JoinOptions,
+    pub subqueries: SubqueryOptions,
     pub s3: S3Options,
     pub lines: LineOptions,
 }
@@ -180,6 +186,7 @@ impl Default for Options {
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
+            subqueries: SubqueryOptions::default(),
             s3: S3Options::default(),
             lines: LineOptions::default(),
         }

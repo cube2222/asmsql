@@ -23,30 +23,55 @@ use tokio::{
 
 /// Stops a query. Clones belong to the same query.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<(AtomicBool, Notify)>);
+pub struct Cancel(Arc<Signal>);
+
+#[derive(Default)]
+struct Signal {
+    is_set: AtomicBool,
+    notify: Notify,
+    /// Another one that counts as well.
+    outer: Option<Cancel>,
+}
 
 impl Cancel {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// One that's cancelled together with this one, but not the other way around. For something that can be tried again if it fails.
+    pub(crate) fn inner(&self) -> Self {
+        Cancel(Arc::new(Signal { outer: Some(self.clone()), ..Signal::default() }))
+    }
+
     pub fn cancel(&self) {
-        self.0.0.store(true, Relaxed);
-        self.0.1.notify_waiters();
+        self.0.is_set.store(true, Relaxed);
+        self.0.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.0.load(Relaxed)
+        self.0.is_set.load(Relaxed) || self.0.outer.as_ref().is_some_and(|outer| outer.is_cancelled())
     }
 
     pub async fn cancelled(&self) {
-        loop {
-            // Created before looking at the flag, so that it can't miss a call in between.
-            let notified = self.0.1.notified();
-            if self.is_cancelled() {
-                return;
+        let outer = async {
+            match &self.0.outer {
+                Some(outer) => Box::pin(outer.cancelled()).await,
+                None => std::future::pending().await,
             }
-            notified.await;
+        };
+        let own = async {
+            loop {
+                // Created before looking at the flag, so that it can't miss a call in between.
+                let notified = self.0.notify.notified();
+                if self.0.is_set.load(Relaxed) {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            () = own => {}
+            () = outer => {}
         }
     }
 }

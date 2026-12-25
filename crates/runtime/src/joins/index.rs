@@ -40,6 +40,8 @@ pub enum Tables {
 const GAPS: usize = 100;
 /// Unless there are so few numbers that a bitmap is in the cache anyway.
 const SMALL_RANGE: usize = 1 << 20;
+/// Lookups in larger tables, in bytes, take longer.
+const CACHE: usize = 2 << 20;
 /// The most for tests.
 const LARGEST_RANGE: usize = 1 << 26;
 
@@ -50,8 +52,8 @@ pub struct Index<'a> {
     /// What the kernels need to know about the table.
     state: KeyState,
     /// What the state has pointers to. Only some of it is used by each kind of table.
-    _words: Vec<[u64; 2]>,
-    _slots: Vec<u64>,
+    words: Vec<[u64; 2]>,
+    slots: Vec<u64>,
     buckets: Vec<KeyBucket>,
     stored: Vec<i64>,
     _reservations: Vec<Reservation<'a>>,
@@ -162,8 +164,8 @@ impl<'m> Index<'m> {
             keys,
             finder: Finder::Numbers(key_finder(finder)),
             state,
-            _words: if has_all { vec![] } else { words },
-            _slots: vec![],
+            words: if has_all { vec![] } else { words },
+            slots: vec![],
             buckets: vec![],
             stored: vec![],
             _reservations: if has_all { vec![] } else { vec![reservation] },
@@ -230,8 +232,8 @@ impl<'m> Index<'m> {
                 filter: KeyFilter::new(keys, filters, building.memory),
             },
             state: KeyState { slots: buckets.as_ptr().cast(), mask, none, ..NO_KEYS },
-            _words: vec![],
-            _slots: vec![],
+            words: vec![],
+            slots: vec![],
             buckets,
             stored: vec![],
             _reservations: vec![reservation],
@@ -295,13 +297,23 @@ impl<'m> Index<'m> {
                 filter: KeyFilter::new(keys, filters, building.memory),
             },
             state: KeyState { slots: slots.as_ptr(), mask, stored: stored.as_ptr(), ..NO_KEYS },
-            _words: vec![],
-            _slots: slots,
+            words: vec![],
+            slots,
             buckets: vec![],
             stored,
             _reservations: vec![slots_memory, stored_memory],
         };
         Ok((index, numbers))
+    }
+
+    /// Roughly how many nanoseconds it takes to look up a key.
+    pub fn guess(&self) -> f64 {
+        let size = size_of_val(&self.words[..]) + size_of_val(&self.slots[..]) + size_of_val(&self.buckets[..]);
+        let is_cached = size <= CACHE;
+        match self.finder {
+            Finder::Numbers(_) => if is_cached { 1.5 } else { 4.0 },
+            Finder::Hashes { .. } => if is_cached { 3.0 } else { 8.0 },
+        }
     }
 
     /// Looks up the first keys, but not more than a batch. Returns how many of them were found.

@@ -41,6 +41,14 @@ impl<'a> Texts<'a> {
     ///
     /// # Safety
     /// There has to be a string at its address.
+    pub unsafe fn keep(&mut self, text: Text) -> Result<Text> {
+        unsafe { self.keep_in(0, text) }
+    }
+
+    /// The same in one of several rooms.
+    ///
+    /// # Safety
+    /// There has to be a string at its address.
     unsafe fn keep_in(&mut self, room: usize, text: Text) -> Result<Text> {
         if !text.has_address() {
             return Ok(text);

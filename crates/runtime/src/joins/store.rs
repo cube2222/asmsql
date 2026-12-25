@@ -8,8 +8,8 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, Stage, StoredStage};
-use std::slice::from_raw_parts;
+use compiler::{ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, Stage, StoredStage, Text};
+use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// What all threads share.
 pub struct Shared<'a> {
@@ -89,9 +89,47 @@ impl<'a> Chunk<'a> {
     }
 }
 
+/// Strings of a batch that were copied already, each one with its copy. Many columns only have a few different ones, which come from
+/// a dictionary, and then have the same address. In the next batch, something else can be there.
+struct Copied {
+    texts: [(Text, Text); 1 << COPIED_BITS],
+    /// How many batches of the column to go without this, because most strings weren't in there.
+    pause: usize,
+}
+
+const COPIED_BITS: usize = 8;
+const PAUSE: usize = 32;
+const NO_TEXT: Text = Text { first: 0, rest: 0 };
+
+impl Copied {
+    fn new() -> Copied {
+        Copied { texts: [(NO_TEXT, NO_TEXT); 1 << COPIED_BITS], pause: 0 }
+    }
+
+    /// Replaces strings by copies that stay.
+    ///
+    /// # Safety
+    /// There have to be strings at their addresses.
+    unsafe fn keep_all(&mut self, all: &mut [Text], texts: &mut Texts) -> Result<()> {
+        self.texts.fill((NO_TEXT, NO_TEXT));
+        let mut new = 0;
+        for text in all.iter_mut().filter(|text| text.has_address()) {
+            let place = text.rest.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - COPIED_BITS);
+            let (known, copy) = &mut self.texts[place as usize];
+            if *known != *text {
+                (*known, *copy) = (*text, unsafe { texts.keep(*text)? });
+                new += 1;
+            }
+            *text = *copy;
+        }
+        self.pause = if new * 2 > all.len() { PAUSE } else { 0 };
+        Ok(())
+    }
+}
+
 impl Values {
     /// Adds the values of some rows. There are already `before` in the chunk, which has room for `room`.
-    fn add(&mut self, column: ColumnBatch, count: usize, before: usize, room: usize, texts: &mut Texts) -> Result<()> {
+    fn add(&mut self, column: ColumnBatch, count: usize, before: usize, room: usize, texts: &mut Texts, copied: Option<&mut Copied>) -> Result<()> {
         let is_present = |row: usize| column.valid.is_null() || unsafe { *column.valid.add(row / 8) } >> (row % 8) & 1 == 1;
         if !column.valid.is_null() || !self.present.is_empty() {
             if self.present.is_empty() {
@@ -101,21 +139,30 @@ impl Values {
             self.present.extend((0..count).map(|row| is_present(row) as u8));
         }
         let ty = self.kept.stored();
-        if ty != ColumnType::Text {
+        let Some(copied) = copied else {
             self.values.extend_from_slice(unsafe { from_raw_parts(column.values, count * ty.width()) });
             return Ok(());
-        }
+        };
         // What's in place of a null can have an address without a string.
-        let text = |row: usize| if is_present(row) { unsafe { column.values.cast::<[i64; 2]>().add(row).read_unaligned() } } else { [0; 2] };
-        let mut numbers: Vec<i64> = (0..count).flat_map(text).collect();
-        unsafe { texts.keep_all(&mut numbers, 2, 0)? };
-        self.values.extend_from_slice(bytes_of(&numbers));
+        let mut own = [NO_TEXT; BATCH];
+        let own = &mut own[..count];
+        unsafe { own.as_mut_ptr().copy_from_nonoverlapping(column.values.cast(), count) };
+        if !column.valid.is_null() {
+            own.iter_mut().enumerate().filter(|(row, _)| !is_present(*row)).for_each(|(_, text)| *text = NO_TEXT);
+        }
+        if copied.pause == 0 {
+            unsafe { copied.keep_all(own, texts)? };
+        } else {
+            copied.pause -= 1;
+            unsafe { texts.keep_all(numbers_of(own), 2, 0)? };
+        }
+        self.values.extend_from_slice(unsafe { from_raw_parts(own.as_ptr().cast(), size_of_val(own)) });
         Ok(())
     }
 }
 
-fn bytes_of(numbers: &[i64]) -> &[u8] {
-    unsafe { from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) }
+fn numbers_of(texts: &mut [Text]) -> &mut [i64] {
+    unsafe { from_raw_parts_mut(texts.as_mut_ptr().cast(), 2 * texts.len()) }
 }
 
 /// The end of a scan whose rows are stored. They stay for longer than the scan.
@@ -124,6 +171,8 @@ pub struct Worker<'a, 'm> {
     batch: Batch<'a>,
     memory: &'m QueryMemory,
     pub rows: Rows<'m>,
+    /// For each column with text.
+    copied: Vec<Option<Box<Copied>>>,
     keys: Vec<i64>,
     numbers: Vec<u32>,
 }
@@ -131,18 +180,19 @@ pub struct Worker<'a, 'm> {
 impl<'a, 'm> Worker<'a, 'm> {
     pub fn new(shared: &'a Shared<'a>, batch: Batch<'a>, memory: &'m QueryMemory) -> Self {
         let rows = Rows { chunks: vec![], texts: Texts::new(memory) };
-        Worker { shared, batch, memory, rows, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP] }
+        let copied = shared.columns.iter().map(|(_, kept)| (kept.stored() == ColumnType::Text).then(|| Box::new(Copied::new()))).collect();
+        Worker { shared, batch, memory, rows, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP] }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
-        let Worker { shared, batch, memory, rows: Rows { chunks, texts }, keys, numbers } = self;
+        let Worker { shared, batch, memory, rows: Rows { chunks, texts }, copied, keys, numbers } = self;
         if chunks.last().is_none_or(|chunk| chunk.room - chunk.rows < count) {
             let room = chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
             chunks.push(Chunk::new(room, shared, memory)?);
         }
         let Chunk { rows, room, keys: stored, ranges, columns, .. } = chunks.last_mut().expect("it was just added");
-        for ((position, _), values) in shared.columns.iter().zip(columns) {
-            values.add(batch.column(source, *position)?, count, *rows, *room, texts)?;
+        for (((position, _), values), copied) in shared.columns.iter().zip(columns).zip(copied) {
+            values.add(batch.column(source, *position)?, count, *rows, *room, texts, copied.as_deref_mut())?;
         }
         batch.with_columns(source, shared.key.reads(), |columns| unsafe { shared.key.run(columns, count, numbers, keys) })?;
         let width = shared.key.rows.width;

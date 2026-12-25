@@ -2,7 +2,7 @@
 //! ask the filter. It never decides about a result: keys that pass are still looked up.
 //!
 //! It only exists if it's likely to pay off, which is only known while a table is used. So threads first look up as many keys as there
-//! are in the table. If at most half of them were found, they fill the filter together, each one a part of it before its next batch.
+//! are in the table. If at most a third of them were found, they fill the filter together, each one a part of it before its next batch.
 //! This way, filling it never takes much longer than what was already lost without it.
 //!
 //! After that, each thread measures now and then whether its lookups are faster with the filter or without.
@@ -28,6 +28,8 @@ pub enum KeyFilters {
 
 /// How many keys there have to be. With fewer, it could hardly make a difference.
 const ENOUGH_KEYS: usize = 1 << 12;
+/// A filter could only help if at most one in this many keys is found. With half of them, it was as fast as without one.
+const FEW_FOUND: usize = 3;
 /// About how many keys a thread adds to the filter at once.
 const PART: usize = 1 << 14;
 /// How many keys share a word, at most.
@@ -73,7 +75,7 @@ impl<'a> KeyFilter<'a> {
         self.reservation.as_ref()?;
         if self.when == KeyFilters::Adaptive && self.words.get().is_none() {
             let looked_up = self.looked_up.load(Relaxed);
-            if looked_up < self.keys || self.found.load(Relaxed) * 2 > looked_up {
+            if looked_up < self.keys || self.found.load(Relaxed) * FEW_FOUND > looked_up {
                 return None;
             }
         }

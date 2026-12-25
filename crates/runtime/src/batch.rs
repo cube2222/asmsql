@@ -232,7 +232,7 @@ impl<'a> Filters<'a> {
         filters.splice(scan.any_order..scan.any_order, lookups);
         let time = |filter: &Filter| {
             let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
-            reads + if let Filter::Lookup(..) = filter { LOOKUP } else { 0.0 }
+            reads + if let Filter::Lookup(_, lookup) = filter { lookup.guess() } else { 0.0 }
         };
         let order = Shared::new(filters[..any_order].iter().map(time));
         let comparison = |column: &PipelineColumn| column.comparison.map(|(op, columns)| TextComparison { op, columns, kernel: OnceLock::new() });
@@ -261,10 +261,7 @@ impl<'a> Filters<'a> {
     }
 }
 
-/// Roughly how many nanoseconds it takes to look up a key, only for the first few batches.
-const LOOKUP: f64 = 10.0;
-
-/// The same for reading a value.
+/// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
         (Some(TextFunction::Like(_)), _) => 10.0,

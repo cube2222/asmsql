@@ -66,6 +66,11 @@ impl<'a> Lookup<'a> {
         self.key.reads()
     }
 
+    /// Roughly how many nanoseconds it takes for a row, before anything is measured.
+    pub fn guess(&self) -> f64 {
+        self.table.index.guess()
+    }
+
     /// Finds out which of the rows that are left have a match. `columns` only has these, and `left` has their numbers in the batch,
     /// unless it's all of them. Writes the positions of the ones with a match among them to `numbers`, and returns how many there
     /// are.

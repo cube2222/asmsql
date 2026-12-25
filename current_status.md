@@ -12,11 +12,11 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
-   - **Windows** (workspace `order`): whole partitions are done and on `main`. Everything else is written: ranks and running totals, `rn = 1` and `<= 10`, sliding frames, and `EXCLUDE`. All 99 TPC-DS queries passed at 22:50 in the agent's workspace. Tests with `rn = 1` and random windows still failed, and the fixes for that haven't run yet. If the later steps take longer, ranks and running totals (`baeaa91c`) get merged on their own.
+   - **Windows** (workspace `order`): whole partitions are done and on `main`. Everything else is written: ranks and running totals, `rn = 1` and `<= 10`, sliding frames, and `EXCLUDE`. All 99 TPC-DS queries passed at 22:50 in the agent's workspace. Tests with `rn = 1` and random windows still failed, and the fixes for that haven't run yet. If the later steps take longer, ranks and running totals (`baeaa91c`) get merged on their own. **A crash that's on `main`:** `stddev` and `variance` of whole numbers far from 0 panic if the value is a `CASE` that can be null. The agent's newest commit has the fix, so take that one over in any case.
    - **`ROLLUP`** (workspace `distinct`): the fast version is on `main` since 22:55, also with medians and distinct counts. It's 2.5 to 5 times faster than DuckDB in first numbers. The agent still breaks the code on purpose to check the tests, measures distinct counts and medians, and tries one more idea.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
-   - Joining a `UNION ALL` without storing it, and reading small tables at the same time (`e4397e61`): all tests pass in the agent's workspace, and it's being merged since 23:10.
-   - Then grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.
+   - Joining a `UNION ALL` without storing it, and reading small tables at the same time: on `main` since 23:40. The final measurements are missing.
+   - Next: grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent, once 4 is done. Kuba agreed to the plan. If 5 takes longer, this starts before the benchmark, and pauses for it.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
@@ -341,7 +341,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/states.rs           what is kept for each group, and how it's laid out in memory
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups, also for groups of groups. `facts.rs` is what's known about the rows that are grouped
   src/build/sets.rs             several sets of keys, as in `ROLLUP`: which one is made from which, and what's known about all of them together
-  src/build/sides.rs            pipelines over several tables, for `UNION ALL`
+  src/build/sides.rs            pipelines over several tables, for `UNION ALL`. `one_side.rs` is how to read one of them, if a join reads all of them as a single table
   src/build/concat.rs           text that's put together
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
@@ -378,6 +378,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
   src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
+  src/union.rs                the rows of several tables as one that isn't stored, for joins
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling, stopping early

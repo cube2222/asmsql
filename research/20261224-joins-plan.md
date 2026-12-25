@@ -313,7 +313,7 @@ Source: `cargo bench -p cli -- "joins,"`
 **What was missing at first** came with the [other kinds of joins](#all-kinds-of-joins-as-built): keys whose calculation or conversion can fail, `NATURAL JOIN`, brackets, and text from `CASE` or `coalesce` as a key. These are still open:
 
 - **Conditions on one table that can fail** are only checked at the end, so they don't make a stored table smaller.
-- **Stages run one after the other.** Reading small tables at the same time would save about 0.1 to 0.5 ms for each of them. (Estimated)
+- **Stages run one after the other,** apart from [small tables](#small-tables-at-the-same-time) since 2026-12-25.
 
 **Where a query could have more than 2^32 rows after joining,** and has groups, it's built for that many, and fails if there really are more. Multiplying the most matches of all tables often gives a far too high number, so it doesn't fail right away.
 
@@ -380,7 +380,7 @@ These are CPU times of all threads, measured by the agent that built it on a bus
 
 - **The order of lookups doesn't start with a guess** from the sample yet, but only adapts while the query runs.
 - **Nothing was measured on S3,** where a query first has to wait for the samples.
-- **Reading several tables at the same time,** and fetching the next ones early.
+- **Fetching the next tables early,** and reading large ones at the same time. For small ones, that's [built](#small-tables-at-the-same-time).
 
 ## Tables and lookups, as built
 
@@ -426,6 +426,16 @@ There are four instead of the [two that were planned](#the-tables). Which one it
 ### Whole tables rule each other out
 
 **Tables with the same key skip what the others don't have, before anything is read.** The smallest and largest key of each file are in its footer. If one table ends at key 3M and another one at 10M, 70% of the latter's row groups aren't needed. This fixed the four slow queries from [above](#how-good-it-is), such as from 55 to 23 ms of CPU time. It's only right for inner joins.
+
+### Small tables at the same time
+
+**Built** on 2026-12-25. A small table keeps only one thread busy, so several of them are read at once. A table only joins the others if all of this is true:
+
+- **Only one thread could read it,** because it's a single piece of work.
+- **No table that's finished, or read at the same time, could filter it.**
+- **The last table has at least 8 times as many rows,** so that storing the small one is right in any case. The 8 is a guess.
+
+If one of them fails or has no rows, the ones after it in the usual order are cancelled. So the outcome never depends on which thread is faster. Without the last two rules, tables were stored that should have been filtered first, and queries such as TPC-DS's Q83 took more CPU time.
 
 ### Tried, but not built
 

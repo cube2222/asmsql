@@ -54,7 +54,7 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 
 - **78 of TPC-DS's 99 queries run,** 17 more than before, with the same rows as in DuckDB. The other 21 need [window functions or `ROLLUP`](20261225-windows-and-rollup-plan.md).
 - **Sides that only filter and calculate aren't stored.** Their batches go straight into the same groups, totals or rows, one table after the other. With a `LIMIT`, later tables aren't read once there are enough rows.
-- **Everything else is stored first:** sides with groups, a sort, a limit or a join, and a `UNION` that's joined with other tables. Then all sides run completely, also with a `LIMIT`, so an error in a later one always counts.
+- **Everything else is stored first:** sides with groups, a sort, a limit or a join. Then all sides run completely, also with a `LIMIT`, so an error in a later one always counts.
 - **In a chain without brackets,** each side is converted directly to the type that fits all of them, as in DuckDB. So `SELECT 1 UNION ALL SELECT 1.5 UNION ALL SELECT 'a'` starts with `1`, and not with `1.0`.
 - **`ORDER BY`** only knows the names of the first side. DuckDB also takes those of the others.
 - **1,000 sides** work.
@@ -83,7 +83,7 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 
 - **For `INTERSECT` and `EXCEPT`, a small side filters the other one first,** if it turns out to have at most an eighth of its rows. That was measured with 36 queries over numbers and text. At an eighth, filtering is 1.06 to 1.35 times faster in all of them, and at a quarter it's a tie or slower.
 
-**Still slow: a `UNION ALL` that's joined,** because it's stored first. The last column is our time for the same join with only one of the two sides:
+**A `UNION ALL` that's joined** was slow at first, because it was stored. The last column is our time for the same join with only one of the two sides:
 
 | | Ours | DuckDB | DataFusion | One side |
 |---|---|---|---|---|
@@ -92,7 +92,21 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 | Joined with 1M rows | 200 | 201 | 300 | 43 |
 | Joins on both sides, then `UNION ALL` | 264 | 136 | 206 | 40 |
 
-**What to do about a joined `UNION ALL`:** each side could be the last stage of a join, and all of them pass their rows on to the same groups. An agent has built that, and is testing it since the evening of 2026-12-25.
+**Since the evening of 2026-12-25, these rows aren't stored anymore.** For a join, the union is one more kind of table: whoever scans it doesn't know that it's made of others. So it can be stored, looked up from, come last, or be sampled, and each side skips what it can with its own statistics.
+
+- **A side is still stored first** if it has groups, joins, a sort or a limit, or if calculating one of its columns could fail.
+- **First numbers,** in ms of CPU time on a busy machine, from the agent that built it:
+
+  | | Before | Now |
+  |---|---|---|
+  | Joined with 1,000 rows | 171 | 47 |
+  | The same, 5% match | 196 | 46 |
+  | Joined with 1M rows | 204 | 79 |
+  | A union of groups, joined | 144 | 141 |
+  | TPC-DS's Q54 | 67 | 27 |
+  | TPC-DS's Q2 | 76 | 49 |
+
+- **Still open:** joins on both sides and then a `UNION ALL`, the last row of the table above.
 
 **What didn't help:**
 

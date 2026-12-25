@@ -12,7 +12,7 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 
 **Not merged yet, but close:**
 
-- **Range joins** such as `l.v BETWEEN s.id AND s.id + 2` went from 18.6 s of CPU time to 0.27 s, and DuckDB takes 12.1. On the five queries that were slow before, we take 2 to 46 times less than DuckDB now.
+- **Range joins** such as `l.v BETWEEN s.id AND s.id + 2` went from 18.6 s of CPU time to 0.27 s, and DuckDB takes 12.1. On the five queries that were measured, we take 2 to 46 times less than DuckDB now.
 - **`median`** works, with 1.9 to 14 times less CPU time than in DuckDB.
 
 [How the JSON type works](research/20261225-json-type-plan.md#the-first-step-as-built)

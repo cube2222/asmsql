@@ -19,18 +19,19 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | 7 | **`WITH`,** as far as it's still missing. Simple ones work, and those with groups or used several times come with 3 | |
 | 8 | **[zstd](#6-zstd)** in Parquet files | Needs a detailed plan |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. All of them were still missing on 2026-12-25 | Needs a detailed plan |
+| 10 | **Queries without a table,** such as `SELECT 42` | Small. Subqueries without a table, such as in `LATERAL`, need the same |
 
 **How to work without Kuba:**
 
 - **Don't wait for an agreement.** For 5 to 9, Kuba asked for the features, so write a detailed plan into the notes as usual, say in it that Kuba hasn't seen the details, and build it. Where there's a choice, check DuckDB and DataFusion, and pick what's reasonable.
 - **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
 - **Up to three agents at a time,** if they don't change the same files. 8 and 9 are independent of joins, so they can use a free place early. 4 needs a quiet machine.
-- **Questions that Kuba was asked at 02:15,** with what to do if there's no answer. Update this if there is one:
-  - May `main` be pushed after each merge that passes all tests? *Otherwise: no pushing.*
-  - zstd with a library, or our own decompressor? *Otherwise: first the usual C library, so that such files can be read. Then an agent tries our own one, which only goes in if whole queries get faster, as for Snappy.*
-  - Does `WITH` include `RECURSIVE`, and `UNION` also `INTERSECT` and `EXCEPT`? *Otherwise: `INTERSECT` and `EXCEPT` yes, as they are similar. `RECURSIVE` only at the very end.*
-  - Is a nested JSON object always a `JSON` value, or should fields get types of their own, as `STRUCT` in DuckDB? *Otherwise: always `JSON`, with `->`, `->>`, `a.b`, casts, and the most common functions.*
-- **What still needs Kuba,** also during this time: pushing, deleting workspace folders, changing `features.md`, and anything on the laptop or in AWS.
+- **What Kuba decided** on 2026-12-25, before leaving:
+  - **`main` can be pushed** from time to time during these hours, after merges that pass all tests. After that, each push needs a yes again.
+  - **zstd:** first with the usual C library, so that such files can be read. Then an agent tries a decompressor of our own, which only goes in if whole queries get faster, as for Snappy.
+  - **`INTERSECT` and `EXCEPT`** come together with `UNION`. `WITH RECURSIVE` only at the very end.
+  - **Nested JSON objects are always `JSON`,** and their fields don't get types of their own. So there are `->`, `->>`, `a.b`, casts, and the most common functions.
+- **What still needs Kuba,** also during this time: deleting workspace folders, changing `features.md`, and anything on the laptop or in AWS.
 - **If an agent goes quiet** for more than an hour, ask it how it's going. A reminder every hour (`CronList` shows it) makes sure that nothing gets stuck.
 
 ### For Kuba afterwards
@@ -39,7 +40,7 @@ Nothing yet.
 
 ### Good to know
 
-- **GitHub** has everything up to "Describe simple subqueries" (`39b8564c`). Pushing needs a yes from Kuba each time.
+- **GitHub** has everything up to "Describe simple subqueries" (`39b8564c`). Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.

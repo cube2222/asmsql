@@ -11,11 +11,14 @@
 //!    (`lookup.rs`). That happens in [`Batch`](crate::batch::Batch), where a lookup is one of the filters. It only writes down the
 //!    first matching row, and nothing is copied yet.
 //! 2. These rows are stored, together with the numbers of the matching ones in other tables, and get a hash table.
-//! 3. For the last table, `copies.rs` makes all combinations of a row and its matches, and gets the columns of the stored tables.
+//! 3. What to read next is decided after every table, by a rule that can ask for estimates (`estimates.rs`).
+//! 4. For the last table, `copies.rs` makes all combinations of a row and its matches, and gets the columns of the stored tables.
 //!    Every row that arrives there has a match everywhere, so none of this work is thrown away. Unless there's a condition that no
 //!    lookup can check.
 
+mod across;
 mod copies;
+mod estimates;
 mod lookup;
 mod store;
 mod table;
@@ -23,15 +26,20 @@ mod table;
 pub use lookup::{Lookup, LookupBuffers};
 
 use crate::{
-    Engine, Error, Input, Result, Rows, Table,
+    Engine, Error, Input, Part, Result, Rows, Table,
     batch::{Batch, Filtering, Filters, TextKernels},
     limit::QueryMemory,
     schedule::{Cancel, Stop},
     sink::Sink,
 };
+use across::JoinedColumns;
 use compiler::{Finished, JoinRule, Joins, LastStage, Scan, Stage};
 use copies::Copies;
-use std::sync::Arc;
+use estimates::{Asked, Samples};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use table::StoredTable;
 
 /// How queries with joins run. Anything but the default is only for tests and experiments.
@@ -39,13 +47,38 @@ use table::StoredTable;
 pub struct JoinOptions {
     /// Decides in which order the tables are read.
     pub rule: JoinRule,
+    /// How many rows can be stored in the time that it takes to look at some rows of a table. It's only worth it if a wrong choice
+    /// could store more than that.
+    pub sample_price: usize,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
 
 impl Default for JoinOptions {
     fn default() -> Self {
-        JoinOptions { rule: Arc::new(|joins, finished| joins.smallest_first(finished, None)), hash_mask: u64::MAX }
+        JoinOptions { rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)), sample_price: 50_000, hash_mask: u64::MAX }
+    }
+}
+
+/// How many rows were stored, and how often rows were looked up in stored tables, by queries with joins. That's what an order costs,
+/// however fast both are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JoinedRows {
+    pub stored: usize,
+    pub looked_up: usize,
+}
+
+static STORED: AtomicUsize = AtomicUsize::new(0);
+static LOOKED_UP: AtomicUsize = AtomicUsize::new(0);
+
+impl JoinedRows {
+    /// Since the process started.
+    pub fn so_far() -> Self {
+        JoinedRows { stored: STORED.load(Relaxed), looked_up: LOOKED_UP.load(Relaxed) }
+    }
+
+    pub fn since(self, before: Self) -> Self {
+        JoinedRows { stored: self.stored - before.stored, looked_up: self.looked_up - before.looked_up }
     }
 }
 
@@ -65,8 +98,9 @@ impl Engine {
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
         }
+        let samples = Samples::default();
         loop {
-            let stages = (self.options.joins.rule)(joins, &run.finished);
+            let stages = (self.options.joins.rule)(joins, &run.finished, &Asked { run: &run, samples: &samples });
             debug_assert!(joins.is_valid(&run.finished, &stages), "{stages:?} after {:?}", run.finished);
             let stage = &stages[0];
             if stages.len() == 1 {
@@ -99,23 +133,32 @@ impl Run<'_> {
         let Run { engine, joins, memory, cancel, .. } = *self;
         let plan = joins.stored_stage(stage, &self.finished);
         let shared = store::Shared::new(&plan, &joins.tables[stage.table], stage, &self.stored);
-        let filters = self.filters(&plan.scan, shared.reads());
+        let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
+        let filters = self.filters(&plan.scan, &across, shared.reads());
         let start = || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory));
-        let workers = engine.scan(&self.tables[stage.table], &plan.scan, &Stop::new(cancel), start)?;
+        let workers = engine.scan(&self.tables[stage.table], &plan.scan, Part::All, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
 
         let table = StoredTable::new(rows, &plan.key, engine.options.joins.hash_mask, memory, cancel)?;
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
-        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, columns });
+        STORED.fetch_add(table.rows, Relaxed);
+        // Strings take two numbers.
+        let places = stage.keys.iter().scan(0, |next, key| {
+            let at = *next;
+            *next += 1 + plan.key.texts.contains(&at) as usize;
+            Some((*key, at))
+        });
+        let key_values = places.filter_map(|(key, at)| Some((key, table.key_values(at)?))).collect();
+        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, key_values, columns });
         self.stored.push((stage.table, table));
         Ok(self.finished.last().expect("it was just added").rows)
     }
 
     /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.
-    fn filters<'s>(&'s self, scan: &'s Scan, needed_after: Vec<usize>) -> Filters<'s> {
+    fn filters<'s>(&'s self, scan: &'s Scan, across: &'s JoinedColumns, needed_after: Vec<usize>) -> Filters<'s> {
         let lookups = scan.lookups.iter().map(|lookup| Lookup::new(&lookup.key, find(&self.stored, lookup.table))).collect();
         let filtering = if self.engine.options.filtering == Filtering::AnyOrder { Filtering::AnyOrder } else { Filtering::First };
-        Filters::with_lookups(scan, lookups, needed_after, filtering)
+        Filters::with_lookups(scan, lookups, &across.columns, needed_after, filtering)
     }
 }
 
@@ -131,9 +174,10 @@ impl Input for LastTable<'_> {
         let (run, LastStage { scan, pipelines, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns);
         let copies = Copies::new(self.last, self.stage, &functions, &run.stored, run.memory)?;
-        let filters = run.filters(scan, copies.reads());
+        let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
+        let filters = run.filters(scan, &across, copies.reads());
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));
-        Ok(run.engine.scan(&run.tables[self.stage.table], scan, stop, start)?.into_iter().map(|worker| worker.inner).collect())
+        Ok(run.engine.scan(&run.tables[self.stage.table], scan, Part::All, stop, start)?.into_iter().map(|worker| worker.inner).collect())
     }
 }
 

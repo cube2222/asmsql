@@ -2,7 +2,7 @@
 
 use crate::{ConstantText, TextFunction, TextRange, calendar::{self, DateFunction}};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 /// How the values of a column are stored. That's all that generated code knows about them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -955,6 +955,20 @@ impl Condition {
             Comparison::Lt | Comparison::Le => self.op.holds(min, self.constant),
             Comparison::Gt | Comparison::Ge => self.op.holds(max, self.constant),
         }
+    }
+}
+
+/// Whether the value of a column is one of these numbers, which are sorted. They are the keys of a table that was stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyCondition {
+    pub column: usize,
+    pub numbers: Arc<[i64]>,
+}
+
+impl KeyCondition {
+    /// Whether it can be true for any value from `min` to `max`.
+    pub fn can_hold(&self, min: i64, max: i64) -> bool {
+        self.numbers.get(self.numbers.partition_point(|number| *number < min)).is_some_and(|next| *next <= max)
     }
 }
 

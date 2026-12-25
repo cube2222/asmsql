@@ -1,11 +1,12 @@
 //! Looks up the rows of a batch in a stored table.
 
-use super::table::StoredTable;
+use super::{LOOKED_UP, table::StoredTable};
 use crate::{
     Result,
     sink::{BATCH, BatchKernel, NO_STATE},
 };
 use compiler::{ColumnBatch, GroupState, KeyRows, ROWS_PER_STEP};
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Generated code that makes the numbers for the keys of a batch.
 pub struct KeyKernel<'a> {
@@ -72,6 +73,7 @@ impl<'a> Lookup<'a> {
     /// # Safety
     /// See [`KeyKernel::run`].
     pub unsafe fn run(&self, columns: &mut [ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], buffers: &mut LookupBuffers) -> Result<usize> {
+        LOOKED_UP.fetch_add(count, Relaxed);
         let LookupBuffers { keys, hashes, matches } = buffers;
         unsafe { self.key.run(columns, count, numbers, keys)? };
         matches.resize(BATCH + ROWS_PER_STEP, 0);

@@ -3,6 +3,7 @@
 use crate::{
     Column, Result, Schema, Type,
     batch::{Columns, Results, TextKernels},
+    sample,
     schedule::Stop,
     sink::{BATCH, Sink},
 };
@@ -125,6 +126,14 @@ impl MemoryTable {
     pub(crate) fn morsels(&self, enough: Option<usize>) -> impl Iterator<Item = Range<usize>> {
         let rows = self.rows.min(enough.unwrap_or(usize::MAX));
         (0..rows).step_by(MORSEL).map(move |start| start..rows.min(start + MORSEL))
+    }
+
+    /// Some rows from many places.
+    pub(crate) fn sample(&self) -> impl Iterator<Item = Range<usize>> {
+        let words = (self.rows / sample::PLACES).max(sample::ROWS) / sample::WORD;
+        // Patterns in the data often repeat after a power of two, so an odd number is better.
+        let words = if words * sample::WORD > 2 * sample::ROWS { words - (words + 1) % 2 } else { words };
+        (0..self.rows).step_by(words * sample::WORD).take(sample::PLACES).map(|start| start..self.rows.min(start + sample::ROWS))
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {

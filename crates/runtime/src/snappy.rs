@@ -15,13 +15,17 @@ const IN_PLACE: usize = 4 << 10;
 /// of uses those.
 const HISTORY: usize = 64 << 10;
 
+/// About how much to decompress at first if probably only the start of a page is needed. After that, it's as much as there is already, so
+/// there are only a few steps. If all of it is needed in the end, that takes up to 4% longer than without them.
+pub const FIRST_STEP: usize = 32 << 10;
+
 /// Decompresses a whole page.
 ///
 /// # Safety
 /// The same as for [`Pieces::new`].
 pub unsafe fn decompress(data: &[u8], out: *mut u8) {
     let mut state = start(data, out);
-    unsafe { run(&mut state, out, |_| false) };
+    unsafe { run(&mut state, out, usize::MAX, |_| false) };
     assert_eq!(state.output, state.output_end, "corrupt Snappy data");
 }
 
@@ -37,6 +41,7 @@ pub struct Pieces<'a> {
     /// can reach anymore.
     state: SnappyState,
     out: *mut u8,
+    first_step: usize,
 }
 
 pub enum Piece<'a> {
@@ -50,9 +55,11 @@ impl<'a> Pieces<'a> {
     /// # Safety
     /// It must be possible to read 64 bytes after `page`, and to write `len + SLACK` bytes to `out`,
     /// where `len` is the length that the page claims to have. The offsets in it must be valid.
-    pub unsafe fn new(page: &'a [u8], out: *mut u8) -> Self {
+    ///
+    /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`].
+    pub unsafe fn new(page: &'a [u8], out: *mut u8, first_step: usize) -> Self {
         let state = start(page, out);
-        Pieces { page, next: offset(page, &state), done: 0, state, out }
+        Pieces { page, next: offset(page, &state), done: 0, state, out, first_step }
     }
 }
 
@@ -78,7 +85,7 @@ impl<'a> Iterator for Pieces<'a> {
                 (self.state.input, self.state.output) = (self.state.input_end, self.state.output_end);
             } else {
                 self.catch_up();
-                run(&mut self.state, self.out, |rest| long_literal(rest).is_some() || has_long_offset(rest));
+                run(&mut self.state, self.out, self.done.max(self.first_step), |rest| long_literal(rest).is_some() || has_long_offset(rest));
             }
             let piece = from_raw_parts(from, self.state.output.offset_from_unsigned(from));
             self.next = offset(self.page, &self.state);
@@ -121,9 +128,11 @@ fn offset(page: &[u8], state: &SnappyState) -> usize {
     state.input as usize - page.as_ptr() as usize
 }
 
-/// Decompresses until the end, or an element where `stop` returns true for the rest of the page. It's
-/// only asked about those that kernels don't handle.
-unsafe fn run(state: &mut SnappyState, out: *mut u8, stop: impl Fn(&[u8]) -> bool) {
+/// Decompresses until the end, until there's a bit more than `most` bytes of new output, or until an element where `stop`
+/// returns true for the rest of the page. It's only asked about those that kernels don't handle.
+unsafe fn run(state: &mut SnappyState, out: *mut u8, most: usize, stop: impl Fn(&[u8]) -> bool) {
+    let end = state.output_end;
+    let until = if most < end as usize - state.output as usize { state.output.wrapping_add(most) } else { end };
     let rest = |state: &SnappyState| unsafe { from_raw_parts(state.input, state.input_end.offset_from_unsigned(state.input)) };
     let kernel = kernels::snappy(choose(rest(state)));
     let mut tables = MaybeUninit::uninit();
@@ -131,9 +140,12 @@ unsafe fn run(state: &mut SnappyState, out: *mut u8, stop: impl Fn(&[u8]) -> boo
         loop {
             // Kernels need some output to start with.
             if state.output >= out.add(16) {
+                // They stop once they are past the end.
+                state.output_end = until;
                 kernel(state, tables.as_mut_ptr());
+                state.output_end = end;
             }
-            if rest(state).is_empty() || stop(rest(state)) {
+            if rest(state).is_empty() || stop(rest(state)) || state.output > until {
                 return;
             }
             element(state, out);
@@ -368,19 +380,23 @@ pub mod tests {
             decompress(page, out.start());
             assert!(from_raw_parts(out.start(), expected.len()) == expected, "{name}");
         }
-        let out = Guarded::new(expected.len() + SLACK);
-        let (mut all, mut in_place) = (Vec::<u8>::new(), 0);
-        for piece in unsafe { Pieces::new(page, out.start()) } {
-            match piece {
-                Piece::InPlace(bytes) => {
-                    in_place += bytes.len();
-                    all.extend(bytes);
+        let in_pieces = |first_step: usize| {
+            let out = Guarded::new(expected.len() + SLACK);
+            let (mut all, mut in_place) = (Vec::<u8>::new(), 0);
+            for piece in unsafe { Pieces::new(page, out.start(), first_step) } {
+                match piece {
+                    Piece::InPlace(bytes) => {
+                        in_place += bytes.len();
+                        all.extend(bytes);
+                    }
+                    Piece::Buffered(bytes) => all.extend(bytes),
                 }
-                Piece::Buffered(bytes) => all.extend(bytes),
             }
-        }
-        assert!(all == expected, "{name}, in pieces");
-        in_place
+            assert!(all == expected, "{name}, in pieces with a first step of {first_step}");
+            in_place
+        };
+        assert_eq!(in_pieces(100), in_pieces(FIRST_STEP));
+        in_pieces(usize::MAX)
     }
 
     #[test]
@@ -393,6 +409,20 @@ pub mod tests {
                     assert_eq!(in_place, len);
                 }
             }
+        }
+    }
+
+    /// If someone only needs the start of a page, the rest isn't decompressed. After that, the steps are larger, so there are few.
+    #[test]
+    fn only_as_much_as_needed() {
+        const LEN: usize = 1_000_000;
+        for i in [0, 2, 3, 4, 6] {
+            let page = snap::raw::Encoder::new().compress_vec(&samples(LEN)[i]).unwrap();
+            let ((_guard, page), out) = (Guarded::at_end(&page, 64), Guarded::new(LEN + SLACK));
+            let sizes: Vec<usize> = unsafe { Pieces::new(page, out.start(), FIRST_STEP) }.map(|piece| match piece {
+                Piece::InPlace(bytes) | Piece::Buffered(bytes) => bytes.len(),
+            }).collect();
+            assert!(sizes[0] <= FIRST_STEP + SLACK && sizes.len() <= 7, "sample {i}: {sizes:?}");
         }
     }
 

@@ -11,8 +11,15 @@ bench = false
 [dependencies]
 runtime = { path = "../runtime" }
 
+[dev-dependencies]
+libc = "0.2.192"
+
 [[bench]]
 name = "engines"
+harness = false
+
+[[bench]]
+name = "orders"
 harness = false
 
 [[bench]]

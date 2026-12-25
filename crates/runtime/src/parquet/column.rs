@@ -7,7 +7,7 @@ use super::{
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
-use crate::{ColumnType, kernels::decode, sink::BATCH};
+use crate::{ColumnType, kernels::decode, sink::BATCH, snappy::FIRST_STEP};
 use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit};
 use std::{array::from_fn, iter::Peekable, ptr::null_mut, slice::from_raw_parts, vec::IntoIter};
 
@@ -563,7 +563,8 @@ impl<'a> Page<'a> {
     /// The definition levels, if the column is optional, and the content after them. The buffers must not be used for
     /// anything else while these are.
     pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
-        let content = if self.snappy { unsafe { Content::snappy(self.data, self.uncompressed_len, buffer) } } else { Content::uncompressed(self.data) };
+        let first_step = if self.is_sampled { FIRST_STEP } else { usize::MAX };
+        let content = if self.snappy { unsafe { Content::snappy(self.data, self.uncompressed_len, first_step, buffer) } } else { Content::uncompressed(self.data) };
         self.split(optional, levels, content)
     }
 
@@ -891,7 +892,7 @@ mod tests {
         for batch in [1, 3, 8, 28] {
             let pages = pages.iter().map(|(kind, values, data)| {
                 let data = &data[..data.len() - PADDING];
-                Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), snappy: false }
+                Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), snappy: false, is_sampled: false }
             });
             let mut buffers = Buffers::default();
             let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, None, true, pages.collect(), &mut buffers);
@@ -922,7 +923,7 @@ mod tests {
             let runs = [&((header.len() + bits.len()) as u32).to_le_bytes()[..], &header, &bits].concat();
             for (encoding, data) in [(Encoding::Plain, &bits), (Encoding::Runs, &runs)] {
                 let padded = [&data[..], &[0xff; PADDING]].concat();
-                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], uncompressed_len: data.len(), snappy: false };
+                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], uncompressed_len: data.len(), snappy: false, is_sampled: false };
                 let mut buffers = Buffers::default();
                 let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Bit, None, false, vec![page(), page()], &mut buffers);
                 let mut read = vec![];

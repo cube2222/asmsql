@@ -10,7 +10,7 @@ use crate::{
     schedule::Cancel,
     text::Texts,
 };
-use compiler::{Bounds, Column, ColumnBatch, ColumnType, KeyRows, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
+use compiler::{Bounds, Column, ColumnBatch, ColumnType, End, KeyRows, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
 use std::{arch::asm, ptr::null};
 
 pub struct StoredTable<'a> {
@@ -57,6 +57,9 @@ impl StoredColumn {
 pub fn size_of_values(rows: usize, ty: ColumnType) -> usize {
     rows.next_multiple_of(ROWS_PER_STEP) * ty.width() + TEXT_SLACK
 }
+
+/// With up to this many rows, others get to know all keys, to find out which row groups they need.
+const FEW_KEYS: usize = 10_000;
 
 /// The first digits of pi.
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
@@ -260,6 +263,30 @@ impl<'a> StoredTable<'a> {
                 at = (at + 1) & (self.slots.len() - 1);
             }
         }
+    }
+
+    /// What's known about the values at a place in the keys, where either a number or a string starts.
+    pub fn key_values(&self, at: usize) -> Option<KeyValues> {
+        let numbers = || self.keys.iter().skip(at).step_by(self.width).copied();
+        let are_few = self.rows <= FEW_KEYS;
+        if self.texts.contains(&at) {
+            let texts = || self.keys.chunks_exact(self.width).map(|key| text_at(key, at));
+            // The strings stay for as long as the table.
+            let bytes = |text: Text| unsafe { text.bytes() }.to_vec();
+            let (min, max) = are_few.then(|| Some((texts().map(bytes).min()?, texts().map(bytes).max()?))).flatten()?;
+            return Some(KeyValues::Texts(TextRange { from: Some(End::new(&min, true)), to: Some(End::new(&max, true)) }));
+        }
+        let (min, max) = numbers().fold(None, |range: Option<(i64, i64)>, number| {
+            let (min, max) = range.unwrap_or((number, number));
+            Some((min.min(number), max.max(number)))
+        })?;
+        let all = are_few.then(|| {
+            let mut all: Vec<i64> = numbers().collect();
+            all.sort_unstable();
+            all.dedup();
+            all.into()
+        });
+        Some(KeyValues::Numbers { min, max, all })
     }
 
     pub fn is_unique(&self) -> bool {

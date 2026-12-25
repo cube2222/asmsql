@@ -165,6 +165,7 @@ OctoSQL can't run the queries without a number, and its times are for the whole 
 | `GROUP BY` | 377 | 267 | 4,533 | 62.4 | 4.3x |
 
 - **So we're faster on all 15 queries,** also on the last column of the CSV file.
+- **JSON is a bit slower since then,** because it [checks for broken lines](20261224-json-and-csv-plan.md#broken-lines). That isn't in this table.
 - **A part of the gain isn't from the new kernels.** Here, the files were read again before, [which matters a lot](20261223-execution-and-io.md#how-a-file-got-into-the-page-cache). In the table above, they weren't. The other engines gained up to 7% from that.
 
 ## Did older queries get slower?

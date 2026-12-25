@@ -162,19 +162,41 @@ Best times in ms, measured by the agent that built it, on a busy Graviton5 with 
 - **The first field takes 18 to 32% of the time of all fields,** as planned. The exception are files that are mostly text, with 41%, because most of the time goes to reading memory there.
 - **Slow, but right:** some key names can't be searched for, such as those with more than 94 bytes, or that start with a space. Queries with them are as slow as before.
 
+### Broken lines
+
+**A line that's broken is an error, up to the end of the last field that's needed.** What comes after that isn't looked at, as [agreed](#choices). At first, the new kernel didn't notice broken lines at all, because it never looks at what's between the needed keys. Kuba didn't want that, and agreed to what the check costs on 2026-12-25. We tried 11 kinds of broken lines:
+
+| Before or at the last needed field | DuckDB | DataFusion | Ours, at first | Ours |
+|---|---|---|---|---|
+| A comma is missing, or there are two | Fails | Reads it | Reads it | Fails |
+| A value or a colon is missing, or a string isn't closed | Fails | Fails | Reads it | Fails |
+| Anything else between two fields | Fails | Fails | Reads it | Fails |
+
+- **How it works:** for 64 bytes at once, the kernel compares where a value or a key has to start with where one does, and whether colons and commas take turns. Within long strings, there's little to check. A line that looks wrong goes to the simple version, which finds out what's wrong and where.
+- **What's still missed:** wrong words such as `tru` in fields that aren't needed, and within nested values, brackets of the wrong kind, a colon in a list, and a comma in place of a colon.
+- **The sample** reads whole lines, so there, a broken line is an error wherever the damage is.
+
+**What it costs,** in ms of CPU time, median of 7 processes that took turns, on a busy Graviton5 with 4 cores:
+
+| | Without | With | |
+|---|---|---|---|
+| Logs with 128 bytes in a line, 1st field | 21.4 | 28.1 | +31% |
+| Logs, a field in the middle | 20.5 | 32.7 | +60% |
+| Logs, the last field | 17.1 | 29.1 | +70% |
+| Logs, all 8 fields | 70.7 | 78.6 | +11% |
+| 200 fields, the last one | 19.2 | 27.9 | +45% |
+| 200 fields, all | 89.6 | 92.3 | +3% |
+| Book reviews, after the long text | 129.8 | 168.9 | +30% |
+| Book reviews, 8 of 9 fields | 360 | 375 | +4% |
+| Nested values, all | 71.3 | 86.7 | +22% |
+| `count(*)` | 15.3 | 14.9 | the same |
+
+The check takes about 80 instead of 40 SIMD instructions for 64 bytes. For a single field that comes late, that's nearly all of the work. The times [above](#how-fast-it-is-1) are from before the check.
+
+**Loose idea:** an option that turns the checks off, for files that are known to be fine. (Kuba, 2026-12-25)
+
 ### What behaves differently since then
 
-- **Broken lines aren't noticed anymore,** also before the last needed field, unless a needed one is missing. That goes far beyond the [first choice](#choices) below, so Kuba agreed to add the check from below, although it costs some speed. It's being built. We tried 11 kinds of broken lines on 2026-12-24:
-
-  | Before or at the last needed field | DuckDB | DataFusion | Ours |
-  |---|---|---|---|
-  | A comma is missing, or there are two | Fails | Reads it | Reads it |
-  | A value or a colon is missing, or a string isn't closed | Fails | Fails | Reads it |
-  | Anything else between two fields | Fails | Fails | Reads it |
-
-  - **Checking could be cheap.** A test by hand checks the structure 64 bytes at a time: that a value comes after each comma and colon, and a comma or bracket after each value. Within long strings, there's nothing to check. It gets through 5 GB/s on one core of a Graviton5 for logs and nested values, and 9 for the book reviews. Only searching for quotes takes 21 and 18.
-  - **It finds** missing and double commas, missing values and colons, strings that aren't closed, and lines that were cut off, so that the next one starts in the middle. **It misses** wrong words, such as `tru`, and brackets of the wrong kind or number.
-  - The code is in `local/experiments/json/check.rs`, which isn't checked in.
 - **The same key twice, in two spellings,** such as `"a"` and `"\u0061"`: the usual one counts, unless the sample had both.
 
 ### What didn't help

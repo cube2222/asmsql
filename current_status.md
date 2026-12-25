@@ -14,8 +14,6 @@ As of 2026-12-25, 00:30. This is for whoever continues this session. Remove what
 | `order` | The choice of the join order: samples, the rule, filters between tables, skipping row groups |
 | `distinct` | Simple subqueries in `FROM`, merged into the query around them (Q7, Q8 and Q9 of TPC-H). Also `count(a = 1)`, and nanoseconds plus intervals. It also built distinct counts |
 
-**Finished, but not merged:** the [check for broken lines in JSON](research/20261224-json-and-csv-plan.md#what-behaves-differently-since-then), in the workspace `json`. All 11 kinds that we tried are errors now. **It waits for Kuba,** because it can cost more than the 25 to 45% that he agreed to: a single field in the middle or at the end of short, dense lines takes 60 to 70% more CPU time. Most other queries take 3 to 45% more, and all are still at least 2.3x faster than the other engines.
-
 **Pending,** in this order:
 
 1. **The agent for the other kinds of joins:** outer, semi and anti joins, and conditions next to the keys. It starts once `joins` and `order` are merged, because all three change the same files. It should also get what's [missing in the base](research/20261224-joins-plan.md#the-base): keys whose calculation can fail, and joins in brackets.
@@ -92,7 +90,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 - **Still open:** the same on the M4 and on the Graviton5 with 8 cores, which only a session on the laptop can start.
 - **Merged since 2026-12-24:** the [functions](research/20261224-functions-plan.md), and the base for [JSON and CSV](research/20261224-json-and-csv-plan.md). Kuba agreed to start both before joins.
 - **Everything is [measured](research/20261224-strings-to-csv-results.md)** on the remote machine: we're faster than DuckDB and DataFusion on 255 of 258 queries. Two are ties, and one is slower, which reads the last column of a CSV file. Older queries didn't get slower. (2026-12-24)
-- **Fast [CSV](research/20261224-json-and-csv-plan.md#fast-csv) and [JSON](research/20261224-json-and-csv-plan.md#fast-json) are merged** since 2026-12-24. We're 2.0 to 9.0x faster than the best of DuckDB, DataFusion and OctoSQL on [all 15 queries](research/20261224-strings-to-csv-results.md#json-and-csv). **Running now:** an agent adds a [check for broken lines](research/20261224-json-and-csv-plan.md#what-behaves-differently-since-then) to JSON, as we notice hardly any of them.
+- **Fast [CSV](research/20261224-json-and-csv-plan.md#fast-csv) and [JSON](research/20261224-json-and-csv-plan.md#fast-json) are merged** since 2026-12-24. We're 2.0 to 9.0x faster than the best of DuckDB, DataFusion and OctoSQL on [all 15 queries](research/20261224-strings-to-csv-results.md#json-and-csv). JSON got a bit slower after that, because it [notices broken lines](research/20261224-json-and-csv-plan.md#broken-lines) now.
 
 #### Strings
 
@@ -624,6 +622,7 @@ Kuba likes these and is happy for us to try them, but there's no commitment to b
 - the "ticket" design for shared `GROUP BY` tables
 - optional debug logs that print whenever a query adapts while it runs: the order of filters, filtering first, the strategy for `GROUP BY`, and second requests to S3. Plus a summary at the end of the query, also for what's decided too often to print each time, such as the variant of Snappy for every page (Kuba's idea, 2026-12-24)
 - merging filters into a single kernel, [with statistics that lead to new orders](research/20261223-operators-architecture.md#strings) (Kuba, 2026-12-24), as an experiment once joins work
+- an option that turns off the [checks for broken lines in JSON](research/20261224-json-and-csv-plan.md#broken-lines) (Kuba, 2026-12-25)
 - an automaton for [regular expressions](research/20261224-functions-plan.md#loose-idea) without groups (Kuba, 2026-12-24)
 - finding every `NaN` in Parquet files, [and still skipping row groups](research/20261223-sql-semantics.md#floats-and-text)
 - jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261223-graviton-results.md#what-each-setting-does) (Kuba's idea, the only one here that we measured already)

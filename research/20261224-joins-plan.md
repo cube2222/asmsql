@@ -343,6 +343,25 @@ With the fast lookups, it's met for all 33 queries of TPC-H and the synthetic on
 
 These are CPU times of all threads, measured by the agent that built it on a busy Graviton5 with 4 cores, because the elapsed times jumped around. Source: `cargo bench -p cli --bench orders -- tpch`, and the same with `job`
 
+### Is it overfitted to the Join Order Benchmark?
+
+**It doesn't look like it.** Kuba asked, because the rule was developed with that benchmark at hand. So on 2026-12-25, an agent added TPC-DS, which it was never tuned on, and 42 new synthetic joins. Compared with the best order that was found, in CPU time on a busy Graviton5:
+
+| | Joins | Ours / best, all together | Median | 9 of 10 below | Over 1.5x, and by 1 ms |
+|---|---|---|---|---|---|
+| TPC-H | 9 | 1.05 | 1.04 | 1.10 | 0 |
+| **TPC-DS** | 163 | 1.07 | 1.04 | 1.22 | 2 |
+| Synthetic, as before | 24 | 1.09 | 1.07 | 1.19 | 0 |
+| Join Order Benchmark, 1a to 15d | 55 | 1.11 | 1.10 | 1.42 | 4 |
+| Synthetic, new | 42 | 1.20 | 1.09 | 1.28 | 2 |
+
+- **The other half of the Join Order Benchmark is missing,** because the machine ran out of memory. "Best" is the best of every table as the last one and 12 random orders, so there could be a better one.
+- **A weakness that the new ones found:** three tables with the same key, where a filter leaves 90% of the rows or more. We take 1.5 times as long as the best order there.
+- **The three constants stay as they are:**
+  - **How long strings count** (`BYTES_PER_ROW`) was chosen on the Join Order Benchmark. Without it, 29 of 65 queries there change their order, and are 2% slower in total. It also helps one synthetic query with long text by 1.14x, and TPC-H and TPC-DS don't change at all.
+  - **When a filter is worth it** (`ENOUGH_REMOVED`, 15%) hardly matters: from 5 to 50%, a single query changed, by 1%. But few queries test it so far.
+  - **When a table is looked up early** (`ENOUGH_FASTER`, 0.8) is about the same with 1.0, and worse with 0.4.
+
 ### How it works
 
 - **A sample has 64 places with 256 rows each,** from 3 to 16 row groups. The real filters run on it, and about 4,096 keys of the rows that pass are looked up in finished tables. The same query always gets the same estimates.

@@ -2,6 +2,11 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 20:45: the join order isn't overfitted
+
+- **You asked whether it's overfitted to the Join Order Benchmark,** and it doesn't look like it. On TPC-DS, which it was never tuned on, it's 7% away from the best order that we found, and 11% on the Join Order Benchmark itself. Half of that one is still missing. The [numbers](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark).
+- **The first step of window functions is done,** and is put together with `ROLLUP` at the moment.
+
 ## 20:30: `ROLLUP`, and SQLStorm as a test
 
 - **`ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping()` work,** with the same results as DuckDB and PostgreSQL. They're slow so far, and the next step makes them fast. 84 of TPC-DS's 99 queries run.

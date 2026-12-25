@@ -138,43 +138,36 @@ const MARKS: [(&str, Excluded); 3] = [("exclude current row", Excluded::CurrentR
 /// ROWS 2 PRECEDING EXCLUDE TIES                             ROWS BETWEEN 2 PRECEDING AND "exclude ties"('CURRENT ROW') FOLLOWING
 /// ```
 pub fn with_marked_exclusions(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let is = |token: &TokenWithSpan, name: &str| matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name));
-    let is_space = |token: &TokenWithSpan| matches!(token.token, Token::Whitespace(_));
+    // Hardly any query has this, and others can be long.
+    if !tokens.iter().any(|token| is_word(token, "EXCLUDE")) {
+        return tokens;
+    }
     let mut result: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
     let mut at = 0;
     while at < tokens.len() {
-        let next: Vec<usize> = (at..tokens.len()).filter(|other| !is_space(&tokens[*other])).take(4).collect();
-        let words = |names: &[&str]| {
-            let are_same = next.iter().zip(names).all(|(token, name)| is(&tokens[*token], name));
-            (are_same && next.get(names.len()).is_some_and(|end| tokens[*end].token == Token::RParen)).then(|| next[names.len()])
-        };
-        let found = [("CURRENT ROW", &["EXCLUDE", "CURRENT", "ROW"][..]), ("GROUP", &["EXCLUDE", "GROUP"]), ("TIES", &["EXCLUDE", "TIES"]), ("", &["EXCLUDE", "NO", "OTHERS"])];
-        let found = found.into_iter().find_map(|(what, names)| Some((what, words(names)?)));
         // It could also be about columns, as in `* EXCLUDE a`.
-        let start = result.iter().rposition(|token| ["ROWS", "RANGE", "GROUPS"].iter().any(|units| is(token, units)));
-        let (Some((what, end)), Some(start)) = (found, start) else {
+        let found = excluded_at(&tokens[at..]).and_then(|(what, count)| Some((what, count, last_in_brackets(&result, &["ROWS", "RANGE", "GROUPS"])?)));
+        let Some((what, count, start)) = found else {
             result.push(tokens[at].clone());
             at += 1;
             continue;
         };
-        at = end;
-        if what.is_empty() {
+        at += count;
+        if what == "NO OTHERS" {
             continue;
         }
         let new = |token: Token| TokenWithSpan::new(token, tokens[at].span);
-        let mark = [Token::make_word(&format!("exclude {}", what.to_lowercase()), Some('"')), Token::LParen].map(new);
-        let is_between = result[start + 1..].iter().find(|token| !is_space(token)).is_some_and(|token| is(token, "BETWEEN"));
+        let is_between = result[start + 1..].iter().find(|token| !is_space(token)).is_some_and(|token| is_word(token, "BETWEEN"));
         if !is_between {
             result.insert(start + 1, new(Token::make_keyword("BETWEEN")));
-            result.push(new(Token::make_keyword("AND")));
-            result.extend(["CURRENT", "ROW"].map(|word| new(Token::make_keyword(word))));
+            result.extend(["AND", "CURRENT", "ROW"].map(|word| new(Token::make_keyword(word))));
         }
-        let last = result.iter().rposition(|token| is(token, "AND")).expect("it's before the end of the frame");
-        let bound: Vec<TokenWithSpan> = result.split_off(last + 1).into_iter().filter(|token| !is_space(token)).collect();
-        result.extend(mark);
+        let last = last_in_brackets(&result, &["AND"]).map_or(result.len(), |and| and + 1);
+        let bound: Vec<TokenWithSpan> = result.split_off(last).into_iter().filter(|token| !is_space(token)).collect();
+        result.extend([Token::make_word(&format!("exclude {}", what.to_lowercase()), Some('"')), Token::LParen].map(new));
         let mut direction = Token::make_keyword("FOLLOWING");
         match &bound[..] {
-            [first, second] if is(first, "CURRENT") || is(first, "UNBOUNDED") => result.push(new(Token::SingleQuotedString(format!("{first} {second}").to_uppercase()))),
+            [first, second] if is_word(first, "CURRENT") || is_word(first, "UNBOUNDED") => result.push(new(Token::SingleQuotedString(format!("{first} {second}").to_uppercase()))),
             [offset @ .., last] => {
                 result.extend_from_slice(offset);
                 direction = last.token.clone();
@@ -184,6 +177,42 @@ pub fn with_marked_exclusions(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> 
         result.extend([Token::RParen, direction].map(new));
     }
     result
+}
+
+fn is_word(token: &TokenWithSpan, word: &str) -> bool {
+    matches!(&token.token, Token::Word(other) if other.quote_style.is_none() && other.value.eq_ignore_ascii_case(word))
+}
+
+fn is_space(token: &TokenWithSpan) -> bool {
+    matches!(token.token, Token::Whitespace(_))
+}
+
+/// If this starts with what a window excludes: what that is, and how many tokens there are up to the bracket at the end of the window.
+fn excluded_at(tokens: &[TokenWithSpan]) -> Option<(&'static str, usize)> {
+    if !is_word(&tokens[0], "EXCLUDE") {
+        return None;
+    }
+    ["CURRENT ROW", "GROUP", "TIES", "NO OTHERS"].into_iter().find_map(|what| {
+        let mut next = tokens.iter().enumerate().skip(1).filter(|(_, token)| !is_space(token));
+        let is_same = what.split(' ').all(|word| next.next().is_some_and(|(_, token)| is_word(token, word)));
+        let (end, token) = next.next()?;
+        (is_same && token.token == Token::RParen).then_some((what, end))
+    })
+}
+
+/// The last one of these words, unless a bracket was opened after it that isn't closed yet, or it's in others.
+fn last_in_brackets(tokens: &[TokenWithSpan], words: &[&str]) -> Option<usize> {
+    let mut depth = 0;
+    for (number, token) in tokens.iter().enumerate().rev() {
+        match token.token {
+            Token::RParen => depth += 1,
+            Token::LParen if depth == 0 => return None,
+            Token::LParen => depth -= 1,
+            _ if depth == 0 && words.iter().any(|word| is_word(token, word)) => return Some(number),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The end of a frame, and what's excluded from it.

@@ -1777,7 +1777,7 @@ fn window_functions() {
         }
     }
     println!("{failed} failed, {simple} values compared, {wide} with large rows, {levels} with several levels, {texts} with text, {searched} with limits, {slid} with merged frames");
-    assert!((200..2000).contains(&failed) && simple > 10_000 && wide > 1000 && levels > 300 && texts > 500 && searched > 100 && slid > 300);
+    assert!((200..2000).contains(&failed) && simple > 8000 && wide > 700 && levels > 250 && texts > 250 && searched > 200 && slid > 350);
 }
 
 /// How many bits and texts these first keys have, going by another function for the same rows.

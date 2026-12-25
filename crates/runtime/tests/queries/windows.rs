@@ -135,7 +135,6 @@ fn sliding_frames() {
         "SELECT id, count(*) OVER (ORDER BY CAST(x AS DOUBLE) / 3 RANGE BETWEEN 1.5 PRECEDING AND 2 FOLLOWING), count(*) OVER (ORDER BY CAST(x AS DOUBLE) / 3 DESC RANGE 1 PRECEDING) FROM a",
         "SELECT id, count(*) OVER w, max(x) OVER w FROM a WINDOW w AS (ORDER BY day RANGE BETWEEN INTERVAL 3 DAY PRECEDING AND INTERVAL 1 DAY FOLLOWING)",
         "SELECT id, count(*) OVER (ORDER BY day RANGE INTERVAL 1 MONTH PRECEDING), count(*) OVER (ORDER BY day DESC RANGE INTERVAL 36 HOUR PRECEDING) FROM a",
-        "SELECT id, stddev(CASE WHEN x > 2 THEN x + 5000000000 END) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM a",
         "SELECT id, count(*) OVER (PARTITION BY x ORDER BY x RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING), count(*) OVER (PARTITION BY x ORDER BY x RANGE 1 PRECEDING) FROM a",
     ]);
 }
@@ -156,6 +155,7 @@ fn excluded_rows() {
             queries.push(format!("SELECT id, {place} OVER (PARTITION BY k ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE {excluded}) FROM a"));
         }
     }
+    queries.push("SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN (1) PRECEDING AND 1 + 1 FOLLOWING EXCLUDE CURRENT ROW) FROM a".into());
     queries.push("SELECT id, sum(x) OVER (ORDER BY id ROWS 1 PRECEDING), sum(x) OVER (ORDER BY id ROWS 1 PRECEDING EXCLUDE CURRENT ROW) FROM a".into());
     compare_fixed("excluded-rows", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
 }

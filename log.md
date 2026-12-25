@@ -2,7 +2,7 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
-## 19:40: all benchmarks
+## 18:50: all benchmarks
 
 **We're faster than both DuckDB and DataFusion in 591 of 608 queries,** about the same in 3, and slower in 14. On average, it's 2.5x. The [note](research/20261225-benchmark-results.md) has everything.
 
@@ -14,7 +14,7 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 | Join Order Benchmark, 113 | 9.37 s | 94.98 s | 4.67 s |
 
 - **DuckDB is compiled for this CPU now,** as you suggested. It hardly matters: 2% on average. `x % 7` got 1.56x faster, `round` 1.27x slower.
-- **Slower are mostly queries of TPC-DS,** 11 of the 14. The worst is Q95, with 60 ms against 27. For five of the 14, there's an idea why, and six weren't looked at.
+- **Slower are mostly queries of TPC-DS,** 11 of the 14. The worst is Q95, with 60 ms against 27. For eight of the 14, there's an idea why. The other six weren't looked at.
 - **Nothing older got slower** since last night, as far as this machine can show.
 - **The run was stopped once,** because the machine ran out of memory. The benchmark kept too much in memory itself, which is fixed.
 

@@ -9,8 +9,8 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 **The order,** as agreed with Kuba at about 12:30:
 
 1. **A settled state:** done at 16:20. All agents had finished, and all 467 tests passed.
-2. **The careful benchmarks:** done at 19:30. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
-3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions. **This is next.**
+2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
+3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions. **Both started at 19:00,** in the workspaces `order` (windows) and `distinct` (`ROLLUP`), which were free.
 
 **How to work:**
 

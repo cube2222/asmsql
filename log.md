@@ -2,7 +2,17 @@
 
 What happened on 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
-## 23:40: joins over `UNION ALL`
+## 23:57: window functions, and all of TPC-DS
+
+- **Window functions are complete:** ranks, `lag` and `lead`, running totals, sliding frames with `ROWS`, `RANGE` and `GROUPS`, `EXCLUDE`, `IGNORE NULLS`, `QUALIFY`, and named windows. ([How they work](research/20261225-windows-and-rollup-plan.md#windows-as-built))
+- **All 99 queries of TPC-DS run,** with the same results as in DuckDB.
+- **The latest row for each key,** such as `row_number() ... = 1`, never sorts the other rows. Each thread only keeps the best ones while reading.
+- **The size of a sliding frame hardly matters,** because every row is only added up once or twice.
+- **The crash with `stddev`** from the last entry is fixed.
+- **All 499 tests pass,** and it's pushed. How fast windows are compared with the others is being measured.
+- **`string_agg` and the small functions** have started, with a new agent.
+
+## 23:37: joins over `UNION ALL`
 
 - **A `UNION ALL` that's joined isn't stored first anymore.** In first numbers, such joins take 47 to 79 ms of CPU time instead of 171 to 204, and TPC-DS's Q54 27 instead of 67. ([Details](research/20261225-union-plan.md#as-built))
 - **Small tables of a join are read at the same time,** if it's certain that they have to be stored anyway.

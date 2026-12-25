@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). [`ROLLUP`](#rollup-as-built) is done, and so is the first step of [windows](#windows-as-built). The design is from Claude, unless it says something else.
+**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). [`ROLLUP`](#rollup-as-built) and [windows](#windows-as-built) are built. What's left is measuring, and checking the tests with mistakes on purpose. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -168,7 +168,7 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 
 ## Windows, as built
 
-**The first step works** since 2026-12-25: all aggregates over whole partitions, also with `DISTINCT`, `median` and over groups, `QUALIFY`, named windows, and `FILTER (WHERE ...)` with and without a window. 90 of TPC-DS's 99 queries run now.
+**All aggregates over whole partitions work** since 2026-12-25, also with `DISTINCT`, `median` and over groups, `QUALIFY`, named windows, and `FILTER (WHERE ...)` with and without a window.
 
 - **It's a grouping that's joined with its own rows,** as planned. Tables in memory and Parquet files are read twice for that, and everything else is stored: JSON, CSV, files on S3, and the results of joins and groups.
 - **A finished table with a single row becomes constants** instead of being joined, for all queries. That's what `OVER ()` needs.
@@ -179,9 +179,20 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
   - A window that no function uses isn't checked, as in DuckDB and DataFusion.
 - **Not supported:** windows over the only group of a subquery that depends on the query around it.
 
+**Everything with an order works as well** since the same evening: ranks, `lag` and the like, running totals, sliding frames with `ROWS`, `RANGE` and `GROUPS`, `EXCLUDE`, and `IGNORE NULLS`. All 99 queries of TPC-DS run, with the same results as in DuckDB.
+
+- **Every row gets a number once it's sorted,** and so do its partition and the rows with the same place in the order. So nearly every function is a small calculation with these numbers, such as `row - start of the partition + 1`. Other rows are read by their number, as for `lag`.
+- **Sums, counts and averages of whole numbers and decimals** are added up once over all rows. For any frame, they're the difference between two of these sums, however large it is. That's exact for them, unlike for floats.
+- **Everything that can't be subtracted,** such as `max` or a sum of floats, is merged for each frame. All frames are cut at a row, the pivot: what's before it was added up backwards, and what's after it grows with the frame. So each row is merged about twice for any size of the frame, and also if the size changes. That's why `RANGE` with days doesn't need the segment tree that was planned.
+- **A partition that's too large for one thread** is split. Each thread first finds out what its own rows add up to, and once these are put together in order, everybody knows where they start.
+- **If a filter only needs the first rows of each partition,** such as with `rn = 1` or `rank() <= 10`, every thread only keeps the best ones for each, in a small heap. If that removes less than a third of the rows, it stops trying for a while. The filter can also be in `QUALIFY`, or around a subquery.
+- **Filters on the partition** run before the window, because they remove whole partitions.
+- **Aggregates over whole partitions** go along with a sort by the same partition, if there is one, instead of being grouped.
+- **Functions share a sort** if their partition is the same and one order starts like the other.
+
 ## `ROLLUP`, as built
 
-**The first step works** since 2026-12-25: `ROLLUP`, `CUBE`, `GROUPING SETS`, several of them in one `GROUP BY`, and `grouping()`. They can be used with everything else, such as `HAVING`, distinct counts, medians, joins and subqueries. With them, 84 of TPC-DS's 99 queries ran, and 90 since the first step of [windows](#windows-as-built).
+**The first step works** since 2026-12-25: `ROLLUP`, `CUBE`, `GROUPING SETS`, several of them in one `GROUP BY`, and `grouping()`. They can be used with everything else, such as `HAVING`, distinct counts, medians, joins and subqueries. With them, 84 of TPC-DS's 99 queries ran. The others needed [windows](#windows-as-built).
 
 **It's fast** since the evening of the same day (steps 2 and 3):
 

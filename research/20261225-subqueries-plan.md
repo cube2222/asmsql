@@ -269,7 +269,7 @@ Steps 3 and 4 only have to know the smallest and largest supplier of each order,
 | **As** | A value, `EXISTS`, `IN`, also with tuples, `> ALL`, `<= ANY`, and `LATERAL`, also with `LEFT JOIN` |
 | **With** | `DISTINCT`, groups, `ORDER BY` with `LIMIT` and `OFFSET`, `WITH`, and other subqueries |
 | **In** | `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, aggregates, `CASE`, and `ON` of all joins |
-| **Not these four** | `UNION`, window functions, `WITH RECURSIVE` and arrays. We don't have them at all yet. When they come, the same method works for them, with the outer values as one more key |
+| **Not these four** | `UNION`, window functions, `WITH RECURSIVE` and arrays. We didn't have them at all then. The first two exist since the same day, and the same method works for them, with the outer values as one more key |
 
 The scripts for this weren't kept.
 
@@ -315,7 +315,7 @@ Subqueries within subqueries are part of every step for the second agent, as far
 
 **Built** on 2026-12-25: single values, `EXISTS`, `IN`, `ANY` and `ALL`, in every place, at any depth, and connected with the outer query in any way. Also `LIMIT` for each outer row, `LATERAL`, also without the word, and subqueries in `ON`.
 
-- **All 22 TPC-H queries run,** and 61 of TPC-DS's 99. The other 38 need `UNION` and the like (23), window functions (11) or `ROLLUP` (4). All that run return the same rows as DuckDB.
+- **All 22 TPC-H queries run,** and 61 of TPC-DS's 99 did with this. The other 38 needed `UNION` and the like (23), window functions (11) or `ROLLUP` (4), and run since the same evening. All return the same rows as DuckDB.
 - **5,000 random queries** gave the same results as DuckDB, each in four ways: with and without filters from outside, for all keys or only for the outer values, and with the tables in other orders.
 - **Each subquery adds columns to the rows of the query around it,** such as its value, or whether it has a match. Everything after that sees them as normal columns.
 - **Filters from outside:** a table with a condition is read first if it isn't larger than the subquery's own tables. If at most a third of its rows are left, its keys filter the subquery, as [planned](#only-whats-needed). If there turn out to be more, that stops right there, and the subquery runs without the filter.

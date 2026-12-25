@@ -12,13 +12,13 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
-   - **Windows** (workspace `order`): whole partitions are done and on `main`. Everything else is written: ranks and running totals, `rn = 1` and `<= 10`, sliding frames, and `EXCLUDE`. All 99 TPC-DS queries passed at 22:50 in the agent's workspace. Tests with `rn = 1` and random windows still failed, and the fixes for that haven't run yet. If the later steps take longer, ranks and running totals (`baeaa91c`) get merged on their own. **A crash that's on `main`:** `stddev` and `variance` of whole numbers far from 0 panic if the value is a `CASE` that can be null. The agent's newest commit has the fix, so take that one over in any case.
+   - **Windows** (workspace `order`): all of it is on `main` since 23:57, and all 99 TPC-DS queries run. The agent still measures the speed, and breaks the code on purpose to check the tests.
    - **`ROLLUP`** (workspace `distinct`): the fast version is on `main` since 22:55, also with medians and distinct counts. It's 2.5 to 5 times faster than DuckDB in first numbers. The agent still breaks the code on purpose to check the tests, measures distinct counts and medians, and tries one more idea.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
-   - Joining a `UNION ALL` without storing it, and reading small tables at the same time: on `main` since 23:40. The final measurements are missing.
+   - Joining a `UNION ALL` without storing it, and reading small tables at the same time: on `main` since 23:37. The final measurements are missing.
    - Next: grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
-7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent, once 4 is done. Kuba agreed to the plan. If 5 takes longer, this starts before the benchmark, and pauses for it.
+7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`), since 23:41. Kuba agreed to the plan. The functions come first and get merged on their own, then `string_agg`. The agent pauses for the benchmark in 6.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
 
@@ -250,7 +250,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 12. Window functions and `ROLLUP`
 
-**Being built.** Kuba agreed to the [plan](research/20261225-windows-and-rollup-plan.md) on 2026-12-25.
+**[Built](research/20261225-windows-and-rollup-plan.md#windows-as-built)** on 2026-12-25. Measuring them isn't finished yet.
 
 ### 13. `string_agg` and small functions
 
@@ -341,6 +341,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/states.rs           what is kept for each group, and how it's laid out in memory
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups, also for groups of groups. `facts.rs` is what's known about the rows that are grouped
   src/build/sets.rs             several sets of keys, as in `ROLLUP`: which one is made from which, and what's known about all of them together
+  src/build/windows.rs          window functions over sorted rows, as calculations with the numbers of rows
   src/build/sides.rs            pipelines over several tables, for `UNION ALL`. `one_side.rs` is how to read one of them, if a join reads all of them as a single table
   src/build/concat.rs           text that's put together
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
@@ -369,6 +370,8 @@ crates/compiler/            SQL → functions for the backend
   src/zstd.rs, zstd/          generate the kernels for zstd: sequences, literals, and copying
   src/lines/                  generates the kernels that turn fields of JSON and CSV files into values, and in `csv/` and `json/` those that find them
   src/sort.rs                 generates the kernels for sorting
+  src/windows.rs, frames.rs   the ones for window functions: which rows belong together, running totals, and sliding frames
+  src/best.rs                 the one that only keeps the best rows of each partition while they're collected
   src/sort/                     the ones for strings: `texts.rs` for comparing and copying them, `tree.rs` for finding the part of a row
   tests/                      random pipelines, encoded data, Snappy pages, rows to sort and strings, compared with simple versions
 
@@ -394,7 +397,8 @@ crates/runtime/             everything around generated code: files, threads, me
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
-  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings, `middles.rs` for medians, and `firsts.rs` for the first rows of each group
+  src/best.rs                 leaves out rows that can't be among the best ones of their partition
+  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings, `middles.rs` for medians, `firsts.rs` for the first rows of each group, and `windows.rs` for window functions
   src/text.rs                 copies of strings that outlive the pages they are from
   src/limit.rs                the memory limit of a query
   src/sample.rs               which rows of a table to look at, if a few of them should tell what it's like

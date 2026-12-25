@@ -52,7 +52,7 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 
 **Built** on 2026-12-25, in two steps: first with stored rows, and then without them for `UNION ALL`.
 
-- **78 of TPC-DS's 99 queries run,** 17 more than before, with the same rows as in DuckDB. The other 21 need [window functions or `ROLLUP`](20261225-windows-and-rollup-plan.md).
+- **78 of TPC-DS's 99 queries ran with it,** 17 more than before, with the same rows as in DuckDB. The other 21 needed [window functions or `ROLLUP`](20261225-windows-and-rollup-plan.md), and run since the same evening.
 - **Sides that only filter and calculate aren't stored.** Their batches go straight into the same groups, totals or rows, one table after the other. With a `LIMIT`, later tables aren't read once there are enough rows.
 - **Everything else is stored first:** sides with groups, a sort, a limit or a join. Then all sides run completely, also with a `LIMIT`, so an error in a later one always counts.
 - **In a chain without brackets,** each side is converted directly to the type that fits all of them, as in DuckDB. So `SELECT 1 UNION ALL SELECT 1.5 UNION ALL SELECT 'a'` starts with `1`, and not with `1.0`.

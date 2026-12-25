@@ -2,6 +2,11 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 22:55: fast `ROLLUP`
+
+- **`ROLLUP`, `CUBE` and `GROUPING SETS` read the table once now,** and make each subtotal from the groups before it. In first numbers, they take a third to a fifth of DuckDB's CPU time. Medians and distinct counts work as well.
+- **All 482 tests pass,** and it's pushed.
+
 ## 22:25: window functions over partitions, and faster builds
 
 - **`sum(x) OVER (PARTITION BY k)` and the like work,** with `QUALIFY`, named windows and `FILTER`. 90 of TPC-DS's 99 queries run. Ranks and running totals are close.

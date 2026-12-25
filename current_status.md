@@ -12,8 +12,8 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
-   - **Windows** (workspace `order`): whole partitions are done and on `main`. Ranks and running totals (step 2) agree with DuckDB, apart from three mistakes that are being fixed. `rn = 1` and `<= 10` (step 4) are written, but haven't run. Sliding frames (step 3) come last.
-   - **`ROLLUP`** (workspace `distinct`): the slow version is merged. The fast one works, 3 to 6 times faster than DuckDB in first numbers, and is being finished. Medians and distinct counts (step 3) work with it as well.
+   - **Windows** (workspace `order`): whole partitions are done and on `main`. Ranks and running totals, `rn = 1` and `<= 10`, and sliding frames are written (`98d7bbdb`, `ce822929`, `340cc382`), and are being tested.
+   - **`ROLLUP`** (workspace `distinct`): the fast version is on `main` since 22:55, also with medians and distinct counts. It's 3 to 5 times faster than DuckDB in first numbers. The agent still breaks the code on purpose to check the tests, measures distinct counts and medians, and tries one more idea.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it, and reading small tables at the same time: written, and waiting for their tests.
    - Then grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.
@@ -341,6 +341,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/steps.rs            the steps of a loop, from expressions
   src/build/states.rs           what is kept for each group, and how it's laid out in memory
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups, also for groups of groups. `facts.rs` is what's known about the rows that are grouped
+  src/build/sets.rs             several sets of keys, as in `ROLLUP`: which one is made from which, and what's known about all of them together
   src/build/sides.rs            pipelines over several tables, for `UNION ALL`
   src/build/concat.rs           text that's put together
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups

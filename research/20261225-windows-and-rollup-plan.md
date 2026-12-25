@@ -183,12 +183,37 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 
 **The first step works** since 2026-12-25: `ROLLUP`, `CUBE`, `GROUPING SETS`, several of them in one `GROUP BY`, and `grouping()`. They can be used with everything else, such as `HAVING`, distinct counts, medians, joins and subqueries. **84 of TPC-DS's 99 queries run now,** and the others only wait for window functions.
 
-- **It's slow on purpose so far.** Each set is a grouping of its own, and a `UNION ALL` puts them together. The next step replaces that.
-- **Details that Claude chose:**
+**It's fast** since the evening of the same day (steps 2 and 3):
+
+- **The rows are read once,** and grouped by all keys. Every other set of keys gets its groups by merging those of the smallest set that has all of its keys. So in `CUBE (a, b)`, the groups by `a` and those by `b` both come from the ones by `a` and `b`, and the total from one of these two.
+- **Threads pass groups on early** if there are too many for a small table, but many rows share a group. The next level can still make them much fewer.
+- **Distinct counts and medians** work for every set. For distinct values, the value is one more key of each level. For medians, the rows are sorted once for each set.
+- **A condition around it rules out whole sets.** With `WHERE k = 3`, only those with `k` are calculated.
+- **A sum only has to fit into 64 bits** in the groups of the result, not in those that others are made from.
+- **If no set has all keys,** rows are still grouped by all of them first. That may hardly make them fewer, as with `GROUPING SETS ((a), (b))` and many different pairs. The optimizer could choose something better there, and one function (`tree` in `build/sets.rs`) decides it.
+
+First numbers in ms of CPU time, for 20M rows (5M for text). They were measured while the machine was busy, so the careful benchmark will replace them:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Few groups | 292 | 765 | 84 |
+| One large group | 873 | 2,195 | 174 |
+| 3 keys, nearly all different | 2,624 | 5,520 | 615 |
+| 8 keys, nearly all different | 7,578 | 3,595 | 1,940 to 2,085 |
+| `CUBE`, many groups | 1,859 | 4,415 | 430 to 446 |
+| Two separate sets | 1,209 | 1,895 | 430 |
+| Text, nearly all different | 1,450 | 1,630 | 580 |
+
+Source: `cargo bench -p cli -- rollup`, on the 4-core Graviton5
+
+**More details:**
+
+- **What Claude chose:**
   - `grouping` returns an `INTEGER`, as in PostgreSQL. In DuckDB, it's a `BIGINT`.
   - A total that doesn't fit into 64 bits is an error, as for every other group. PostgreSQL and DuckDB return a larger number.
   - A constant is only a key if it's written like one. So with `ROLLUP (k)`, where `k` is always 5, `coalesce(k, 5)` is 5 in the row for the total. That's the same in PostgreSQL.
-  - There can be at most 4,096 sets, as in PostgreSQL.
+  - There can be at most 4,096 sets, as in PostgreSQL, and at most 50 keys if there's more than one set.
+  - `grouping` takes aliases, as in DuckDB. In PostgreSQL, that's an error.
 - **Not supported:** `GROUPING SETS` directly within `GROUPING SETS`, because our SQL parser doesn't know it.
 
 41 small queries were compared with PostgreSQL, DuckDB and DataFusion. (`scripts/semantics/compare.py groups`)

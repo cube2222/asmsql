@@ -38,7 +38,10 @@ All of these were read on 2026-12-24 for the [plan for joins](20261224-joins-pla
 
 ### Optimizing queries
 
-- [Unnesting Arbitrary Queries](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625) (Neumann and Kemper, 2015, abstract). A general way to decorrelate subqueries. To be read properly before we work on subqueries.
+- [Unnesting Arbitrary Queries](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625) (Neumann and Kemper, 2015). A general way to turn subqueries that depend on the outer query into joins: calculate them for all different values from outside at once. With an equality, these values can be replaced by the subquery's own column. Our [plan for subqueries](20261225-subqueries-plan.md) only uses that shortcut, and gets the rest from tables that filter each other.
+- [Improving Unnesting of Complex Queries](https://dl.gi.de/items/b9df4765-d1b0-4267-a77c-4ce4ab0ee62d) (Neumann, 2025). The same from the outside in, because subqueries within subqueries could take huge amounts of memory before. Also covers `WITH`, recursion, and `ORDER BY` with `LIMIT` in subqueries, which we leave out for now.
+- [The Complete Story of Joins (in HyPer)](https://dl.gi.de/items/c5f7c49f-1572-490e-976a-cc4292519bdd) (Neumann, Leis and Kemper, 2017). Which kinds of joins subqueries need: those that only say whether there's a match, and those that fail with several ones. Also how to mark stored rows that have a match, and what null means for `IN`. All of that is in our plan.
+- [A Formalization of Top-Down Unnesting](https://arxiv.org/abs/2412.04294) (Neumann, 2024, introduction). Proves that the version from 2025 is correct.
 - [egg: Fast and Extensible Equality Saturation](https://arxiv.org/abs/2004.03082) (Willsey et al., 2021, abstract). The e-graph library that `idea.md` mentions.
 - [Better Together: Unifying Datalog and Equality Saturation](https://arxiv.org/abs/2304.04332) (Zhang et al., 2023, abstract). egglog, the other one.
 

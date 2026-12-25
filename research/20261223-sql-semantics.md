@@ -193,6 +193,10 @@ Tried on 2026-12-24, while building the base for [joins](20261224-joins-plan.md#
 
 They agree that a name in two tables is an error, also in `ORDER BY x` after `SELECT a.x, b.x`, and that columns in `USING` come once in `*`. In a join, null never matches, `NaN` matches `NaN`, and 0 matches -0.
 
+### Subqueries
+
+What the two do with 52 small queries is in the [plan for subqueries](20261225-subqueries-plan.md#what-the-other-two-do). They return the same values for everything that both can run, but DuckDB can run more.
+
 ## They agree
 
 So we do the same:

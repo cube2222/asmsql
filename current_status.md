@@ -4,7 +4,7 @@ Last updated: 2026-12-24. Keep this file current: update it when the state of th
 
 ## Right now
 
-As of 2026-12-25, 00:30. This is for whoever continues this session. Remove what's done.
+As of 2026-12-25, 01:00. This is for whoever continues this session. Remove what's done.
 
 **Running,** each in its own workspace in `local/workspaces/`:
 
@@ -17,7 +17,7 @@ As of 2026-12-25, 00:30. This is for whoever continues this session. Remove what
 **Pending,** in this order:
 
 1. **The agent for the other kinds of joins:** outer, semi and anti joins, and conditions next to the keys. It starts once `joins` and `order` are merged, because all three change the same files. It should also get what's [missing in the base](research/20261224-joins-plan.md#the-base): keys whose calculation can fail, and joins in brackets.
-2. **The design for the other subqueries:** those with groups in `FROM`, and those in expressions, also if they refer to the query around them. TPC-H's other 11 queries need them (2, 4, 11, 13, 15 to 18, and 20 to 22). First read [Unnesting Arbitrary Queries](research/references.md#optimizing-queries) properly, of which we only know the abstract. Then write a detailed plan, which Kuba has to agree to before anything is built. The engine can group the result of another grouping already, and semi and anti joins come with the step above.
+2. **The other subqueries:** those with groups in `FROM`, and those in expressions, also if they refer to the query around them. TPC-H's other 11 queries need them (2, 4, 11, 13, 15 to 18, and 20 to 22). There's a [detailed plan](research/20261225-subqueries-plan.md), but Kuba hasn't agreed to it yet, so nothing gets built before that. It also adds to what the agent above has to build.
 3. **Careful benchmarks on a quiet machine,** once no agent is running: joins, distinct counts, all of ClickBench, and JSON with the check. All numbers for these are rough so far.
 4. **On the laptop,** which only Kuba can start: the M4 and the Graviton5 with 8 cores.
 
@@ -155,7 +155,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. **[Done](research/20261224-distinct-plan.md#results)** on 2026-12-24, together with `SELECT DISTINCT`, and `sum` and `avg` with `DISTINCT`.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
-- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle the last kind is [still open](research/20261223-operators-architecture.md#subqueries-and-lateral-joins), and the paper on it needs to be read properly first.
+- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them. How to handle all of these is in a [suggested plan](research/20261225-subqueries-plan.md), which Kuba hasn't agreed to yet.
 
 **Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.
 
@@ -236,6 +236,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
 | Detailed plans for joins, and for distinct counts with their results | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
+| The suggested plan for subqueries, not agreed yet | [subqueries](research/20261225-subqueries-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
@@ -644,6 +645,7 @@ Beyond what's in `clarifications.md`:
 - `local/data`: integer data (20M rows) as a DuckDB database and Parquet, plus 10 ClickBench partitions (`hits_0`, `hits_10`, ... `hits_90`), about 3 GB in total, and TPC-H at scale factor 1 as Parquet (about 0.5 GB)
 - `local/data/reviews/books.json`: the first 1.05 GB of [book reviews from Amazon](research/20261223-file-formats.md#what-skipping-fields-is-worth), and `local/data/csv/lineitem.csv`, for reading JSON and CSV
 - `local/data/tpch/tables`: all eight TPC-H tables at scale factor 1, from DuckDB, for joins
+- `local/data/tpcds/export`: TPC-DS at scale factor 1 as Parquet, from DuckDB, for looking at [subqueries](research/20261225-subqueries-plan.md)
 - `local/data/job`: the [Join Order Benchmark](research/20261224-joins-plan.md#choices), as 21 Parquet files (1.8 GB), with its queries. `imdb.tgz` is the original
 - `local/data/strings`: strings of different lengths and encodings, with the scripts that measured them
 - `local/data/bench`: synthetic integer columns for the engine's benchmark, which writes them itself if they're missing (1.9 GB)

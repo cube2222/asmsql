@@ -348,6 +348,8 @@ Source: `cargo bench -p cli -- "joins,"`
 
 ## Loose ideas
 
+**Racing all tables:** (Kuba, 2026-12-25) build all of them at the same time. The last one that's still running becomes the one that's read at the end, and all that finished before are looked up. So nothing has to be estimated.
+
 From Claude, without any commitment:
 
 - **Filters in the other direction:** if the last table only needs a few rows of a large one, collect its keys first, and only store those.

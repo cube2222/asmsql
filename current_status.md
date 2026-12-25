@@ -22,7 +22,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 **What's merged,** in the workspace `json`, where the main session works:
 
 - **`main` and GitHub** are at 4d7e1116, where 445 tests passed.
-- **`9118ca8b`** has everything else: `LATERAL` with a `LIMIT` that doesn't run out of memory, the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians. **Two tests in `slow_storage` fail there every time,** since the JSON rules: queries with `ORDER BY` and `LIMIT` read more row groups than they have to. The JSON agent is fixing that, and changes keys of joins that can fail, so that they don't stop anything from being skipped.
+- **`848045d6`** has everything else: `LATERAL` with a `LIMIT` that doesn't run out of memory, the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians. **Two tests in `slow_storage` fail there every time,** since the JSON rules: queries with `ORDER BY` and `LIMIT` read more row groups than they have to. The JSON agent is fixing that, and changes keys of joins that can fail, so that they don't stop anything from being skipped.
 - **`slow_storage::a_limit_stops_reading`** can fail now and then, until the fix from the functions agent is in.
 
 **How to work:**

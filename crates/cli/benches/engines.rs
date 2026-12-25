@@ -122,8 +122,11 @@ fn synthetic(writer: &str) -> PathBuf {
     } else {
         let columns: Vec<String> = KINDS.iter().map(|(name, sql)| format!("{sql} AS {name}")).collect();
         let select = format!("SELECT (hash(i, 3) % 1000000)::INTEGER AS a, {} FROM range(20000000) t(i)", columns.join(", "));
-        let version = writer.strip_prefix("duckdb_").unwrap();
-        duckdb(None, &format!("COPY ({select}) TO '{}' (FORMAT parquet, PARQUET_VERSION {version});\n", output.display()));
+        let options = match writer.strip_prefix("duckdb_").unwrap() {
+            "zstd" => "COMPRESSION zstd".to_string(),
+            version => format!("PARQUET_VERSION {version}"),
+        };
+        duckdb(None, &format!("COPY ({select}) TO '{}' (FORMAT parquet, {options});\n", output.display()));
     }
     output
 }
@@ -319,6 +322,8 @@ fn join_queries(queries: &mut Vec<Query>) {
         ("equal and between", "SELECT count(*), sum(m.w) FROM {large} l JOIN {medium} m ON l.v = m.w AND m.id BETWEEN l.a AND l.a + 1000 WHERE l.a < 10000"),
         ("semi, less than", "SELECT count(*), sum(m.w) FROM {medium} m SEMI JOIN {large} l ON l.a > m.id * 2 AND l.v = 7 WHERE m.w < 5"),
         ("either of two", "SELECT count(*), sum(m.w) FROM {medium} m JOIN {small} s ON m.id = s.id OR m.few = s.id WHERE m.w < 50"),
+        ("grouped pairs", "SELECT s.id, count(*), sum(m.w) FROM {medium} m JOIN {small} s ON m.few < s.id GROUP BY s.id"),
+        ("numbers from text as keys", "SELECT sum(l.v * m.w), count(*) FROM {large} l JOIN {medium} m ON CAST(substring(l.name, 17, 12) AS BIGINT) = m.id"),
     ] {
         add(name, sql, joined());
     }
@@ -393,6 +398,8 @@ fn subquery_queries(queries: &mut Vec<Query>) {
         ("a single value", "SELECT sum(v), count(*) FROM {large} WHERE a < (SELECT avg(a) FROM {large})"),
         ("groups in from", "SELECT n, count(*) FROM (SELECT medium_id, count(*) AS n FROM {large} GROUP BY medium_id) AS s GROUP BY n"),
         ("groups in a join", "SELECT sum(w * n) FROM {medium} m JOIN (SELECT medium_id, count(*) AS n FROM {large} GROUP BY medium_id) AS s ON s.medium_id = m.id"),
+        ("sums up to a value", "SELECT count(*), sum(s) FROM (SELECT (SELECT sum(m.w) FROM {medium} m WHERE m.few < s.id) AS s FROM {small} s) AS t"),
+        ("the latest one before", "SELECT count(*), sum(x) FROM {medium} m, LATERAL (SELECT b.id AS x FROM {medium} b WHERE b.few = m.few AND b.id < m.id ORDER BY b.id DESC LIMIT 1) AS t WHERE m.w < 100"),
         ("used twice", "WITH s AS (SELECT medium_id, sum(v) AS n FROM {large} GROUP BY medium_id) SELECT medium_id, n FROM s WHERE n = (SELECT max(n) FROM s)"),
     ] {
         add(name, sql, joined());
@@ -443,6 +450,7 @@ fn queries() -> Vec<Query> {
     ] {
         queries.push(query(format!("clickbench, {name}"), sql, Source::Files(data().join("hits/*.parquet"))));
     }
+    zstd_queries(&mut queries);
     grouping_queries(&mut queries);
     distinct_queries(&mut queries);
     sorting_queries(&mut queries);
@@ -456,6 +464,26 @@ fn queries() -> Vec<Query> {
     subquery_queries(&mut queries);
     set_queries(&mut queries);
     queries
+}
+
+/// Files that are compressed with zstd, which are otherwise the same as others.
+fn zstd_queries(queries: &mut Vec<Query>) {
+    let kinds = synthetic("duckdb_zstd");
+    let lineitem = data().join("bench/lineitem_zstd.parquet");
+    if !lineitem.exists() {
+        duckdb(None, &format!("COPY '{}/tpch/tables/lineitem.parquet' TO '{}' (FORMAT parquet, COMPRESSION zstd);\n", data().display(), lineitem.display()));
+    }
+    for (name, sql, file) in [
+        ("random", "SELECT sum(random), count(*) FROM {} WHERE a < 500000", &kinds),
+        ("sorted", "SELECT sum(sorted), count(*) FROM {} WHERE a < 500000", &kinds),
+        ("five columns", "SELECT sum(random), sum(sorted), sum(repeated), sum(skewed), sum(some_nulls) FROM {}", &kinds),
+        ("groups", "SELECT skewed, count(*), sum(random) FROM {} GROUP BY skewed", &kinds),
+        ("tpch q1", "SELECT l_returnflag, l_linestatus, sum(l_quantity), sum(l_extendedprice * (1 - l_discount)), avg(l_discount), count(*) FROM {} WHERE l_shipdate <= DATE '1998-09-02' GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus", &lineitem),
+        ("tpch q6", "SELECT sum(l_extendedprice * l_discount) FROM {} WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01' AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24", &lineitem),
+        ("like", "SELECT count(*) FROM {} WHERE l_comment LIKE '%special%requests%'", &lineitem),
+    ] {
+        queries.push(Query { name: format!("zstd, {name}"), sql: sql.into(), source: Source::Files(file.clone()) });
+    }
 }
 
 /// `UNION`, `INTERSECT` and `EXCEPT`. Both sides are from the same file, which the other engines don't notice either.
@@ -563,8 +591,6 @@ fn objects(extension: &str) -> PathBuf {
 }
 
 /// Getting values out of nested JSON. DataFusion can't do that.
-const JSON_VALUES: &str = "json values, ";
-
 fn json_value_queries(queries: &mut Vec<Query>) {
     for extension in ["json", "parquet"] {
         for (name, sql) in [
@@ -576,7 +602,7 @@ fn json_value_queries(queries: &mut Vec<Query>) {
             ("mostly missing", "SELECT count(n->'rare'), max(n->>'rare') FROM {}"),
             ("comparison", "SELECT count(*), max(id) FROM {} WHERE (n->'count') > 90000"),
         ] {
-            queries.push(Query { name: format!("{JSON_VALUES}{extension}, {name}"), sql: sql.into(), source: Source::Files(objects(extension)) });
+            queries.push(Query { name: format!("json values, {extension}, {name}"), sql: sql.into(), source: Source::Files(objects(extension)) });
         }
     }
 }
@@ -1001,9 +1027,6 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
 
 /// `None` if it can't run the query.
 fn time_datafusion(query: &Query, warmups: usize) -> Option<Times> {
-    if query.name.starts_with(JSON_VALUES) {
-        return None;
-    }
     let setup = match &query.source {
         Source::Memory("lineitem") => create_lineitem(),
         Source::Memory(table) => {
@@ -1025,7 +1048,9 @@ fn time_datafusion(query: &Query, warmups: usize) -> Option<Times> {
     // It leaves its history in the current directory. This format only prints how many rows there are.
     command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());
     let output = run(&mut command, &(setup + &queries));
-    Some(Times::new(milliseconds(&output, "Elapsed ")))
+    let times = milliseconds(&output, "Elapsed ");
+    // After an error, it goes on with the next query without printing a time.
+    (times.len() >= warmups + RUNS).then(|| Times::new(times))
 }
 
 /// Only for JSON and CSV files, and `None` if it can't run the query. That's the time of the whole process, because it doesn't

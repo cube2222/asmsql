@@ -461,6 +461,58 @@ fn compare_fixed(name: &str, queries: &[&str]) {
     assert_eq!(only_fails_in_duckdb, 0);
 }
 
+/// Everything that DuckDB can do with subqueries, apart from `UNION`, window functions, `WITH RECURSIVE` and arrays, which we don't have
+/// yet: what connects them with the query around them, what they are used as, what's in them, and where they are.
+#[test]
+fn all_kinds() {
+    compare_fixed("kinds", &[
+        // Connected by
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k) FROM a",
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k < a.k) FROM a",
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k <> a.k) FROM a",
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k OR b.m = a.m) FROM a",
+        "SELECT id, (SELECT sum(b.x + a.x) FROM b WHERE b.k = a.k) FROM a",
+        "SELECT id, (SELECT max(n) FROM (SELECT count(*) AS n FROM b WHERE b.k = a.k GROUP BY b.x + a.x) AS t) FROM a",
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k AND EXISTS (SELECT * FROM c WHERE c.k = b.k AND c.x < a.x)) FROM a",
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.m IN (SELECT m FROM c WHERE c.k = a.k)) FROM a",
+        // Used as
+        "SELECT id, (SELECT x FROM b WHERE b.id = a.k) FROM a",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k AND b.x > a.x)",
+        "SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE b.k = a.k AND b.x > a.x)",
+        "SELECT id FROM a WHERE x IN (SELECT x FROM b WHERE b.k = a.k)",
+        "SELECT id FROM a WHERE x NOT IN (SELECT x FROM b WHERE b.k = a.k)",
+        "SELECT id FROM a WHERE (k, m) IN (SELECT k, m FROM b)",
+        "SELECT id, x > ALL (SELECT x FROM b WHERE b.k = a.k) FROM a",
+        "SELECT id, x <= ANY (SELECT x FROM b WHERE b.k = a.k) FROM a",
+        "SELECT id, t.n FROM a, LATERAL (SELECT max(x) AS n FROM b WHERE b.k = a.k) AS t",
+        "SELECT a.id, t.id FROM a LEFT JOIN LATERAL (SELECT id FROM b WHERE b.k = a.k AND b.x > a.x) AS t ON true",
+        // With
+        "SELECT id, (SELECT count(*) FROM (SELECT DISTINCT x FROM b WHERE b.k = a.k) AS t) FROM a",
+        "SELECT id FROM a WHERE x IN (SELECT max(x) FROM b WHERE b.k = a.k GROUP BY m)",
+        "SELECT id, (SELECT x FROM b WHERE b.k = a.k ORDER BY x DESC, id LIMIT 1) FROM a",
+        "SELECT id, (SELECT x FROM b WHERE b.k = a.k ORDER BY x, id LIMIT 1 OFFSET 1) FROM a",
+        "SELECT id, (WITH t AS (SELECT x FROM b WHERE b.k = a.k) SELECT sum(x) FROM t) FROM a",
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k HAVING count(*) > 1) FROM a",
+        "SELECT id, (SELECT count(c.id) FROM b LEFT JOIN c ON c.k = b.k AND c.x > a.x WHERE b.k = a.k) FROM a",
+        // In
+        "SELECT id FROM a WHERE x > (SELECT avg(x) FROM b WHERE b.k = a.k)",
+        "SELECT (SELECT max(x) FROM b WHERE b.k = a.k) AS most, count(*) FROM a GROUP BY 1",
+        "SELECT k, sum(x) FROM a GROUP BY k HAVING sum(x) > (SELECT max(x) FROM b WHERE b.k = a.k)",
+        "SELECT id FROM a ORDER BY (SELECT max(x) FROM b WHERE b.k = a.k), id LIMIT 7",
+        "SELECT id FROM a ORDER BY id LIMIT (SELECT count(*) % 5 FROM b)",
+        "SELECT sum((SELECT max(x) FROM b WHERE b.k = a.k)) FROM a",
+        "SELECT id, CASE WHEN x > 5 THEN (SELECT max(x) FROM b WHERE b.k = a.k) ELSE (SELECT min(x) FROM c WHERE c.k = a.k) END FROM a",
+        "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = a.k)",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = a.k)",
+        "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = b.k)",
+        "SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = b.k)",
+        "SELECT id, coalesce((SELECT max(x) FROM b WHERE b.k = a.k), 0) + 1 FROM a WHERE NOT (x < (SELECT min(x) FROM c WHERE c.k = a.k))",
+        "SELECT max(n) FROM (SELECT (SELECT count(*) FROM b WHERE b.k = a.k) AS n FROM a) AS t",
+        // Several levels
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = b.k AND c.m > (SELECT min(m) FROM d WHERE d.k = a.k))) FROM a",
+    ]);
+}
+
 #[test]
 fn values_in_all_places() {
     compare_fixed("values", &[
@@ -537,7 +589,8 @@ fn tables_that_use_the_ones_before() {
             format!("SELECT a.id, s.x, s.id FROM a LEFT JOIN ({of}) AS s ON s.x > 3 WHERE a.x > 0"),
             format!("SELECT a.id, d.id, s.x, s.id FROM d LEFT JOIN a ON a.id = d.k LEFT JOIN LATERAL ({of}) AS s ON true"),
             format!("SELECT a.id, d.id, s.x FROM a, LATERAL ({of}) AS s LEFT JOIN d ON d.k = s.x"),
-            format!("SELECT id, (SELECT sum(s.x) FROM c, LATERAL ({of}) AS s WHERE c.m = a.m) FROM a"),
+            // DuckDB has an internal error if it doesn't need one of the columns.
+            format!("SELECT id, (SELECT sum(s.x) + max(s.id) FROM c, LATERAL ({of}) AS s WHERE c.m = a.m) FROM a"),
         ]);
     }
     queries.extend([
@@ -548,6 +601,46 @@ fn tables_that_use_the_ones_before() {
         "SELECT a.id, s.id FROM a JOIN c ON a.k = c.k, LATERAL (SELECT id FROM b WHERE b.k = c.k AND b.m = a.m) AS s".into(),
     ]);
     compare_fixed("lateral", &queries.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// Subqueries in the condition of a join, which can be about one of its sides, or both.
+#[test]
+fn conditions_of_joins() {
+    let conditions = [
+        "EXISTS (SELECT * FROM c WHERE c.k = a.k)",
+        "NOT EXISTS (SELECT * FROM c WHERE c.k = b.k AND c.x > 5)",
+        "b.x = (SELECT max(x) FROM c WHERE c.k = a.k)",
+        "b.x < (SELECT max(x) FROM c WHERE c.k = b.k)",
+        "a.x > (SELECT avg(x) FROM c WHERE c.k = b.k)",
+        "(SELECT count(*) FROM c WHERE c.k = a.k) > (SELECT count(*) FROM d WHERE d.k = b.k)",
+        "a.x > (SELECT min(x) FROM c)",
+        "b.x IN (SELECT x FROM c)",
+        "a.x NOT IN (SELECT x FROM c WHERE c.k = a.k AND x IS NOT NULL)",
+        "(b.x > 5 OR EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.x > a.x))",
+        "a.x > (SELECT x FROM c WHERE c.k = a.k ORDER BY x, id LIMIT 1)",
+    ];
+    let of_both = [
+        "EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.x > b.x)",
+        "a.x + b.x > (SELECT sum(c.x) FROM c WHERE c.k = a.k AND c.m = b.m)",
+        "b.x IN (SELECT x FROM c WHERE c.k = a.k)",
+        "(a.x IS NULL OR NOT EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.x < a.x))",
+        "b.x > (SELECT min(x) FROM c WHERE c.k = a.k) AND a.x < (SELECT count(*) FROM c WHERE c.k = a.k AND c.m = b.m)",
+    ];
+    let mut queries = vec![];
+    for (join, conditions) in [("JOIN", [&conditions[..], &of_both].concat()), ("LEFT JOIN", [&conditions[..], &of_both].concat()), ("RIGHT JOIN", [&conditions[..], &of_both].concat()), ("FULL JOIN", conditions.to_vec())] {
+        for condition in conditions {
+            queries.push(format!("SELECT a.id, b.id FROM a {join} b ON a.k = b.k AND {condition}"));
+            queries.push(format!("SELECT a.id, b.id, d.id FROM a {join} b ON a.k = b.k AND {condition} LEFT JOIN d ON d.id = b.id"));
+        }
+    }
+    for condition in of_both {
+        queries.extend([
+            format!("SELECT a.id, b.id, d.id FROM d, a LEFT JOIN b ON a.k = b.k AND {condition} WHERE d.id = a.m"),
+            format!("SELECT d.id, (SELECT count(b.id) + count(*) FROM a LEFT JOIN b ON a.k = b.k AND {condition} WHERE a.m = d.m) FROM d"),
+            format!("SELECT d.id, (SELECT count(b.id) FROM a LEFT JOIN b ON a.k = b.k AND b.m = d.m AND {condition} WHERE a.id = d.id) FROM d"),
+        ]);
+    }
+    compare_fixed("conditions of joins", &queries.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 /// All that connects these with the query around them are equalities.

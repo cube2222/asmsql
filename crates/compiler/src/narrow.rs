@@ -104,3 +104,61 @@ impl Plan {
         Plan::Project { input: Box::new(input), columns }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Column, Known, Program, Statement, Type};
+
+    /// All tables have the numbers `k` and `x`. Also returns the names of the tables.
+    fn program(sql: &str) -> (Program, Vec<String>) {
+        let statement = Statement::new(sql).unwrap();
+        let columns = ["k", "x"].map(|name| Column::new(name, Type::Int64, true)).to_vec();
+        let schemas = vec![Schema { most_rows: 100, estimated_rows: 100, columns, unsupported: vec![] }; statement.tables().len()];
+        (statement.program(&schemas, &Known::default()).unwrap(), statement.tables().to_vec())
+    }
+
+    #[test]
+    fn tables_that_can_filter_a_subquery() {
+        let found = |rest: &str| {
+            let (program, names) = program(&format!("SELECT a.x, (SELECT max(x) FROM b WHERE b.k = a.k) {rest}"));
+            let plan = &program.queries[program.root].plan;
+            let tables = plan.tables();
+            let narrowings = Joins::new(plan, None).unwrap().unwrap().narrowings(&|table| matches!(tables[table].0, Origin::Query(_)));
+            let mut found: Vec<&str> = narrowings.iter().map(|narrowing| if let Origin::Table(number) = tables[narrowing.table].0 { &names[*number][..] } else { panic!("{narrowing:?}") }).collect();
+            found.sort();
+            found.join(" ")
+        };
+        assert_eq!(found("FROM a"), "a");
+        assert_eq!(found("FROM a JOIN c ON a.k = c.k"), "a c");
+        assert_eq!(found("FROM a JOIN c ON a.x = c.x"), "a");
+        assert_eq!(found("FROM a WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k)"), "a c");
+        // Rows of `a` without a match in these still need the subquery.
+        assert_eq!(found("FROM a LEFT JOIN c ON a.k = c.k"), "a");
+        assert_eq!(found("FROM a WHERE NOT EXISTS (SELECT * FROM c WHERE c.k = a.k)"), "a");
+        assert_eq!(found(", EXISTS (SELECT * FROM c WHERE c.k = a.k) FROM a"), "a");
+    }
+
+    #[test]
+    fn where_matches_are_looked_up() {
+        let schema = Schema::unknown([("0".to_string(), Type::Int64)].into_iter());
+        let filtered = |sql: &str, column: usize| {
+            let (mut program, _) = program(sql);
+            let key = Expr::column(0, Type::Int64);
+            program.queries.swap_remove(program.root).plan.with_matches(Origin::Known((0, 0)), schema.clone(), &[(key, Expr::column(column, Type::Int64))])
+        };
+        let plan = filtered("SELECT k, max(x) FROM b WHERE x > 5 GROUP BY k", 0).unwrap();
+        let Plan::Join { inputs, tree: JoinTree::Other { kind: JoinKind::Semi, left, right, on: Some(on) } } = plan.source() else { panic!("{plan:?}") };
+        assert_eq!((inputs.len(), &**right), (2, &JoinTree::Table(1)));
+        assert_eq!(*on, Expr::compare(Comparison::Eq, Expr::column(0, Type::Int64), Expr::column(2, Type::Int64)));
+        let condition = Expr::compare(Comparison::Gt, Expr::column(1, Type::Int64), Expr::constant(5, Type::Int64));
+        assert_eq!(**left, JoinTree::Table(0).filtered(condition));
+        // The filter isn't there a second time.
+        assert!(matches!(&plan, Plan::Project { input, .. } if matches!(&**input, Plan::Aggregate { input, .. } if matches!(**input, Plan::Join { .. }))), "{plan:?}");
+
+        assert!(filtered("SELECT x + 1, k FROM b", 1).is_some());
+        // Which rows count for these has to be decided first.
+        assert_eq!(filtered("SELECT k, max(x) FROM b GROUP BY k", 1), None);
+        assert_eq!(filtered("SELECT k FROM b ORDER BY x LIMIT 5", 0), None);
+    }
+}

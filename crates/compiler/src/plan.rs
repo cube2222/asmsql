@@ -259,6 +259,18 @@ impl JoinTree {
         }
     }
 
+    /// The inputs that say whether there's a match.
+    pub fn marks(&self) -> Vec<usize> {
+        match self {
+            JoinTree::Table(_) => vec![],
+            JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.marks()).collect(),
+            JoinTree::Other { kind, left, right, .. } => {
+                let own = if let JoinKind::Mark(input) | JoinKind::In(input, _) = kind { vec![*input] } else { vec![] };
+                [left.marks(), right.marks(), own].concat()
+            }
+        }
+    }
+
     /// The same tree where inputs and columns have other numbers.
     pub fn renumbered(self, input: &dyn Fn(usize) -> usize, column: &dyn Fn(usize) -> usize) -> JoinTree {
         let of = |expr: Expr| expr.map_columns(column);

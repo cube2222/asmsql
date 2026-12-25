@@ -20,3 +20,4 @@ mod s3_server;
 mod slow_storage;
 mod subqueries;
 mod text;
+mod tpcds;

@@ -25,11 +25,23 @@ pub struct Level {
     is_closed: Cell<bool>,
     /// How many of the first columns are from a query that has stored them.
     stored: Cell<Option<(usize, usize)>>,
+    /// Whether there are more inputs than those in the tree, so that these rows can't be replaced by stored ones.
+    is_part: bool,
 }
 
 impl Level {
     pub fn new(inputs: Inputs, tree: JoinTree) -> Self {
-        Level { inputs: inputs.into(), tree: tree.into(), groups: RefCell::default(), joined: RefCell::default(), is_closed: Cell::new(false), stored: Cell::new(None) }
+        Level { inputs: inputs.into(), tree: tree.into(), groups: RefCell::default(), joined: RefCell::default(), is_closed: Cell::new(false), stored: Cell::new(None), is_part: false }
+    }
+
+    /// For rows that are only a part of what a query reads.
+    pub fn of_part(inputs: &Inputs, tree: JoinTree) -> Self {
+        Level { is_part: true, ..Level::new(inputs.clone(), tree) }
+    }
+
+    /// Without rows. It only knows what some expressions stand for.
+    pub fn of_known(joined: Vec<(ast::Expr, Expr)>) -> Self {
+        Level { joined: joined.into(), is_closed: Cell::new(true), ..Level::new(Inputs::default(), JoinTree::default()) }
     }
 
     /// For groups, given the plan that makes them, and the types of their columns.
@@ -144,9 +156,15 @@ impl Level {
     /// The different values that the rows have for some names. Also returns what the columns of the result are here.
     pub fn values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
         let needed = names.iter().flat_map(|(_, expr)| expr.column_numbers()).max().unwrap_or(0);
+        if self.is_part {
+            // This reads them once more.
+            let (plan, types, columns) = self.inputs.borrow().only(&self.tree.borrow());
+            let query = context.add(Query::of_all(plan, &types));
+            return context.different_values(query, &|column| columns.binary_search(&column).expect("it's a column of these rows"), names);
+        }
         let first = self.inputs.borrow().first().1;
         let (query, _) = self.store(context, needed);
-        context.different_values(query, first, names)
+        context.different_values(query, &|column| column - first, names)
     }
 }
 

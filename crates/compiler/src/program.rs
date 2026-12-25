@@ -424,3 +424,70 @@ pub(crate) fn operators(plan: &Plan) -> Vec<&Plan> {
     all.push(plan);
     all
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Column, Statement};
+
+    /// All tables have the numbers `k` and `x`.
+    fn program(sql: &str) -> Program {
+        let statement = Statement::new(sql).unwrap();
+        let columns = ["k", "x"].map(|name| Column::new(name, Type::Int64, true)).to_vec();
+        let schemas = vec![Schema { most_rows: 100, estimated_rows: 100, columns, unsupported: vec![] }; statement.tables().len()];
+        statement.program(&schemas, &Known::default()).unwrap()
+    }
+
+    /// The operators of a query, from its tables on. `Query` is the result of another one.
+    fn shape(program: &Program, number: usize) -> String {
+        let plan = &program.queries[number].plan;
+        let start = match plan.source() {
+            Plan::Scan { origin: Origin::Query(_), .. } => "Query",
+            Plan::Scan { .. } => "Scan",
+            _ => "Join",
+        };
+        let name = |operator: &&Plan| format!("{operator:?}").split(' ').next().unwrap().to_string();
+        [start.to_string()].into_iter().chain(operators(plan).iter().map(name)).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn queries_are_merged() {
+        let root = |sql: &str| {
+            let program = program(sql);
+            shape(&program, program.root)
+        };
+        assert_eq!(root("SELECT max(n) FROM (SELECT count(*) AS n FROM a GROUP BY k) AS t"), "Scan Aggregate Aggregate Project");
+        assert_eq!(root("SELECT n FROM (SELECT count(*) AS n FROM a GROUP BY k) AS t WHERE n > 5"), "Scan Aggregate Filter Project");
+        assert_eq!(root("SELECT x FROM (SELECT x FROM a ORDER BY k LIMIT 10) AS t LIMIT 5"), "Scan Sort Limit Project");
+        // Which rows the limit leaves is decided before the filter.
+        assert_eq!(root("SELECT x FROM (SELECT x FROM a ORDER BY k LIMIT 10) AS t WHERE x > 5"), "Query Filter Project");
+        assert_eq!(root("SELECT max(x) FROM (SELECT x FROM a LIMIT 10) AS t"), "Query Aggregate Project");
+        // Both read the same result.
+        assert_eq!(root("WITH t AS (SELECT k, count(*) AS n FROM a GROUP BY k) SELECT p.k FROM t AS p JOIN t AS q USING (k)"), "Join Project");
+    }
+
+    #[test]
+    fn unused_columns_are_removed() {
+        let program = program("SELECT n FROM (SELECT k, count(*) AS n, max(x) AS most FROM a GROUP BY k LIMIT 5) AS t WHERE n > 5");
+        let query = program.queries.iter().find(|query| query.uses == 1).unwrap();
+        assert_eq!(query.outputs, [1]);
+        let Some(Plan::Aggregate { aggregates, .. }) = operators(&query.plan).into_iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) else { panic!("{query:?}") };
+        assert_eq!(aggregates.len(), 1);
+    }
+
+    #[test]
+    fn conditions_go_below_groups() {
+        let shape = |sql: &str, column: usize| {
+            let mut program = program(sql);
+            let condition = Expr::compare(crate::Comparison::Gt, Expr::column(column, Type::Int64), Expr::constant(5, Type::Int64));
+            let root = &mut program.queries[program.root];
+            root.plan = root.plan.with_conditions(&[condition]);
+            self::shape(&program, program.root)
+        };
+        assert_eq!(shape("SELECT k, max(x) FROM a GROUP BY k", 0), "Scan Filter Aggregate Project");
+        assert_eq!(shape("SELECT k, max(x) FROM a GROUP BY k", 1), "Scan Aggregate Filter Project");
+        assert_eq!(shape("SELECT max(x) FROM a", 0), "Scan Aggregate Filter Project");
+        // It isn't possible after a limit, so the query around it checks it.
+        assert_eq!(shape("SELECT k FROM a LIMIT 5", 0), "Scan Limit Project");
+    }
+}

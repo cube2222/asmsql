@@ -147,6 +147,18 @@ The scripts for these comparisons weren't kept.
 - **More than 4 billion rows** can only be grouped if the statistics prove that all sums fit in 64 bits.
 - **At most 31 key columns that can be null.**
 
+## When memory gets scarce
+
+**Built** on 2026-12-25. If few rows share a group, threads put rows into partitions without grouping them first. In a `GROUP BY` over a join with very many pairs, these could fill the memory, although there were few groups in the end.
+
+- **Once a query uses more than half of its limit,** each thread merges its own partitions, one after the other, so that rows with the same group become one. The next time is when they have doubled since.
+- **If a merge leaves less than a quarter,** the table of the thread may grow up to 64 MB, so that all groups fit.
+- **A query that failed with a limit of 8 GB** runs in 2.2 s now, and takes 6.8 in DuckDB: a sum with an inequality over 1M rows, for 20,000 outer rows with 20 keys. (It has a [faster way](20261225-subqueries-plan.md#a-single-inequality-as-built) by now, but others don't.)
+- **Without pressure, nothing changes:** 141 against 139 ms of CPU time for 10M different groups, and the same for fewer.
+- **The worst case is if no two rows share a group,** and memory is scarce. That takes 2.1 times as long.
+
+**Loose idea:** merging a single partition as a test after a while, even without pressure. The query above is faster with a limit of 1 GB than with 8, because it notices earlier that there are few groups. (Claude)
+
 ## Open questions
 
 - How much would it help to store rows that go straight to the partitions without counts and with narrower values? The prototype did that, with 12 bytes per row instead of 16.

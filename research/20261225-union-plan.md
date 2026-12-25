@@ -2,7 +2,7 @@
 
 Kuba asked for `UNION` on 2026-12-25, and agreed that `INTERSECT` and `EXCEPT` come with it. Queries without a table, such as `SELECT 42`, are in here as well, because they're often used together.
 
-**Status:** not started. Kuba is away and hasn't seen the details, which are from Claude. It should come after the [subqueries](20261225-subqueries-plan.md), which make results usable as tables.
+**Status:** all of it [works](#as-built) since 2026-12-25, also `UNION ALL` without storing rows. A faster way for `INTERSECT` and `EXCEPT` with a small side is being tested. The details are from Claude, and Kuba hasn't commented on them.
 
 ## What they do
 
@@ -47,6 +47,29 @@ b → calculate   → group by x ─┘
 So they get everything that [grouping](20261223-grouping-results.md) has: small tables per thread, partitions, and strings. Only repeating a row in the result is new.
 
 **Another way for `INTERSECT` and `EXCEPT`** is a semi or anti join on all columns. If one side is much smaller, that's faster, because the larger one isn't grouped. The rule for joins could decide that. First we measure whether it matters.
+
+## As built
+
+**Built** on 2026-12-25, in two steps: first with stored rows, and then without them for `UNION ALL`.
+
+- **78 of TPC-DS's 99 queries run,** 17 more than before, with the same rows as in DuckDB. The other 21 need [window functions or `ROLLUP`](20261225-windows-and-rollup-plan.md).
+- **Sides that only filter and calculate aren't stored.** Their batches go straight into the same groups, totals or rows, one table after the other. With a `LIMIT`, later tables aren't read once there are enough rows.
+- **Everything else is stored first:** sides with groups, a sort, a limit or a join, and a `UNION` that's joined with other tables. Then all sides run completely, also with a `LIMIT`, so an error in a later one always counts.
+- **In a chain without brackets,** each side is converted directly to the type that fits all of them, as in DuckDB. So `SELECT 1 UNION ALL SELECT 1.5 UNION ALL SELECT 'a'` starts with `1`, and not with `1.0`.
+- **`ORDER BY`** only knows the names of the first side. DuckDB also takes those of the others.
+- **1,000 sides** work.
+- **Not supported:** JSON next to numbers or dates, and true or false next to numbers.
+
+**A `UNION ALL` of two halves costs as much as the whole table,** which was the goal. CPU time in ms, for 20M rows in two files, on a busy Graviton5 with 4 cores:
+
+| | Whole table | Two halves |
+|---|---|---|
+| Sums | 33.7 | 35.1 |
+| 100 groups | 57.6 | 58.8 |
+| 1M groups | 157 | 156 |
+| The first 10 rows | 4 | 7.7 |
+
+**Still slow:** a `UNION ALL` that's joined with a table of 1,000 rows takes 205 ms, because it's stored. DuckDB takes 130, and DataFusion 196.
 
 ## Queries without a table
 

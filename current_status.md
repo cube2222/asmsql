@@ -21,10 +21,10 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 | Functions, `a66a822ad4802c3fa` | `distinct` | `INTERSECT` and `EXCEPT` with a small side, and a fix for a `LIMIT` over a `UNION ALL` that reads too far. Then faster casts from text, `median` with 100 groups, the benchmark queries, and a final report |
 | JSON, `af22dba75e16f3eea` | `json-type` | [What Kuba decided](clarifications.md#json-and-csv) about comparisons and errors in join conditions. Then the speed of paths, the benchmark queries, and a final report |
 
-**What's merged but not on `main` yet,** in the workspace `json`, where the main session works:
+**What's merged,** in the workspace `json`, where the main session works:
 
-- **`fc427c37`** has `UNION`, `INTERSECT` and `EXCEPT`, groups that are merged early if memory gets scarce, and a fix for `5 IN (SELECT ...)` without a table. All tests are running on it since 12:06. `slow_storage::a_limit_stops_reading` can fail there now and then, until the fix from the functions agent is in.
-- **`f2ccadbf`,** right after it: names in `ORDER BY x + 0` mean the column, `LATERAL` for fewer rows, and tests for gaps that breaking the code has shown. It compiles, and needs a full test run.
+- **`fc427c37`** is `main` and on GitHub since 12:31, with `UNION` and all that. 442 tests passed.
+- **`f2ccadbf`,** right after it: names in `ORDER BY x + 0` mean the column, `LATERAL` for fewer rows, and tests for gaps that breaking the code has shown. All tests are running on it since 12:33. `slow_storage::a_limit_stops_reading` can fail there now and then, until the fix from the functions agent is in.
 
 **How to work:**
 
@@ -54,7 +54,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 ### Good to know
 
-- **GitHub** has everything up to aggregates with an inequality, and the second step of the JSON type.
+- **GitHub** has everything up to `UNION`, `INTERSECT` and `EXCEPT`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 

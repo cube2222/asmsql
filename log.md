@@ -2,6 +2,21 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 12:32: `UNION`, `INTERSECT` and `EXCEPT`
+
+- **All three work,** also with `ALL`, `BY NAME`, in subqueries, and with 1,000 sides. **78 of TPC-DS's 99 queries run now,** 17 more than before. The other 21 need window functions or `ROLLUP`.
+- **A `UNION ALL` of two halves costs as much as the whole table,** because its rows aren't stored. With a `LIMIT`, later tables aren't read at all. ([Details](research/20261225-union-plan.md#as-built))
+- **`GROUP BY` over a join with very many pairs doesn't run out of memory anymore.** A query that failed with our limit of 8 GB takes 2.2 s, and DuckDB 6.8. ([Details](research/20261223-grouping-results.md#when-memory-gets-scarce))
+- **`SELECT 1 WHERE 5 IN (SELECT x FROM t)` works.** Without any table on the left, it had always failed.
+- **All 442 tests pass, and it's pushed.**
+
+**Decided with Kuba since 11:20:**
+
+- **Comparing JSON** follows DuckDB and PostgreSQL. `n->'x' > 5` will fail if the value can't be a number, and text is read as JSON, so `= 'abc'` will be an error and `= '"abc"'` match. That's being built.
+- **A cast that fails in a join condition** will be an error, as everywhere else.
+- **PostgreSQL is the gold standard** for what queries mean. It's part of our [table of differences](research/20261223-sql-semantics.md) now, with a list of what quietly differs. `ORDER BY x + 0` was changed to match it.
+- **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md)** come next, once everything else is finished and benchmarked.
+
 ## 11:21: sums with an inequality, and JSON step 2
 
 - **Aggregates with an inequality,** such as `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, don't go through all pairs anymore. With 1M rows and 5,000 outer ones, that's 29 ms instead of 3.2 s, and DuckDB takes 15.5 s. ([Numbers](research/20261225-subqueries-plan.md#a-single-inequality-as-built))

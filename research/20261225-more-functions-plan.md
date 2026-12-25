@@ -101,7 +101,7 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **Next to other aggregates,** the medians are joined with them by their keys, as several distinct counts are.
 - **The median of something about groups,** such as `median(c)` over `SELECT count(*) AS c ... GROUP BY k`, runs as two queries, and the first result is stored.
 - **A first look at the speed,** on 8M rows: 1.9 to 14 times less CPU time than DuckDB for `median`, and 2.5 to 20 times less for `stddev`.
-- **Still slower than DataFusion:** the median of a whole column of 10M floats, with 200 to 400 ms of CPU time against 67. That's being worked on.
+- **Still slower than DataFusion:** the median of a whole column of 10M floats, with 200 to 400 ms of CPU time against 67. A new version takes 24, and isn't merged yet.
 
 ## Testing
 

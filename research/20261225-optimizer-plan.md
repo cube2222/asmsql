@@ -29,6 +29,20 @@ We tried 304 random queries from SQLStorm on 2026-12-25, over the data of TPC-H,
 - **The number of rows was the same** in all 108. The values weren't compared yet.
 - **What's slow is mostly one pattern:** several tables are joined with hardly any filter, then grouped, and only the first 10 groups are needed. DuckDB [groups rows before the join](#grouping-before-a-join) there. The worst query takes us 2.5 s, and DuckDB 0.5.
 
+**A second sample,** later on the same day, with the script and 400 other queries: 175 run, and 166 were compared, now with all values. **None has a wrong result.** In 13 more, other rows came back, but these have a `LIMIT`, so both can be right. We were slower in 14% of them. But DuckDB had little memory in that run, so this isn't better proof than the first one.
+
+**What's missing,** counted in the 4,713 [open queries](#how-we-dont-overfit), where one can miss several:
+
+| | Queries |
+|---|---|
+| Window functions | 43.8% |
+| `string_agg` | 18.5% |
+| `WITH RECURSIVE` | 10.5% |
+| `array_agg` | 1.7% |
+| `replace`, `trim`, `concat_ws`, `current_date`, `left`, `position`, `lpad` and others | 0.1 to 1.1% each |
+
+`WITH RECURSIVE` and window functions may be more common there than in practice, because some of the prompts asked for them.
+
 ### What it's worth
 
 The agent for the slower queries built a part of this as an experiment, or wrote the better query by hand. CPU time in ms:

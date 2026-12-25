@@ -1,7 +1,7 @@
 //! Runs many queries over the same tables, for `scripts/sqlstorm.py`, which chooses them and compares the results with DuckDB.
 //!
-//! The arguments are a folder with Parquet files, a folder with queries, another one for their results, and how many seconds a query may
-//! take. The numbers of the queries come from the standard input. For each of them, it prints its number, the best time in ms, and what
+//! The arguments are a folder with Parquet files, a folder with queries, another one for their results, and how many seconds and GB of
+//! memory a query may take. The numbers of the queries come from the standard input. For each of them, it prints its number, the best time in ms, and what
 //! happened: `ok` with the number of rows, `slow`, `panic`, or `error` with the message.
 
 use runtime::{Cancel, Engine, Error, Options, QueryResult, use_large_regions};
@@ -22,15 +22,13 @@ const RUNS: usize = 3;
 /// Larger results aren't compared, apart from their number of rows.
 const MOST_ROWS: usize = 100_000;
 
-const QUERY_MEMORY: usize = 3 << 30;
-
 fn main() {
     use_large_regions();
     set_hook(Box::new(|_| {}));
     let args: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with("--")).collect();
-    let [tables, queries, results, seconds] = &args[..] else { panic!("see scripts/sqlstorm.py") };
+    let [tables, queries, results, seconds, memory] = &args[..] else { panic!("see scripts/sqlstorm.py") };
     let limit = Duration::from_secs_f64(seconds.parse().unwrap());
-    let mut engine = Engine::new(Options { query_memory: QUERY_MEMORY, ..Options::default() });
+    let mut engine = Engine::new(Options { query_memory: memory.parse::<usize>().unwrap() << 30, ..Options::default() });
     for file in std::fs::read_dir(tables).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet")) {
         engine.add(file.file_stem().unwrap().to_str().unwrap(), engine.open(&[&file]).unwrap());
     }

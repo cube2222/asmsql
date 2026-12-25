@@ -15,6 +15,8 @@ Only open queries are plain files, in local/sqlstorm/open. All others are in an 
 
 What DuckDB returned, and how long it took, is kept in local/sqlstorm/duckdb. Times only mean something if both ran on a quiet machine.
 Delete that folder to measure DuckDB again.
+
+Both may use the same amount of memory for a query, 4 GB unless MEMORY says something else, and neither writes anything to disk.
 """
 import csv, gzip, hashlib, io, json, math, os, random, re, select, shutil, statistics, subprocess, sys, tempfile, time
 from collections import Counter
@@ -26,6 +28,7 @@ archive = home / "closed.json.gz"
 duckdb = repo / "local/tools/bin/duckdb"
 folders = {"tpch": "tpch/tables", "tpcds": "tpcds/export", "job": "job"}
 SECONDS, MOST_ROWS = 5, 100_000
+MEMORY = int(os.environ.get("MEMORY", 4))
 
 opened = repo / "scripts/sqlstorm_opened.txt"
 moved = set(opened.read_text().split()) if opened.exists() else set()
@@ -78,7 +81,7 @@ class DuckDB:
         os.set_blocking(self.process.stdout.fileno(), False)
         tables = (repo / "local/data" / folders[self.name]).glob("*.parquet")
         views = "".join(f"CREATE VIEW {file.stem} AS SELECT * FROM '{file.resolve()}';\n" for file in tables)
-        self.ask(f"SET memory_limit = '4GB';\n{views}.mode csv\n.headers off\n.nullvalue NULL\n", 20)
+        self.ask(f"SET memory_limit = '{MEMORY}GB'; SET temp_directory = '';\n{views}.mode csv\n.headers off\n.nullvalue NULL\n", 20)
 
     def ask(self, text, seconds):
         """What it prints, or `None` if that takes too long."""
@@ -181,7 +184,7 @@ def run_set(name, queries, folder):
     folder.mkdir()
     for query, sql in queries.items():
         (folder / f"{query}.sql").write_text(sql)
-    command = ["cargo", "bench", "-q", "-p", "cli", "--bench", "sqlstorm", "--", repo / "local/data" / folders[name], folder, folder, str(SECONDS)]
+    command = ["cargo", "bench", "-q", "-p", "cli", "--bench", "sqlstorm", "--", repo / "local/data" / folders[name], folder, folder, str(SECONDS), str(MEMORY)]
     printed = subprocess.run(command, input="\n".join(sorted(queries, key=int)), cwd=repo, stdout=subprocess.PIPE, text=True, check=True).stdout
     duckdb, found = DuckDB(name), []
     for line in printed.splitlines():

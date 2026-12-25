@@ -41,6 +41,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
 - **Easy wins that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test. And a `UNION ALL` that's joined with a small table stores its rows first, which takes 205 ms of CPU time against 130 in DuckDB.
+- **`string_agg` is missing,** and 18.5% of SQLStorm's open queries use it. That's the most after window functions. `replace`, `trim`, `position` and a few others are missing as well.
 - **On queries that we've never seen, we're slower than DuckDB in [27 of 108](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen).** Mostly because it groups rows before a join.
 - **An as-of join,** for "the latest one before", is only a loose idea so far. (Claude)
 - **Where we're slower than DuckDB or DataFusion,** in [14 of 608 queries](research/20261225-benchmark-results.md#where-were-slower), and why, as far as we know. The largest gaps are in TPC-DS, up to 2.2x. An agent works on them.

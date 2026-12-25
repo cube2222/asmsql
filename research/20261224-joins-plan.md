@@ -459,13 +459,31 @@ The M4, whose caches are different, and S3. Some limits, such as the 100 numbers
 
 **Inner joins didn't get slower:** 1.00 times the CPU time of before on average, over 32 queries, and at most 1.04.
 
+### Faster ranges
+
+**Also built** on 2026-12-25, because the last three in the table above were slower than others. CPU time in ms, on a busy machine. Ours is the median, DuckDB's the best of 3:
+
+| | Before | Now | DuckDB | Against DuckDB |
+|---|---|---|---|---|
+| `l.v BETWEEN s.id AND s.id + 2`, 10M and 1,000 rows | 18,629 | 267 | 12,140 | 46x |
+| An equality and `BETWEEN` | 380 | 29 | 845 | 29x |
+| Only `<`, 1M and 1,000 rows | 45 | 12.9 | 44 | 3.4x |
+| Semi join, only `<` | 133 | 17.5 | 60 | 3.4x |
+| `OR` of two equalities | 59 | 59 | 113 | 1.9x |
+
+- **DataFusion** is about as fast as we are for `OR`, with 68 against 60 ms of elapsed time, and slower for the others.
+- **Both ends of a range are used now.** Before, `s.id` and `s.id + 2` counted as two different orders, so only one of them was.
+- **Pairs in the range aren't checked again,** and marking a whole range takes the same time however long it is.
+- **The search** first compares with the smallest and largest value, and looks for the second end in growing steps from the first one. That took `BETWEEN` from 568 to 267 ms. A search without branches helped there, but made the others 12 to 15% slower.
+- **The rule for the order had to change as well.** It counted a key that's the same constant in all rows as a connection between two tables. So a query with a semi join without an equality and a `FULL JOIN` could end up without any possible order, and crashed. Others went through all pairs of two tables that are really connected through a third one. If the rule doesn't find an order now, the query fails with an error.
+
 ## Simple subqueries
 
 **Built** on 2026-12-25. Subqueries in `FROM` that only choose, calculate and filter rows are [merged into the query around them](#choices), also over several levels, with joins inside, and next to other tables. Their columns are simply expressions over the tables, which go wherever the names are used. So nothing after the front end knows about them, and unused columns are never read or calculated.
 
 - **`WITH` works in the same way.** If a name is used several times, its tables are read as often.
 - **Names for columns,** as in `FROM (SELECT ...) AS s (a, b)`, also work for tables.
-- **Everything else in a subquery is an error so far:** groups, `DISTINCT`, `ORDER BY` and `LIMIT`. There's a [plan](20261225-subqueries-plan.md) for these.
+- **All other subqueries,** such as with groups, `DISTINCT` or `LIMIT`, have [their own note](20261225-subqueries-plan.md).
 - **TPC-H's Q7, Q8 and Q9** run as they are in the benchmark, and give the same results as in DuckDB with any table as the last one.
 
 ## Who builds what

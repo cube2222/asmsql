@@ -361,6 +361,8 @@ By elapsed time, ten of them were 1.1 to 2.1 times faster, and Q4 wasn't measure
 
 **Queries without subqueries didn't get slower.** TPC-H's Q6 takes 29.4 ms of CPU time on a single core, and took 29.9 before. Planning takes 2.5 to 8 µs longer.
 
+**Still open:** `LATERAL` with a `LIMIT` for each outer row takes too much memory. It stores and sorts all pairs, and conditions of the outer query run after that. With 5,000 rows on both sides, that's 520 MB, where DuckDB takes 84. Both are being changed: conditions run first, and threads drop rows that can't be among the first ones while they collect them.
+
 `LATERAL` on the right of a `RIGHT JOIN` or `FULL JOIN` doesn't work in DuckDB either.
 
 ## Testing
@@ -402,4 +404,5 @@ Kuba agreed to all of these on 2026-12-25:
 From Claude, without any commitment:
 
 - **Reading a table once for several subqueries.** Q9 of TPC-DS has 15 single values from the same table, and Q21 of TPC-H reads `lineitem` three times.
+- **The latest row before a point in time,** without going through all pairs. For `s.id < t.id ORDER BY s.id DESC LIMIT 2`, the stored rows of a key are sorted by `s.id` already. So each outer row only has to copy the last two of its range. That's only good if the inner table is the smaller one, because it has to be stored and sorted. If it's larger, such as all prices for a few trades, the outer rows can be stored instead, and each inner row is only added to the first one that it counts for, as for sums with an inequality. That needs an aggregate for the row with the largest value. Kuba hasn't seen this idea yet.
 - **Using the outer rows for the subquery:** Q17 reads the same rows of `lineitem` twice, once for the average and once to compare with it.

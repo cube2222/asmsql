@@ -49,11 +49,11 @@ pub struct Index<'a> {
     finder: Finder<'a>,
     /// What the kernels need to know about the table.
     state: KeyState,
-    /// What the state has pointers to.
+    /// What the state has pointers to. Only some of it is used by each kind of table.
     _words: Vec<[u64; 2]>,
-    _buckets: Vec<KeyBucket>,
     _slots: Vec<u64>,
-    _stored: Vec<i64>,
+    buckets: Vec<KeyBucket>,
+    stored: Vec<i64>,
     _reservations: Vec<Reservation<'a>>,
 }
 
@@ -103,8 +103,7 @@ impl<'m> Index<'m> {
         if key.width != 1 || building.rows == 0 || tables == Tables::Hashes {
             return Index::hash_table(building, shape, filters);
         }
-        let ranges = building.chunks.iter().map(|(_, chunk)| chunk.range);
-        let (min, max) = ranges.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).expect("there are rows");
+        let (min, max) = building.key_range(0).expect("there are rows");
         let numbers = (max as i128 - min as i128 + 1) as u128;
         let most = |keys: usize| match tables {
             Tables::Adaptive => SMALL_RANGE.max(GAPS.saturating_mul(keys)),
@@ -164,9 +163,9 @@ impl<'m> Index<'m> {
             finder: Finder::Numbers(key_finder(finder)),
             state,
             _words: if has_all { vec![] } else { words },
-            _buckets: vec![],
             _slots: vec![],
-            _stored: vec![],
+            buckets: vec![],
+            stored: vec![],
             _reservations: if has_all { vec![] } else { vec![reservation] },
         };
         let numbers = building.list(building.rows)?;
@@ -232,9 +231,9 @@ impl<'m> Index<'m> {
             },
             state: KeyState { slots: buckets.as_ptr().cast(), mask, none, ..NO_KEYS },
             _words: vec![],
-            _buckets: buckets,
             _slots: vec![],
-            _stored: vec![],
+            buckets,
+            stored: vec![],
             _reservations: vec![reservation],
         };
         Ok((index, numbers))
@@ -297,9 +296,9 @@ impl<'m> Index<'m> {
             },
             state: KeyState { slots: slots.as_ptr(), mask, stored: stored.as_ptr(), ..NO_KEYS },
             _words: vec![],
-            _buckets: vec![],
             _slots: slots,
-            _stored: stored,
+            buckets: vec![],
+            stored,
             _reservations: vec![slots_memory, stored_memory],
         };
         Ok((index, numbers))
@@ -359,13 +358,13 @@ impl<'m> Index<'m> {
             unsafe { hash(&mut state, count) };
             add(&hashes[..count]);
         };
-        if self._buckets.is_empty() {
-            let width = self._stored.len() / self.keys;
-            part_of(&self._stored, part, parts, width).chunks(BATCH * width).for_each(|keys| add(keys.as_ptr(), keys.len() / width));
+        if self.buckets.is_empty() {
+            let width = self.stored.len() / self.keys;
+            part_of(&self.stored, part, parts, width).chunks(BATCH * width).for_each(|keys| add(keys.as_ptr(), keys.len() / width));
             return;
         }
         let mut keys: Vec<i64> = Vec::with_capacity(BATCH);
-        for buckets in part_of(&self._buckets, part, parts, 1).chunks(BATCH / KEYS_IN_BUCKET) {
+        for buckets in part_of(&self.buckets, part, parts, 1).chunks(BATCH / KEYS_IN_BUCKET) {
             keys.clear();
             keys.extend(buckets.iter().flat_map(|bucket| bucket.keys).filter(|key| *key != 0).map(|key| key as i64 ^ self.state.none));
             if !keys.is_empty() {

@@ -6,14 +6,17 @@
 use super::{Stored, find, table::{StoredColumn, StoredTable, size_of_values}};
 use crate::{
     Result,
-    batch::{Batch, Columns, Picked, TextKernels, WorkBuffers},
-    kernels::{decode, match_copier},
+    batch::{Batch, Columns, Picked, TextKernels, WorkBuffers, gather},
+    kernels::match_copier,
     limit::{QueryMemory, Reservation},
     schedule::Stop,
     sink::{BATCH, NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, ColumnSource, ColumnType, CopyState, Decoder, LastStage, ROWS_PER_STEP, Stage};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use compiler::{ColumnBatch, ColumnSource, ColumnType, CopyState, LastStage, ROWS_PER_STEP, Stage};
+use std::{
+    slice::from_raw_parts,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 /// What all threads share.
 pub struct Copies<'a> {
@@ -117,7 +120,7 @@ impl<'a> Copies<'a> {
     }
 }
 
-/// Some rows of the join, as far as their matches are copied. All lists have room for a batch, and end with some zeros.
+/// Some rows of the join, as far as their matches are copied.
 #[derive(Default)]
 struct Combinations {
     count: usize,
@@ -127,31 +130,14 @@ struct Combinations {
     rows: Vec<Vec<u32>>,
 }
 
-/// Replaces a list by numbers from another one, given their positions. There are some zeros after them, which kernels can read.
+/// Replaces a list by numbers from another one, given their positions.
 ///
 /// # Safety
-/// Numbers have to be there at these positions, and at position 0. After the positions come 7 more that are 0.
+/// There have to be numbers at all of these positions.
 unsafe fn pick(list: &mut Vec<u32>, from: *const u32, positions: &[u32]) {
     list.resize(BATCH + ROWS_PER_STEP, 0);
-    let groups = positions.len().div_ceil(ROWS_PER_STEP);
-    unsafe { decode(Decoder::Gather { ty: ColumnType::Int32 })(from.cast(), groups, positions.as_ptr().cast_mut().cast(), list.as_mut_ptr().cast()) };
-    end_with_zeros(list, positions.len());
-}
-
-/// The same for the first numbers of the other list.
-///
-/// # Safety
-/// There have to be this many.
-unsafe fn copy(list: &mut Vec<u32>, from: *const u32, count: usize) {
-    list.resize(BATCH + ROWS_PER_STEP, 0);
-    unsafe { list.as_mut_ptr().copy_from_nonoverlapping(from, count) };
-    end_with_zeros(list, count);
-}
-
-/// Kernels can read a few numbers after the last one. These have to be the positions of something that exists.
-fn end_with_zeros(list: &mut Vec<u32>, len: usize) {
-    list[len..len + ROWS_PER_STEP].fill(0);
-    list.truncate(len);
+    unsafe { gather(ColumnType::Int32, from.cast(), positions, list.align_to_mut().1) };
+    list.truncate(positions.len());
 }
 
 /// A thread's end of the scan of the last table. The rest of the query is behind another sink.
@@ -213,12 +199,12 @@ impl<'a, S: Sink> Worker<'a, S> {
             let len = unsafe { kernel(&mut state) } as usize;
             (at, row) = (state.at as usize, state.row);
             for list in [&mut self.copies, rows] {
-                end_with_zeros(list, len);
+                list.truncate(len);
             }
             after.count = len;
             let scanned = after.scanned.get_or_insert_default();
             match &before.scanned {
-                None => unsafe { copy(scanned, self.copies.as_ptr(), len) },
+                None => scanned.clone_from(&self.copies),
                 Some(before) => unsafe { pick(scanned, before.as_ptr(), &self.copies) },
             }
             for (to, from) in after.rows.iter_mut().zip(&before.rows).take(number) {
@@ -242,7 +228,10 @@ impl<'a, S: Sink> Worker<'a, S> {
                 let matches = self.batch.column(source, position)?.values.cast::<u32>();
                 match scanned {
                     Some(scanned) => unsafe { pick(keys, matches, scanned) },
-                    None => unsafe { copy(keys, matches, *count) },
+                    None => {
+                        keys.clear();
+                        keys.extend_from_slice(unsafe { from_raw_parts(matches, *count) });
+                    }
                 }
             }
             First::Branch(other, column) => unsafe { pick(keys, column.all().values.cast(), &rows[other]) },

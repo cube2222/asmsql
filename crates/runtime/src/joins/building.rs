@@ -33,6 +33,11 @@ impl<'a, 'm> Building<'a, 'm> {
         Building { chunks, rows, threads, memory, cancel }
     }
 
+    /// The smallest and largest value of a number in the keys.
+    pub fn key_range(&self, at: usize) -> Option<(i64, i64)> {
+        self.chunks.iter().map(|(_, chunk)| chunk.ranges[at]).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
     /// Runs something for each task. `size` is how many rows all of them are about.
     pub fn in_parallel<T: Send>(&self, size: usize, tasks: impl ExactSizeIterator<Item = T>, run: impl Fn(T) + Sync) -> Result<()> {
         let threads = self.threads.min(tasks.len()).min(size.div_ceil(ENOUGH_FOR_A_THREAD)).max(1);

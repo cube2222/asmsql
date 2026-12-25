@@ -58,8 +58,8 @@ pub struct Chunk<'a> {
     room: usize,
     /// The numbers of each key, one row after the other.
     pub keys: Vec<i64>,
-    /// The smallest and largest key, if they only have a single number.
-    pub range: (i64, i64),
+    /// The smallest and largest value of each of these numbers.
+    pub ranges: Vec<(i64, i64)>,
     pub columns: Vec<Values>,
     _reservation: Reservation<'a>,
 }
@@ -85,7 +85,7 @@ impl<'a> Chunk<'a> {
         let size = |kept: &Kept| kept.stored().width() + 1;
         let reservation = memory.reserve(room * (width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
         let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
-        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), range: (i64::MAX, i64::MIN), columns: columns.collect(), _reservation: reservation })
+        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], columns: columns.collect(), _reservation: reservation })
     }
 }
 
@@ -140,7 +140,7 @@ impl<'a, 'm> Worker<'a, 'm> {
             let room = chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
             chunks.push(Chunk::new(room, shared, memory)?);
         }
-        let Chunk { rows, room, keys: stored, range: (min, max), columns, .. } = chunks.last_mut().expect("it was just added");
+        let Chunk { rows, room, keys: stored, ranges, columns, .. } = chunks.last_mut().expect("it was just added");
         for ((position, _), values) in shared.columns.iter().zip(columns) {
             values.add(batch.column(source, *position)?, count, *rows, *room, texts)?;
         }
@@ -148,8 +148,9 @@ impl<'a, 'm> Worker<'a, 'm> {
         let width = shared.key.rows.width;
         debug_assert_eq!(keys.len(), count * width, "a filter has removed all rows without a key");
         shared.key.rows.texts.iter().try_for_each(|at| unsafe { texts.keep_all(keys, width, *at) })?;
-        if width == 1 {
-            (*min, *max) = keys.iter().fold((*min, *max), |(min, max), key| (min.min(*key), max.max(*key)));
+        for (at, range) in ranges.iter_mut().enumerate() {
+            let widen = |(min, max): (i64, i64), number: &i64| (min.min(*number), max.max(*number));
+            *range = if width == 1 { keys.iter().fold(*range, widen) } else { keys.iter().skip(at).step_by(width).fold(*range, widen) };
         }
         stored.extend_from_slice(keys);
         *rows += count;

@@ -274,6 +274,26 @@ fn guess(column: &PipelineColumn) -> f64 {
     }
 }
 
+/// Copies the values at some positions to the start of a buffer, which needs room for 7 more.
+///
+/// # Safety
+/// There have to be values at all of these positions.
+pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: &[u32], to: &mut [u8]) {
+    let kernel = decode(Decoder::Gather { ty });
+    let (groups, rest) = positions.as_chunks::<ROWS_PER_STEP>();
+    let (many, last) = to.split_at_mut(groups.len() * ROWS_PER_STEP * ty.width());
+    if !groups.is_empty() {
+        unsafe { kernel(from, groups.len(), groups.as_ptr().cast_mut().cast(), many.as_mut_ptr()) };
+    }
+    if let Some(first) = rest.first() {
+        // The kernel always takes 8 of them.
+        let mut group = [*first; ROWS_PER_STEP];
+        group[..rest.len()].copy_from_slice(rest);
+        assert!(last.len() >= ROWS_PER_STEP * ty.width());
+        unsafe { kernel(from, 1, group.as_mut_ptr().cast(), last.as_mut_ptr()) };
+    }
+}
+
 /// Values that were picked from others.
 #[derive(Default)]
 pub struct Picked {
@@ -282,11 +302,10 @@ pub struct Picked {
 }
 
 impl Picked {
-    /// Picks the values at some positions. After these come 7 more that are 0.
+    /// Picks the values at some positions.
     pub fn pick(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
-        let groups = positions.len().div_ceil(ROWS_PER_STEP);
         self.values.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
-        unsafe { decode(Decoder::Gather { ty })(from.values, groups, positions.as_ptr().cast_mut().cast(), self.values.as_mut_ptr()) };
+        unsafe { gather(ty, from.values, positions, &mut self.values) };
         if from.valid.is_null() {
             return ColumnBatch { values: self.values.as_ptr(), valid: null() };
         }

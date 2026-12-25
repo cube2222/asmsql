@@ -146,7 +146,7 @@ impl KeyFinder {
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct CopyState {
-    /// The numbers of some keys. After the last one, another number can be read.
+    /// The numbers of some keys.
     pub keys: *const u32,
     pub count: u64,
     /// Which one of them comes next, and the next one of its rows.
@@ -205,11 +205,11 @@ pub fn copy_matches() -> Function {
     f.set(len, new.fixed());
     let after = f.add_x_imm(at, 1);
     f.set(at, after);
+    f.branch_x(at, Cond::AboveEq, count, done);
     let key = f.ldr_w_at(keys, at);
     let first = f.ldr_w_at(starts, key);
     f.set(row, first);
-    f.branch_x(at, Cond::Below, count, start);
-    f.jump(done);
+    f.jump(start);
 
     // The rest of the rows, if there are more than 8.
     f.place(many);

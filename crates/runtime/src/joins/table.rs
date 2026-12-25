@@ -29,8 +29,8 @@ pub struct StoredTable<'a> {
     pub columns: Vec<(usize, StoredColumn)>,
     pub matches: Vec<(usize, StoredColumn)>,
     pub index: Index<'a>,
-    /// How many numbers a key has.
-    width: usize,
+    /// The smallest and largest value of each number in the keys.
+    key_ranges: Vec<Option<(i64, i64)>>,
     /// Where the rows of each key start, and the end of the last ones. Empty if all keys are different.
     starts: Vec<u32>,
     /// What keys and columns have the addresses of.
@@ -68,6 +68,7 @@ impl<'a> StoredTable<'a> {
         if rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
+        let key_ranges = (0..key.width).map(|at| building.key_range(at)).collect();
         let (index, numbers) = Index::new(&building, key, &options.joins)?;
         let mut reservations = vec![];
         let (mut starts, mut most_matches, mut places) = (vec![], 1, numbers);
@@ -88,8 +89,7 @@ impl<'a> StoredTable<'a> {
             }
         }
         let texts = parts.into_iter().map(|part| part.texts).collect();
-        let width = key.width;
-        Ok(StoredTable { rows, most_matches, columns: own, matches, index, width, starts, _texts: texts, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, columns: own, matches, index, key_ranges, starts, _texts: texts, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -99,15 +99,21 @@ impl<'a> StoredTable<'a> {
     /// The strings of the keys have to be there.
     #[allow(dead_code)]
     pub unsafe fn look_up(&self, keys: &[i64], mut found: impl FnMut(usize, u32)) {
-        let mut batch = Found::default();
+        let (mut batch, width) = (Found::default(), self.key_ranges.len());
         // Some kernels overwrite what comes after the keys.
-        let mut own: Vec<i64> = Vec::with_capacity(BATCH * self.width + ROWS_PER_STEP);
-        for (number, keys) in keys.chunks(BATCH * self.width).enumerate() {
+        let mut own: Vec<i64> = Vec::with_capacity(BATCH * width + ROWS_PER_STEP);
+        for (number, keys) in keys.chunks(BATCH * width).enumerate() {
             own.clear();
             own.extend_from_slice(keys);
-            let count = unsafe { self.index.find(&own, keys.len() / self.width, &mut batch) };
+            let count = unsafe { self.index.find(&own, keys.len() / width, &mut batch) };
             batch.keys[..count].iter().for_each(|key| found(number * BATCH + *key as usize, batch.matches[*key as usize]));
         }
+    }
+
+    /// The smallest and largest number at a place in the keys. For a part of a string, that means nothing.
+    #[allow(dead_code)]
+    pub fn key_range(&self, at: usize) -> Option<(i64, i64)> {
+        self.key_ranges[at]
     }
 
     pub fn is_unique(&self) -> bool {

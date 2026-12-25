@@ -292,7 +292,7 @@ fn copies_of_matches() {
         let mut starts = vec![random.below(1000) as u32];
         (0..different).for_each(|key| starts.push(starts[key] + 1 + random.below(most) as u32));
         let count = 1 + random.below(30);
-        let keys: Vec<u32> = (0..count).map(|_| random.below(different) as u32).chain([0]).collect();
+        let keys: Vec<u32> = (0..count).map(|_| random.below(different) as u32).collect();
         let expected = keys[..count].iter().enumerate().flat_map(|(i, key)| (starts[*key as usize]..starts[*key as usize + 1]).map(move |row| (i as u32, row)));
         let expected: Vec<(u32, u32)> = expected.collect();
         let room = 1 + random.below(50);

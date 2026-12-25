@@ -116,7 +116,7 @@ pub fn column(expr: &Expr) -> Option<usize> {
 type Range = (i64, i64);
 
 /// The values of columns for which the condition can be true. Columns that aren't in there can have any.
-fn ranges(expr: &Expr) -> BTreeMap<usize, Range> {
+pub fn ranges(expr: &Expr) -> BTreeMap<usize, Range> {
     const NONE: Range = (i64::MAX, i64::MIN);
     if let Some(Condition { column, op, constant }) = comparison(expr) {
         let range = match op {

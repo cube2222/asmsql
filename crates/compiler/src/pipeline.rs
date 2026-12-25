@@ -44,7 +44,8 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, AddedUp, TextCondition, TextFunction, Type,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, TextCondition, TextFunction,
+    Type,
     conversion_can_fail,
 };
 use std::{collections::BTreeSet, fmt, sync::Arc};
@@ -440,6 +441,8 @@ pub struct Order {
     pub keeps_best: bool,
     /// If only the first rows of some groups are needed. The others can be left out at any time.
     pub first_of_each: Option<FirstOfGroups>,
+    /// The same if only the best rows of each partition are needed for window functions.
+    pub best_of_each: Option<BestOfGroups>,
     /// The first key that isn't the same for all rows, if it's a column.
     pub first: Option<FirstKey>,
     /// If the result has window functions. The output is then about these as well.

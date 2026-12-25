@@ -1,8 +1,8 @@
 //! How rows are packed into numbers, so that sorting them only means comparing these. See [`Order`].
 
-use super::{Ending, filter::column, numbers, steps::{ColumnStep, Steps}};
+use super::{Ending, filter::column, numbers, steps::{ColumnStep, Steps}, windows::BestRows};
 use crate::{
-    BestText, Bounds, Code, Expr, ExprKind, Field, FieldType, FirstKey, FirstText, KeyText, Layout, Merge, Packed, SortKey, Step, TextFunction, Type, Value,
+    BestOfGroups, BestText, Bounds, Code, Expr, ExprKind, Field, FieldType, FirstKey, FirstText, KeyEnd, KeyText, Layout, Merge, Packed, SortKey, Step, TextFunction, Type, Value,
 };
 
 /// The bits that a value gets. More than one piece if its number and null don't fit into 64 bits.
@@ -21,6 +21,8 @@ pub struct Packing {
     ends: Vec<(usize, usize)>,
     /// See [`Order::keeps_best`](crate::Order::keeps_best).
     pub keeps_best: bool,
+    /// If only the best rows of each partition are needed, and the word where each row gets its place in the table.
+    best: Option<(BestRows, usize)>,
 }
 
 struct Key {
@@ -64,11 +66,17 @@ impl Packing {
         if keys.iter().any(|key| can_fail || key.can_fail) {
             bits = bits.max(1);
         }
+        // They aren't in the order of the table anymore once some of them are replaced by others.
+        let best = ending.windows.as_ref().and_then(|windows| windows.best_rows()).map(|best| {
+            let position = bits.div_ceil(64);
+            bits = 64 * (position + 1);
+            (best, position)
+        });
         let key_bits = bits;
         // Threads only look for the best rows once they have twice as many as needed. Window functions can depend on all of them.
         let keeps_best = ending.windows.is_none() && ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
         let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
-        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best };
+        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best, best };
         for number in needed.into_iter().flat_map(|expr| numbers(expr.simplified(bounds))) {
             if packing.is_key(&number) {
                 continue;
@@ -136,6 +144,17 @@ impl Packing {
     /// See [`Order::errors`](crate::Order::errors).
     pub fn errors(&self) -> Vec<usize> {
         self.strings.iter().filter(|(string, _)| has_errors(string)).map(|(_, at)| at + 1).collect()
+    }
+
+    /// See [`Order::best_of_each`](crate::Order::best_of_each).
+    pub fn best_of_each(&self) -> Option<BestOfGroups> {
+        let end = |keys: usize| {
+            let (bits, texts) = self.end(keys);
+            KeyEnd { bits, texts }
+        };
+        self.best.map(|(BestRows { partition, order, rows, ties }, position)| {
+            BestOfGroups { words: self.words, group: end(partition), order: end(order), texts: self.texts(), rows, ties, position }
+        })
     }
 
     /// See [`Order::texts`](crate::Order::texts).

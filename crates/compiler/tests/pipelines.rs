@@ -990,6 +990,7 @@ fn best_groups_with_texts() {
             errors: vec![],
             keeps_best: true,
             first_of_each: None,
+            best_of_each: None,
             first: None,
             windows: None,
             output: Pipeline::default(),

@@ -221,6 +221,113 @@ fn random_windows() {
     println!("compared {compared} results");
 }
 
+/// Only the best rows of each partition, which threads can look for early. Mostly next to functions that don't need any of the others.
+fn random_best_rows(columns: &[TestColumn], random: &mut Random) -> String {
+    let name = |random: &mut Random| random.pick(columns).name.clone();
+    let list = |count: usize, random: &mut Random| (0..count).map(|_| name(random)).collect::<Vec<_>>().join(", ");
+    let partition = match random.below(4) {
+        0 => String::new(),
+        count => format!("PARTITION BY {} ", list(count.min(2), random)),
+    };
+    let order = format!("{}{}{}", list(1 + random.below(2), random), random.pick(&["", " DESC"]), random.pick(&["", " NULLS FIRST"]));
+    let (window, with_id) = (format!("{partition}ORDER BY {order}"), format!("{partition}ORDER BY {order}, id"));
+    let best = match random.below(4) {
+        0 | 1 => format!("row_number() OVER ({with_id})"),
+        2 => format!("rank() OVER ({window})"),
+        _ => format!("dense_rank() OVER ({window})"),
+    };
+    let others: Vec<String> = (0..random.below(3)).map(|i| {
+        let function = match random.below(7) {
+            0 => format!("rank() OVER ({window})"),
+            1 => format!("dense_rank() OVER ({window})"),
+            2 => format!("lag({}, {}) OVER ({with_id})", name(random), random.below(3)),
+            3 => format!("count({}) OVER ({window})", name(random)),
+            4 => format!("min({}) OVER ({with_id} ROWS UNBOUNDED PRECEDING)", name(random)),
+            5 => format!("first_value({}) OVER ({with_id})", name(random)),
+            // This one needs all rows.
+            _ => format!("count(*) OVER ({partition})"),
+        };
+        format!(", {function} AS f{i}")
+    }).collect();
+    let most = *random.pick(&[1, 4, 50]);
+    let rows = 1 + random.below(most);
+    let filter = random.pick(&[format!("n <= {rows}"), format!("n < {}", rows + 1), format!("n = {rows}"), format!("n BETWEEN 2 AND {rows}"), format!("n <= {rows} AND id % 3 > 0")]).clone();
+    let (kept, table) = (list(1 + random.below(4), random), random.pick(&["t", "t", "(SELECT * FROM t WHERE id % 5 <> 1) AS t"]));
+    match random.below(3) {
+        0 => format!("SELECT id, {kept}, {best} AS n{} FROM {table} QUALIFY {filter}", others.concat()),
+        1 => format!("SELECT * FROM (SELECT id, {kept}, {best} AS n{} FROM {table}) AS w WHERE {filter}", others.concat()),
+        _ => format!("SELECT w.*, u.id FROM (SELECT id, {best} AS n{} FROM {table}) AS w JOIN t AS u ON w.id = u.id + 1 WHERE {}", others.concat(), filter.replace("id %", "w.id %")),
+    }
+}
+
+#[test]
+fn best_rows() {
+    let seed = std::env::var("WINDOW_SEED").map_or(1, |seed| seed.parse().unwrap());
+    let tables: u64 = std::env::var("WINDOW_TABLES").map_or(4, |count| count.parse().unwrap());
+    for seed in seed..seed + tables {
+        let mut random = Random(seed ^ 77);
+        let rows = *random.pick(&[1, 300, 3000, 9000]);
+        let mut columns = columns(rows, seed);
+        columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
+        let directory = Directory::new(&format!("best-rows-{seed}"));
+        let setup = create_table(&columns, &directory.0);
+        let queries: Vec<String> = (0..80).map(|_| random_best_rows(&columns, &mut random)).collect();
+        let expected = expected(&setup, &queries);
+        for (name, mut engine) in sorting_engines() {
+            engine.add("t", table(&columns));
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+            }
+        }
+    }
+}
+
+/// With so many rows, threads replace theirs again and again, also those with strings. Which ones of several with the same place are chosen only
+/// depends on the table.
+#[test]
+fn best_of_many_rows() {
+    let rows = 400_000;
+    let mut random = Random(3);
+    let mut column = |name: &str, ty: Type, value: &mut dyn FnMut(i64, &mut Random) -> i64| {
+        let values: Vec<Option<i64>> = (0..rows).map(|row| Some(value(row, &mut random))).collect();
+        TestColumn { texts: (0..5000).map(|i| format!("{} is a longer text", i * 7919 % 5000)).collect(), ..TestColumn::new(name, ty, values, false) }
+    };
+    let columns = [
+        column("few", Type::Int32, &mut |_, random| random.below(10) as i64),
+        column("many", Type::Int64, &mut |_, random| random.below(100_000) as i64 * 1_000_000_007),
+        column("name", Type::Text, &mut |_, random| random.below(3000) as i64),
+        column("up", Type::Int32, &mut |row, _| row / 5),
+        column("down", Type::Int32, &mut |row, _| (rows - row) / 5),
+        column("text", Type::Text, &mut |row, random| (row / 100 + random.below(50) as i64) % 5000),
+        column("id", Type::Int64, &mut |row, _| row),
+    ];
+    let directory = Directory::new("best-of-many");
+    let setup = create_table(&columns, &directory.0);
+    let mut queries = vec![];
+    for partition in ["", "PARTITION BY few ", "PARTITION BY many ", "PARTITION BY name "] {
+        for order in ["up", "down", "text", "up DESC, text", "few"] {
+            for (function, rows) in [("row_number()", 1), ("row_number()", 10), ("rank()", 1), ("dense_rank()", 3)] {
+                // Without anything else to go by, that's the place in the table.
+                queries.push(format!("SELECT id, text, {function} OVER ({partition}ORDER BY {order}{}) AS n FROM t QUALIFY n <= {rows}", if function == "row_number()" { ", id" } else { "" }));
+            }
+        }
+    }
+    // All of them would have the same place in the last ones.
+    queries.retain(|query| !query.contains("rank() OVER (ORDER BY few)") && !query.contains("rank() OVER (PARTITION BY few ORDER BY few)"));
+    let expected = expected(&setup, &queries);
+    let engines = [1, 3].map(|threads| Engine::new(Options { threads, ..Options::default() }));
+    for mut engine in engines {
+        engine.add("t", table(&columns));
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(query, engine.query(query), expected);
+            if query.contains(", id) AS n") {
+                let shorter = query.replace(", id) AS n", ") AS n");
+                check(&shorter, engine.query(&shorter), expected);
+            }
+        }
+    }
+}
+
 /// Rows with the same place stay in the order of the table, whatever the threads do.
 #[test]
 fn ties_stay_in_order() {

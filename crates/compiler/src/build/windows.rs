@@ -16,6 +16,7 @@
 use super::{
     Query,
     facts::Facts,
+    filter::ranges,
     groups::{Source, states_of_row},
     order::Packing,
     output::{Kept, aggregated, bounds},
@@ -23,8 +24,8 @@ use super::{
     steps::Steps,
 };
 use crate::{
-    Aggregate, Arithmetic, Bounds, Comparison, Expr, ExprKind, Frame, FrameEnd, FrameUnits, Input, KeyEnd, Merge, Pipeline, AddedUp, Step, Type, Value, WindowFunction, WindowPlace,
-    WindowValue, Windows, plan::either_bounds, windows::group_size,
+    AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Expr, ExprKind, Frame, FrameEnd, FrameUnits, Input, KeyEnd, Merge, Pipeline, Step, Ties, Type, Value, WindowFunction,
+    WindowPlace, WindowValue, Windows, plan::either_bounds, windows::group_size,
 };
 use std::collections::HashMap;
 
@@ -53,6 +54,35 @@ impl WindowPlan<'_> {
         };
         self.kept.iter().cloned().chain(self.functions.iter().flat_map(of_function)).collect()
     }
+
+    /// If the filter only lets the first rows of each partition pass, and no function needs any of the others for these.
+    pub fn best_rows(&self) -> Option<BestRows> {
+        let ranges = ranges(self.filter?);
+        let best = self.functions.iter().enumerate().filter_map(|(number, function)| {
+            let ties = match function.value {
+                WindowValue::RowNumber => Ties::InOrder,
+                WindowValue::Rank => Ties::Same,
+                WindowValue::DenseRank => Ties::One,
+                _ => return None,
+            };
+            let (_, most) = *ranges.get(&(self.kept.len() + number))?;
+            (most <= MOST_BEST_ROWS).then_some(BestRows { partition: function.partition, order: function.order, rows: most.max(1) as usize, ties })
+        });
+        best.filter(|best| self.functions.iter().all(|function| function.only_needs(best))).min_by_key(|best| best.rows)
+    }
+}
+
+/// With more, looking for them early isn't worth it.
+const MOST_BEST_ROWS: i64 = 1000;
+
+/// The first rows of each partition. See [`BestOfGroups`](crate::BestOfGroups).
+#[derive(Clone, Copy, Debug)]
+pub struct BestRows {
+    /// How many of the first keys say which partition a row is in, and how many say which ones are better.
+    pub partition: usize,
+    pub order: usize,
+    pub rows: usize,
+    pub ties: Ties,
 }
 
 /// No frame reaches further, and nothing overflows with numbers of rows that are at most this far away.
@@ -627,6 +657,23 @@ impl WindowFunction {
             WindowValue::Of { frame, .. } | WindowValue::Aggregate(_, frame) => frame.units != FrameUnits::Rows && [frame.start, frame.end].iter().any(|end| *end != FrameEnd::Unbounded),
             WindowValue::RowNumber | WindowValue::Ntile(_) | WindowValue::Before { .. } => false,
         }
+    }
+
+    /// Whether its value for the best rows is the same without all of the others.
+    fn only_needs(&self, best: &BestRows) -> bool {
+        // Then either all rows with the same place are left, or none.
+        let has_all_ties = best.ties != Ties::InOrder && self.order >= best.order;
+        let ends_there = |frame: &Frame| match frame.end {
+            FrameEnd::Unbounded => false,
+            FrameEnd::Offset(end) => end <= 0 && (frame.units == FrameUnits::Rows || has_all_ties),
+        };
+        let only_looks_back = match &self.value {
+            WindowValue::RowNumber | WindowValue::Rank | WindowValue::DenseRank => true,
+            WindowValue::PercentRank | WindowValue::CumeDist | WindowValue::Ntile(_) => false,
+            WindowValue::Before { rows, .. } => matches!(rows.kind, ExprKind::Constant(0..)),
+            WindowValue::Of { frame, .. } | WindowValue::Aggregate(_, frame) => ends_there(frame),
+        };
+        only_looks_back && self.partition == best.partition
     }
 
     /// The value of which only those count that aren't null, if it's one like that.

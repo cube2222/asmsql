@@ -225,7 +225,8 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_chec
             let (bits, texts) = packing.end(keys);
             FirstOfGroups { bits, texts, rows }
         });
-        order = Some(Order { first_of_each, words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), windows, output });
+        let best_of_each = packing.best_of_each();
+        order = Some(Order { first_of_each, best_of_each, words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), windows, output });
     } else {
         (columns, width) = row(steps, ending, column, bounds, &|_| false);
         order = None;

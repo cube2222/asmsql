@@ -4,6 +4,7 @@
 //! SQL → front end → Plan → pipeline builder → Pipelines (loops, as plain data) → code generator → Function
 //! ```
 
+mod best;
 mod build;
 mod calendar;
 mod decode;
@@ -59,6 +60,7 @@ pub use text::json as json_values;
 pub use text::{
     Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
 };
+pub use best::{BestFn, BestOfGroups, BestState, Ties};
 pub use windows::{AddedUp, KeyEnd, MOST_LEVELS, WindowFn, WindowKernel, WindowState, add_records, group_size};
 
 #[derive(Debug, thiserror::Error)]

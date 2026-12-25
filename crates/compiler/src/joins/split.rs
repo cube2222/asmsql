@@ -1,7 +1,7 @@
 //! Splits the conditions of a query with joins.
 
 use super::{JoinKey, JoinTable, Joins, implied::{for_some_tables, for_the_same, without_common}};
-use crate::{Column, Comparison, Error, Expr, ExprKind, Pipelines, Plan, Result, Schema};
+use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Pipelines, Plan, Result, Schema};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expressions that have to be the same, each with its table.
@@ -10,19 +10,18 @@ type Same = Vec<(usize, Expr)>;
 impl Joins {
     /// `None` if there's only one table. For the mask, see [`Pipelines::new`].
     pub fn new(plan: &Plan, hash_mask: u32) -> Result<Option<Joins>> {
-        let Plan::Join { tables } = plan.source() else { return Ok(None) };
+        let Plan::Join { inputs, tree } = plan.source() else { return Ok(None) };
         let mut first = 0;
-        let table = |schema: &Schema| {
+        let table = |input: &JoinInput| {
+            let JoinInput::Table(schema) = input else { return Err(Error::Unsupported("whether an outer join has found a match".into())) };
             let table = JoinTable { schema: schema.clone(), first, filter: vec![] };
-            first += schema.columns.len();
-            table
+            first += input.width();
+            Ok(table)
         };
-        let mut split = Split { tables: tables.iter().map(table).collect(), same: vec![], others: vec![] };
-        let mut rest = plan.clone();
-        let predicate = take_filter(&mut rest);
-        let conditions: Vec<Expr> = predicate.iter().flat_map(|predicate| predicate.conjuncts()).flat_map(without_common).collect();
+        let mut split = Split { tables: inputs.iter().map(table).collect::<Result<_>>()?, same: vec![], others: vec![] };
+        let conditions = conditions(tree)?;
         conditions.iter().for_each(|condition| split.add(condition));
-        split.finish(&conditions, rest, hash_mask).map(Some)
+        split.finish(&conditions, plan.clone(), hash_mask).map(Some)
     }
 
     /// The table that has a column, given its number among those of all tables.
@@ -81,16 +80,23 @@ fn are_connected(keys: &[JoinKey], tables: &[usize]) -> bool {
     }
 }
 
-/// Takes the filter that comes right after the joins out of the plan.
-fn take_filter(plan: &mut Plan) -> Option<Expr> {
-    match plan {
-        Plan::Filter { input, .. } if matches!(**input, Plan::Join { .. }) => {
-            let source = std::mem::replace(&mut **input, Plan::Join { tables: vec![] });
-            let Plan::Filter { predicate, .. } = std::mem::replace(plan, source) else { unreachable!("it was one just now") };
-            Some(predicate)
+/// All conditions of inner joins.
+fn conditions(tree: &JoinTree) -> Result<Vec<Expr>> {
+    let of = |on: &Option<Expr>| on.iter().flat_map(|on| on.conjuncts()).flat_map(without_common).collect::<Vec<_>>();
+    match tree {
+        JoinTree::Table(_) => Ok(vec![]),
+        JoinTree::Inner { parts, on } => Ok([parts.iter().map(conditions).collect::<Result<Vec<_>>>()?.concat(), of(on)].concat()),
+        JoinTree::Other { kind, .. } => {
+            let name = match kind {
+                JoinKind::Left => "`LEFT JOIN` and `RIGHT JOIN`",
+                JoinKind::Full => "`FULL JOIN`",
+                JoinKind::Single => "a join with at most one match for each row",
+                JoinKind::Semi => "`SEMI JOIN`",
+                JoinKind::Anti => "`ANTI JOIN`",
+                JoinKind::Mark(_) | JoinKind::In(..) => "whether a row has a match in a join, as a value",
+            };
+            Err(Error::Unsupported(name.into()))
         }
-        Plan::Scan { .. } | Plan::Join { .. } => None,
-        Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => take_filter(input),
     }
 }
 

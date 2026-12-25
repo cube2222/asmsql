@@ -5,7 +5,7 @@ mod expression;
 mod tables;
 mod types;
 
-use crate::{Error, Expr, ExprKind, Plan, Result, Schema, SortKey, Type, UnsupportedColumn};
+use crate::{Error, Expr, ExprKind, JoinTree, Plan, Result, Schema, SortKey, Type, UnsupportedColumn};
 use dialect::QueryDialect;
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
 use sqlparser::{
@@ -13,7 +13,7 @@ use sqlparser::{
     parser::{Parser, ParserError},
     tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
-use tables::{FromClause, QueryInput, TableScope, Tables};
+use tables::{FromClause, Inputs, TableScope, Tables};
 
 #[derive(Debug, PartialEq)]
 pub struct Query {
@@ -79,7 +79,7 @@ struct Output {
 }
 
 /// The columns of a table or a subquery. Some may not be supported, which only matters if they are used.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Columns {
     supported: Vec<Output>,
     unsupported: Vec<UnsupportedColumn>,
@@ -147,28 +147,26 @@ impl<'a> Clauses<'a> {
         }
     }
 
-    /// Adds the tables and all conditions to the input.
-    fn tables(&self, input: &mut QueryInput) -> Result<Tables> {
-        let tables = self.from.resolve(input)?;
-        if let Some(filter) = &self.select.selection {
-            input.filter(predicate(filter, &mut tables.scope())?);
-        }
-        Ok(tables)
+    /// The tables with all conditions.
+    fn tables(&self, inputs: &mut Inputs) -> Result<Tables> {
+        let tables = self.from.resolve(inputs)?;
+        let filter = self.select.selection.as_ref().map(|filter| predicate(filter, &mut tables.scope())).transpose()?;
+        Ok(tables.filtered(filter))
     }
 
-    /// The columns of a subquery, for the query around it.
-    fn columns_of_rows(&self, input: &mut QueryInput) -> Result<Columns> {
-        let tables = self.tables(input)?;
+    /// The columns of a subquery, for the query around it, and where its rows come from.
+    fn columns_of_rows(&self, inputs: &mut Inputs) -> Result<(Columns, JoinTree)> {
+        let tables = self.tables(inputs)?;
         let (columns, error) = self.columns(&mut tables.scope());
-        let Some(error) = error else { return Ok(columns) };
+        let Some(error) = error else { return Ok((columns, tables.tree)) };
         let mut groups = GroupScope { table: tables.scope(), keys: vec![], aggregates: vec![] };
         self.columns(&mut groups);
         if groups.aggregates.is_empty() { Err(error) } else { unsupported("aggregates in a subquery") }
     }
 
     fn resolve(&self, schemas: Vec<Schema>) -> Result<Query> {
-        let mut input = QueryInput::new(schemas);
-        let tables = self.tables(&mut input)?;
+        let mut inputs = Inputs::new(schemas);
+        let tables = self.tables(&mut inputs)?;
         let mut table = tables.scope();
         let mut grouped = vec![];
         for key in keys(self.select)? {
@@ -183,7 +181,7 @@ impl<'a> Clauses<'a> {
         let is_grouped = !groups.keys.is_empty() || self.select.having.is_some();
         let of_rows = if is_grouped { None } else { Some(self.outputs(&mut table)) };
         let (input, (outputs, sort)) = match of_rows {
-            Some(Ok(result)) => (input.into_plan(), result),
+            Some(Ok(result)) => (inputs.into_plan(tables.tree.clone()), result),
             other => {
                 let result = match (self.outputs(&mut groups), other) {
                     // It has no groups after all, so there was something else that failed before.
@@ -193,7 +191,7 @@ impl<'a> Clauses<'a> {
                 let mut scope = AliasScope { input: &mut groups, outputs: &result.0, alias_first: false };
                 let having = self.select.having.as_ref().map(|having| predicate(having, &mut scope)).transpose()?;
                 let GroupScope { keys, aggregates, .. } = groups;
-                (Plan::Aggregate { input: Box::new(input.into_plan()), keys, aggregates }.filtered(having), result)
+                (Plan::Aggregate { input: Box::new(inputs.into_plan(tables.tree.clone())), keys, aggregates }.filtered(having), result)
             }
         };
         let (input, outputs, sort) = if self.select.distinct.is_some() { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
@@ -848,9 +846,15 @@ mod tests {
         }
     }
 
-    /// The columns of the result by their numbers in all tables together, with their names, and the filter. The tables are `a` with
-    /// `k` and `x`, `b` with `k`, `x` and `y`, and `dir/c.parquet` with `k` and `z`.
-    fn joined(sql: &str) -> Result<(Vec<(usize, String)>, Option<Expr>)> {
+    /// The columns of the result by their numbers in all tables together, with their names, and how the tables are joined.
+    fn joined(sql: &str) -> Result<(Vec<(usize, String)>, JoinTree)> {
+        let (columns, names, tree) = joined_values(sql)?;
+        Ok((columns.iter().map(Expr::column_number).zip(names).collect(), tree))
+    }
+
+    /// The same for any expressions as the result. The tables are `a` with `k` and `x`, `b` with `k`, `x` and `y`, and `dir/c.parquet` with
+    /// `k` and `z`.
+    fn joined_values(sql: &str) -> Result<(Vec<Expr>, Vec<String>, JoinTree)> {
         let Query { plan, names } = parse(sql, |table| {
             let columns: &[&str] = match table {
                 "a" => &["k", "x"],
@@ -860,9 +864,56 @@ mod tests {
             let columns = columns.iter().map(|name| Column::new(*name, Type::Int32, false)).collect();
             Ok::<_, Error>(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] })
         })?;
-        let Plan::Project { input, columns } = plan else { panic!("{sql}") };
-        let filter = if let Plan::Filter { predicate, .. } = *input { Some(predicate) } else { None };
-        Ok((columns.iter().map(Expr::column_number).zip(names).collect(), filter))
+        let Plan::Join { tree, .. } = plan.source() else { panic!("{sql}") };
+        let tree = tree.clone();
+        let Plan::Project { columns, .. } = plan else { panic!("{sql}") };
+        Ok((columns, names, tree))
+    }
+
+    /// The numbers of all inputs, those that are joined in brackets, and the columns in the condition of each join.
+    fn shape(tree: &JoinTree) -> String {
+        let on = |on: &Option<Expr>| on.as_ref().map_or(String::new(), |on| format!(" on {:?}", on.column_numbers().into_iter().collect::<Vec<_>>()));
+        match tree {
+            JoinTree::Table(input) => input.to_string(),
+            JoinTree::Inner { parts, on: condition } => format!("({}{})", parts.iter().map(shape).collect::<Vec<_>>().join(" "), on(condition)),
+            JoinTree::Other { kind, left, right, on: condition } => format!("({} {kind:?} {}{})", shape(left), shape(right), on(condition)),
+        }
+    }
+
+    #[test]
+    fn kinds_of_joins() {
+        let check = |from: &str, columns: &str, tree: &str| {
+            let (values, names, joined) = joined_values(&format!("select * from {from}")).unwrap();
+            let numbers = |value: &Expr| value.column_numbers().into_iter().map(|number| number.to_string()).collect::<Vec<_>>().join("+");
+            let printed: Vec<String> = values.iter().zip(names).map(|(value, name)| format!("{name}{}", numbers(value))).collect();
+            assert_eq!((&printed.join(" ")[..], &shape(&joined)[..]), (columns, tree), "{from}");
+        };
+        check("a left join b on a.k = b.k", "k0 x1 k2 x3 y4", "(0 Left 1 on [0, 2])");
+        check("a right join b on a.k = b.k", "k0 x1 k2 x3 y4", "(1 Left 0 on [0, 2])");
+        check("a left join b using (k)", "k0 x1 x3 y4", "(0 Left 1 on [0, 2])");
+        // The value is always from the side whose rows stay.
+        check("a right join b using (k)", "k2 x1 x3 y4", "(1 Left 0 on [0, 2])");
+        check("a full join b using (k)", "k0+2 x1 x3 y4", "(0 Full 1 on [0, 2])");
+        check("a full join b using (k) full join c using (k)", "k0+2+5 x1 x3 y4 z6", "((0 Full 1 on [0, 2]) Full 2 on [0, 2, 5])");
+        check("a natural join b", "k0 x1 y4", "(0 1 on [0, 1, 2, 3])");
+        check("a natural left join c", "k0 x1 z3", "(0 Left 1 on [0, 2])");
+        check("a semi join b using (k)", "k0 x1", "(0 Semi 1 on [0, 2])");
+        check("a anti join b on a.k = b.k and y > 5 join c on a.k = c.k", "k0 x1 k5 z6", "((0 Anti 1 on [0, 2, 4]) 2 on [0, 5])");
+        check("a right semi join b using (k)", "k2 x3 y4", "(1 Semi 0 on [0, 2])");
+        check("a left join (b join c using (k)) on a.k = b.k", "k0 x1 k2 x3 y4 z6", "(0 Left (1 2 on [2, 5]) on [0, 2])");
+        check("a left join (b join c using (k)) as t on a.k = t.k", "k0 x1 k2 x3 y4 z6", "(0 Left (1 2 on [2, 5]) on [0, 2])");
+        // Only those with an `ON` that needs them are joined with the tables before the comma.
+        check("a, b left join c on b.k = c.k", "k0 x1 k2 x3 y4 k5 z6", "(0 (1 Left 2 on [2, 5]))");
+        check("a, b left join c on a.k = c.k", "k0 x1 k2 x3 y4 k5 z6", "((0 1) Left 2 on [0, 5])");
+        assert!(matches!(joined("select a.k from a, b right join c on a.k = c.k"), Err(Error::UnknownColumn(_))));
+        // The filter of a subquery only rules out matches.
+        check("a left join (select k, y from b where y > 5) as s using (k) where x > 7", "k0 x1 y4", "((0 Left (1 on [4]) on [0, 2]) on [1])");
+        // Whatever isn't null without a match depends on whether there is one.
+        check("a left join (select k, 1 as one, coalesce(y, 0) as y, x + 1 as z from b) as s using (k)", "k0 x1 one5 y4+5 z3", "(0 Left 1 on [0, 2])");
+        check("(select 1 as one, k from a) as s full join (select 2 as two, k from b) as t on s.k = t.k", "one5 k0 two6 k2", "(0 Full 1 on [0, 2])");
+        for sql in ["select a.k from a left join b", "select a.k from b natural join (select z from c)", "select b.k from a semi join b using (k)"] {
+            assert!(joined(sql).is_err(), "{sql}");
+        }
     }
 
     #[test]
@@ -890,7 +941,7 @@ mod tests {
 
     #[test]
     fn conditions_of_joins() {
-        let filter = |from: &str| joined(&format!("select a.k from {from}")).unwrap().1;
+        let filter = |from: &str| if let JoinTree::Inner { on, .. } = joined(&format!("select a.k from {from}")).unwrap().1 { on } else { panic!("{from}") };
         let expected = filter("a, b where a.k = b.k and a.x < b.y");
         assert_eq!(filter("a join b on a.k = b.k where a.x < b.y"), expected);
         assert_eq!(filter("a inner join b on a.k = b.k and a.x < b.y"), expected);
@@ -1020,10 +1071,7 @@ mod tests {
             "select sum(a) from ints group by ()",
             "select sum(a) from ints group by rollup (a)",
             "select sum(a) from ints group by grouping sets ((a), ())",
-            "select sum(a) from ints left join ints on true",
-            "select sum(a) from ints semi join ints on true",
-            "select sum(a) from ints natural join ints",
-            "select sum(a) from (ints join ints on true)",
+            "select sum(ints.a) from ints left join ints as b",
             "select sum(a) from ints as t (x, y)",
             "select sum(main.ints.a) from ints",
             "select sum(a) from main.ints",

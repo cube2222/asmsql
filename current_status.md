@@ -42,7 +42,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **Decided on 2026-12-25:** (Kuba) `n->>'x'::INTEGER` casts the field. A cast or calculation that fails in a join condition is an error, and so is comparing JSON with a number if the value can't be one. Comparing it with text reads the text as JSON, as in DuckDB. The JSON agent is building all of that.
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
 - **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files.
-- **PostgreSQL compared with ours:** a [list of what quietly differs](research/20261223-sql-semantics.md#where-postgresql-quietly-returns-something-else), with ten small things. The one that Claude would change is `ORDER BY x + 0`, where `x` is both an alias and a column: PostgreSQL and DuckDB take the column, and we take the alias.
+- **PostgreSQL compared with ours:** a [list of what quietly differs](research/20261223-sql-semantics.md#where-postgresql-quietly-returns-something-else), with nine small things.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.

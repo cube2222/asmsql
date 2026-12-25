@@ -12,7 +12,6 @@ These run in PostgreSQL and in our engine, but with another result, so a query t
 
 | | PostgreSQL | Ours | Like ours |
 |---|---|---|---|
-| `SELECT -x AS x ... ORDER BY x + 0`: the alias or the column | Column | Alias | DataFusion |
 | `SELECT x FROM t` where `x` is a `FLOAT`, `x = 0.1` | Never true | True for 0.1 | DuckDB |
 | `round(2.5)` for a float | 2 | 3 | Both |
 | `substring('hello' FROM -1 FOR 4)` | `he`, as positions before the start count | `o`, as -1 is the last character | DuckDB |
@@ -56,7 +55,7 @@ Source: `scripts/semantics/compare.py`
 | Type of a decimal divided by a decimal | `numeric`, with at least 16 digits | 64-bit float | Decimal with six digits after the point | 64-bit float |
 | `5 // 2` | Not supported | 2 | Not supported | 2 |
 | `1 // 0` | Not supported | Error | Not supported | Error |
-| Name of both an alias and a column, in an `ORDER BY` expression such as `x + 1` | Column | Column | Alias | Alias |
+| Name of both an alias and a column, in an `ORDER BY` expression such as `x + 1` | Column | Column | Alias | Column |
 | The same in `HAVING` | Column | Column if it's grouped, otherwise the alias | Column | Column |
 | Sorting `-0.0` and `0.0` | Equal | Equal | `-0.0` first | Equal |
 | `ORDER BY -1` | Error | Error | Ignored | Error |
@@ -84,7 +83,7 @@ Why we chose what we did, where it isn't obvious:
   - Together with a float column, the constant becomes a float.
   - Sums are the same in any order, so they can be split between SIMD lanes and threads. Float sums can't without changing the result slightly.
   - Multiplying large 64-bit integers is slower, because NEON has no instruction for it, and overflow has to be checked if statistics don't rule it out.
-- **Aliases in `ORDER BY` and `HAVING`.** If the name is all there is, both engines sort by the alias, so it shouldn't mean something else in `ORDER BY x + 1`. `HAVING` runs before there's a result, like `GROUP BY`, where both engines pick the column. (Claude)
+- **Aliases in `ORDER BY` and `HAVING`.** If a name is all there is in `ORDER BY`, all of them sort by the alias. In a larger expression, it's the column, as in PostgreSQL and DuckDB. Until 2026-12-25, we took the alias there as well. (Kuba agreed to the change) If there's only an alias with that name, we take it, as DuckDB does, while PostgreSQL fails. `HAVING` runs before there's a result, like `GROUP BY`, where all of them pick the column. (Claude)
 - **Rows that another condition rules out** never fail, because the result shouldn't depend on the order in which conditions happen to run. (Claude)
 - **In a comparison, constants move to the other side,** so `x + 1 < 5` becomes `x < 4` and can't overflow. DuckDB does this in some cases, and we always do. (Claude)
 - **Dates and numbers** mix where the meaning is clear, which is counting days. True and false can't be compared with numbers, as that's probably a mistake. (Claude)

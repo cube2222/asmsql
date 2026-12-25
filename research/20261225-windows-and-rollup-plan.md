@@ -77,7 +77,20 @@ PostgreSQL 18.7, DuckDB 2.0.1 and DataFusion 56.0.0 returned the same for everyt
 - **So `last_value(x) OVER (ORDER BY o)`** isn't the last value of the partition.
 - **A `ROLLUP` over no rows** still has the row for the total.
 - **`QUALIFY`** is a filter on window functions. DuckDB and DataFusion have it, and PostgreSQL doesn't.
-- **`count(DISTINCT x) OVER (...)`** isn't possible in PostgreSQL.
+
+**Who can do what,** tried on the same day:
+
+| | PostgreSQL | DuckDB | DataFusion |
+|---|---|---|---|
+| `ROWS`, `RANGE` with numbers and days, `GROUPS`, named windows, `FILTER` | Yes | Yes | Yes |
+| `EXCLUDE CURRENT ROW` | Yes | Yes | No |
+| `QUALIFY` | No | Yes | Yes |
+| `IGNORE NULLS` | No | Yes, as `lag(x IGNORE NULLS)` | Yes, as `lag(x) IGNORE NULLS` |
+| `DISTINCT`, over a whole partition or a sliding frame | No | Yes | Yes |
+| `median` in a sliding frame | No `median` | Yes | Yes |
+| Frames whose size depends on the row | No | Yes | No |
+
+**`row_number()` with rows that have the same key** gave another result in each of five runs in both DuckDB and DataFusion, with 3M rows in 1,000 partitions. PostgreSQL gave the same one three times, because it sorted with a single thread, but it wasn't the order of the rows in the table.
 
 ## How window functions work
 
@@ -188,5 +201,5 @@ All of TPC-DS should run after the second step of windows, and the first one of 
 
 1. **Is this the right scope?** It has all ranking functions, `lag` and the like, aggregates over whole partitions, up to the current row, and over sliding frames with `ROWS`, `RANGE` and `GROUPS`. Also `QUALIFY`, named windows, `IGNORE NULLS`, and `FILTER (WHERE ...)`, which we don't have for normal aggregates either.
 2. **Should `row_number()` always give the same numbers** if several rows have the same key? SQL doesn't promise it, and with several threads, the numbers can change from run to run. So `QUALIFY row_number() ... = 1` could return another row each time. We could go by the place in the file, as we do for rows without an `ORDER BY`. That makes the rows a bit larger, and so sorting a bit slower. **Claude would do that,** if it costs less than about 10%.
-3. **Running sums that don't fit into 64 bits:** an error, as for groups, even if a later row would fit again?
-4. **Two agents,** one for each part?
+
+**Answered on 2026-12-25:** a running sum that doesn't fit into 64 bits is an error, even if a later row would fit again. And two agents build this, one for each part. (Kuba)

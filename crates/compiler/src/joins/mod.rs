@@ -344,6 +344,31 @@ mod tests {
         }
     }
 
+    /// The same sizes, but asking for them costs nothing, and all keys are different. So the rule also looks at ways that leave out a key.
+    struct Samples<'a>(&'a Joins);
+
+    impl Estimates for Samples<'_> {
+        fn most(&self, _: &Left) -> usize {
+            usize::MAX
+        }
+
+        fn about(&self, left: &[Left]) -> Vec<f64> {
+            left.iter().map(|left| self.0.tables[left.table].schema.estimated_rows as f64).collect()
+        }
+
+        fn price(&self, _: &[Left]) -> usize {
+            0
+        }
+
+        fn reading_texts(&self, _: &Left, _: f64) -> f64 {
+            0.0
+        }
+
+        fn rows_per_key(&self, _: usize, _: &BTreeSet<usize>) -> f64 {
+            1.0
+        }
+    }
+
     fn stages(joins: &Joins, last: Option<usize>) -> Vec<(usize, Vec<usize>, Vec<usize>)> {
         let stages = joins.smallest_first(&[], last, &Sizes(joins));
         assert!(joins.is_valid(&[], &stages), "{stages:?}");
@@ -509,6 +534,68 @@ mod tests {
         }
     }
 
+    /// Goes through all stages of the usual rule. Each of them has to be possible, and to have pipelines. Returns how many of them mark rows,
+    /// how many have to add rows without a match at the end, and how many read a table again.
+    fn all_stages(joins: &Joins, last: Option<usize>, below: &mut dyn FnMut(usize) -> usize, context: &str) -> [usize; 3] {
+        let (mut done, mut marks, mut again) = (vec![], 0, 0);
+        let estimates: &dyn Estimates = if below(2) == 0 { &Sizes(joins) } else { &Samples(joins) };
+        loop {
+            let stages = joins.smallest_first(&done, last, estimates);
+            assert!(joins.is_valid(&done, &stages), "{context}: {stages:?} after {done:?}");
+            again += stages[0].again as usize;
+            if let [stage] = &stages[..] {
+                return [marks, joins.last_stage(stage, &done, u32::MAX, true).unwrap().rest_of.is_some() as usize, again];
+            }
+            assert!(done.len() < 5 * joins.tables.len(), "{context}: {:?}", done.iter().map(|finished| &finished.stage).collect::<Vec<_>>());
+            if stages[0].marks.is_some() {
+                joins.marking_stage(&stages[0], &done);
+                marks += 1;
+                let nothing = Finished { rows: 10, most_matches: 0, order: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![], stage: stages[0].clone() };
+                done.push(nothing);
+            } else {
+                let stage = joins.stored_stage(&stages[0], &done);
+                let order = stage.order.clone().filter(|_| below(2) == 0);
+                let (matches, marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
+                finish(joins, &stages[0], 1 + below(2), &mut done);
+                let last = done.last_mut().unwrap();
+                (last.matches, last.marks, last.order) = (matches, marks, order);
+            }
+        }
+    }
+
+    /// Both `b` and `c` can look up `d`. If they are stored for something else before that, one of them has to be read again for it, before
+    /// `a` looks up both.
+    #[test]
+    fn several_tables_for_the_same_join() {
+        let from = "a JOIN b ON a.x = b.x AND a.y = b.y JOIN c ON b.x = c.x AND b.z = c.z LEFT JOIN d ON b.z = d.z ANTI JOIN e ON c.z = e.z AND c.y = e.y \
+                    SEMI JOIN f ON a.z = f.x LEFT JOIN g ON a.y + 1 = g.x ANTI JOIN h ON a.x + 1 = h.x ANTI JOIN i ON b.z + 1 = i.x";
+        let mut state = 7u64;
+        let mut below = |n: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        for _ in 0..1000 {
+            let sizes = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(|name| (name, 1 + below(1000)));
+            let last = (below(3) == 0).then(|| below(9));
+            all_stages(&joins(from, &sizes), last, &mut below, &format!("{sizes:?}"));
+        }
+    }
+
+    /// The condition of the semi join isn't about any table on its left, so all of these get the same constant as a key. But that must not be the
+    /// only key for tables that have a real one in common with others, or the query goes through all pairs of their rows.
+    #[test]
+    fn constants_are_no_reason_to_leave_out_a_key() {
+        let from = "a JOIN b ON a.x = b.x JOIN c ON b.y = c.y SEMI JOIN d ON d.z > 5";
+        for sizes in [[1000, 10, 1000, 5], [1000, 10, 500, 2000], [10, 1000, 20, 5], [500, 100, 10, 50], [10, 10, 10, 10]] {
+            let joins = joins(from, &[("a", sizes[0]), ("b", sizes[1]), ("c", sizes[2]), ("d", sizes[3])]);
+            // `b` is between the other two. If it was the first one of them, these would only have the constant in common.
+            for estimates in [&Sizes(&joins) as &dyn Estimates, &Samples(&joins)] {
+                let stages = joins.smallest_first(&[], None, estimates);
+                assert_ne!(stages.iter().map(|stage| stage.table).find(|table| *table < 3), Some(1), "{sizes:?}: {stages:?}");
+            }
+        }
+    }
+
     /// Queries with all kinds of joins, on both sides of each other. Each stage of the rule has to be possible, and to have pipelines.
     #[test]
     fn stages_of_all_kinds_of_joins() {
@@ -563,31 +650,8 @@ mod tests {
             // It's only a single table if there's nothing else than that row.
             let Some(joins) = Joins::new(&query.plan.with_separate_joins(), u32::MAX, true).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
             let last = (below(3) == 0).then(|| below(joins.tables.len()));
-            let mut done = vec![];
-            loop {
-                let stages = joins.smallest_first(&done, last, &Sizes(&joins));
-                assert!(joins.is_valid(&done, &stages), "{from}: {stages:?} after {done:?}");
-                again += stages[0].again as usize;
-                println!("    {:?}", stages[0]);
-                assert!(done.len() < 5 * count, "{from}: {:?}", done.iter().map(|finished| &finished.stage).collect::<Vec<_>>());
-                if let [stage] = &stages[..] {
-                    rests += joins.last_stage(stage, &done, u32::MAX, true).unwrap().rest_of.is_some() as usize;
-                    break;
-                }
-                if stages[0].marks.is_some() {
-                    joins.marking_stage(&stages[0], &done);
-                    marks += 1;
-                    let nothing = Finished { rows: 10, most_matches: 0, order: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![], stage: stages[0].clone() };
-                    done.push(nothing);
-                } else {
-                    let stage = joins.stored_stage(&stages[0], &done);
-                    let order = stage.order.clone().filter(|_| below(2) == 0);
-                    let (matches, marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
-                    finish(&joins, &stages[0], 1 + below(2), &mut done);
-                    let last = done.last_mut().unwrap();
-                    (last.matches, last.marks, last.order) = (matches, marks, order);
-                }
-            }
+            let [new_marks, new_rests, new_again] = all_stages(&joins, last, &mut below, &from);
+            (marks, rests, again) = (marks + new_marks, rests + new_rests, again + new_again);
         }
         assert!(marks > 100 && rests > 100 && again > 100, "{marks} {rests} {again}");
     }

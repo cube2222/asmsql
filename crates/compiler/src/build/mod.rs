@@ -260,6 +260,7 @@ impl Table<'_> {
         for check in checks {
             steps.expression(&check.simplified(&known), &mut |steps, input| self.input(steps, input, input.bounds(&known)));
         }
+        self.filter.push(conditions);
         self.has_checks = !checks.is_empty();
         self.first_filters = self.filters.len() + self.has_checks as usize;
         self.add_filter(steps, Input::Batch);
@@ -293,7 +294,8 @@ impl Table<'_> {
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
         let Table { columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, first_filters, has_checks, .. } = self;
-        let is_filtered = !self.filter.is_empty() || !filters.is_empty() || !lookups.is_empty();
+        // The pipelines can also have one that only keeps the best rows.
+        let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
         Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, first_filters, has_checks, lookups, joined, enough: None, can_end_early: false, best_first: None }

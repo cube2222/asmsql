@@ -98,3 +98,85 @@ impl<'a> Pages<'a> {
         (self.ahead.next, self.ahead.end) = (0, count);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parquet::metadata::Encoding;
+
+    /// Pages with 100 rows each, the content of every one, and the bytes that they are in.
+    fn pages(count: usize, len: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let page = |i: usize| {
+            let content: Vec<u8> = (0..len).map(|byte| (byte * byte / 7 + i) as u8 % 50).collect();
+            let mut data = vec![0; zstd_safe::compress_bound(len)];
+            let compressed = zstd_safe::compress(&mut data[..], &content, 3).unwrap();
+            data.truncate(compressed);
+            (content, data)
+        };
+        (0..count).map(page).collect()
+    }
+
+    /// The pages without what's before and after them in a file.
+    fn padded(pages: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
+        pages.iter().map(|(_, data)| [&[0; 32][..], data, &[0; PADDING]].concat()).collect()
+    }
+
+    fn page(data: &[u8], uncompressed_len: usize, is_sampled: bool) -> Page<'_> {
+        let data = &data[32..data.len() - PADDING];
+        Page { kind: PageKind::V1(Encoding::Plain), values: 100, data, codec: Some(Codec::Zstd), uncompressed_len, is_sampled }
+    }
+
+    /// How many pages are decompressed when the first one is needed.
+    fn decompressed(count: usize, len: usize, is_sampled: bool) -> usize {
+        let all = pages(count, len);
+        let padded = padded(&all);
+        let (mut ahead, mut buffer) = (Ahead::default(), vec![]);
+        let mut pages = Pages::new(padded.iter().map(|data| page(data, len, is_sampled)).collect(), &mut ahead);
+        let first = pages.next(&mut buffer);
+        let is_done = |page: &Page| page.codec.is_none();
+        assert_eq!(is_done(&first), pages.pages.as_slice().first().is_some_and(is_done));
+        is_done(&first) as usize + pages.pages.as_slice().iter().filter(|page| is_done(page)).count()
+    }
+
+    #[test]
+    fn only_some_pages_are_decompressed_ahead() {
+        assert_eq!(decompressed(10, 5000, false), 4);
+        assert_eq!(decompressed(3, 5000, false), 3);
+        assert_eq!(decompressed(1, 5000, false), 0);
+        // They have two blocks, three, and five.
+        assert_eq!(decompressed(10, 200_000, false), 2);
+        assert_eq!(decompressed(10, 300_000, false), 0);
+        assert_eq!(decompressed(10, 600_000, false), 0);
+        // Samples only need the start of the first one.
+        assert_eq!(decompressed(10, 5000, true), 0);
+    }
+
+    #[test]
+    fn content_of_pages() {
+        let all = pages(11, 5000);
+        let padded = padded(&all);
+        // Which pages to skip.
+        for skipped in [vec![], vec![0], vec![2], vec![3, 4], vec![9], (0..11).collect()] {
+            let (mut ahead, mut buffer) = (Ahead::default(), vec![]);
+            // Buffers are used again for the next morsel.
+            for _ in 0..2 {
+                let mut pages = Pages::new(padded.iter().map(|data| page(data, 5000, false)).collect(), &mut ahead);
+                for (i, (content, data)) in all.iter().enumerate() {
+                    if skipped.contains(&i) {
+                        assert_eq!(pages.skip(150), if i == 10 { 150 - 100 } else { 50 });
+                        continue;
+                    }
+                    assert_eq!(pages.skip(99), 99);
+                    let page = pages.next(&mut buffer);
+                    if page.codec.is_none() {
+                        assert!(page.data == content && page.data.as_ptr() == buffer.as_ptr(), "page {i} without {skipped:?}");
+                    } else {
+                        assert!(page.data == data, "page {i} without {skipped:?}");
+                    }
+                    // Pages may not be needed anymore after some of them weren't.
+                    assert!(page.codec.is_none() || skipped.iter().any(|skipped| *skipped < i));
+                }
+            }
+        }
+    }
+}

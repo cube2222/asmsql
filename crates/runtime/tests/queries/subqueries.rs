@@ -544,6 +544,8 @@ fn all_kinds() {
         "SELECT id, (WITH t AS (SELECT x FROM b WHERE b.k = a.k) SELECT sum(x) FROM t) FROM a",
         "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k HAVING count(*) > 1) FROM a",
         "SELECT id, (SELECT count(c.id) FROM b LEFT JOIN c ON c.k = b.k AND c.x > a.x WHERE b.k = a.k) FROM a",
+        // A condition without columns, which mustn't be checked before grouping.
+        "SELECT n FROM (SELECT count(*) AS n FROM a) AS t WHERE (SELECT count(*) FROM b) < 0",
         // In
         "SELECT id FROM a WHERE x > (SELECT avg(x) FROM b WHERE b.k = a.k)",
         "SELECT (SELECT max(x) FROM b WHERE b.k = a.k) AS most, count(*) FROM a GROUP BY 1",
@@ -590,6 +592,25 @@ fn values_in_all_places() {
         "SELECT EXISTS (SELECT * FROM b LIMIT 0), EXISTS (SELECT count(*) FROM b WHERE false), EXISTS (SELECT x FROM b ORDER BY x OFFSET 3)",
         "SELECT CASE WHEN EXISTS (SELECT 1 FROM b WHERE k = 100) THEN 1 ELSE 0 END, count(*) FROM a",
     ]);
+}
+
+/// Each of the three tables has just what makes a difference, which random ones rarely have at the same time: if the inner `NOT IN` leaves
+/// nothing because of a null, the outer one is true for all rows, also for null.
+#[test]
+fn nested_not_in() {
+    let numbers = |values: &[Option<i64>]| MemoryColumn::nullable(Type::Int32, values);
+    let mut engine = engine();
+    engine.add("a", MemoryTable::new(vec![("x".into(), numbers(&[Some(1), None, Some(5)]))]));
+    engine.add("b", MemoryTable::new(vec![("x".into(), numbers(&[Some(7), Some(2)]))]));
+    engine.add("with_null", MemoryTable::new(vec![("y".into(), numbers(&[Some(2), None]))]));
+    engine.add("without", MemoryTable::new(vec![("y".into(), numbers(&[Some(2), Some(3)]))]));
+    let run = |table: &str, not: &str| {
+        let sql = format!("SELECT count(*) FROM a WHERE x {not} IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM {table}))");
+        rows(&engine.query(&sql).unwrap())[0][0].unwrap()
+    };
+    assert_eq!([run("with_null", "NOT"), run("with_null", "")], [3, 0]);
+    // 7 is left, so there's a 5 to compare with.
+    assert_eq!([run("without", "NOT"), run("without", "")], [1, 1]);
 }
 
 /// DuckDB doesn't support these.
@@ -680,7 +701,7 @@ fn aggregates_of_the_outer_query() {
 #[test]
 fn outer_joins_of_dependent_rows() {
     let mut queries = vec![];
-    for join in ["LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
         queries.extend([
             format!("SELECT id, (SELECT count(*) FROM b {join} c ON b.m = c.m AND c.k = a.k) FROM a"),
             format!("SELECT id, (SELECT count(b.id) * 1000 + count(c.id) FROM b {join} c ON b.m = c.m AND b.k = a.k) FROM a"),
@@ -745,6 +766,8 @@ fn tables_that_use_the_ones_before() {
         "SELECT x, count(*) AS id FROM b WHERE b.k = a.k GROUP BY x",
         "SELECT DISTINCT x, a.m AS id FROM b WHERE b.k = a.k",
         "SELECT x, id FROM b WHERE b.k = a.k ORDER BY x DESC NULLS LAST, id LIMIT 2",
+        // Here, it matters that `s.x > 3` comes after the limit.
+        "SELECT x, id FROM b WHERE b.k = a.k ORDER BY x, id LIMIT 2",
         "SELECT a.x + 1 AS x, a.id + 2 AS id",
         "SELECT b.id, c.x FROM b LEFT JOIN c ON b.m = c.m WHERE b.k = a.k",
         "SELECT id, x FROM b WHERE b.k = a.k AND EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.k = a.k)",
@@ -831,10 +854,13 @@ fn connected_by_equalities() {
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE k IS NOT NULL)",
         "SELECT id, x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM c)) FROM a",
+        "SELECT id FROM e WHERE x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM e))",
         "SELECT id FROM a WHERE x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM c WHERE y NOT IN (SELECT m FROM d)))",
         "SELECT id FROM a WHERE (x, m) NOT IN (SELECT 5, m FROM b WHERE b.x IS NULL OR b.x NOT IN (SELECT y FROM c))",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE false)",
         "SELECT id FROM a WHERE k IN (SELECT m FROM b WHERE b.k = a.k)",
+        // Only a single row because the others are the same.
+        "SELECT id, (SELECT DISTINCT b.k FROM b WHERE b.k = a.k), (SELECT DISTINCT 5 FROM b WHERE b.k > a.k) FROM a",
         "SELECT id FROM a WHERE x NOT IN (SELECT x FROM b WHERE b.k = a.k)",
         "SELECT id, k IN (SELECT k FROM b), k NOT IN (SELECT m FROM b WHERE b.k = a.k), EXISTS (SELECT * FROM b WHERE b.k = a.k) FROM a",
         "SELECT id FROM a WHERE (k, m) IN (SELECT k, m FROM b)",
@@ -931,6 +957,9 @@ fn errors_that_no_outer_row_needs() {
     let nested = "SELECT k, (SELECT max(x) FROM sales WHERE sales.k = parts.k AND x > (SELECT sum(y) FROM more WHERE more.m = sales.m)) FROM parts";
     assert_eq!(run(&format!("{nested} WHERE is_red = 1")).unwrap(), [[Some(1), Some(6)], [Some(3), Some(7)]]);
     assert_eq!(run(nested).unwrap_err(), "the result of a sum doesn't fit in 64 bits");
+    // A condition that fails for the third part, whose group is gone by then. So it can't be checked before grouping.
+    let groups = "(SELECT k, count(*) AS n FROM sales GROUP BY k HAVING count(*) > 1) AS t";
+    assert_eq!(run(&format!("SELECT k FROM {groups} WHERE 10 // (k - 3) <> 0 ORDER BY k")).unwrap(), [[Some(1)], [Some(2)]]);
 }
 
 #[test]
@@ -1065,6 +1094,21 @@ fn stored_results_need_memory() {
     };
     assert_eq!(run(200).unwrap(), [[Some(899_999)]]);
     assert_eq!(run(4).unwrap_err(), "the query needs more than the limit of 4 MB of memory");
+}
+
+/// Each of them fits, but not all together. They stay because two queries read each one.
+#[test]
+fn several_stored_results_need_memory() {
+    let numbers = 1..=6;
+    let named: Vec<String> = numbers.clone().map(|number| format!("q{number} AS (SELECT x + {number} AS x FROM t LIMIT 900000)")).collect();
+    let values: Vec<String> = numbers.map(|number| format!("(SELECT max(x) FROM q{number}) - (SELECT min(x) FROM q{number})")).collect();
+    let run = |megabytes: usize| {
+        let mut engine = Engine::new(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
+        engine.query(&format!("WITH {} SELECT {}", named.join(", "), values.join(" + "))).map(|result| rows(&result)).map_err(|error| error.to_string())
+    };
+    assert_eq!(run(200).unwrap(), [[Some(6 * 899_999)]]);
+    assert_eq!(run(35).unwrap_err(), "the query needs more than the limit of 35 MB of memory");
 }
 
 // ---- Real data ----

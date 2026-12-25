@@ -501,6 +501,51 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
     ending(&mut groups, plan)
 }
 
+/// The pipelines of a plan, and what its table is like. In some cases, the plan is about the rows of several tables, and this is one of them.
+fn pipelines(random: &mut Random, plan: &Plan, hash_mask: u32) -> Result<(Pipelines, Schema)> {
+    let Plan::Scan { schema, .. } = plan.source() else { panic!() };
+    if random.chance(60) {
+        return Ok((Pipelines::new(plan, hash_mask)?, schema.clone()));
+    }
+    let mut sides: Vec<Side> = (0..1 + random.below(3)).map(|_| side(random, schema)).collect();
+    let number = random.below(sides.len());
+    Ok((Pipelines::over_sides(plan, &sides, hash_mask)?.swap_remove(number), sides.swap_remove(number).schema))
+}
+
+/// A table where the columns of a query are other columns, constants, or calculated.
+fn side(random: &mut Random, query: &Schema) -> Side {
+    let mut own = with_types(schema(random), &[Type::Text], random);
+    let columns = query.columns.iter().map(|column| {
+        let ty = column.ty;
+        let mut table = Expressions::over_table(random, &own);
+        let value = match table.random.below(10) {
+            0 => Some(Expr::null(ty)),
+            1 if ty.is_float() => Some(Expr::constant(exact_float(table.random, ty), ty)),
+            1 if ty == Type::Text => {
+                let text = table.random.pick(&TEXTS.1);
+                Some(Expr::text(unsafe { text.bytes() }))
+            }
+            1 => Some(Expr::constant(table.random.below(2) as i64, ty)),
+            2..5 if ty == Type::Text && !table.texts.is_empty() => Some(table.text(1)),
+            2..5 if ty == Type::Boolean => Some(table.condition(1)),
+            // Others could be too far away for functions of dates.
+            2..5 if matches!(ty, Type::Int32 | Type::Int64 | Type::Decimal { .. }) => Some(table.number(1).cast(ty)),
+            _ => None,
+        };
+        value.unwrap_or_else(|| {
+            let (nullable, middle) = (random.chance(50), column.min / 2 + column.max / 2);
+            let ranges = [(column.min, column.max), (column.min, middle), (middle, column.max), (column.min, column.min)];
+            // The test data goes by the name of a column with floats, and not by its bounds.
+            let (min, max) = if ty.is_float() { ranges[0] } else { random.pick(&ranges) };
+            own.columns.push(Column { nullable, min, max, ..column.clone() });
+            Expr::column(own.columns.len() - 1, ty)
+        })
+    });
+    let columns = columns.collect();
+    let filter = random.chance(50).then(|| Expressions::over_table(random, &own).condition(2));
+    Side { schema: own, filter, columns }
+}
+
 /// The table, usually with a filter.
 fn scan(table: &mut Expressions, schema: &Schema) -> Plan {
     let input = Plan::Scan { origin: Origin::Table(0), schema: schema.clone() };
@@ -757,7 +802,8 @@ fn totals() {
         let mut random = Random(seed);
         let schema = schema(&mut random);
         let schema = with_types(schema, &[Type::Text], &mut random);
-        let pipelines = Pipelines::new(&plan(&mut random, &schema, false), u32::MAX).unwrap();
+        let plan = plan(&mut random, &schema, false);
+        let (pipelines, schema) = self::pipelines(&mut random, &plan, u32::MAX).unwrap();
         let context = || format!("seed {seed}\n{pipelines}");
         let Kind::Totals(totals) = &pipelines.kind else { panic!() };
         let Totals { aggregates, texts, rows, output, .. } = &**totals;
@@ -1177,7 +1223,8 @@ fn plain_rows() {
         let schema = with_types(schema, &[Type::Text], random);
         let mut table = Expressions::over_table(random, &schema);
         let input = scan(&mut table, &schema);
-        let Ok(pipelines) = Pipelines::new(&ending(&mut table, input), u32::MAX) else { continue };
+        let plan = ending(&mut table, input);
+        let Ok((pipelines, schema)) = pipelines(random, &plan, u32::MAX) else { continue };
         tested += 1;
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let Select { rows, output } = &**select;
@@ -1459,7 +1506,8 @@ fn groups() {
         let schema = with_types(schema, &[Type::Text], random);
         // With few different hashes, most groups aren't in their own slot.
         let mask = random.pick(&[u32::MAX, u32::MAX, 0x8010_0000, 0]);
-        let Ok(pipelines) = Pipelines::new(&plan(random, &schema, true), mask) else { continue };
+        let plan = plan(random, &schema, true);
+        let Ok((pipelines, schema)) = pipelines(random, &plan, mask) else { continue };
         tested += 1;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
         let Grouped { scan, stages, rows: to_rows, output, .. } = &**grouped;

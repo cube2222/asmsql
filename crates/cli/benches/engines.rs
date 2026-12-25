@@ -452,7 +452,31 @@ fn queries() -> Vec<Query> {
     line_queries(&mut queries);
     join_queries(&mut queries);
     subquery_queries(&mut queries);
+    set_queries(&mut queries);
     queries
+}
+
+/// `UNION`, `INTERSECT` and `EXCEPT`. Both sides are from the same file, which the other engines don't notice either.
+fn set_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str, source: PathBuf| queries.push(Query { name: format!("sets, {name}"), sql: sql.into(), source: Source::Files(source) });
+    let kinds = || synthetic("duckdb_v2");
+    for (name, sql) in [
+        ("sums of a whole table", "SELECT sum(random), count(*) FROM {}"),
+        ("sums of two halves", "SELECT sum(x), count(*) FROM (SELECT random AS x FROM {} WHERE sorted < 30000000 UNION ALL SELECT random FROM {} WHERE sorted >= 30000000)"),
+        ("groups", "SELECT k, sum(x), count(*) FROM (SELECT a AS k, wide AS x FROM {} UNION ALL SELECT skewed, sorted FROM {}) GROUP BY k HAVING count(*) > 60"),
+        ("sorted", "SELECT x, y FROM (SELECT random AS x, a AS y FROM {} UNION ALL SELECT wide, repeated FROM {}) ORDER BY x, y LIMIT 10"),
+        ("different numbers", "SELECT count(*) FROM (SELECT random FROM {} UNION SELECT skewed FROM {})"),
+        ("few different numbers", "SELECT repeated FROM {} UNION SELECT a % 1000 FROM {}"),
+        ("intersect", "SELECT count(*) FROM (SELECT random FROM {} INTERSECT SELECT skewed FROM {})"),
+        ("intersect with few", "SELECT count(*) FROM (SELECT random FROM {} INTERSECT SELECT wide FROM {} WHERE a < 100)"),
+        ("except", "SELECT count(*) FROM (SELECT random FROM {} EXCEPT SELECT skewed FROM {})"),
+        ("except few", "SELECT count(*) FROM (SELECT random FROM {} EXCEPT SELECT random FROM {} WHERE a < 100)"),
+        ("few of many except", "SELECT count(*) FROM (SELECT random FROM {} WHERE a < 100 EXCEPT SELECT random FROM {})"),
+    ] {
+        add(name, sql, kinds());
+    }
+    add("different text", "SELECT count(*) FROM (SELECT repeated_urls FROM {} UNION SELECT hex FROM {})", texts());
+    add("text, except", "SELECT count(*) FROM (SELECT urls FROM {} EXCEPT SELECT repeated_urls FROM {})", texts());
 }
 
 /// Dates and times, `CASE`, parts of strings, and regular expressions.

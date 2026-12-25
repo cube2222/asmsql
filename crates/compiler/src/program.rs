@@ -330,6 +330,17 @@ impl Plan {
         }
     }
 
+    /// The same where the columns of the table have numbers that are larger by this.
+    pub(crate) fn moved(&self, by: usize) -> Plan {
+        let moved = |expr: &Expr| expr.map_columns(&|number| number + by);
+        let (mut plan, mut is_about_table) = (self.source().clone(), true);
+        for operator in operators(self) {
+            plan = if is_about_table { operator.again(plan, &moved) } else { operator.again(plan, &Expr::clone) };
+            is_about_table &= !matches!(operator, Plan::Aggregate { .. });
+        }
+        plan
+    }
+
     /// Only the rows for which this is true as well. It's for the columns of the plan, which has no limit. What it says about the keys
     /// of groups is checked before grouping.
     fn with_condition(self, condition: Expr) -> Plan {

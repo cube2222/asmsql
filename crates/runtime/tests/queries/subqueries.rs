@@ -292,7 +292,7 @@ impl Generator<'_> {
 
     /// `UNION`, `INTERSECT` and `EXCEPT`.
     fn set(&mut self, kinds: &[Kind], scopes: Scopes, depth: usize) -> String {
-        let mut side = |generator: &mut Self| if generator.below(4) == 0 { format!("({})", generator.rows_of(kinds, scopes, depth / 2)) } else { generator.select(kinds, scopes, depth / 2) };
+        let side = |generator: &mut Self| if generator.below(4) == 0 { format!("({})", generator.rows_of(kinds, scopes, depth / 2)) } else { generator.select(kinds, scopes, depth / 2) };
         let mut sql = side(self);
         for _ in 0..1 + self.below(2) {
             let op = self.pick(&["UNION ALL", "UNION ALL", "UNION", "INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL"]);

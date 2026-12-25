@@ -23,7 +23,7 @@ mod running;
 
 use crate::{
     Error, Options, Result,
-    batch::{Batch, Columns, TableKernel},
+    batch::{Batch, Columns, OfTable, TableKernel},
     group_table,
     limit::{QueryMemory, Reservation},
     result::Rows,
@@ -104,11 +104,28 @@ impl Part {
     }
 }
 
+/// The code for the batches of a table.
+pub struct Kernels<'a> {
+    /// For each grouping of the first stage.
+    groupings: Vec<Ways<TableKernel<'a>>>,
+    /// For each value in the middle.
+    middles: Vec<TableKernel<'a>>,
+}
+
+impl<'a> Kernels<'a> {
+    pub fn new(query: &'a Grouped) -> Self {
+        Kernels {
+            groupings: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
+            middles: query.middles.iter().map(|middle| TableKernel::new(&middle.select.rows)).collect(),
+        }
+    }
+}
+
 /// What all threads share.
 pub struct Groups<'a> {
     options: &'a Options,
     memory: &'a QueryMemory,
-    scan: Vec<Ways<TableKernel<'a>>>,
+    tables: &'a [OfTable<'a, Kernels<'a>>],
     middles: Vec<Middle<'a>>,
     stages: Vec<Vec<Shared<'a>>>,
     enough: Option<usize>,
@@ -120,11 +137,11 @@ pub struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    pub fn new(query: &'a Grouped, options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
+    /// The query can be the one of any table.
+    pub fn new(query: &'a Grouped, tables: &'a [OfTable<'a, Kernels<'a>>], options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         let shared = |grouping| Shared::new(grouping, options, memory);
         let middle = |plan: &'a compiler::Middle| Middle {
             plan,
-            rows: TableKernel::new(&plan.select.rows),
             results: Results::new(&plan.select.output, memory, stop),
             reader: group_table::Reader::new(&plan.table, [&plan.table.then.aggregate, &plan.table.then.partition_rows]),
             ways: plan.table.then.each(TableKernel::new),
@@ -133,7 +150,7 @@ impl<'a> Groups<'a> {
             middles: query.middles.iter().map(middle).collect(),
             options,
             memory,
-            scan: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
+            tables,
             stages: query.stages.iter().map(|stage| stage.iter().map(shared).collect()).collect(),
             enough: query.enough,
             stop,
@@ -147,7 +164,6 @@ impl<'a> Groups<'a> {
 /// What all threads share for a [value in the middle](compiler::Middle).
 struct Middle<'a> {
     plan: &'a compiler::Middle,
-    rows: TableKernel<'a>,
     results: Results<'a>,
     reader: group_table::Reader<'a>,
     ways: Ways<TableKernel<'a>>,
@@ -544,6 +560,7 @@ impl<'a> Collector<'a> {
 /// The end of a scan for a query with groups.
 pub struct Worker<'a> {
     shared: &'a Groups<'a>,
+    kernels: &'a Kernels<'a>,
     batch: Batch<'a>,
     /// One for each grouping of the first stage.
     collectors: Vec<Collector<'a>>,
@@ -555,10 +572,11 @@ pub struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(shared: &'a Groups<'a>, batch: Batch<'a>) -> Result<Self> {
+    pub fn new(shared: &'a Groups<'a>) -> Result<Self> {
         let buffer = || vec![0; BATCH + 8];
         let writers = shared.middles.iter().map(|middle| Writer::new(&middle.results)).collect();
-        Ok(Worker { shared, batch, collectors: collectors(&shared.stages[0])?, writers, hashes: buffer(), numbers: buffer() })
+        let (kernels, batch) = (&shared.tables[0].kernels, shared.tables[0].batch());
+        Ok(Worker { shared, kernels, batch, collectors: collectors(&shared.stages[0])?, writers, hashes: buffer(), numbers: buffer() })
     }
 }
 
@@ -605,10 +623,14 @@ where
 }
 
 impl Sink for Worker<'_> {
+    fn start_table(&mut self, number: usize) {
+        (self.kernels, self.batch) = (&self.shared.tables[number].kernels, self.shared.tables[number].batch());
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let Worker { shared, batch, collectors, writers, hashes, numbers } = self;
-        let rows_to_sort = writers.iter_mut().zip(shared.middles.iter().map(|middle| &middle.rows));
-        unsafe { add_batch(batch, columns, rows, collectors.iter_mut().zip(&shared.scan), rows_to_sort, [hashes, numbers])? };
+        let Worker { shared, kernels, batch, collectors, writers, hashes, numbers } = self;
+        let (groupings, rows_to_sort) = (collectors.iter_mut().zip(&kernels.groupings), writers.iter_mut().zip(&kernels.middles));
+        unsafe { add_batch(batch, columns, rows, groupings, rows_to_sort, [hashes, numbers])? };
         if shared.enough.is_some_and(|enough| collectors[0].table.used >= enough) {
             shared.stop.enough();
         }

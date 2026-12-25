@@ -16,7 +16,7 @@ Whenever you read a paper, article or piece of documentation and it influences o
 
 Whenever you do a major rearchitecture of the codebase (layout, code architecture, etc.), add it to ./research/rearchitectures.md: the date, and one or two sentences on what changed and why. Only major ones, and check the list when evaluating a new one. This file has no date prefix either.
 
-Our goal is to surpass the state of the art, not just to research it and adhere to it. So for everything we design, first find out what the best engines and papers do, and why. Then look for what we can do better, for example because we compile code while a query runs, know exact numbers by then, or can afford much more implementation work. Plans should say where we go further than others, and measurements should show whether it worked.
+Our goal is to surpass the state of the art, not just to research it and adhere to it. So for everything we design, first find out what the best engines and papers do, and why. Then look for what we can do better. Always consider adaptive approaches: decide while a query runs, from exact numbers and measured performance instead of estimates, try alternatives on a small part of the data, and change course if something else is faster. But don't stay limited to that. We also compile code for exactly what a query needs, and can afford much more implementation work than others. Plans should say where we go further than others, and measurements should show whether it worked.
 
 There's also some relevant papers in ./research/papers, though don't overfocus on them. They're more as "relevant stuff" but my goal is that with our agent-first approach we can improve on their results a lot.
 

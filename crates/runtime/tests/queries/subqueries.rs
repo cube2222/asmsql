@@ -788,6 +788,9 @@ fn tables_that_use_the_ones_before() {
             format!("SELECT a.id, d.id, s.x FROM a LEFT JOIN LATERAL ({of}) AS s ON true LEFT JOIN d ON d.k = s.x WHERE a.x > 0 AND a.m IS NOT NULL"),
             format!("SELECT a.id, d.id, s.x FROM a CROSS JOIN LATERAL ({of}) AS s RIGHT JOIN d ON d.id = a.id WHERE a.x IS NULL"),
             format!("SELECT a.id, d.id, s.x FROM a CROSS JOIN LATERAL ({of}) AS s FULL JOIN d ON d.id = a.id AND d.x > 5 WHERE a.x IS NULL OR a.k = 3"),
+            format!("SELECT a.id, d.id, s.x FROM d LEFT JOIN (a CROSS JOIN LATERAL ({of}) AS s) ON d.id = a.id WHERE a.x IS NULL"),
+            format!("SELECT a.id, d.id, s.x FROM d JOIN (a LEFT JOIN LATERAL ({of}) AS s ON s.x > a.x) ON d.id = a.id"),
+            format!("SELECT a.id, d.id, e.id, s.x FROM d, e LEFT JOIN (a CROSS JOIN LATERAL ({of}) AS s) ON e.id = a.id WHERE d.id = e.id"),
             format!("SELECT a.id, d.id, s.x, s.id FROM d LEFT JOIN a ON a.id = d.k LEFT JOIN LATERAL ({of}) AS s ON true"),
             format!("SELECT a.id, d.id, s.x FROM a, LATERAL ({of}) AS s LEFT JOIN d ON d.k = s.x"),
             // DuckDB has an internal error if it doesn't need one of the columns.

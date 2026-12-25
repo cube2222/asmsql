@@ -588,13 +588,16 @@ impl<'a> Source<'a> {
         around.outer.inspect(|outer| outer.nest(true));
         let names = context.names_from(query, clauses, &mut left.scope(around));
         around.outer.inspect(|outer| outer.nest(false));
-        if !names?.iter().any(|name| left.scope(around).has(name)) {
+        let names = names?;
+        if !names.iter().any(|name| left.scope(around).has(name)) {
             return Ok(None);
         }
-        if left.tree.tables().len() < inputs.count_tables() {
-            return unsupported("a subquery within brackets in `FROM` that uses the tables before it");
+        // Within brackets, there can be other tables before these.
+        let is_part = left.tree.tables().len() < inputs.count_tables();
+        if is_part && around.outer.is_some_and(|outer| outer.table().is_some()) && !names.iter().all(|name| left.scope(around).has(name)) {
+            return unsupported("a subquery within brackets in `FROM` that uses the tables before it, and also the query around it");
         }
-        let level = Level::new(std::mem::take(inputs), left.tree.clone());
+        let level = if is_part { Level::of_part(inputs, left.tree.clone()) } else { Level::new(std::mem::take(inputs), left.tree.clone()) };
         let (more, columns, tree, on) = context.lateral(query, clauses, is_inner, &level, left.early_filter(filters, around)?, &mut left.scope(around))?;
         let (own, left_tree) = level.into_parts();
         *inputs = own;

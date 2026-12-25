@@ -160,6 +160,12 @@ impl Steps {
                 let bounds = Bounds { nullable: self.any_nullable(&[value]), ..expr.ty.limits() };
                 self.add_bounded(bounds, |out| Step::OfFloat { out, function: *function, value, ty: expr.ty.stored() })
             }
+            ExprKind::Parsed { value, error } => {
+                let [value, error] = [value, error].map(|part| self.expression(part, column));
+                let bounds = Bounds { nullable: self.any_nullable(&[value]), ..expr.ty.limits() };
+                let when = self.when();
+                self.add_bounded(bounds, |out| Step::Parsed { out, value, error, when })
+            }
             ExprKind::Convert(from) => {
                 let value = self.expression(from, column);
                 self.convert(value, from.ty, expr.ty)

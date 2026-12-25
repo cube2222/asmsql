@@ -16,7 +16,7 @@ pub use batch::active_lanes;
 pub use concat::CONCAT_SLACK;
 pub use texts::{branch_if_different, first_bytes};
 
-use crate::{Input, Pipeline, PipelineColumn, TEXT_SLACK, Text};
+use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text};
 use backend::{Builder, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
@@ -115,7 +115,8 @@ pub struct TextRoom {
 /// changes. The input is one [`ColumnBatch`] per column, or a pointer to groups. What it changes is a
 /// slice of sums (`i64`), or a [`GroupState`].
 ///
-/// Returns [`DONE`], or what went wrong. In that case, the state isn't of use anymore.
+/// Returns [`DONE`], or what went wrong. In that case, the state isn't of use anymore. Everything that isn't one of the numbers below is
+/// the address of an error for a text that can't be converted, see [`error_at`](crate::error_at).
 pub type PipelineFn = unsafe extern "C" fn(input: *const u8, rows: usize, state: *mut u8) -> u64;
 
 pub const DONE: u64 = 0;
@@ -132,6 +133,8 @@ struct Failures {
     sum: Label,
     range: Label,
     zero: Label,
+    /// Where to go with the address of an error, if a text can't be converted.
+    text: Option<(Label, Var<X>)>,
 }
 
 /// The function's parameters.
@@ -150,7 +153,12 @@ impl Pipeline {
     pub fn generate(&self, nulls: bool, few_pass: bool) -> Function {
         let mut f = Builder::new();
         let parameters = Parameters { input: f.parameter(), rows: f.parameter(), state: f.parameter() };
-        let failures = Failures { sum: f.label(), range: f.label(), zero: f.label() };
+        let parses = self.loops.iter().flat_map(|l| &l.steps).any(|step| matches!(step, Step::Parsed { .. }));
+        let text = parses.then(|| {
+            let none = f.mov_x_imm(0);
+            (f.label(), f.variable(none))
+        });
+        let failures = Failures { sum: f.label(), range: f.label(), zero: f.label(), text };
         for l in &self.loops {
             match l.input {
                 Input::Batch => batch::generate(&mut f, self, l, nulls, few_pass, parameters, failures),
@@ -164,6 +172,11 @@ impl Pipeline {
             f.place(label);
             let failed = f.mov_x_imm(status as usize);
             f.ret(failed);
+        }
+        if let Some((label, error)) = failures.text {
+            f.place(label);
+            let error = f.get(error);
+            f.ret(error);
         }
         f.finish()
     }

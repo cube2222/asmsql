@@ -859,6 +859,8 @@ instructions! { cpu;
     /// Whether the lanes have any set bits in common.
     cmtst_4s(n: S4, m: S4) -> (d: S4)
         "cmtst v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] & m[i] != 0)) }
+    cmtst_2d(n: D2, m: D2) -> (d: D2)
+        "cmtst v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] & m[i] != 0)) }
     cmeq_2d(n: D2, m: D2) -> (d: D2)
         "cmeq v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] == m[i])) }
     cmgt_2d(n: D2, m: D2) -> (d: D2)

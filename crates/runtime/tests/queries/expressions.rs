@@ -5,7 +5,7 @@
 use crate::{common::*, memory::table};
 use compiler::{
     DAY,
-    Error::{DivisionByZero, OutOfRange, SumOverflow},
+    Error::{DivisionByZero, NotConverted, OutOfRange, SumOverflow},
 };
 use runtime::{Engine, Error::Compiler, Filtering, MemoryColumn, MemoryTable, Options, Type, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -311,6 +311,20 @@ impl Expressions<'_> {
         }
     }
 
+    /// A column that goes through text, with or without something after it. Rarely, and only if this isn't already a part of something small.
+    fn from_text(&mut self, wanted: impl Fn(Type) -> bool, depth: usize) -> Option<Sql> {
+        let is_long = |ty| matches!(ty, Type::Decimal { digits: 19.., .. });
+        let column = if depth > 0 && self.chance(7) { self.column(|ty| wanted(ty) && !is_long(ty)) } else { None };
+        let column = column.filter(|column| !column.is_constant && !column.huge && !column.can_fail && !["_odd", "nan"].iter().any(|name| column.ours.contains(name)))?;
+        let ty = column.ty;
+        if self.chance(50) {
+            // It never does, but nobody knows that before.
+            return Some(Sql { can_fail: true, ..Sql::of(&format!("CAST(({{}}::TEXT) AS {ty})"), &[&column], ty) });
+        }
+        let after = self.pattern(&["", "0", "x", "7 and more that is no number", ":59"]);
+        Some(Sql { columns: None, ..Sql::of(&format!("TRY_CAST(({{}} || '{after}') AS {ty})"), &[&column], ty) })
+    }
+
     fn number(&mut self, depth: usize) -> Sql {
         if !self.earlier.is_empty() && self.chance(20) {
             return self.random.pick(&self.earlier).clone();
@@ -321,6 +335,9 @@ impl Expressions<'_> {
     }
 
     fn new_number(&mut self, depth: usize) -> Sql {
+        if let Some(number) = self.from_text(is_number, depth) {
+            return number;
+        }
         if depth == 0 || self.chance(30) {
             let column = if self.chance(80) { self.column(is_number) } else { None };
             return column.unwrap_or_else(|| self.number_constant());
@@ -431,6 +448,9 @@ impl Expressions<'_> {
 
     /// One that has the same bits in DuckDB.
     fn float(&mut self, depth: usize) -> Sql {
+        if let Some(float) = self.from_text(|ty| ty.is_float(), depth) {
+            return float;
+        }
         if depth == 0 || self.chance(30) {
             let column = if self.chance(85) { self.column(|ty| ty.is_float()) } else { None };
             return column.unwrap_or_else(|| self.float_constant());
@@ -618,6 +638,9 @@ impl Expressions<'_> {
 
     /// A timestamp with nanoseconds.
     fn nano(&mut self, depth: usize) -> Sql {
+        if let Some(nano) = self.from_text(|ty| ty == Type::TimestampNs, depth) {
+            return nano;
+        }
         let column = self.column(|ty| ty == Type::TimestampNs).unwrap_or(Sql::constant("TIMESTAMP_NS '1996-02-29 10:20:30.000000005'", Type::TimestampNs));
         match self.random.below(if depth == 0 { 4 } else { 9 }) {
             0 => {
@@ -671,6 +694,9 @@ impl Expressions<'_> {
 
     /// A timestamp.
     fn moment(&mut self, depth: usize) -> Sql {
+        if let Some(moment) = self.from_text(|ty| ty == Type::Timestamp, depth) {
+            return moment;
+        }
         let column = self.column(|ty| ty == Type::Timestamp).unwrap_or(Sql::constant("TIMESTAMP '1996-02-29 10:20:30.5'", Type::Timestamp));
         match self.random.below(if depth == 0 { 3 } else { 11 }) {
             0 => Sql::constant(*self.random.pick(&["TIMESTAMP '1996-02-29 23:59:59.999999'", "TIMESTAMP '1969-12-31T01:02'", "'1994-01-01'::TIMESTAMP"]), Type::Timestamp),
@@ -706,6 +732,9 @@ impl Expressions<'_> {
 
     fn day(&mut self, depth: usize) -> Sql {
         let is_day = |ty| ty == Type::Date;
+        if let Some(day) = self.from_text(is_day, depth) {
+            return day;
+        }
         let column = self.column(is_day).unwrap_or(Sql::constant("DATE '1996-02-29'", Type::Date));
         // A date plus an interval is a date, while it's a timestamp in DuckDB.
         let moved = |pattern: &str, day: &Sql| {
@@ -1366,7 +1395,7 @@ fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) 
         let query = format!("{}\n-- in DuckDB: {}\n-- {name}", queries[i].ours, queries[i].duckdb);
         match (engine.query(&queries[i].ours), &expected[i]) {
             (Ok(ours), Ok(expected)) => check_any_order(&query, &ours, expected),
-            (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero)), Err(_)) => {}
+            (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_))), Err(_)) => {}
             (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
             (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),
             (Err(error), Err(expected)) => panic!("{query}: {error} instead of {expected}"),
@@ -1595,7 +1624,7 @@ fn failures_with_limits() {
         for (name, engine) in &engines {
             match (engine.query(sql), expected) {
                 (Ok(result), Some(rows)) => assert_eq!(result.rows.len(), rows, "{sql} -- {name}"),
-                (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero)), None) => {}
+                (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_))), None) => {}
                 (result, _) => panic!("{sql} -- {name}: {:?}", result.map(|result| result.rows.len())),
             }
         }

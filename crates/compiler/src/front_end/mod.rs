@@ -1068,8 +1068,6 @@ mod tests {
             "select sum(a) from ints where a and a > 1",
             "select sum(a) from ints where a < '5'",
             "select sum(a) from ints where d < 5",
-            "select sum(a) from ints where d < 'yesterday'",
-            "select sum(a) from ints where d < '1994-02-30'",
             "select sum(a) from ints where d < date '1994-01-01' + interval '1' decade",
             "select sum(a) from ints where a + interval '1' month > 5",
             "select max(d + interval '99999999999' month) from ints",
@@ -1079,7 +1077,6 @@ mod tests {
             "select max(cast(a as timestamp)) from ints",
             "select max(cast(t as bigint)) from ints",
             "select max(cast(t as timestamp with time zone)) from ints",
-            "select sum(a) from ints where t < '1994-01-01 10'",
             "select sum(a) from ints where t < 5",
             "select max(extract(century from d)) from ints",
             "select max(extract(year from a)) from ints",
@@ -1104,7 +1101,6 @@ mod tests {
             "select max(cast(large as date)) from ints",
             "select sum(a) from ints where d > 1e0",
             "select sum(a) from ints where (a > 1) = 1e0",
-            "select sum(a) from ints where large < 'five'",
             "select sum(a + 9223372036854775808) from ints",
             "select sum(a + 0.0000000000000000000000000000000000000001) from ints",
             "select sum(a) from ints where a < 0.0000000000000000000000000000000000000001",
@@ -1119,7 +1115,6 @@ mod tests {
             "select max(a + 'text') from ints",
             "select max(case when a > 1 then a else 'text' end) from ints",
             "select max(case when a > 1 then a > 2 else 1 end) from ints",
-            "select max(case when a > 1 then d else 'yesterday' end) from ints",
             "select max(case when a then 1 end) from ints",
             "select max(coalesce(a, d)) from ints",
             "select max(nullif(a)) from ints",
@@ -1146,6 +1141,14 @@ mod tests {
         ];
         let others = queries.into_iter().map(|sql| (sql, plan(sql).map(|_| ()))).filter(|(_, result)| !matches!(result, Err(Error::Unsupported(_))));
         assert!(others.clone().next().is_none(), "{:#?}", others.collect::<Vec<_>>());
+        for sql in [
+            "select sum(a) from ints where d < 'yesterday'", "select sum(a) from ints where d < '1994-02-30'", "select sum(a) from ints where t = timestamp '1994-01-01 25:00'", "select sum(a) from ints where t < '1994-01-01 10'",
+            "select cast('12a' as int) from ints", "select sum(a) from ints where a = '3000000000'::int",
+            "select sum(a) from ints where large < 'five'",
+            "select max(case when a > 1 then d else 'yesterday' end) from ints",
+        ] {
+            assert!(matches!(plan(sql), Err(Error::NotConverted(_))), "{sql}: {:?}", plan(sql));
+        }
         assert!(matches!(plan("select sum(b) from ints"), Err(Error::UnknownColumn(_))));
         assert!(matches!(plan("select sum(a from ints"), Err(Error::Syntax(_))));
         assert!(matches!(plan("select a + v from ints group by a"), Err(Error::NotGrouped(_))));

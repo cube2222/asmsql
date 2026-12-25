@@ -4,7 +4,7 @@
 //! "-12.75,"   →  digits 1 2 7 5, moved to the end of 16 lanes  →  12, 75  →  1275  →  -1275 / 100
 //! ```
 
-use super::{Rows, nibbles, skip_quote};
+use super::Source;
 use crate::Type;
 use backend::{B16, BitRange, Builder, Cond, Function, H8, Mask, P, S4, Val, Var, X};
 use std::ops::Range;
@@ -99,13 +99,6 @@ fn load(f: &mut Builder, at: Val<P>, offset: usize) -> Val<B16> {
     f.sub_16b(bytes.cast(), zeros)
 }
 
-/// Four bits for each character that isn't a digit.
-fn others(f: &mut Builder, digits: Val<B16>) -> Val<X> {
-    let nines = f.constant::<B16>([9; 16]);
-    let others = f.cmhi_16b(digits, nines);
-    nibbles(f, others)
-}
-
 /// The number that the first digits stand for, given 4 times how many there are.
 fn combine(f: &mut Builder, digits: Val<B16>, nibbles: Val<X>) -> Val<X> {
     let table = f.constant::<P>(MOVE_TO_END.as_ptr() as u64);
@@ -135,15 +128,16 @@ fn skip_sign(f: &mut Builder, at: Val<P>) -> (Var<P>, Var<X>) {
     (f.variable(at), f.variable(negative))
 }
 
-pub fn integers() -> Function {
-    let (mut rows, at) = Rows::new();
-    let f = &mut rows.f;
+/// Whole numbers with 32 or 64 bits.
+pub fn integers<S: Source>(ty: Type) -> Function {
+    let (mut source, at) = S::new();
+    let f = source.f();
     let (long, finish) = (f.label(), f.label());
-    let (at, quoted) = skip_quote(f, at);
     let (at, negative) = skip_sign(f, at);
     let digits = load(f, at.fixed(), 0);
-    let others_here = others(f, digits);
-    let count = f.trailing_zeros_x(others_here);
+    let others = source.others(digits, at.fixed(), 0);
+    let f = source.f();
+    let count = f.trailing_zeros_x(others);
     let number = combine(f, digits, count);
     let number = f.variable(number);
     let is_number = f.compare_x_imm(count, Cond::Ne, 0);
@@ -155,16 +149,25 @@ pub fn integers() -> Function {
 
     f.place(finish);
     let value = f.negate_if_x(number, negative);
-    let ends = rows.ends_at(end.fixed(), quoted);
-    let is_usual = rows.f.and_x(ends, is_number);
-    let mut f = rows.finish(value, is_usual, Type::Int64);
+    let mut is_usual = f.get(is_number);
+    if ty == Type::Int32 {
+        let largest = f.constant::<X>(i32::MAX as u64);
+        let largest = f.add_x(largest, negative);
+        let fits = f.compare_x(number, Cond::BelowEq, largest);
+        is_usual = f.and_x(is_usual, fits);
+    }
+    let ends = source.ends_at(end.fixed());
+    let is_usual = source.f().and_x(ends, is_usual);
+    source.finish(value, is_usual, ty);
 
     // At least 16 digits.
+    let f = source.f();
     f.place(long);
-    let digits = load(&mut f, at.fixed(), 16);
-    let others = others(&mut f, digits);
+    let digits = load(f, at.fixed(), 16);
+    let others = source.others(digits, at.fixed(), 16);
+    let f = source.f();
     let count = f.trailing_zeros_x(others);
-    let low = combine(&mut f, digits, count);
+    let low = combine(f, digits, count);
     let count = f.lsr_x(count, 2);
     let after = f.add_p(end, count);
     f.set(end, after);
@@ -182,20 +185,17 @@ pub fn integers() -> Function {
     let fits = f.and_x(fits, is_short);
     f.set(is_number, fits);
     f.jump(finish);
-    f.finish()
+    source.into_function()
 }
 
-pub fn floats() -> Function {
-    let (mut rows, at) = Rows::new();
-    let f = &mut rows.f;
-    let (long, finish) = (f.label(), f.label());
-    let (at, quoted) = skip_quote(f, at);
-    let (at, negative) = skip_sign(f, at);
+/// Where the point is among 16 characters, whether there is one, and where the number ends. Without a point, the first of these is the
+/// end, and that is 16 if there's nothing but digits.
+fn find_point(source: &mut impl Source, digits: Val<B16>, at: Var<P>) -> [Var<X>; 3] {
     // One bit for each character that isn't a digit. The first one can be the point.
-    let digits = load(f, at.fixed(), 0);
+    let others = source.others(digits, at.fixed(), 0);
+    let f = source.f();
     let marks = f.constant::<X>(0x8888_8888_8888_8888);
-    let others_here = others(f, digits);
-    let marks = f.and_x(others_here, marks);
+    let marks = f.and_x(others, marks);
     let first = f.trailing_zeros_x(marks);
     let without_first = f.sub_x_imm(marks, 1);
     let marks = f.and_x(marks, without_first);
@@ -209,6 +209,60 @@ pub fn floats() -> Function {
     let second = f.lsr_x(second, 2);
     let zero = f.constant::<X>(0);
     let last = f.select_x(has_point, Cond::Ne, zero, second, first.fixed());
+    [first, has_point, f.variable(last)]
+}
+
+/// Decimals with up to 15 digits. Those with more digits after the point than the type has are rounded, and half of the last one goes
+/// away from 0.
+pub fn decimals<S: Source>(digits: u8, scale: u8) -> Function {
+    let (mut source, at) = S::new();
+    let ty = Type::Decimal { digits, scale };
+    let (at, negative) = skip_sign(source.f(), at);
+    let characters = load(source.f(), at.fixed(), 0);
+    let [first, has_point, last] = find_point(&mut source, characters, at);
+    let f = source.f();
+    let count = f.sub_x(last, has_point);
+    let characters = without_point(f, characters, at, 0, first.fixed());
+    let count_nibbles = f.lsl_x(count, 2);
+    let number = combine(f, characters, count_nibbles);
+
+    // Without a point, there are 0 after it.
+    let after_point = f.sub_x(count, first);
+    let scale = f.constant::<X>(scale as u64);
+    let (missing, too_many) = (f.sub_or_zero_x(scale, after_point), f.sub_or_zero_x(after_point, scale));
+    let powers = f.constant::<P>(POWERS.as_ptr() as u64);
+    let divisor = f.ldr_x_at(powers, too_many);
+    let half = f.lsr_x(divisor, 1);
+    let number = f.add_x(number, half);
+    let number = f.sdiv_x(number, divisor);
+    // Then it fits as well once there are zeros at the end.
+    let most = f.constant::<X>(digits.min(18) as u64);
+    let most = f.sub_x(most, missing);
+    let limit = f.ldr_x_at(powers, most);
+    let fits = f.compare_x(number, Cond::Below, limit);
+    let factor = f.ldr_x_at(powers, missing);
+    let number = f.mul_x(number, factor);
+    let value = f.negate_if_x(number, negative);
+
+    let is_number = f.compare_x_imm(count, Cond::Ne, 0);
+    let is_short = f.compare_x_imm(last, Cond::Below, 16);
+    let end = f.add_p(at, last);
+    let is_usual = [fits, is_number, is_short].into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
+    let ends = source.ends_at(end);
+    let is_usual = source.f().and_x(ends, is_usual);
+    source.finish(value, is_usual, ty);
+    source.into_function()
+}
+
+/// The closest float with 32 or 64 bits.
+pub fn floats<S: Source>(ty: Type) -> Function {
+    let (mut source, at) = S::new();
+    let f = source.f();
+    let (long, finish) = (f.label(), f.label());
+    let (at, negative) = skip_sign(f, at);
+    let digits = load(f, at.fixed(), 0);
+    let [first, has_point, last] = find_point(&mut source, digits, at);
+    let f = source.f();
     f.branch_x_imm(last, Cond::Eq, 16, long);
 
     let count = f.sub_x(last, has_point);
@@ -230,15 +284,30 @@ pub fn floats() -> Function {
 
     f.place(finish);
     let sign = f.lsl_x(negative, 63);
-    let signed = f.orr_x(value, sign);
-    let ends = rows.ends_at(end.fixed(), quoted);
-    let is_usual = rows.f.and_x(ends, is_number);
-    let mut f = rows.finish(signed, is_usual, Type::Float64);
+    let mut value_bits = f.orr_x(value, sign);
+    let mut is_usual = f.get(is_number);
+    if ty == Type::Float32 {
+        // It can't be rounded twice if it ends up in the middle of two of them. The number itself may not be exactly there.
+        let cut_off = f.and_x_imm(value_bits, Mask(BitRange { start: 0, len: 29 }));
+        let middle = f.constant::<X>(1 << 28);
+        let is_certain = f.compare_x(cut_off, Cond::Ne, middle);
+        is_usual = f.and_x(is_usual, is_certain);
+        let wide = f.fmov_d_x(value_bits);
+        let narrow = f.fcvtn_2s(wide.cast());
+        value_bits = f.smov_x_s(narrow);
+    }
+    let ends = source.ends_at(end.fixed());
+    let is_usual = source.f().and_x(ends, is_usual);
+    source.finish(value_bits, is_usual, ty);
 
+    let f = source.f();
     f.place(long);
-    long_float(&mut f, at, [first, has_point], value, is_number, end);
+    let digits = load(f, at.fixed(), 16);
+    let others = source.others(digits, at.fixed(), 16);
+    let f = source.f();
+    long_float(f, at, others, [first, has_point], value, is_number, end);
     f.jump(finish);
-    f.finish()
+    source.into_function()
 }
 
 /// The digits from `offset` on, if the point is at this place. Everything after it moves up.
@@ -254,14 +323,14 @@ fn without_point(f: &mut Builder, digits: Val<B16>, at: Var<P>, offset: usize, p
 ///
 /// That's too many for exact floats. So this multiplies with 128 bits of `1 / 10^n`, which is always enough to round the
 /// result correctly. See Lemire, "Number Parsing at a Gigabyte per Second".
-fn long_float(f: &mut Builder, at: Var<P>, [first, has_point]: [Var<X>; 2], value: Var<X>, is_number: Var<X>, end: Var<P>) {
+///
+/// `others` are about the 16 characters after the first 16.
+fn long_float(f: &mut Builder, at: Var<P>, others: Val<X>, [first, has_point]: [Var<X>; 2], value: Var<X>, is_number: Var<X>, end: Var<P>) {
     /// The digits that are converted first. There are at least 15.
     const FIRST: usize = 12;
     // Without a point, all digits stay where they are. If it comes after the first 16 characters, the value is unusual.
     let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(64));
     let first = f.select_x(has_point, Cond::Ne, zero, first, nowhere);
-    let digits = load(f, at.fixed(), 16);
-    let others = others(f, digits);
     let last = f.trailing_zeros_x(others);
     let last = f.lsr_x(last, 2);
     let last = f.add_x_imm(last, 16);

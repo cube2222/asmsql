@@ -84,6 +84,8 @@ struct Generator<'a> {
     bound: Option<Var<D2>>,
     /// See [`Calculator::zeros`].
     zeros: Option<Var<S4>>,
+    /// Of texts that can't be converted: one address in each lane, or 0.
+    errors: Option<Var<D2>>,
     few_pass: bool,
 }
 
@@ -96,7 +98,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             columns.insert(number, Column { values, valid, ty: column.ty });
         }
     }
-    let mut g = Generator { body, f, known: Known::default(), columns, totals: vec![], buffer: None, bound: None, zeros: None, few_pass };
+    let mut g = Generator { body, f, known: Known::default(), columns, totals: vec![], buffer: None, bound: None, zeros: None, errors: None, few_pass };
     if body.steps.iter().any(|s| matches!(s, Step::Buffer { .. })) {
         g.start_buffer(parameters.state);
     } else {
@@ -112,6 +114,10 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         let zero = g.f.constant([0; 4]);
         g.zeros = Some(g.f.variable(zero));
     }
+    if body.steps.iter().any(|s| matches!(s, Step::Parsed { .. })) {
+        let none = g.f.constant([0; 2]);
+        g.errors = Some(g.f.variable(none));
+    }
     let can_fail = body.steps.iter().any(|s| s.can_fail());
     if can_fail {
         g.f.clear_saturated();
@@ -125,6 +131,12 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         let any = g.f.uaddlv_4s(zeros);
         let any = g.f.fmov_x_d(any);
         g.f.branch_not_zero(any, failures.zero);
+    }
+    if let (Some(errors), Some((label, error))) = (g.errors, failures.text) {
+        let (first, second, none) = (g.f.fmov_x_d(errors.fixed().cast()), g.f.umov_x_high(errors), g.f.constant::<X>(0));
+        let any = g.f.select_x(first, Cond::Ne, none, first, second);
+        g.f.set(error, any);
+        g.f.branch_not_zero(error, label);
     }
     g.add_totals(parameters.state);
     g.finish_buffer(parameters);
@@ -410,6 +422,25 @@ impl Generator<'_> {
                         let when = when.map(|when| calculator.mask(values[&when][g].lanes));
                         let matters = calculator.both(matters, when);
                         Group { lanes: calculator.convert(lanes, is_narrow, *from, *to, matters), valid }
+                    });
+                    (out, groups)
+                }
+                Step::Parsed { out, value, error, when } => {
+                    let is_narrow = self.bounds(*out).is_narrow();
+                    let errors = self.errors.expect("something is converted");
+                    let groups = from_fn(|g| {
+                        let Group { lanes, valid } = values[value][g];
+                        let mut calculator = self.calculator();
+                        let matters = calculator.both(active[g], valid);
+                        let when = when.map(|when| calculator.mask(values[&when][g].lanes));
+                        let matters = calculator.both(matters, when);
+                        let here = calculator.wide(values[error][g].lanes);
+                        for here in calculator.wide_or_zero(here, matters) {
+                            let is_error = calculator.f.cmtst_2d(here, here);
+                            let any = calculator.f.select(is_error, here, errors.fixed());
+                            calculator.f.set(errors, any);
+                        }
+                        Group { lanes: if is_narrow { Lanes::Narrow(calculator.narrow(lanes)) } else { lanes }, valid }
                     });
                     (out, groups)
                 }

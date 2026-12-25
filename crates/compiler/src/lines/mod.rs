@@ -8,14 +8,15 @@
 //! `json.rs` and `csv.rs` have what only one of the two formats needs.
 
 pub mod csv;
-mod dates;
+pub(crate) mod dates;
 pub mod json;
 mod nulls;
-mod numbers;
+pub(crate) mod numbers;
 mod parse;
 
 pub use nulls::NullsFn;
 pub use parse::{Guess, parse};
+pub(crate) use parse::{moment, whole_number};
 
 use crate::{
     TEXT_SLACK, Text, Type,
@@ -125,12 +126,11 @@ impl Converter {
 
     pub fn generate(self) -> Function {
         match self {
-            Converter::Integer => numbers::integers(),
-            Converter::Float => numbers::floats(),
+            Converter::Integer => numbers::integers::<InLines>(Type::Int64),
+            Converter::Float => numbers::floats::<InLines>(Type::Float64),
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),
-            Converter::Timestamp => dates::timestamps(false),
-            Converter::TimestampNs => dates::timestamps(true),
+            Converter::Timestamp | Converter::TimestampNs => dates::timestamps(self.ty()),
             Converter::JsonText => json::texts(false),
             Converter::JsonLongText => json::texts(true),
             Converter::JsonRaw => json::raw_values(),
@@ -141,6 +141,80 @@ impl Converter {
     /// The memory that the kernels read apart from what they get as arguments.
     pub fn memory() -> Vec<Range<usize>> {
         [&numbers::memory()[..], &[dates::memory(), constants()]].concat()
+    }
+}
+
+/// What a kernel for numbers and dates gets its values from. It goes from one value to the next one.
+pub(crate) trait Source: Sized {
+    /// Starts with the next value, and returns where it is. This also starts a new block.
+    fn new() -> (Self, Val<P>);
+
+    fn f(&mut self) -> &mut Builder;
+
+    /// Four bits for each of 16 characters that isn't a digit. They come from `offset` bytes after `at`, and [`digits`] made this of them.
+    fn others(&mut self, digits: Val<B16>, at: Val<P>, offset: usize) -> Val<X>;
+
+    /// Whether the value can end before this byte, as 0 or 1.
+    fn ends_at(&mut self, at: Val<P>) -> Val<X>;
+
+    /// Writes a number, and continues with the next value. If it isn't usual, others have to look at it again. After the last one, the
+    /// function returns. Whatever comes after that has to be jumped to.
+    fn finish(&mut self, value: Val<X>, is_usual: Val<X>, ty: Type);
+
+    fn into_function(self) -> Function;
+}
+
+/// Four bits for each character that isn't a digit, given 16 of them without the `0` of ASCII.
+pub(crate) fn no_digits(f: &mut Builder, digits: Val<B16>) -> Val<X> {
+    let nines = f.constant::<B16>([9; 16]);
+    let others = f.cmhi_16b(digits, nines);
+    nibbles(f, others)
+}
+
+/// The fields of a column, which can be in quotes.
+struct InLines {
+    rows: Rows,
+    /// Whether this one is, as 0 or 1.
+    quoted: Var<X>,
+}
+
+impl Source for InLines {
+    fn new() -> (InLines, Val<P>) {
+        let (mut rows, at) = Rows::new();
+        let (at, quoted) = skip_quote(&mut rows.f, at);
+        (InLines { rows, quoted }, at)
+    }
+
+    fn f(&mut self) -> &mut Builder {
+        &mut self.rows.f
+    }
+
+    fn others(&mut self, digits: Val<B16>, _: Val<P>, _: usize) -> Val<X> {
+        no_digits(&mut self.rows.f, digits)
+    }
+
+    fn ends_at(&mut self, at: Val<P>) -> Val<X> {
+        let Rows { f, ends, .. } = &mut self.rows;
+        let after = f.ldrb(at, 0);
+        let ends = f.ldrb_at(*ends, after);
+        // First the bit for plain values, and then the one for those in quotes.
+        let ends = f.lsr_x_by(ends, self.quoted);
+        f.and_x_imm(ends, Mask(BitRange { start: 0, len: 1 }))
+    }
+
+    fn finish(&mut self, value: Val<X>, is_usual: Val<X>, ty: Type) {
+        let Rows { f, out, unusual, unusual_count, row, .. } = &mut self.rows;
+        let width = ty.stored().width();
+        if width == 4 { f.str_w(value, *out, 0) } else { f.str_x(value, *out, 0) }
+        f.str_w_at(*row, *unusual, *unusual_count);
+        let more = f.add_x_imm(*unusual_count, 1);
+        let more = f.sub_x(more, is_usual);
+        f.set(*unusual_count, more);
+        self.rows.advance(width);
+    }
+
+    fn into_function(self) -> Function {
+        self.rows.f.finish()
     }
 }
 
@@ -177,31 +251,7 @@ impl Rows {
         (Rows { f, fields, start, ends, unusual, unusual_count, row, count, out, next }, at)
     }
 
-    /// Whether a value can end before this byte. `quoted` is 1 if it started after a quote.
-    fn ends_at(&mut self, at: Val<P>, quoted: Var<X>) -> Val<X> {
-        let f = &mut self.f;
-        let after = f.ldrb(at, 0);
-        let ends = f.ldrb_at(self.ends, after);
-        // First the bit for plain values, and then the one for those in quotes.
-        let ends = f.lsr_x_by(ends, quoted);
-        f.and_x_imm(ends, Mask(BitRange { start: 0, len: 1 }))
-    }
-
-    /// Writes a number, and continues with the next row. After the last one, the function returns. Whatever comes after that
-    /// has to be jumped to.
-    fn finish(mut self, value: Val<X>, is_usual: Val<X>, ty: Type) -> Builder {
-        let f = &mut self.f;
-        let width = ty.stored().width();
-        if width == 4 { f.str_w(value, self.out, 0) } else { f.str_x(value, self.out, 0) }
-        f.str_w_at(self.row, self.unusual, self.unusual_count);
-        let more = f.add_x_imm(self.unusual_count, 1);
-        let more = f.sub_x(more, is_usual);
-        f.set(self.unusual_count, more);
-        self.advance(width);
-        self.f
-    }
-
-    /// The same for a string. Jumping to `unusual` skips the row instead.
+    /// Writes a string, and continues with the next row. After the last one, the function returns. Jumping to `unusual` skips the row instead.
     fn finish_text(mut self, text: Range<Var<P>>, unusual: Label) -> Function {
         let f = &mut self.f;
         let len = f.distance(text.end, text.start);
@@ -247,9 +297,8 @@ fn skip_quote(f: &mut Builder, at: Val<P>) -> (Val<P>, Var<X>) {
 
 /// `true` and `false`, in any case.
 fn booleans() -> Function {
-    let (mut rows, at) = Rows::new();
-    let f = &mut rows.f;
-    let (at, quoted) = skip_quote(f, at);
+    let (mut source, at) = InLines::new();
+    let f = source.f();
     let lower = f.constant::<X>(0x2020_2020);
     let [word_true, word_false] = [b"true", b"fals"].map(|word| f.constant::<X>(u32::from_le_bytes(*word) as u64));
     let (word, last) = (f.ldur_w(at, 0), f.ldrb(at, 4));
@@ -262,9 +311,10 @@ fn booleans() -> Function {
     let end = f.add_p_imm(at, 4);
     let end = f.add_p(end, is_false);
     let is_word = f.orr_x(is_true, is_false);
-    let ends = rows.ends_at(end, quoted);
-    let is_usual = rows.f.and_x(ends, is_word);
-    rows.finish(is_true, is_usual, Type::Boolean).finish()
+    let ends = source.ends_at(end);
+    let is_usual = source.f().and_x(ends, is_word);
+    source.finish(is_true, is_usual, Type::Boolean);
+    source.into_function()
 }
 
 /// Four bits for each byte of a comparison.

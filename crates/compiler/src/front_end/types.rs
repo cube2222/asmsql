@@ -275,8 +275,27 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
         (_, Text) => concat(vec![value]),
+        (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
+}
+
+/// The same, but null for what can't be converted.
+pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
+    match (value.ty, ty) {
+        (from, to) if from == to => Ok(value),
+        (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
+        (from, to) => {
+            let is_fallible = value.is_fallible();
+            let cast = cast(value, to)?;
+            if cast.is_fallible() && !is_fallible { unsupported(format!("`TRY_CAST` from {from} to {to}")) } else { Ok(cast) }
+        }
+    }
+}
+
+/// Powers of 10 above that don't fit in 64 bits.
+fn can_parse(ty: Type) -> bool {
+    scale(ty) <= 18
 }
 
 /// `||`: the text of all of them, one right after the other. Null if one of them is.

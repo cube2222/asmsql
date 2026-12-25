@@ -1,6 +1,12 @@
 //! What a query computes, with resolved columns and known types.
 
-use crate::{ConstantText, End, FloatFunction, Origin, TextFunction, TextRange, calendar::{self, DateFunction}, print::printed};
+use crate::{
+    ConstantText, End, FloatFunction, Origin, TextFunction, TextRange,
+    calendar::{self, DateFunction},
+    parse_text,
+    print::printed,
+    text::unreadable,
+};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -371,6 +377,8 @@ pub enum ExprKind {
     Rest(Box<Expr>),
     /// Of the same. For everything else that is text, see [`Expr::of_text`].
     OfText { function: TextFunction, value: Box<Expr> },
+    /// The value that a text stands for. Fails if `error` isn't 0, and then it's the address of what's wrong. See [`Expr::parsed`].
+    Parsed { value: Box<Expr>, error: Box<Expr> },
     Constant(i64),
     /// A constant that is text. As for a column, this also stands for the first of its two numbers.
     Text(ConstantText),
@@ -493,6 +501,29 @@ impl Expr {
         })
     }
 
+    /// The value that a text stands for, as another type. Fails if it doesn't stand for one.
+    pub fn parsed(text: Expr, ty: Type) -> Expr {
+        let error = Expr::parse_error(text.clone(), ty);
+        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::of_text(TextFunction::Parse(ty), text)), error: Box::new(error) } }
+    }
+
+    /// The same, but null instead of a failure.
+    pub fn parsed_or_null(text: Expr, ty: Type) -> Expr {
+        let is_fine = Expr::compare(Comparison::Eq, Expr::parse_error(text.clone(), ty), Expr::constant(0, Type::Int64));
+        Expr::case(is_fine, Expr::of_text(TextFunction::Parse(ty), text), Expr::null(ty))
+    }
+
+    /// 0 if a text stands for a value of this type, and otherwise the address of an error.
+    fn parse_error(text: Expr, ty: Type) -> Expr {
+        text.for_each_case(&|text| match &text.kind {
+            ExprKind::Null => Expr::null(Type::Int64),
+            ExprKind::Text(text) if parse_text(text.bytes(), ty).is_some() => Expr::constant(0, Type::Int64),
+            // This is always long enough to have an address.
+            ExprKind::Text(text) => Expr::text(&unreadable(text.bytes(), ty)).rest(),
+            _ => Expr::of_text(TextFunction::Parse(ty), text).rest(),
+        })
+    }
+
     /// Puts constants next to each other together, and leaves out what makes no difference.
     pub fn concat(parts: Vec<Expr>) -> Expr {
         let mut all: Vec<Expr> = vec![];
@@ -589,6 +620,7 @@ impl Expr {
             ExprKind::Concat(parts) => parts.iter().collect(),
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
+            ExprKind::Parsed { value, error } => vec![value, error],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
             ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
@@ -622,6 +654,7 @@ impl Expr {
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
+            ExprKind::Parsed { value, error } => ExprKind::Parsed { value: change(value), error: change(error) },
             ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
             ExprKind::Not(value) => ExprKind::Not(change(value)),
@@ -661,7 +694,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
-            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::FromFloatOrder(_) => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Constant(value) => Bounds::constant(*value),
@@ -708,6 +741,7 @@ impl Expr {
             ExprKind::Cast(value) => !Exact::from(value.bounds(input)).fits(self.ty.limits()),
             ExprKind::Abs(value) => !Exact::from(value.bounds(input)).abs().fits(self.ty.limits()),
             ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty),
+            ExprKind::Parsed { .. } => true,
             ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
             _ => false,
         }
@@ -746,6 +780,10 @@ impl Expr {
     /// Replaces whatever is certain, given the columns of its input. Whether a query fails must not depend on
     /// statistics, so anything that can fail stays.
     pub fn simplified(&self, input: &dyn Fn(usize) -> Bounds) -> Expr {
+        // The text may be a constant by now.
+        if let ExprKind::Rest(parsed) = &self.kind && let ExprKind::OfText { function: TextFunction::Parse(ty), value: text } = &parsed.kind {
+            return Expr::parse_error(text.simplified(input), *ty);
+        }
         let expr = self.map_parts(|part| part.simplified(input)).with_smaller_divisor(input);
         let is = |expr: &Expr, value: i64| expr.kind == ExprKind::Constant(value);
         let constant = |value: i64| Expr::constant(value, self.ty);
@@ -759,6 +797,7 @@ impl Expr {
             // What isn't picked can't fail.
             ExprKind::Case { condition, then, .. } if is(condition, 1) => return (**then).clone(),
             ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return (**otherwise).clone(),
+            ExprKind::Parsed { value, error } if is(error, 0) || value.kind == ExprKind::Null => return (**value).clone(),
             // What was calculated like a column may be a constant by now, or one of several texts.
             ExprKind::Rest(text) if !text.is_like_column() => return (**text).clone().rest(),
             ExprKind::OfText { function, value } if !value.is_like_column() => return Expr::of_text(function.clone(), (**value).clone()),

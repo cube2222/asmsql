@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    float_order, from_float_order, hash, plan::NO_RESULT, print::printed,
+    error_at, float_order, from_float_order, hash, plan::NO_RESULT, print::printed,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
@@ -131,6 +131,13 @@ impl Row<'_> {
                         result => Ok(result.unwrap_or(0)),
                     };
                     (out, get(value).map(convert).transpose()?)
+                }
+                Step::Parsed { out, value, error, when } => {
+                    let matters = when.is_none_or(|when| values[&when] == Some(1));
+                    if let Some(error) = get(value).and(get(error)).filter(|error| matters && *error != 0) {
+                        return Err(Error::NotConverted(unsafe { error_at(error as u64) }));
+                    }
+                    (out, get(value))
                 }
                 Step::OfDate { out, function, value } => (out, get(value).map(|value| function.apply(value))),
                 Step::CompareFloats { out, op, left, right, ty, .. } => {

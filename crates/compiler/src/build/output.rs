@@ -136,7 +136,7 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_chec
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let Packing { words, key_bits, keeps_best, .. } = *packing;
-        order = Some(Order { words, key_bits, texts: packing.texts(), strings: packing.strings(), keeps_best, first: packing.first_key(bounds), output });
+        order = Some(Order { words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), output });
     } else {
         (columns, width) = row(steps, ending, column, bounds);
         order = None;

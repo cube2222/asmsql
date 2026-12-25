@@ -389,6 +389,16 @@ impl Generator<'_> {
                 let present = get(value).present;
                 (out, Scalar { number: self.convert(*out, *value, *from, *to, *when, present), present })
             }
+            Step::Parsed { out, value, error, when } => {
+                let text = get(value);
+                let when = when.as_ref().map(|when| get(when).number);
+                let present = both(f, text.present, when);
+                let here = self.or_zero(Scalar { number: get(error).number, present });
+                let (label, error) = self.failures.text.expect("something is converted");
+                self.f.set(error, here);
+                self.f.branch_not_zero(error, label);
+                (out, text)
+            }
             Step::OfDate { out, function, value } => {
                 let (Scalar { number, present }, bounds) = (get(value), self.bounds[value.0]);
                 let number = f.fmov_d_x(number);

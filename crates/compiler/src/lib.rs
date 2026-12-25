@@ -52,7 +52,7 @@ pub use program::{Constants, First, Known, Origin, Program, Query, SubqueryId, W
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{
-    Case, CompareFn, ConstantText, End, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, run_text,
+    Case, CompareFn, ConstantText, End, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -75,12 +75,14 @@ pub enum Error {
     OutOfRange,
     #[error("a number is divided by 0")]
     DivisionByZero,
+    #[error("cannot convert {0}")]
+    NotConverted(String),
 }
 
 impl Error {
     /// Whether something couldn't be calculated for a single row or group, so that it doesn't matter if that isn't needed.
     pub fn is_about_row(&self) -> bool {
-        matches!(self, Error::OutOfRange | Error::DivisionByZero)
+        matches!(self, Error::OutOfRange | Error::DivisionByZero | Error::NotConverted(_))
     }
 }
 

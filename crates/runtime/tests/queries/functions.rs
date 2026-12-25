@@ -133,3 +133,86 @@ fn joined_text() {
         assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::OutOfRange))), "{sql}");
     }
 }
+
+/// Strings in all kinds of forms, and what DuckDB makes of them.
+#[test]
+fn casting_text() {
+    let texts = [
+        "12", " 12 ", "+5", "-0", ".5", "5.", ".", "2.5", "-2.5", "3.5", "1e3", "1E-1", "15e-1", "1e", "1,000", "nan", "NaN", "-inf", "Infinity", "+inf", "infinit", "1e400", "-1e400", "1e-400", "1e39",
+        "2147483648", "2147483647.4", "2147483647.5", "-2147483648.4", "9223372036854775807", "9223372036854775807.5", "-9223372036854775808", "00012", "--1", "- 1", "12 3", "1.2.3", "", " ", "\t7\n", "99999.995",
+        "99999.994", "0.005", "-0.005", "0.0049999", "12abc", "true", "1.5e0", "12.e1", ".e1", "1e+2", "1e 2", "0.1e1", "1d", "123456789012345678901234567890", "0.00000000000000000000000000001", "5e-1", "t", "T",
+        "f", "yes", "No", "y", "n", "on", "TRUE", "1", "0", "2", "tru", "1.0", "False", "16777217", "16777217.0000001", "0.1", "3.4028235e38", "3.4028236e38", "123456.789012345678",
+        "1994-01-31", "1994-1-3", "1994-01-31 10:20:30", "1994-01-31T10:20:30", "1994-01-31 10:20", "1994-01-31 10", "1994-01-31 1:2:3", "1994-01-31 10:20:30.5", "1994-01-31 10:20:30.123456789",
+        "1994-01-31 10:20:30Z", "0001-01-01", "1994-02-29", "1996-02-29", "19940131", "1994-01-31x", "1994-01", "1994-01-31 23:59:60", "9999-12-31 23:59:59.999999", "2300-01-01", "1994-001-31", "1994-13-01",
+        "1994-01-31T10:20:30.000Z", "a longer string that isn't anything", "1994-01-31 25:00:00", "1994-01-31 10:20:3a",
+    ];
+    // Twice, and with nulls between them.
+    let values: Vec<Option<&str>> = texts.iter().flat_map(|text| [Some(*text), None, Some(*text)]).collect();
+    let columns = [("s", MemoryColumn::text(&values)), ("n", MemoryColumn::int64(&(0..values.len() as i64).collect::<Vec<_>>()))];
+    let list: Vec<String> = values.iter().enumerate().map(|(n, text)| format!("({}, {n})", text.map_or("NULL".into(), |text| format!("'{}'", text.replace('\'', "''"))))).collect();
+    for ty in ["INTEGER", "BIGINT", "DOUBLE", "FLOAT", "DECIMAL(7, 2)", "DECIMAL(18, 0)", "DECIMAL(18, 4)", "BOOLEAN", "DATE", "TIMESTAMP", "TIMESTAMP_NS"] {
+        // Their text is the same as ours, apart from floats with 32 bits.
+        let shown = if ty == "FLOAT" { "::FLOAT::DOUBLE" } else { "" };
+        let theirs = duckdb(&format!("SELECT coalesce(TRY_CAST(s AS {ty}){shown}::VARCHAR, 'NULL') FROM (VALUES {}) t(s, n) ORDER BY n;\n", list.join(", ")));
+        let ours = column(&columns, &format!("SELECT coalesce(TRY_CAST(s AS {ty}){shown}::VARCHAR, 'NULL') FROM t")).unwrap();
+        // We don't have dates that are infinitely far away.
+        let is_day = ty == "DATE" || ty.starts_with("TIMESTAMP");
+        let theirs = theirs.lines().map(|theirs| if is_day && theirs.contains("inf") { "NULL" } else { theirs });
+        for (n, (ours, theirs)) in ours.iter().zip(theirs).enumerate() {
+            assert_eq!(ours, theirs, "{:?} as {ty}", values[n]);
+            if let Some(text) = values[n] {
+                let cast = column(&columns, &format!("SELECT CAST(s AS {ty}){shown}::VARCHAR FROM t WHERE n = {n}"));
+                match cast {
+                    Ok(cast) => assert_eq!(cast, [&ours[..]], "{text:?} as {ty}"),
+                    Err(Error::Compiler(compiler::Error::NotConverted(error))) if ours == "NULL" => {
+                        assert_eq!(error, if text.is_empty() { "an empty string".into() } else { format!("'{text}' to {ty}") });
+                    }
+                    Err(error) => panic!("{text:?} as {ty}: {error}"),
+                }
+            }
+        }
+    }
+    let list = |sql: &str| column(&columns, sql).map(|values| values.join(";"));
+    for (sql, expected) in [
+        // Time zones change it to UTC, unlike in DuckDB, but not the date.
+        ("SELECT TRY_CAST(s || '+02:00' AS TIMESTAMP) FROM t WHERE s = '1994-01-31 10:20:30' LIMIT 1", "1994-01-31 08:20:30"),
+        ("SELECT CAST(s || ':00-05' AS DATE) || CAST('1994-01-31 23:00:00-05' AS TIMESTAMP) FROM t WHERE s = '1994-01-31 10:20' LIMIT 1", "1994-01-311994-02-01 04:00:00"),
+        // Rows that don't matter never fail.
+        ("SELECT sum(CAST(s AS INT)) FROM t WHERE s IN ('12', '00012')", "48"),
+        ("SELECT sum(CASE WHEN s = '12' THEN CAST(s AS INT) ELSE 1 END) FROM t WHERE n < 9", "31"),
+        ("SELECT count(*) FROM t WHERE CAST(s AS INT) = 12 AND n < 4", "3"),
+        ("SELECT CAST(s AS BIGINT) + 1 FROM t WHERE n < 5 ORDER BY CAST(s AS BIGINT) DESC NULLS LAST LIMIT 1", "13"),
+        ("SELECT CAST(max(s) AS BOOLEAN) FROM t WHERE s IN ('no', 'yes')", "true"),
+        ("SELECT CAST(s AS DATE) FROM t WHERE s = '1996-02-29' GROUP BY s HAVING CAST(s AS DATE) > DATE '1996-01-01'", "1996-02-29"),
+        ("SELECT s::INT FROM t LIMIT 5", "12;NULL;12;12;NULL"),
+        ("SELECT CAST(s AS INT) IS NULL FROM t WHERE n IN (9, 10)", "false;true"),
+        ("SELECT CAST('12' AS INT) + TRY_CAST('x' AS INT) FROM t LIMIT 1", "NULL"),
+        // The text of a subquery isn't known while planning.
+        ("SELECT CAST((SELECT max(s) FROM t WHERE s IN ('12', '00012')) AS INT) + CAST(s AS INT) FROM t WHERE n = 0", "24"),
+        ("SELECT TRY_CAST((SELECT max(s) FROM t) AS INT) FROM t WHERE n = 0", "NULL"),
+        ("SELECT count(*) FROM t WHERE TRY_CAST(s AS INT) = CAST((SELECT '1' || '2') AS INT)", "6"),
+        ("SELECT CAST(v AS INT) + 1 FROM (VALUES ('41'), (NULL)) AS x (v)", "42;NULL"),
+        // As a key, and in both tables of a join.
+        ("SELECT TRY_CAST(s AS INT) AS k FROM t GROUP BY k HAVING count(*) > 5 AND k IS NOT NULL ORDER BY k", "0;1;2;12"),
+        ("SELECT count(*) FROM t AS a, t AS b WHERE a.n = b.n AND TRY_CAST(a.s AS INT) = 12 AND TRY_CAST(b.s AS BIGINT) + a.n > 0", "6"),
+        ("SELECT CAST(a.s AS INT) * CAST(b.s AS DECIMAL(4, 1)) FROM t AS a, t AS b WHERE a.n = b.n AND a.n = 21", "7.5"),
+        // Sorted rows keep their errors, but only those of the result matter.
+        ("SELECT CAST(s AS INT) FROM t WHERE n <> 1 ORDER BY n LIMIT 4", "12;12;12;NULL"),
+        ("SELECT TRY_CAST(s || 1 AS INT) FROM t WHERE n < 27 ORDER BY n DESC LIMIT 7", "-3;NULL;-3;3;NULL;3;0"),
+    ] {
+        assert_eq!(list(sql).unwrap(), expected, "{sql}");
+    }
+    let wrong = |sql: &str| match list(sql) {
+        Err(Error::Compiler(compiler::Error::NotConverted(error))) => error,
+        result => panic!("{sql}: {result:?}"),
+    };
+    assert_eq!(wrong("SELECT CAST(s AS INT) FROM t WHERE s LIKE 'a longer%'"), "'a longer string that isn''t anything' to INTEGER".replace("''", "'"));
+    // It names the right one, also if others don't matter.
+    assert_eq!(wrong("SELECT CASE WHEN s <> '.' THEN CAST(s AS BIGINT) END FROM t WHERE s = '.' OR s = '1.2.3' OR s = ''"), "'1.2.3' to BIGINT");
+    assert_eq!(wrong("SELECT count(*) FROM t WHERE CAST(s AS DATE) = DATE '1994-01-31' AND s LIKE '1994-02-%'"), "'1994-02-29' to DATE");
+    assert_eq!(wrong("SELECT CAST(s AS INT), n FROM t WHERE n < 60 ORDER BY n DESC"), "'+inf' to INTEGER");
+    assert_eq!(wrong("SELECT CAST(b.s AS DATE) FROM t AS a, t AS b WHERE a.n = b.n AND a.n = 0"), "'12' to DATE");
+    assert_eq!(wrong("SELECT CAST((SELECT max(s) FROM t) AS INT) + n FROM t"), "'yes' to INTEGER");
+    assert_eq!(wrong("SELECT CAST(max(s) AS INT) FROM t"), "'yes' to INTEGER");
+    assert_eq!(wrong("SELECT CAST('x' AS INT) FROM t WHERE FALSE"), "'x' to INTEGER");
+}

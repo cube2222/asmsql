@@ -323,6 +323,8 @@ pub struct Order {
     /// Where all strings of a row are, including those that aren't keys. Each one takes two words, see
     /// [`Text`](crate::Text), and starts at this one. In place of a null, there's an empty string.
     pub strings: Vec<usize>,
+    /// Where a row has the address of an error, if there is one, see [`error_at`](crate::error_at). Otherwise, it's 0.
+    pub errors: Vec<usize>,
     /// Whether the pipeline that makes the rows skips those that aren't within a bound. Only with a limit, and if
     /// it's small enough for a single thread to have many more rows.
     pub keeps_best: bool,
@@ -675,6 +677,8 @@ pub enum Step {
     OfFloat { out: Value, function: FloatFunction, value: Value, ty: ColumnType },
     /// See [`converted`](crate::converted). Fails if there's no such value, but only where `when` is true, if it's set.
     Convert { out: Value, value: Value, from: Type, to: Type, when: Option<Value> },
+    /// The same value. Fails if the other one isn't 0, which is then the address of the error, but only where `when` is true, if it's set.
+    Parsed { out: Value, value: Value, error: Value, when: Option<Value> },
     /// Of a date. The result certainly fits.
     OfDate { out: Value, function: DateFunction, value: Value },
     /// Null if either side is. Like all conditions, the result is 1 for true, and 0 for false.
@@ -846,6 +850,7 @@ impl Step {
             Step::Whole { .. } | Step::Limit { .. } => true,
             Step::Arithmetic { check, .. } => check.is_some(),
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
+            Step::Parsed { .. } => true,
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
             Step::Abs { .. } | Step::OfFloat { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
@@ -879,6 +884,7 @@ impl Step {
             | Step::FloatArithmetic { out, .. }
             | Step::OfFloat { out, .. }
             | Step::Convert { out, .. }
+            | Step::Parsed { out, .. }
             | Step::OfDate { out, .. }
             | Step::CompareFloats { out, .. }
             | Step::Compare { out, .. }
@@ -917,6 +923,7 @@ impl Step {
             Step::Limit { value, check, .. } => [*value].into_iter().chain(check.when).collect(),
             Step::FloatArithmetic { left, right, .. } | Step::CompareFloats { left, right, .. } => vec![*left, *right],
             Step::Convert { value, when, .. } => [*value].into_iter().chain(*when).collect(),
+            Step::Parsed { value, error, when, .. } => [*value, *error].into_iter().chain(*when).collect(),
             Step::SumFloats { value, .. } | Step::AddFloat { value, .. } => vec![*value],
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
@@ -1034,6 +1041,10 @@ impl fmt::Display for Step {
             Step::Convert { out, value, from, to, when } => {
                 write!(f, "{out} = {value} from {from} to {to}")?;
                 when.map_or(Ok(()), |when| write!(f, ", can only fail if {when}"))
+            }
+            Step::Parsed { out, value, error, when } => {
+                write!(f, "{out} = {value}, unless there is the error {error}")?;
+                when.map_or(Ok(()), |when| write!(f, ", which only matters if {when}"))
             }
             Step::OfDate { out, function, value } => write!(f, "{out} = {function:?} of {value}"),
             Step::CompareFloats { out, op, left, right, ty, .. } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),

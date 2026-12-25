@@ -3,9 +3,9 @@
 use backend::{Builder, Function, Kernel, P, Pool};
 use compiler::{
     Case, ColumnType, CompareFn, Comparison, End, Pattern, Regex, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
-    TextRange, TextWork, Type, WorkSize, compare_columns, compare_texts, run_text,
+    TextRange, TextWork, Type, WorkSize, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
-use std::{ops::Range, ptr::null};
+use std::{ops::Range, ptr::{null, null_mut}};
 
 /// SplitMix64.
 struct Random(u64);
@@ -395,6 +395,118 @@ fn upper_and_lower() {
             let strings: Vec<Vec<u8>> = (0..30).map(|_| (0..random.below(40)).map(|_| byte(&mut random)).collect()).collect();
             check(&function, &strings, &Views::new(&strings, &mut random), round % 4 == 0, |_| false);
         }
+    }
+}
+
+/// Something like a value of this type. The usual ways to write it if `usual`, where the kernel can't leave it to the simple version.
+fn written(ty: Type, usual: bool, random: &mut Random) -> String {
+    let digits = |random: &mut Random, most: usize| (0..1 + random.below(most)).map(|_| char::from(b'0' + random.below(10) as u8)).collect::<String>();
+    let sign = |random: &mut Random| if random.below(3) == 0 { "-" } else { "" };
+    let mut text = match ty {
+        Type::Int32 => format!("{}{}", sign(random), random.next() as u32 >> (1 + random.below(31))),
+        Type::Int64 => format!("{}{}", sign(random), random.next() >> (1 + random.below(63))),
+        Type::Decimal { digits, scale } => {
+            let whole = random.next() % 10u64.pow((digits - scale).min(9) as u32);
+            let after = if random.below(4) > 0 { format!(".{:01$}", random.next() % 10u64.pow(scale.min(5) as u32), scale.min(5) as usize) } else { String::new() };
+            format!("{}{}{after}", sign(random), whole)
+        }
+        Type::Float32 | Type::Float64 => {
+            let (most, most_after) = ([2, 7, 10][random.below(3)], [3, 8][random.below(2)]);
+            let after = if random.below(4) > 0 { format!(".{}", digits(random, most_after)) } else { String::new() };
+            let whole = digits(random, most);
+            format!("{}{whole}{after}", sign(random))
+        }
+        Type::Boolean => ["true", "false", "TRUE", "False", "t", "F", "1", "0", "yes", "No", "y", "n"][random.below(12)].to_string(),
+        Type::Date | Type::Timestamp | Type::TimestampNs => {
+            let (year, month, day) = (1700 + random.below(500), 1 + random.below(12), 1 + random.below(28));
+            let time = format!("{}{:02}:{:02}:{:02}", ["T", " "][random.below(2)], random.below(24), random.below(60), random.below(60));
+            let after = if random.below(2) == 0 { format!(".{}", digits(random, 9)) } else { String::new() };
+            let zone = ["", "", "Z"][random.below(3)];
+            format!("{year:04}-{month:02}-{day:02}{}", if random.below(3) == 0 { String::new() } else { format!("{time}{after}{zone}") })
+        }
+        Type::Text => unreachable!(),
+    };
+    if usual {
+        return text;
+    }
+    // Everything that could go wrong somewhere: characters that are missing, twice, or others.
+    for _ in 0..random.below(3) {
+        let characters: Vec<char> = text.chars().collect();
+        let at = random.below(characters.len() + 1);
+        let other = *[".", "-", "+", "e", "E5", "e-3", "0", "9", "00000000", " ", "\t", "a", "é", ":", "Z", "+02", "-05:30", "12345678901234567890", "/", "_", "\0"].iter().nth(random.below(21)).unwrap();
+        let (before, after) = (characters[..at].iter().collect::<String>(), characters[at..].iter().skip(random.below(2)).collect::<String>());
+        text = before + other + &after;
+    }
+    match random.below(40) {
+        0 => String::new(),
+        1 => format!("  {text} "),
+        2 => ["nan", "-inf", "Infinity", "NULL", "1e400", "1e-400", ".5", "5.", "-", ".", "2147483648", "-2147483648", "9223372036854775808", "-9223372036854775808", "0000-01-01", "2023-02-29"][random.below(16)].into(),
+        _ => text,
+    }
+}
+
+/// Casts of text. The kernels have to agree with the simple version, and do the usual strings on their own.
+#[test]
+fn casts() {
+    let decimal = |digits, scale| Type::Decimal { digits, scale };
+    let types = [
+        Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Boolean, Type::Date, Type::Timestamp, Type::TimestampNs, decimal(9, 2), decimal(18, 4), decimal(4, 4), decimal(18, 18), decimal(5, 0), decimal(38, 3),
+    ];
+    let mut random = Random(13);
+    for ty in types {
+        let function = TextFunction::Parse(ty);
+        let code = function.generate();
+        let kernel = Kernel::new(&code.allocate(Pool::ALL));
+        let (mut converted, mut failed) = (0, 0);
+        for round in 0..600 {
+            let usual = round % 3 == 0;
+            let strings: Vec<Vec<u8>> = (0..1 + random.below(60)).map(|_| written(ty, usual, &mut random).into_bytes()).collect();
+            let views = Views::new(&strings, &mut random);
+            let texts = &views.views[..strings.len()];
+            let mut memory = vec![0u8; function.work_size(strings.iter().map(Vec::len)).strings];
+            let mut work = TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
+            let mut results = vec![[7u64; 2]; strings.len()];
+            unsafe { run_text(&function, kernel.function(), || unreachable!("there's no other kernel"), texts, results.as_mut_ptr().cast(), &mut work) };
+            assert!(work.strings <= memory.as_mut_ptr_range().end);
+            for (string, [value, error]) in strings.iter().zip(&results) {
+                let shown = String::from_utf8_lossy(string);
+                let result = if *error == 0 { Some(*value as i64) } else { None };
+                assert_eq!(result, parse_text(string, ty), "{shown:?} to {ty}");
+                if let None = result {
+                    let error = unsafe { error_at(*error) };
+                    assert!(error == "an empty string" || error.contains(&shown.chars().take(20).collect::<String>()) && error.ends_with(&format!("to {ty}")), "{error}");
+                }
+                (converted, failed) = (converted + result.is_some() as usize, failed + result.is_none() as usize);
+            }
+            // The kernel on its own, starting anywhere.
+            let start = random.below(strings.len());
+            let mut own = vec![[7u64; 2]; strings.len()];
+            let mut run = |interpret: bool| {
+                let arguments = [texts[start..].as_ptr() as u64, (strings.len() - start) as u64, own.as_mut_ptr() as u64, &raw mut work as u64];
+                if !interpret {
+                    return unsafe { kernel.function::<TextFn>()(texts[start..].as_ptr(), strings.len() - start, own.as_mut_ptr().cast(), &mut work) };
+                }
+                let bytes = own.as_ptr_range();
+                let ranges = [views.ranges(), function.memory(), vec![bytes.start as usize..bytes.end as usize]].concat();
+                unsafe { code.interpret(&arguments, &ranges) as usize }
+            };
+            let left = run(false);
+            if round % 4 == 0 {
+                assert_eq!(run(true), left);
+            }
+            let done = strings.len() - start - left;
+            // The errors can be in other places.
+            let known = |results: &[[u64; 2]]| results.iter().map(|[value, error]| (*value, *error != 0)).collect::<Vec<_>>();
+            assert_eq!(known(&own[..done]), known(&results[start..start + done]));
+            // Floats with 32 bits can seem to be exactly between two of them, and what comes after the end can look like a part of the time.
+            let is_unusual = |number: usize| match ty {
+                Type::Decimal { .. } => strings[number].len() > 15,
+                Type::Date | Type::Timestamp | Type::TimestampNs => b".Z".contains(&views.memory[number][strings[number].len()]),
+                _ => ty == Type::Float32,
+            };
+            assert!(!usual || left == 0 || is_unusual(start + done), "{:?} to {ty} is unusual", String::from_utf8_lossy(&strings[start + done]));
+        }
+        assert!(converted > 3000 && failed > 1000, "{ty}: {converted} and {failed}");
     }
 }
 

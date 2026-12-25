@@ -101,6 +101,20 @@ impl<'a> Texts<'a> {
         Ok(())
     }
 
+    /// The same for the errors of texts that couldn't be converted.
+    ///
+    /// # Safety
+    /// There has to be an [error](compiler::error_at) at each address, unless it's 0.
+    pub unsafe fn keep_errors(&mut self, rows: &mut [i64], words: usize, at: usize) -> Result<()> {
+        for error in rows.iter_mut().skip(at).step_by(words).filter(|error| **error != 0) {
+            let bytes = unsafe { compiler::error_bytes(*error as u64) };
+            let to = self.allocate(0, bytes.len())?;
+            unsafe { to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+            *error = to as i64;
+        }
+        Ok(())
+    }
+
     /// The memory, for as long as someone uses the strings.
     pub fn into_chunks(mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.chunks)

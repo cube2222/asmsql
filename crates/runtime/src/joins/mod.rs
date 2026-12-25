@@ -68,7 +68,7 @@ impl Default for JoinOptions {
     fn default() -> Self {
         JoinOptions {
             rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)),
-            sample_price: 50_000,
+            sample_price: 150_000,
             tables: Tables::Adaptive,
             filters: KeyFilters::Adaptive,
             hash_mask: u64::MAX,

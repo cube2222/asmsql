@@ -22,8 +22,8 @@ use std::{
 /// About how many of the rows that pass a filter have their keys looked up.
 const KEPT: usize = 4096;
 
-/// How many times as long a sample takes if the files are somewhere else.
-const REMOTE: usize = 50;
+/// How many times as long a sample takes if the files are somewhere else. That's only a guess.
+const REMOTE: usize = 17;
 
 /// How many bytes of compressed strings count as much as storing a row. Reading them takes longer than that, but it's only a guess that
 /// it can be avoided. In the Join Order Benchmark, this made queries with few rows up to 40% faster. With 400 bytes, others got slower.

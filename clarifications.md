@@ -91,7 +91,7 @@ This file is written by Agents based on decisions made in conversations. Only de
   - Tradeoffs are fine if they make sense in general. For example, making one benchmark 50% faster and another 1% slower can be worth it, if the first one has a pattern that's common in the real world. What counts is how common the pattern is, not which benchmark it shows up in.
   - Integer workloads in particular matter too.
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins. For joins, the Join Order Benchmark comes on top, because its real data is much harder to estimate.
-- Performance is compared with the latest versions of both DuckDB and DataFusion.
+- Performance is compared with the latest versions of both DuckDB and DataFusion, compiled for the CPU that they run on, as our engine is. The official DuckDB only uses instructions that every ARM64 CPU has. (Kuba, 2026-12-25)
 - In-memory sources are used to benchmark operators without IO or decoding.
 - Where SQL leaves room, we check what DuckDB, DataFusion and PostgreSQL do. PostgreSQL is the gold standard for what queries mean. (Kuba) If they agree, that's a good reason to do the same. If they don't, we pick the more reasonable one, or something of our own. The [note on semantics](research/20261223-sql-semantics.md) lists what we found and chose.
 - The queries of TPC-DS are used as well, to test whether results are right. The focus is on analytical queries, so its part that changes data is left out.

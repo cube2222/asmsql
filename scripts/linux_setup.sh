@@ -7,7 +7,7 @@ duckdb_version=2.0.1
 datafusion_version=56.0.0
 
 sudo apt-get update -qq
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang curl rsync linux-tools-common
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang lld llvm curl rsync linux-tools-common
 mkdir -p ~/.local/bin local/tools local/data/hits local/data/tpch
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
@@ -34,6 +34,9 @@ fi
 if [ ! -x local/tools/bin/datafusion-cli ]; then
   RUSTFLAGS="-C target-cpu=native" cargo install --quiet --locked --root local/tools --version "$datafusion_version" datafusion-cli &
 fi
+
+# The official DuckDB is for tests, and this one for benchmarks. It takes several minutes and all cores.
+[ -x local/tools/bin/duckdb ] || scripts/duckdb.sh
 
 [ -f local/data/keys.parquet ] || ./poc/gen_data.sh local/data 20000000
 for i in 0 10 20 30 40 50 60 70 80 90; do

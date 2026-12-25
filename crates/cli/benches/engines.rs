@@ -2,14 +2,14 @@
 //!
 //! ```sh
 //! cargo bench -p cli            # a few queries of different kinds, takes about 20 seconds
-//! cargo bench -p cli -- tpch    # only queries whose name contains "tpch"
-//! cargo bench -p cli -- all     # everything, takes about 25 minutes, so rarely
+//! cargo bench -p cli -- tpch    # only queries whose name contains "tpch". There can be several parts, such as "tpch|sort"
+//! cargo bench -p cli -- all     # everything, takes about an hour, so rarely
 //! ```
 //!
-//! It needs the data and tools described in `poc/README.md`, and makes its own synthetic files the
-//! first time. The queries over JSON and CSV files are left out if `local/data/reviews/books.json` or
-//! `local/data/csv/lineitem.csv` is missing. All times are wall-clock milliseconds: the best and the median run. Files are opened
-//! again for every run.
+//! It needs the data and tools described in `poc/README.md`, with DuckDB and DataFusion compiled for this
+//! CPU, and makes its own synthetic files the first time. The queries over JSON and CSV files are left out
+//! if `local/data/reviews/books.json` or `local/data/csv/lineitem.csv` is missing. All times are wall-clock
+//! milliseconds: the best and the median run. Files are opened again for every run.
 //!
 //! The machine gets slower when it's hot, so there's a pause before each measurement, and the first
 //! query is repeated at the end. If its times differ a lot, the others can't be trusted either. It also
@@ -20,6 +20,7 @@
 
 use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, allow_many_files, use_large_regions};
 use std::{
+    collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -473,6 +474,7 @@ fn queries() -> Vec<Query> {
     subquery_queries(&mut queries);
     set_queries(&mut queries);
     tpcds_queries(&mut queries);
+    join_order_queries(&mut queries);
     queries
 }
 
@@ -483,6 +485,26 @@ fn tpcds_queries(queries: &mut Vec<Query>) {
     for (number, sql) in all.map(|part| part.split_once('\n').expect("the number has its own line")) {
         let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
         queries.push(Query { name: format!("tpcds, q{number}"), sql, source: source.clone() });
+    }
+}
+
+/// The Join Order Benchmark: up to 17 joins in each query, over real data that's hard to estimate.
+fn join_order_queries(queries: &mut Vec<Query>) {
+    let folder = data().join("job");
+    let files = std::fs::read_dir(folder.join("queries")).unwrap().map(|file| file.unwrap().path());
+    // The others are its schema, with names that don't start with a number.
+    let mut all: Vec<(u32, String, PathBuf)> = files
+        .filter_map(|file| {
+            let name = file.file_stem()?.to_str()?.to_string();
+            Some((name.trim_end_matches(char::is_alphabetic).parse().ok()?, name, file))
+        })
+        .collect();
+    all.sort();
+    for (_, name, file) in all {
+        let sql = std::fs::read_to_string(file).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        // Our parser takes `at` for a keyword.
+        let sql = sql.trim_end_matches(';').replace(" AS at,", " AS akat,").replace(" AS at ", " AS akat ").replace(" at.", " akat.").replace("(at.", "(akat.");
+        queries.push(Query { name: format!("job, {name}"), sql, source: Source::Named(folder.clone()) });
     }
 }
 
@@ -994,7 +1016,8 @@ impl std::fmt::Display for Times {
     }
 }
 
-fn run(command: &mut Command, input: &str) -> String {
+/// What a program prints, or its error.
+fn run(command: &mut Command, input: &str) -> Result<String, String> {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let output = std::thread::scope(|scope| {
@@ -1004,17 +1027,16 @@ fn run(command: &mut Command, input: &str) -> String {
     });
     let (stdout, stderr) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8_lossy(&output.stderr));
     let failed = !output.status.success() || stdout.contains("rror") || stderr.contains("rror");
-    assert!(!failed, "{command:?} failed: {stdout}{stderr}");
-    stdout
+    if failed { Err(format!("{command:?} failed: {stdout}{stderr}")) } else { Ok(stdout) }
 }
 
 fn duckdb(database: Option<&Path>, script: &str) -> String {
-    let mut command = Command::new("duckdb");
+    let mut command = Command::new(data().join("../tools/bin/duckdb"));
     command.args(["-no-agent", "-batch"]);
     if let Some(database) = database {
         command.arg("-readonly").arg(database);
     }
-    run(&mut command, script)
+    run(&mut command, script).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// The numbers in the lines that start with `prefix`, times 1000.
@@ -1069,9 +1091,8 @@ fn time_datafusion(query: &Query, warmups: usize) -> Option<Times> {
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
     // It leaves its history in the current directory. This format only prints how many rows there are.
     command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());
-    let output = run(&mut command, &(setup + &queries));
-    let times = milliseconds(&output, "Elapsed ");
-    // After an error, it goes on with the next query without printing a time.
+    let times = milliseconds(&run(&mut command, &(setup + &queries)).ok()?, "Elapsed ");
+    // After some errors, it goes on with the next query, and only doesn't print a time.
     (times.len() >= warmups + RUNS).then(|| Times::new(times))
 }
 
@@ -1099,11 +1120,13 @@ fn time_octosql(query: &Query) -> Option<f64> {
 /// Also returns how many runs were for warming up.
 fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let sql = query.over_files();
-    let tables = if let Source::Named(folder) = &query.source { tables_in(folder) } else { vec![] };
+    let mut tables = if let Source::Named(folder) = &query.source { tables_in(folder) } else { vec![] };
+    let words: BTreeSet<&str> = sql.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+    tables.retain(|(name, _)| words.contains(&name[..]));
     let mut run = || {
         let start = Instant::now();
         // The others also open the files of a query again each time.
-        for (name, file) in tables.iter().filter(|(name, _)| sql.contains(name)) {
+        for (name, file) in &tables {
             let table = engine.open(&[file]).unwrap();
             engine.add(name, table);
         }
@@ -1205,7 +1228,7 @@ fn main() {
     let wanted = |name: &str| match &filter[..] {
         "" => QUICK.contains(&name),
         "all" => true,
-        part => name.contains(part),
+        parts => parts.split('|').any(|part| name.contains(part)),
     };
     let mut queries: Vec<Query> = queries().into_iter().filter(|q| wanted(&q.name)).collect();
     if let Some(Query { name, sql, source }) = queries.first() {
@@ -1221,7 +1244,7 @@ fn main() {
     if queries.iter().any(|q| matches!(q.source, Source::Memory("ints" | "keys"))) {
         memory_tables().into_iter().for_each(|(name, table)| engine.add(name, table));
     }
-    let named = queries.iter().find_map(|q| if let Source::Named(folder) = &q.source { Some(folder.clone()) } else { None });
+    let named: BTreeSet<PathBuf> = queries.iter().filter_map(|q| if let Source::Named(folder) = &q.source { Some(folder.clone()) } else { None }).collect();
     for (name, file) in named.iter().flat_map(|folder| tables_in(folder)) {
         let table = engine.open(&[&file]).unwrap();
         engine.add(name, table);

@@ -87,7 +87,7 @@ fn duckdb(bucket: &str, files: &str, sql: &str, settings: &str) -> String {
     let region = std::env::var("AWS_REGION").expect("AWS_REGION is set");
     let setup = format!("LOAD httpfs; CREATE SECRET (TYPE s3, PROVIDER config, REGION '{region}'); {settings}");
     let sql = sql.replace("{}", &format!("'s3://{bucket}/{files}'"));
-    run(Command::new("duckdb").args(["-no-agent", "-csv", "-c", &setup, "-c", &sql]), "")
+    run(Command::new(tools().join("duckdb")).args(["-no-agent", "-csv", "-c", &setup, "-c", &sql]), "")
 }
 
 fn datafusion(bucket: &str, files: &str, sql: &str, settings: &str) -> String {

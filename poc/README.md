@@ -41,6 +41,8 @@ The benchmarks also compare with DataFusion. This builds its CLI for the local C
 RUSTFLAGS="-C target-cpu=native" cargo install --locked --root local/tools datafusion-cli
 ```
 
+The engine's own benchmarks also need DuckDB compiled for the local CPU, because the official version has to run on every ARM64 CPU. `scripts/duckdb.sh` builds it into `local/tools/bin`. The tests and the prototype use the one in the `PATH`.
+
 ## Running
 
 ```sh

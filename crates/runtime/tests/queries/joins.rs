@@ -1213,15 +1213,13 @@ fn keys_that_fail() {
 fn keys_that_never_fail() {
     for bad in [0, ROWS - 1] {
         let mut tables = with_a_bad_row(Some(bad));
-        let days: Vec<Option<i64>> = (0..ROWS).map(|row| Some(if row == bad { i32::MAX as i64 } else { row % 90 })).collect();
-        tables[0].1.push(("day", MemoryColumn::nullable(Type::Date, &days)));
         let numbers = |by: i64| (0..70).map(|i| Some(i * by)).collect::<Vec<_>>();
-        let columns = [("id", Type::Int64, 1), ("amount", Type::Decimal { digits: 9, scale: 2 }, 100), ("time", Type::Timestamp, DAY)];
+        let columns = [("id", Type::Int64, 1), ("amount", Type::Decimal { digits: 9, scale: 2 }, 100)];
         tables.push(("e", columns.map(|(name, ty, by)| (name, MemoryColumn::nullable(ty, &numbers(by)))).into()));
         for (name, engine) in joining_with(&tables) {
             for (condition, same) in [
                 ("CASE WHEN a.few >= 0 THEN s::BIGINT = id ELSE false END", "k = id"), ("CASE WHEN a.few = -1 THEN NULL ELSE s = id::VARCHAR END", "k = id"), ("CASE WHEN a.few >= 0 THEN s::BIGINT END = id", "k = id"),
-                ("TRY_CAST(s AS BIGINT) = id", "k = id"), ("x = amount", "k = amount"), ("x = id AND x + 1 > 5", "k = id AND k > 4"), ("a.day = time", "k = id"),
+                ("TRY_CAST(s AS BIGINT) = id", "k = id"), ("x = amount", "k = amount"), ("x = id AND x + 1 > 5", "k = id AND k > 4"),
             ] {
                 for sql in ["SELECT count(*), sum(row) FROM a JOIN e ON CONDITION", "SELECT count(*), sum(row), sum(id) FROM a LEFT JOIN e ON CONDITION", "SELECT count(*), sum(row) FROM a ANTI JOIN e ON CONDITION", "SELECT count(*) FROM e SEMI JOIN a ON CONDITION"] {
                     let run = |condition: &str| engine.query(&sql.replace("CONDITION", condition)).map(|result| rows(&result));

@@ -439,13 +439,15 @@ The M4, whose caches are different, and S3. Some limits, such as the 100 numbers
 - **Without an equality,** all rows have the same key. If a key has at least 8 rows on average, they are sorted by one of the ranges, and a binary search finds which ones can match. A kernel checks the other conditions.
 - **Tests:** 51 joins that are difficult for some reason, in all orders, and random ones with up to 9 tables in 17 orders each, all against DuckDB. For `IN` with nulls, every combination.
 - **Conditions about several tables calculate with 64 bits,** so `a.i + 1 >= b.i` can't overflow for 32-bit integers. They're about pairs of rows, and most of these aren't in the result, so an error would depend on how the join runs. That's how it is in DuckDB, which fails for some of them and not for others.
-- **A cast or calculation that fails in the key of a join is an error,** for every row that passes the conditions of its own table. (Kuba) So the scan has to check all of these rows, and can't skip any because of other tables, or stop early with a `LIMIT`. CPU time in ms, for 4M rows on one core:
+- **A cast or calculation that fails in the key of a join is an error, but only for rows that we get to anyway.** (Kuba) Checking every row was built first, and then nothing could be skipped anymore: a join with a second one that lets us skip most row groups took 74 ms of CPU time, against 6 with `TRY_CAST`. So whether a query fails can depend on the plan. That's how it is in the others as well, which we tried on 2026-12-25 with 200,000 rows, one of which has a text that isn't a number:
 
-  | | `TRY_CAST` | A cast that can fail |
-  |---|---|---|
-  | Text as the only key | 58 | 61 |
-  | With a second join that keeps 1% of the rows | 33 | 57 |
-  | With a second join that lets us skip most row groups | 6 | 74 |
+  | | PostgreSQL 18.7 | DuckDB 2.0.1 | DataFusion 56 |
+  |---|---|---|---|
+  | A single join on the cast | Error | Error | Error |
+  | A second join rules the row out | Works | Works | Error, or works if the other join is written first |
+  | The other table is empty | Works | Works | Works |
+  | A condition on its own table rules it out | Works | Works | Works |
+  | `LIMIT 10`, with the bad row further back | Works | Works | Works |
 
 - **Conditions in `WHERE` about a single table run early, but only fail for rows that have a match everywhere.** The query first assumes that nothing fails. If something does, the join runs once more, with these conditions after all joins, and that decides. So nothing is slower as long as nothing fails.
 - **Null in a range:** if a stored table is sorted by a range, rows with null there stay with their key, with a number above the largest value. Other joins with the same key still have to find them.

@@ -277,6 +277,7 @@ impl Table<'_> {
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
         let Table { columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, .. } = self;
+        // The pipelines can also have one that only keeps the best rows.
         let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };

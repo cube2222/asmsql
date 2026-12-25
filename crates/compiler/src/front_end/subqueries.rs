@@ -992,20 +992,6 @@ impl Query {
     }
 }
 
-impl Plan {
-    /// The same with a limit, if all that matters is how many rows there are, up to this many.
-    fn with_at_most(self, most: usize) -> Plan {
-        let Plan::Project { input, columns } = self else { unreachable!("the front end picks columns at the end") };
-        let input = match *input {
-            Plan::Limit { input, offset, rows } => Plan::Limit { input, offset, rows: Some(rows.map_or(most, |rows| rows.min(most))) },
-            // The order makes no difference.
-            Plan::Sort { input, .. } => Plan::Limit { input, offset: 0, rows: Some(most) },
-            input => Plan::Limit { input: Box::new(input), offset: 0, rows: Some(most) },
-        };
-        Plan::Project { input: Box::new(input), columns }
-    }
-}
-
 /// Whether a value is known without running anything.
 pub fn is_constant(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown)

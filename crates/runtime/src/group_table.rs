@@ -136,7 +136,7 @@ impl Columns for GroupBatch<'_> {
 /// The end of a query whose result is made from such a table.
 pub struct Ending<'a> {
     reader: Reader<'a>,
-    tables: [rows::Code<'a>; 1],
+    tables: [OfTable<'a, TableKernel<'a>>; 1],
     results: rows::Results<'a>,
 }
 
@@ -144,8 +144,8 @@ impl<'a> Ending<'a> {
     pub fn new(table: &'a GroupTable<OverTable>, output: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         // The strings that are made for a batch don't stay for longer.
         let results = rows::Results::of_groups(output, memory, stop, false);
-        let code = rows::Code::new(OfTable::new(&table.scan, TableKernel::new(&table.then), [&table.then], Filtering::First));
-        Ending { reader: Reader::new(table, [&table.then]), tables: [code], results }
+        let tables = [OfTable::new(&table.scan, TableKernel::new(&table.then), [&table.then], Filtering::First)];
+        Ending { reader: Reader::new(table, [&table.then]), tables, results }
     }
 
     pub fn finish(&self, workers: Vec<Worker>, options: &Options, cancel: &Cancel) -> Result<result::Rows> {

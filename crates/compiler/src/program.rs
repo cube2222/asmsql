@@ -68,7 +68,7 @@ pub enum Origin {
     /// The result of another query in the program, by its number.
     Query(usize),
     /// The rows of several queries, one after the other. All of them have the same types.
-    Union(Vec<usize>),
+    Union { queries: Vec<usize>, compared: Option<Compared> },
     /// The result of a plan that nothing else needs. It runs first, and its rows are stored.
     Plan(Box<Plan>),
     /// A result from an earlier program.
@@ -77,6 +77,16 @@ pub enum Origin {
     Constants(Arc<Constants>),
     /// The rows that a join returns, for what comes after it. They only exist while it runs.
     Joined,
+}
+
+/// Which rows of two queries make a difference, for `INTERSECT` and `EXCEPT`. Going by all of their columns but the first one, which only says
+/// which query a row is from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compared {
+    /// Those of the second query only do if the first one has the same.
+    WithFirst,
+    /// That goes for both.
+    WithEachOther,
 }
 
 /// The rows of `VALUES`. A query without a table has a single one without columns.
@@ -132,7 +142,7 @@ impl Origin {
     pub fn queries(&self) -> &[usize] {
         match self {
             Origin::Query(number) => std::slice::from_ref(number),
-            Origin::Union(numbers) => numbers,
+            Origin::Union { queries, .. } => queries,
             _ => &[],
         }
     }
@@ -432,6 +442,20 @@ impl Plan {
             }
             Plan::Project { .. } => unreachable!("it's at the end"),
         }
+    }
+}
+
+impl Plan {
+    /// The same with a limit, if all that matters is how many rows there are, up to this many.
+    pub fn with_at_most(self, most: usize) -> Plan {
+        let Plan::Project { input, columns } = self else { unreachable!("the front end picks columns at the end") };
+        let input = match *input {
+            Plan::Limit { input, offset, rows } => Plan::Limit { input, offset, rows: Some(rows.map_or(most, |rows| rows.min(most))) },
+            // The order makes no difference.
+            Plan::Sort { input, .. } => Plan::Limit { input, offset: 0, rows: Some(most) },
+            input => Plan::Limit { input: Box::new(input), offset: 0, rows: Some(most) },
+        };
+        Plan::Project { input: Box::new(input), columns }
     }
 }
 

@@ -11,7 +11,7 @@
 //! ```
 
 use super::{Clauses, subqueries::{Carried, Context, Outer}, types, unsupported};
-use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, Origin, Plan, Query, Result, Schema, Type};
+use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Origin, Plan, Query, Result, Schema, Type};
 use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
 /// What's in a subquery.
@@ -109,7 +109,12 @@ impl<'a> SetOperation<'a> {
             Some(queries) => queries.to_vec(),
             None => vec![context.add(side)],
         });
-        let origin = Origin::Union(origins.collect());
+        let compared = match self.op {
+            SetOperator::Union => None,
+            SetOperator::Intersect => Some(Compared::WithEachOther),
+            _ => Some(Compared::WithFirst),
+        };
+        let origin = Origin::Union { queries: origins.collect(), compared };
         let rows = Plan::Scan { origin, schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())) };
         let columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
         if is_union {
@@ -156,7 +161,7 @@ impl<'a> SetOperation<'a> {
             rows => rows,
         };
         match rows {
-            Plan::Scan { origin: Origin::Union(queries), schema } if columns.len() == schema.columns.len() && are_same(columns) => Some(queries),
+            Plan::Scan { origin: Origin::Union { queries, compared: None }, schema } if columns.len() == schema.columns.len() && are_same(columns) => Some(queries),
             _ => None,
         }
     }

@@ -335,6 +335,15 @@ impl Plan {
         }
     }
 
+    /// Whether it only filters a table and calculates something for each row.
+    pub fn is_about_table(&self) -> bool {
+        match self {
+            Plan::Scan { .. } => true,
+            Plan::Filter { input, .. } | Plan::Project { input, .. } => input.is_about_table(),
+            _ => false,
+        }
+    }
+
     /// What the rows of the table have to pass, if that's not up to a join.
     pub fn table_filter(&self) -> Option<&Expr> {
         match self {

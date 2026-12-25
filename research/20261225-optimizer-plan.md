@@ -2,15 +2,16 @@
 
 Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead of only following them.
 
-**Status:** proposed, and waiting for Kuba. There are three [questions](#questions). Nothing of it is built, apart from an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
+**Status:** the second version, waiting for Kuba. He likes planning again while a query runs, and the [first questions](#choices) are answered. Nothing is built, apart from an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
 
 ## In short
 
-- **We have most of the usual rules already,** but [spread over the compiler](20261223-query-optimizer.md#what-exists). Each one only sees its own part of a statement.
-- **All of them become two walks over the whole statement:** one collects facts from the tables upwards, and the other one passes down what's really needed. A new optimization is then usually one more fact or need, and not one more pass.
-- **What depends on the data is decided while the query runs,** from exact numbers and not from estimates. Planning takes 0.1 ms, so we can plan again whenever a part is finished.
-- **A decision that turns out wrong must be cheap.** Where that's possible, a query tries something on its first rows, and stops if it doesn't pay off.
-- **It's tested on 44,000 queries that we didn't write,** from [SQLStorm](#a-test-that-we-cant-overfit-to). A first sample shows that we need it: we're slower than DuckDB in 27 of 108 queries there, compared with 14 of 608 in our own benchmark.
+- **We have most of the usual rules already,** but [spread over the compiler](20261223-query-optimizer.md#what-exists). Each one only sees its own part of a statement. They move into one place, which looks at the whole statement.
+- **A query is planned again and again while it runs.** After each finished part, we know exact numbers instead of estimates. And within a long part, we measure what's fast, and switch.
+- **A wrong decision must stay cheap.** Trying something may cost a few percent, and never more.
+- **How long planning may take depends on the query.** A query of 5 ms gets 0.1 ms, and one of 10 s can get much more.
+- **Sources say what they can do.** Files are cheap to read twice, but a remote PostgreSQL isn't. So no decision may rely on that without asking.
+- **It's tested on 44,000 queries that we didn't write,** from [SQLStorm](#how-we-dont-overfit), most of which we never look at. A first sample shows that we need it: we're slower than DuckDB in 27 of 108 queries there, compared with 14 of 608 in our own benchmark.
 
 ## Why now
 
@@ -74,46 +75,57 @@ Sources: DuckDB's [`optimizer.cpp`](https://github.com/duckdb/duckdb/blob/v2.0.1
 ### Estimates are the weak point
 
 - **Wrong estimates cause most bad plans,** and not the formulas for costs, or how many plans are tried. In SQLStorm, DuckDB and PostgreSQL are wrong by at least 100 times for most operators that have 8 or more others below them. ([Leis et al. 2025](http://www.vldb.org/pvldb/vol18/p5531-viktor.pdf), [Schmidt et al. 2025](http://www.vldb.org/pvldb/vol18/p4144-schmidt.pdf), section 4.2)
-- **Running a part first, and then planning again,** works well in research. In SQL Server, it took 40 real queries from 2,589 to 1,771 s. If the stored rows go right into the hash table that the join needs anyway, that only costs about 1%. ([Neumann and Galindo-Legaria 2013](https://dl.gi.de/server/api/core/bitstreams/21ab6b60-03a3-460f-ae89-3b8775c9f1e7/content), section 6)
+- **Leis et al. expect a combination** of planning before and while a query runs.
+
+### Planning again while a query runs
+
+**After a part is finished:**
+
+- **Databricks does it in production,** for all queries. Single queries of the TPC benchmarks got up to 25x faster, and whole benchmarks up to 1.7x. If a finished part has no rows, everything that depends on it disappears, and parts that aren't needed anymore are cancelled. ([Xue et al. 2024](https://www.vldb.org/pvldb/vol17/p3947-bu.pdf), sections 1, 4.3 and 5.2)
+- **In SQL Server,** it took 40 real queries from 2,589 to 1,771 s. If the stored rows go right into the hash table that the join needs anyway, that only costs about 1%. ([Neumann and Galindo-Legaria 2013](https://dl.gi.de/server/api/core/bitstreams/21ab6b60-03a3-460f-ae89-3b8775c9f1e7/content), section 6)
 - **Going by a complete first plan is a mistake,** because that one can be wrong already. Taking small parts of the query first, and planning again after each, came within 4% of an optimizer that knows all numbers. ([Zhao et al. 2023](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/querysplit-sigmod23.pdf), introduction)
-- **Leis et al. expect a combination** of planning before and while a query runs. The engines that we compare with only do a little of that.
+
+**In the middle of a part:**
+
+- **SkinnerDB** has no estimates at all. It changes the join order many times each second, puts the results of all orders together, and prefers those that got further. That needs an engine built for it. ([Trummer et al. 2019](https://arxiv.org/abs/1901.05152), introduction)
+- **POLAR** adds other orders for the lookups to DuckDB, and sends most rows through the best one. It's up to 9x faster, and never more than 7% slower, because it has a budget for trying. ([Justen et al. 2024](https://www.vldb.org/pvldb/vol17/p1350-justen.pdf), abstract and section 2)
+
+**A trap:** exact numbers for one plan make all plans look better that nobody has measured yet. IBM called that "fleeing from knowledge to ignorance". So we should compare measurements with measurements. (Leis et al. 2025, section 4.4)
 
 ## Where we can go further
 
 | | Others | Ours |
 |---|---|---|
-| **Structure** | Dozens of passes, each with its own walk | Two walks with everything at once |
-| **Decisions about data** | From estimates, before the query runs | From exact numbers, once a part is finished |
-| **Planning again** | Rarely, because it's expensive | After each part. It takes 0.1 ms |
-| **What a finished part tells** | Mostly filters for joins | Number of rows, smallest and largest values, whether keys are unique, whether there are any rows at all |
-| **Wrong decisions** | Stay until the end | Are noticed after the first rows, where possible |
+| **What's decided while it runs** | The join order, or how a join works | Everything that depends on data |
+| **From what** | Numbers of rows | Rows, facts such as unique keys, and measured time |
+| **When** | After a part, or in the middle of one | Both |
+| **Code** | Interpreted, or compiled once | Compiled for what's known by then |
 
-**Why this suits us:** our joins store all tables but one, one after the other, and the order is already chosen while the query runs. So the exact numbers cost nothing. We'd extend this from the order of joins to all other decisions.
+**Why this suits us:** our joins store all tables but one, one after the other, so the exact numbers cost nothing. Planning only takes 0.1 ms. And code is compiled for each part when it starts, so it can use everything that's known at that moment.
 
-Whether nobody else does it like that, we haven't checked beyond DuckDB, DataFusion and these papers.
+Whether nobody else does it like that, we haven't checked beyond the engines and papers in this note.
 
-## How it works
+## Before the query runs
 
-### Two walks
+### Facts and needs
 
-A statement is a list of [queries that read each other's results](20261225-subqueries-plan.md), where later ones read earlier ones. That's the order for both walks.
+A statement is a list of [queries that read each other's results](20261225-subqueries-plan.md), where later ones read earlier ones.
 
-**Up, from the tables: facts.** What's always true for the rows of each query:
+**Facts go up, from the tables.** They are always true for the rows of a query:
 
-- which columns together are unique
-- which columns are decided by others, such as the name of a customer by its number
-- bounds of values, and whether they can be null. That exists.
-- the most rows that there can be. That exists.
+- which columns together are unique, and which ones are decided by others, such as the name of a customer by its number
+- bounds of values, whether they can be null, and the most rows that there can be. These exist.
 - columns that are constant, such as the `'s'` that tells the sides of a `UNION ALL` apart
 - conditions that all rows pass
 
-**Down, from the result: needs.** What a query has to deliver, for all of its uses together:
+**Needs go down, from the result.** It's what a query has to deliver, for all of its uses together:
 
 - **which columns.** That exists.
-- **which rows:** the conditions of all uses, combined with `OR`. If one use has none, there's none.
-- **whether duplicates matter.** They don't below `DISTINCT`, `IN`, `EXISTS`, `min`, `max`, `count(DISTINCT)`, and `UNION`, `INTERSECT` and `EXCEPT` without `ALL`. They do below `sum`, `count`, `avg`, `LIMIT` and window functions.
-- **how many rows,** for a `LIMIT`
-- **whether the order matters**
+- **which rows:** the conditions of all uses, combined with `OR`
+- **whether duplicates matter.** They don't below `DISTINCT`, `IN`, `EXISTS`, `min`, `max`, `count(DISTINCT)`, and set operations without `ALL`. They do below `sum`, `count`, `avg`, `LIMIT` and window functions.
+- **how many rows,** for a `LIMIT`, and whether their order matters
+
+**Ideally, that's one walk up and one down.** But that isn't a goal in itself. (Kuba) If something changes that another rule could use, both run again, until nothing changes or the [time for planning](#how-long-planning-may-take) is over.
 
 ### What follows from them
 
@@ -128,20 +140,44 @@ A statement is a list of [queries that read each other's results](20261225-subqu
 | A side of a `UNION ALL` that can't have any rows disappears | constant columns, conditions | |
 | Sorting in a subquery disappears if nobody needs the order | order | partly |
 
-**Each optimization is a small function of its own,** which reads facts and needs and changes the plan. All of them are in one folder, `crates/compiler/src/optimizer/`, and what exists already moves there.
+**Each optimization is a small function of its own,** which reads facts and needs and changes the plan. All of them are in `crates/compiler/src/optimizer/`, and what exists already moves there.
 
-**Some things come before both walks,** because everything else relies on them: constants are calculated, simple subqueries are merged, outer joins become inner ones where that's the same, and joins that have to run on their own are split off. The last one happens twice today.
+**Some things come first,** because everything else relies on them: constants are calculated, simple subqueries are merged, outer joins become inner ones where that's the same, and joins that have to run on their own are split off. The last one happens twice today.
 
-### Decided while the query runs
+**Errors may disappear, but never appear.** If a row or group isn't needed, it depends on the plan whether its error is noticed. Kuba wants this leeway in general. The other direction is from Claude: a query that would work as it's written must not fail because of an optimization. For example, sums before a join take 128 bits, because some of them may not be needed.
 
-Planning only says what's possible. Which one it is, is decided from what's known at that moment:
+## While the query runs
 
-- **The order of joins.** That exists.
-- **A `WITH` once, or for each use:** if the uses need few of the same rows, or if it's only a cheap scan, then for each use.
-- **Filtering a subquery by the tables around it.** That exists for a subquery that's used once. Q95 needs it for a `WITH` that's used twice: DuckDB only looks at the 147 orders that are left.
-- **Grouping before or after a join,** see below.
+### After each part
 
-**After each part, the rest is planned again** with what's known now. If a finished table has no rows, everything that's joined with it disappears. If its key turned out to be unique, a join by it can't make more rows. If all rows have the same value in a column, it's a constant.
+**A part is something that ends with a stored result:** a table for a join, a grouping, a sort, or a sample. After each one, the rest is planned again, and what we learned becomes facts:
+
+| Learned | What it can change |
+|---|---|
+| Exact number of rows | The order of joins, and whether a table filters others. That exists for joins |
+| No rows at all | Everything that's joined with it disappears, and isn't even read |
+| Smallest and largest values | Row groups are skipped, and calculations get narrower. That exists for keys of joins |
+| Keys are unique | Lookups stop at the first match, and a join can't make more rows |
+| Only one value in a column | It's a constant |
+| How many rows share a key | Whether to group before the join |
+| Nanoseconds for each row | How long the rest will take, and so how much planning is worth |
+
+- **A `WITH` once, or for each use,** is decided like that as well: for each use if it's only a cheap scan, or if the uses need few of the same rows.
+- **What to run next is chosen for what we'd learn from it,** too. If two plans are close, and a small part would settle it, that one runs first. All plans need it anyway, so it's not wasted.
+
+### Within a part
+
+**The last part is often most of the work,** such as reading the largest table, looking up the others, and grouping. It consists of thousands of morsels, and each one only adds to the same groups or rows. So **each morsel can take another way,** and the result stays the same.
+
+- **Start with the best guess,** and measure the time for each row.
+- **If another way could be better, try it on a few morsels.** For example, another order of the lookups, or grouping before the join.
+- **Compare measured times,** and not numbers of rows. So caches, long strings and expensive filters are included. That also avoids the trap above, because both were measured.
+- **Keep looking from time to time,** because data changes in the middle of a table, such as with older and newer rows.
+- **A budget limits it:** trying things may take at most 5% of the time so far. In a query of a few milliseconds, there's nothing to try.
+
+We do this already for the order of filters, whether to filter first, and how to group. It's the [loose idea](../current_status.md#loose-ideas) of racing variants, for whole plans.
+
+**What it needs from the engine:** groups and stored rows have to look the same for all ways of a part. So how groups are laid out is fixed when it starts.
 
 ### Grouping before a join
 
@@ -152,49 +188,105 @@ SELECT p_name, sum(l_quantity) FROM part JOIN lineitem ON p_partkey = l_partkey 
 Here, `lineitem` can be grouped by `l_partkey` first. Then there's one row for each part instead of 30, which is looked up in the other tables, and the sums are put together at the end.
 
 - **It's a large gain or a large loss.** For [Fent and Neumann 2021](https://vldb.org/pvldb/vol14/p2383-fent.pdf), it made TPC-H's Q13 over 2x faster, and Q17 over 10x slower. (An agent read this.) DuckDB decides it from estimates.
-- **We can try it without much risk.** Our `GROUP BY` already starts with a small table for each thread, and stops grouping if few rows share a group. The same works in front of a join: if the first rows don't get fewer, the thread passes them on as they are. So a wrong guess only costs these first rows.
+- **It's the best first example for trying.** Our `GROUP BY` already starts with a small table for each thread, and stops grouping if few rows share a group. The same works in front of a join.
 - **The other half is for the largest table:** if the keys are columns of a table that's looked up, grouping by the number of its row is enough, and its texts are only read at the end. The agent for the slower queries builds that already. By hand, it takes 131 instead of 528 ms of CPU time in one case.
 
-## A test that we can't overfit to
+### How long planning may take
 
-[SQLStorm](https://github.com/SQL-Storm/SQLStorm) has 17,000 queries for TPC-H's tables, 15,000 for TPC-DS's, and 12,000 for the Join Order Benchmark's, all written by a language model. Its authors, who also made the Join Order Benchmark, want to make overfitting harder with it. It's under the MIT license. Before its authors used it, 116 of its queries crashed their own engine Umbra, and none did after.
+- **At the start,** we only know the sizes of tables. A quick plan is always made, in about 0.1 to 0.3 ms.
+- **After that, at most about 2% of the time that the rest will take.** So a query that needs another 10 s can spend 200 ms on larger samples, or on comparing more plans, and one that needs 5 ms gets nothing.
+- **Planning doesn't stop the other threads.** While one plans, the others work on something that's needed in any case.
 
-- **Not all queries make sense.** Its authors looked at 100 of them. 53 were right, 34 nearly right, and 13 wrong, such as with missing conditions for a join.
-- **For results:** compared with DuckDB, and with PostgreSQL where they differ. According to the paper, 5,664 of the 18,251 queries for its own data return something else in each engine, such as with a `LIMIT` and rows that are equal.
-- **For speed:** a part of the queries stays aside. We only look at the total for these, and never at a single one. They show whether something helps in general.
+### Seeing and repeating decisions
 
-**Every optimization can be switched off,** also single ones. Random queries then have to return the same with any of them, which finds mistakes without another engine. That's similar to what [Rigger and Su](https://arxiv.org/abs/2007.08292) did, who found 51 bugs in optimizers of other databases by rewriting queries so that these couldn't optimize them. (abstract only)
+- **Every decision is recorded:** what was known, what was chosen, and what came out. That's a part of the [debug logs](../current_status.md#loose-ideas) that Kuba suggested.
+- **Decisions can be forced.** Otherwise, a query that's slow or wrong once couldn't be repeated.
+
+## Sources that aren't files
+
+Kuba may want to read from remote databases such as PostgreSQL later. Nothing of that is built now, but these decisions keep it possible.
+
+**What would hurt us there:** today, we read a table again whenever that's cheap for a file. For example, for samples, for the keys that filter a subquery, and when a query starts again after an error, as some joins and subqueries do. With a remote table, that's slow, it puts load on somebody else's database, and the data may have changed in between.
+
+1. **A source says what it can take over,** and the optimizer asks: columns, conditions, a limit, an order, groupings, joins within the same database, and looking up a list of keys. OctoSQL does that for conditions, and returns those that it couldn't pass on. ([its interface](https://github.com/cube2222/octosql/blob/main/physical/physical.go))
+2. **It's asked for each expression,** and what's left stays with us. In ClickHouse's extension for PostgreSQL, a query takes about 80 ms if all of it is passed on, and minutes if a single part isn't. ([ClickHouse 2026](https://clickhouse.com/blog/postgres-fdw-pushdown-negotiation), read by an agent)
+3. **Only what means exactly the same is passed on.** Comparing text depends on the language settings of the other database, for example. PostgreSQL only sends functions to another PostgreSQL that always return the same. ([its documentation](https://www.postgresql.org/docs/current/postgres-fdw.html), section "Remote Query Optimization", read by an agent)
+4. **A source says whether it returns the same data again.** Files do. PostgreSQL does within one transaction, and other connections can [join its snapshot](https://duckdb.org/2022/09/30/postgres-scanner). If not, a table is only read once, and facts from another moment don't count.
+5. **Reading has a price:** the time until the first row, the time for each row, and whether samples are possible. Statistics from a remote database are only estimates, and never facts.
+6. **Trying things never causes more requests.** We only try different ways on rows that have arrived already.
+7. **Waiting isn't work.** Ten small remote tables one after the other would take ten times as long as all at once. So parts that don't need each other start together. S3 already needs that, and so do small local files.
+
+**The largest gain is there as well:** once a filtered table is finished, we know exactly how many keys it has. With 500 of them, we can ask the other database for just these rows, and with 5 million, we read all of its table. Others have to estimate that before they start. It's what [idea.md](../idea.md) asks for with large external tables, but in batches, and not once for each row.
+
+**For now, that means:** the optimizer gets this from the source, for memory, Parquet, JSON, CSV and S3. And tests have a source that's slow, counts requests, can only do some things, and refuses to be read twice.
+
+## How we don't overfit
+
+[SQLStorm](https://github.com/SQL-Storm/SQLStorm) has 17,000 queries for TPC-H's tables, 15,000 for TPC-DS's, and 12,000 for the Join Order Benchmark's, all written by a language model. Its authors, who also made the Join Order Benchmark, want to make overfitting harder with it. It's under the MIT license.
+
+**It can be overfitted to as well,** in spite of its size. It only has three databases here, and one model wrote all queries. They often join tables without any filter and return the top 10, which may be rare in practice. So:
+
+- **We only look at a tenth of the queries,** chosen at random once. For all others, we only see totals. If the tenth gets faster and the rest doesn't, that's overfitting.
+- **A wrong result is the only reason to look at another one.** It then moves to the open part.
+- **No constant is chosen with it.** These come from varied synthetic data, as [before](../clarifications.md#benchmarks-and-correctness).
+- **Each optimization needs a reason without SQLStorm,** and has to help, or at least not hurt, in the other benchmarks.
+- **Another database stays untouched until the end:** SQLStorm's own, with real data from Stack Overflow and 18,000 other queries. We only measure it when a large step is finished, and don't change anything for it.
+
+**Not all queries make sense.** Its authors looked at 100 of them. 53 were right, 34 nearly right, and 13 wrong, such as with missing conditions for a join.
+
+**How long it takes.** In our sample, a query took 0.13 s on average in our engine, with those that fail right away:
+
+| | Ours | DuckDB |
+|---|---|---|
+| 1,000 queries, for regular use | about 2 minutes | a few minutes, but only once, because we keep its times and results |
+| All 44,000, once each, with what runs today | about 1.6 hours | about 1.4 hours |
+
+So all of them are something for a night, now and then, mostly to check results.
+
+**Two more kinds of tests:**
+
+- **Every optimization can be switched off,** also single ones. Random queries then have to return the same with any of them. That finds mistakes without another engine. [Rigger and Su](https://arxiv.org/abs/2007.08292) found 51 bugs in optimizers of other databases with a similar idea. (abstract only)
+- **Decisions while a query runs are made at random,** also bad ones, and change after every morsel. The result has to stay the same.
 
 ## Steps
 
 | | What | Why in this order |
 |---|---|---|
-| **0** | SQLStorm as a test and a benchmark, with a part that stays aside | Shows what matters, before anything is built |
-| **1** | The new structure with both walks. Everything that exists moves there, and nothing gets faster | The largest risk, so without anything new |
+| **0** | A script that runs SQLStorm and compares results and times with DuckDB | Shows what matters, before anything is built |
+| **1** | The new structure, with facts and needs, and with what sources can do. Everything that exists moves there, and nothing gets faster | The largest risk, so without anything new |
 | **2** | Which rows are needed: `WITH`, `HAVING`, sides of a `UNION ALL` | There's an experiment that works |
 | **3** | Duplicates, unique and decided columns | Needs the structure |
-| **4** | Grouping before a join | Probably the largest gain on unseen queries |
-| **5** | Deciding and planning again while a query runs | Needs all of the others |
+| **4** | Planning again after each part, with everything that was learned, and a record of all decisions | Today that only exists for joins |
+| **5** | Trying different ways within a part. Grouping before a join is the first one | Probably the largest gain on unseen queries |
+| **6** | Time for planning that depends on the query, and choosing parts for what we learn | Fine-tuning, once the rest works |
 
-- **Step 0 can start now,** because it changes nothing in the engine.
 - **Steps 1 to 3 are for a single agent,** once the three that are running now are done. They change the same code.
-- **Step 4 could go to a second one,** because most of it is in the runtime.
+- **Steps 4 and 5 could go to a second one,** because most of it is in the runtime.
+- **After step 3 and step 5,** all benchmarks run, and the closed part of SQLStorm.
 
 ## Goals
 
-- **On SQLStorm, slower than DuckDB in at most 5%** of the queries, and never by more than 1.5x, except for very short ones.
+- **On the closed part of SQLStorm, slower than DuckDB in at most 5%** of the queries, and never by more than 1.5x, except for very short ones.
 - **All 13 pairs of the experiment** take at most 1.2 times as long as written by hand.
-- **Planning stays below 0.3 ms for half of TPC-DS's queries.** Today it's 0.1, and at most 0.8. Parsing takes about as long.
-- **No older query gets slower,** and nothing returns other results.
+- **Trying things never costs more than 5%,** also with data that's made to mislead it.
+- **Short queries don't get slower.** Half of TPC-DS's queries are planned in at most 0.3 ms at the start. Today it's 0.1, and at most 0.8.
+- **Nothing returns other results.**
 
 ## Not included
 
 - **E-graphs, or a search through many plans by costs.** We [decided](20261223-query-optimizer.md#rules-first-e-graphs-maybe-later) against e-graphs for now, and the papers say that estimates matter more than searching.
-- **Several join orders for parts of the same table,** for values that come very often. ([He et al. 2025](https://arxiv.org/abs/2510.25684), only the introduction)
+- **A source for PostgreSQL itself.**
+- **Several join orders for parts of the same table,** for values that come very often. ([He et al. 2025](https://arxiv.org/abs/2510.25684), only the introduction) It would fit to trying different ways, so maybe later.
 - **Remembering anything from one query to the next.**
 
-## Questions
+## Choices
 
-1. **Can we use SQLStorm like this?** It's 270 MB of queries in `local/`, and we already have the data. Its own dataset, from Stack Overflow, would be another 1 GB, and has much more text. I'd add that one later.
-2. **May an error disappear because of a filter?** Today, a sum that doesn't fit into 64 bits is an error, [even if `HAVING` would remove its group](../clarifications.md#code-generation). If a condition on a key is checked before grouping, that group is never added up, and there's no error. I'd allow that, as you did for joins. PostgreSQL moves such conditions as well.
-3. **Should step 0 start right away?** I'd do that myself, next to the three agents.
+Kuba decided on 2026-12-25:
+
+1. **SQLStorm is used,** as long as we don't overfit to it.
+2. **Errors may disappear** because of an optimization, in general.
+3. **Two walks aren't a must.** Planning should take a reasonable time, and quality matters more.
+4. **Planning again while a query runs** is worth going further with, also from measured performance, and by running one part before planning another one.
+5. **Remote databases** have to stay possible.
+
+**Still open:** whether this version is good to build, and whether the script of step 0 can be written now.

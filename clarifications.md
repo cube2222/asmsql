@@ -24,8 +24,9 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Rows per loop iteration and rows per batch start out as fixed sizes. The compiler may choose them per loop or pipeline later, but in the prototype this made [little difference](research/20261223-prototype-results.md#loop-shape).
 - The instruction encoder can be structured however works best. It doesn't have to follow the 2025 prototype.
 - Register allocation is one pass per loop. Long-lived values keep a register for the whole loop, and short-lived ones take any free register until their last use.
-- A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`, even if `HAVING` would remove it. There, sums take 128 bits, or 64 if statistics prove that's enough. Tables in memory have min/max statistics for this as well.
+- A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`. There, sums take 128 bits, or 64 if statistics prove that's enough. Tables in memory have min/max statistics for this as well.
 - Arithmetic on integers and decimals that overflows is an error too, such as `a + 1` for the largest integer. The check is left out where statistics prove that it can't happen. A row that a filter removes never causes an error.
+- Whether an error is noticed can depend on the plan, if it's in a row or group that the result doesn't need, such as a group that `HAVING` removes. That leaves the optimizer its freedom, in general. (Kuba, 2026-12-25)
 - A cast or calculation that fails in the key of a join is an error, and doesn't just mean that there's no match. But that's only for rows that we get to anyway. Rows that are skipped because of another table, or because a `LIMIT` has enough, aren't checked, so it can depend on the plan whether a query fails. That leaves the optimizer its freedom. For no match, there's `TRY_CAST`. Conditions in `WHERE` only fail for rows that have a match everywhere, because a join is a condition that can remove a row, like any other.
 - `avg` returns a 64-bit float. Its sum is exact and may be larger than 64 bits, and it's only divided at the end.
 - Strings take 16 bytes everywhere: the length, and then either the whole string if it has at most 12 bytes, or its first 4 bytes and an address.
@@ -38,6 +39,8 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Generated code is synchronous and never waits. Rust handles scheduling and IO around it.
 - Tokio does the IO, and separate threads of our own do the CPU work.
 - The optimizer starts out rule-based. E-graphs are deferred.
+- Queries are planned again while they run, from exact numbers and measured performance, instead of relying on estimates. How far that goes is in the [plan](research/20261225-optimizer-plan.md). Planning should take a reasonable time compared with the query. (Kuba, 2026-12-25)
+- Later, there may be sources such as a remote PostgreSQL. So decisions must not assume that reading a table again is cheap, or returns the same. (Kuba, 2026-12-25)
 - What's known about the number of rows are two separate things: the most that there can be, for everything that would give wrong results otherwise, and an estimate, which is only for speed.
 - Scans only read the fields that a query uses. The eventual optimizer has to make sure of that for all queries, not only simple ones.
 - Anything that has to wait mid-query, such as a lookup in an external database, splits the pipeline.
@@ -92,6 +95,7 @@ This file is written by Agents based on decisions made in conversations. Only de
   - Integer workloads in particular matter too.
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins. For joins, the Join Order Benchmark comes on top, because its real data is much harder to estimate.
 - Performance is compared with the latest versions of both DuckDB and DataFusion, compiled for the CPU that they run on, as our engine is. The official DuckDB only uses instructions that every ARM64 CPU has. (Kuba, 2026-12-25)
+- SQLStorm is used as well, with thousands of queries that we didn't write. It must not be overfitted to either, so we only look at a small part of its queries, and only at totals for the rest. (Kuba, 2026-12-25)
 - In-memory sources are used to benchmark operators without IO or decoding.
 - Where SQL leaves room, we check what DuckDB, DataFusion and PostgreSQL do. PostgreSQL is the gold standard for what queries mean. (Kuba) If they agree, that's a good reason to do the same. If they don't, we pick the more reasonable one, or something of our own. The [note on semantics](research/20261223-sql-semantics.md) lists what we found and chose.
 - The queries of TPC-DS are used as well, to test whether results are right. The focus is on analytical queries, so its part that changes data is left out.

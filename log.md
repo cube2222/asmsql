@@ -4,7 +4,7 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 
 ## 19:30: a plan for an optimizer, and a warning
 
-- **The [plan](research/20261225-optimizer-plan.md) is ready for you,** with three questions at the end.
+- **The [plan](research/20261225-optimizer-plan.md) is ready for you.** The second version has your feedback in it.
 - **On 108 queries that we've never seen, we're slower than DuckDB in 27.** They're from [SQLStorm](https://github.com/SQL-Storm/SQLStorm), a benchmark with thousands of queries written by a language model. So our own benchmarks look better than we are in general. Most of the slow ones join some tables and then group, and DuckDB groups before the join.
 - **The agent for the slower queries** leaves plans to the optimizer now, and works on how queries run.
 

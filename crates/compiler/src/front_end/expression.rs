@@ -97,9 +97,8 @@ impl<'a> Scope<'a> for GroupScope<'a> {
 pub struct AliasScope<'s, 'a> {
     pub input: &'s mut dyn Scope<'a>,
     pub outputs: &'s [Output],
-    /// Whether an alias is meant if the input has a column with the same name. That's the case in `ORDER BY`, which
-    /// is about the result. DuckDB and DataFusion agree if the name is all there is. In larger expressions, only
-    /// DataFusion does the same, but the name shouldn't suddenly mean something else there.
+    /// Whether an alias is meant if the input has a column with the same name. That's the case in `ORDER BY`, but only
+    /// if the name is all there is. In larger expressions, it's the column, as in PostgreSQL and DuckDB.
     pub alias_first: bool,
 }
 

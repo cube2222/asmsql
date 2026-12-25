@@ -306,7 +306,11 @@ impl<'a> Clauses<'a> {
         let sort: Vec<SortKey> = match self.order_by {
             Some(ast::OrderByKind::Expressions(keys)) => {
                 let mut scope = AliasScope { input: scope, outputs: &outputs, alias_first: true };
-                keys.iter().map(|key| sort_key(sorted_by(&key.expr, &mut scope)?, &key.options)).collect::<Result<_>>()?
+                let mut resolve = |key: &ast::OrderByExpr| {
+                    scope.alias_first = is_only_a_name(&key.expr);
+                    sort_key(sorted_by(&key.expr, &mut scope)?, &key.options)
+                };
+                keys.iter().map(&mut resolve).collect::<Result<_>>()?
             }
             Some(ast::OrderByKind::All(options)) => outputs.iter().map(|output| sort_key(output.expr.clone(), options)).collect::<Result<_>>()?,
             None => vec![],
@@ -392,6 +396,13 @@ fn number_of_rows(expr: &ast::Expr, around: Around) -> Result<Option<usize>> {
 fn at<T>(position: i128, items: &[T]) -> Result<&T> {
     let item = usize::try_from(position - 1).ok().and_then(|number| items.get(number));
     item.map_or_else(|| unsupported(format!("column {position} of the result, which has {}", items.len())), Ok)
+}
+
+fn is_only_a_name(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Nested(inner) => is_only_a_name(inner),
+        _ => matches!(expr, ast::Expr::Identifier(_)),
+    }
 }
 
 /// The expression for a key in `ORDER BY`, which can also be the position of a column in the result.
@@ -553,10 +564,14 @@ mod tests {
         let up = |expr| (expr, false, false);
         assert_eq!(keys("select a from ints order by a, v desc, 1 desc nulls first"), [up(int(0)), (long(1), true, false), (int(0), true, true)]);
         assert_eq!(keys("select v, a from ints order by all desc"), [(long(1), true, false), (int(0), true, false)]);
-        // An alias is meant before a column of the table. In DuckDB, that's only the case in the first query.
+        // If a name is all there is, an alias is meant before a column of the table.
         let less = |expr: Expr| up(compare(Comparison::Lt, expr, 5).unwrap());
         assert_eq!(keys("select a as v from ints order by v"), [up(int(0))]);
-        assert_eq!(keys("select a as v from ints order by v < 5"), [less(int(0))]);
+        assert_eq!(keys("select a as v from ints order by ((v))"), [up(int(0))]);
+        // In larger expressions, it's the column. As in PostgreSQL and DuckDB, unless there's only an alias.
+        assert_eq!(keys("select a as v from ints order by v < 5"), [less(long(1))]);
+        assert_eq!(keys("select a as x from ints order by x < 5"), [less(int(0))]);
+        assert!(matches!(plan("select sum(v) as v from ints group by a order by v + 1"), Err(Error::NotGrouped(_))));
         assert_eq!(keys("select a as x from ints order by X, v"), [up(int(0)), up(long(1))]);
         assert!(matches!(plan("select a as x from ints order by y"), Err(Error::UnknownColumn(_))));
 

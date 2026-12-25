@@ -92,6 +92,17 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 | Joined with 1M rows | 200 | 201 | 300 | 43 |
 | Joins on both sides, then `UNION ALL` | 264 | 136 | 206 | 40 |
 
+**What to do about a joined `UNION ALL`:** each side could be the last stage of a join, and all of them pass their rows on to the same groups. Nobody has started on that.
+
+**What didn't help:**
+
+- **An anti join for `EXCEPT` with two large sides,** with 585 against 428 ms for grouping.
+- **Filtering first if the smaller side has at least a quarter of the rows,** which was up to 1.8 times slower.
+
+**Not measured:** many columns, mostly nulls, files from PyArrow, and `INTERSECT ALL` and `EXCEPT ALL`, where rows of the result are repeated in Rust.
+
+**34 mistakes were put into the code on purpose,** also for the functions. 33 are noticed, three of them only since there are new tests, and the last one can't change a result.
+
 ## Queries without a table
 
 `SELECT 42` gets a table with one row and no columns, and `VALUES (1, 'a'), (2, 'b')` one in memory with these rows. Everything after that stays as it is, also `SELECT count(*)`, which is 1, and `WHERE`.

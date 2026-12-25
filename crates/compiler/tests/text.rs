@@ -443,7 +443,9 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
     match random.below(40) {
         0 => String::new(),
         1 => format!("  {text} "),
-        2 => ["nan", "-inf", "Infinity", "NULL", "1e400", "1e-400", ".5", "5.", "-", ".", "2147483648", "-2147483648", "9223372036854775808", "-9223372036854775808", "0000-01-01", "2023-02-29"][random.below(16)].into(),
+        2 => ["nan", "-inf", "Infinity", "NULL", "1e400", "1e-400", ".5", "5.", "-", ".", "2147483648", "-2147483648", "9223372036854775808", "-9223372036854775808", "0000-01-01", "2023-02-29",
+            // Just above the middle between two floats with 32 bits. With 64, that's gone.
+            "1.00000005960464478", "16777217.0000000001"][random.below(18)].into(),
         _ => text,
     }
 }

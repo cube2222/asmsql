@@ -72,6 +72,33 @@ No row of `o` has 99, so nothing has to be divided by 0. With `WHERE k < 50` at 
 
 For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](20261223-file-formats.md#delta-packed-integers), found on 2026-12-23)
 
+### An aggregate that isn't used can cause an internal error
+
+```sql
+-- a(k, x) with (1, 10), (2, 20), and b(k, x) with (1, 5), (1, 7)
+SELECT (SELECT max(x) FROM (SELECT max(x) AS x, count(*) AS n FROM b WHERE b.k = a.k) AS s) FROM a;
+-- INTERNAL Error: Attempted to access index 0 within vector of size 0
+```
+
+It needs the unused `count(*)`, and depends on the data. PostgreSQL 18.7 returns 7 and null. Found by a random query in our tests, on 2026-12-25.
+
+### `round` changes a number that's already rounded
+
+```sql
+SELECT round(98731019816893.97::DOUBLE, 2);  -- 98731019816893.95
+```
+
+The number has two digits after the point already, so it should stay as it is, and it does in Python. DataFusion 56.0.0 has the same mistake. Found while comparing our `round`, on 2026-12-25.
+
+### A subquery within an aggregate doesn't find the table around it
+
+```sql
+SELECT (SELECT max(a.x + (SELECT max(c.k) FROM c WHERE c.k = b.k)) FROM b) FROM a;
+-- Binder Error: Referenced table "b" not found!
+```
+
+Apart from its subquery, the argument of `max` is only about `a`. So our guess is that DuckDB takes it for an aggregate of the outer query, where `b` doesn't exist. PostgreSQL 18.7 runs it. Found by the agent that built our subqueries, on 2026-12-25.
+
 ## DataFusion
 
 ### `INTERSECT ALL` and `EXCEPT ALL` ignore how often a row occurs

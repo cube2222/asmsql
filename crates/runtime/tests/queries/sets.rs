@@ -200,6 +200,23 @@ fn rows_stay_in_order() {
     assert_eq!(rows("SELECT x FROM (SELECT x FROM a UNION ALL SELECT x FROM b) AS t WHERE x % 7 = 0 LIMIT 100 OFFSET 14250"), some[14_250..14_350]);
 }
 
+/// Row groups can be skipped if they can't have the best rows, but not if something could fail in any of the tables.
+#[test]
+fn skipped_rows_do_not_hide_failures() {
+    let directory = Directory::new("sets-failures");
+    let path = directory.0.join("t.parquet");
+    duckdb(&format!("COPY (SELECT range AS x FROM range(20000)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
+    let mut engine = Engine::new(Options { threads: 2, ..Default::default() });
+    engine.add("t", engine.open(&[&path]).unwrap());
+    let run = |sql: &str| engine.query(sql).map(|result| rows(&result));
+    let best = |y: &str| format!("SELECT x, x AS y FROM t UNION ALL SELECT x, {y} FROM t ORDER BY x, y LIMIT 3");
+    assert_eq!(run(&best("x + 1")).unwrap(), [[Some(0), Some(0)], [Some(0), Some(1)], [Some(1), Some(1)]]);
+    // That's 0 in the last row.
+    assert!(matches!(run(&best("10 // (x - 19999)")), Err(runtime::Error::Compiler(Error::DivisionByZero))));
+    let last = "SELECT x FROM t WHERE 10 // (x - 19999) < 5 UNION ALL SELECT x FROM t ORDER BY x LIMIT 3";
+    assert!(matches!(run(last), Err(runtime::Error::Compiler(Error::DivisionByZero))));
+}
+
 /// People generate such queries.
 #[test]
 fn many_sides() {

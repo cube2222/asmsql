@@ -630,8 +630,8 @@ impl Inputs {
 
     /// A single row without columns.
     fn add_row(&mut self) -> JoinTree {
-        let schema = Schema { most_rows: 1, estimated_rows: 1, columns: vec![], unsupported: vec![] };
-        self.add_table(Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), schema).1
+        let (origin, schema) = Constants::row();
+        self.add_table(origin, schema).1
     }
 
     /// Without any yet.

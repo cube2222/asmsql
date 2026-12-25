@@ -493,7 +493,9 @@ mod tests {
             let count = if below(2) == 0 { 2 + below(3) } else { 5 + below(4) };
             let mut others: Vec<&str> = sizes.iter().map(|(name, _)| *name).collect();
             let names: Vec<&str> = (0..count).map(|_| others.swap_remove(below(others.len()))).collect();
-            let mut from = names[0].to_string();
+            // Now and then, the first one isn't a table, but a single row. Then some joins have no table on the left.
+            let has_row = below(6) == 0;
+            let mut from = if has_row { format!("(SELECT 3 AS x, 4 AS y, 5 AS z) AS {}", names[0]) } else { names[0].to_string() };
             let mut visible = vec![names[0]];
             // Often a full join at the end, after several inner ones, because more has to be done before that. All others run on their own.
             let ends_with_full = below(3) == 0;
@@ -523,15 +525,12 @@ mod tests {
             };
             println!("{from}");
             let query = crate::parse(&format!("SELECT count(*), sum(z1) FROM (SELECT {}.z AS z1 FROM {from})", visible[0]), schema).unwrap();
-            let joins = match Joins::new(&query.plan, u32::MAX) {
-                Ok(joins) => joins.unwrap(),
-                Err(error) => {
-                    // Its parts can run on their own.
-                    assert!(error.to_string().contains("combination"), "{from}: {error}");
-                    let plan = query.plan.with_separate_joins();
-                    Joins::new(&plan, u32::MAX).unwrap_or_else(|error| panic!("{from}: {error}")).unwrap()
-                }
-            };
+            if !has_row && let Err(error) = Joins::new(&query.plan, u32::MAX) {
+                // Its parts can run on their own.
+                assert!(error.to_string().contains("combination"), "{from}: {error}");
+            }
+            // It's only a single table if there's nothing else than that row.
+            let Some(joins) = Joins::new(&query.plan.with_separate_joins(), u32::MAX).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
             let last = (below(3) == 0).then(|| below(joins.tables.len()));
             let mut done = vec![];
             loop {

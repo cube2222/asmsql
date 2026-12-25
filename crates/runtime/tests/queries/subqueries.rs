@@ -1024,6 +1024,18 @@ fn queries_without_a_table() {
         "SELECT * FROM (VALUES ((SELECT max(x) FROM a), 1 + 1), (5, (SELECT count(*) FROM b)))",
         "SELECT 2 * (SELECT 21), (SELECT count(*) FROM a), EXISTS (SELECT 1)",
         "SELECT s.n, a.id FROM a, (SELECT 3 AS n) AS s WHERE a.k = s.n",
+        // Joins whose left side has no table, but still a row.
+        "SELECT 1 WHERE 5 IN (SELECT x FROM a)",
+        "SELECT 1 WHERE 3 IN (SELECT id FROM a)",
+        "SELECT 1 WHERE -5 NOT IN (SELECT id FROM a)",
+        "SELECT 1 WHERE -5 NOT IN (SELECT x FROM a)",
+        "SELECT 3 IN (SELECT id FROM a), NULL IN (SELECT id FROM a), 3 NOT IN (SELECT id FROM a WHERE false)",
+        "SELECT * FROM (SELECT 7 AS s) t WHERE s IN (SELECT x FROM b)",
+        "SELECT * FROM (SELECT 3 AS s) t WHERE s IN (SELECT id FROM a) AND s NOT IN (SELECT id FROM b WHERE id > 100) AND NOT EXISTS (SELECT * FROM a WHERE a.id = -s)",
+        "SELECT s, (SELECT count(*) FROM a WHERE a.id < s) FROM (SELECT 3 AS s) t WHERE s NOT IN (SELECT a.id + 100 FROM a JOIN b ON a.k = b.k)",
+        "SELECT s, n FROM (SELECT 3 AS s) t LEFT JOIN (SELECT 4 AS n) u ON s < n AND n IN (SELECT id FROM a)",
+        "SELECT a.id, n FROM a, LATERAL (SELECT a.id + 1 AS n WHERE 3 IN (SELECT id FROM b)) s",
+        "SELECT count(*) FROM (SELECT 1 AS one WHERE 5 IN (SELECT id FROM a) UNION ALL SELECT 2 WHERE 6 NOT IN (SELECT id FROM a))",
     ]);
 }
 

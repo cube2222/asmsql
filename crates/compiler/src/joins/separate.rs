@@ -7,13 +7,13 @@
 //! ```
 
 use super::split::{Split, Stop};
-use crate::{Column, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Schema, Type, program::operators};
+use crate::{Column, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Schema, Type, program::operators};
 use std::collections::BTreeSet;
 
 impl Plan {
     /// The same query, where all joins are possible without the result of others.
     pub fn with_separate_joins(self) -> Plan {
-        let mut plan = self.without_nullable_in();
+        let mut plan = self.with_rows().without_nullable_in();
         while let Plan::Join { inputs, tree } = plan.source() {
             let (mut split, tree) = Split::new(inputs, tree);
             // Everything else that isn't possible will fail when it runs.
@@ -23,6 +23,15 @@ impl Plan {
             plan = separate;
         }
         plan
+    }
+
+    /// Both sides of a join need a table that can look up rows, or whose rows can be looked up. If a side doesn't have any, as in
+    /// `SELECT 1 WHERE 5 IN (SELECT x FROM t)`, it still has a single row.
+    fn with_rows(mut self) -> Plan {
+        if let Plan::Join { inputs, tree } = self.source_mut() {
+            tree.add_rows(inputs);
+        }
+        self
     }
 
     /// Splits joins that say whether something is `IN` another table, if that can be null: one says whether there's a match, and others
@@ -192,6 +201,26 @@ impl JoinTree {
     /// Whether it only filters the rows of another part. Such a filter can also be about other tables.
     fn is_filter(&self) -> bool {
         matches!(self, JoinTree::Inner { parts, .. } if parts.len() == 1)
+    }
+
+    /// See [`Plan::with_rows`].
+    fn add_rows(&mut self, inputs: &mut Vec<JoinInput>) {
+        match self {
+            JoinTree::Table(_) => {}
+            JoinTree::Inner { parts, .. } => parts.iter_mut().for_each(|part| part.add_rows(inputs)),
+            JoinTree::Other { left, right, .. } => {
+                for side in [left, right] {
+                    side.add_rows(inputs);
+                    if side.tables().is_empty() {
+                        let (origin, schema) = Constants::row();
+                        inputs.push(JoinInput::Table { origin, schema });
+                        // It may still have conditions.
+                        let empty = std::mem::replace(&mut **side, JoinTree::Table(inputs.len() - 1));
+                        **side = JoinTree::Inner { parts: vec![JoinTree::Table(inputs.len() - 1), empty], on: None };
+                    }
+                }
+            }
+        }
     }
 
     /// The part with exactly these tables, without filters above all of them.

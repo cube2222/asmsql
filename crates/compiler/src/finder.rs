@@ -678,7 +678,7 @@ impl Slots<'_> {
             let [first, _] = load(f, at);
             let rests = load(f, at + 1).map(|rest| f.variable(rest));
             let first = f.variable(first);
-            branch_if_different(f, first, rests, to);
+            branch_if_different(f, first, rests, true, to);
         }
     }
 }

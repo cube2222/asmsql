@@ -13,13 +13,15 @@ use std::{array::from_fn, mem::offset_of};
 /// CPU doesn't have to guess how long they are.
 const STEP: usize = 64;
 
-/// Up to this many bytes are compared without reading any others. If the text is in memory that isn't in the cache, reading a whole
-/// step could mean waiting for another cache line.
+/// Up to this many bytes can be compared without reading any others.
 const FEW: usize = 32;
 
 /// Emits the comparison of two texts with the same first number, given their second ones. Jumps if they are different.
 /// This starts new blocks.
-pub fn branch_if_different(f: &mut Builder, first: Var<X>, rests: [Var<X>; 2], to: Label) {
+///
+/// `is_far` means that one of them probably isn't in the cache. Then a whole step could mean waiting for another cache line, so it's
+/// worth it to look whether there are only a few bytes.
+pub fn branch_if_different(f: &mut Builder, first: Var<X>, rests: [Var<X>; 2], is_far: bool, to: Label) {
     let (long, same) = (f.label(), f.label());
     let len = length(f, first);
     let left = f.variable(len);
@@ -33,27 +35,26 @@ pub fn branch_if_different(f: &mut Builder, first: Var<X>, rests: [Var<X>; 2], t
         let start = address(f, rest);
         f.variable(start)
     });
-    let many = f.label();
-    f.branch_x_imm(left, Cond::Above, FEW, many);
-    // The first 16 bytes, and the last ones. If there are fewer than 16, both are the same, and some don't count.
-    let bytes = f.constant::<X>(16);
-    let end = f.sub_or_zero_x(left, bytes);
-    let [first, last] = [None, Some(end)].map(|at| {
-        let [left, right] = sides.map(|side| match at {
-            None => f.ldr_q(side, 0),
-            Some(at) => f.ldr_q_byte(side, at),
+    if is_far {
+        let many = f.label();
+        f.branch_x_imm(left, Cond::Above, FEW, many);
+        // The first 16 bytes, and the last ones. If there are fewer than 16, both are the same, and some don't count.
+        let bytes = f.constant::<X>(16);
+        let end = f.sub_or_zero_x(left, bytes);
+        let [start, end] = [None, Some(end)].map(|at| {
+            let [left, right] = sides.map(|side| match at {
+                None => f.ldr_q(side, 0),
+                Some(at) => f.ldr_q_byte(side, at),
+            });
+            f.eor::<Q>(left, right)
         });
-        f.eor::<Q>(left, right)
-    });
-    let bits = f.orr::<Q>(first, last);
-    let [inside]: [_; 1] = first_bytes(f, left);
-    let bits = f.and::<Q>(bits, inside);
-    let halves = [f.fmov_x_d(bits.cast()), f.umov_x_high(bits.cast::<D2>())];
-    let any = f.orr_x(halves[0], halves[1]);
-    f.branch_not_zero(any, to);
-    f.jump(same);
-
-    f.place(many);
+        let bits = f.orr::<Q>(start, end);
+        let [inside]: [_; 1] = first_bytes(f, left);
+        let bits = f.and::<Q>(bits, inside);
+        branch_if_any(f, bits, to);
+        f.jump(same);
+        f.place(many);
+    }
     let differences = |f: &mut Builder| -> [Val<Q>; 4] {
         let [left, right] = sides.map(|side| load(f, side));
         from_fn(|i| f.eor(left[i], right[i]))
@@ -81,10 +82,15 @@ pub fn branch_if_different(f: &mut Builder, first: Var<X>, rests: [Var<X>; 2], t
     let bits = from_fn(|i| f.and::<Q>(bits[i], inside[i]));
     let any = any_of(f, bits);
     let any: Val<Q> = f.orr(all, any);
-    let halves = [f.fmov_x_d(any.cast()), f.umov_x_high(any.cast::<D2>())];
+    branch_if_any(f, any, to);
+    f.place(same);
+}
+
+/// Jumps if any of the bits are set.
+fn branch_if_any(f: &mut Builder, bits: Val<Q>, to: Label) {
+    let halves = [f.fmov_x_d(bits.cast()), f.umov_x_high(bits.cast::<D2>())];
     let any = f.orr_x(halves[0], halves[1]);
     f.branch_not_zero(any, to);
-    f.place(same);
 }
 
 fn load(f: &mut Builder, from: Var<P>) -> [Val<Q>; 4] {

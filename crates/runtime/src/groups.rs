@@ -48,6 +48,9 @@ pub struct GroupOptions {
     /// Partitions are split if merging them takes a larger table than this, in bytes, so that they stay
     /// in the cache.
     pub merge_size: usize,
+    /// With at least this many groups per 100 rows in a full table, it isn't worth having. Then the next rows go straight to partitions, and
+    /// groups that other groupings are waiting for aren't [passed on](Grouping::passes_on) yet. If it's more than 100, neither ever happens.
+    pub few_shared: usize,
     /// Which bits of the hashes to use.
     pub hash_mask: u32,
     pub merge_early: MergeEarly,
@@ -65,14 +68,14 @@ pub enum Strategy {
 
 impl Default for GroupOptions {
     fn default() -> Self {
-        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded }
+        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, few_shared: FEW_SHARED, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded }
     }
 }
 
 /// How many bits of the hash choose the partition in the first phase.
 const PARTITION_BITS: usize = 8;
-/// With at least this many groups per 100 rows in a full table, it isn't worth having. Even fewer would be
-/// better if all groups are about equally large, but worse if a few of them have most of the rows.
+/// The usual value of [`GroupOptions::few_shared`]. Even fewer would be better if all groups are about equally large, but worse if a few of
+/// them have most of the rows.
 const FEW_SHARED: usize = 40;
 /// After this many rows that go straight to the partitions, a thread looks how even they are.
 const WINDOW: usize = 16 * BATCH;
@@ -282,9 +285,9 @@ impl Table<'_> {
         self.memory.len() * 8
     }
 
-    /// Whether at least half of the slots stay empty after adding this many groups.
+    /// Whether at least half of the slots stay empty after adding this many groups. Without keys, there's only one, and always a place for it.
     fn has_room(&self, groups: usize) -> bool {
-        (self.used + groups) * 2 <= self.slots
+        self.layout.keys == 0 || (self.used + groups) * 2 <= self.slots
     }
 
     fn pointer(&self, slot: usize) -> *const u8 {
@@ -344,9 +347,10 @@ impl Table<'_> {
 
     /// The slots that can have groups of a part.
     fn part(&self, part: Part) -> [Range<usize>; 3] {
-        // With fewer slots than parts, several of them have the same one.
-        let start = part.number * self.slots >> part.bits;
-        let own = start..((part.number + 1) * self.slots >> part.bits).max(start + 1);
+        // With fewer slots than parts, several of them start with the same one, and only the last of these has it as its own. For the others,
+        // it's the first one after that.
+        let start = |number: usize| number * self.slots >> part.bits;
+        let own = start(part.number)..start(part.number + 1);
         if part.bits == 0 {
             return [own, 0..0, 0..0];
         }
@@ -600,7 +604,7 @@ impl<'a> Collector<'a> {
             return self.shared.grow(&mut self.table, Part::ALL);
         }
         self.was_full = true;
-        let few_share = self.table.used * 100 >= self.rows * FEW_SHARED;
+        let few_share = self.table.used * 100 >= self.rows * options.few_shared;
         // If few rows share a group, partitions could still have far fewer groups, and all others would have more to do without them.
         if self.shared.grouping.passes_on && !few_share {
             return self.pass_on();

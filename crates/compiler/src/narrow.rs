@@ -176,5 +176,9 @@ mod tests {
         // Which rows count for these has to be decided first.
         assert_eq!(filtered("SELECT k, max(x) FROM b GROUP BY k", 1), None);
         assert_eq!(filtered("SELECT k FROM b ORDER BY x LIMIT 5", 0), None);
+        // Only if all sets have the key. Otherwise, some groups are also about rows without a match.
+        assert!(filtered("SELECT k, x, count(*) FROM b GROUP BY GROUPING SETS ((k, x), (k))", 0).is_some());
+        assert_eq!(filtered("SELECT k, x, count(*) FROM b GROUP BY GROUPING SETS ((k, x), (k))", 1), None);
+        assert_eq!(filtered("SELECT k, count(*) FROM b GROUP BY ROLLUP (k)", 0), None);
     }
 }

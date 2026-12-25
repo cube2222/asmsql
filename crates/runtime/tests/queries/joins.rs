@@ -696,6 +696,8 @@ fn ranges_over_large_tables() {
         "SELECT count(*), sum(s), min(s), max(s) FROM (SELECT (SELECT sum(f.v) FROM few AS f WHERE f.k = l.k AND f.y < l.y) AS s FROM large AS l)",
         "SELECT count(*), sum(s), min(s), max(s) FROM (SELECT (SELECT count(*) FROM few AS f WHERE f.y >= l.y) AS s FROM large AS l)",
         "SELECT t.k, t.y, count(*), sum(f.v) FROM ties AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k, t.y",
+        "SELECT t.k, t.y, count(*), sum(f.v) FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k, t.y",
+        "SELECT t.k, t.y, count(*), sum(f.v) FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY ROLLUP (t.k, t.y)",
         "SELECT l.k, l.y, count(*), max(f.v) FROM large AS l JOIN few AS f ON f.k = l.k AND f.y > l.y WHERE l.y > 900000 GROUP BY l.k, l.y",
         // Several of their rows are in one group, so these do need the pairs.
         "SELECT t.k, count(*), sum(f.v) FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k",

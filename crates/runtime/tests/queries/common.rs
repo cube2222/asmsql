@@ -25,7 +25,7 @@ pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
     let options = [
         ("default", GroupOptions::default()),
         ("tiny tables", groups(Strategy::Adaptive, large, all)),
-        ("tiny tables, never direct, always split", groups(Strategy::Aggregate, 1, all)),
+        ("tiny tables, never direct, always passes on, always split", GroupOptions { few_shared: 101, ..groups(Strategy::Aggregate, 1, all) }),
         ("always direct, always split", groups(Strategy::Partition, 1, all)),
         // Only 4 partitions, so they often turn out to be too large.
         ("large partitions", groups(Strategy::Partition, 1 << 17, 0xc0ff_ffff)),

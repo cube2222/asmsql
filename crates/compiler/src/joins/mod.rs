@@ -40,7 +40,7 @@ mod tree;
 pub use progress::Progress;
 pub use rule::{Estimates, Left};
 
-use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange, Type};
+use crate::{Bounds, Expr, Pipelines, Plan, Schema, StoredOrder, TextRange, Type};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -165,8 +165,8 @@ pub struct Finished {
     pub rows: usize,
     /// The most rows that have the same key.
     pub most_matches: usize,
-    /// What the rows with the same key are sorted by, if they are. It's a number of this table.
-    pub order: Option<Expr>,
+    /// What the rows with the same key are sorted by, if they are.
+    pub order: Option<StoredOrder>,
     /// Roughly how many nanoseconds it takes to look up a key.
     pub lookup_time: f64,
     /// What's known about the values of its keys. See [`Stage::keys`].
@@ -375,7 +375,7 @@ mod tests {
     /// They are checked where they meet for the first time.
     #[test]
     fn conditions_about_several_tables() {
-        let from = "a, b, c, d WHERE a.x = b.x AND b.y = c.y AND c.z = d.z AND a.z < b.z AND a.y < d.y AND a.z + d.x > 7";
+        let from = "a, b, c, d WHERE a.x = b.x AND b.y = c.y AND c.z = d.z AND a.z < b.z AND a.y < d.y AND a.z * d.x * d.z > 7";
         let joins = joins(from, &[("a", 10), ("b", 20), ("c", 30), ("d", 40)]);
         let stages = joins.smallest_first(&[], None, &Sizes(&joins));
         assert_eq!(stages.iter().map(|stage| stage.table).collect::<Vec<_>>(), [0, 1, 2, 3]);

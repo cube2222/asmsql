@@ -34,9 +34,11 @@ fn table(rows: &[Row]) -> Table {
 /// Conditions in SQL, and what they are for a pair of rows.
 type Condition = (&'static str, fn(&Row, &Row) -> bool);
 
-const CONDITIONS: [Condition; 7] = [
+const CONDITIONS: [Condition; 9] = [
     ("a.k = b.k", |a, b| a.0.is_some() && a.0 == b.0),
     ("a.k = b.k AND a.v < b.v", |a, b| a.0.is_some() && a.0 == b.0 && a.2 < b.2),
+    ("a.k = b.k AND a.x < b.v", |a, b| a.0.is_some() && a.0 == b.0 && a.1.is_some_and(|x| x < b.2)),
+    ("a.k = b.k AND b.x BETWEEN a.x - 1 AND a.x + 2", |a, b| a.0.is_some() && a.0 == b.0 && a.1.zip(b.1).is_some_and(|(a, b)| (a - 1..=a + 2).contains(&b))),
     ("a.k = b.k AND a.v <> b.v AND b.v % 2 = 0", |a, b| a.0.is_some() && a.0 == b.0 && a.2 != b.2 && b.2 % 2 == 0),
     ("a.v < b.v", |a, b| a.2 < b.2),
     ("a.v % 3 = 0", |a, _| a.2 % 3 == 0),
@@ -55,14 +57,14 @@ fn any(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
 
 fn rules(seed: u64) -> Vec<JoinRule> {
     let mut rules = vec![JoinOptions::default().rule];
-    rules.extend((0..2).map(orders::with_last));
+    rules.extend((0..3).map(orders::with_last));
     rules.extend((0..3).map(|i| orders::random_rule(seed + i)));
     rules
 }
 
 /// The rows of a plan in all kinds of orders, which have to be the same.
-fn run(plan: &Plan, a: &[Row], b: &[Row], seed: u64) -> Result<Vec<Vec<Option<i64>>>, String> {
-    let tables = [Arc::new(table(a)), Arc::new(table(b))];
+fn run(plan: &Plan, tables: &[&[Row]], seed: u64) -> Result<Vec<Vec<Option<i64>>>, String> {
+    let tables: Vec<Arc<Table>> = tables.iter().map(|rows| Arc::new(table(rows))).collect();
     let results = rules(seed).into_iter().enumerate().map(|(i, rule)| {
         let joins = JoinOptions { rule, always_sorts: i % 2 == 1, ..Default::default() };
         let engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
@@ -81,10 +83,10 @@ fn run(plan: &Plan, a: &[Row], b: &[Row], seed: u64) -> Result<Vec<Vec<Option<i6
     results.into_iter().next().unwrap()
 }
 
-/// `SELECT a.v FROM a SEMI JOIN b ON ...` with another kind of join.
-fn plan(on: &str, a: &[Row], b: &[Row], change: impl FnOnce(Vec<JoinInput>, JoinTree) -> (Vec<JoinInput>, JoinTree, Vec<Expr>)) -> Plan {
-    let schema = |name: &str| Ok::<_, compiler::Error>(table(if name == "a" { a } else { b }).schema());
-    let mut query = compiler::parse(&format!("SELECT a.v FROM a SEMI JOIN b ON {on}"), schema).unwrap();
+/// `SELECT a.v FROM a ...` with other kinds of joins. The tables are `a`, `b` and `c`.
+fn plan(joins: &str, tables: &[&[Row]], change: impl FnOnce(Vec<JoinInput>, JoinTree) -> (Vec<JoinInput>, JoinTree, Vec<Expr>)) -> Plan {
+    let schema = |name: &str| Ok::<_, compiler::Error>(table(tables[(name.as_bytes()[0] - b'a') as usize]).schema());
+    let mut query = compiler::parse(&format!("SELECT a.v FROM a {joins}"), schema).unwrap();
     let Plan::Join { inputs, tree } = query.plan.source_mut() else { panic!("it has a join") };
     let (new_inputs, new_tree, more) = change(inputs.clone(), tree.clone());
     (*inputs, *tree) = (new_inputs, new_tree);
@@ -127,7 +129,7 @@ fn marks_and_in() {
         ];
         for (condition, passes) in conditions {
             let with_mark = condition.is_none() || random.below(2) == 0;
-            let plan = plan(on, &a, &b, |mut inputs, tree| {
+            let plan = plan(&format!("SEMI JOIN b ON {on}"), &[&a, &b], |mut inputs, tree| {
                 inputs.push(JoinInput::Match);
                 let tree = with_kind(tree, kind.clone());
                 let tree = match condition.clone() {
@@ -140,10 +142,39 @@ fn marks_and_in() {
             let expected: Vec<Vec<Option<i64>>> = expected.map(|(row, mark)| [Some(row.2)].into_iter().chain(with_mark.then_some(mark.map(i64::from))).collect()).collect();
             nulls += a.iter().filter(|row| value(row).is_none()).count();
             found += expected.len();
-            assert_eq!(run(&plan, &a, &b, round).unwrap(), expected, "{on}, in: {is_in}, {condition:?}, {} and {} rows", a.len(), b.len());
+            assert_eq!(run(&plan, &[&a, &b], round).unwrap(), expected, "{on}, in: {is_in}, {condition:?}, {} and {} rows", a.len(), b.len());
         }
     }
     assert!(nulls > 100 && found > 1000, "{nulls} {found}");
+}
+
+/// Two of them look for the same rows of a stored table, and often by the same key. Only some have a condition about a range next to that,
+/// which can be null for rows that the other one still has to find.
+#[test]
+fn several_marks() {
+    let mut random = Random(3);
+    let mut found = [0, 0];
+    for round in 0..150 {
+        let [a, b, c] = [0; 3].map(|_| random.rows(round % 4 > 0));
+        let conditions = [0; 2].map(|_| CONDITIONS[random.below(CONDITIONS.len())]);
+        if conditions.iter().zip([&b, &c]).any(|((on, _), other)| a.len() * other.len() > 100_000 && !on.starts_with("a.k = b.k")) {
+            continue;
+        }
+        let [on_b, on_c] = conditions.map(|(on, _)| on);
+        let joins = format!("SEMI JOIN b ON {on_b} SEMI JOIN c ON {}", on_c.replace("b.", "c."));
+        let marks = [9, 10].map(|column| Expr::column(column, Type::Boolean));
+        let plan = plan(&joins, &[&a, &b, &c], |mut inputs, tree| {
+            inputs.extend([JoinInput::Match, JoinInput::Match]);
+            let JoinTree::Other { left, right, on, .. } = tree else { panic!("it's a semi join") };
+            let left = Box::new(with_kind(*left, JoinKind::Mark(3)));
+            (inputs, JoinTree::Other { kind: JoinKind::Mark(4), left, right, on }, marks.to_vec())
+        });
+        let mark = |row: &Row, number: usize| [&b, &c][number].iter().any(|other| conditions[number].1(row, other));
+        let expected: Vec<Vec<Option<i64>>> = a.iter().map(|row| vec![Some(row.2), Some(mark(row, 0) as i64), Some(mark(row, 1) as i64)]).collect();
+        (0..2).for_each(|number| found[number] += a.iter().filter(|row| row.1.is_none() && mark(row, number)).count());
+        assert_eq!(run(&plan, &[&a, &b, &c], round).unwrap(), expected, "{joins}, {}, {} and {} rows", a.len(), b.len(), c.len());
+    }
+    assert!(found.iter().all(|found| *found > 100), "{found:?}");
 }
 
 #[test]
@@ -156,10 +187,10 @@ fn single_matches() {
         if a.len() * b.len() > 100_000 && !on.starts_with("a.k = b.k") {
             continue;
         }
-        let plan = plan(on, &a, &b, |inputs, tree| (inputs, with_kind(tree, JoinKind::Single), vec![Expr::column(5, Type::Int64)]));
+        let plan = plan(&format!("SEMI JOIN b ON {on}"), &[&a, &b], |inputs, tree| (inputs, with_kind(tree, JoinKind::Single), vec![Expr::column(5, Type::Int64)]));
         let all: Vec<Vec<i64>> = a.iter().map(|row| b.iter().filter(|other| matches(row, other)).map(|other| other.2).collect()).collect();
         let context = format!("{on}, {} and {} rows", a.len(), b.len());
-        let result = run(&plan, &a, &b, round);
+        let result = run(&plan, &[&a, &b], round);
         if all.iter().any(|matches| matches.len() > 1) {
             errors += 1;
             assert_eq!(result.unwrap_err(), Error::from(compiler::Error::SeveralRows).to_string(), "{context}");

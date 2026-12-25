@@ -18,21 +18,41 @@ use std::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-/// One for each row that has a match. If it's enough to have the same key, for each key.
+/// Which rows of a table have a match.
 pub struct Marks<'m> {
     marks: Vec<AtomicU32>,
-    of_keys: bool,
+    kind: Kind,
+    /// If rows are marked one by one, the first one of each key that may not be marked yet, or the end of the key.
+    next: Vec<AtomicU32>,
     /// Also for a number for each row, once all marks are there.
     pub reservation: Reservation<'m>,
 }
 
+/// What the marks are.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// 1 for each key with a match, if that's enough for all rows with that key.
+    Keys,
+    /// 1 for each row with a match.
+    Rows,
+    /// If all rows in some ranges have a match: for each row, where the longest range that starts there ends. So it doesn't matter how
+    /// many rows are in them.
+    Ranges,
+}
+
 impl<'m> Marks<'m> {
-    /// `for_rows` says whether rows with the same key can differ.
-    pub fn new(table: &StoredTable, for_rows: bool, memory: &'m QueryMemory) -> Result<Self> {
-        let of_keys = !for_rows && table.starts().is_some();
-        let count = if of_keys { table.no_match() as usize } else { table.rows };
-        let reservation = memory.reserve((count + table.rows) * size_of::<u32>())?;
-        Ok(Marks { marks: (0..count).map(|_| AtomicU32::new(0)).collect(), of_keys, reservation })
+    /// `check` is what a row and a match need apart from having the same key.
+    pub fn new(table: &StoredTable, check: Option<&Check>, memory: &'m QueryMemory) -> Result<Self> {
+        let kind = match (check, table.starts()) {
+            (None, Some(_)) => Kind::Keys,
+            (Some(check), _) if !check.has_filter() => Kind::Ranges,
+            _ => Kind::Rows,
+        };
+        let count = if kind == Kind::Keys { table.no_match() as usize } else { table.rows };
+        let starts = table.starts().filter(|_| kind == Kind::Rows).map_or(&[][..], |starts| &starts[..table.no_match() as usize]);
+        let reservation = memory.reserve((count + starts.len() + table.rows) * size_of::<u32>())?;
+        let next = starts.iter().map(|start| AtomicU32::new(*start)).collect();
+        Ok(Marks { marks: (0..count).map(|_| AtomicU32::new(0)).collect(), kind, next, reservation })
     }
 
     /// Marks all rows with these keys, apart from the number that stands for no match.
@@ -50,21 +70,48 @@ impl<'m> Marks<'m> {
         }
     }
 
+    /// Marks all rows in a range.
+    pub fn add_range(&self, start: u32, end: u32) {
+        if start < end && self.marks[start as usize].load(Relaxed) < end {
+            self.marks[start as usize].fetch_max(end, Relaxed);
+        }
+    }
+
     fn has(&self, row: u32) -> bool {
         self.marks[row as usize].load(Relaxed) == 1
     }
 
+    /// Whether all rows with a key are marked.
+    fn has_all(&self, key: u32, starts: Option<&[u32]>) -> bool {
+        let Some(starts) = starts else { return self.has(key) };
+        let (next, end) = (&self.next[key as usize], starts[key as usize + 1]);
+        let before = next.load(Relaxed);
+        let first = (before..end).find(|row| !self.has(*row)).unwrap_or(end);
+        if first > before {
+            next.fetch_max(first, Relaxed);
+        }
+        first == end
+    }
+
     /// For each row of the table, 1 if it's marked and 0 if it isn't.
     fn of_rows(&self, table: &StoredTable) -> Vec<u32> {
-        let marks = |key: &AtomicU32| key.load(Relaxed);
-        match table.starts().filter(|_| self.of_keys) {
-            None => self.marks.iter().map(marks).collect(),
-            Some(starts) => {
-                let mut rows = vec![0; table.rows];
-                for (key, _) in self.marks.iter().enumerate().filter(|(_, mark)| marks(mark) == 1) {
+        let marks = self.marks.iter().map(|mark| mark.load(Relaxed));
+        match self.kind {
+            Kind::Rows => marks.collect(),
+            Kind::Keys => {
+                let (mut rows, starts) = (vec![0; table.rows], table.starts().expect("otherwise, there's a mark for each row"));
+                for (key, _) in marks.enumerate().filter(|(_, mark)| *mark == 1) {
                     rows[starts[key] as usize..starts[key + 1] as usize].fill(1);
                 }
                 rows
+            }
+            Kind::Ranges => {
+                let mut last_end = 0;
+                let is_inside = |(row, end): (usize, u32)| {
+                    last_end = end.max(last_end);
+                    (row < last_end as usize) as u32
+                };
+                marks.enumerate().map(is_inside).collect()
             }
         }
     }
@@ -132,8 +179,7 @@ impl<'a> Worker<'a> {
         // Without those whose rows are all marked. They are often the same ones again.
         self.rows.clear();
         self.keys.clear();
-        let rows_of = |key: u32| table.starts().map_or(key..key + 1, |starts| starts[key as usize]..starts[key as usize + 1]);
-        for (row, key) in keys.iter().enumerate().filter(|(_, key)| !rows_of(**key).all(|row| marks.has(row))) {
+        for (row, key) in keys.iter().enumerate().filter(|(_, key)| marks.kind == Kind::Ranges || !marks.has_all(**key, table.starts())) {
             self.rows.push(row as u32);
             self.keys.push(*key);
         }
@@ -148,6 +194,9 @@ impl<'a> Worker<'a> {
                 let rows = std::mem::take(&mut self.rows);
                 self.check(source, &rows, &keys)?;
                 self.rows = rows;
+            }
+            Some(starts) if marks.kind == Kind::Ranges => {
+                keys.iter().for_each(|key| marks.add_range(starts[*key as usize], starts[*key as usize + 1]));
             }
             Some(starts) => {
                 self.matches.start(&keys, starts);

@@ -3,7 +3,7 @@
 
 use super::{
     ColumnOf, JoinKey, JoinTable, Joins, Link, LinkKind,
-    equal::{equal_sides, null_safe, without_failing},
+    equal::{equal_sides, null_safe, with_more_bits, without_failing},
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, conjuncts, simplified},
 };
@@ -276,7 +276,8 @@ impl Split {
                     return self.add(full, side);
                 }
                 parts.iter().try_for_each(|part| self.add(part, side))?;
-                self.conditions.extend(conjuncts(on).iter().flat_map(without_common).map(|condition| (side, condition)));
+                let conditions = self.parts_of(on).into_iter().map(|condition| (side, condition));
+                self.conditions.extend(conditions);
             }
             JoinTree::Other { kind, left, right, on } => {
                 let kind = match kind {
@@ -303,7 +304,7 @@ impl Split {
                 self.add(left, side)?;
                 self.add(right, Some(number))?;
                 let of_right: BTreeSet<usize> = right.tables().iter().map(|input| self.numbers[input]).collect();
-                for condition in conjuncts(on).iter().flat_map(without_common) {
+                for condition in self.parts_of(on) {
                     let tables = self.tables_of(&condition);
                     let is_own = !condition.is_fallible() && kind != LinkKind::Full && self.is_of_tables(&condition);
                     if is_own && tables.iter().all(|table| of_right.contains(table)) {
@@ -317,6 +318,23 @@ impl Split {
             }
         }
         Ok(())
+    }
+
+    /// Conditions that all have to be true for this one to be true.
+    fn parts_of(&self, on: &Option<Expr>) -> Vec<Expr> {
+        let parts = conjuncts(on).iter().flat_map(without_common).collect::<Vec<_>>().into_iter();
+        parts.map(|part| if self.tables_of(&part).len() > 1 { with_more_bits(&part) } else { part }).collect()
+    }
+
+    /// If this is one of both sides of a full join, all of its tables. Then nothing can wait until everything is joined, because rows without
+    /// a match only have the columns of the other side.
+    fn side_of_full(&self, side: Side) -> Option<&BTreeSet<usize>> {
+        let is_full = self.links.first().is_some_and(|link| link.kind == LinkKind::Full);
+        match side {
+            None if is_full => Some(&self.sides[0][0]),
+            Some(0) if is_full => Some(&self.sides[0][1]),
+            _ => None,
+        }
     }
 
     /// The tables that an expression is about.
@@ -352,8 +370,12 @@ impl Split {
             merge(&mut self.same, sides);
             return Ok(());
         }
-        if condition.is_fallible() || !is_own {
+        let of_full = self.side_of_full(side);
+        // Every row of a full join is needed, so any of them may cause an error.
+        let is_alone = is_own && of_full.is_some_and(|tables| tables.len() == 1);
+        if (condition.is_fallible() || !is_own) && !is_alone {
             return match side {
+                _ if let Some(tables) = of_full => self.separate(tables),
                 // Only rows that have a match everywhere may cause an error.
                 None => {
                     self.late.push(condition.clone());
@@ -362,7 +384,7 @@ impl Split {
                     }
                     Ok(())
                 }
-                Some(link) if self.is_of_tables(condition) && self.links[link].kind != LinkKind::Full => {
+                Some(link) if self.is_of_tables(condition) => {
                     self.on[link].push(condition.clone());
                     Ok(())
                 }
@@ -385,6 +407,9 @@ impl Split {
                 if let Some(sides) = same.and_then(|same| same.iter().map(|condition| self.equality(condition)).collect::<Option<Vec<_>>>()) {
                     sides.into_iter().for_each(|sides| merge(&mut self.same, sides));
                     return Ok(());
+                }
+                if let Some(tables) = of_full {
+                    return self.separate(tables);
                 }
                 self.imply(side, condition, &tables);
                 match side {
@@ -644,18 +669,23 @@ impl Split {
             }
             keys.push(JoinKey { of: left.iter().map(|table| (*table, constant())).collect(), is_constant: true });
         }
-        let Some(link) = side else { return Ok(()) };
+        let Some((all, right)) = (match side {
+            None => self.side_of_full(None).map(|all| (all, None)),
+            Some(link) => Some((&self.sides[link][1], Some(self.links[link].right))),
+        }) else { return Ok(()) };
+        // Each table needs all keys that it has in common with the others for just one of them. Otherwise, a key can only be compared at the
+        // end.
         let keys_of = |table: usize| (0..keys.len()).filter(|key| keys[*key].of.contains_key(&table)).collect::<BTreeSet<_>>();
         while left.len() > 1 {
             let can_go = |table: &usize| {
                 let others: Vec<usize> = left.iter().copied().filter(|other| other != table).collect();
                 let of_others: BTreeSet<usize> = others.iter().flat_map(|other| keys_of(*other)).collect();
                 let shared = &keys_of(*table) & &of_others;
-                *table != self.links[link].right && others.iter().any(|other| shared.is_subset(&keys_of(*other)))
+                Some(*table) != right && others.iter().any(|other| shared.is_subset(&keys_of(*other)))
             };
             match left.iter().position(can_go) {
                 Some(at) => _ = left.remove(at),
-                None => return self.separate(&self.sides[link][1]),
+                None => return self.separate(all),
             }
         }
         Ok(())

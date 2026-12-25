@@ -79,6 +79,24 @@ pub fn without_failing(expr: &Expr) -> Option<Expr> {
     }
 }
 
+/// A comparison that calculates with 64 bits instead of 32 if it can fail otherwise. It's about pairs of rows, and most of them aren't in the
+/// result, so it's better if they can't fail. If that's not enough, it stays as it is.
+pub fn with_more_bits(condition: &Expr) -> Expr {
+    fn wide(expr: &Expr) -> Option<Expr> {
+        if !expr.is_fallible() {
+            return Some(expr.clone());
+        }
+        let expr = match &expr.kind {
+            ExprKind::Cast(value) => Expr { ty: expr.ty, kind: ExprKind::Cast(Box::new(wide(value)?)) },
+            ExprKind::Arithmetic { op: op @ (Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply), left, right } => Expr::arithmetic(*op, wide(left)?, wide(right)?, Type::Int64),
+            _ => return None,
+        };
+        (!expr.is_fallible()).then_some(expr)
+    }
+    let ExprKind::Compare { op, left, right } = &condition.kind else { return condition.clone() };
+    wide(left).zip(wide(right)).map_or_else(|| condition.clone(), |(left, right)| Expr::compare(*op, left, right))
+}
+
 /// The smallest and largest number whose product with another one is between these two.
 fn factors(by: i128, min: i128, max: i128) -> (i128, i128) {
     if by > 0 { (-(-min).div_euclid(by), max.div_euclid(by)) } else { (-(max.div_euclid(-by)), (-min).div_euclid(-by)) }

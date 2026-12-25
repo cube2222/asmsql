@@ -53,6 +53,10 @@ fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices, est
             progress = after;
         }
         if progress.is_done() {
+            // To find out in which order a query fails.
+            if std::env::var_os("JOIN_STAGES").is_some() {
+                println!("after {} stages: {stages:?}", finished.len());
+            }
             return stages;
         }
     }

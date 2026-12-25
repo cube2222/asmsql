@@ -231,7 +231,7 @@ impl<'a> Run<'a> {
         let MarkingStage { scan, link, condition } = &joins.marking_stage(stage, &self.finished);
         let table = find(&self.stored, stored);
         let check = condition.as_ref().map(|condition| Check::new(condition, table, scan, &[stored], &self.stored, memory)).transpose()?;
-        let marks = Marks::new(table, check.is_some(), memory)?;
+        let marks = Marks::new(table, check.as_ref(), memory)?;
         {
             let marking = Marking { table, matches: scan.columns.len() + scan.lookups.len() - 1, check, marks: &marks };
             let across = JoinedColumns::new(&scan.joined, &self.stored, memory)?;

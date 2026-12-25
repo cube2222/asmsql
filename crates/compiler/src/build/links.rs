@@ -2,7 +2,7 @@
 //! and conditions about a row and its match. See [`Link`](crate::Link).
 
 use super::Table;
-use crate::{Column, ColumnSource, Comparison, Expr, ExprKind, Finished, Joins, Keeps, LinkKind, PairFilter, RangeFilter, RowFilter, Schema, Stage, Type, joins::{ColumnOf, find}};
+use crate::{Arithmetic, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Schema, Stage, Type, joins::{ColumnOf, find}};
 
 /// How the matches in a table are copied, if it's not just all of them.
 #[derive(Debug)]
@@ -16,6 +16,65 @@ pub struct CopiedLink {
     pub keeps_all: bool,
     /// Whether several matches are an error.
     pub is_single: bool,
+}
+
+/// What the rows of a stored table that have the same key are sorted by.
+#[derive(Clone, Debug)]
+pub struct StoredOrder {
+    /// A number of the table.
+    pub by: Expr,
+    /// What rows have in place of null, if they are needed as well. It's larger than all of the numbers. Other joins with the same key still
+    /// have to find these rows, but they are never in a range.
+    pub null: Option<i64>,
+}
+
+impl StoredOrder {
+    /// `None` if there's no number left for null.
+    pub(super) fn new(by: Expr, keeps_nulls: bool, known: &[Bounds]) -> Option<Self> {
+        let bounds = by.bounds(&|column| known[column]);
+        let null = if keeps_nulls && bounds.nullable { Some(bounds.max.checked_add(1)?) } else { None };
+        Some(StoredOrder { by, null })
+    }
+
+    pub(super) fn number(&self) -> Expr {
+        let Some(null) = self.null else { return self.by.clone() };
+        // Its own type may not have the number for null.
+        let number = Expr { ty: Type::Int64, kind: ExprKind::Cast(Box::new(self.by.clone())) };
+        Expr::case(self.by.clone().is_null(), Expr::constant(null, Type::Int64), number)
+    }
+}
+
+/// A condition about one end of a range: what a stored table is sorted by, plus the offset, compared with a value from other tables.
+struct End {
+    condition: Expr,
+    /// For the columns of the stored table.
+    order: Expr,
+    offset: i64,
+    op: Comparison,
+    /// For the columns of all inputs.
+    value: Expr,
+}
+
+/// A number as another one plus a constant. Rows that are sorted by one of them are also sorted by the other.
+fn without_offset(expr: &Expr) -> (&Expr, i64) {
+    let ExprKind::Arithmetic { op, left, right } = &expr.kind else {
+        return if let ExprKind::Cast(value) = &expr.kind { without_offset(value) } else { (expr, 0) };
+    };
+    let with = |value, change: i64| {
+        let (order, offset) = without_offset(value);
+        (order, offset + change)
+    };
+    match (op, &left.kind, &right.kind) {
+        (Arithmetic::Add, _, ExprKind::Constant(added)) => with(left, *added),
+        (Arithmetic::Add, ExprKind::Constant(added), _) => with(right, *added),
+        (Arithmetic::Subtract, _, ExprKind::Constant(removed)) => with(left, -removed),
+        _ => (expr, 0),
+    }
+}
+
+/// Whether a table has to come before another one, given pairs for which that's so.
+fn is_before(pairs: &[(usize, usize)], table: usize, other: usize) -> bool {
+    table == other || pairs.iter().any(|(before, after)| *before == table && is_before(pairs, *after, other))
 }
 
 impl Joins {
@@ -78,14 +137,13 @@ impl Joins {
         if self.tables[stage.table].side.is_none() {
             conditions.extend(self.others.iter().filter(|condition| !self.is_checked(condition, stage, finished)));
         }
-        let orders: Vec<Expr> = conditions.into_iter().filter_map(|condition| self.end(condition, stage.table)).map(|(order, ..)| order).collect();
+        let orders: Vec<Expr> = conditions.into_iter().filter_map(|condition| self.end(condition, stage.table)).map(|end| end.order).collect();
         let count = |order: &Expr| orders.iter().filter(|other| *other == order).count();
         orders.iter().rev().max_by_key(|order| count(order)).cloned()
     }
 
-    /// If a condition says that a number of a table is larger or smaller than something else, these two, and how they compare. The latter
-    /// is for the columns of all inputs.
-    fn end(&self, condition: &Expr, table: usize) -> Option<(Expr, Comparison, Expr)> {
+    /// If a condition says that a number of a table is larger or smaller than something else, what it says.
+    fn end(&self, condition: &Expr, table: usize) -> Option<End> {
         let ExprKind::Compare { op, left, right } = &condition.kind else { return None };
         if matches!(op, Comparison::Eq | Comparison::Ne) || left.ty == Type::Text || condition.is_fallible() || condition.has_concat() {
             return None;
@@ -93,11 +151,14 @@ impl Joins {
         let is_own = |expr: &Expr| expr.column_numbers().into_iter().map(|column| self.columns[column] == ColumnOf::Table(table)).collect::<Vec<_>>();
         let (own_left, own_right) = (is_own(left), is_own(right));
         let is_only = |own: &[bool]| !own.is_empty() && own.iter().all(|own| *own);
-        let within = |expr: &Expr| expr.map_columns(&|column| column - self.tables[table].first);
+        let end = |own: &Expr, op: Comparison, value: &Expr| {
+            let (order, offset) = without_offset(own);
+            End { condition: condition.clone(), order: order.map_columns(&|column| column - self.tables[table].first), offset, op, value: value.clone() }
+        };
         if is_only(&own_left) && !own_right.contains(&true) {
-            return Some((within(left), *op, (**right).clone()));
+            return Some(end(left, *op, right));
         }
-        (is_only(&own_right) && !own_left.contains(&true)).then(|| (within(right), op.swapped(), (**left).clone()))
+        (is_only(&own_right) && !own_left.contains(&true)).then(|| end(right, op.swapped(), left))
     }
 
     /// The columns of all inputs, with what's known about those of stored tables.
@@ -128,21 +189,21 @@ impl Joins {
     /// If a stored table is sorted, the part of its rows that can pass the conditions, and those that all of these do.
     fn range_filter(&self, conditions: &[Expr], stored: usize, own: usize, table: &mut Table, finished: &[Finished]) -> Option<(RangeFilter, Vec<Expr>)> {
         let order = find(stored, finished).order.as_ref()?;
-        let ends: Vec<(&Expr, Comparison, Expr)> = conditions.iter().filter_map(|condition| self.end(condition, stored).filter(|(of, ..)| of == order).map(|(_, op, end)| (condition, op, end))).collect();
-        let from = ends.iter().find(|(_, op, _)| matches!(op, Comparison::Gt | Comparison::Ge));
-        let to = ends.iter().find(|(_, op, _)| matches!(op, Comparison::Lt | Comparison::Le));
-        let both: Vec<&(&Expr, Comparison, Expr)> = from.into_iter().chain(to).collect();
+        let ends: Vec<End> = conditions.iter().filter_map(|condition| self.end(condition, stored)).filter(|end| end.order == order.by).collect();
+        let from = ends.iter().find(|end| matches!(end.op, Comparison::Gt | Comparison::Ge));
+        let to = ends.iter().find(|end| matches!(end.op, Comparison::Lt | Comparison::Le));
+        let both: Vec<&End> = from.into_iter().chain(to).collect();
         if both.is_empty() {
             return None;
         }
         let schema = self.schema_of_pairs(finished);
         let known: Vec<_> = schema.columns.iter().map(|column| column.bounds()).collect();
         let mut pairs = Table::new(&schema, None);
-        let ends = pairs.key_rows(&both.iter().map(|(_, _, end)| end).collect::<Vec<_>>(), &known);
+        let ends = pairs.key_rows(&both.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
         let sources = self.sources(&pairs.columns, own, table, finished, &[]);
-        let is_included = |(_, op, _): &(&Expr, Comparison, Expr)| matches!(op, Comparison::Ge | Comparison::Le);
-        let covered = both.iter().map(|(condition, ..)| (*condition).clone()).collect();
-        Some((RangeFilter { ends, sources, from: from.map(is_included), to: to.map(is_included) }, covered))
+        let range_end = |end: &End| RangeEnd { is_included: matches!(end.op, Comparison::Ge | Comparison::Le), offset: end.offset };
+        let covered = both.iter().map(|end| end.condition.clone()).collect();
+        Some((RangeFilter { ends, sources, from: from.map(range_end), to: to.map(range_end), null: order.null }, covered))
     }
 
     /// Where a scan has the matches in other tables, and what's known about links. All of the scan's own lookups have to be there already.
@@ -169,11 +230,13 @@ impl Joins {
     }
 
     /// All outer joins of the query, for its last stage. And tables that are sorted, as far as conditions of inner joins are about them.
-    pub(super) fn copied_links(&self, stage: &Stage, table: &mut Table, finished: &[Finished]) -> Vec<CopiedLink> {
-        let (last, mut copied) = (stage.table, vec![]);
+    /// Also returns those of the latter conditions that every copy passes because of that.
+    pub(super) fn copied_links(&self, stage: &Stage, table: &mut Table, finished: &[Finished]) -> (Vec<CopiedLink>, Vec<Expr>) {
+        let (last, mut copied, mut covered) = (stage.table, vec![], vec![]);
         for link in self.links.iter().filter(|link| link.kind.adds_right()) {
             let is_right_last = link.right == last;
-            let stored = if is_right_last { *link.left.iter().find(|left| finished.iter().any(|finished| finished.stage.table == **left)).expect("it's stored") } else { link.right };
+            // Other tables on the left can have the same key, but only one of them is looked up.
+            let stored = if is_right_last { *stage.lookups.iter().find(|table| link.left.contains(table)).expect("it ends with that") } else { link.right };
             copied.push(CopiedLink {
                 table: stored,
                 condition: self.pair_filter(&link.rest, stored, last, table, finished),
@@ -181,16 +244,24 @@ impl Joins {
                 is_single: link.kind == LinkKind::Single,
             });
         }
-        let others: Vec<Expr> = self.others.iter().filter(|condition| !self.is_checked_before_the_end(condition, stage, finished)).cloned().collect();
+        // Rows of a table are copied after those of the one that looks it up, and of all others that its range depends on.
+        let parents = finished.iter().filter(|finished| finished.stage.table != last).flat_map(|finished| finished.matches.iter().map(|table| (finished.stage.table, *table)));
+        let mut before: Vec<(usize, usize)> = parents.collect();
+        let others: Vec<&Expr> = self.others.iter().filter(|condition| !self.is_checked_before_the_end(condition, stage, finished)).collect();
         for stored in (0..self.tables.len()).filter(|stored| self.tables[*stored].side.is_none() && *stored != last) {
-            // The conditions are checked again at the end.
-            if !copied.iter().any(|link| link.table == stored)
-                && let Some((range, _)) = self.range_filter(&others, stored, last, table, finished)
-            {
+            if copied.iter().any(|link| link.table == stored) {
+                continue;
+            }
+            let needs = |condition: &Expr| self.tables_of(condition).into_iter().filter(|table| ![stored, last].contains(table)).collect::<Vec<_>>();
+            let possible = |condition: &&Expr| !needs(condition).into_iter().any(|other| is_before(&before, stored, other));
+            let possible: Vec<Expr> = others.iter().copied().filter(possible).cloned().collect();
+            if let Some((range, passed)) = self.range_filter(&possible, stored, last, table, finished) {
+                before.extend(passed.iter().flat_map(needs).map(|other| (other, stored)));
+                covered.extend(passed);
                 copied.push(CopiedLink { table: stored, condition: Some(PairFilter { range: Some(range), filter: None }), keeps_all: false, is_single: false });
             }
         }
-        copied
+        (copied, covered)
     }
 
     /// The stored table whose rows without a match have to be added after the last stage.

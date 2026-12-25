@@ -143,9 +143,19 @@ pub struct RangeFilter {
     pub ends: KeyRows,
     /// Where each column of that comes from.
     pub sources: Vec<ColumnSource>,
-    /// Whether the ends themselves are part of the range.
-    pub from: Option<bool>,
-    pub to: Option<bool>,
+    pub from: Option<RangeEnd>,
+    pub to: Option<RangeEnd>,
+    /// Rows with this number or a larger one are never in the range. See [`StoredOrder`](crate::StoredOrder).
+    pub null: Option<i64>,
+}
+
+/// One end of a range.
+#[derive(Clone, Copy, Debug)]
+pub struct RangeEnd {
+    /// Whether it's a part of the range itself.
+    pub is_included: bool,
+    /// What the number of each stored row needs to be increased by, before it's compared with the end. This never overflows.
+    pub offset: i64,
 }
 
 /// Which rows are left after a lookup.

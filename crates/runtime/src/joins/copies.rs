@@ -76,28 +76,25 @@ impl<'a> Copies<'a> {
             let others = sources.filter_map(|source| if let compiler::ColumnSource::Stored { table, .. } = source { Some(*table) } else { None });
             others.into_iter().any(|other| other != table && !tables.contains(&other))
         });
-        let mut ready = vec![];
         while let Some(best) = (0..next.len()).min_by(|a, b| {
             let order = |i: usize| (Some(next[i].0) != *rest_of, waits(next[i].0, &tables));
             let matches = |i: usize| find(stored, next[i].0).matches_per_key();
             order(*a).cmp(&order(*b)).then(matches(*a).total_cmp(&matches(*b)))
         }) {
             let (number, first) = next.remove(best);
-            ready.push(!waits(number, &tables));
             next.extend(find(stored, number).matches.iter().map(|(other, column)| (*other, First::Branch(tables.len(), column))));
             tables.push(number);
             firsts.push(first);
         }
         let branch = |(i, (table, first)): (usize, (&usize, First<'a>))| {
-            // For inner joins, two tables can wait for each other. Then the condition is only checked at the end.
-            let link = links.iter().find(|link| link.table == *table && ready[i]);
+            let link = links.iter().find(|link| link.table == *table);
             let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, find(stored, *table), scan, &tables[..=i], stored, memory)).transpose()?;
             let (keeps_all, is_single) = link.map_or((false, false), |CopiedLink { keeps_all, is_single, .. }| (*keeps_all, *is_single));
             Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single })
         };
         let branches = tables.iter().zip(firsts).enumerate().map(branch).collect::<Result<Vec<Branch>>>()?;
         let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
-        let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.is_some(), memory)).transpose()?;
+        let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.as_ref(), memory)).transpose()?;
         Ok(Copies { branches, sources, marks, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0) })
     }
 
@@ -194,6 +191,8 @@ impl<'a, S: Sink> Worker<'a, S> {
         self.find_keys(source, number, *first)?;
         let marks = self.shared.marks.as_ref().filter(|_| number == 0);
         let is_checked = check.is_some() || *is_single && table.starts().is_some();
+        // Without this, it's enough to know how many rows match.
+        let has_filter = check.as_ref().is_some_and(|check| check.has_filter());
         if let Some(marks) = marks.filter(|_| !is_checked) {
             marks.add(&self.branches[number].keys, table.no_match());
         }
@@ -235,7 +234,19 @@ impl<'a, S: Sink> Worker<'a, S> {
                 }
             }
             Some(starts) => {
-                let BranchBuffers { keys, matches, .. } = &mut self.branches[number];
+                let BranchBuffers { keys, matches, passed, .. } = &mut self.branches[number];
+                if is_checked && !has_filter {
+                    for (key, passed) in keys.iter().zip(passed) {
+                        let (start, end) = (starts[*key as usize], starts[*key as usize + 1]);
+                        *passed = (end - start).min(2) as u8;
+                        if *is_single && *passed > 1 {
+                            return Err(compiler::Error::SeveralRows.into());
+                        }
+                        if let Some(marks) = marks {
+                            marks.add_range(start, end);
+                        }
+                    }
+                }
                 matches.start(keys, starts);
                 while !self.is_done() {
                     let BranchBuffers { keys, matches, .. } = &mut self.branches[number];
@@ -245,7 +256,7 @@ impl<'a, S: Sink> Worker<'a, S> {
                     let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
                     after.pick(before, &matches.copies, 0..number);
                     std::mem::swap(&mut after.rows[number], &mut matches.rows);
-                    if is_checked {
+                    if has_filter {
                         self.check(source, number, Some(()))?;
                     }
                     if self.steps[number + 1].count > 0 {
@@ -272,17 +283,10 @@ impl<'a, S: Sink> Worker<'a, S> {
     /// Only keeps the matches of a branch that pass its condition. `are_copies` tells whether a combination can have several.
     fn check(&mut self, source: &mut dyn Columns, number: usize, are_copies: Option<()>) -> Result<()> {
         let Branch { table, is_single, .. } = &self.shared.branches[number];
-        let BranchBuffers { matches, checker, passed, left, unused, .. } = &mut self.branches[number];
+        let BranchBuffers { matches, checker, passed, unused, .. } = &mut self.branches[number];
         let after = &mut self.steps[number + 1];
-        let batch = &mut self.batch;
-        let rows = match checker {
-            Some(checker) => checker.run(&mut |position| batch.column(source, position), after)?,
-            None => {
-                left.clear();
-                left.extend(0..after.count as u32);
-                &left[..]
-            }
-        };
+        let (batch, checker) = (&mut self.batch, checker.as_mut().expect("there's a condition"));
+        let rows = checker.run(&mut |position| batch.column(source, position), after)?;
         let marks = self.shared.marks.as_ref().filter(|_| number == 0);
         for row in rows {
             let of_table = after.rows[number][*row as usize];

@@ -33,7 +33,7 @@ pub struct Copies<'a> {
     branches: Vec<Branch<'a>>,
     sources: Sources<'a>,
     /// Which rows of the first table have a match, if the others have to be added.
-    pub marks: Option<Marks>,
+    pub marks: Option<Marks<'a>>,
     /// How many rows there were so far, if there mustn't be more than some number.
     most_rows: Option<usize>,
     count: AtomicUsize,
@@ -97,7 +97,7 @@ impl<'a> Copies<'a> {
         };
         let branches = tables.iter().zip(firsts).enumerate().map(branch).collect::<Result<Vec<Branch>>>()?;
         let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
-        let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.is_some()));
+        let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.is_some(), memory)).transpose()?;
         Ok(Copies { branches, sources, marks, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0) })
     }
 

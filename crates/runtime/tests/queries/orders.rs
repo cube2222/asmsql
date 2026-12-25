@@ -1,6 +1,6 @@
 //! Other orders to read the tables of a join in than the usual one. The benchmark for orders uses them as well.
 
-use runtime::{Finished, JoinRule, Joins, Link, Progress, Stage};
+use runtime::{Estimates, Finished, JoinRule, Joins, Link, Progress, Stage};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
@@ -14,7 +14,7 @@ pub fn with_last(last: usize) -> JoinRule {
 
 /// Any stages that are possible, and other ones each time that it's asked.
 pub fn random_rule(seed: u64) -> JoinRule {
-    Arc::new(move |joins, finished, _| random_stages(joins, finished, &mut Choices(hash(&(seed, finished.len())))))
+    Arc::new(move |joins, finished, estimates| random_stages(joins, finished, &mut Choices(hash(&(seed, finished.len()))), estimates))
 }
 
 fn hash(value: &impl Hash) -> u64 {
@@ -36,13 +36,14 @@ impl Choices {
     }
 }
 
-/// Goes from one possible stage to the next until all tables are joined. If that's not possible from somewhere, it starts again.
-fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices) -> Vec<Stage> {
+/// Goes from one possible stage to the next until all tables are joined. If that's not possible from somewhere, it starts again. With
+/// many tables, it may not find any way, and then takes the usual one.
+fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices, estimates: &dyn Estimates) -> Vec<Stage> {
     let start = Progress::new(joins, finished);
     for _ in 0..1000 {
         let (mut progress, mut stages) = (start.clone(), vec![]);
         while !progress.is_done() && stages.len() < 3 * joins.tables.len() {
-            let tries = (0..30).map(|_| random_stage(joins, &progress, random));
+            let tries = (0..100).map(|_| random_stage(joins, &progress, random));
             let possible = tries.filter_map(|stage| {
                 let mut after = progress.clone();
                 (after.add(&stage) && (after.is_done() || can_go_on(joins, &after))).then_some((stage, after))
@@ -55,11 +56,7 @@ fn random_stages(joins: &Joins, finished: &[Finished], random: &mut Choices) -> 
             return stages;
         }
     }
-    let sides: Vec<Option<usize>> = joins.tables.iter().map(|table| table.side).collect();
-    let keys: Vec<Vec<usize>> = joins.keys.iter().map(|key| key.of.keys().copied().collect()).collect();
-    let links: Vec<_> = joins.links.iter().map(|link| (link.kind, link.outer, &link.left, link.right, &link.keys)).collect();
-    let finished: Vec<&Stage> = finished.iter().map(|finished| &finished.stage).collect();
-    unreachable!("there's always a way: sides {sides:?}, tables of keys {keys:?}, links {links:?} after {finished:?}")
+    joins.smallest_first(finished, None, estimates)
 }
 
 /// Whether something could still look up each of the tables that are stored. That doesn't have to be possible at the same time.

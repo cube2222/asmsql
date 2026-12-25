@@ -3,13 +3,13 @@
 
 use super::{
     check::{Check, Checker},
-    joined::Combinations,
-    joined::Matches,
+    joined::{Combinations, Matches},
     table::{StoredColumn, StoredTable},
 };
 use crate::{
     Result,
     batch::{Batch, Columns},
+    limit::{QueryMemory, Reservation},
     sink::{BATCH, NO_STATE, Sink},
 };
 use std::{
@@ -19,17 +19,20 @@ use std::{
 };
 
 /// One for each row that has a match. If it's enough to have the same key, for each key.
-pub struct Marks {
+pub struct Marks<'m> {
     marks: Vec<AtomicU32>,
     of_keys: bool,
+    /// Also for a number for each row, once all marks are there.
+    pub reservation: Reservation<'m>,
 }
 
-impl Marks {
+impl<'m> Marks<'m> {
     /// `for_rows` says whether rows with the same key can differ.
-    pub fn new(table: &StoredTable, for_rows: bool) -> Self {
+    pub fn new(table: &StoredTable, for_rows: bool, memory: &'m QueryMemory) -> Result<Self> {
         let of_keys = !for_rows && table.starts().is_some();
         let count = if of_keys { table.no_match() as usize } else { table.rows };
-        Marks { marks: (0..count).map(|_| AtomicU32::new(0)).collect(), of_keys }
+        let reservation = memory.reserve((count + table.rows) * size_of::<u32>())?;
+        Ok(Marks { marks: (0..count).map(|_| AtomicU32::new(0)).collect(), of_keys, reservation })
     }
 
     /// Marks all rows with these keys, apart from the number that stands for no match.
@@ -66,12 +69,13 @@ impl Marks {
         }
     }
 
+    /// The same as a column of the table, and how many rows are marked.
     pub fn column(&self, table: &StoredTable) -> (StoredColumn, usize) {
         let marks = self.of_rows(table);
         (StoredColumn::of_marks(&marks), marks.iter().sum::<u32>() as usize)
     }
 
-    /// The rows without a mark, split into parts, with a batch at a time.
+    /// The rows without a mark.
     pub fn missing(&self, table: &StoredTable) -> Vec<u32> {
         self.of_rows(table).into_iter().enumerate().filter(|(_, mark)| *mark == 0).map(|(row, _)| row as u32).collect()
     }
@@ -89,7 +93,7 @@ pub struct Marking<'a> {
     /// The position of the matches in the scan.
     pub matches: usize,
     pub check: Option<Check<'a>>,
-    pub marks: Marks,
+    pub marks: &'a Marks<'a>,
 }
 
 impl Marking<'_> {

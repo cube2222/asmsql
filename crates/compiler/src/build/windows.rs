@@ -56,7 +56,8 @@ impl WindowPlan<'_> {
     }
 
     /// If the filter only lets the first rows of each partition pass, and no function needs any of the others for these.
-    pub fn best_rows(&self) -> Option<BestRows> {
+    /// `keys` is how many the rows are sorted by.
+    pub fn best_rows(&self, keys: usize) -> Option<BestRows> {
         let ranges = ranges(self.filter?);
         let best = self.functions.iter().enumerate().filter_map(|(number, function)| {
             let ties = match function.value {
@@ -66,7 +67,9 @@ impl WindowPlan<'_> {
                 _ => return None,
             };
             let (_, most) = *ranges.get(&(self.kept.len() + number))?;
-            (most <= MOST_BEST_ROWS).then_some(BestRows { partition: function.partition, order: function.order, rows: most.max(1) as usize, ties })
+            // There can be more keys that only decide about ties.
+            let order = if ties == Ties::InOrder { keys } else { function.order };
+            (most <= MOST_BEST_ROWS).then_some(BestRows { partition: function.partition, order, rows: most.max(1) as usize, ties })
         });
         best.filter(|best| self.functions.iter().all(|function| function.only_needs(best))).min_by_key(|best| best.rows)
     }
@@ -164,14 +167,13 @@ impl<'a> NumberedRows<'a> {
         let mut searches: Vec<Search> = vec![];
         let mut merged: Vec<(&WindowFunction, &Frame, Vec<State>)> = vec![];
         for function in plan.functions {
-            for (is_after, end) in function.frame().into_iter().flat_map(|frame| [(false, &frame.start), (true, &frame.end)]) {
-                let FrameEnd::Limit(limit) = end else { continue };
+            for limit in function.limits() {
                 let level = levels.iter().position(|level| *level == end_of(limit.among)).expect("it was added");
                 let search = searches.iter().position(|search| *search.key == limit.key && search.level == level).unwrap_or_else(|| {
                     searches.push(Search { key: &limit.key, level, limits: vec![] });
                     searches.len() - 1
                 });
-                let (limits, limit) = (&mut searches[search].limits, (&limit.limit, is_after));
+                let (limits, limit) = (&mut searches[search].limits, (&limit.limit, limit.is_after));
                 if !limits.contains(&limit) {
                     limits.push(limit);
                 }
@@ -381,7 +383,7 @@ impl<'a> NumberedRows<'a> {
         let [start, end] = [(&frame.start, 0), (&frame.end, 1)].map(|(offset, is_end)| match (frame.units, offset) {
             (_, FrameEnd::Unbounded) => ends[is_end],
             (_, FrameEnd::Limit(limit)) => {
-                let wanted = (&limit.limit, is_end == 1);
+                let wanted = (&limit.limit, limit.is_after);
                 let place = |search: &Search| if *search.key == limit.key { search.limits.iter().position(|limit| *limit == wanted) } else { None };
                 let level = self.level(limit.among);
                 let (search, end) = self.searches.iter().enumerate().filter(|(_, search)| search.level == level).find_map(|(number, search)| Some((number, place(search)?))).expect("it was added");

@@ -99,6 +99,11 @@ impl Level {
         self.tree.replace(JoinTree::Other { kind, left, right: Box::new(right), on });
     }
 
+    /// Whether the rows have an order of their own: those of a single table or subquery, but not groups or what a join returns.
+    pub fn has_order(&self) -> bool {
+        self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some()
+    }
+
     /// Whether reading the rows again is faster than storing them.
     pub fn is_cheap(&self, context: &Context) -> bool {
         self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some_and(|origin| context.is_cheap(origin))

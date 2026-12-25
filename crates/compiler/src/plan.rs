@@ -330,8 +330,9 @@ pub struct FrameLimit {
     /// A number that grows along these rows: those with the same values in this many of the first keys.
     pub key: Expr,
     pub among: usize,
-    /// Rows whose number is smaller aren't in the frame, or if it's the end, those whose number is larger.
+    /// The end is before the first row whose number is at least this, or if it's `is_after`, before the first one whose number is larger.
     pub limit: Expr,
+    pub is_after: bool,
     /// Whether the current row can't be on the other side of it.
     pub has_current_row: bool,
 }

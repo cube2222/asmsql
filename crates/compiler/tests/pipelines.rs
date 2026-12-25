@@ -1300,7 +1300,7 @@ impl Expressions<'_> {
                 Some((key, among)) if random.chance(70) => {
                     let offset = random.pick(&[-1000, -10, -1, 0, 2, 10, 100_000]);
                     let limit = Expr::arithmetic(Arithmetic::Add, key.clone(), Expr::constant(offset, Type::Int64), Type::Int64);
-                    FrameEnd::Limit(Box::new(FrameLimit { key: key.clone(), among: *among, limit, has_current_row: false }))
+                    FrameEnd::Limit(Box::new(FrameLimit { key: key.clone(), among: *among, limit, is_after: random.chance(50), has_current_row: false }))
                 }
                 _ => FrameEnd::Offset(0),
             },

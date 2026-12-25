@@ -339,8 +339,14 @@ impl Clauses<'_> {
             let sort = sorts.iter_mut().find(|sort| !call.needs_groups() && are_same(&sort.partition, &call.partition));
             sort.map_or(&mut groups, |sort| &mut sort.calls).push(call);
         }
-        // Everything reads the rows once more. If they have to be stored for that, it's better if that's the result of the last sort.
-        if level.is_cheap(context) {
+        // Groups and joins have no order that could matter.
+        let goes_by_table = level.has_order() && sorts.iter().any(Sort::depends_on_ties);
+        if goes_by_table {
+            Sort::keep_ties(&mut sorts, level, context);
+        }
+        // Everything reads the rows once more. If they have to be stored for that, it's better if that's the result of the last sort. Joining them with
+        // groups can also change their order.
+        if level.is_cheap(context) && !goes_by_table {
             add_groups(level, context, groups);
             sorts.into_iter().for_each(|sort| sort.add(level, context));
         } else {
@@ -417,6 +423,27 @@ impl Sort {
             }
         }
         sorts
+    }
+
+    fn depends_on_ties(&self) -> bool {
+        self.calls.iter().any(Call::depends_on_ties)
+    }
+
+    /// If rows have the same place in the order, some functions go by the one that they have in the table. But each sort leaves them in another order for
+    /// the next one. That only makes no difference if the next one has the same keys and more, because then these are the same in such rows as well.
+    fn keep_ties(sorts: &mut [Sort], level: &Level, context: &Context) {
+        let keys = |sort: &Sort| -> Vec<Expr> { sort.partition.iter().chain(sort.order.iter().map(|key| &key.expr)).cloned().collect() };
+        sorts.sort_by_key(|sort| (!sort.depends_on_ties(), keys(sort).len()));
+        let mut place = None;
+        for number in 1..sorts.len() {
+            let own = keys(&sorts[number]);
+            let is_changed = sorts[..number].iter().any(|before| !keys(before).iter().all(|key| own.contains(key)));
+            if is_changed && sorts[number].depends_on_ties() {
+                let first = || level.sort_for(context, vec![], vec![WindowFunction { partition: 0, order: 0, value: WindowValue::RowNumber }]).remove(0);
+                let expr = place.get_or_insert_with(first).clone();
+                sorts[number].order.push(SortKey { expr, descending: false, nulls_first: false });
+            }
+        }
     }
 
     fn add(self, level: &Level, context: &Context) {
@@ -626,10 +653,11 @@ fn frame(window: &WindowSpec, scope: &mut dyn Scope, key: Option<(&SortKey, usiz
             WindowFrameBound::Following(Some(offset)) => (offset, false),
         };
         if let Some((key, among)) = key {
-            let Some((key, limit)) = limit(key, offset, is_before, scope)? else {
+            let has_current_row = is_before == is_start;
+            let Some((key, limit, is_next)) = limit(key, offset, is_before, has_current_row, scope)? else {
                 return unsupported(format!("`({window})`, because offsets of `RANGE` have to be constants that aren't negative, and that can be added to the key"));
             };
-            return Ok(FrameEnd::Limit(Box::new(FrameLimit { key, among, limit, has_current_row: is_before == is_start })));
+            return Ok(FrameEnd::Limit(Box::new(FrameLimit { key, among, limit, is_after: is_start == is_next, has_current_row })));
         }
         let value = expression(offset, scope)?;
         match types::constant(&value).filter(|_| matches!(value.ty, Type::Int32 | Type::Int64)) {
@@ -643,12 +671,14 @@ fn frame(window: &WindowSpec, scope: &mut dyn Scope, key: Option<(&SortKey, usiz
 }
 
 /// The number for a key that grows with the order, and the same for the value that's this far before the current one, or after it. As in PostgreSQL,
-/// nulls are next to each other, and nothing else is next to them. `None` if there's no such value.
-fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, scope: &mut dyn Scope) -> Result<Option<(Expr, Expr)>> {
+/// nulls are next to each other, and nothing else is next to them. Also returns whether it's one closer, and rows with exactly this value don't belong to
+/// the frame, although they are between it and the current one. `None` if there's no such value.
+fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, has_current_row: bool, scope: &mut dyn Scope) -> Result<Option<(Expr, Expr, bool)>> {
     let value = key.expr.clone();
     // In a descending order, values are larger before the current one.
     let op = if is_before != key.descending { Arithmetic::Subtract } else { Arithmetic::Add };
     let number = |value: Expr| if value.ty == Type::Int64 { value } else { value.cast(Type::Int64) };
+    let mut is_next = false;
     let (value, limit) = if let ast::Expr::Interval(interval) = offset {
         let interval = expression::interval(interval)?;
         if interval.months < 0 || interval.days < 0 || interval.micros < 0 || !types::is_day(value.ty) {
@@ -674,13 +704,21 @@ fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, scope: &mut dyn Sco
             (value.clone().ordered(), types::arithmetic(op, value, offset)?.ordered())
         } else {
             let Some(offset @ 0..) = types::constant(&offset) else { return Ok(None) };
-            (number(value.clone()), types::limited_sum(op, number(value), offset))
+            // If that's beyond the largest number, the limit is the largest one, but rows with that aren't far enough away.
+            is_next = !has_current_row && offset > 0;
+            (number(value.clone()), types::limited_sum(op, number(value), offset - is_next as i64))
         }
     };
     let constant = |number: i64| Expr::constant(number, Type::Int64);
-    let growing = |number: Expr| {
+    let growing = |number: Expr, of_null: i64| {
         let number = if key.descending { Expr::arithmetic(Arithmetic::Subtract, constant(-1), number, Type::Int64) } else { number };
-        types::first_present(vec![number, constant(0)])
+        types::first_present(vec![number, constant(of_null)])
     };
-    Ok(Some((growing(value), growing(limit))))
+    // All nulls have the same number, and are always in the frame of each other.
+    let limit_of_null = match (is_next, is_before) {
+        (false, _) => 0,
+        (true, true) => 1,
+        (true, false) => -1,
+    };
+    Ok(Some((growing(value, 0), growing(limit, limit_of_null), is_next)))
 }

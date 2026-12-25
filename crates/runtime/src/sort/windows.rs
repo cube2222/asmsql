@@ -855,7 +855,8 @@ impl<'a> Large<'a> {
         self.lists.iter_mut().zip(&mut segment.lists).for_each(|(all, list)| all.append(list));
         self.frames.slid.iter_mut().zip(&mut segment.blocks).for_each(|(all, blocks)| all.blocks[0].append(blocks));
         let before = self.sums.clone();
-        add_records(&calculation.windows.fields, |level| own[level] > 0, &mut self.sums, &segment.sums);
+        // The partition only starts once, and nothing comes before that.
+        add_records(&calculation.windows.fields, |_| false, &mut self.sums, &segment.sums);
         segment.sums = before;
     }
 

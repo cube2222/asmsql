@@ -24,6 +24,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 **How to work without Kuba:**
 
 - **Don't wait for an agreement.** For 5 to 9, Kuba asked for the features, so write a detailed plan into the notes as usual, say in it that Kuba hasn't seen the details, and build it. Where there's a choice, check DuckDB and DataFusion, and pick what's reasonable.
+- **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first, and push it with `main`. Kuba looks at it from time to time. (Kuba)
 - **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
 - **Up to three agents at a time,** if they don't change the same files. 8 and 9 are independent of joins, so they can use a free place early. 4 needs a quiet machine.
 - **What Kuba decided** on 2026-12-25, before leaving:

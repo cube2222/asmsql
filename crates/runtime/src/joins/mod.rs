@@ -140,7 +140,7 @@ impl Engine {
     /// `tables` are in the order of the query.
     pub(crate) fn run_joins(&self, tables: &[Arc<Table>], joins: &Joins, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let mut run = Run { engine: self, tables, joins, memory, cancel, finished: vec![], stored: vec![] };
-        let nothing = || self.run(&NoRows, &joins.without_rows, self.options.filtering, memory, cancel);
+        let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
         }
@@ -154,7 +154,7 @@ impl Engine {
             let stage = &stages[0];
             if stages.len() == 1 {
                 let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask, self.options.joins.running)?;
-                return self.run(&LastTable { run: &run, stage, last: &last }, &last.pipelines, self.options.filtering, memory, cancel);
+                return self.run(&LastTable { run: &run, stage, last: &last }, &[(&last.pipelines, self.options.filtering)], memory, cancel);
             }
             let (table, rows) = match stage.marks {
                 Some(table) => (table, run.mark(stage, table)?),

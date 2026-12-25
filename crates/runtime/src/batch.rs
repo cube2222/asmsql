@@ -501,6 +501,25 @@ const NOT_LOADED: ColumnBatch = ColumnBatch { values: null(), valid: null() };
 /// Room for what generated code writes after the last number of a row.
 const SLACK: usize = ROWS_PER_STEP;
 
+/// What all threads need for one of the tables that a query reads. All of them share it.
+pub struct OfTable<'a, K> {
+    /// The code for its batches.
+    pub kernels: K,
+    pub filters: Filters<'a>,
+    pub columns: &'a [PipelineColumn],
+}
+
+impl<'a, K> OfTable<'a, K> {
+    /// `pipelines` are all that the kernels are for.
+    pub fn new(scan: &'a Scan, kernels: K, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering) -> Self {
+        OfTable { kernels, filters: Filters::new(scan, pipelines, filtering), columns: &scan.columns }
+    }
+
+    pub fn batch(&'a self) -> Batch<'a> {
+        Batch::new(&self.filters, self.columns)
+    }
+}
+
 impl<'a> Batch<'a> {
     pub fn new(filters: &'a Filters<'a>, columns: &[PipelineColumn]) -> Self {
         let lookups = filters.needs_matches.len();

@@ -19,11 +19,12 @@
 //! Groups have the addresses of their strings. When a thread adds a group, it copies its strings to memory that stays
 //! until the result is there. After that, only the addresses move around.
 
+mod early;
 mod running;
 
 use crate::{
     Error, Options, Result,
-    batch::{Batch, Columns, TableKernel},
+    batch::{Batch, Columns, OfTable, TableKernel},
     group_table,
     limit::{QueryMemory, Reservation},
     result::Rows,
@@ -35,6 +36,7 @@ use crate::{
 };
 use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, Layout, Next, Output, OverTable, RunningGroups, Ways};
 use running::complete_all;
+pub use early::MergeEarly;
 use std::{iter::empty, ops::Range, ptr::null_mut, sync::Mutex};
 
 /// How queries with groups run. Anything but the default is only for tests and experiments.
@@ -48,6 +50,7 @@ pub struct GroupOptions {
     pub merge_size: usize,
     /// Which bits of the hashes to use.
     pub hash_mask: u32,
+    pub merge_early: MergeEarly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +65,7 @@ pub enum Strategy {
 
 impl Default for GroupOptions {
     fn default() -> Self {
-        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, hash_mask: u32::MAX }
+        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded }
     }
 }
 
@@ -104,11 +107,28 @@ impl Part {
     }
 }
 
+/// The code for the batches of a table.
+pub struct Kernels<'a> {
+    /// For each grouping of the first stage.
+    groupings: Vec<Ways<TableKernel<'a>>>,
+    /// For each value in the middle.
+    middles: Vec<TableKernel<'a>>,
+}
+
+impl<'a> Kernels<'a> {
+    pub fn new(query: &'a Grouped) -> Self {
+        Kernels {
+            groupings: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
+            middles: query.middles.iter().map(|middle| TableKernel::new(&middle.select.rows)).collect(),
+        }
+    }
+}
+
 /// What all threads share.
 pub struct Groups<'a> {
     options: &'a Options,
     memory: &'a QueryMemory,
-    scan: Vec<Ways<TableKernel<'a>>>,
+    tables: &'a [OfTable<'a, Kernels<'a>>],
     middles: Vec<Middle<'a>>,
     stages: Vec<Vec<Shared<'a>>>,
     enough: Option<usize>,
@@ -120,11 +140,11 @@ pub struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    pub fn new(query: &'a Grouped, options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
+    /// The query can be the one of any table.
+    pub fn new(query: &'a Grouped, tables: &'a [OfTable<'a, Kernels<'a>>], options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         let shared = |grouping| Shared::new(grouping, options, memory);
         let middle = |plan: &'a compiler::Middle| Middle {
             plan,
-            rows: TableKernel::new(&plan.select.rows),
             results: Results::new(&plan.select.output, memory, stop),
             reader: group_table::Reader::new(&plan.table, [&plan.table.then.aggregate, &plan.table.then.partition_rows]),
             ways: plan.table.then.each(TableKernel::new),
@@ -133,7 +153,7 @@ impl<'a> Groups<'a> {
             middles: query.middles.iter().map(middle).collect(),
             options,
             memory,
-            scan: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
+            tables,
             stages: query.stages.iter().map(|stage| stage.iter().map(shared).collect()).collect(),
             enough: query.enough,
             stop,
@@ -147,7 +167,6 @@ impl<'a> Groups<'a> {
 /// What all threads share for a [value in the middle](compiler::Middle).
 struct Middle<'a> {
     plan: &'a compiler::Middle,
-    rows: TableKernel<'a>,
     results: Results<'a>,
     reader: group_table::Reader<'a>,
     ways: Ways<TableKernel<'a>>,
@@ -360,6 +379,11 @@ struct Partitions<'a> {
 // The pointers are to memory that it owns.
 unsafe impl Send for Partitions<'_> {}
 
+/// How much room a new partition has, given the size of a group. That's a batch at least, and the same again.
+fn first_chunk(size: usize) -> usize {
+    2 * BATCH * size
+}
+
 impl<'a> Partitions<'a> {
     fn new(skip: usize, bits: usize) -> Self {
         let none = || vec![null_mut(); 1 << bits];
@@ -383,7 +407,7 @@ impl<'a> Partitions<'a> {
             self.close(p);
             // Starts small, for queries with few groups.
             let chunks = &mut self.chunks[p];
-            let capacity = (BATCH * size * 2) << chunks.len().min(3);
+            let capacity = first_chunk(size) << chunks.len().min(3);
             let reservation = memory.reserve(capacity)?;
             let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: 0, _reservation: reservation };
             self.next[p] = chunk.memory.as_mut_ptr().cast();
@@ -474,6 +498,10 @@ struct Collector<'a> {
     /// How many rows are in the table's groups.
     rows: usize,
     texts: GroupTexts<'a>,
+    /// The largest size of the table, in bytes.
+    table_size: usize,
+    /// How large the partitions have to be before they are merged early, in bytes.
+    merge_at: usize,
 }
 
 impl<'a> Collector<'a> {
@@ -481,13 +509,16 @@ impl<'a> Collector<'a> {
         let table = shared.table(START_SLOTS)?;
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let texts = GroupTexts::new(shared.layout(), shared.memory);
-        Ok(Collector { shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, texts })
+        Ok(Collector { shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, texts, table_size: shared.options.groups.table_size, merge_at: shared.options.groups.table_size })
     }
 
     /// Adds at most this many rows. `run` does it with one of the kernels, and returns how many there were.
     fn add<K>(&mut self, most: usize, ways: &Ways<K>, run: impl FnOnce(&K, &mut GroupState) -> Result<usize>) -> Result<()> {
         while self.direct == 0 && !self.table.has_room(most) {
             self.full()?;
+        }
+        if self.direct > 0 && self.partitions.as_ref().is_some_and(|partitions| partitions.room < most * self.shared.layout().size) {
+            self.merge_if_needed()?;
         }
         let Collector { shared, table, .. } = self;
         let direct = self.direct > 0;
@@ -524,7 +555,7 @@ impl<'a> Collector<'a> {
     /// Makes room in the table, or decides not to use it for a while.
     fn full(&mut self) -> Result<()> {
         let options = &self.shared.options.groups;
-        if self.table.bytes() * 2 <= options.table_size {
+        if self.table.bytes() * 2 <= self.table_size {
             return self.shared.grow(&mut self.table, Part::ALL);
         }
         let Collector { shared, table, .. } = self;
@@ -537,13 +568,14 @@ impl<'a> Collector<'a> {
         self.patience = self.patience.saturating_sub(1);
         table.clear();
         self.rows = 0;
-        Ok(())
+        self.merge_if_needed()
     }
 }
 
 /// The end of a scan for a query with groups.
 pub struct Worker<'a> {
     shared: &'a Groups<'a>,
+    kernels: &'a Kernels<'a>,
     batch: Batch<'a>,
     /// One for each grouping of the first stage.
     collectors: Vec<Collector<'a>>,
@@ -555,10 +587,11 @@ pub struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(shared: &'a Groups<'a>, batch: Batch<'a>) -> Result<Self> {
+    pub fn new(shared: &'a Groups<'a>) -> Result<Self> {
         let buffer = || vec![0; BATCH + 8];
         let writers = shared.middles.iter().map(|middle| Writer::new(&middle.results)).collect();
-        Ok(Worker { shared, batch, collectors: collectors(&shared.stages[0])?, writers, hashes: buffer(), numbers: buffer() })
+        let (kernels, batch) = (&shared.tables[0].kernels, shared.tables[0].batch());
+        Ok(Worker { shared, kernels, batch, collectors: collectors(&shared.stages[0])?, writers, hashes: buffer(), numbers: buffer() })
     }
 }
 
@@ -605,10 +638,14 @@ where
 }
 
 impl Sink for Worker<'_> {
+    fn start_table(&mut self, number: usize) {
+        (self.kernels, self.batch) = (&self.shared.tables[number].kernels, self.shared.tables[number].batch());
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let Worker { shared, batch, collectors, writers, hashes, numbers } = self;
-        let rows_to_sort = writers.iter_mut().zip(shared.middles.iter().map(|middle| &middle.rows));
-        unsafe { add_batch(batch, columns, rows, collectors.iter_mut().zip(&shared.scan), rows_to_sort, [hashes, numbers])? };
+        let Worker { shared, kernels, batch, collectors, writers, hashes, numbers } = self;
+        let (groupings, rows_to_sort) = (collectors.iter_mut().zip(&kernels.groupings), writers.iter_mut().zip(&kernels.middles));
+        unsafe { add_batch(batch, columns, rows, groupings, rows_to_sort, [hashes, numbers])? };
         if shared.enough.is_some_and(|enough| collectors[0].table.used >= enough) {
             shared.stop.enough();
         }
@@ -970,7 +1007,7 @@ mod tests {
             predicate: Expr::compare(Comparison::Gt, long(1), Expr::constant(1, Type::Int64)),
         };
         let second = |keys: Vec<Expr>, aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(first()), keys, aggregates };
-        let options = |strategy, table_size, merge_size, hash_mask| GroupOptions { strategy, table_size, merge_size, hash_mask };
+        let options = |strategy, table_size, merge_size, hash_mask| GroupOptions { strategy, table_size, merge_size, hash_mask, ..Default::default() };
         let all = [
             GroupOptions::default(),
             options(Strategy::Adaptive, 0, usize::MAX, u32::MAX),

@@ -335,6 +335,15 @@ impl Plan {
         }
     }
 
+    /// What the rows of the table have to pass, if that's not up to a join.
+    pub fn table_filter(&self) -> Option<&Expr> {
+        match self {
+            Plan::Scan { .. } | Plan::Join { .. } => None,
+            Plan::Filter { input, predicate } if matches!(**input, Plan::Scan { .. }) => Some(predicate),
+            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.table_filter(),
+        }
+    }
+
     /// The same with a filter.
     pub fn filtered(self, predicate: Option<Expr>) -> Plan {
         match (self, predicate) {
@@ -703,6 +712,18 @@ impl Expr {
 
     /// The same for text. Comparing it with a constant is a function of it.
     pub fn compare_texts(op: Comparison, left: Expr, right: Expr) -> Expr {
+        // Whether one of them can't be converted has nothing to do with the other one.
+        let (left, right) = match (left.kind, right.kind) {
+            (ExprKind::Parsed { value, error }, right_kind) => {
+                let compared = Expr::compare_texts(op, *value, Expr { ty: right.ty, kind: right_kind });
+                return Expr::boolean(ExprKind::Parsed { value: Box::new(compared), error });
+            }
+            (left_kind, ExprKind::Parsed { value, error }) => {
+                let compared = Expr::compare_texts(op, Expr { ty: left.ty, kind: left_kind }, *value);
+                return Expr::boolean(ExprKind::Parsed { value: Box::new(compared), error });
+            }
+            (left_kind, right_kind) => (Expr { ty: left.ty, kind: left_kind }, Expr { ty: right.ty, kind: right_kind }),
+        };
         left.for_each_case(&|left| {
             right.clone().for_each_case(&|right| match (&left.kind, &right.kind) {
                 (ExprKind::Null, _) | (_, ExprKind::Null) => Expr::null(Type::Boolean),

@@ -149,6 +149,11 @@ impl Generator<'_> {
 
     fn subquery_condition(&mut self, scopes: Scopes, depth: usize) -> String {
         let not = self.pick(&["", "NOT "]);
+        if self.below(6) == 0 {
+            let kind = self.kind();
+            let set = self.set(&[kind], scopes, depth);
+            return if self.below(3) == 0 { format!("{not}EXISTS ({set})") } else { format!("{} {not}IN ({set})", self.value(kind, scopes, 0)) };
+        }
         if self.below(2) == 0 {
             let list = self.random.pick(&["*", "1", "5 + 5"]);
             let from = self.from(scopes, depth);
@@ -182,6 +187,10 @@ impl Generator<'_> {
             // Without a table.
             let filter = if self.below(2) == 0 { format!(" WHERE {}", self.condition(scopes, depth / 2)) } else { String::new() };
             return format!("(SELECT {}{filter})", self.value(kind, scopes, depth / 2));
+        }
+        if self.below(8) == 0 {
+            let alias = self.alias();
+            return format!("(SELECT {}({alias}.c0) FROM ({}) AS {alias} (c0))", self.pick(&["min", "max"]), self.set(&[kind], scopes, depth));
         }
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
@@ -266,11 +275,36 @@ impl Generator<'_> {
 
     /// A query with any number of rows, and the kinds of its columns. The first one is always a number.
     fn rows(&mut self, scopes: Scopes, depth: usize) -> (String, Vec<Kind>) {
+        let mut kinds = vec![Kind::Number];
+        kinds.extend((0..self.below(3)).map(|_| self.kind()));
+        (self.rows_of(&kinds, scopes, depth), kinds)
+    }
+
+    /// One whose columns are of these kinds.
+    fn rows_of(&mut self, kinds: &[Kind], scopes: Scopes, depth: usize) -> String {
+        let mut sql = if self.below(6) == 0 { self.set(kinds, scopes, depth) } else { self.select(kinds, scopes, depth) };
+        if self.below(4) == 0 {
+            let keys = (1..=kinds.len()).map(|i| format!("{i}{}", self.pick(&["", " DESC", " NULLS FIRST"]))).collect::<Vec<_>>().join(", ");
+            sql += &format!(" ORDER BY {keys}{}{}", self.pick(&["", " LIMIT 1", " LIMIT 7"]), self.pick(&["", "", " OFFSET 1"]));
+        }
+        sql
+    }
+
+    /// `UNION`, `INTERSECT` and `EXCEPT`.
+    fn set(&mut self, kinds: &[Kind], scopes: Scopes, depth: usize) -> String {
+        let side = |generator: &mut Self| if generator.below(4) == 0 { format!("({})", generator.rows_of(kinds, scopes, depth / 2)) } else { generator.select(kinds, scopes, depth / 2) };
+        let mut sql = side(self);
+        for _ in 0..1 + self.below(2) {
+            let op = self.pick(&["UNION ALL", "UNION ALL", "UNION", "INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL"]);
+            sql = format!("{sql} {op} {}", side(self));
+        }
+        sql
+    }
+
+    fn select(&mut self, kinds: &[Kind], scopes: Scopes, depth: usize) -> String {
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
         let inner = [&[from.names.clone()], scopes].concat();
-        let mut kinds = vec![Kind::Number];
-        kinds.extend((0..self.below(3)).map(|_| self.kind()));
         let (list, rest) = match self.below(4) {
             0 => {
                 let mut keys: Vec<Named> = kinds.iter().take(1 + self.below(2)).map(|kind| (self.value(*kind, &inner, depth / 2), *kind)).collect();
@@ -289,12 +323,7 @@ impl Generator<'_> {
             _ => (kinds.iter().map(|kind| self.value(*kind, &inner, depth)).collect(), String::new()),
         };
         let distinct = self.pick(&["", "", "DISTINCT "]);
-        let mut end = String::new();
-        if self.below(4) == 0 {
-            let keys = (1..=list.len()).map(|i| format!("{i}{}", self.pick(&["", " DESC", " NULLS FIRST"]))).collect::<Vec<_>>().join(", ");
-            end = format!(" ORDER BY {keys}{}{}", self.pick(&["", " LIMIT 1", " LIMIT 7"]), self.pick(&["", "", " OFFSET 1"]));
-        }
-        (format!("SELECT {distinct}{} FROM {}{filter}{rest}{end}", list.join(", "), from.sql), kinds)
+        format!("SELECT {distinct}{} FROM {}{filter}{rest}", list.join(", "), from.sql)
     }
 
     /// What subqueries can use of groups: keys that are columns, and aggregates.
@@ -487,7 +516,7 @@ fn random_subqueries_that_depend_on_others() {
 // ---- Fixed queries ----
 
 /// Compares each of these with DuckDB, on several sets of random tables. All of them have to be supported.
-fn compare_fixed(name: &str, queries: &[&str]) {
+pub fn compare_fixed(name: &str, queries: &[&str]) {
     compare_rewritten(name, &queries.iter().map(|query| (*query, *query)).collect::<Vec<_>>());
 }
 
@@ -511,7 +540,7 @@ fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
     assert_eq!(only_fails_in_duckdb, 0);
 }
 
-/// Everything that DuckDB can do with subqueries, apart from `UNION`, window functions, `WITH RECURSIVE` and arrays, which we don't have
+/// Everything that DuckDB can do with subqueries, apart from window functions, `WITH RECURSIVE` and arrays, which we don't have
 /// yet: what connects them with the query around them, what they are used as, what's in them, and where they are.
 #[test]
 fn all_kinds() {
@@ -662,6 +691,7 @@ fn aggregates_of_the_outer_query() {
         "SELECT k, (SELECT max(t.y) FROM (SELECT b.x + sum(a.x) AS y FROM b) AS t) FROM a GROUP BY k",
         "SELECT k, (SELECT count(*) FROM (SELECT DISTINCT b.m FROM b WHERE b.x < max(a.x)) AS t) FROM a GROUP BY k",
         "SELECT sum(n) FROM (SELECT (SELECT max(a.x) + count(*) FROM b) AS n FROM a GROUP BY k) AS t",
+        "SELECT k, (SELECT max(n) FROM (SELECT max(b.x) + max(a.x) AS n FROM b) AS t) FROM a GROUP BY k",
         // Together with other names from outside, in all places.
         "SELECT k, (SELECT count(*) FROM b, LATERAL (SELECT c.id FROM c WHERE c.k = b.k AND c.x > a.k) AS t WHERE b.m = min(a.m)) FROM a GROUP BY k",
         "SELECT k, (SELECT count(t.id) FROM b LEFT JOIN LATERAL (SELECT c.id FROM c WHERE c.k = b.k AND c.x > a.k) AS t ON true WHERE b.m = min(a.m)) FROM a GROUP BY k",

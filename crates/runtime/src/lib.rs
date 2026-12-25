@@ -33,7 +33,7 @@ mod zstd;
 
 pub use batch::Filtering;
 pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
-pub use groups::{GroupOptions, Strategy};
+pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use joins::{JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
@@ -47,7 +47,7 @@ pub use schedule::Cancel;
 pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
-use batch::{Batch, Filters, TableKernel, TextKernels};
+use batch::{OfTable, TableKernel, TextKernels};
 use compiler::{Kind, Pipelines, Scan, Statement};
 use limit::QueryMemory;
 use program::Execution;
@@ -285,38 +285,59 @@ impl Engine {
 
     /// Runs a query over a single table.
     fn run_table(&self, table: &Table, pipelines: &Pipelines, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        // Finding and converting fields is so expensive that everything else hardly matters.
-        let is_expensive = matches!(table, Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
-        let filtering = if is_expensive { Filtering::First } else { self.options.filtering };
         let input = WholeTable { engine: self, table, scan: &pipelines.scan };
-        self.run(&input, pipelines, filtering, memory, cancel)
+        self.run(&input, &[(pipelines, self.filtering(table))], memory, cancel)
     }
 
-    /// Runs the pipelines of a query over all rows of the input.
-    fn run(&self, input: &impl Input, pipelines: &Pipelines, filtering: Filtering, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let Pipelines { scan, kind } = pipelines;
+    /// The same for several tables, one after the other, see [`Pipelines::over_sides`].
+    fn run_tables(&self, tables: &[Arc<Table>], pipelines: &[Pipelines], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let input = WholeTables { engine: self, tables: tables.iter().zip(pipelines).map(|(table, pipelines)| (&**table, &pipelines.scan)).collect() };
+        let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.iter().zip(tables).map(|(pipelines, table)| (pipelines, self.filtering(table))).collect();
+        self.run(&input, &pipelines, memory, cancel)
+    }
+
+    fn filtering(&self, table: &Table) -> Filtering {
+        // Finding and converting fields is so expensive that everything else hardly matters.
+        let is_expensive = matches!(table, Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
+        if is_expensive { Filtering::First } else { self.options.filtering }
+    }
+
+    /// Runs the pipelines of a query over all rows of the input. If these are from several tables, each of them has its own.
+    fn run(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let kind = &tables[0].0.kind;
         if kind.output().limit == Some(0) {
             return Ok(Rows::default());
         }
         let stop = Stop::new(cancel);
         match kind {
             Kind::Rows(select) => {
-                let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(scan, [&select.rows], filtering));
+                let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
+                    let Kind::Rows(select) = kind else { unreachable!("they are all of the same kind") };
+                    rows::Code::new(OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering))
+                });
+                let tables: Vec<rows::Code> = of_tables.collect();
                 let shared = rows::Results::new(&select.output, memory, &stop);
-                let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &kernel, Batch::new(&filters, &scan.columns))))?;
+                let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &tables)))?;
                 rows::finish(&shared, workers, &self.options, cancel)
             }
             Kind::Totals(totals) => {
-                let kernels = totals::Kernels::new(totals);
-                let filters = Filters::new(scan, totals.aggregates.iter().chain(&totals.texts), filtering);
-                let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &kernels, memory, Batch::new(&filters, &scan.columns))))?;
+                let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
+                    let Kind::Totals(totals) = kind else { unreachable!("they are all of the same kind") };
+                    OfTable::new(scan, totals::Kernels::new(totals), totals.aggregates.iter().chain(&totals.texts), *filtering)
+                });
+                let tables: Vec<OfTable<_>> = of_tables.collect();
+                let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &tables, memory)))?;
                 totals::finish(totals, workers, memory, &self.options, &stop, cancel)
             }
             Kind::Groups(grouped) => {
-                let groupings = grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]);
-                let filters = Filters::new(scan, groupings.chain(grouped.middles.iter().map(|middle| &middle.select.rows)), filtering);
-                let shared = groups::Groups::new(grouped, &self.options, memory, &stop);
-                let workers = input.read(&stop, || groups::Worker::new(&shared, Batch::new(&filters, &scan.columns)))?;
+                let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
+                    let Kind::Groups(grouped) = kind else { unreachable!("they are all of the same kind") };
+                    let groupings = grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]);
+                    OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.middles.iter().map(|middle| &middle.select.rows)), *filtering)
+                });
+                let tables: Vec<OfTable<_>> = of_tables.collect();
+                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop);
+                let workers = input.read(&stop, || groups::Worker::new(&shared))?;
                 groups::finish(&shared, workers, input.running(), cancel)
             }
         }
@@ -454,6 +475,32 @@ struct WholeTable<'a> {
 impl Input for WholeTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         self.engine.scan(self.table, self.scan, Part::All, stop, start)
+    }
+}
+
+/// A query over several tables, one after the other. The threads keep what they have so far when the next one starts.
+struct WholeTables<'a> {
+    engine: &'a Engine,
+    tables: Vec<(&'a Table, &'a Scan)>,
+}
+
+impl Input for WholeTables<'_> {
+    fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
+        let sinks = Mutex::new(vec![]);
+        for (number, (table, scan)) in self.tables.iter().enumerate() {
+            if stop.has_enough() {
+                break;
+            }
+            let next = || {
+                let before = sinks.lock().unwrap().pop();
+                let mut sink = before.map_or_else(&start, Ok)?;
+                sink.start_table(number);
+                Ok(sink)
+            };
+            let used = self.engine.scan(table, scan, Part::All, stop, next)?;
+            sinks.lock().unwrap().extend(used);
+        }
+        Ok(sinks.into_inner().unwrap())
     }
 }
 

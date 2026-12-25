@@ -10,13 +10,13 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 | | What | State |
 |---|---|---|
-| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. [Ranges](research/20261224-joins-plan.md#faster-ranges) are fast as well. The agent in the workspace `order` has a first version of the way for a single inequality with aggregates, and measures when it pays off |
+| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. [Ranges](research/20261224-joins-plan.md#faster-ranges) are fast as well. So are [sums and other aggregates with a single inequality](research/20261225-subqueries-plan.md#a-single-inequality-as-built). The agent in the workspace `order` works on `GROUP BY` with too little memory, and then breaks the code on purpose |
 | 3 | **All other subqueries:** the column "Subqueries" there | [Merged](research/20261225-subqueries-plan.md#all-other-subqueries-as-built). So are the last few kinds. The agent in the workspace `joins` breaks the code on purpose, and compares it with the other engines |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
-| 5 | **The [JSON type](#10-json-type)** | The [first of three steps](research/20261225-json-type-plan.md#the-first-step-as-built) is merged. The second one, with casts and comparisons, is built, but returns wrong values with `ORDER BY`, which the agent in the workspace `json-type` is fixing |
+| 5 | **The [JSON type](#10-json-type)** | [Two of three steps](research/20261225-json-type-plan.md#the-second-step-as-built) are merged. The third one, for speed, is being built in the workspace `json-type` |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Being built in the workspace `distinct`. The first step stores the rows of each side, and the second one avoids that for `UNION ALL` |
-| 7 | **`WITH RECURSIVE`** at the very end. All other kinds of `WITH` work | |
-| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | All [work](research/20261225-more-functions-plan.md). Two are still too slow in some cases: `stddev` with a million groups, and `median` with 100. Casts from text can also get faster. The agent does that after 6 |
+| 7 | **`WITH RECURSIVE`** | On hold. (Kuba, 2026-12-25) There's no plan for it yet. All other kinds of `WITH` work |
+| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | All [work](research/20261225-more-functions-plan.md). They're faster than in both others, apart from two ties with DataFusion: `median` with 100 groups, and `TRY_CAST` from text. Casts from text can also get faster. The agent does that after 6 |
 
 **How to work without Kuba:**
 
@@ -36,10 +36,10 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### For Kuba afterwards
 
-- **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have choices that nobody agreed to yet. The most visible one: comparing JSON with text looks for strings, so `m = '5'` finds `"5"` and not the number 5, unlike in DuckDB.
-- **`n->>'x'::INTEGER` casts the field,** because `->` and `->>` come before `::` for us. In DuckDB, it casts `'x'`, so there, it needs brackets. Queries with brackets mean the same in both.
+- **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have more choices that nobody agreed to yet. They're marked with "(Claude)".
+- **Decided on 2026-12-25:** (Kuba) `n->>'x'::INTEGER` casts the field. A cast or calculation that fails in a join condition is an error, and so is comparing JSON with a number if the value can't be one. Comparing it with text reads the text as JSON, as in DuckDB. The JSON agent is building all of that.
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
-- **More choices for JSON,** all from Claude: `n->'x' > 5` is null if the value isn't a number, where DuckDB fails. `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files.
+- **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
@@ -49,7 +49,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### Good to know
 
-- **GitHub** has everything up to subqueries of all kinds, `stddev` and `median`, and the first step of the JSON type. `main` on this machine also has fast ranges, the faster median, and two fixes for crashes. Pushing needs a yes from Kuba each time.
+- **GitHub** has everything up to aggregates with an inequality, and the second step of the JSON type. Pushing needs a yes from Kuba each time.
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.

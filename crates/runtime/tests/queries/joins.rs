@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, Filtering, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type};
+use runtime::{Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -640,6 +640,32 @@ fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> J
     println!("{rows} rows, and {empty} queries without any");
 }
 
+/// Every pair of rows can be on its own until the groups are merged. If there are few groups, that must not need memory for all pairs.
+#[test]
+fn few_groups_of_many_pairs() {
+    let numbers = |count: i64, of: &dyn Fn(i64) -> i64| MemoryColumn::nullable(Type::Int64, &(0..count).map(|i| Some(of(i))).collect::<Vec<_>>());
+    // 2,000 groups of 10,000 pairs. Each thread sees all groups again and again, but there's never a row with the same one next to it.
+    let query = "SELECT g, count(*), sum(x) FROM a JOIN b USING (k) GROUP BY g";
+    let run = |merge_early: MergeEarly, query_memory: usize| {
+        let groups = GroupOptions { strategy: Strategy::Partition, merge_early, ..Default::default() };
+        let mut engine = Engine::new(Options { threads: 3, groups, query_memory, ..Default::default() });
+        let a = vec![("k".into(), numbers(2000, &|i| i % 2)), ("g".into(), numbers(2000, &|i| i))];
+        let b = vec![("k".into(), numbers(20_000, &|i| i % 2)), ("x".into(), numbers(20_000, &|i| i * 7919 % 10_007))];
+        engine.add("a", MemoryTable::new(a));
+        engine.add("b", MemoryTable::new(b));
+        engine.query(query).map(|result| {
+            let mut rows = cells(&result);
+            rows.sort();
+            rows
+        })
+    };
+    let all = run(MergeEarly::Never, 8 << 30).unwrap();
+    assert_eq!(all.len(), 2000);
+    assert!(matches!(run(MergeEarly::Never, 400 << 20), Err(Error::QueryMemory(_))));
+    assert!(run(MergeEarly::IfNeeded, 400 << 20).unwrap() == all);
+    assert!(run(MergeEarly::Always, 400 << 20).unwrap() == all);
+}
+
 /// Aggregates over all pairs in a range, by hand and as a subquery. They don't need the pairs, but the result has to be the same.
 #[test]
 fn aggregates_over_ranges() {
@@ -1155,7 +1181,7 @@ fn keys_that_fail() {
                         Some(bad) => {
                             assert!(matches!(&result, Err(Error::Compiler(error)) if error.is_about_row()), "{sql} with {key}, {name}, and row {bad} is bad: {result:?}");
                             // Its own table rules it out.
-                            for more in [format!("row <> {bad}"), "few >= 0".into()] {
+                            for more in [format!("row <> {bad}"), "a.few >= 0".into()] {
                                 assert_eq!(run(key, &more).unwrap_or_else(|error| panic!("{sql} with {key} and {more}, {name}: {error}")), run(value, &more).unwrap(), "{sql} with {key} and {more}, {name}");
                             }
                         }
@@ -1171,7 +1197,11 @@ fn keys_that_fail() {
 fn conditions_that_fail() {
     for bad in [None, Some(0), Some(ROWS - 1)] {
         for (name, engine) in joining_with(&with_a_bad_row(bad)) {
-            for (condition, value) in [("s::BIGINT >= 10", "k >= 10"), ("x + 1 > 10", "k + 1 > 10"), ("NOT x * 3 < 60 OR row = 5", "NOT k * 3 < 60 OR row = 5"), ("s::BIGINT + x + 1 > 50", "k + k + 1 > 50")] {
+            // With only one column, such as in `x + 1 > 10`, nothing is calculated, so that can't fail.
+            for (condition, value) in [
+                ("s::BIGINT >= 10", "k >= 10"), ("x * (a.few + 3) > 30", "k * (a.few + 3) > 30"), ("NOT x * (a.few + 3) < 60 OR row = 5", "NOT k * (a.few + 3) < 60 OR row = 5"),
+                ("x // (a.few + 1) > 2", "k // (a.few + 1) > 2"), ("s::BIGINT + x + 1 > 50", "k + k + 1 > 50"),
+            ] {
                 for sql in [
                     "SELECT count(*), sum(row) FROM a JOIN OTHER o ON a.few = o.few WHERE CONDITION", "SELECT count(*), sum(row) FROM OTHER o LEFT JOIN a ON a.few = o.few AND CONDITION",
                     "SELECT count(*), sum(row) FROM a SEMI JOIN OTHER o ON a.few = o.few WHERE CONDITION", "SELECT count(*) FROM a WHERE CONDITION AND a.few IN (SELECT few FROM OTHER)",
@@ -1181,17 +1211,51 @@ fn conditions_that_fail() {
                     "SELECT count(*) FROM a JOIN OTHER o ON a.few = o.few WHERE CONDITION AND a.few <> 1 AND a.row >= (SELECT max(1 // z) FROM d WHERE d.few = a.few)",
                 ] {
                     for (other, has_match) in [("c", false), ("empty", false), ("bad_too", true)] {
-                        let run = |condition: &str| engine.query(&sql.replace("OTHER", other).replace("CONDITION", condition)).map(|result| rows(&result));
+                        let run = |condition: &str| engine.query(&sql.replace("OTHER", other).replace("CONDITION", &format!("({condition})"))).map(|result| rows(&result));
                         let context = || format!("{sql} with {condition} and {other}, {name}, and {bad:?} is bad");
-                        // The last join or the subquery rules it out in some of them.
-                        let is_ruled_out = sql.contains("JOIN c") || sql.contains("FROM d");
+                        // The last join rules it out in one of them. The rows before a subquery can be stored first, so then it's either.
+                        let (is_ruled_out, has_subquery) = (sql.contains("JOIN c"), sql.contains("FROM d"));
                         match run(condition) {
                             Ok(result) => {
-                                assert!(bad.is_none() || !has_match || is_ruled_out, "{} should fail", context());
+                                assert!(bad.is_none() || !has_match || is_ruled_out || has_subquery, "{} should fail", context());
                                 assert_eq!(result, run(value).unwrap(), "{}", context());
                             }
                             Err(Error::Compiler(error)) if error.is_about_row() => assert!(bad.is_some() && has_match && !is_ruled_out, "{}: {error}", context()),
                             Err(error) => panic!("{}: {error}", context()),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Both at once: a condition rules out a row whose key can't be calculated, and fails for another row, which has no match.
+#[test]
+fn keys_and_conditions_that_fail() {
+    for (first, second) in [(0, ROWS - 1), (ROWS - 1, 0), (10, 20)] {
+        // Whether the key fails for the second one as well. Then nobody knows whether it has a match.
+        for fails in [false, true] {
+            let mut tables = with_a_bad_row(None);
+            let text = |row: i64| if row == first { "bad".into() } else if row == second { if fails { "bad too".into() } else { "7777".into() } } else { (row % 90).to_string() };
+            let texts: Vec<String> = (0..ROWS).map(text).collect();
+            let numbers: Vec<i64> = (0..ROWS).map(|row| if row == first { 0 } else if row == second { i64::MAX } else { row % 90 }).collect();
+            tables[0].1[1] = ("s", MemoryColumn::text(&texts.iter().map(Some).collect::<Vec<_>>()));
+            tables[0].1[2] = ("x", MemoryColumn::int64(&numbers));
+            for (name, engine) in joining_with(&tables) {
+                for (sql, same) in [
+                    ("SELECT count(*), sum(row) FROM a JOIN b ON s::BIGINT = id WHERE x + 1 > 5", "SELECT count(*), sum(row) FROM a JOIN b ON k = id WHERE k > 4 AND row <> BAD"),
+                    ("SELECT count(*) FROM a SEMI JOIN b ON s::BIGINT = id WHERE x + 1 > 5", "SELECT count(*) FROM a SEMI JOIN b ON k = id WHERE k > 4 AND row <> BAD"),
+                    ("SELECT count(*), sum(row) FROM b LEFT JOIN a ON s::BIGINT = id AND x + 1 > 5", "SELECT count(*), sum(row) FROM b LEFT JOIN a ON k = id AND k > 4 AND row <> BAD"),
+                ] {
+                    let result = engine.query(sql).map(|result| rows(&result));
+                    match result {
+                        Err(Error::Compiler(error)) if error.is_about_row() => assert!(fails, "{sql} with {name}, {first} and {second}: {error}"),
+                        other => {
+                            assert!(!fails, "{sql} with {name}, {first} and {second} should fail");
+                            // The first one has a small `k` as well, or it's ruled out like this.
+                            let same = same.replace("row <> BAD", &format!("row <> {first} AND row <> {second}"));
+                            assert_eq!(other.unwrap(), rows(&engine.query(&same).unwrap()), "{sql} with {name}, {first} and {second}");
                         }
                     }
                 }

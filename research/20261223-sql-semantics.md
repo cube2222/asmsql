@@ -2,7 +2,7 @@
 
 How DuckDB and DataFusion behave where SQL leaves room, or where engines ignore the standard, and what we do. We tried everything here on 2026-12-23 with DuckDB 2.0.1 and DataFusion 56.0.0, and the part on [floats and text](#floats-and-text) on the day after.
 
-**The rule** is in the [decisions](../clarifications.md#benchmarks-and-correctness): check both. If they agree, that's a good reason to do the same. If they don't, we pick what's more reasonable, or something of our own. (Kuba)
+**The rule** is in the [decisions](../clarifications.md#benchmarks-and-correctness): check both. If they agree, that's a good reason to do the same. If they don't, we pick what's more reasonable, or something of our own. (Kuba) Since 2026-12-25, PostgreSQL is the gold standard for what queries mean, because Kuba has used it the most. The tables here don't have it yet.
 
 Where another engine is simply wrong, it's in the [list of bugs](other_engine_bugs.md).
 

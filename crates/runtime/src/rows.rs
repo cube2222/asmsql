@@ -10,7 +10,7 @@
 
 use crate::{
     Error, Options, Result,
-    batch::{Batch, Columns, TableKernel},
+    batch::{Batch, Columns, OfTable, TableKernel},
     bound::{Bound, TextBound},
     first::FirstRows,
     limit::{QueryMemory, Reservation},
@@ -24,7 +24,7 @@ use crate::{
 use compiler::ColumnBatch;
 use compiler::{GroupState, Order, Output, TEXT_SLACK, Text};
 use std::sync::{
-    Mutex,
+    Mutex, OnceLock,
     atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
 };
 
@@ -35,8 +35,10 @@ pub struct Results<'a> {
     stop: &'a Stop,
     /// How many rows are needed, including those that are skipped.
     needed: usize,
-    /// If these are the first ones of a table.
+    /// If these are the first ones of a table, or of several.
     first: Option<FirstRows<'a>>,
+    /// How many morsels there were so far, for the order of rows from several tables.
+    morsels: AtomicUsize,
     /// How many there are, if any groups are enough, or if there's no bound for the best rows yet.
     made: AtomicUsize,
     /// The largest first word of these, if they are sorted, or the largest start if that's text.
@@ -71,6 +73,7 @@ impl<'a> Results<'a> {
             stop,
             needed: query.limit.map_or(usize::MAX, |limit| limit.saturating_add(query.offset)),
             first: None,
+            morsels: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
             largest: AtomicU64::new(0),
             largest_text: Mutex::new(None),
@@ -369,23 +372,47 @@ fn string(row: &[i64], at: usize) -> Text {
     Text { first: row[at] as u64, rest: row[at + 1] as u64 }
 }
 
+/// What makes the rows of a table.
+pub struct Code<'a> {
+    of: OfTable<'a, TableKernel<'a>>,
+    first_morsel: OnceLock<usize>,
+}
+
+impl<'a> Code<'a> {
+    pub fn new(of: OfTable<'a, TableKernel<'a>>) -> Self {
+        Code { of, first_morsel: OnceLock::new() }
+    }
+}
+
 /// The end of a scan for a query about rows.
 pub struct Worker<'a> {
+    tables: &'a [Code<'a>],
     kernel: &'a TableKernel<'a>,
     batch: Batch<'a>,
+    /// The number of the first morsel of the current table.
+    first_morsel: usize,
     pub writer: Writer<'a>,
     /// Row numbers, passed from one loop to the next.
     numbers: Vec<u32>,
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(shared: &'a Results<'a>, kernel: &'a TableKernel<'a>, batch: Batch<'a>) -> Self {
-        let batch = if shared.first.is_some() { batch.ending_at_errors() } else { batch };
-        Worker { kernel, batch, writer: Writer::new(shared), numbers: vec![0; BATCH + 8] }
+    pub fn new(shared: &'a Results<'a>, tables: &'a [Code<'a>]) -> Self {
+        let mut worker = Worker { tables, kernel: &tables[0].of.kernels, batch: tables[0].of.batch(), first_morsel: 0, writer: Writer::new(shared), numbers: vec![0; BATCH + 8] };
+        worker.start_table(0);
+        worker
     }
 }
 
 impl Sink for Worker<'_> {
+    fn start_table(&mut self, number: usize) {
+        let (table, shared) = (&self.tables[number], self.writer.shared);
+        let batch = table.of.batch();
+        (self.kernel, self.batch) = (&table.of.kernels, if shared.first.is_some() { batch.ending_at_errors() } else { batch });
+        // Nobody has started one of its morsels yet, and all of those before it are done.
+        self.first_morsel = *table.first_morsel.get_or_init(|| shared.morsels.load(Relaxed));
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let mut needed = 0;
         let mut run = || -> Result<()> {
@@ -411,7 +438,8 @@ impl Sink for Worker<'_> {
     }
 
     fn start_morsel(&mut self, number: usize) {
-        self.writer.morsel = number;
+        self.writer.morsel = self.first_morsel + number;
+        self.writer.shared.morsels.fetch_max(self.writer.morsel + 1, Relaxed);
     }
 
     fn ends_at_errors(&self) -> bool {
@@ -469,7 +497,7 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::batch::{Filtering, Filters};
+    use crate::batch::Filtering;
     use compiler::{Column, Kind, Pipelines, Schema, Type};
 
     /// A batch where all values are the same.
@@ -494,8 +522,8 @@ mod tests {
         let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
         let stop = Stop::new(&cancel);
         let shared = Results::new(&select.output, &memory, &stop);
-        let (kernel, filters) = (TableKernel::new(&select.rows), Filters::new(&pipelines.scan, [&select.rows], Filtering::Adaptive));
-        let mut worker = Worker::new(&shared, &kernel, Batch::new(&filters, &pipelines.scan.columns));
+        let tables = [Code::new(OfTable::new(&pipelines.scan, TableKernel::new(&select.rows), [&select.rows], Filtering::Adaptive))];
+        let mut worker = Worker::new(&shared, &tables);
         for (number, value) in batches.iter().enumerate() {
             worker.start_morsel(number);
             unsafe { worker.batch(&mut Repeated([*value; 8]), 8)? };

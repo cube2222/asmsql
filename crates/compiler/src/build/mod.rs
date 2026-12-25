@@ -10,6 +10,7 @@ mod keys;
 mod links;
 mod order;
 mod output;
+mod sides;
 mod states;
 mod steps;
 mod totals;
@@ -19,6 +20,8 @@ use facts::Facts;
 pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
 pub use output::MOST_WORDS_TO_MOVE;
+pub use sides::Side;
+use sides::OfQuery;
 use std::collections::BTreeSet;
 use steps::Steps;
 
@@ -36,6 +39,24 @@ impl Pipelines {
 
     /// The same if each group that's made from the table also needs everything in those before it.
     pub(crate) fn with_running(plan: &Plan, hash_mask: u32, running: Option<RunningKey>) -> Result<Pipelines> {
+        let Plan::Scan { schema, .. } = plan.source() else { unreachable!("the front end starts with a table") };
+        let parts = Parts::of(plan)?;
+        let can_fail = parts.filter.is_some_and(|filter| filter.can_fail(&|number| schema.columns[number].bounds()));
+        let filter = parts.filter.cloned().into_iter().chain(parts.present(can_fail)).reduce(Expr::and);
+        parts.build(Table::new(schema, filter.as_ref()), hash_mask, running)
+    }
+}
+
+/// What a plan does with the rows of its table.
+struct Parts<'a> {
+    filter: Option<&'a Expr>,
+    /// The first one is about the table, and each of the others about the groups of the one before.
+    queries: Vec<Query>,
+    ending: Ending<'a>,
+}
+
+impl<'a> Parts<'a> {
+    fn of(plan: &'a Plan) -> Result<Self> {
         let Plan::Project { input, columns: outputs } = plan else { unreachable!("the front end picks columns at the end") };
         let (offset, limit, input) = match &**input {
             Plan::Limit { input, offset, rows } => (*offset, *rows, &**input),
@@ -57,13 +78,17 @@ impl Pipelines {
             (last_filter, input) = below_filter(rows);
         }
         queries.reverse();
-        let Plan::Scan { schema, .. } = input else { unreachable!("the front end starts with a table") };
+        Ok(Parts { filter: last_filter, queries, ending })
+    }
 
-        // If only the different values of the whole table matter, rows without one don't, unless the filter fails for them.
-        let can_fail = last_filter.is_some_and(|filter| filter.can_fail(&|number| schema.columns[number].bounds()));
-        let present = queries.first().and_then(Query::only_value).filter(|_| !can_fail).map(|value| value.clone().is_null().negated());
-        let filter = last_filter.cloned().into_iter().chain(present).reduce(Expr::and);
-        let mut table = Table::new(schema, filter.as_ref());
+    /// If only the different values of the whole table matter, rows without one don't, unless the filter fails for them.
+    fn present(&self, filter_can_fail: bool) -> Option<Expr> {
+        self.queries.first().and_then(Query::only_value).filter(|_| !filter_can_fail).map(|value| value.clone().is_null().negated())
+    }
+
+    fn build(self, mut table: Table, hash_mask: u32, running: Option<RunningKey>) -> Result<Pipelines> {
+        let Parts { queries, ending, .. } = self;
+        let limit = ending.limit;
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if query.keys.is_empty() && !query.has_values_of_its_own() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
@@ -74,7 +99,7 @@ impl Pipelines {
             return Err(Error::Unsupported(format!("results with rows of more than {LARGEST_ROW} numbers")));
         }
         let enough = match &kind {
-            Kind::Rows(_) if table.filter.is_empty() && output.order.is_none() => limit.map(|limit| limit.saturating_add(offset)),
+            Kind::Rows(_) if table.filter.is_empty() && output.order.is_none() => limit.map(|limit| limit.saturating_add(ending.offset)),
             _ => None,
         };
         Ok(Pipelines { scan: Scan { enough, can_end_early: kind.can_end_early(), best_first: kind.best_first(), ..table.scan() }, kind })
@@ -160,6 +185,8 @@ struct Table<'a> {
     lookups: Vec<Lookup>,
     /// See [`Scan::joined`].
     joined: Vec<JoinedColumn>,
+    /// If the query is about several tables, what its columns are in this one.
+    of_query: Option<OfQuery<'a>>,
     /// Whether the loops that are made now only get the rows that are left after these.
     after_filters: bool,
     /// See [`Scan::first_filters`] and [`Scan::has_checks`].
@@ -194,6 +221,7 @@ impl Table<'_> {
             any_order: 0,
             lookups: vec![],
             joined: vec![],
+            of_query: None,
             after_filters: false,
             first_filters: 0,
             has_checks: false,
@@ -289,15 +317,20 @@ impl Table<'_> {
         OverTable { all, left }
     }
 
-    /// Adds the steps for an expression over the table's columns, in rows that pass the filter.
+    /// Adds the steps for an expression of the query, in rows that pass the filter.
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
-        let expr = expr.simplified(&|number| self.bounds[number]);
-        steps.expression(&expr, &mut |steps, input| self.passing_input(steps, input))
+        let own = self.of_query.as_ref().map_or_else(|| expr.clone(), |query| query.own(expr));
+        let value = steps.expression(&own.simplified(&|number| self.bounds[number]), &mut |steps, input| self.input(steps, input, self.own_bounds(input)));
+        // Whatever comes after this is the same for all tables, so it has to work for the values of all of them.
+        match self.bounds(expr) {
+            bounds if self.of_query.is_some() && steps.bounds(value) != bounds => steps.add_bounded(bounds, |out| Step::Assume { out, value }),
+            _ => value,
+        }
     }
 
-    /// Adds the step for a column, or a function of one, in rows that pass the filter.
+    /// The same for a column of the query, or a function of one.
     fn passing_input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
-        self.input(steps, input, self.bounds(input))
+        if self.of_query.is_some() { self.expression(steps, input) } else { self.input(steps, input, self.own_bounds(input)) }
     }
 
     fn input(&mut self, steps: &mut Steps, input: &Expr, bounds: Bounds) -> Value {
@@ -355,11 +388,29 @@ impl Table<'_> {
 
     /// Of the value that [`Self::expression`] calculates.
     fn bounds(&self, expr: &Expr) -> Bounds {
+        self.of_query.as_ref().map_or_else(|| self.own_bounds(expr), |query| query.facts.bounds(expr))
+    }
+
+    /// Of something about the columns of this table, in rows that pass the filter.
+    fn own_bounds(&self, expr: &Expr) -> Bounds {
         let known = |number: usize| self.bounds[number];
         expr.simplified(&known).bounds(&known)
     }
 
+    /// About the columns of the query.
     fn facts(&self) -> Facts {
-        Facts { bounds: self.bounds.clone(), most_rows: self.schema.most_rows, estimated_rows: self.schema.estimated_rows }
+        let own = || Facts { bounds: self.bounds.clone(), most_rows: self.schema.most_rows, estimated_rows: self.schema.estimated_rows };
+        self.of_query.as_ref().map_or_else(own, |query| query.facts.clone())
+    }
+
+    /// Whether the query has a filter for any of its tables.
+    fn has_filter(&self) -> bool {
+        self.of_query.as_ref().map_or(!self.filter.is_empty(), |query| query.has_filter)
+    }
+
+    /// Whether one of them can fail.
+    fn filter_can_fail(&self) -> bool {
+        let own = || self.filter.iter().any(|expr| expr.can_fail(&|number| self.schema.columns[number].bounds()));
+        self.of_query.as_ref().map_or_else(own, |query| query.filter_can_fail)
     }
 }

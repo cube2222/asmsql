@@ -823,6 +823,14 @@ fn common(left: Type, right: Type) -> Result<Type> {
     }
 }
 
+/// Gives values of different rows the same type, where text can be next to anything.
+pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
+    let mut types = values.iter().filter(|value| !is_null(value)).map(|value| value.ty);
+    let ty = types.next().unwrap_or(values[0].ty);
+    let ty = types.try_fold(ty, |a, b| if a == Type::Text || b == Type::Text { Ok(Type::Text) } else { common(a, b) })?;
+    values.into_iter().map(|value| cast(value, ty)).collect()
+}
+
 /// Gives all of these the same type. The ones that are missing become null.
 pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
     let mut types = values.iter().flatten().filter(|value| !is_null(value)).map(|value| value.ty);

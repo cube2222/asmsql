@@ -7,7 +7,7 @@ use crate::{
     sink::BATCH,
     sort::NO_SORT_STATE,
 };
-use compiler::{GroupState, Layout, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom, json_values::MISSING};
+use compiler::{GroupState, Layout, Merge, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom, json_values::MISSING};
 use std::{cmp::Ordering, ptr::null_mut};
 
 /// Copies of strings. They never move.
@@ -17,8 +17,22 @@ pub struct Texts<'a> {
     rooms: Vec<TextRoom>,
     /// The size of the last chunk of each room.
     sizes: Vec<usize>,
-    chunks: Vec<Vec<u8>>,
-    reservations: Vec<Reservation<'a>>,
+    chunks: Vec<TextChunk<'a>>,
+}
+
+/// Some of the strings of a room.
+struct TextChunk<'a> {
+    room: usize,
+    bytes: Vec<u8>,
+    _reservation: Reservation<'a>,
+}
+
+/// So that tests notice if something still uses the strings.
+#[cfg(debug_assertions)]
+impl Drop for TextChunk<'_> {
+    fn drop(&mut self) {
+        unsafe { self.bytes.as_mut_ptr().write_bytes(0xdd, self.bytes.capacity()) };
+    }
 }
 
 // The pointers are to memory that it owns.
@@ -34,7 +48,7 @@ impl<'a> Texts<'a> {
 
     fn with_rooms(rooms: usize, memory: &'a QueryMemory) -> Self {
         let none = TextRoom { next: null_mut(), end: null_mut() };
-        Texts { memory, rooms: vec![none; rooms], sizes: vec![0; rooms], chunks: vec![], reservations: vec![] }
+        Texts { memory, rooms: vec![none; rooms], sizes: vec![0; rooms], chunks: vec![] }
     }
 
     /// The same string, with bytes that stay. Short ones don't need any.
@@ -72,11 +86,11 @@ impl<'a> Texts<'a> {
         let TextRoom { next, end } = &mut self.rooms[room];
         if (*end as usize - *next as usize) < bytes {
             let size = (2 * self.sizes[room]).clamp(FIRST_CHUNK, LARGEST_CHUNK).max(bytes + TEXT_SLACK);
-            self.reservations.push(self.memory.reserve(size)?);
-            let mut chunk: Vec<u8> = Vec::with_capacity(size);
-            (*next, *end) = (chunk.as_mut_ptr(), unsafe { chunk.as_mut_ptr().add(size - TEXT_SLACK) });
+            let reservation = self.memory.reserve(size)?;
+            let mut bytes: Vec<u8> = Vec::with_capacity(size);
+            (*next, *end) = (bytes.as_mut_ptr(), unsafe { bytes.as_mut_ptr().add(size - TEXT_SLACK) });
             self.sizes[room] = size;
-            self.chunks.push(chunk);
+            self.chunks.push(TextChunk { room, bytes, _reservation: reservation });
         }
         Ok(())
     }
@@ -117,15 +131,7 @@ impl<'a> Texts<'a> {
 
     /// The memory, for as long as someone uses the strings.
     pub fn into_chunks(mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.chunks)
-    }
-}
-
-/// So that tests notice if something still uses the strings.
-#[cfg(debug_assertions)]
-impl Drop for Texts<'_> {
-    fn drop(&mut self) {
-        self.chunks.iter_mut().for_each(|chunk| unsafe { chunk.as_mut_ptr().write_bytes(0xdd, chunk.capacity()) });
+        self.chunks.iter_mut().map(|chunk| std::mem::take(&mut chunk.bytes)).collect()
     }
 }
 
@@ -203,6 +209,51 @@ impl<'a> GroupTexts<'a> {
         unsafe {
             (room as *mut u8).copy_from_nonoverlapping(rest as *const u8, text.len());
             *fields = [first, room, room];
+        }
+        Ok(())
+    }
+
+    /// Starts with new copies. All groups still have the old ones, which this returns, until [`Self::keep_again`] was called for each of
+    /// them. The ones of the partitions stay for now. `bits` is the same as in [`Self::start`].
+    pub fn start_again(&mut self, bits: usize) -> impl Sized + use<'a> {
+        let new = Texts::new(self.texts.memory);
+        if !self.texts.chunks.is_empty() {
+            self.by_partition.get_or_insert_with(|| Texts::with_rooms(1 << bits, self.texts.memory));
+        }
+        std::mem::replace(&mut self.texts, new)
+    }
+
+    /// The same for a partition.
+    pub fn start_partition_again(&mut self, partition: usize) -> impl Sized + use<'a> {
+        let old = self.by_partition.as_mut().map(|texts| {
+            (texts.rooms[partition], texts.sizes[partition]) = (TextRoom { next: null_mut(), end: null_mut() }, 0);
+            texts.chunks.extract_if(.., |chunk| chunk.room == partition).collect::<Vec<_>>()
+        });
+        old
+    }
+
+    /// Copies all strings of a group in a partition again.
+    ///
+    /// # Safety
+    /// There has to be such a group, and its old strings.
+    pub unsafe fn keep_again(&mut self, group: *mut u8, layout: &Layout, partition: usize) -> Result<()> {
+        // Otherwise, they aren't copies of this thread, but belong to groups that are complete.
+        if self.by_partition.is_none() {
+            return Ok(());
+        }
+        for &field in &layout.texts {
+            let text = unsafe { group.add(layout.fields[field].offset).cast::<Text>() };
+            if let Merge::Text { .. } = layout.fields[field].merge {
+                let fields = text.cast::<[u64; 3]>();
+                unsafe {
+                    // As if it was just found in a batch. Without any text, or if it's a short one, nothing happens.
+                    (*fields)[2] = (*fields)[2].min(1);
+                    self.keep_better(fields)?;
+                }
+            } else {
+                let texts = self.by_partition.as_mut().expect("it's there");
+                unsafe { *text = texts.keep_in(partition, *text)? };
+            }
         }
         Ok(())
     }

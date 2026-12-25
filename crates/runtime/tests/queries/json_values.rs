@@ -136,6 +136,10 @@ fn queries(random: &mut Random) -> Vec<String> {
         "SELECT o.id, s.id, s.n FROM (SELECT * FROM t WHERE id < 200) o, LATERAL (SELECT * FROM t s WHERE s.id < o.id ORDER BY s.id DESC LIMIT 2) s".into(),
         "SELECT a.id, b.id FROM t a JOIN t b ON a.m < b.m WHERE a.id < 60 AND b.id < 60".into(),
         "SELECT median(m), median(DISTINCT n), min(n) FROM t".into(),
+        "SELECT m FROM t WHERE id % 3 = 0 UNION ALL SELECT (n->'a') FROM t".into(),
+        "SELECT m FROM t WHERE id % 3 = 0 UNION SELECT (n->'a') FROM t".into(),
+        "SELECT m FROM t WHERE id % 3 = 0 INTERSECT SELECT (n->'a') FROM t".into(),
+        "SELECT m FROM t EXCEPT SELECT (n->'a') FROM t WHERE id % 5 > 0".into(),
         "SELECT a.id, b.id, a.m, b.m FROM t a LEFT JOIN t b ON a.id = b.id + 1 AND a.m >= b.m".into(),
     ];
     for _ in 0..4 {
@@ -410,7 +414,7 @@ fn casts_and_comparisons(random: &mut Random) -> Vec<(String, String)> {
             (among("DOUBLE", format!("{a} {op} id")), format!("({}) {op} id", number(&a))),
             (among("DOUBLE", format!("{a} IN ({whole}, {fraction})")), format!("({}) IN ({whole}, {fraction}::DOUBLE)", number(&a))),
             (among("DOUBLE", format!("{a} BETWEEN {whole} AND 100")), format!("({}) BETWEEN {whole} AND 100", number(&a))),
-            (among("DOUBLE", format!("{a} IN (12, '{word}')")), format!("({}) = 12 OR {a} = '{word}'", number(&a))),
+            (among("DOUBLE", format!("{a} IN (12, '{word}')")), among("DOUBLE", format!("({}) = 12 OR {a} = '{word}'", number(&a)))),
             (among("BOOLEAN", format!("{a} {op} true")), format!("TRY_CAST({a} AS BOOLEAN) {op} true")),
             (among("BOOLEAN", format!("NOT {a} OR id % 2 = 0")), format!("CASE WHEN TRY_CAST({a} AS BOOLEAN) IS NOT NULL THEN NOT TRY_CAST({a} AS BOOLEAN) OR id % 2 = 0 END")),
             // Text is read as JSON.

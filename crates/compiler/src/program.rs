@@ -44,6 +44,8 @@ pub struct Query {
     pub shared: Option<SubqueryId>,
     /// If only some rows of each group are needed.
     pub first_of_each: Option<FirstOfEach>,
+    /// Whether the last column isn't a part of the result, but says how many times each row comes.
+    pub is_repeated: bool,
     /// If it calculates more than what's needed, so that it may fail for no reason. Then the subquery has to run in another way, see
     /// [`Known::failed`].
     pub can_fail_without_reason: Option<SubqueryId>,
@@ -65,6 +67,8 @@ pub enum Origin {
     Table(usize),
     /// The result of another query in the program, by its number.
     Query(usize),
+    /// The rows of several queries, one after the other. All of them have the same types.
+    Union(Vec<usize>),
     /// The result of a plan that nothing else needs. It runs first, and its rows are stored.
     Plan(Box<Plan>),
     /// A result from an earlier program.
@@ -115,15 +119,39 @@ pub struct Known {
     pub all_failed: bool,
 }
 
+impl Origin {
+    /// The numbers of the queries that have to run before this can be read.
+    pub fn queries(&self) -> &[usize] {
+        match self {
+            Origin::Query(number) => std::slice::from_ref(number),
+            Origin::Union(numbers) => numbers,
+            _ => &[],
+        }
+    }
+}
+
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, uses: 0, shared: None, first_of_each: None, can_fail_without_reason: None }
+        Query { plan, outputs: (0..names.len()).collect(), names, uses: 0, shared: None, first_of_each: None, is_repeated: false, can_fail_without_reason: None }
+    }
+
+    /// What its plan returns.
+    pub fn columns(&self) -> &[Expr] {
+        let Plan::Project { columns, .. } = &self.plan else { unreachable!("the front end picks columns at the end") };
+        columns
+    }
+
+    /// Returns something else for each row.
+    pub fn set_columns(&mut self, new: Vec<Expr>, names: Vec<String>) {
+        let Plan::Project { columns, .. } = &mut self.plan else { unreachable!("the front end picks columns at the end") };
+        *columns = new;
+        self.outputs = (0..names.len()).collect();
+        self.names = names;
     }
 
     /// Of the columns that its plan makes.
     pub fn types(&self) -> Vec<Type> {
-        let Plan::Project { columns, .. } = &self.plan else { unreachable!("the front end picks columns at the end") };
-        columns.iter().map(|column| column.ty).collect()
+        self.columns().iter().map(|column| column.ty).collect()
     }
 
     /// Whether everything is known that it needs, apart from the results of other queries.
@@ -139,9 +167,7 @@ impl Program {
     pub fn new(mut queries: Vec<Query>, root: usize, first: Vec<First>) -> Self {
         let mut uses = vec![0; queries.len()];
         for (origin, _) in queries.iter().flat_map(|query| query.plan.tables()) {
-            if let Origin::Query(number) = origin {
-                uses[*number] += 1;
-            }
+            origin.queries().iter().for_each(|number| uses[*number] += 1);
         }
         for number in 0..queries.len() {
             let Plan::Scan { origin: Origin::Query(inner), .. } = *queries[number].plan.source() else { continue };
@@ -149,6 +175,7 @@ impl Program {
             if uses[inner] == 1
                 && queries[inner].shared.is_none()
                 && queries[inner].first_of_each.is_none()
+                && !queries[inner].is_repeated
                 && let Some(plan) = queries[number].plan.over(&queries[inner].plan)
             {
                 queries[number].plan = plan;
@@ -176,6 +203,9 @@ impl Program {
             if let Some(FirstOfEach { columns, .. }) = query.first_of_each {
                 outputs.extend(query.names.len() - columns..query.names.len());
             }
+            if query.is_repeated {
+                outputs.insert(query.names.len() - 1);
+            }
             let columns = query.plan.keep_columns(&outputs);
             query.outputs = outputs.into_iter().collect();
             query.uses = uses[number];
@@ -189,7 +219,7 @@ impl Program {
     /// Whether everything is known for a query, and for all others that it needs.
     fn can_run(&self, number: usize) -> bool {
         let query = &self.queries[number];
-        let needed = |origin: &Origin| if let Origin::Query(number) = origin { self.can_run(*number) } else { true };
+        let needed = |origin: &Origin| origin.queries().iter().all(|number| self.can_run(*number));
         query.is_complete() && query.plan.tables().into_iter().all(|(origin, _)| needed(origin))
     }
 }
@@ -208,8 +238,8 @@ impl Plan {
             Plan::Join { inputs, .. } if let JoinInput::Table { origin, .. } = &inputs[number] => Some(origin),
             _ => None,
         };
-        let query = |(number, range)| if let Some(Origin::Query(query)) = origin(number) { Some((*query, range)) } else { None };
-        ranges.into_iter().enumerate().filter_map(query).collect()
+        let queries = |number: usize| origin(number).map_or(&[][..], |origin| origin.queries());
+        ranges.into_iter().enumerate().flat_map(|(number, range)| queries(number).iter().map(move |query| (*query, range.clone()))).collect()
     }
 
     /// What's below an operator that isn't the start.
@@ -298,6 +328,17 @@ impl Plan {
             Plan::Limit { offset, rows, .. } => Plan::Limit { input, offset: *offset, rows: *rows },
             Plan::Project { columns, .. } => Plan::Project { input, columns: all(columns) },
         }
+    }
+
+    /// The same where the columns of the table have numbers that are larger by this.
+    pub(crate) fn moved(&self, by: usize) -> Plan {
+        let moved = |expr: &Expr| expr.map_columns(&|number| number + by);
+        let (mut plan, mut is_about_table) = (self.source().clone(), true);
+        for operator in operators(self) {
+            plan = if is_about_table { operator.again(plan, &moved) } else { operator.again(plan, &Expr::clone) };
+            is_about_table &= !matches!(operator, Plan::Aggregate { .. });
+        }
+        plan
     }
 
     /// Only the rows for which this is true as well. It's for the columns of the plan, which has no limit. What it says about the keys

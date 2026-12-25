@@ -153,7 +153,7 @@ pub fn compare(op: Comparison, json: Expr, other: Expr) -> Result<Expr> {
     }
 }
 
-/// `x IN (...)` for a value in JSON.
+/// `x IN (...)` for a value in JSON. If it's the same as one of the strings, it doesn't have to be a number.
 pub fn one_of(json: Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let (mut texts, mut numbers, mut others, mut is_any_wide) = (vec![], vec![], vec![], false);
     for expr in list {
@@ -173,13 +173,12 @@ pub fn one_of(json: Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<E
             }
         }
     }
-    let mut parts = vec![];
-    if !texts.is_empty() {
-        parts.push(types::one_of_texts(json.clone(), texts));
-    }
-    if !numbers.is_empty() {
-        parts.push(by_number(json.clone(), is_any_wide, &mut |number| one_of_constants(number, &numbers, scope))?);
-    }
+    let texts = (!texts.is_empty()).then(|| types::one_of_texts(json.clone(), texts));
+    let numbers = if numbers.is_empty() { None } else { Some(by_number(json.clone(), is_any_wide, &mut |number| one_of_constants(number, &numbers, scope))?) };
+    let mut parts = match (texts, numbers) {
+        (Some(texts), Some(numbers)) => vec![types::case(texts, Expr::constant(1, Type::Boolean), numbers)],
+        (texts, numbers) => texts.into_iter().chain(numbers).collect(),
+    };
     for other in others {
         parts.push(types::compare(Comparison::Eq, json.clone(), other)?);
     }

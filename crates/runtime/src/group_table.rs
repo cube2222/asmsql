@@ -5,7 +5,7 @@
 
 use crate::{
     Options, Result,
-    batch::{Batch, Columns, Filtering, Filters, Results, TableKernel, TextKernels},
+    batch::{Batch, Columns, Filtering, Filters, OfTable, Results, TableKernel, TextKernels},
     limit::QueryMemory,
     result, rows,
     schedule::{Cancel, Stop},
@@ -136,7 +136,7 @@ impl Columns for GroupBatch<'_> {
 /// The end of a query whose result is made from such a table.
 pub struct Ending<'a> {
     reader: Reader<'a>,
-    kernel: TableKernel<'a>,
+    tables: [rows::Code<'a>; 1],
     results: rows::Results<'a>,
 }
 
@@ -144,7 +144,8 @@ impl<'a> Ending<'a> {
     pub fn new(table: &'a GroupTable<OverTable>, output: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         // The strings that are made for a batch don't stay for longer.
         let results = rows::Results::of_groups(output, memory, stop, false);
-        Ending { reader: Reader::new(table, [&table.then]), kernel: TableKernel::new(&table.then), results }
+        let code = rows::Code::new(OfTable::new(&table.scan, TableKernel::new(&table.then), [&table.then], Filtering::First));
+        Ending { reader: Reader::new(table, [&table.then]), tables: [code], results }
     }
 
     pub fn finish(&self, workers: Vec<Worker>, options: &Options, cancel: &Cancel) -> Result<result::Rows> {
@@ -161,7 +162,7 @@ pub struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     pub fn new(ending: &'a Ending<'a>) -> Self {
-        Worker { ending, buffers: Buffers::default(), rows: rows::Worker::new(&ending.results, &ending.kernel, ending.reader.batch()) }
+        Worker { ending, buffers: Buffers::default(), rows: rows::Worker::new(&ending.results, &ending.tables) }
     }
 
     /// Adds the results for some groups.

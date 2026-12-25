@@ -2,6 +2,19 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 07:28: our own zstd is in
+
+**Whole queries on zstd files take 1.34 times less CPU time than with the C library,** and none takes more. That holds at all compression levels that were tried, and for files from DuckDB and PyArrow.
+
+- **We're ahead of DuckDB and DataFusion on all 33 queries,** by 1.38 to 2.82x. With the C library, some were ties.
+- **The trick:** up to four blocks at once on one core. Within a block, each step has to wait for the one before, so the CPU has time for others. The same idea made our first Snappy version fast.
+- **The C library is only used in tests now.**
+- **A bug in our register allocator came up on the way:** a constant that only unreachable code uses could overwrite a parameter. It's fixed, and 390,000 random programs passed after that.
+
+[All results](research/20261225-zstd-plan.md#results)
+
+It's on `main`, but not pushed, because of the wrong result in the joins that's described below. The fix for that is being tested.
+
 ## 06:58: all kinds of joins, and casts from text
 
 - **`LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI` and `NATURAL JOIN` work,** in any mix, with any conditions. So do joins without an equality, such as `ON a.x < b.x`.
@@ -10,7 +23,10 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 - **Casts from text work,** also as `TRY_CAST`. The error names the value that couldn't be converted.
 - **One bug found while merging:** a kernel for decimals could read 32 bytes before its own table, for text with exactly 16 digits before the point. Results were right, but it could have crashed. It's fixed.
 
-It isn't pushed yet, because one test still fails. The mistake is in the test, which sometimes can't make up another order for a join of nine tables, and its fix is nearly done.
+**It isn't pushed yet, for two reasons:**
+
+- **A wrong result in the new joins,** which the subquery agent's random tests found. If a table is marked by two joins with the same key, and one of them also has a range, rows with null there can lose their match in the other one. For example, with two `EXISTS` in the same `SELECT`. The fix is being tested.
+- **One test fails,** but that's a mistake in the test, which sometimes can't make up another order for a join of nine tables.
 
 ## 06:26: an hour lost
 

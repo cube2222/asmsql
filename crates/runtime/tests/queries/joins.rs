@@ -298,6 +298,8 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         Joined { sql: format!("{source} AS {name}"), names: vec![name], rows: sizes[number].rows as f64 }
     };
     let mut all = table(joins, next, random);
+    // The left side of the last equality. Several joins with the same one can share a stored table, whatever other conditions they have.
+    let mut last: Option<(String, &str, &[&str])> = None;
     for _ in 0..joins {
         let other = table(joins - 1, next, random);
         // Each row has about as many matches as there are rows with the same key. Some of them have more.
@@ -306,11 +308,14 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         let pairs = all.rows * other.rows * (1.0 / different + if is_skewed { 0.1 } else { 0.0 });
         let kinds = ["SEMI JOIN", "ANTI JOIN", "JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"];
         let kind = random.pick(if pairs < 20_000.0 { &kinds } else { &kinds[..2] });
-        let (left, right) = (random.pick(&all.names).clone(), random.pick(&other.names).clone());
+        let (mut left, right) = (random.pick(&all.names).clone(), random.pick(&other.names).clone());
+        let same = last.clone().filter(|(table, ..)| all.names.contains(table) && random.below(2) == 0);
+        left = same.as_ref().map_or(left, |(table, ..)| table.clone());
         let mut on = vec![];
         for _ in 0..1 + random.below(5) / 4 {
-            let of = random.pick(&KEYS);
-            let (a, b) = (random.pick(of), random.pick(of));
+            let (a, of) = same.as_ref().map_or_else(|| { let of = random.pick(&KEYS); (*random.pick(of), *of) }, |(_, a, of)| (*a, *of));
+            let b = random.pick(of);
+            last = Some((left.clone(), a, of));
             on.push(match random.below(8) {
                 0 => format!("({left}.{a} = {right}.{b} OR ({left}.{a} IS NULL AND {right}.{b} IS NULL))"),
                 1 => format!("{right}.{b} = {left}.{a}"),
@@ -332,7 +337,7 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         }
         if random.below(2) == 0 {
             let other = random.pick(&all.names);
-            on.push(match random.below(12) {
+            on.push(match random.below(15) {
                 0 => format!("{left}.v < {right}.v"),
                 1 => format!("{left}.v % 3 = 0"),
                 2 => format!("{right}.v % 3 > 0"),
@@ -344,6 +349,10 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 8 => format!("length(substring({left}.t, 3, 9)) <= length({right}.s)"),
                 9 => format!("{other}.v > {right}.v"),
                 10 => format!("{right}.n IS NULL"),
+                // Often null, so that this isn't always known for rows that are looked up by something else.
+                11 => format!("{left}.l BETWEEN {right}.v - 40 AND {right}.v + 40"),
+                12 => format!("{right}.l + 3 > {left}.v"),
+                13 => format!("{left}.l < {right}.v"),
                 _ => format!("{left}.n IS NOT NULL"),
             });
         }
@@ -816,6 +825,21 @@ fn special_joins() {
         ("empty", vec![int("i", &[]), int("e", &[]), text("s", &[])]),
     ];
     let queries = [
+        // Two tables on the left have the key, but the other condition is only about one of them.
+        "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND b.k + 5 < c.z",
+        "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND a.l < c.z",
+        "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i FULL JOIN c ON b.i = c.i AND b.k < c.z",
+        // Whatever a side of a full join needs to check has to be done before rows without a match are added.
+        "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i AND a.l > b.k FULL JOIN c ON c.i = a.i",
+        "SELECT a.l, b.k, z FROM c FULL JOIN (a JOIN b ON a.i = b.i AND a.l > b.k) ON c.i = a.i",
+        "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i AND a.s = b.s FULL JOIN c ON c.i = a.i",
+        "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.i JOIN c ON coalesce(b.i, 3) = c.i FULL JOIN empty ON a.i = e",
+        "SELECT s.l, z FROM (SELECT * FROM a WHERE l - i > 8) AS s FULL JOIN c ON c.i = s.i",
+        "SELECT s.l, z FROM c FULL JOIN (SELECT * FROM a WHERE l - i > 8) AS s ON c.i = s.i",
+        // Several joins with the same key. What some of them are sorted by is null in rows that others still have to find.
+        "SELECT a.l FROM a ANTI JOIN b ON a.i = b.i AND a.l < b.k ANTI JOIN c ON a.i = c.i",
+        "SELECT a.l, z FROM a ANTI JOIN b ON a.i = b.i AND a.l < b.k LEFT JOIN c ON a.i = c.i",
+        "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.i AND a.l BETWEEN b.k AND b.k + 20 LEFT JOIN c ON a.i = c.i AND a.l > c.z",
         // Without any equality, or only one that isn't about two tables.
         "SELECT a.i, b.i FROM a, b",
         "SELECT count(*) FROM a, b, c",
@@ -833,6 +857,17 @@ fn special_joins() {
         "SELECT a.l FROM a SEMI JOIN b ON true",
         "SELECT a.l, z FROM a JOIN c ON a.i BETWEEN c.i - 1 AND c.i + 1",
         "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i <= b.i LEFT JOIN c ON b.i <= c.i AND a.i < c.z",
+        // Ranges with two ends around the same column, and ones that need the rows of each other.
+        "SELECT a.l, z FROM a JOIN c ON a.i + 1 >= c.i AND a.i < c.i + 2",
+        "SELECT a.l, z FROM a LEFT JOIN c ON a.i BETWEEN c.i - 1 AND c.i",
+        "SELECT a.l, z FROM a FULL JOIN c ON a.i > c.i - 2 AND a.i <= c.i - 1",
+        "SELECT a.l FROM a SEMI JOIN c ON a.i BETWEEN c.i - 2 AND c.i + 1",
+        "SELECT z FROM c ANTI JOIN a ON a.i BETWEEN c.i AND c.i + 3",
+        "SELECT a.l, b.k, z FROM a, b, c WHERE a.i <= b.i AND b.i <= c.i AND c.i < a.i + 2",
+        "SELECT a.l, b.k, z FROM a, b, c WHERE a.i = b.i AND b.k < c.z AND c.i > a.l - 9",
+        // What a table is sorted by is null in a row that others look up by its key.
+        "SELECT a.l, b.k, z FROM b JOIN a ON a.i = b.i LEFT JOIN c ON a.i = c.i AND a.l < c.z",
+        "SELECT a.l, b.k, z FROM b JOIN a ON a.i = b.i FULL JOIN c ON a.i = c.i AND a.l < c.z",
         // Keys that have to be calculated. Those that don't fit have no match.
         "SELECT a.l, b.k FROM a JOIN b ON a.m = b.k",
         "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i + 1 = b.i WHERE a.i IS NULL OR a.i < 100",

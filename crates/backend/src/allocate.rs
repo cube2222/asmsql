@@ -632,11 +632,11 @@ impl Function {
             blocks.push(Block { label: block.label, insts, is_rare: block.is_rare });
         }
 
-        self.finish(blocks, &homes, rewriter.frame, rewriter.touched)
+        self.finish(blocks, &homes, &analysis, rewriter.frame, rewriter.touched)
     }
 
     /// Adds what has to happen when entering and leaving the function.
-    fn finish(&self, mut blocks: Vec<Block<Physical>>, homes: &[Home], frame: u32, touched: Pool) -> Allocated {
+    fn finish(&self, mut blocks: Vec<Block<Physical>>, homes: &[Home], analysis: &Analysis, frame: u32, touched: Pool) -> Allocated {
         let class = |r: Physical| if GENERAL.contains(r) { Class::General } else { Class::Vector };
         let saved: Vec<(Physical, Slot)> = touched.and(SAVED).iter().zip((frame..).map(Slot)).collect();
         let frame = Slot(frame + saved.len() as u32);
@@ -669,8 +669,11 @@ impl Function {
                 insts.push(store(register, slot, Class::General));
             }
         }
-        for (home, info) in homes.iter().zip(&self.registers) {
-            if let (Home::Register(t), Lifetime::Constant(from)) = (*home, info.lifetime) {
+        for ((home, info), alive) in homes.iter().zip(&self.registers).zip(&analysis.alive) {
+            // If only code that never runs needs it, something else can be in its register now.
+            if let (Home::Register(t), Lifetime::Constant(from)) = (*home, info.lifetime)
+                && alive.contains(0)
+            {
                 insts.push(match info.class {
                     Class::General => Inst::ldr_x_literal { from, t },
                     Class::Vector => Inst::ldr_q_literal { from, t },

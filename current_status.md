@@ -16,7 +16,6 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | 5 | **The [JSON type](#10-json-type)** | Running in the workspace `json-type`, with this [plan](research/20261225-json-type-plan.md) |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
 | 7 | **`WITH RECURSIVE`** at the very end. All other kinds of `WITH` work | |
-| 8 | **[zstd](#6-zstd)** in Parquet files | Files can be read with the C library since 2026-12-25. An agent in the workspace `json` measures it, and tries [our own decompressor](research/20261225-zstd-plan.md#2-our-own-decompressor) |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
 
 **How to work without Kuba:**
@@ -25,8 +24,8 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first, and push it with `main`. Kuba looks at it from time to time. (Kuba)
 - **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
 - **At most four agents at a time,** if they don't change the same files. 4 needs a quiet machine.
-- **Every build and larger test goes through `local/heavy.sh`,** with its full path, also those of the main session: `/home/ubuntu/sql-asm-compiler/local/heavy.sh cargo test -j 2 ...`. Only two of them run at the same time. Without that, the machine ran out of memory with five agents, and nothing moved from 05:33 to 06:25.
-- **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, `a460597e9dba9dc30` for zstd, and `af22dba75e16f3eea` for the JSON type. The two for joins from before are finished.
+- **Every build and larger test goes through `local/heavy.sh`,** with its full path, also those of the main session: `/home/ubuntu/sql-asm-compiler/local/heavy.sh cargo test -j 2 ...`. Only three of them run at the same time, plus one of the main session with `MAIN=1`. Without that, the machine ran out of memory with five agents, and nothing moved from 05:33 to 06:25.
+- **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, and `af22dba75e16f3eea` for the JSON type. The two for joins from before are finished.
 - **What Kuba decided** on 2026-12-25, before leaving:
   - **`main` can be pushed** from time to time during these hours, after merges that pass all tests. After that, each push needs a yes again.
   - **zstd:** first with the usual C library, so that such files can be read. Then an agent tries a decompressor of our own, which only goes in if whole queries get faster, as for Snappy.
@@ -38,7 +37,8 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 ### For Kuba afterwards
 
 - **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have choices that nobody agreed to yet. The most visible one: comparing JSON with text looks for strings, so `m = '5'` finds `"5"` and not the number 5, unlike in DuckDB.
-- **New packages:** `zstd-safe`, which builds the usual C library, and `sqlparser_derive`.
+- **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
+- **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
 
@@ -191,7 +191,9 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 6. zstd
 
-- **Parquet files with zstd can be read** since 2026-12-25, with the usual C library. An agent is trying [our own decompressor](research/20261225-zstd-plan.md), which only replaces it if whole queries get faster.
+**Done** on 2026-12-25.
+
+- **Parquet files with zstd can be read,** with [our own decompressor](research/20261225-zstd-plan.md#results). Whole queries take 1.34 times less CPU time than with the usual C library, and are faster than in DuckDB and DataFusion on all 33 queries that were compared.
 
 **Goals:** as with Snappy, first measure how much of a query's time it takes, and compare with the libraries that others use.
 
@@ -324,6 +326,7 @@ crates/compiler/            SQL → functions for the backend
   src/hash.rs                 the hash function that both of these have to match
   src/finder.rs               generates the kernels for joins: finding keys, filters in front of them, and copying matches
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
+  src/zstd.rs, zstd/          generate the kernels for zstd: sequences, literals, and copying
   src/lines/                  generates the kernels that turn fields of JSON and CSV files into values, and in `csv/` and `json/` those that find them
   src/sort.rs                 generates the kernels for sorting
   src/sort/                     the ones for strings: `texts.rs` for comparing and copying them, `tree.rs` for finding the part of a row
@@ -339,7 +342,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling, stopping early
   src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
-  src/zstd.rs                 the same for zstd, with the C library
+  src/zstd.rs, zstd/          the same for zstd: headers (`format.rs`), tables, and decoding several blocks at once (`decoder.rs`). `parquet/pages.rs` does that for pages ahead
   src/kernels.rs              compiles kernels, and keeps the shared ones
   src/batch.rs                reads the columns of a batch when they're needed, and filters first if few rows are left
   src/order.rs                chooses the order of filters while a query runs
@@ -646,7 +649,6 @@ Kuba agreed to these on 2026-12-23:
 
 Kuba likes these and is happy for us to try them, but there's no commitment to build them, and hardly any has been tried:
 
-- a decompressor of our own for zstd
 - applying the FNV project's approach (breaking dependency chains, interleaving stages, automatic tuning) to more kernels than Snappy
 - racing compiled variants on real morsels
 - having agents search for the best kernels offline

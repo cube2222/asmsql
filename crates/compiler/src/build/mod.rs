@@ -17,7 +17,7 @@ mod totals;
 use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Input, JoinedColumn, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, Type, Value};
 use facts::Facts;
 pub use joins::{LastStage, MarkingStage, SampledTable, StoredStage};
-pub use links::CopiedLink;
+pub use links::{CopiedLink, StoredOrder};
 pub use output::MOST_WORDS_TO_MOVE;
 use std::collections::BTreeSet;
 use steps::Steps;

@@ -126,6 +126,11 @@ fn with_random_matches(data: &[u8], below: &mut impl FnMut(usize) -> usize) -> V
         sequences.push(sequence(0, 0, 0));
     }
 
+    with_matches(data, &sequences, below)
+}
+
+/// Exactly these matches. The end of each block has a sequence with only literals.
+pub fn with_matches(data: &[u8], sequences: &[ZSTD_Sequence], below: &mut impl FnMut(usize) -> usize) -> Vec<u8> {
     let context = unsafe { zstd_safe::zstd_sys::ZSTD_createCCtx() };
     let set = |parameter, value| assert_eq!(unsafe { ZSTD_isError(ZSTD_CCtx_setParameter(context, parameter, value)) }, 0);
     set(ZSTD_cParameter::ZSTD_c_compressionLevel, [1, 3, 12, 19][below(4)]);
@@ -149,6 +154,6 @@ fn with_random_matches(data: &[u8], below: &mut impl FnMut(usize) -> usize) -> V
     page
 }
 
-fn sequence(offset: usize, literal: usize, len: usize) -> ZSTD_Sequence {
+pub fn sequence(offset: usize, literal: usize, len: usize) -> ZSTD_Sequence {
     ZSTD_Sequence { offset: offset as u32, litLength: literal as u32, matchLength: len as u32, rep: 0 }
 }

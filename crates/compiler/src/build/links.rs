@@ -200,6 +200,10 @@ impl Joins {
         let known: Vec<_> = schema.columns.iter().map(|column| column.bounds()).collect();
         let mut pairs = Table::new(&schema, None);
         let ends = pairs.key_rows(&both.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
+        // Such as the result of comparing two strings. Only filters can do that for pairs.
+        if pairs.columns.iter().any(|column| column.is_calculated(&pairs.columns)) {
+            return None;
+        }
         let sources = self.sources(&pairs.columns, own, table, finished, &[]);
         let range_end = |end: &End| RangeEnd { is_included: matches!(end.op, Comparison::Ge | Comparison::Le), offset: end.offset };
         let covered = both.iter().map(|end| end.condition.clone()).collect();

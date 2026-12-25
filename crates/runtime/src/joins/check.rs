@@ -93,6 +93,31 @@ struct Ends {
     keys: Vec<u32>,
 }
 
+/// The smallest number after an end that a row can be sorted by, or the end itself without those that are equal to it.
+fn first_after(RangeEnd { offset, .. }: RangeEnd, end: i64, with_equal: bool) -> i128 {
+    end as i128 - offset as i128 + with_equal as i128
+}
+
+/// How many of these numbers are smaller than another one. They are sorted. The CPU can't predict where that is between them, so there's only
+/// a single comparison for each step, without a branch. But often, all of them are smaller or larger, which it can predict.
+fn count_before(values: &[i64], end: i128) -> usize {
+    match values {
+        [first, ..] if *first as i128 >= end => 0,
+        [.., last] if (*last as i128) < end => values.len(),
+        _ => values.partition_point(|value| *value < end as i64),
+    }
+}
+
+/// The same, but faster if it's only a few of them.
+fn count_before_near(values: &[i64], end: i128) -> usize {
+    let mut most = 1;
+    while most < values.len() && (values[most - 1] as i128) < end {
+        most *= 2;
+    }
+    let least = most / 2;
+    least + count_before(&values[least..most.min(values.len())], end)
+}
+
 impl<'a> Checker<'a> {
     pub fn new(check: &'a Check<'a>) -> Self {
         let picked = |sources: &Sources| (0..sources.len()).map(|_| Picked::default()).collect::<Vec<_>>();
@@ -135,17 +160,12 @@ impl<'a> Checker<'a> {
             }
             let (first, last) = (starts[key] as usize, starts[key + 1] as usize);
             let values = &order[first..last];
-            // How many rows are before an end, with or without those that are equal to it.
-            let before = |values: &[i64], RangeEnd { offset, .. }: RangeEnd, end: i64, with_equal: bool| {
-                let is_before = |value: &i64| null.is_none_or(|null| *value < null) && (*value + offset < end || with_equal && *value + offset == end);
-                values.partition_point(is_before)
-            };
-            let start = from.map_or(0, |from| before(values, from, ends_of_row[0], !from.is_included));
+            let start = from.map_or(0, |from| count_before(values, first_after(from, ends_of_row[0], !from.is_included)));
             let values = &values[start..];
-            let count = match to {
-                Some(to) => before(values, *to, ends_of_row[ends_of_row.len() - 1], to.is_included),
-                None => null.map_or(values.len(), |null| values.partition_point(|value| *value < null)),
-            };
+            let end = to.map(|to| first_after(to, ends_of_row[ends_of_row.len() - 1], to.is_included));
+            let end = end.into_iter().chain(null.map(i128::from)).min();
+            // With two ends, there are usually only a few rows between them.
+            let count = end.map_or(values.len(), |end| if from.is_some() && to.is_some() { count_before_near(values, end) } else { count_before(values, end) });
             (found[2 * row], found[2 * row + 1]) = ((first + start) as u32, (first + start + count) as u32);
         }
         positions.clear();

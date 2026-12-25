@@ -298,7 +298,8 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         Joined { sql: format!("{source} AS {name}"), names: vec![name], rows: sizes[number].rows as f64 }
     };
     let mut all = table(joins, next, random);
-    // The left side of the last equality. Several joins with the same one can share a stored table, whatever other conditions they have.
+    // A side of the last equality. Several joins with the same one can share a stored table, whatever other conditions they have. And if it's
+    // the right side, there are two tables with the same key that the next one could be looked up from.
     let mut last: Option<(String, &str, &[&str])> = None;
     for _ in 0..joins {
         let other = table(joins - 1, next, random);
@@ -315,8 +316,22 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         for _ in 0..1 + random.below(5) / 4 {
             let (a, of) = same.as_ref().map_or_else(|| { let of = random.pick(&KEYS); (*random.pick(of), *of) }, |(_, a, of)| (*a, *of));
             let b = random.pick(of);
-            last = Some((left.clone(), a, of));
+            last = Some(if random.below(2) == 0 { (left.clone(), a, of) } else { (right.clone(), b, of) });
+            // Text can also be calculated, on one side or on both.
+            let of_text = |name: &str, column: &str, random: &mut Random| match random.below(4) {
+                0 => format!("upper({name}.{column})"),
+                1 => format!("{name}.{column} || '!'"),
+                2 => format!("CASE WHEN {name}.v % 3 = 0 THEN 'key 3' ELSE {name}.{column} END"),
+                _ => format!("{name}.{column}"),
+            };
             on.push(match random.below(8) {
+                _ if a == "s" && random.below(3) == 0 => {
+                    // Mostly in the same way, or there would hardly be any matches.
+                    let mut same = Random(random.next());
+                    let on_left = of_text(&left, a, &mut Random(same.0));
+                    let on_right = if random.below(3) > 0 { of_text(&right, b, &mut same) } else { of_text(&right, b, random) };
+                    format!("{on_left} = {on_right}")
+                }
                 0 => format!("({left}.{a} = {right}.{b} OR ({left}.{a} IS NULL AND {right}.{b} IS NULL))"),
                 1 => format!("{right}.{b} = {left}.{a}"),
                 _ => format!("{left}.{a} = {right}.{b}"),
@@ -337,7 +352,7 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         }
         if random.below(2) == 0 {
             let other = random.pick(&all.names);
-            on.push(match random.below(15) {
+            on.push(match random.below(20) {
                 0 => format!("{left}.v < {right}.v"),
                 1 => format!("{left}.v % 3 = 0"),
                 2 => format!("{right}.v % 3 > 0"),
@@ -353,6 +368,11 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 11 => format!("{left}.l BETWEEN {right}.v - 40 AND {right}.v + 40"),
                 12 => format!("{right}.l + 3 > {left}.v"),
                 13 => format!("{left}.l < {right}.v"),
+                14 => format!("{left}.s || {right}.t > 'key 2'"),
+                15 => format!("upper({left}.s) <> upper({right}.t)"),
+                16 => format!("CASE WHEN {left}.v % 2 = 0 THEN {left}.s ELSE 'key 3' END <= {right}.t || '!'"),
+                17 => format!("CASE WHEN {left}.s = CASE WHEN {left}.v > 5 THEN {left}.t ELSE 'key 1' END THEN {left}.v END < {right}.v"),
+                18 => format!("{left}.v > CASE WHEN {right}.s <> {right}.t THEN {right}.v ELSE {right}.l END"),
                 _ => format!("{left}.n IS NOT NULL"),
             });
         }
@@ -375,7 +395,7 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
     let mut filters = vec![];
     for _ in 0..random.below(5) / 2 {
         let (a, b) = (random.pick(&names), random.pick(&names));
-        filters.push(match random.below(10) {
+        filters.push(match random.below(17) {
             0 => format!("{a}.v < {}", random.below(2000)),
             1 => format!("{a}.i IS NULL"),
             2 => format!("{a}.s IS NOT NULL"),
@@ -385,6 +405,14 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
             6 => format!("{a}.v <= {b}.v"),
             7 => format!("({a}.i > 3) IS NOT TRUE"),
             8 => format!("{a}.l + {b}.l <> 7"),
+            // With several of these, the range of each table can depend on the rows of another one.
+            9 => format!("{a}.v BETWEEN {b}.v - 300 AND {b}.v + 300"),
+            10 => format!("{a}.l >= {b}.v - 9"),
+            11 => format!("{b}.i > {a}.i - 2"),
+            12 => format!("{a}.v < {b}.l + 100"),
+            13 => format!("coalesce({a}.s, 'none') || {b}.t LIKE '%key 1%'"),
+            14 => format!("CASE WHEN {a}.s = {a}.t THEN {a}.v ELSE 7 END < {b}.v"),
+            15 => format!("upper({a}.t) >= {b}.s || 'x'"),
             _ => format!("CASE WHEN {a}.v IS NULL THEN {b}.i > 2 ELSE {a}.i < 9 END"),
         });
     }
@@ -481,6 +509,9 @@ fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
         Asked::AnyOrder(sql) | Asked::Some { sql, .. } => sql,
         Asked::Sorted(query) => &query.sql,
     };
+    if std::env::var_os("JOIN_STAGES").is_some() {
+        println!("{sql}");
+    }
     matches!(engine.query(sql), Err(error) if error.to_string().contains("this combination of joins"))
 }
 
@@ -897,6 +928,9 @@ fn special_joins() {
         "SELECT a.l, b.k, z FROM (a FULL JOIN b ON a.i = b.i) JOIN c ON c.i = b.i OR a.i = 1",
         "SELECT a.l, z FROM a JOIN c ON a.i < c.i ANTI JOIN b ON b.i = a.i AND b.k < z",
         "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i = b.i ANTI JOIN c ON b.i = c.i",
+        // The end of a range that depends on comparing two strings first.
+        "SELECT a.l, c.i FROM a JOIN c ON CASE WHEN a.s = CASE WHEN a.i > 1 THEN a.s ELSE 'x' END THEN a.i END < c.i",
+        "SELECT a.l, c.i FROM a LEFT JOIN c ON c.i > CASE WHEN a.s = CASE WHEN a.i > 1 THEN a.s ELSE 'x' END THEN a.i END",
         // Text that is put together from several tables, or that is a key.
         "SELECT a.l, b.k FROM a JOIN b ON a.s || '!' = b.s || '!'",
         "SELECT a.l, b.k, a.s || coalesce(b.s, '?') FROM a LEFT JOIN b ON a.i = b.i AND a.s || b.s <> 'yx'",

@@ -550,11 +550,11 @@ mod tests {
         }
     }
 
-    /// The semi join has no equality, so all tables on its left get the same constant as a key. But that must not be the only key for tables
-    /// that have a real one in common with others, or the query goes through all pairs of their rows.
+    /// The condition of the semi join isn't about any table on its left, so all of these get the same constant as a key. But that must not be the
+    /// only key for tables that have a real one in common with others, or the query goes through all pairs of their rows.
     #[test]
     fn constants_are_no_reason_to_leave_out_a_key() {
-        let from = "a JOIN b ON a.x = b.x JOIN c ON b.y = c.y SEMI JOIN d ON a.z < d.z";
+        let from = "a JOIN b ON a.x = b.x JOIN c ON b.y = c.y SEMI JOIN d ON d.z > 5";
         for sizes in [[1000, 10, 1000, 5], [1000, 10, 500, 2000], [10, 1000, 20, 5], [500, 100, 10, 50], [10, 10, 10, 10]] {
             let joins = joins(from, &[("a", sizes[0]), ("b", sizes[1]), ("c", sizes[2]), ("d", sizes[3])]);
             // `b` is between the other two. If it was the first one of them, these would only have the constant in common.

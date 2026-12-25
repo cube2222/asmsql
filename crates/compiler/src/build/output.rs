@@ -3,7 +3,7 @@
 
 use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
 use crate::{
-    Aggregate, Arithmetic, Bounds, Column, Comparison, Exact, Expr, ExprKind, FloatFunction, GroupTable, Input, Layout, Middle, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, SortKey, Spread, Step, Type, Value, Ways,
+    Aggregate, Arithmetic, Bounds, Column, Comparison, Exact, Expr, ExprKind, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, Layout, Middle, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, SortKey, Spread, Step, Type, Value, Ways,
 };
 use std::collections::BTreeSet;
 
@@ -62,7 +62,7 @@ pub fn middle(keys: &[Expr], value: &Expr, is_distinct: bool, facts: &Facts, tab
     let sort: Vec<SortKey> = outputs.iter().map(|expr| SortKey { expr: expr.clone(), descending: false, nulls_first: false }).collect();
     let present = value.clone().is_null().negated();
     let condition = Some(&present).filter(|_| facts.bounds(value).nullable);
-    let (select, packing) = of_some_rows(&Ending { sort: &sort, offset: 0, limit: None, outputs: &outputs }, condition, table);
+    let (select, packing) = of_some_rows(&Ending { sort: &sort, first_of_each: None, offset: 0, limit: None, outputs: &outputs }, condition, table);
     let (group_bits, group_texts) = packing.map_or((0, 0), |packing| packing.end(keys.len()));
 
     let column = |expr: &Expr| {
@@ -170,7 +170,11 @@ fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_chec
         let input = if packing.words <= MOST_WORDS_TO_MOVE { Input::Rows } else { Input::RowPointers };
         let output = Pipeline { layout: packing.layout(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let Packing { words, key_bits, keeps_best, .. } = *packing;
-        order = Some(Order { words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), output });
+        let first_of_each = ending.first_of_each.map(|FirstOfKeys { keys, rows }| {
+            let (bits, texts) = packing.end(keys);
+            FirstOfGroups { bits, texts, rows }
+        });
+        order = Some(Order { first_of_each, words, key_bits, texts: packing.texts(), strings: packing.strings(), errors: packing.errors(), keeps_best, first: packing.first_key(bounds), output });
     } else {
         (columns, width) = row(steps, ending, column, bounds, &|_| false);
         order = None;

@@ -12,7 +12,7 @@ mod tables;
 mod types;
 mod values;
 
-use crate::{Error, Expr, ExprKind, FirstOfEach, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
+use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use statement::{Statement, parse};
@@ -256,8 +256,9 @@ impl<'a> Clauses<'a> {
         };
         let is_distinct = self.select.distinct.is_some() && !carried.only_aggregates;
         let (input, outputs, sort) = if is_distinct { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
-        let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort } };
         let (offset, rows) = if has_limit { self.numbers_of_rows(around)? } else { (0, None) };
+        let first_rows = rows.filter(|_| count > 0).map(|rows| FirstOfKeys { keys: count, rows: rows.saturating_add(offset) });
+        let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort, first_of_each: first_rows } };
         let input = if has_limit && count == 0 { Plan::Limit { input: Box::new(input), offset, rows } } else { input };
         let (columns, names) = outputs.into_iter().map(|output| (output.expr, output.name)).unzip();
         let first_of_each = (has_limit && count > 0).then_some(FirstOfEach { columns: count, offset, rows });
@@ -559,7 +560,7 @@ mod tests {
     /// What the query sorts by, with whether it's descending and nulls come first, and the plan below that.
     fn sorted(sql: &str) -> (Vec<(Expr, bool, bool)>, Plan) {
         let Plan::Project { input, .. } = plan(sql).unwrap().plan else { panic!("{sql}") };
-        let Plan::Sort { input, keys } = *input else { panic!("{sql}") };
+        let Plan::Sort { input, keys, .. } = *input else { panic!("{sql}") };
         (keys.into_iter().map(|key| (key.expr, key.descending, key.nulls_first)).collect(), *input)
     }
 

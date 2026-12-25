@@ -13,6 +13,7 @@
 //!
 //! If some keys are strings, pairs with the same word go on with the next bytes of their strings, see `texts.rs`.
 
+mod firsts;
 mod middles;
 mod part;
 mod parts;
@@ -26,6 +27,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE},
 };
 use compiler::{GroupState, Order, Place, SortState, Sorter};
+pub use firsts::firsts;
 pub use middles::middles;
 use part::{Sorted, Sorting};
 use parts::{Part, split};

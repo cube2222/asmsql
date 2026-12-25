@@ -22,7 +22,7 @@ use crate::{
 };
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{GroupState, Order, Output, TEXT_SLACK, Text};
+use compiler::{FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Text};
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}},
@@ -51,6 +51,8 @@ pub struct Results<'a> {
     failed: Mutex<Option<Error>>,
     /// Whether strings stay until there's a result, so that writers don't have to copy them.
     strings_stay: bool,
+    /// The fewest numbers that a writer has before it looks for rows to leave out, see [`Writer::leave_out_at`].
+    fewest: usize,
 }
 
 impl<'a> Results<'a> {
@@ -80,6 +82,7 @@ impl<'a> Results<'a> {
             can_stop: !query.can_fail,
             failed: Mutex::new(None),
             strings_stay,
+            fewest: LARGEST_CHUNK,
         }
     }
 
@@ -172,6 +175,9 @@ pub struct Writer<'a> {
     width: usize,
     /// Only one if just the best rows are needed.
     chunks: Vec<Chunk<'a>>,
+    /// If only the first rows of each group are needed: with how many numbers it leaves out all others that it has so far.
+    leave_out_at: usize,
+    was_worth_it: bool,
     /// How many numbers were added since the last piece started.
     in_piece: usize,
     /// The number of the current morsel and, if rows aren't sorted, where those of each morsel are.
@@ -194,6 +200,8 @@ impl<'a> Writer<'a> {
             shared,
             width: order.map_or(shared.query.width, |order| order.words),
             chunks: vec![],
+            leave_out_at: if order.is_some_and(|order| order.first_of_each.is_some()) { shared.fewest } else { usize::MAX },
+            was_worth_it: true,
             in_piece: 0,
             morsel: 0,
             pieces: vec![],
@@ -251,9 +259,43 @@ impl<'a> Writer<'a> {
             } else {
                 self.keep_texts(new)?;
             }
+        } else if let Some(order) = &self.shared.query.order
+            && let Some(of) = order.first_of_each
+            && self.leave_out_at < usize::MAX
+            && self.chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>() >= self.leave_out_at
+        {
+            self.leave_out_others(order, of)?;
         } else {
             self.keep_texts(new)?;
         }
+        Ok(())
+    }
+
+    /// Only keeps the first rows of each group. The strings of the last rows don't have a copy yet.
+    fn leave_out_others(&mut self, order: &Order, of: FirstOfGroups) -> Result<()> {
+        let before = self.chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>();
+        let kept = sort::firsts(self.shared, order, of, std::mem::take(&mut self.chunks))?;
+        let left = kept.numbers.len();
+        self.chunks.push(kept);
+        self.in_piece = left;
+        self.replace_texts(left)?;
+        // Next time, at least half of them are new, so that all of this takes at most about twice as long as sorting each row once. If it
+        // wasn't worth it twice in a row, it won't be.
+        let is_worth_it = left <= before / 4 * 3;
+        self.leave_out_at = match (is_worth_it, self.was_worth_it) {
+            (true, _) => (2 * left).max(self.shared.fewest),
+            (false, true) => 4 * before,
+            (false, false) => usize::MAX,
+        };
+        self.was_worth_it = is_worth_it;
+        Ok(())
+    }
+
+    /// Makes new copies of the strings of all rows, and drops the ones from before. So there are none anymore of rows that were left out.
+    fn replace_texts(&mut self, numbers: usize) -> Result<()> {
+        let earlier = std::mem::replace(&mut self.texts, Texts::new(self.shared.memory));
+        self.keep_texts(numbers)?;
+        drop(earlier);
         Ok(())
     }
 
@@ -334,11 +376,8 @@ impl<'a> Writer<'a> {
         let numbers = &mut self.chunks[0].numbers;
         sort::select(numbers, order, self.shared.needed);
         let count = numbers.len();
-        // Without those of the rows that were dropped. This happens after at least as many new rows, so all of the
-        // copies together take at most twice as long as the first ones.
-        let earlier = std::mem::replace(&mut self.texts, Texts::new(self.shared.memory));
-        self.keep_texts(count)?;
-        drop(earlier);
+        // This happens after at least as many new rows, so all of the copies together take at most twice as long as the first ones.
+        self.replace_texts(count)?;
 
         // Rows with the same key aren't better.
         let worst = &self.chunks[0].numbers[count - self.width..];

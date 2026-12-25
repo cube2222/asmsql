@@ -111,6 +111,23 @@ mod tests {
     }
 
     #[test]
+    fn the_next_table_goes_on_with_the_numbers() {
+        let stop = Stop::new(&Cancel::new());
+        let first = FirstRows::new(10, &stop);
+        for number in [stop.start_morsel(0), stop.start_morsel(1)] {
+            first.add(number, 1);
+            first.end_morsel(number);
+        }
+        stop.start_table();
+        // The second morsel of the second table is enough, if only the first one was done.
+        let number = stop.start_morsel(1);
+        first.add(number, 10);
+        assert!(number == 3 && stop.needs(0) && !stop.needs(1) && !stop.is_stopped());
+        first.end_morsel(stop.start_morsel(0));
+        assert!(stop.is_stopped());
+    }
+
+    #[test]
     fn a_morsel_can_be_enough_before_it_is_done() {
         let stop = Stop::new(&Cancel::new());
         let first = FirstRows::new(10, &stop);

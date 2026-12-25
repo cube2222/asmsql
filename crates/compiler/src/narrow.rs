@@ -45,9 +45,11 @@ impl Plan {
     }
 
     /// The same rows, but only those that have a match in another table. Each key is something about that table, and what has to be the
-    /// same in the result of this plan. `None` if this can't be known before the rows are grouped or counted.
-    pub fn with_matches(&self, origin: Origin, schema: Schema, keys: &[(Expr, Expr)]) -> Option<Plan> {
-        let keys: Vec<(&Expr, Expr)> = keys.iter().filter_map(|(outer, own)| Some((outer, self.before_grouping(own.clone())?))).collect();
+    /// same in the result of this plan. `is_null_same` says whether null has a match in null. Returns `None` if this can't be known before the
+    /// rows are grouped or counted.
+    pub fn with_matches(&self, origin: Origin, schema: Schema, keys: &[(Expr, Expr)], is_null_same: bool) -> Option<Plan> {
+        let own = |own: &Expr| self.before_grouping(own.clone()).filter(|own| !own.columns().is_empty());
+        let keys: Vec<(&Expr, Expr)> = keys.iter().filter_map(|(outer, key)| Some((outer, own(key)?))).collect();
         if keys.is_empty() {
             return None;
         }
@@ -59,7 +61,13 @@ impl Plan {
             _ => unreachable!("it starts with tables"),
         };
         let first = inputs.iter().map(|input| input.width()).sum::<usize>();
-        let on = keys.into_iter().map(|(outer, own)| Expr::compare(Comparison::Eq, own, outer.map_columns(&|column| column + first))).reduce(Expr::and);
+        let same = |(outer, own): (&Expr, Expr)| {
+            let [own, outer] = [own, outer.map_columns(&|column| column + first)].map(Expr::ordered);
+            let are_null = own.clone().is_null().and(outer.clone().is_null());
+            let same = if own.ty.is_text() { Expr::compare_texts(Comparison::Eq, own, outer) } else { Expr::compare(Comparison::Eq, own, outer) };
+            if is_null_same { same.or(are_null) } else { same }
+        };
+        let on = keys.into_iter().map(same).reduce(Expr::and);
         inputs.push(JoinInput::Table { origin, schema });
         let left = match condition {
             Some(condition) => tree.filtered(condition),
@@ -150,7 +158,7 @@ mod tests {
         let filtered = |sql: &str, column: usize| {
             let (mut program, _) = program(sql);
             let key = Expr::column(0, Type::Int64);
-            program.queries.swap_remove(program.root).plan.with_matches(Origin::Known((0, 0)), schema.clone(), &[(key, Expr::column(column, Type::Int64))])
+            program.queries.swap_remove(program.root).plan.with_matches(Origin::Known((0, 0)), schema.clone(), &[(key, Expr::column(column, Type::Int64))], false)
         };
         let plan = filtered("SELECT k, max(x) FROM b WHERE x > 5 GROUP BY k", 0).unwrap();
         let Plan::Join { inputs, tree: JoinTree::Other { kind: JoinKind::Semi, left, right, on: Some(on) } } = plan.source() else { panic!("{plan:?}") };

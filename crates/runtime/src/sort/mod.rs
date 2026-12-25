@@ -224,6 +224,7 @@ pub const NO_SORT_STATE: SortState = SortState {
     ignored: 0,
     least: u64::MAX,
     largest: 0,
+    groups: null_mut(),
     previous: 0,
     smaller: 0,
     larger: 0,

@@ -254,7 +254,8 @@ fn a_limit_stops_reading() {
     assert_eq!(run("SELECT a, v FROM t UNION ALL SELECT v, a FROM t LIMIT 10"), (10, 2));
     assert_eq!(run("SELECT a FROM t UNION ALL SELECT v FROM t UNION ALL SELECT a FROM t LIMIT 2048"), (2048, 1));
     let (rows, reads) = run(&format!("SELECT a FROM t UNION ALL SELECT v FROM t LIMIT 5 OFFSET {ROWS}"));
-    assert!(rows == 5 && reads <= all + 2 * 3, "{reads} reads for {rows} rows");
+    // It starts with one row group for each of the 3 threads. Any of these has enough rows, and nothing after it is needed then.
+    assert!(rows == 5 && (all + 1..=all + 3).contains(&reads), "{reads} reads for {rows} rows");
     assert_eq!(run("SELECT count(*), sum(a) FROM (SELECT a FROM t UNION ALL SELECT v FROM t) AS u"), (1, 2 * all));
     let (rows, reads) = run("SELECT x FROM (SELECT v AS x, a FROM t UNION ALL SELECT a, v FROM t) AS u WHERE a < 500 LIMIT 10");
     assert!(rows == 10 && reads <= 2 * 3, "{reads} reads for {rows} rows");

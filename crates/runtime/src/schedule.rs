@@ -85,11 +85,16 @@ pub struct Stop {
     enough: Cancel,
     bound: Arc<SharedBound>,
     end: Arc<AtomicUsize>,
+    /// If a query reads several tables, the number that the first morsel of the current one has among those of all, and how many there were so
+    /// far.
+    first: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
 }
 
 impl Stop {
     pub fn new(cancel: &Cancel) -> Self {
-        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(SharedBound::new()), end: Arc::new(AtomicUsize::new(usize::MAX)) }
+        let end = Arc::new(AtomicUsize::new(usize::MAX));
+        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(SharedBound::new()), end, first: Arc::default(), started: Arc::default() }
     }
 
     /// Rows after this aren't good enough anymore.
@@ -107,14 +112,26 @@ impl Stop {
         self.bound.admits(least)
     }
 
-    /// From the morsel with this number on, no more rows are needed.
+    /// The morsels from here on are from the next table, and are numbered from 0 again. All of those before are done.
+    pub fn start_table(&self) {
+        self.first.store(self.started.load(Relaxed), Relaxed);
+    }
+
+    /// Returns the number that a morsel of the current table has among those of all tables.
+    pub fn start_morsel(&self, morsel: usize) -> usize {
+        let number = self.first.load(Relaxed) + morsel;
+        self.started.fetch_max(number + 1, Relaxed);
+        number
+    }
+
+    /// From the morsel with this number on, among those of all tables, no more rows are needed.
     pub fn end_at(&self, morsel: usize) {
         self.end.fetch_min(morsel, Relaxed);
     }
 
-    /// Whether more rows of a morsel may be needed, going by its number.
+    /// Whether more rows of a morsel may be needed, going by its number in the current table.
     pub fn needs(&self, morsel: usize) -> bool {
-        morsel < self.end.load(Relaxed)
+        self.first.load(Relaxed) + morsel < self.end.load(Relaxed)
     }
 
     pub fn enough(&self) {

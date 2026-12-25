@@ -313,9 +313,9 @@ impl Engine {
             Kind::Rows(select) => {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
                     let Kind::Rows(select) = kind else { unreachable!("they are all of the same kind") };
-                    rows::Code::new(OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering))
+                    OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering)
                 });
-                let tables: Vec<rows::Code> = of_tables.collect();
+                let tables: Vec<OfTable<_>> = of_tables.collect();
                 let shared = rows::Results::new(&select.output, memory, &stop);
                 let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &tables)))?;
                 rows::finish(&shared, workers, &self.options, cancel)
@@ -491,6 +491,7 @@ impl Input for WholeTables<'_> {
             if stop.has_enough() {
                 break;
             }
+            stop.start_table();
             let next = || {
                 let before = sinks.lock().unwrap().pop();
                 let mut sink = before.map_or_else(&start, Ok)?;

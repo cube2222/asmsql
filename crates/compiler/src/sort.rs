@@ -34,6 +34,9 @@ pub enum Sorter {
     /// Copies rows of a single word that are between `least` and `largest` to the output, and counts those that are smaller. The output needs room
     /// for one more than there are.
     KeepBetween,
+    /// The same for rows of up to two words that start with the number of a group, with this many bits. The value comes after that, and is all that's
+    /// left. Each group has [bounds](GroupBounds) of its own.
+    KeepBetweenInGroups { words: usize, bits: usize },
     /// Makes a pair for each row: its first word, and a pointer to it.
     Refer { words: usize },
     /// Counts how often each value of two digits occurs.
@@ -91,6 +94,8 @@ pub struct SortState {
     /// The first words are between these two.
     pub least: u64,
     pub largest: u64,
+    /// For each group.
+    pub groups: *mut GroupBounds,
     /// The key of the row before the first one, and how often a row was smaller or larger than the one before.
     pub previous: u64,
     pub smaller: u64,
@@ -117,6 +122,22 @@ pub struct SortState {
     /// [`TEXT_SLACK`](crate::TEXT_SLACK) more bytes.
     pub copies: *mut u8,
     pub copies_end: *mut u8,
+}
+
+/// Which values of a group are kept, and how many rows it has so far.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroupBounds {
+    pub least: u64,
+    /// The distance from there to the largest one.
+    pub range: u64,
+    /// How many values are smaller, and how many are between the two.
+    pub smaller: u64,
+    pub between: u64,
+    /// 1 if the latter are copied, and 0 if they are only counted.
+    pub keeps: u64,
+    /// How many rows the group has.
+    pub rows: u64,
 }
 
 /// A number that grows about as the logarithm of a distance. It's the same for all distances of more than 63 bits,
@@ -194,6 +215,7 @@ impl Sorter {
             Sorter::Distribute { words } => distribute(words),
             Sorter::Inspect { words } => inspect(words),
             Sorter::KeepBetween => keep_between(),
+            Sorter::KeepBetweenInGroups { words, bits } => keep_between_in_groups(words, bits),
             Sorter::Refer { words } => refer(words),
             Sorter::Count { words } => count(words),
             Sorter::Scatter { words } => scatter(words),
@@ -360,6 +382,39 @@ fn keep_between() -> Function {
     l.next(1);
     l.f.str_p(output, l.state, offset_of!(SortState, output));
     l.f.str_x(smaller, l.state, offset_of!(SortState, smaller));
+    l.finish()
+}
+
+fn keep_between_in_groups(words: usize, bits: usize) -> Function {
+    let (mut l, (groups, output)) = Loop::new(|f, state| (pointer(f, state, offset_of!(SortState, groups)), pointer(f, state, offset_of!(SortState, output))));
+    let f = &mut l.f;
+    let first = f.ldr_x(l.row, 0);
+    // Written in any case, as above.
+    f.str_x(first, output, 0);
+    let (group, mut value) = (f.lsr_x(first, 64 - bits), f.lsl_x(first, bits));
+    if words == 2 {
+        let second = f.ldr_x(l.row, 8);
+        f.str_x(second, output, 8);
+        let rest = f.lsr_x(second, 64 - bits);
+        value = f.orr_x(value, rest);
+    }
+    let offset = f.lsl_x(group, size_of::<GroupBounds>().ilog2() as usize);
+    let bounds = f.add_p(groups, offset);
+    let (least, range) = f.ldp_x(bounds, offset_of!(GroupBounds, least));
+    let (smaller, between) = f.ldp_x(bounds, offset_of!(GroupBounds, smaller));
+    let (keeps, rows) = f.ldp_x(bounds, offset_of!(GroupBounds, keeps));
+    let distance = f.sub_x(value, least);
+    let is_between = f.compare_x(distance, Cond::BelowEq, range);
+    let is_smaller = f.compare_x(value, Cond::Below, least);
+    let (smaller, between) = (f.add_x(smaller, is_smaller), f.add_x(between, is_between));
+    f.stp_x(smaller, between, bounds, offset_of!(GroupBounds, smaller));
+    let rows = f.add_x_imm(rows, 1);
+    f.str_x(rows, bounds, offset_of!(GroupBounds, rows));
+    let is_kept = f.and_x(is_between, keeps);
+    let next = f.add_p_scaled(output, is_kept, if words == 2 { 4 } else { 3 });
+    f.set(output, next);
+    l.next(words);
+    l.f.str_p(output, l.state, offset_of!(SortState, output));
     l.finish()
 }
 

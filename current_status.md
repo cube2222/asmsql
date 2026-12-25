@@ -8,8 +8,8 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **The order,** as agreed with Kuba at about 12:30:
 
-1. **Get to a settled state.** The three agents that are left properly finish what they have in progress, however long that takes, and start nothing new. The main session merges and tests that.
-2. **All tests, and then the careful benchmarks,** with no agent running: all of ClickBench and TPC-H, joins with the Join Order Benchmark, subqueries, `UNION`, distinct counts, functions, JSON and CSV, zstd. All numbers for these are rough so far, because the machine was never quiet. Before that, look at the whole list of queries in `cli/benches/engines.rs`, whether something new is missing. `cargo bench -p cli -- all` is fine for this, also if it takes long.
+1. **Get to a settled state.** The two agents that are left properly finish what they have in progress, however long that takes, and start nothing new. The main session merges and tests that.
+2. **All tests, and then the careful benchmarks,** with no agent running: all of ClickBench and TPC-H, joins with the Join Order Benchmark, subqueries, `UNION`, distinct counts, functions, JSON and CSV, zstd. All numbers for these are rough so far, because the machine was never quiet. The first run of a query that needs much memory can take 2 to 4 times as long, so none of the queries should run only once. Before that, look at the whole list of queries in `cli/benches/engines.rs`, whether something new is missing. `cargo bench -p cli -- all` is fine for this, also if it takes long.
 3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions.
 
 **What's in progress:**
@@ -17,7 +17,6 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 | Agent, for `SendMessage` | Workspace | What it finishes |
 |---|---|---|
 | Joins, `a272ebc4908c3f4ce` | `order` | Breaking the code on purpose in 91 places, then a final report |
-| Functions, `a66a822ad4802c3fa` | `distinct` | `INTERSECT` and `EXCEPT` with a small side, and a fix for a `LIMIT` over a `UNION ALL` that reads too far. Then faster casts from text, `median` with 100 groups, the benchmark queries, and a final report |
 | JSON, `af22dba75e16f3eea` | `json-type` | [What Kuba decided](clarifications.md#json-and-csv) about comparisons and errors in join conditions. Then the speed of paths, the benchmark queries, and a final report |
 
 **What's merged,** in the workspace `json`, where the main session works:
@@ -316,6 +315,8 @@ crates/compiler/            SQL → functions for the backend
   src/build/steps.rs            the steps of a loop, from expressions
   src/build/states.rs           what is kept for each group, and how it's laid out in memory
   src/build/totals.rs, groups.rs  pipelines for queries without and with groups, also for groups of groups. `facts.rs` is what's known about the rows that are grouped
+  src/build/sides.rs            pipelines over several tables, for `UNION ALL`
+  src/build/concat.rs           text that's put together
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
   src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables, and `links.rs` for joins that aren't inner ones
@@ -365,7 +366,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
-  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings
+  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings, `middles.rs` for medians, and `firsts.rs` for the first rows of each group
   src/text.rs                 copies of strings that outlive the pages they are from
   src/limit.rs                the memory limit of a query
   src/sample.rs               which rows of a table to look at, if a few of them should tell what it's like

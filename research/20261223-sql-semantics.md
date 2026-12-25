@@ -28,6 +28,7 @@ These run in PostgreSQL and in our engine, but with another result, so a query t
 - **`'2.5'::INTEGER`** from text. We round to 3, as DuckDB does.
 - **JSON values of another type in a cast:** strings such as `"7"` and `true` can't be cast to numbers there. We return 7 and 1, as DuckDB does.
 - **A name that's ambiguous:** `SELECT x FROM (SELECT 1 AS x, 2 AS x)`. We take the first one, as DuckDB does.
+- **Text next to a number** in a `UNION`. We make both text, as DuckDB and DataFusion do.
 - **A failing cast in `WHERE`** for a row that has no match in a join. All three others fail, although DuckDB only does for some data. We don't, as the join is a condition that removes the row.
 - **`n->>'x'::INTEGER`,** because `::` comes first there. Kuba keeps ours.
 

@@ -82,6 +82,14 @@ SELECT (SELECT max(x) FROM (SELECT max(x) AS x, count(*) AS n FROM b WHERE b.k =
 
 It needs the unused `count(*)`, and depends on the data. PostgreSQL 18.7 returns 7 and null. Found by a random query in our tests, on 2026-12-25.
 
+### `round` changes a number that's already rounded
+
+```sql
+SELECT round(98731019816893.97::DOUBLE, 2);  -- 98731019816893.95
+```
+
+The number has two digits after the point already, so it should stay as it is, and it does in Python. DataFusion 56.0.0 has the same mistake. Found while comparing our `round`, on 2026-12-25.
+
 ### A subquery within an aggregate doesn't find the table around it
 
 ```sql

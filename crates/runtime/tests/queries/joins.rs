@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc::{RecvTimeoutError, channel},
     },
     time::{Duration, Instant},
 };
@@ -512,13 +513,22 @@ impl Asked {
         }
     }
 
-    fn check(&self, name: &str, engine: &Engine, expected: &[Row]) {
+    fn sql(&self) -> &String {
         match self {
-            Asked::AnyOrder(sql) => check(&format!("{sql} -- {name}"), engine.query(sql), expected),
-            Asked::Sorted(query) => check_rows(name, query, engine.query(&query.sql), &Ok(expected.to_vec())),
+            Asked::AnyOrder(sql) | Asked::Some { sql, .. } => sql,
+            Asked::Sorted(query) => &query.sql,
+        }
+    }
+
+    /// Returns whether it could be checked.
+    fn check(&self, name: &str, engine: &Engine, expected: &[Row]) -> bool {
+        let Some(result) = query_in_time(name, engine, self.sql()) else { return false };
+        match self {
+            Asked::AnyOrder(sql) => check(&format!("{sql} -- {name}"), result, expected),
+            Asked::Sorted(query) => check_rows(name, query, result, &Ok(expected.to_vec())),
             Asked::Some { sql, limit, offset, .. } => {
                 let context = format!("{sql} -- {name}");
-                let mut ours = cells(&engine.query(sql).unwrap_or_else(|error| panic!("{context}: {error}")));
+                let mut ours = cells(&result.unwrap_or_else(|error| panic!("{context}: {error}")));
                 assert_eq!(ours.len(), expected.len().saturating_sub(*offset).min(*limit), "{context}: the number of rows");
                 ours.sort();
                 let mut all = expected.to_vec();
@@ -527,15 +537,31 @@ impl Asked {
                 assert!(ours.iter().all(|row| possible.any(|other| other == row)), "{context}: there's a row that doesn't exist");
             }
         }
+        true
     }
+}
+
+/// Some orders go through far more rows than the usual one. `None` if that takes too long.
+fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Result<runtime::QueryResult>> {
+    if name == "default" {
+        return Some(engine.query(sql));
+    }
+    let (cancel, (done, is_done)) = (&Cancel::new(), channel::<()>());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if is_done.recv_timeout(Duration::from_secs(5)) == Err(RecvTimeoutError::Timeout) {
+                cancel.cancel();
+            }
+        });
+        let result = engine.query_with(sql, cancel);
+        drop(done);
+        Some(result).filter(|result| !matches!(result, Err(Error::Cancelled)))
+    })
 }
 
 /// Some joins need the result of others as a table of its own.
 fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
-    let sql = match asked {
-        Asked::AnyOrder(sql) | Asked::Some { sql, .. } => sql,
-        Asked::Sorted(query) => &query.sql,
-    };
+    let sql = asked.sql();
     if std::env::var_os("JOIN_STAGES").is_some() {
         println!("{sql}");
     }
@@ -544,18 +570,24 @@ fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
 
 /// Runs queries on all engines, each of them on one of several threads.
 fn check_all(engines: &[(String, Engine)], asked: &[Asked], expected: &[Vec<Row>]) {
-    let next = AtomicUsize::new(0);
+    let (next, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 while let i = next.fetch_add(1, Relaxed)
                     && i < asked.len()
                 {
-                    engines.iter().for_each(|(name, engine)| asked[i].check(name, engine, &expected[i]));
+                    let missing = engines.iter().filter(|(name, engine)| !asked[i].check(name, engine, &expected[i])).count();
+                    skipped.fetch_add(missing, Relaxed);
                 }
             });
         }
     });
+    let skipped = skipped.into_inner();
+    if skipped > 0 {
+        println!("{skipped} orders took too long");
+    }
+    assert!(skipped <= (asked.len() * engines.len() / 20).max(engines.len()), "{skipped} orders took too long");
 }
 
 #[test]

@@ -21,7 +21,7 @@ pub struct Places<'m> {
     pub has_ties: bool,
 }
 
-/// If keys have fewer rows than this on average, it's faster to look at all of them than to sort them.
+/// If a row has fewer others with the same key than this on average, it's faster to look at all of them than to sort them.
 const ENOUGH_TO_SORT: usize = 8;
 
 /// About how many rows a part has, if all keys have about as many.
@@ -64,7 +64,8 @@ impl<'m> Places<'m> {
             }
             starts
         })?;
-        drop(numbers);
+        // They may have to be sorted after all.
+        let numbers = Some(numbers).filter(|_| has_order);
 
         let rows_of = |part: usize| {
             let chunks = building.chunks.iter().zip(&starts_of_parts).map(move |((first, chunk), starts)| {
@@ -98,6 +99,14 @@ impl<'m> Places<'m> {
             });
             most as usize
         })?;
+        if let Some(numbers) = numbers {
+            // A few keys can have most of the rows.
+            let pairs = building.each_range(keys, |_, keys| keys.map(|key| unsafe { starts.get(key + 1) - starts.get(key) } as u64).map(|rows| rows * rows).sum::<u64>())?;
+            if pairs.into_iter().sum::<u64>() > (ENOUGH_TO_SORT * rows) as u64 {
+                drop((moved, places, starts));
+                return Places::sorted(building, numbers, keys);
+            }
+        }
         Ok(Places { of_rows: Some(places), starts: Some(starts), most_matches: most.into_iter().max().unwrap_or(1), order: None, has_ties: false })
     }
 

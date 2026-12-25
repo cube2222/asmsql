@@ -201,6 +201,12 @@ impl Filter<'_> {
     }
 }
 
+impl<'a> Filter<'a> {
+    fn lookup(&self) -> Option<&Lookup<'a>> {
+        if let Filter::Lookup(_, lookup) = self { Some(lookup) } else { None }
+    }
+}
+
 /// A value from a stored table, for filters that compare several tables. See [`JoinedColumn`](compiler::JoinedColumn).
 pub enum Joined {
     /// One of all values of a column, given the position of the rows.
@@ -288,12 +294,17 @@ impl<'a> Filters<'a> {
             needed[column] = true;
             sources[column].iter().for_each(|source| needed[*source] = true);
         }
-        let (any_order, count) = (scan.any_order + lookups.len(), lookups.len());
+        let count = lookups.len();
+        let any_order = scan.any_order + lookups.iter().filter(|lookup| lookup.is_filter()).count();
         let is_match_read = |position: usize| joined.iter().any(|joined| matches!(joined, Joined::Row { rows, .. } if *rows == position));
-        let needs_matches = (scan.columns.len()..).take(count).map(|position| needed[position] || is_match_read(position)).collect();
+        let needs_matches: Vec<bool> = (scan.columns.len()..).take(count).map(|position| needed[position] || is_match_read(position)).collect();
         let mut filters: Vec<Filter> = scan.filters.iter().map(|filter| Filter::Condition(BatchKernel::new(filter))).collect();
-        let lookups = lookups.into_iter().enumerate().map(|(number, lookup)| Filter::Lookup(number, lookup));
-        filters.splice(scan.any_order..scan.any_order, lookups);
+        // Those that keep all rows come last, when the fewest are left. If nothing needs what they find, they aren't necessary at all.
+        let is_needed = |number: &usize, lookup: &Lookup| lookup.is_filter() || needs_matches[*number];
+        let lookups = lookups.into_iter().enumerate().filter(|(number, lookup)| is_needed(number, lookup));
+        let (first, last): (Vec<_>, Vec<_>) = lookups.map(|(number, lookup)| Filter::Lookup(number, lookup)).partition(|filter| filter.lookup().is_some_and(|lookup| lookup.is_filter()));
+        filters.splice(scan.any_order..scan.any_order, first);
+        filters.extend(last);
         let time = |filter: &Filter| {
             let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
             reads + if let Filter::Lookup(_, lookup) = filter { lookup.guess() } else { 0.0 }
@@ -315,6 +326,11 @@ impl<'a> Filters<'a> {
             filtering,
             few_left: Default::default(),
         }
+    }
+
+    /// What a thread needs for a lookup, given its number.
+    fn buffers(&'a self, number: usize) -> Option<LookupBuffers<'a>> {
+        self.filters.iter().find_map(|filter| if let Filter::Lookup(other, lookup) = filter { (*other == number).then(|| LookupBuffers::new(lookup)) } else { None })
     }
 
     /// For each column, the position of the last filter that reads it if they run in this order, or how many filters there
@@ -370,6 +386,14 @@ pub struct Picked {
 }
 
 impl Picked {
+    /// Takes other numbers, but not more than a batch.
+    pub fn numbers(&mut self, numbers: impl Iterator<Item = i32>) -> ColumnBatch {
+        self.values.clear();
+        numbers.for_each(|number| self.values.extend(number.to_le_bytes()));
+        self.values.resize((BATCH + ROWS_PER_STEP) * size_of::<i32>(), 0);
+        ColumnBatch { values: self.values.as_ptr(), valid: null() }
+    }
+
     /// Picks the values at some positions.
     pub fn pick(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
         self.values.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
@@ -460,7 +484,7 @@ pub struct Batch<'a> {
     is_partial: Vec<bool>,
     picked: Vec<Picked>,
     calculated: Vec<Calculated>,
-    lookups: Vec<LookupBuffers>,
+    lookups: Vec<Option<LookupBuffers<'a>>>,
     /// Output of a filter.
     numbers: Vec<u32>,
     unused: Vec<u32>,
@@ -476,7 +500,7 @@ const SLACK: usize = ROWS_PER_STEP;
 
 impl<'a> Batch<'a> {
     pub fn new(filters: &'a Filters<'a>, columns: &[PipelineColumn]) -> Self {
-        let lookups = filters.filters.iter().filter(|filter| matches!(filter, Filter::Lookup(..))).count();
+        let lookups = filters.needs_matches.len();
         let count = columns.len() + lookups + filters.joined.len();
         let of_joined = |joined: &Joined| if let Joined::Row { ty, .. } = joined { *ty } else { ColumnType::Int32 };
         let mut batch = Batch {
@@ -502,7 +526,7 @@ impl<'a> Batch<'a> {
             is_partial: vec![false; count],
             picked: (0..count).map(|_| Picked::default()).collect(),
             calculated: columns.iter().map(|_| Calculated::default()).collect(),
-            lookups: (0..lookups).map(|_| LookupBuffers::default()).collect(),
+            lookups: (0..lookups).map(|number| filters.buffers(number)).collect(),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
         };
@@ -568,6 +592,11 @@ impl<'a> Batch<'a> {
         Ok(self.count())
     }
 
+    /// The rows that are left, by their numbers in the batch. `None` if it's all of them.
+    pub fn left_rows(&self) -> Option<&[u32]> {
+        self.left.as_deref()
+    }
+
     fn count(&self) -> usize {
         self.left.as_ref().map_or(self.rows, |left| left.len())
     }
@@ -593,7 +622,7 @@ impl<'a> Batch<'a> {
                 state.buffered as usize
             }
             Filter::Lookup(lookup_number, lookup) => {
-                let (count, buffers) = (self.count(), &mut self.lookups[*lookup_number]);
+                let (count, buffers) = (self.count(), self.lookups[*lookup_number].as_mut().expect("it's one of the filters"));
                 let needs_matches = filters.needs_matches[*lookup_number];
                 let kept = unsafe { lookup.run(&mut self.columns, count, self.left.as_deref(), &mut self.numbers, needs_matches, buffers)? };
                 // From here on, this is like a column that was read for all rows.

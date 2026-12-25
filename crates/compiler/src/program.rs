@@ -253,7 +253,7 @@ impl Plan {
     }
 
     /// The same operator over another input, and with other expressions.
-    fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
+    pub(crate) fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
         let input = Box::new(input);
         let all = |exprs: &[Expr]| exprs.iter().map(change).collect();
         match self {
@@ -355,7 +355,7 @@ impl Plan {
 }
 
 /// All operators but the tables, starting with the one next to them.
-fn operators(plan: &Plan) -> Vec<&Plan> {
+pub(crate) fn operators(plan: &Plan) -> Vec<&Plan> {
     let mut all = match plan {
         Plan::Scan { .. } | Plan::Join { .. } => return vec![],
         Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => operators(input),

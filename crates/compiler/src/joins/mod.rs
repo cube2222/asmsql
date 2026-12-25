@@ -8,18 +8,37 @@
 //!                          └────── what's known once it's finished ───────┘
 //! ```
 //!
-//! - `split.rs` finds out which conditions are about a single table, and what has to be the same in several of them. `implied.rs`
-//!   finds what else follows from these for single tables.
+//! - `tree.rs` makes the tree of joins simpler, and `split.rs` finds out which conditions are about a single table, and what has to be
+//!   the same in several of them. `implied.rs` finds what else follows from these for single tables, and
+//!   `equal.rs` what can be a key.
+//!   If a part of the tree has to run on its own first, `separate.rs` makes a plan for it.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
-//!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows.
-//! - `build/joins.rs` makes the pipelines, and `build/across.rs` those for conditions about several tables. After the last stage,
-//!   it's an ordinary query over a single table that has the columns of all others as well. So nothing that comes later knows about
-//!   joins.
+//!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows. What's possible is
+//!   in `progress.rs`.
+//! - `build/joins.rs` makes the pipelines, `build/links.rs` what's special about joins that aren't inner ones, and `build/across.rs` the
+//!   conditions about several tables. After the last stage, it's an ordinary query over a single table that has the columns of all others
+//!   as well. So nothing that comes later knows about joins.
+//!
+//! # Kinds of joins
+//!
+//! Tables that are only connected by inner joins can be read in any order. All other joins are a [`Link`] between two such groups of
+//! tables, a left and a right side. The right side is a table with whatever is joined to it. There are two ways to run a link:
+//!
+//! - The right side is stored, and a table of the left one looks up its rows. Depending on the kind of the link, it only keeps rows with
+//!   a match (`SEMI JOIN`), only those without one (`ANTI JOIN`), or all of them.
+//! - The left side is stored, and the right one looks up its rows, and marks those that it finds. After that, the stored rows are read
+//!   again, now with these marks. For outer joins, this has to be the end of the query: the right side is the last table, and all rows
+//!   of the left one without a mark come after it.
 
+mod equal;
 mod implied;
+mod progress;
 mod rule;
+mod separate;
 mod split;
+mod tree;
 
+pub use progress::Progress;
 pub use rule::{Estimates, Left};
 
 use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange, Type};
@@ -28,29 +47,85 @@ use std::{
     sync::Arc,
 };
 
-/// What a query needs of several tables. The columns of all tables together are numbered as in [`Plan::Join`].
+/// What a query needs of several tables. The columns of all inputs together are numbered as in [`Plan::Join`].
 #[derive(Debug)]
 pub struct Joins {
     pub tables: Vec<JoinTable>,
     pub keys: Vec<JoinKey>,
-    /// Conditions about several tables that aren't keys, and all that can fail. They are for the columns of all tables. The latter are
-    /// checked after the last stage, so that a row without a match never causes an error.
+    /// All joins that aren't inner ones.
+    pub links: Vec<Link>,
+    /// What each column is about.
+    pub(crate) columns: Vec<ColumnOf>,
+    /// Conditions about several tables that aren't keys. They are for the columns of all inputs, and only about tables whose rows all have
+    /// to match.
     pub(crate) others: Vec<Expr>,
+    /// The same, but these are only checked after the last stage: if they can fail, because a row without a match never causes an error, or
+    /// if they are about what an outer join adds.
+    pub(crate) late: Vec<Expr>,
     /// What comes after the joins. It starts with a table that has the columns of all.
     pub(crate) rest: Plan,
     /// The pipelines for that if there are no rows at all.
     pub without_rows: Pipelines,
-    /// The columns of all tables that they need, including the conditions that can fail.
+    /// The columns of all inputs that they need, including the late conditions.
     pub(crate) needed: BTreeSet<usize>,
 }
 
 #[derive(Debug)]
 pub struct JoinTable {
     pub schema: Schema,
-    /// The number that its first column has among those of all tables.
+    /// The number that its first column has among those of all inputs.
     pub first: usize,
     /// The conditions that are only about this table. None of them can fail.
     pub filter: Vec<Expr>,
+    /// The number of the link whose right side it's on. `None` for the tables that the query is about in the first place. All tables on
+    /// the same side are only connected by inner joins.
+    pub side: Option<usize>,
+}
+
+/// A join that isn't an inner one.
+#[derive(Debug)]
+pub struct Link {
+    pub kind: LinkKind,
+    /// The side that its left side is on.
+    pub outer: Option<usize>,
+    /// The tables on the left that have all of its keys.
+    pub left: Vec<usize>,
+    /// The table on the right with the keys. All others there are looked up from it.
+    pub right: usize,
+    pub keys: BTreeSet<usize>,
+    /// The rest of its condition, for the columns of all inputs. It's about the table on the right, and one on the left if that's only a
+    /// single one. If the right side is added to the rows, it can also be about any other table on the left.
+    pub(crate) rest: Vec<Expr>,
+}
+
+/// See [`JoinKind`](crate::JoinKind).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LinkKind {
+    Left,
+    Full,
+    Single,
+    Semi,
+    Anti,
+    Mark,
+}
+
+impl LinkKind {
+    /// Whether the rows of the right side become a part of the result.
+    pub fn adds_right(self) -> bool {
+        matches!(self, LinkKind::Left | LinkKind::Full | LinkKind::Single)
+    }
+}
+
+/// What a column of an input is about.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ColumnOf {
+    Table(usize),
+    /// Whether there's a row of this table.
+    Present(usize),
+    /// Whether a link has found a match.
+    Mark(usize),
+    /// It isn't used.
+    Nothing,
 }
 
 /// Something that has to be the same in several tables, such as `a.x` and `b.y` if there's the condition `a.x = b.y`.
@@ -59,35 +134,50 @@ pub struct JoinKey {
     /// What it is in each of these tables, by the number of the table. It can be compared as it is: as a number with 64 bits, or
     /// as text.
     pub of: BTreeMap<usize, Expr>,
+    /// Whether it's the same for all rows of all tables. That connects tables if there's no condition with an equality between them, and
+    /// then all pairs of their rows have to be looked at.
+    pub is_constant: bool,
 }
 
 /// A part of a query with joins: reads a table, and keeps the rows that pass its filter and have a match in some others.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stage {
     pub table: usize,
+    /// Whether an earlier stage has stored it, and it's read from there again. Then nothing has looked it up yet.
+    pub again: bool,
     /// The tables that it looks up rows in. They have been stored by earlier stages, and no other stage does the same.
     pub lookups: Vec<usize>,
-    /// Other tables that are stored already, and by a key that this one has as well. Another stage looks up their rows, but it only
-    /// needs those that have a match here too. So they can filter this table, which is only for speed.
+    /// Other tables that are stored already, and by a key that this one has as well. This one is only needed as far as it has a match
+    /// there too. So they can filter this table, which is only for speed.
     pub filters: Vec<usize>,
-    /// The keys by which a later stage looks up the rows of this one. That has to be a table with all of them. If there are none,
-    /// this is the last stage, whose rows aren't stored.
+    /// The keys by which a later stage finds the rows of this one. If there are none, its rows aren't stored: it marks rows of another
+    /// table, or is the last stage.
     pub keys: BTreeSet<usize>,
+    /// The stored table whose rows it marks if they have a match here. That's the left side of a link, and this is the right one. After
+    /// that, the stored table has to be read again.
+    pub marks: Option<usize>,
 }
 
-/// What's known about a table once it's stored.
+/// What's known about a stage once it's done.
 #[derive(Clone, Debug)]
 pub struct Finished {
     pub stage: Stage,
+    /// How many rows are stored. If it has marked those of another table, how many of these are left.
     pub rows: usize,
     /// The most rows that have the same key.
     pub most_matches: usize,
+    /// What the rows with the same key are sorted by, if they are. It's a number of this table.
+    pub order: Option<Expr>,
     /// Roughly how many nanoseconds it takes to look up a key.
     pub lookup_time: f64,
     /// What's known about the values of its keys. See [`Stage::keys`].
     pub key_values: BTreeMap<usize, KeyValues>,
     /// About the columns that it still has, by their number in the table.
     pub columns: BTreeMap<usize, Bounds>,
+    /// The tables that it has looked up, as far as their rows are needed later, and the links that it knows about whether there was a
+    /// match.
+    pub matches: Vec<usize>,
+    pub marks: Vec<usize>,
 }
 
 /// The values of a key in a table that is stored.
@@ -110,9 +200,9 @@ impl Joins {
 
     /// The columns of a table with text that its filter doesn't need, but something after it does.
     pub fn texts_after_filter(&self, table: usize) -> BTreeSet<usize> {
-        let JoinTable { schema, first, filter } = &self.tables[table];
+        let JoinTable { schema, first, filter, .. } = &self.tables[table];
         let needed = self.needed.iter().copied().chain(self.others.iter().flat_map(|condition| condition.column_numbers()));
-        let of_table = needed.filter(|column| self.owner(*column) == table).map(|column| column - first);
+        let of_table = needed.filter(|column| self.columns[*column] == ColumnOf::Table(table)).map(|column| column - first);
         let is_filtered = |column: usize| filter.iter().any(|condition| condition.column_numbers().contains(&column));
         of_table.filter(|column| schema.columns[*column].ty == Type::Text && !is_filtered(*column)).collect()
     }
@@ -120,33 +210,52 @@ impl Joins {
     /// The keys that a table has together with at least one of these.
     fn shared(&self, table: usize, others: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
         let of_others: BTreeSet<usize> = others.into_iter().filter(|other| *other != table).flat_map(|other| self.keys_of(other)).collect();
-        &self.keys_of(table) & &of_others
+        self.without_constants(&self.keys_of(table) & &of_others)
     }
 
-    /// Whether these stages can follow after the finished ones. Then all of them together read every table once, and every table
-    /// but the last one is looked up by exactly one later stage, which has the keys for that. Filters have them as well.
-    pub fn is_valid(&self, finished: &[Finished], stages: &[Stage]) -> bool {
-        let all: Vec<&Stage> = finished.iter().map(|finished| &finished.stage).chain(stages).collect();
-        let reads_all = all.iter().map(|stage| stage.table).collect::<BTreeSet<_>>().len() == self.tables.len() && all.len() == self.tables.len();
-        let is_looked_up = |(i, stage): (usize, &&Stage)| {
-            let later: Vec<&&Stage> = all[i + 1..].iter().filter(|later| later.lookups.contains(&stage.table)).collect();
-            let count = all.iter().flat_map(|stage| &stage.lookups).filter(|table| **table == stage.table).count();
-            match later[..] {
-                [] => i + 1 == all.len() && count == 0 && stage.keys.is_empty(),
-                [later] => count == 1 && !stage.keys.is_empty() && stage.keys.is_subset(&(&self.keys_of(stage.table) & &self.keys_of(later.table))),
-                _ => false,
-            }
-        };
-        let can_filter = |stage: &Stage, before: &[&Stage], table: usize| {
-            let filter = before.iter().find(|before| before.table == table);
-            !stage.lookups.contains(&table) && filter.is_some_and(|filter| filter.keys.is_subset(&self.keys_of(stage.table)))
-        };
-        let are_possible = |(i, stage): (usize, &&Stage)| {
-            let is_new = |at: usize| !stage.filters[..at].contains(&stage.filters[at]);
-            stage.filters.iter().enumerate().all(|(at, table)| is_new(at) && can_filter(stage, &all[..i], *table))
-        };
-        reads_all && all.iter().enumerate().all(is_looked_up) && all.iter().enumerate().all(are_possible)
+    /// Constants only matter if there's no other key.
+    pub(crate) fn without_constants(&self, keys: BTreeSet<usize>) -> BTreeSet<usize> {
+        let (constant, others): (BTreeSet<usize>, BTreeSet<usize>) = keys.into_iter().partition(|key| self.keys[*key].is_constant);
+        if others.is_empty() { constant } else { others }
     }
+
+    /// Whether a query has no rows if there are none of this table.
+    pub fn is_essential(&self, table: usize) -> bool {
+        let is_full = self.links.iter().any(|link| link.kind == LinkKind::Full);
+        !is_full && self.links_around(self.tables[table].side).iter().all(|link| self.links[*link].kind == LinkKind::Semi)
+    }
+
+    /// Whether rows of a table that are looked up in another one need a match there, or mustn't have one. `None` if this doesn't say
+    /// anything about how many are left.
+    pub fn needs_match(&self, table: usize, other: usize) -> Option<bool> {
+        if self.tables[table].side == self.tables[other].side {
+            return Some(true);
+        }
+        let Some(link) = self.link_between(table, other) else { return Some(true) };
+        match self.links[link].kind {
+            _ if self.links[link].right == table => (self.links[link].kind != LinkKind::Full).then_some(true),
+            LinkKind::Semi => Some(true),
+            LinkKind::Anti if self.links[link].rest.is_empty() => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Whether something after the joins asks if there's a row of a table.
+    pub fn needs_presence(&self, table: usize) -> bool {
+        self.needed.iter().any(|column| self.columns[*column] == ColumnOf::Present(table))
+    }
+
+    /// Whether these stages can follow after the finished ones, and are all that's left to do.
+    pub fn is_valid(&self, finished: &[Finished], stages: &[Stage]) -> bool {
+        let mut progress = Progress::new(self, finished);
+        stages.iter().all(|stage| progress.add(stage)) && progress.is_done()
+    }
+}
+
+/// What's known about a table since it was stored the last time.
+pub fn find(table: usize, finished: &[Finished]) -> &Finished {
+    let is_stored = |finished: &&Finished| finished.stage.table == table && !finished.stage.keys.is_empty();
+    finished.iter().rfind(is_stored).expect("it was stored before")
 }
 
 #[cfg(test)]
@@ -200,7 +309,8 @@ mod tests {
     fn finish(joins: &Joins, stage: &Stage, most_matches: usize, finished: &mut Vec<Finished>) {
         let columns = joins.stored_stage(stage, finished).columns.into_iter().map(|(number, _)| (number, Bounds::new(3, 50))).collect();
         let key_values = stage.keys.iter().map(|key| (*key, KeyValues::Numbers { min: 3, max: 50, all: None })).collect();
-        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, lookup_time: 1.0, key_values, columns });
+        let matches = stage.lookups.clone();
+        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, order: None, lookup_time: 1.0, key_values, columns, matches, marks: vec![] });
     }
 
     #[test]
@@ -212,7 +322,7 @@ mod tests {
         assert_eq!(keys, [vec![(0, 0), (1, 0), (2, 0)], vec![(1, 1), (2, 1)]]);
         assert_eq!(joins.tables.iter().map(|table| table.filter.len()).collect::<Vec<_>>(), [2, 2, 2]);
         // One of them is about two tables, and the other one can fail. Only the latter has to be checked at the end.
-        assert_eq!(joins.others.len(), 2);
+        assert_eq!((joins.others.len(), joins.late.len()), (1, 1));
         assert_eq!(joins.needed, BTreeSet::from([0, 2]));
     }
 
@@ -318,6 +428,110 @@ mod tests {
         assert!(last.scan.is_filtered && last.scan.enough.is_none());
     }
 
+    /// Conditions above a join can make another kind of it.
+    #[test]
+    fn simpler_kinds_of_joins() {
+        let kinds = |from: &str| {
+            let joins = joins(&format!("(SELECT 1 AS one FROM {from}) AS s"), &[("a", 10), ("b", 20), ("c", 30)]);
+            joins.links.iter().map(|link| (link.kind, link.right)).collect::<Vec<_>>()
+        };
+        use LinkKind::{Anti, Full, Left, Semi};
+        for (from, expected) in [
+            ("a LEFT JOIN b ON a.x = b.x", vec![(Left, 1)]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE a.y > 3", vec![(Left, 1)]),
+            // Rows without a match never pass these.
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.y > 3", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.x IS NOT NULL", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE a.y = 1 AND b.y = 3 OR b.y = 4", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.y > 3 OR a.y = 1", vec![(Left, 1)]),
+            ("a LEFT JOIN b ON a.x = b.x JOIN c ON b.y = c.y", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x LEFT JOIN c ON b.y = c.y WHERE c.x = 5", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x SEMI JOIN c ON b.y = c.y", vec![(Semi, 2)]),
+            ("a FULL JOIN b ON a.x = b.x", vec![(Full, 1)]),
+            ("a FULL JOIN b ON a.x = b.x WHERE a.y = 1", vec![(Left, 1)]),
+            ("a FULL JOIN b ON a.x = b.x WHERE b.y = 1", vec![(Left, 0)]),
+            ("a FULL JOIN b ON a.x = b.x WHERE a.y = b.y", vec![]),
+            // Something has to be null that isn't if there's a match. Here, `x` can be null, but not if it equals something.
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.x IS NULL", vec![(Anti, 1)]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.y IS NULL", vec![(Anti, 1)]),
+            ("a LEFT JOIN b ON a.y = b.y WHERE b.x IS NULL", vec![(Left, 1)]),
+            ("a RIGHT JOIN b ON a.x = b.x WHERE a.z IS NULL AND b.y > 3", vec![(Anti, 0)]),
+        ] {
+            assert_eq!(kinds(from), expected, "{from}");
+        }
+    }
+
+    /// Queries with all kinds of joins, on both sides of each other. Each stage of the rule has to be possible, and to have pipelines.
+    #[test]
+    fn stages_of_all_kinds_of_joins() {
+        let sizes = [("a", 1000), ("b", 100), ("c", 10_000), ("d", 5)];
+        let mut state = 1u64;
+        let mut below = |n: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let (mut marks, mut rests, mut again) = (0, 0, 0);
+        for _ in 0..3000 {
+            let count = 2 + below(3);
+            let names = &["a", "b", "c", "d"][..count];
+            let mut from = names[0].to_string();
+            let mut visible = vec![names[0]];
+            for name in &names[1..] {
+                let kind = ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"][below(6)];
+                let other = visible[below(visible.len())];
+                let more = ["", "", " AND {a}.z < {b}.z", " AND {b}.y > 5", " AND {a}.y = {b}.z"][below(5)].replace("{a}", other).replace("{b}", name);
+                let op = if below(4) == 0 { "<" } else { "=" };
+                from = format!("{from} {kind} {name} ON {other}.{} {op} {name}.{}{more}", ["x", "y"][below(2)], ["x", "y"][below(2)]);
+                if !kind.contains("SEMI") && !kind.contains("ANTI") {
+                    visible.push(name);
+                }
+            }
+            let schema = |name: &str| {
+                let columns = ["x", "y", "z"].map(|column| Column { nullable: true, min: 0, max: 1000, ..Column::new(column, Type::Int32, true) });
+                let rows = sizes.iter().find(|(other, _)| *other == name).unwrap().1;
+                Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns: columns.to_vec(), unsupported: vec![] })
+            };
+            println!("{from}");
+            let query = crate::parse(&format!("SELECT count(*), sum(z1) FROM (SELECT {}.z AS z1 FROM {from})", visible[0]), schema).unwrap();
+            let joins = match Joins::new(&query.plan, u32::MAX) {
+                Ok(joins) => joins.unwrap(),
+                Err(error) => {
+                    // Its parts can run on their own.
+                    assert!(error.to_string().contains("combination"), "{from}: {error}");
+                    let plan = query.plan.with_separate_joins();
+                    Joins::new(&plan, u32::MAX).unwrap_or_else(|error| panic!("{from}: {error}")).unwrap()
+                }
+            };
+            let last = (below(3) == 0).then(|| below(joins.tables.len()));
+            let mut done = vec![];
+            loop {
+                let stages = joins.smallest_first(&done, last, &Sizes(&joins));
+                assert!(joins.is_valid(&done, &stages), "{from}: {stages:?} after {done:?}");
+                again += stages[0].again as usize;
+                println!("    {:?}", stages[0]);
+                assert!(done.len() < 20, "{from}: {:?}", done.iter().map(|finished| &finished.stage).collect::<Vec<_>>());
+                if let [stage] = &stages[..] {
+                    rests += joins.last_stage(stage, &done, u32::MAX).unwrap().rest_of.is_some() as usize;
+                    break;
+                }
+                if stages[0].marks.is_some() {
+                    joins.marking_stage(&stages[0], &done);
+                    marks += 1;
+                    let nothing = Finished { rows: 10, most_matches: 0, order: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![], stage: stages[0].clone() };
+                    done.push(nothing);
+                } else {
+                    let stage = joins.stored_stage(&stages[0], &done);
+                    let order = stage.order.clone().filter(|_| below(2) == 0);
+                    let (matches, marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
+                    finish(&joins, &stages[0], 1 + below(2), &mut done);
+                    let last = done.last_mut().unwrap();
+                    (last.matches, last.marks, last.order) = (matches, marks, order);
+                }
+            }
+        }
+        assert!(marks > 100 && rests > 100 && again > 100, "{marks} {rests} {again}");
+    }
+
     /// The range of a key in each table is known before anything is read, and what they have in common can be skipped by.
     #[test]
     fn ranges_of_whole_tables() {
@@ -359,7 +573,7 @@ mod tests {
     #[test]
     fn impossible_stages() {
         let joins = joins("a, b, c WHERE a.x = b.x AND b.y = c.y", &[("a", 30), ("b", 20), ("c", 10)]);
-        let stage = |table, lookups: &[usize], keys: &[usize]| Stage { table, lookups: lookups.to_vec(), filters: vec![], keys: keys.iter().copied().collect() };
+        let stage = |table, lookups: &[usize], keys: &[usize]| Stage { table, lookups: lookups.to_vec(), keys: keys.iter().copied().collect(), ..Stage::default() };
         assert!(joins.is_valid(&[], &[stage(0, &[], &[0]), stage(1, &[0], &[1]), stage(2, &[1], &[])]));
         for stages in [
             // Without `c`, twice the same one, nobody looks up `a`, or two do.

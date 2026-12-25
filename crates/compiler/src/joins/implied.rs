@@ -46,6 +46,11 @@ pub fn for_the_same(condition: &Expr, value: &Expr, other: &Expr) -> Option<Expr
     }
 }
 
+/// Whether two expressions are the same, apart from the types of their numbers.
+pub fn is_same_number(a: &Expr, b: &Expr) -> bool {
+    number(a) == number(b)
+}
+
 /// The same number, whatever type it has.
 fn number(expr: &Expr) -> &Expr {
     if let ExprKind::Cast(value) = &expr.kind { number(value) } else { expr }

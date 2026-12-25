@@ -36,6 +36,9 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         let joins = JoinOptions { rule: random_rule(seed + 3 + i as u64), tables, filters, ..default.clone() };
         options.push((format!("{tables:?} with filters {filters:?}"), joins, Filtering::AnyOrder));
     }
+    // Rows with the same key are always sorted if a condition is about a range, or never.
+    let sorting = JoinOptions { rule: random_rule(seed + 20), always_sorts: true, ..default.clone() };
+    options.push(("always sorts".into(), sorting, Filtering::First));
     // Few different buckets, and hardly anything to tell keys apart by.
     for tables in [Tables::Keys, Tables::Hashes] {
         let joins = JoinOptions { hash_mask: 0xc000_0000_0000_001f, tables, filters: KeyFilters::Always, ..default.clone() };
@@ -272,6 +275,118 @@ fn join_query(sizes: &[Size], columns: &[&str], random: &mut Random) -> JoinQuer
     if random.below(4) == 0 { query.in_subquery(columns, random) } else { query }
 }
 
+/// Some tables that are joined in brackets, or without if they are all that there is.
+struct Joined {
+    sql: String,
+    /// The ones that can still be used after that.
+    names: Vec<String>,
+    /// About how many rows there are.
+    rows: f64,
+}
+
+/// Joins of all kinds, also in brackets, with any conditions. Most of them have an equality.
+fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Random) -> Joined {
+    let table = |joins: usize, next: &mut usize, random: &mut Random| {
+        if joins > 0 && *next < 5 && random.below(4) == 0 {
+            let Joined { sql, names, rows } = random_tree(sizes, 1 + random.below(joins), next, random);
+            return Joined { sql: format!("({sql})"), names, rows };
+        }
+        let number = random.below(sizes.len());
+        *next += 1;
+        let name = format!("x{}", *next - 1);
+        let source = if random.below(3) == 0 { table_or_subquery(NAMES[number], &COLUMNS, random) } else { NAMES[number].into() };
+        Joined { sql: format!("{source} AS {name}"), names: vec![name], rows: sizes[number].rows as f64 }
+    };
+    let mut all = table(joins, next, random);
+    for _ in 0..joins {
+        let other = table(joins - 1, next, random);
+        // Each row has about as many matches as there are rows with the same key. Some of them have more.
+        let different = sizes.iter().map(|size| size.different).min().unwrap() as f64;
+        let is_skewed = sizes.iter().any(|size| size.is_skewed);
+        let pairs = all.rows * other.rows * (1.0 / different + if is_skewed { 0.1 } else { 0.0 });
+        let kinds = ["SEMI JOIN", "ANTI JOIN", "JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"];
+        let kind = random.pick(if pairs < 20_000.0 { &kinds } else { &kinds[..2] });
+        let (left, right) = (random.pick(&all.names).clone(), random.pick(&other.names).clone());
+        let mut on = vec![];
+        for _ in 0..1 + random.below(5) / 4 {
+            let of = random.pick(&KEYS);
+            let (a, b) = (random.pick(of), random.pick(of));
+            on.push(match random.below(8) {
+                0 => format!("({left}.{a} = {right}.{b} OR ({left}.{a} IS NULL AND {right}.{b} IS NULL))"),
+                1 => format!("{right}.{b} = {left}.{a}"),
+                _ => format!("{left}.{a} = {right}.{b}"),
+            });
+        }
+        if random.below(5) == 0 && all.rows * other.rows < 1e6 {
+            let (a, b) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
+            on = vec![match random.below(8) {
+                0 => format!("{left}.{a} BETWEEN {right}.{b} AND {right}.v + 5"),
+                1 => format!("{right}.{b} BETWEEN {left}.{a} - 2 AND {left}.{a} + 2"),
+                2 => format!("({left}.{a} = {right}.{b} OR {left}.s = {right}.t)"),
+                3 => format!("{left}.{a} <> {right}.{b}"),
+                4 => format!("{left}.s > {right}.t"),
+                5 => "true".into(),
+                6 => format!("{left}.f >= {right}.g AND {left}.f <= {right}.f"),
+                _ => format!("{left}.{a} {} {right}.{b}", random.pick(&["<", "<=", ">", ">="])),
+            }];
+        }
+        if random.below(2) == 0 {
+            let other = random.pick(&all.names);
+            on.push(match random.below(12) {
+                0 => format!("{left}.v < {right}.v"),
+                1 => format!("{left}.v % 3 = 0"),
+                2 => format!("{right}.v % 3 > 0"),
+                3 => format!("{left}.i <> {right}.i"),
+                4 => format!("{left}.s <= {right}.t"),
+                5 => format!("({left}.v < 100 OR {right}.n IS NULL)"),
+                6 => format!("{right}.s LIKE '%1%'"),
+                7 => format!("{left}.l + {right}.l <> 7"),
+                8 => format!("length(substring({left}.t, 3, 9)) <= length({right}.s)"),
+                9 => format!("{other}.v > {right}.v"),
+                10 => format!("{right}.n IS NULL"),
+                _ => format!("{left}.n IS NOT NULL"),
+            });
+        }
+        let is_plain = random.below(6) == 0 && all.names.len() == 1 && other.names.len() == 1;
+        let on = if is_plain { "USING (i)".into() } else { format!("ON {}", on.join(" AND ")) };
+        let keeps_right = *kind != "SEMI JOIN" && *kind != "ANTI JOIN";
+        all = Joined {
+            sql: format!("{} {kind} {} {on}", all.sql, other.sql),
+            names: if keeps_right { [all.names, other.names].concat() } else { all.names },
+            rows: if keeps_right { pairs.max(all.rows).max(other.rows) } else { all.rows },
+        };
+    }
+    all
+}
+
+/// A query with joins of all kinds.
+fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
+    let joins = 1 + random.below(3);
+    let Joined { sql, names, .. } = random_tree(sizes, joins, &mut 0, random);
+    let mut filters = vec![];
+    for _ in 0..random.below(5) / 2 {
+        let (a, b) = (random.pick(&names), random.pick(&names));
+        filters.push(match random.below(10) {
+            0 => format!("{a}.v < {}", random.below(2000)),
+            1 => format!("{a}.i IS NULL"),
+            2 => format!("{a}.s IS NOT NULL"),
+            3 => format!("coalesce({a}.i, 3) = 3"),
+            4 => format!("({a}.v IS NULL OR {b}.v < 1000)"),
+            5 => format!("({a}.s LIKE '%1%' OR {b}.n IS NULL)"),
+            6 => format!("{a}.v <= {b}.v"),
+            7 => format!("({a}.i > 3) IS NOT TRUE"),
+            8 => format!("{a}.l + {b}.l <> 7"),
+            _ => format!("CASE WHEN {a}.v IS NULL THEN {b}.i > 2 ELSE {a}.i < 9 END"),
+        });
+    }
+    let from = if filters.is_empty() { sql } else { format!("{sql} WHERE {}", filters.join(" AND ")) };
+    let functions = names.iter().flat_map(|name| [format!("substring({name}.s, 2, 20)"), format!("coalesce({name}.t, 'no text')"), format!("{name}.v IS NULL")]);
+    let functions: Vec<String> = functions.collect();
+    let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect::<Vec<String>>();
+    let columns = [of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), functions].concat();
+    JoinQuery { from, columns, numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) }
+}
+
 /// What to check: all rows in any order, rows in order, or that some rows are among all of them.
 enum Asked {
     AnyOrder(String),
@@ -351,6 +466,15 @@ impl Asked {
     }
 }
 
+/// Some joins need the result of others as a table of its own.
+fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
+    let sql = match asked {
+        Asked::AnyOrder(sql) | Asked::Some { sql, .. } => sql,
+        Asked::Sorted(query) => &query.sql,
+    };
+    matches!(engine.query(sql), Err(error) if error.to_string().contains("this combination of joins"))
+}
+
 /// Runs queries on all engines, each of them on one of several threads.
 fn check_all(engines: &[(String, Engine)], asked: &[Asked], expected: &[Vec<Row>]) {
     let next = AtomicUsize::new(0);
@@ -367,11 +491,20 @@ fn check_all(engines: &[(String, Engine)], asked: &[Asked], expected: &[Vec<Row>
     });
 }
 
-/// `JOIN_SEED` and `JOIN_SETS` are for longer hunts.
 #[test]
 fn random_joins() {
+    check_random("joins", 12, &|sizes, random| join_query(sizes, &COLUMNS, random));
+}
+
+#[test]
+fn random_joins_of_all_kinds() {
+    check_random("kinds", 12, &query_of_all_kinds);
+}
+
+/// `JOIN_SEED` and `JOIN_SETS` are for longer hunts. With `JOIN_SQL`, it's only this query over the tables of a seed.
+fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> JoinQuery) {
     let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
-    let (seed, sets) = (number("JOIN_SEED", 1), number("JOIN_SETS", 12));
+    let (seed, sets) = (number("JOIN_SEED", 1), number("JOIN_SETS", sets));
     let (mut rows, mut empty) = (0, 0);
     for seed in seed..seed + sets {
         let mut random = Random(seed);
@@ -381,12 +514,13 @@ fn random_joins() {
             sizes[random.below(NAMES.len())].rows = 0;
         }
         let tables: Vec<Vec<TestColumn>> = sizes.iter().map(|size| random_table(*size, &mut random)).collect();
-        let directory = Directory::new(&format!("joins-test-{seed}"));
+        let directory = Directory::new(&format!("{name}-test-{seed}"));
         let setup: String = NAMES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
         let asked: Vec<Asked> = (0..60).map(|_| {
-            let query = join_query(&sizes, &COLUMNS, &mut random);
+            let query = query(&sizes, &mut random);
             ask(&query, &mut random)
         }).collect();
+        let asked = std::env::var("JOIN_SQL").map_or(asked, |sql| vec![Asked::AnyOrder(sql)]);
         // The others take too long.
         let counts = expected(&setup, &asked.iter().map(|asked| format!("SELECT count(*) FROM ({})", asked.all())).collect::<Vec<_>>());
         let is_small = |count: &[Row]| matches!(count[0][0], Some(Cell::Number(..=100_000)));
@@ -399,7 +533,9 @@ fn random_joins() {
         for (_, engine) in &mut engines {
             NAMES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
         }
-        println!("seed {seed}: {} queries over {:?}", asked.len(), sizes.iter().map(|size| (size.rows, size.different)).collect::<Vec<_>>());
+        let (possible, others): (Vec<_>, Vec<_>) = asked.into_iter().zip(expected).partition(|(asked, _)| !is_too_complicated(&engines[0].1, asked));
+        let (asked, expected): (Vec<Asked>, Vec<Vec<Row>>) = possible.into_iter().unzip();
+        println!("seed {seed}: {} queries without {} that aren't possible, over {:?}", asked.len(), others.len(), sizes.iter().map(|size| (size.rows, size.different)).collect::<Vec<_>>());
         check_all(&engines, &asked, &expected);
     }
     println!("{rows} rows, and {empty} queries without any");
@@ -662,28 +798,124 @@ fn many_tables() {
     assert_eq!(run(&|i| format!("t0.next = t{i}.i")), [[Some(99), Some(0), Some(99)]]);
 }
 
+/// Each of these is unusual in some way, over tables of a few rows and one without any.
+#[test]
+fn special_joins() {
+    let ints = |values: &[Option<i64>]| values.to_vec();
+    let int = |name: &str, values: &[Option<i64>]| TestColumn::new(name, Type::Int32, ints(values), true);
+    let long = |name: &str, values: &[Option<i64>]| TestColumn::new(name, Type::Int64, ints(values), true);
+    let text = |name: &str, values: &[Option<i64>]| {
+        let texts = ["x", "y", "a longer string than the others", "z"].map(String::from).to_vec();
+        TestColumn { name: name.into(), ty: Type::Text, values: ints(values), texts, nullable: true }
+    };
+    let price = |name: &str, values: &[Option<i64>]| TestColumn::new(name, Type::Decimal { digits: 15, scale: 2 }, ints(values), true);
+    let tables = [
+        ("a", vec![int("i", &[Some(1), Some(2), Some(2), None, Some(i32::MAX as i64)]), long("l", &[Some(10), Some(20), None, Some(40), Some(i64::MAX)]), text("s", &[Some(0), Some(1), Some(2), None, Some(3)]), price("m", &[Some(100), Some(200), Some(250), None, Some(400)])]),
+        ("b", vec![int("i", &[Some(2), Some(3), None, Some(2)]), long("k", &[Some(2), Some(3), Some(4), Some(i64::MIN)]), text("s", &[Some(1), None, Some(2), None])]),
+        ("c", vec![int("i", &[Some(3), Some(4), Some(2)]), int("z", &[Some(7), None, Some(9)])]),
+        ("empty", vec![int("i", &[]), int("e", &[]), text("s", &[])]),
+    ];
+    let queries = [
+        // Without any equality, or only one that isn't about two tables.
+        "SELECT a.i, b.i FROM a, b",
+        "SELECT count(*) FROM a, b, c",
+        "SELECT a.i, b.k FROM a JOIN b ON a.i < b.i",
+        "SELECT a.i, b.k FROM a, b WHERE a.i = 1 AND b.i = 3",
+        "SELECT a.l, b.k FROM a, b WHERE a.i = b.i OR a.s = b.s",
+        "SELECT a.l, b.k, z FROM a, b, c WHERE a.i = b.i",
+        "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i > b.i",
+        "SELECT a.l, b.k FROM a LEFT JOIN b ON false",
+        "SELECT a.l, b.k FROM a FULL JOIN b ON a.i > b.i AND a.l < 30",
+        "SELECT a.l, b.k FROM a FULL JOIN b ON true",
+        "SELECT a.l FROM a SEMI JOIN b ON a.i > b.i",
+        "SELECT a.l FROM a ANTI JOIN b ON a.i <> b.i",
+        "SELECT a.l FROM a ANTI JOIN empty ON true",
+        "SELECT a.l FROM a SEMI JOIN b ON true",
+        "SELECT a.l, z FROM a JOIN c ON a.i BETWEEN c.i - 1 AND c.i + 1",
+        "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i <= b.i LEFT JOIN c ON b.i <= c.i AND a.i < c.z",
+        // Keys that have to be calculated. Those that don't fit have no match.
+        "SELECT a.l, b.k FROM a JOIN b ON a.m = b.k",
+        "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i + 1 = b.i WHERE a.i IS NULL OR a.i < 100",
+        "SELECT a.l, b.k FROM a JOIN b ON a.l - 8 = b.k",
+        "SELECT a.l, b.k FROM a JOIN b ON a.i * 2 - 1 = b.i WHERE a.i < 100",
+        "SELECT a.l, b.k FROM a JOIN b ON a.s = coalesce(b.s, 'x')",
+        "SELECT a.l, c.k FROM a JOIN (SELECT k, coalesce(s, 'x') AS s FROM b) AS c USING (s)",
+        "SELECT a.l, b.k FROM a FULL JOIN b ON coalesce(a.s, 'z') = CASE WHEN b.k > 2 THEN b.s ELSE 'y' END",
+        // What isn't null in a subquery still is without a match.
+        "SELECT a.l, one, y FROM a LEFT JOIN (SELECT i, 1 AS one, coalesce(k, 0) + 1 AS y FROM b WHERE k < 100) AS s ON a.i = s.i",
+        "SELECT one, two, a, b FROM (SELECT i AS a, 1 AS one FROM a) FULL JOIN (SELECT i AS b, 'two' AS two FROM b) ON a = b",
+        "SELECT a.l, one FROM a LEFT JOIN (SELECT b.i, 1 AS one FROM b LEFT JOIN c USING (i)) AS s ON a.i = s.i WHERE one IS NULL",
+        "SELECT count(one), count(*) FROM a LEFT JOIN (SELECT 1 AS one FROM b WHERE k = 3) ON a.i = 2",
+        // `USING`, in which the side with a row counts, and `NATURAL`.
+        "SELECT * FROM a RIGHT JOIN b USING (i)",
+        "SELECT * FROM a FULL JOIN b USING (i)",
+        "SELECT * FROM a FULL JOIN b USING (i) FULL JOIN c USING (i)",
+        "SELECT i, a.i, b.i, c.i FROM a FULL JOIN b USING (i) LEFT JOIN c USING (i)",
+        "SELECT * FROM a NATURAL JOIN b",
+        "SELECT * FROM a NATURAL LEFT JOIN c",
+        "SELECT * FROM a SEMI JOIN b USING (i, s)",
+        // Brackets, and conditions that need others first.
+        "SELECT a.l, b.k, z FROM a LEFT JOIN (b JOIN c ON b.i = c.i) ON a.i = b.i",
+        "SELECT a.l, b.k, z FROM a LEFT JOIN (b LEFT JOIN c ON b.i = c.i) ON a.i = b.i AND z IS NOT NULL",
+        "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.i JOIN c ON c.i = coalesce(b.i + 1, a.i + 2) WHERE a.i < 100 OR a.i IS NULL",
+        "SELECT a.l, b.k, z FROM (a FULL JOIN b ON a.i = b.i) JOIN c ON c.i = b.i",
+        "SELECT a.l, b.k, z FROM (a FULL JOIN b ON a.i = b.i) JOIN c ON c.i = b.i OR a.i = 1",
+        "SELECT a.l, z FROM a JOIN c ON a.i < c.i ANTI JOIN b ON b.i = a.i AND b.k < z",
+        "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i = b.i ANTI JOIN c ON b.i = c.i",
+        // Text that is put together from several tables, or that is a key.
+        "SELECT a.l, b.k FROM a JOIN b ON a.s || '!' = b.s || '!'",
+        "SELECT a.l, b.k, a.s || coalesce(b.s, '?') FROM a LEFT JOIN b ON a.i = b.i AND a.s || b.s <> 'yx'",
+        "SELECT a.l FROM a SEMI JOIN b ON a.i = b.i AND length(a.s || b.s) < 5",
+        "SELECT a.l FROM a ANTI JOIN b ON a.i <= b.i AND upper(a.s) || b.k > 'X'",
+        "SELECT a.l, b.k FROM a FULL JOIN b ON a.i = b.i AND a.s || b.s LIKE '%y%' WHERE a.s || 'z' IS NOT NULL OR b.k > 3",
+        "SELECT a.l, b.k FROM a JOIN b ON length(a.s || 'xy') >= b.i",
+        // The same as anti joins, also if other joins come after them.
+        "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i = b.i WHERE b.i IS NULL",
+        "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i = b.i WHERE b.k IS NULL",
+        "SELECT a.l, b.k, b.s, z FROM a LEFT JOIN b ON a.i = b.i LEFT JOIN c ON coalesce(b.i, a.i) < c.i WHERE b.i IS NULL",
+        "SELECT a.l, b.k FROM (a LEFT JOIN b ON a.i = b.i) ANTI JOIN c ON b.i = c.i WHERE b.i IS NULL",
+        // Tables without rows, and queries that need no columns.
+        "SELECT a.l, e FROM a LEFT JOIN empty ON a.i = empty.i",
+        "SELECT a.l, e FROM a FULL JOIN empty ON a.i = empty.i",
+        "SELECT a.l, e FROM empty FULL JOIN a ON a.i = empty.i AND e IS NULL",
+        "SELECT a.l FROM a ANTI JOIN empty ON a.i = empty.i",
+        "SELECT a.l, z FROM a LEFT JOIN (empty JOIN c USING (i)) ON a.i = empty.i",
+        "SELECT count(*) FROM a LEFT JOIN b ON a.i = b.i",
+        "SELECT count(*) FROM a FULL JOIN b ON a.i = b.i",
+        "SELECT count(*), count(b.i) FROM a LEFT JOIN b ON a.i = b.i AND a.l > 10",
+        "SELECT sum(z), min(b.s) FROM empty RIGHT JOIN b USING (i) LEFT JOIN c USING (i)",
+    ];
+    let directory = Directory::new("special-joins-test");
+    let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let queries: Vec<String> = queries.map(String::from).into();
+    let expected = expected(&setup, &queries);
+    for (name, mut engine) in joining_engines(1) {
+        tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+        for (sql, expected) in queries.iter().zip(&expected) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// These differ from DuckDB, where a calculation that fails is an error for all rows that a join looks at.
+#[test]
+fn calculations_that_fail_have_no_match() {
+    let tables = [("a", vec![("k", MemoryColumn::int64(&[1, i64::MAX]))]), ("b", vec![("k", MemoryColumn::int64(&[2, i64::MIN]))])];
+    let one = |a: Option<i128>, b: Option<i128>| vec![a, b];
+    assert_eq!(run(&tables, "SELECT a.k, b.k FROM a JOIN b ON a.k + 1 = b.k").unwrap(), [one(Some(1), Some(2))]);
+    assert_eq!(run(&tables, "SELECT a.k, b.k FROM a LEFT JOIN b ON a.k + 1 = b.k").unwrap(), [one(Some(1), Some(2)), one(Some(i64::MAX as i128), None)]);
+    assert_eq!(run(&tables, "SELECT a.k, a.k FROM a ANTI JOIN b ON a.k * 2 = b.k").unwrap(), [one(Some(i64::MAX as i128), Some(i64::MAX as i128))]);
+}
+
 #[test]
 fn unsupported_joins() {
-    let tables = || [
-        ("a", vec![("i", MemoryColumn::int64(&[1])), ("s", MemoryColumn::text(&[Some("1")])), ("m", MemoryColumn::typed(Type::Decimal { digits: 15, scale: 2 }, &[100]))]),
-        ("b", vec![("i", MemoryColumn::int64(&[1])), ("s", MemoryColumn::text(&[Some("1")]))]),
-    ];
-    let equality = "joining tables without a condition that something in one of them equals something in another one";
+    let tables = [("a", vec![("i", MemoryColumn::int64(&[1])), ("s", MemoryColumn::text(&[Some("1")]))]), ("b", vec![("i", MemoryColumn::int64(&[1])), ("x", MemoryColumn::int64(&[1]))])];
     for (sql, expected) in [
-        ("SELECT a.i FROM a, b", equality),
-        ("SELECT a.i FROM a JOIN b ON a.i < b.i", equality),
-        ("SELECT a.i FROM a, b WHERE a.i = 1 AND b.i = 1", equality),
-        ("SELECT a.i FROM a, b WHERE a.i = b.i OR a.s = b.s", equality),
-        ("SELECT a.i FROM a, b, b AS c WHERE a.i = b.i", equality),
-        // Each value of a `CASE` is compared on its own, so this isn't an equality anymore.
-        ("SELECT a.i FROM a JOIN b ON a.s = coalesce(b.s, 'x')", equality),
-        ("SELECT a.i FROM a JOIN (SELECT coalesce(s, 'x') AS s FROM b) AS c USING (s)", equality),
-        ("SELECT a.i FROM a JOIN b ON a.m = b.i", "joining DECIMAL(15, 2) with BIGINT, where a calculation or a conversion can fail"),
-        ("SELECT a.i FROM a JOIN b ON a.i + 1 = b.i", "joining BIGINT with BIGINT, where a calculation or a conversion can fail"),
         ("SELECT a.i FROM a JOIN b ON a.s = b.i", "comparing VARCHAR with BIGINT"),
-        ("SELECT a.i FROM a LEFT JOIN b ON a.i = b.i", "`LEFT JOIN` and `RIGHT JOIN`"),
+        ("SELECT a.i FROM a LEFT JOIN b", "LEFT JOIN b"),
+        ("SELECT a.i FROM a NATURAL JOIN (SELECT x FROM b)", "`NATURAL JOIN` of tables without a column that has the same name in both"),
     ] {
-        assert_eq!(run(&tables(), sql).unwrap_err(), format!("not supported: {expected}"), "{sql}");
+        assert_eq!(run(&tables, sql).unwrap_err(), format!("not supported: {expected}"), "{sql}");
     }
 }
 
@@ -756,6 +988,33 @@ fn tpch_joins() {
         (format!("Q{number}"), sql)
     };
     compare_real(&[3, 5, 7, 8, 9, 10, 12, 14, 19].map(query), true);
+}
+
+/// Queries of TPC-H that need other kinds of joins, written by hand.
+#[test]
+fn tpch_joins_of_other_kinds() {
+    let query = |(name, sql): &(&str, &str)| {
+        let tables = ["customer", "lineitem", "nation", "orders", "partsupp", "part", "supplier"];
+        let path = |table: &str| format!("'{}'", data().join(format!("tpch/tables/{table}.parquet")).display());
+        (name.to_string(), tables.iter().fold(sql.to_string(), |sql, table| sql.replace(&format!("{{{table}}}"), &path(table))))
+    };
+    let queries = [
+        ("Q4", "SELECT o_orderpriority, count(*) FROM {orders} AS orders SEMI JOIN {lineitem} AS lineitem ON l_orderkey = o_orderkey AND l_commitdate < l_receiptdate
+            WHERE o_orderdate >= DATE '1993-07-01' AND o_orderdate < DATE '1993-10-01' GROUP BY o_orderpriority"),
+        ("Q13", "SELECT c_custkey, count(o_orderkey) FROM {customer} AS customer LEFT JOIN {orders} AS orders ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' GROUP BY c_custkey"),
+        ("Q16", "SELECT p_brand, p_type, p_size, count(DISTINCT ps_suppkey) FROM {partsupp} AS partsupp JOIN {part} AS part ON p_partkey = ps_partkey
+            ANTI JOIN {supplier} AS supplier ON ps_suppkey = s_suppkey AND s_comment LIKE '%Customer%Complaints%'
+            WHERE p_brand <> 'Brand#45' AND p_type NOT LIKE 'MEDIUM POLISHED%' AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9) GROUP BY p_brand, p_type, p_size"),
+        ("Q21", "SELECT s_name, count(*) FROM {supplier} AS supplier JOIN {lineitem} AS l1 ON s_suppkey = l1.l_suppkey JOIN {orders} AS orders ON o_orderkey = l1.l_orderkey
+            JOIN {nation} AS nation ON s_nationkey = n_nationkey
+            SEMI JOIN {lineitem} AS l2 ON l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey
+            ANTI JOIN {lineitem} AS l3 ON l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate
+            WHERE o_orderstatus = 'F' AND l1.l_receiptdate > l1.l_commitdate AND n_name = 'SAUDI ARABIA' GROUP BY s_name"),
+        ("Q22", "SELECT substring(c_phone, 1, 2), count(*), sum(c_acctbal) FROM {customer} AS customer ANTI JOIN {orders} AS orders ON o_custkey = c_custkey
+            WHERE substring(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17') AND c_acctbal > 5004.27 GROUP BY substring(c_phone, 1, 2)"),
+        ("full", "SELECT count(*), count(c_custkey), count(o_orderkey), sum(o_totalprice) FROM {customer} AS customer FULL JOIN {orders} AS orders ON c_custkey = o_custkey AND o_orderpriority = '1-URGENT'"),
+    ];
+    compare_real(&queries.each_ref().map(query), true);
 }
 
 /// Up to 17 tables, with columns that depend on each other.

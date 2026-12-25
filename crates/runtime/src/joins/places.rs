@@ -9,17 +9,25 @@ use crate::Result;
 pub struct Places<'m> {
     /// The place of each row. `None` if they stay where they are.
     pub of_rows: Option<List<'m, u32>>,
-    /// Where the rows of each key start, given its number, and the end of the last ones. `None` if all keys are different. Then they
-    /// have the numbers of their rows.
+    /// Where the rows of each key start, given its number, and the end of the last ones. After that, two more numbers follow, as if there
+    /// were two more keys: one for all rows whose key is null, and one for the row after all others, which stands for no match. `None` if
+    /// all keys are different. Then they have the numbers of their rows.
     pub starts: Option<List<'m, u32>>,
     /// The most rows with the same key.
     pub most_matches: usize,
+    /// For each place, what the rows with the same key are sorted by, if they are.
+    pub order: Option<List<'m, i64>>,
 }
+
+/// If keys have fewer rows than this on average, it's faster to look at all of them than to sort them.
+const ENOUGH_TO_SORT: usize = 8;
 
 /// About how many rows a part has, if all keys have about as many.
 const PART: usize = 1 << 16;
 /// With more, there would be too many places to write to at the same time.
 const MOST_PARTS: usize = 256;
+/// How many rows of a sample there are for each part that is sorted.
+const SAMPLES: usize = 32;
 
 impl<'m> Places<'m> {
     /// Takes the number of the key for each row, and how many keys there are. Without these numbers, every row has a key of its own,
@@ -27,9 +35,14 @@ impl<'m> Places<'m> {
     pub fn new(building: &Building<'_, 'm>, numbers: Option<List<'m, u32>>, keys: usize) -> Result<Self> {
         let rows = building.rows;
         let numbers = match numbers {
+            _ if building.only_keys => return Ok(Places { of_rows: None, starts: None, most_matches: 1, order: None }),
             Some(numbers) if keys < rows => numbers,
-            of_rows => return Ok(Places { of_rows, starts: None, most_matches: 1 }),
+            of_rows => return Ok(Places { of_rows, starts: None, most_matches: 1, order: None }),
         };
+        let has_order = building.chunks.first().is_some_and(|(_, chunk)| !chunk.order.is_empty());
+        if has_order && (building.always_sorts || rows >= ENOUGH_TO_SORT * keys) {
+            return Places::sorted(building, numbers, keys);
+        }
         let parts = (rows / PART).next_power_of_two().min(MOST_PARTS);
         let shift = (keys.next_power_of_two() / parts).max(1).ilog2();
         let parts = keys.div_ceil(1 << shift);
@@ -61,8 +74,9 @@ impl<'m> Places<'m> {
         let end_of = |part: usize| -> usize {
             building.chunks.iter().zip(&starts_of_parts).map(|((_, chunk), starts)| starts.get(part + 1).copied().unwrap_or(chunk.rows)).sum()
         };
-        let (places, starts) = (building.list::<u32>(rows)?, building.list::<u32>(keys + 1)?);
-        unsafe { starts.set(keys, rows as u32) };
+        let (places, starts) = (building.list::<u32>(rows)?, building.list::<u32>(keys + 3)?);
+        let all = rows + building.without_key;
+        [rows, all, all + 1].into_iter().enumerate().for_each(|(i, start)| unsafe { starts.set(keys + i, start as u32) });
         let most = building.each(rows, parts, |part| {
             let first = part << shift;
             let starts = unsafe { starts.part(first..(first + (1 << shift)).min(keys)) };
@@ -82,6 +96,77 @@ impl<'m> Places<'m> {
             });
             most as usize
         })?;
-        Ok(Places { of_rows: Some(places), starts: Some(starts), most_matches: most.into_iter().max().unwrap_or(1) })
+        Ok(Places { of_rows: Some(places), starts: Some(starts), most_matches: most.into_iter().max().unwrap_or(1), order: None })
+    }
+
+    /// The same, where the rows with each key are sorted. A sample of all rows says how to split them into parts of about the same size,
+    /// and each thread then sorts some of these. So it doesn't matter how many keys there are.
+    fn sorted(building: &Building<'_, 'm>, numbers: List<'m, u32>, keys: usize) -> Result<Self> {
+        let rows = building.rows;
+        // The number of the key, what it's sorted by, and the number of the row.
+        type Entry = (u32, i64, u32);
+        let entry = |chunk: &super::store::Chunk, first: usize, row: usize| -> Entry { (unsafe { numbers.get(first + row) }, chunk.order[row], (first + row) as u32) };
+        let parts = rows.div_ceil(PART / 2).min(MOST_PARTS);
+        let mut sample: Vec<Entry> = vec![];
+        let step = (rows / (parts * SAMPLES)).max(1);
+        for (first, chunk) in &building.chunks {
+            sample.extend((0..chunk.rows).step_by(step).map(|row| entry(chunk, *first, row)));
+        }
+        sample.sort_unstable();
+        let splitters: Vec<Entry> = (1..parts).map(|part| sample[part * sample.len() / parts]).collect();
+        let part_of = |entry: &Entry| splitters.partition_point(|splitter| splitter <= entry);
+        let moved = building.list::<Entry>(rows)?;
+        let starts_of_parts = building.each_chunk(|first, chunk| {
+            let moved = unsafe { moved.part(first..first + chunk.rows) };
+            let of: Vec<u8> = (0..chunk.rows).map(|row| part_of(&entry(chunk, first, row)) as u8).collect();
+            let mut counts = vec![0; parts];
+            of.iter().for_each(|part| counts[*part as usize] += 1);
+            let (starts, _) = prefix_sums(&counts);
+            let mut next = starts.clone();
+            for (row, part) in of.iter().enumerate() {
+                moved[next[*part as usize]] = entry(chunk, first, row);
+                next[*part as usize] += 1;
+            }
+            starts
+        })?;
+        drop(numbers);
+        let of_part = |part: usize| {
+            building.chunks.iter().zip(&starts_of_parts).map(move |((first, chunk), starts)| {
+                let end = starts.get(part + 1).copied().unwrap_or(chunk.rows);
+                first + starts[part]..first + end
+            })
+        };
+        let sizes: Vec<usize> = (0..parts).map(|part| of_part(part).map(|rows| rows.len()).sum()).collect();
+        let (first_of_part, _) = prefix_sums(&sizes);
+        let (places, starts, order) = (building.list::<u32>(rows)?, building.list::<u32>(keys + 3)?, building.list::<i64>(rows)?);
+        let ends = building.each(rows, parts, |part| {
+            let mut entries: Vec<Entry> = Vec::with_capacity(sizes[part]);
+            of_part(part).for_each(|rows| entries.extend_from_slice(unsafe { moved.read(rows) }));
+            entries.sort_unstable();
+            let mut before = None;
+            for (place, (key, value, row)) in (first_of_part[part]..).zip(&entries) {
+                unsafe {
+                    places.set(*row as usize, place as u32);
+                    order.set(place, *value);
+                    // The first key of a part can start in an earlier one.
+                    if before.is_some_and(|before| before != *key) {
+                        starts.set(*key as usize, place as u32);
+                    }
+                }
+                before = Some(*key);
+            }
+            entries.first().zip(entries.last()).map(|(first, last)| (first.0, last.0))
+        })?;
+        let mut before = None;
+        for (part, (first, last)) in ends.into_iter().enumerate().filter_map(|(part, ends)| Some((part, ends?))) {
+            if before != Some(first) {
+                unsafe { starts.set(first as usize, first_of_part[part] as u32) };
+            }
+            before = Some(last);
+        }
+        let all = rows + building.without_key;
+        [rows, all, all + 1].into_iter().enumerate().for_each(|(i, start)| unsafe { starts.set(keys + i, start as u32) });
+        let most = building.each_range(keys, |_, keys| keys.map(|key| unsafe { starts.get(key + 1) - starts.get(key) }).max().unwrap_or(0))?;
+        Ok(Places { of_rows: Some(places), starts: Some(starts), most_matches: most.into_iter().max().unwrap_or(1) as usize, order: Some(order) })
     }
 }

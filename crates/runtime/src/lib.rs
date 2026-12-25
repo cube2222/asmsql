@@ -1,5 +1,9 @@
 //! Runs queries: reads tables, calls generated code on them, and merges the results.
 
+// Tests in here share some code with those outside.
+#[cfg(test)]
+extern crate self as runtime;
+
 mod batch;
 mod bound;
 mod first;
@@ -28,7 +32,7 @@ mod totals;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Schema, Stage, Type};
+pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, Strategy};
 pub use joins::{JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;

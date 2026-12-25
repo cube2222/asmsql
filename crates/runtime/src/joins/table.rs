@@ -18,21 +18,27 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Bounds, Column, ColumnBatch, ColumnType, End, KeyRows, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
+use compiler::{Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
 use std::ptr::null;
 
 pub struct StoredTable<'a> {
+    /// Without the one after the last, which stands for no match. Its columns are null, and it has no matches in other tables.
     pub rows: usize,
     /// The most rows with the same key.
     pub most_matches: usize,
-    /// The columns that are needed later, by their number in the table, and the keys of matches in other tables.
+    /// Whether it makes a difference for the rest of the query which rows match, and not only whether there are some.
+    pub is_needed: bool,
+    /// The columns that are needed later, by their number in the table, the keys of matches in other tables, and whether links have a
+    /// match.
     pub columns: Vec<(usize, StoredColumn)>,
     pub matches: Vec<(usize, StoredColumn)>,
+    pub marks: Vec<(usize, StoredColumn)>,
     pub index: Index<'a>,
     /// What's known about the values at each place in the keys.
     key_values: Vec<Option<KeyValues>>,
-    /// See [`Places::starts`].
+    /// See [`Places::starts`] and [`Places::order`].
     starts: Option<Vec<u32>>,
+    order: Option<Vec<i64>>,
     /// What keys and columns have the addresses of.
     _texts: Vec<Texts<'a>>,
     _reservations: Vec<Reservation<'a>>,
@@ -45,11 +51,19 @@ unsafe impl Sync for StoredTable<'_> {}
 pub struct StoredColumn {
     values: Vec<u8>,
     valid: Option<Vec<u8>>,
-    /// Those of a [`Column`]. For floats, that's about their order.
+    /// Those of a [`Column`], for all rows but the one that stands for no match. For floats, that's about their order.
     pub bounds: Bounds,
 }
 
 impl StoredColumn {
+    /// Whether each row has been marked.
+    pub fn of_marks(marks: &[u32]) -> Self {
+        let mut values: Vec<u8> = Vec::with_capacity(size_of_values(marks.len(), ColumnType::Int32));
+        values.extend_from_slice(unsafe { std::slice::from_raw_parts(marks.as_ptr().cast(), size_of_val(marks)) });
+        values.resize(values.capacity(), 0);
+        StoredColumn { values, valid: None, bounds: Bounds::new(0, 1) }
+    }
+
     pub fn all(&self) -> ColumnBatch {
         ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ref().map_or(null(), |valid| valid.as_ptr()) }
     }
@@ -63,7 +77,7 @@ pub fn size_of_values(rows: usize, ty: ColumnType) -> usize {
 /// With up to this many rows, others get to know all keys, to find out which row groups they need.
 const FEW_KEYS: usize = 10_000;
 
-fn key_values(building: &Building, key: &KeyRows, at: usize) -> Option<KeyValues> {
+fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues> {
     let keys = || building.chunks.iter().flat_map(|(_, chunk)| chunk.keys.chunks_exact(key.width));
     let are_few = building.rows <= FEW_KEYS;
     if key.texts.contains(&at) {
@@ -85,31 +99,54 @@ fn key_values(building: &Building, key: &KeyRows, at: usize) -> Option<KeyValues
     Some(KeyValues::Numbers { min, max, all })
 }
 
+/// How a table is stored, apart from its rows.
+pub struct Layout<'k> {
+    /// How many numbers a key has, and which of them start a string.
+    pub width: usize,
+    pub texts: &'k [usize],
+    /// What each column of the chunks is, with the value for the row that stands for no match, if that's a number.
+    pub columns: Vec<(Kept, u32)>,
+    /// Whether some rows may have no match in this table, and still be needed.
+    pub can_be_missing: bool,
+    pub only_keys: bool,
+}
+
 impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
-    pub fn new(parts: Vec<Rows<'a>>, key: &KeyRows, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
-        let building = Building::new(parts.iter().flat_map(|part| &part.chunks), options.threads, memory, cancel);
-        let rows = building.rows;
-        if rows >= u32::MAX as usize {
+    pub fn new(parts: Vec<Rows<'a>>, layout: &Layout, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
+        let Layout { width, texts, only_keys, .. } = *layout;
+        let mut building = Building::new(parts.iter().flat_map(|part| &part.chunks), options.threads, memory, cancel);
+        let chunks = parts.iter().flat_map(|part| &part.chunks).chain(parts.iter().flat_map(|part| &part.without_key));
+        let all = Building::new(chunks, options.threads, memory, cancel);
+        (building.without_key, building.only_keys, building.always_sorts) = (all.rows - building.rows, only_keys, options.joins.always_sorts);
+        if all.rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
-        let key_values = (0..key.width).map(|at| key_values(&building, key, at)).collect();
-        let (index, Places { of_rows, starts, most_matches }) = Index::new(&building, key, &options.joins)?;
-        let (columns, mut reservations) = gather(&building, of_rows.as_ref())?;
+        let key_values = (0..width).map(|at| key_values(&building, layout, at)).collect();
+        let (index, Places { of_rows, starts, most_matches, order }) = Index::new(&building, width, texts, &options.joins)?;
+        let (columns, mut reservations) = gather(&all, of_rows.as_ref(), layout)?;
         let starts = starts.map(|starts| {
             let (starts, reservation) = unsafe { starts.finish() };
             reservations.push(reservation);
             starts
         });
-        let (mut own, mut matches) = (vec![], vec![]);
+        let order = order.map(|order| {
+            let (order, reservation) = unsafe { order.finish() };
+            reservations.push(reservation);
+            order
+        });
+        let (mut own, mut matches, mut marks) = (vec![], vec![], vec![]);
         for (kept, values) in columns {
             match kept {
                 Kept::Column(number, _) => own.push((number, values)),
                 Kept::Match(other) => matches.push((other, values)),
+                Kept::Mark(link) => marks.push((link, values)),
             }
         }
+        let rows = if only_keys { index.keys } else { all.rows };
+        let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
-        Ok(StoredTable { rows, most_matches, columns: own, matches, index, key_values, starts, _texts: texts, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -134,13 +171,19 @@ impl<'a> StoredTable<'a> {
         self.key_values[at].clone()
     }
 
-    pub fn is_unique(&self) -> bool {
-        self.starts.is_none()
-    }
-
-    /// Where the rows of each key start, and the end of the last ones. If all keys are different, they have the numbers of their rows.
+    /// See [`Places::starts`].
     pub fn starts(&self) -> Option<&[u32]> {
         self.starts.as_deref()
+    }
+
+    /// What the rows with the same key are sorted by, by the number of the row, if they are.
+    pub fn order(&self) -> Option<&[i64]> {
+        self.order.as_deref()
+    }
+
+    /// In place of the number of a key if there's no match.
+    pub fn no_match(&self) -> u32 {
+        self.starts.as_ref().map_or(self.rows, |starts| starts.len() - 2) as u32
     }
 
     /// How many rows a key has on average.
@@ -152,29 +195,22 @@ impl<'a> StoredTable<'a> {
         let column = self.columns.iter().find(|(other, _)| *other == number);
         &column.expect("knowing more about the columns never makes the query need others").1
     }
-
-    /// Whether it makes a difference for the rest of the query which rows match, and not only that there are some.
-    pub fn is_needed(&self) -> bool {
-        !self.columns.is_empty() || !self.matches.is_empty() || !self.is_unique()
-    }
 }
 
-/// Puts the values of all chunks together, in their new places if there are any.
+/// Puts the values of all chunks together, in their new places if there are any. Rows without a key stay where they are.
 #[allow(clippy::type_complexity)]
-fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>) -> Result<(Vec<(Kept, StoredColumn)>, Vec<Reservation<'m>>)> {
-    let Some((_, first)) = building.chunks.first() else { return Ok((vec![], vec![])) };
+fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>, layout: &Layout) -> Result<(Vec<(Kept, StoredColumn)>, Vec<Reservation<'m>>)> {
     let rows = building.rows;
     let (mut columns, mut reservations) = (vec![], vec![]);
-    let kept: Vec<Kept> = first.columns.iter().map(|column| column.kept).collect();
-    let new = kept.iter().enumerate().map(|(number, kept)| {
+    let new = layout.columns.iter().enumerate().map(|(number, (kept, _))| {
         let has_nulls = building.chunks.iter().any(|(_, chunk)| chunk.columns[number].present.contains(&0));
-        let present = has_nulls.then(|| building.list::<u8>(rows)).transpose()?;
-        Ok((building.list::<u8>(size_of_values(rows, kept.stored()))?, present))
+        let present = (has_nulls || layout.can_be_missing).then(|| building.list::<u8>(rows)).transpose()?;
+        Ok((building.list::<u8>(size_of_values(rows + 1, kept.stored()))?, present, has_nulls))
     });
-    let new: Vec<(List<u8>, Option<List<u8>>)> = new.collect::<Result<_>>()?;
+    let new: Vec<(List<u8>, Option<List<u8>>, bool)> = new.collect::<Result<_>>()?;
     let bounds = building.each_chunk(|first, chunk| {
-        let places = places.map(|places| unsafe { places.read(first..first + chunk.rows) });
-        let bounds = chunk.columns.iter().zip(&new).map(|(column, (values, present))| {
+        let places = places.filter(|places| first < places.len()).map(|places| unsafe { places.read(first..first + chunk.rows) });
+        let bounds = chunk.columns.iter().zip(&new).map(|(column, (values, present, _))| {
             let ty = column.kept.stored();
             match ty {
                 ColumnType::Int32 => scatter::<4>(&column.values, first, places, values),
@@ -195,13 +231,16 @@ fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>) -> Result
         });
         bounds.collect::<Vec<Option<(i64, i64)>>>()
     })?;
-    for (number, (kept, (values, present))) in kept.into_iter().zip(new).enumerate() {
-        let size = values.len();
-        unsafe { values.part(rows * kept.stored().width()..size) }.fill(0);
+    for (number, ((kept, without_match), (values, present, has_nulls))) in layout.columns.iter().zip(new).enumerate() {
+        let (width, size) = (kept.stored().width(), values.len());
+        let last = unsafe { values.part(rows * width..size) };
+        last.fill(0);
+        last[..4].copy_from_slice(&without_match.to_le_bytes());
         let (values, reservation) = unsafe { values.finish() };
         reservations.push(reservation);
         let valid = present.map(|present| {
-            let bits = building.defaults::<u8>(rows.div_ceil(64) * 8)?;
+            // The one after the last row stays 0.
+            let bits = building.defaults::<u8>((rows + 1).div_ceil(64) * 8)?;
             building.each_range(rows.div_ceil(8), |_, bytes| {
                 let present = unsafe { present.read(bytes.start * 8..(bytes.end * 8).min(rows)) };
                 for (bits, present) in unsafe { bits.part(bytes) }.iter_mut().zip(present.chunks(8)) {
@@ -215,7 +254,7 @@ fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>) -> Result
         let ranges = bounds.iter().filter_map(|bounds| bounds[number]);
         // Without any values, all bounds are right.
         let (min, max) = ranges.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or((0, 0));
-        columns.push((kept, StoredColumn { values, bounds: Bounds { min, max, nullable: valid.is_some() }, valid }));
+        columns.push((*kept, StoredColumn { values, bounds: Bounds { min, max, nullable: has_nulls }, valid }));
     }
     Ok((columns, reservations))
 }
@@ -223,7 +262,7 @@ fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>) -> Result
 /// The smallest and largest value, or `None` if there are only nulls.
 fn range(Values { kept, values, present }: &Values) -> Option<(i64, i64)> {
     let ty = match kept {
-        Kept::Match(_) => return Some((Bounds::ANY.min, Bounds::ANY.max)),
+        Kept::Match(_) | Kept::Mark(_) => return Some((Bounds::ANY.min, Bounds::ANY.max)),
         Kept::Column(_, Type::Text) => return Some(Column::widest(Type::Text)),
         Kept::Column(_, ty) => ty,
     };
@@ -266,7 +305,6 @@ fn scatter<const WIDTH: usize>(from: &[u8], first: usize, places: Option<&[u32]>
 mod tests {
     use super::*;
     use crate::joins::{JoinOptions, store::Chunk, KeyFilters, Tables};
-    use compiler::Pipeline;
 
     /// Looks up more keys than fit into a batch, without a scan.
     #[test]
@@ -277,10 +315,10 @@ mod tests {
                 let key = |i: i64| if width == 1 { vec![i * spread] } else { vec![i % 10, i * spread] };
                 // Two rows for each of 10,000 keys, and each chunk has some of the keys.
                 let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory);
-                let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), texts: Texts::new(&memory) }];
+                let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), without_key: vec![], texts: Texts::new(&memory) }];
                 let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
-                let shape = KeyRows { pipeline: Pipeline::default(), can_be_null: false, width, texts: vec![] };
-                let table = StoredTable::new(rows, &shape, &options, &memory, &Cancel::new()).unwrap();
+                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false };
+                let table = StoredTable::new(rows, &layout, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
                 assert!(matches!(table.key_values(width - 1), Some(KeyValues::Numbers { min: 0, max, all: None }) if max == 9999 * spread));
                 let keys: Vec<i64> = (5000..15_000).chain(0..5000).flat_map(key).collect();

@@ -107,12 +107,75 @@ impl Scan {
     }
 }
 
-/// Only keeps the rows that have a match in a table that was stored before. Which rows these are can be asked for like a
-/// column, whose position is the one after all columns of the scan, plus the number of the lookup.
+/// Looks up rows in a table that was stored before. What it finds can be asked for like a column, whose position is the one after all
+/// columns of the scan, plus the number of the lookup.
 #[derive(Debug)]
 pub struct Lookup {
     pub table: usize,
     pub key: KeyRows,
+    pub keeps: Keeps,
+    /// What else a row and one with the same key have to pass, so that they match.
+    pub condition: Option<PairFilter>,
+}
+
+/// Conditions about a row of the table that is scanned, and one of a table that was stored. At least one of the two is there.
+#[derive(Debug)]
+pub struct PairFilter {
+    /// If the rows with the same key are sorted, this says which of them can match.
+    pub range: Option<RangeFilter>,
+    /// All conditions that this doesn't cover.
+    pub filter: Option<RowFilter>,
+}
+
+/// Conditions about rows that are joined.
+#[derive(Debug)]
+pub struct RowFilter {
+    /// Its columns and filters, as if a single table had the columns of all.
+    pub scan: Scan,
+    /// Where each of its columns comes from.
+    pub sources: Vec<ColumnSource>,
+}
+
+/// Between which two numbers the one that a stored table is sorted by has to be. Each end can be missing, but not both.
+#[derive(Debug)]
+pub struct RangeFilter {
+    /// Makes the ends, first the smaller one. Where one of them is null, nothing matches.
+    pub ends: KeyRows,
+    /// Where each column of that comes from.
+    pub sources: Vec<ColumnSource>,
+    /// Whether the ends themselves are part of the range.
+    pub from: Option<bool>,
+    pub to: Option<bool>,
+}
+
+/// Which rows are left after a lookup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keeps {
+    /// Those with a match. The value is the number of the matching key.
+    Matched,
+    /// Those without one.
+    Unmatched,
+    /// All of them. The value is the number of the matching key, or the one after the last key if there's none.
+    All,
+    /// All of them. The value is 1 if there's a match, and 0 if there's none.
+    Marked,
+}
+
+/// Where a column of rows that are joined comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColumnSource {
+    /// The position of the same column, or of the same function of one, in the scan of the last table.
+    Scan(usize),
+    /// What a lookup of that scan has found, by its number.
+    Lookup(usize),
+    /// A column by its number in a table that was stored. If the query needs a function of it, that isn't calculated yet.
+    Stored { table: usize, column: usize },
+    /// Whether a link had a match, which this table has stored.
+    Mark { table: usize, link: usize },
+    /// Whether there's a row of this table.
+    Present(usize),
+    /// It's not read, because it's made from others.
+    Calculated,
 }
 
 /// A value for each row that isn't only from the table that is scanned.

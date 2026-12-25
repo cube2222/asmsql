@@ -1,29 +1,33 @@
 //! Collects the rows of a table that are left after its filters and lookups. Each thread has some of them.
 
-use super::{Stored, find, lookup::KeyKernel};
+use super::{Stored, find, lookup::KeyKernel, position};
 use crate::{
     Result, Type,
-    batch::{Batch, Columns},
+    batch::{Batch, Columns, Picked},
     limit::{QueryMemory, Reservation},
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, Stage, StoredStage, Text};
+use compiler::{ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, StoredStage, Text};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// What all threads share.
 pub struct Shared<'a> {
     key: KeyKernel<'a>,
-    /// What to store: the position in the scan, and for a column, its number in the table and its type. For a match in another table,
-    /// that's the number of the table.
-    columns: Vec<(usize, Kept)>,
+    /// Whether the last number of each key is what the rows with the same key are sorted by.
+    has_order: bool,
+    /// What to store, and its position in the scan.
+    pub columns: Vec<(usize, Kept)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kept {
+    /// A column by its number in the table, and its type.
     Column(usize, Type),
-    /// The first matching row.
+    /// The number of the matching key in another table, given the number of that table.
     Match(usize),
+    /// Whether a link has a match, given its number.
+    Mark(usize),
 }
 
 impl Kept {
@@ -33,12 +37,12 @@ impl Kept {
 }
 
 impl<'a> Shared<'a> {
-    pub fn new(plan: &'a StoredStage, table: &JoinTable, stage: &Stage, stored: &Stored) -> Self {
+    pub fn new(plan: &'a StoredStage, table: &JoinTable, stored: &Stored) -> Self {
         let columns = plan.columns.iter().map(|(number, position)| (*position, Kept::Column(*number, table.schema.columns[*number].ty)));
         // For the others, it's enough that there was a match.
-        let matches = stage.lookups.iter().enumerate().filter(|(_, table)| find(stored, **table).is_needed());
-        let matches = matches.map(|(i, table)| (plan.scan.columns.len() + i, Kept::Match(*table)));
-        Shared { key: KeyKernel::new(&plan.key), columns: columns.chain(matches).collect() }
+        let matches = plan.matches.iter().filter(|(table, _)| find(stored, *table).is_needed).map(|(table, source)| (position(&plan.scan, *source), Kept::Match(*table)));
+        let marks = plan.marks.iter().map(|(link, source)| (position(&plan.scan, *source), Kept::Mark(*link)));
+        Shared { key: KeyKernel::new(&plan.key), has_order: plan.order.is_some(), columns: columns.chain(matches).chain(marks).collect() }
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -60,6 +64,8 @@ pub struct Chunk<'a> {
     pub keys: Vec<i64>,
     /// The smallest and largest value of each of these numbers.
     pub ranges: Vec<(i64, i64)>,
+    /// What the rows with the same key are sorted by, if they are.
+    pub order: Vec<i64>,
     pub columns: Vec<Values>,
     _reservation: Reservation<'a>,
 }
@@ -75,17 +81,20 @@ pub struct Values {
 /// The rows of a thread.
 pub struct Rows<'a> {
     pub chunks: Vec<Chunk<'a>>,
+    /// Those with null as a part of their key. They are only there if rows without a match are needed as well.
+    pub without_key: Vec<Chunk<'a>>,
     /// All strings of the keys and the values that don't fit into 16 bytes.
     pub texts: Texts<'a>,
 }
 
 impl<'a> Chunk<'a> {
     fn new(room: usize, shared: &Shared, memory: &'a QueryMemory) -> Result<Self> {
-        let width = shared.key.rows.width;
+        // This may include the number to sort by.
+        let width = shared.key.rows.width - shared.has_order as usize;
         let size = |kept: &Kept| kept.stored().width() + 1;
-        let reservation = memory.reserve(room * (width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
+        let reservation = memory.reserve(room * (shared.key.rows.width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
         let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
-        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], columns: columns.collect(), _reservation: reservation })
+        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], order: Vec::with_capacity(if shared.has_order { room } else { 0 }), columns: columns.collect(), _reservation: reservation })
     }
 }
 
@@ -95,7 +104,7 @@ impl<'a> Chunk<'a> {
     pub fn with_keys(keys: Vec<i64>, width: usize, memory: &'a QueryMemory) -> Self {
         let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
         let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
-        Chunk { rows, room: rows, keys, ranges, columns: vec![], _reservation: memory.reserve(0).unwrap() }
+        Chunk { rows, room: rows, keys, ranges, order: vec![], columns: vec![], _reservation: memory.reserve(0).unwrap() }
     }
 }
 
@@ -185,35 +194,67 @@ pub struct Worker<'a, 'm> {
     copied: Vec<Option<Box<Copied>>>,
     keys: Vec<i64>,
     numbers: Vec<u32>,
+    /// For rows that are split, because some have no key.
+    picked: Vec<Picked>,
 }
 
 impl<'a, 'm> Worker<'a, 'm> {
     pub fn new(shared: &'a Shared<'a>, batch: Batch<'a>, memory: &'m QueryMemory) -> Self {
-        let rows = Rows { chunks: vec![], texts: Texts::new(memory) };
+        let rows = Rows { chunks: vec![], without_key: vec![], texts: Texts::new(memory) };
         let copied = shared.columns.iter().map(|(_, kept)| (kept.stored() == ColumnType::Text).then(|| Box::new(Copied::new()))).collect();
-        Worker { shared, batch, memory, rows, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP] }
+        let picked = shared.columns.iter().map(|_| Picked::default()).collect();
+        Worker { shared, batch, memory, rows, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP], picked }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
-        let Worker { shared, batch, memory, rows: Rows { chunks, texts }, copied, keys, numbers } = self;
-        if chunks.last().is_none_or(|chunk| chunk.room - chunk.rows < count) {
-            let room = chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
-            chunks.push(Chunk::new(room, shared, memory)?);
-        }
-        let Chunk { rows, room, keys: stored, ranges, columns, .. } = chunks.last_mut().expect("it was just added");
-        for (((position, _), values), copied) in shared.columns.iter().zip(columns).zip(copied) {
-            values.add(batch.column(source, *position)?, count, *rows, *room, texts, copied.as_deref_mut())?;
-        }
+        let Worker { shared, batch, memory, rows: Rows { chunks, without_key, texts }, copied, keys, numbers, picked } = self;
+        let columns = shared.columns.iter().map(|(position, _)| batch.column(source, *position)).collect::<Result<Vec<ColumnBatch>>>()?;
         batch.with_columns(source, shared.key.reads(), |columns| unsafe { shared.key.run(columns, count, numbers, keys) })?;
         let width = shared.key.rows.width;
-        debug_assert_eq!(keys.len(), count * width, "a filter has removed all rows without a key");
         shared.key.rows.texts.iter().try_for_each(|at| unsafe { texts.keep_all(keys, width, *at) })?;
+        let mut add = |chunks: &mut Vec<Chunk<'m>>, columns: &[ColumnBatch], count: usize| {
+            if chunks.last().is_none_or(|chunk| chunk.room - chunk.rows < count) {
+                let room = chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
+                chunks.push(Chunk::new(room, shared, memory)?);
+            }
+            let Chunk { rows, room, columns: values, .. } = chunks.last_mut().expect("it was just added");
+            for ((column, values), copied) in columns.iter().zip(values).zip(copied.iter_mut()) {
+                values.add(*column, count, *rows, *room, texts, copied.as_deref_mut())?;
+            }
+            *rows += count;
+            Ok::<_, crate::Error>(())
+        };
+        let with_key = keys.len() / width;
+        if with_key == count {
+            add(chunks, &columns, count)?;
+        } else {
+            let mut others = vec![];
+            let mut next = numbers[..with_key].iter().copied().peekable();
+            others.extend((0..count as u32).filter(|row| next.next_if_eq(row).is_none()));
+            for (chunks, some) in [(&mut *chunks, &numbers[..with_key]), (without_key, &others)] {
+                if !some.is_empty() {
+                    let of = columns.iter().zip(&shared.columns).zip(&mut *picked);
+                    let some_columns: Vec<ColumnBatch> = of.map(|((column, (_, kept)), picked)| picked.pick(*column, kept.stored(), some)).collect();
+                    add(chunks, &some_columns, some.len())?;
+                }
+            }
+        }
+        let Some(Chunk { keys: stored, ranges, order, .. }) = chunks.last_mut() else { return Ok(()) };
+        let mut width = width;
+        if shared.has_order {
+            order.extend(keys.iter().skip(width - 1).step_by(width));
+            let mut at = 0;
+            keys.retain(|_| {
+                at += 1;
+                at % width != 0
+            });
+            width -= 1;
+        }
         for (at, range) in ranges.iter_mut().enumerate() {
             let widen = |(min, max): (i64, i64), number: &i64| (min.min(*number), max.max(*number));
             *range = if width == 1 { keys.iter().fold(*range, widen) } else { keys.iter().skip(at).step_by(width).fold(*range, widen) };
         }
         stored.extend_from_slice(keys);
-        *rows += count;
         Ok(())
     }
 }

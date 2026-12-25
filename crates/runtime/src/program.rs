@@ -49,14 +49,18 @@ impl<'a> Execution<'a> {
 
     /// Runs a plan, which can read the results of others in the program. These run first.
     pub fn rows(&self, program: &Program, plan: &Plan) -> Result<Rows> {
-        let (engine, mut plan, hash_mask) = (self.engine, plan.clone(), self.engine.options.groups.hash_mask);
-        let mut stored = vec![];
+        let (engine, mut plan, hash_mask) = (self.engine, plan.clone().with_separate_joins(), self.engine.options.groups.hash_mask);
+        let mut stored: Vec<Stored> = vec![];
         // What a join needs of its tables is known before they are.
         let has_results = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_) | Origin::Plan(_)));
         let joins = if has_results { Joins::new(&plan, hash_mask)? } else { None };
+        let mut origins: Vec<(Origin, &[Expr])> = vec![];
         for (number, (origin, schema)) in plan.tables_mut().into_iter().enumerate() {
             let conditions = joins.as_ref().map_or(&[][..], |joins| &joins.tables[number].filter);
-            stored.push(self.table(program, origin, schema, conditions)?);
+            // The same one can come several times.
+            let known = origins.iter().position(|(other, of)| other == origin && *of == conditions).map(|number| stored[number].clone());
+            stored.push(known.map_or_else(|| self.table(program, origin, schema, conditions), Ok)?);
+            origins.push((origin.clone(), conditions));
             if !matches!(origin, Origin::Table(_)) {
                 // Now, everything is known about it.
                 *schema = stored.last().expect("it was just added").table.schema();
@@ -105,6 +109,12 @@ impl<'a> Execution<'a> {
         let table = MemoryTable::of_result(rows, outputs, &schema.columns, self.engine.options.threads);
         Ok(Stored { table: Arc::new(table.into()), _reservation: Arc::new(reservation) })
     }
+}
+
+/// Runs a plan over tables, which are numbered as in there.
+#[cfg(test)]
+pub fn run_plan(engine: &Engine, plan: &Plan, tables: &[Arc<Table>], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    Execution { engine, tables, memory, cancel, shared: RefCell::default() }.rows(&Program { queries: vec![], root: 0, first: vec![] }, plan)
 }
 
 /// What a subquery stands for, given its first rows.

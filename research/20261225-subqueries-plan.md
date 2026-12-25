@@ -51,7 +51,7 @@ Until now, we only knew the abstract of the first one. It has two follow-ups by 
 - **Running a subquery for each row is hopeless.** With 6M rows in `lineitem`, HyPer took 158 seconds for TPC-H's Q4 in this way, and 7 ms without. ([Neumann and Kemper 2015](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625), section 5)
 - **Their method works for every query.** First, collect all different values that the outer query passes to the subquery. Then join them with the subquery's tables, and calculate everything for all of these values at once, by grouping by them. At the end, join the result with the outer query. (section 3)
 - **There's a shortcut if the connection is an equality.** With `l_partkey = p_partkey`, the subquery can group by its own `l_partkey`, and doesn't need the values from outside at all. The catch is that it then calculates groups that nobody needs. So "the query optimization has to compare the costs of both alternatives". (section 4)
-- **Subqueries within subqueries can go wrong** if they're handled from the inside out. The values of all levels are then combined with each other. Umbra ran out of 120 GB of memory for one such query, and needed 33 ms after a change. ([Neumann 2025](https://dl.gi.de/items/b9df4765-d1b0-4267-a77c-4ce4ab0ee62d), sections 2.3 and 5) This doesn't happen with the shortcut (our conclusion), because the values from outside aren't joined.
+- **Subqueries within subqueries can go wrong** if they're handled from the inside out. The values of all levels are then combined with each other. Umbra ran out of 120 GB of memory for one such query, and needed 33 ms after a change. ([Neumann 2025](https://dl.gi.de/items/b9df4765-d1b0-4267-a77c-4ce4ab0ee62d), sections 2.3 and 5) So we go from the outside in, [as Umbra does now](#subqueries-within-subqueries).
 - **Two more kinds of joins are needed:** one that returns whether there's a match instead of removing rows, for `EXISTS` within an `OR`, and one that fails if there are several matches. ([Neumann, Leis and Kemper 2017](https://dl.gi.de/items/c5f7c49f-1572-490e-976a-cc4292519bdd), sections 3.2 and 3.3)
 
 ### Who can do what
@@ -97,7 +97,7 @@ WHERE p_partkey = l_partkey AND p_brand = 'Brand#23' AND p_container = 'MED BOX'
 - **Only aggregates are calculated inside.** Everything around them, such as `0.2 *`, moves to the outer query. There, it can also use columns of both.
 - **From here on, it's an ordinary join** of three tables with the same key.
 
-**If a subquery is in another one,** they're turned into joins from the outside in, as in the paper from 2025. So when it's the inner one's turn, the rows of the one in between are known, together with the values from further out.
+Subqueries can also be [within other subqueries](#subqueries-within-subqueries), to any depth.
 
 ### Only what's needed
 
@@ -167,6 +167,31 @@ SELECT id, (SELECT sum(t.x) FROM t WHERE t.k = o.k AND t.y < o.y) FROM o WHERE .
 - **It's slower than the shortcut,** because the outer rows have to be stored, even if they are the largest table. So it's only for queries that need it.
 - **It needs little that's new:** reading stored rows again, distinct values, groups and joins. The first one comes [below](#matches-in-both-directions).
 - **`ORDER BY` with `LIMIT` for each outer row** works in the same way. The best rows are kept for each of these values, instead of for the whole query.
+
+### Subqueries within subqueries
+
+**They have to work to any depth,** also as values in expressions. (Kuba) For example, over four levels, where the innermost one refers to the outermost query:
+
+```sql
+SELECT id, (SELECT sum(b.y) FROM b WHERE b.k = a.k AND b.z >
+             (SELECT avg(c.z) FROM c WHERE c.m = b.m AND c.w <
+               (SELECT max(d.w) FROM d WHERE d.k = a.k AND d.n = c.n)))
+FROM a
+```
+
+**Going in:** each level is the outer query for the next one, and only passes on the values that really occur.
+
+1. The different `k` in `a` go to `b`.
+2. The rows of `b` with one of these have pairs of `k` and `m`, which go to `c`. That level doesn't need `k` itself, but the next one does, so it's carried along.
+3. The rows of `c` with one of these pairs have pairs of `k` and `n`, which go to `d`.
+
+**Coming back out:** `d` is grouped by `k` and `n`, and joined with the rows of `c`. These are grouped by `k` and `m`, and joined with those of `b`, and so on.
+
+- **Every level is an ordinary query,** with its own joins and its own rule. So nothing has to know how deep it is.
+- **The shortcut is only for subqueries that refer to nothing but the query directly around them.** Otherwise, the levels in between calculate combinations that never occur. We tried both by hand in DuckDB with this query and small random tables. Both gave the right result, but the shortcut made 394,813 instead of 144,190 rows on the third level, and 12,341 instead of 1,948 groups. That's the [problem from the paper](#what-the-papers-say).
+- **A subquery that depends on nothing** is a constant, no matter how deep it is, and only runs once.
+- **If one fails,** and it runs again only for what's needed, the same goes for all levels in it.
+- **Our SQL parser stops** between 15 and 20 levels, with an error. That's a setting, and DuckDB managed 40, so we'll raise it.
 
 ### Without an equality
 
@@ -267,14 +292,15 @@ The scripts for this weren't kept.
 |---|---|---|
 | **1** | **Kinds of joins,** which come next [anyway](20261224-joins-plan.md#who-builds-what): outer, semi and anti joins, in both directions and with marks. Other conditions next to the key. Whether there's a match, as a column. Failing if there are several. Null that matches null. Reading a stored table again | **On their own:** names across levels, results as tables, constants, groups and limits in `FROM`, and `WITH` |
 | **2** | **Joins without an equality,** by going through pairs, and with binary search | **With an equality:** finding the keys, and waiting for the right tables. Then all of TPC-H runs |
-| **3** | **A single inequality** for aggregates | **The general method,** and running again after an error |
+| **3** | **A single inequality** for aggregates | **The general method,** also for subqueries that refer to a query further out, and running again after an error |
 | **4** | | **The rest:** the best rows for each outer row, `ALL` and `ANY`, and subqueries in `ON` of outer joins |
 
-Each step is merged on its own. Step 2 for subqueries needs step 1 for joins, and step 3 needs step 2.
+Subqueries within subqueries are part of every step for the second agent, as far as that step goes. Each step is merged on its own. Step 2 for subqueries needs step 1 for joins, and step 3 needs step 2.
 
 ## Testing
 
-- **Random queries against DuckDB,** with all kinds from the table above, up to three levels deep, with nulls, empty tables, and keys without a match.
+- **Random queries against DuckDB,** with all kinds from the table above, with nulls, empty tables, and keys without a match.
+- **Nested to any depth:** random queries have up to five levels, with any kind within any other, in every place where an expression can be. Each level can refer to any query around it, and not only to the next one. A few fixed ones have 40 levels.
 - **Every subquery runs in all possible ways:** alone, filtered by the outer tables, and with the general method, and semi joins in both directions. The results have to be the same, and so do the errors.
 - **The 35 kinds** from [above](#what-the-other-two-do), each on random data.
 - **TPC-DS as a test for correct results.** (Agreed) Its queries look different from ours, and DuckDB generates the data. Kuba asked not to focus on transactional workloads. TPC-DS hardly has any: its 99 queries are for reports and analysis. Only a separate part, which we leave out, inserts and deletes rows. ([Specification](https://www.tpc.org/tpc_documents_current_versions/pdf/tpc-ds_v2.8.0.pdf), sections 0.1 and 1.1)
@@ -288,7 +314,7 @@ Each step is merged on its own. Step 2 for subqueries needs step 1 for joins, an
   | DuckDB | 26 | 44 | 21 | 108 | 35 | 24 | 76 | 89 | 48 | 113 | 32 |
   | DataFusion | 51 | 58 | 32 | 119 | 103 | 30 | 253 | 214 | 91 | 217 | 31 |
 
-- **Everything that DuckDB can do with subqueries,** as far as we have the feature at all. (Kuba)
+- **Everything that DuckDB can do with subqueries,** as far as we have the feature at all, and to any depth. (Kuba)
 - **Without an equality,** we're also faster than DuckDB, and with a single inequality, the time doesn't grow with the number of pairs.
 - **Running a subquery the way that the rule chose** takes at most 1.5 times as long as the better one, also on synthetic data with any share of needed keys.
 - **Queries without subqueries don't get slower.**

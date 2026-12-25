@@ -67,6 +67,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 - Subqueries are always turned into joins or constants. They never run once for each row of the outer query.
 - Everything that DuckDB can do with subqueries should work, as far as we have the feature at all. That includes those that are only connected with the outer query by an inequality.
+- They can be nested to any depth, also in expressions, and each one can refer to any query around it.
 - What happens with an error that no row of the outer query needs is up to whatever is fastest.
 
 ## JSON and CSV

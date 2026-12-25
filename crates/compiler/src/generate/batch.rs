@@ -395,6 +395,13 @@ impl Generator<'_> {
                     });
                     (out, groups)
                 }
+                Step::Abs { out, value } => {
+                    let is_narrow = self.bounds(*value).is_narrow();
+                    (out, values[value].map(|group| Group { lanes: self.calculator().abs(group.lanes, is_narrow), ..group }))
+                }
+                Step::OfFloat { out, function, value, ty } => {
+                    (out, values[value].map(|group| Group { lanes: self.calculator().of_float(*function, group.lanes, *ty), ..group }))
+                }
                 Step::Convert { out, value, from, to, when } => {
                     let is_narrow = self.bounds(*value).is_narrow();
                     let groups = from_fn(|g| {

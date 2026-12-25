@@ -120,6 +120,8 @@ impl Row<'_> {
                 Step::FloatArithmetic { out, op, left, right, ty } => {
                     (out, get(left).zip(get(right)).map(|(left, right)| op.apply_to_floats(left, right, *ty)))
                 }
+                Step::Abs { out, value } => (out, get(value).map(i64::abs)),
+                Step::OfFloat { out, function, value, ty } => (out, get(value).map(|value| function.apply(value, *ty))),
                 Step::Convert { out, value, from, to, when } => {
                     let matters = when.is_none_or(|when| values[&when] == Some(1));
                     let convert = |value| match converted(value, *from, *to) {

@@ -321,8 +321,19 @@ impl Expressions<'_> {
             let column = if self.chance(80) { self.column(is_number) } else { None };
             return column.unwrap_or_else(|| self.number_constant());
         }
-        match self.random.below(16) {
+        match self.random.below(18) {
             14 | 15 => self.part_of_day(depth - 1),
+            16 => {
+                let value = self.number(depth - 1);
+                if value.is_constant {
+                    return value;
+                }
+                Sql { can_fail: true, ..Sql::of("abs({})", &[&value], value.ty) }
+            }
+            17 => {
+                let value = self.number(depth - 1);
+                self.rounded(value)
+            }
             0 => {
                 let value = self.number(depth - 1);
                 let (ty, scale) = (value.ty, value.scale());
@@ -365,6 +376,31 @@ impl Expressions<'_> {
         }
     }
 
+    /// With fewer digits.
+    fn rounded(&mut self, value: Sql) -> Sql {
+        // DuckDB's have up to 38 digits, and what we do first can have too many.
+        if value.is_constant || value.huge || matches!(value.ty, Type::Decimal { digits: 19.., .. }) {
+            return value;
+        }
+        let ((digits, scale), is_decimal) = (value.digits(), matches!(value.ty, Type::Decimal { .. }));
+        let whole = if is_decimal { Type::Decimal { digits, scale: 0 } } else { value.ty };
+        match self.random.below(4) {
+            // It returns floats for whole numbers, and we return them as they are.
+            0 | 1 => {
+                let pattern = self.pattern(&["floor({})", "ceil({})", "ceiling({})"]);
+                let sql = Sql::of(pattern, &[&value], whole);
+                if is_decimal { sql } else { Sql { duckdb: value.duckdb.clone(), ..sql } }
+            }
+            2 => Sql::of("round({})", &[&value], whole),
+            _ => {
+                let places = self.random.below(6) as i32 - 2;
+                let kept = (places.max(0) as u8).min(scale);
+                let ty = if is_decimal { Type::Decimal { digits: (digits + (scale == 0) as u8).min(38), scale: kept } } else { value.ty };
+                Sql { can_fail: value.can_fail || places < 0, ..Sql::of(&format!("round({{}}, {places})"), &[&value], ty) }
+            }
+        }
+    }
+
     /// Fails if the right side is 0.
     fn division(&mut self, op: &str, mut left: Sql, mut right: Sql) -> Sql {
         let is_integer = |sql: &Sql| matches!(sql.ty, Type::Int32 | Type::Int64);
@@ -396,7 +432,18 @@ impl Expressions<'_> {
             return column.unwrap_or_else(|| self.float_constant());
         }
         let boolean = |sql: &Sql| sql.ty == Type::Boolean;
-        match self.random.below(10) {
+        match self.random.below(12) {
+            10 => {
+                let value = self.float(depth - 1);
+                Sql::of(self.pattern(&["abs({})", "floor({})", "ceil({})", "round({})"]), &[&value], value.ty)
+            }
+            11 => {
+                let (value, places) = (self.float(depth - 1), self.random.below(9) as i32 - 3);
+                let sql = Sql::of(&format!("round({{}}, {places})"), &[&value], value.ty);
+                // If there's no room for that many digits, it still calculates, and the last digit can be wrong.
+                let has_room = format!("abs({}::DOUBLE) {} 1e{} < 9007199254740992", value.duckdb, if places < 0 { "/" } else { "*" }, places.abs());
+                Sql { duckdb: format!("(CASE WHEN {has_room} THEN {} ELSE {} END)", sql.duckdb, value.duckdb), ..sql }
+            }
             0 => {
                 let value = self.float(depth - 1);
                 Sql::of("(-{})", &[&value], value.ty)
@@ -700,7 +747,8 @@ impl Expressions<'_> {
                 1 => value.exact.is_none() && !starts_with_constant && !value.duckdb.contains("error("),
                 _ => false,
             };
-            if !value.can_fail || is_simple {
+            // Without its sign, a number doesn't have to be calculated either, but DuckDB always does.
+            if !value.can_fail || is_simple && !value.ours.contains("abs(") {
                 return Sql { duckdb: value.exact.clone().unwrap_or(value.duckdb), ..value };
             }
         }
@@ -1802,7 +1850,7 @@ fn casting_floats() {
 
 /// Runs a query that says for each row whether something is right, and one that counts these rows, because loops over
 /// batches have code of their own.
-fn check_rows_and_batches(columns: &[(&str, MemoryColumn)], condition: &str) {
+pub fn check_rows_and_batches(columns: &[(&str, MemoryColumn)], condition: &str) {
     let mut engine = engine();
     engine.add("t", MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
     let values = |sql: &str| -> Vec<String> { engine.query(sql).unwrap().rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect() };

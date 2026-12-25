@@ -3,7 +3,7 @@
 use super::{Columns, Output, dates, tables::TableScope, types, unsupported};
 use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type};
 use sqlparser::ast::{
-    self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
+    self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
     UnaryOperator,
 };
 
@@ -46,8 +46,8 @@ impl Scope for GroupScope<'_> {
                 let column = self.table.column(expr)?.expect("it's a column");
                 Some(key(column).ok_or_else(|| Error::NotGrouped(expr.to_string()))?)
             }
-            // Contains aggregates if this fails.
-            _ => expression(expr, &mut self.table).ok().and_then(key),
+            // Contains aggregates if this fails. Constants stay constants, also if one is a key.
+            _ => expression(expr, &mut self.table).ok().filter(|value| types::constant(value).is_none()).and_then(key),
         };
         Ok(key.map(|number| Expr::column(number, self.keys[number].ty)))
     }
@@ -166,6 +166,8 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let (Some(start), Some(len)) = (start, len) else { return unsupported(expr) };
             of_text(expr, TextFunction::Substring(Substring::new(start, len)), text, scope)
         }
+        ast::Expr::Floor { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, false),
+        ast::Expr::Ceil { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, true),
         ast::Expr::Function(function) => self::function(expr, function, scope),
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
@@ -286,6 +288,10 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)
         }
         (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
+        ("abs", [value]) => types::absolute(expression(value, scope)?),
+        ("round", [value]) => types::rounded(expression(value, scope)?, 0),
+        ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
+        ("ceiling", [value]) => types::whole(expression(value, scope)?, true),
         ("epoch_ms", [count]) => from_units(expr, count, 1000, Type::Timestamp, scope),
         ("make_timestamp", [count]) => from_units(expr, count, 1, Type::Timestamp, scope),
         ("make_timestamp_ns", [count]) => from_units(expr, count, 1, Type::TimestampNs, scope),

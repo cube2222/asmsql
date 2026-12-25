@@ -372,6 +372,12 @@ impl Generator<'_> {
                 let result = floats::arithmetic(self.f, *op, *ty, left, right, None);
                 (out, Scalar { number: self.from_vector(*out, result.cast(), *ty == ColumnType::Int32), present })
             }
+            Step::Abs { out, value } => (out, Scalar { number: f.abs_x(get(value).number), ..get(value) }),
+            Step::OfFloat { out, function, value, ty } => {
+                let (present, vector, is_narrow) = (get(value).present, self.vector(*value), *ty == ColumnType::Int32);
+                let result = if is_narrow { floats::of_narrow(self.f, *function, vector.cast()).cast() } else { floats::of_wide(self.f, *function, vector) };
+                (out, Scalar { number: self.from_vector(*out, result, is_narrow), present })
+            }
             Step::Convert { out, value, from, to, when } => {
                 let present = get(value).present;
                 (out, Scalar { number: self.convert(*out, *value, *from, *to, *when, present), present })

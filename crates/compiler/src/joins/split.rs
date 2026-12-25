@@ -1,8 +1,13 @@
 //! Splits the tree and the conditions of a query with joins: into what single tables have to pass, what has to be the same in several
 //! of them, and what's left.
 
-use super::{ColumnOf, JoinKey, JoinTable, Joins, Link, LinkKind, implied::{for_some_tables, for_the_same, is_same_number, without_common}, tree::{Simplified, conjuncts, simplified}};
-use crate::{Bounds, Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Schema, Type};
+use super::{
+    ColumnOf, JoinKey, JoinTable, Joins, Link, LinkKind,
+    equal::{equal_sides, null_safe, without_failing},
+    implied::{for_some_tables, for_the_same, is_same_number, without_common},
+    tree::{Simplified, conjuncts, simplified},
+};
+use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Schema, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expressions that have to be the same, each with its table.
@@ -335,6 +340,11 @@ impl Split {
     fn split(&mut self, side: Side, condition: &Expr) -> Splitting<()> {
         let tables = self.tables_of(condition);
         let is_own = self.is_of_tables(condition) && tables.iter().all(|table| self.tables[*table].side == side);
+        if let Some(sides) = self.equality(condition).filter(|_| is_own) {
+            // Rows for which it fails have no match, so they never cause an error.
+            merge(&mut self.same, sides);
+            return Ok(());
+        }
         if condition.is_fallible() || !is_own {
             return match side {
                 // Only rows that have a match everywhere may cause an error.
@@ -364,18 +374,15 @@ impl Split {
                 self.tables[table].filter.push(condition);
             }
             _ => {
-                if let Some(same) = null_safe(condition, &|column| self.is_nullable(column)) {
-                    return same.iter().try_for_each(|condition| self.split(side, condition));
+                let same = null_safe(condition, &|column| self.is_nullable(column));
+                if let Some(sides) = same.and_then(|same| same.iter().map(|condition| self.equality(condition)).collect::<Option<Vec<_>>>()) {
+                    sides.into_iter().for_each(|sides| merge(&mut self.same, sides));
+                    return Ok(());
                 }
-                match self.equality(condition) {
-                    Some(sides) => merge(&mut self.same, sides),
-                    None => {
-                        self.imply(side, condition, &tables);
-                        match side {
-                            None => self.others.push(condition.clone()),
-                            Some(link) => return self.separate(&self.sides[link][1]),
-                        }
-                    }
+                self.imply(side, condition, &tables);
+                match side {
+                    None => self.others.push(condition.clone()),
+                    Some(link) => return self.separate(&self.sides[link][1]),
                 }
             }
         }
@@ -404,15 +411,14 @@ impl Split {
         }
     }
 
-    /// The two sides, if each of them is about another table.
+    /// The two sides, if each of them is about another table. Neither of them can fail.
     fn equality(&self, condition: &Expr) -> Option<[(usize, Expr); 2]> {
-        let ExprKind::Compare { op: Comparison::Eq, left, right } = &condition.kind else { return None };
-        if condition.is_fallible() || !self.is_of_tables(condition) {
+        if !self.is_of_tables(condition) {
             return None;
         }
-        let side = |side: &Expr| if let [table] = self.tables_of(side)[..] { Some((table, self.within(table, side))) } else { None };
-        let (left, right) = (side(left)?, side(right)?);
-        (left.0 != right.0).then_some([left, right])
+        let side = |side: &Expr| if let [table] = self.tables_of(side)[..] { Some((table, without_failing(&self.within(table, side))?)) } else { None };
+        let sides = |[left, right]: [Expr; 2]| Some([side(&left)?, side(&right)?]).filter(|[left, right]| left.0 != right.0);
+        equal_sides(condition).into_iter().find_map(sides)
     }
 
     fn finish(self, keys: Vec<JoinKey>, rest: Plan, hash_mask: u32) -> Result<Joins> {
@@ -429,15 +435,16 @@ impl Split {
     fn connect(&mut self, number: usize) -> Splitting<()> {
         let (kind, outer) = (self.links[number].kind, self.links[number].outer);
         let is_right = |split: &Split, table: usize| links_around(&split.links, split.tables[table].side).contains(&number);
-        let mut conditions = vec![];
+        // Each one with what it says about two things that are the same.
+        let mut conditions: Vec<(Expr, Option<[(usize, Expr); 2]>)> = vec![];
         for condition in std::mem::take(&mut self.on[number]) {
             match null_safe(&condition, &|column| self.is_nullable(column)) {
-                Some(same) if self.tables_of(&condition).len() == 2 => conditions.extend(same),
-                _ => conditions.push(condition),
+                Some(same) => conditions.extend(same.iter().map(|same| (condition.clone(), self.equality(same)))),
+                None => conditions.push((condition.clone(), self.equality(&condition))),
             }
         }
         // The side that needs more than its tables first.
-        for column in conditions.iter().flat_map(|condition| condition.column_numbers()) {
+        for column in conditions.iter().flat_map(|(condition, _)| condition.column_numbers()) {
             let is_on_right = match self.columns[column] {
                 ColumnOf::Table(_) => continue,
                 ColumnOf::Present(table) => is_right(self, table),
@@ -447,8 +454,8 @@ impl Split {
             return self.separate(&self.sides[number][is_on_right as usize]);
         }
         // Pairs of an expression on the left and one on the right.
-        let pair = |split: &Split, condition: &Expr| {
-            let [a, b] = split.equality(condition)?;
+        let pair = |split: &Split, sides: &Option<[(usize, Expr); 2]>| {
+            let [a, b] = sides.clone()?;
             match [is_right(split, a.0), is_right(split, b.0)] {
                 [false, true] => Some([a, b]),
                 [true, false] => Some([b, a]),
@@ -464,11 +471,11 @@ impl Split {
             all
         };
         let has = |same: &Same, table: usize| same.iter().find(|(other, _)| *other == table).map(|(_, expr)| expr.clone());
-        let pairs: Vec<Option<[Same; 2]>> = conditions.iter().map(|condition| pair(self, condition).map(|[a, b]| [same(self, &a), same(self, &b)])).collect();
+        let pairs: Vec<Option<[Same; 2]>> = conditions.iter().map(|(_, sides)| pair(self, sides).map(|[a, b]| [same(self, &a), same(self, &b)])).collect();
         let of_rest = |split: &Split, tables: [usize; 2], is_wanted_right: bool| -> BTreeSet<usize> {
             let is_rest = |same: &Option<[Same; 2]>| same.as_ref().is_none_or(|[a, b]| has(a, tables[0]).is_none() || has(b, tables[1]).is_none());
             let rest = conditions.iter().zip(&pairs).filter(|(_, same)| is_rest(same));
-            rest.flat_map(|(condition, _)| split.tables_of(condition)).filter(|table| is_right(split, *table) == is_wanted_right).collect()
+            rest.flat_map(|((condition, _), _)| split.tables_of(condition)).filter(|table| is_right(split, *table) == is_wanted_right).collect()
         };
         // The tables that could be looked up, and those that could do that. The more keys the better.
         let mut best: Option<(usize, [usize; 2])> = None;
@@ -497,6 +504,7 @@ impl Split {
         }
         let Some((_, [left, right])) = best else {
             if pairs.iter().flatten().next().is_none() {
+                let conditions: Vec<Expr> = conditions.into_iter().map(|(condition, _)| condition).collect();
                 return Err(self.not_connected(&conditions).into());
             }
             // The one with several tables, first on the right.
@@ -504,12 +512,14 @@ impl Split {
             return self.separate(if right.len() > 1 { right } else { left });
         };
         let (mut of_keys, mut rest): (Vec<[Expr; 2]>, Vec<Expr>) = (vec![], vec![]);
-        for (condition, same) in conditions.into_iter().zip(pairs) {
+        for ((condition, _), same) in conditions.into_iter().zip(pairs) {
             let of = same.and_then(|[a, b]| Some([has(&a, left)?, has(&b, right)?]));
             match of {
                 Some([a, b]) if !of_keys.iter().any(|[known_a, known_b]| is_same_number(known_a, &a) && is_same_number(known_b, &b)) => of_keys.push([a, b]),
                 Some(_) => {}
-                None => rest.push(condition),
+                // Two of them can be from the same condition.
+                None if !rest.contains(&condition) => rest.push(condition),
+                None => {}
             }
         }
         // The other tables that have all keys, if the rest of the condition doesn't need this one.
@@ -519,7 +529,9 @@ impl Split {
             lefts.extend(self.of_side(outer).into_iter().filter(|other| *other != left && has_all(other)));
         }
         for [a, b] in of_keys {
-            let key = self.linked(number, (left, a), (right, b));
+            let of_left = same(self, &(left, a.clone()));
+            let others = lefts.iter().filter(|other| **other != left).filter_map(|other| Some((*other, has(&of_left, *other)?)));
+            let key = self.linked(number, [(left, a)].into_iter().chain(others).collect(), (right, b));
             self.links[number].keys.insert(key);
         }
         let link = &mut self.links[number];
@@ -527,14 +539,16 @@ impl Split {
         Ok(())
     }
 
-    /// Finds or makes the key for two expressions that are the same if a link has a match. Returns its number.
-    fn linked(&mut self, link: usize, a: (usize, Expr), b: (usize, Expr)) -> usize {
+    /// Finds or makes the key for expressions that are the same if a link has a match: those on the left side, and the one on the right.
+    /// Returns its number.
+    fn linked(&mut self, link: usize, a: Same, b: (usize, Expr)) -> usize {
         let find = |same: &[Same], (table, expr): &(usize, Expr)| same.iter().position(|same| same.iter().any(|(other, value)| other == table && is_same_number(value, expr)));
         let known = |same: &Same, table: usize| same.iter().any(|(other, _)| *other == table);
-        let (of_a, of_b) = (find(&self.same, &a), find(&self.same, &b));
+        let (of_a, of_b) = (find(&self.same, &a[0]), find(&self.same, &b));
+        let both = [&a[..], std::slice::from_ref(&b)].concat();
         // Tables on different sides can filter each other if they have the same key.
         match (of_a, of_b) {
-            _ if self.links[link].kind == LinkKind::Full => self.same.push(vec![a, b]),
+            _ if self.links[link].kind == LinkKind::Full => self.same.push(both),
             (Some(first), Some(second)) if first == second => return first,
             (Some(first), Some(second)) if !self.same[second].iter().any(|(table, _)| known(&self.same[first], *table)) => {
                 // The numbers of keys mustn't change.
@@ -552,7 +566,7 @@ impl Split {
                 self.same[first].push(b);
                 return first;
             }
-            _ => self.same.push(vec![a, b]),
+            _ => self.same.push(both),
         }
         self.same.len() - 1
     }
@@ -622,34 +636,6 @@ impl Split {
             Some((left, right)) => format!("joining {left} with {right}, where a calculation or a conversion can fail"),
             None => "joining tables without a condition that something in one of them equals something in another one".into(),
         })
-    }
-}
-
-/// If this says that two things are the same, or both null: conditions that say it without any null.
-fn null_safe(condition: &Expr, is_nullable: &dyn Fn(usize) -> bool) -> Option<Vec<Expr>> {
-    let ExprKind::Or(first, second) = &condition.kind else { return None };
-    let sides = |equality: &Expr, nulls: &Expr| {
-        let ExprKind::Compare { op: Comparison::Eq, left, right } = &equality.kind else { return None };
-        let ExprKind::And(a, b) = &nulls.kind else { return None };
-        let (ExprKind::IsNull(a), ExprKind::IsNull(b)) = (&a.kind, &b.kind) else { return None };
-        let are = |a: &Expr, b: &Expr| value_of(a) == value_of(left) && value_of(b) == value_of(right);
-        (are(a, b) || are(b, a)).then(|| [(**left).clone(), (**right).clone()])
-    };
-    let sides = sides(first, second).or_else(|| sides(second, first))?;
-    let known = |column: usize| Bounds { nullable: is_nullable(column), ..Bounds::ANY };
-    if !sides.iter().any(|side| side.bounds(&known).nullable) {
-        return Some(vec![Expr::compare(Comparison::Eq, sides[0].clone(), sides[1].clone())]);
-    }
-    let same = |change: &dyn Fn(Expr) -> Expr| Expr::compare(Comparison::Eq, change(sides[0].clone()), change(sides[1].clone()));
-    let empty = if sides[0].ty == Type::Text { Expr::text(b"") } else { Expr::constant(0, sides[0].ty) };
-    Some(vec![same(&Expr::is_null), same(&|side| Expr::case(side.clone().is_present(), side, empty.clone()))])
-}
-
-/// What it's calculated from, if that's null at the same time.
-fn value_of(expr: &Expr) -> &Expr {
-    match &expr.kind {
-        ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Convert(value) => value_of(value),
-        _ => expr,
     }
 }
 

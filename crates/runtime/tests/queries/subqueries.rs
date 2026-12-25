@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, memory::table};
-use runtime::{Engine, Options, Type};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -366,4 +366,174 @@ fn random_subqueries(correlated: Correlated) {
 #[test]
 fn random_subqueries_on_their_own() {
     random_subqueries(Correlated::Never);
+}
+
+// ---- Fixed queries ----
+
+/// Compares each of these with DuckDB, on several sets of random tables. All of them have to be supported.
+fn compare_fixed(name: &str, queries: &[&str]) {
+    let queries: Vec<String> = queries.iter().map(|query| query.to_string()).collect();
+    let mut outcome = Outcome::default();
+    for seed in 1..=6 {
+        let tables = random_tables(&mut Random(seed));
+        let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
+        let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+        let mut engine = engine();
+        TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
+        compare(&setup, &[engine], &queries, &mut outcome);
+    }
+    let Outcome { unsupported, only_fails_in_duckdb, wrong, .. } = outcome;
+    assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), wrong[0]);
+    assert!(unsupported.is_empty(), "{unsupported:#?}");
+    assert_eq!(only_fails_in_duckdb, 0);
+}
+
+#[test]
+fn values_in_all_places() {
+    compare_fixed("values", &[
+        "SELECT x, (SELECT max(y) FROM b) FROM a",
+        "SELECT x FROM a WHERE x > (SELECT avg(x) FROM b)",
+        "SELECT x FROM a WHERE money > (SELECT avg(money) FROM b) AND day <= (SELECT max(day) FROM c) AND s <> (SELECT min(s) FROM d)",
+        "SELECT x + (SELECT min(k) FROM b) AS z, count(*) FROM a GROUP BY z",
+        "SELECT k, sum(x) FROM a GROUP BY k HAVING sum(x) > (SELECT avg(x) FROM b)",
+        "SELECT k, sum(x) + (SELECT count(*) FROM b) FROM a GROUP BY k",
+        "SELECT sum(x * (SELECT count(*) FROM b)) FROM a",
+        "SELECT id FROM a ORDER BY x * (SELECT 1), id LIMIT 3",
+        "SELECT id FROM a ORDER BY id LIMIT (SELECT count(*) // 2 FROM b) OFFSET (SELECT 1)",
+        "SELECT CASE WHEN x > (SELECT min(x) FROM b) THEN (SELECT 'large') ELSE (SELECT max(s) FROM c) END FROM a",
+        "SELECT a.x, b.x FROM a JOIN b ON a.k = b.k AND a.x < (SELECT max(x) FROM c)",
+        "SELECT x IN ((SELECT max(x) FROM b), 5, (SELECT min(x) FROM c)) FROM a",
+        "SELECT x BETWEEN (SELECT min(x) FROM b) AND (SELECT avg(x) FROM b) FROM a",
+        "SELECT (SELECT x FROM a WHERE false), (SELECT x FROM a WHERE false) IS NULL, coalesce((SELECT s FROM a WHERE false), 'none')",
+        "SELECT x FROM a WHERE x > (SELECT x FROM b WHERE false) OR k = 1",
+        "SELECT x FROM a WHERE NOT x > (SELECT x FROM b WHERE false)",
+        "SELECT (SELECT (SELECT (SELECT max(x) FROM a) + 1 FROM b LIMIT 1) + 1), (SELECT count(*) FROM (SELECT 1 FROM a WHERE x > (SELECT 3)))",
+        "SELECT DISTINCT (SELECT max(k) FROM b), k FROM a",
+        "SELECT count(DISTINCT x + (SELECT max(k) FROM b)) FROM a",
+        "SELECT x FROM a WHERE EXISTS (SELECT * FROM b WHERE x > 5)",
+        "SELECT x FROM a WHERE NOT EXISTS (SELECT k FROM b GROUP BY k HAVING count(*) > 100)",
+        "SELECT EXISTS (SELECT * FROM b LIMIT 0), EXISTS (SELECT count(*) FROM b WHERE false), EXISTS (SELECT x FROM b ORDER BY x OFFSET 3)",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM b WHERE k = 100) THEN 1 ELSE 0 END, count(*) FROM a",
+    ]);
+}
+
+#[test]
+fn tables_from_subqueries() {
+    compare_fixed("tables", &[
+        "SELECT k, n FROM (SELECT k, count(*) AS n FROM a GROUP BY k) WHERE n > 1 AND k < 7",
+        "SELECT n, count(*), sum(k) FROM (SELECT k, count(*) AS n, sum(x) FROM a GROUP BY k) GROUP BY n",
+        "SELECT avg(n), max(s) FROM (SELECT m, count(DISTINCT k) AS n, max(s) AS s FROM a GROUP BY m HAVING count(*) > 1)",
+        "SELECT n FROM (SELECT count(*) AS n FROM a) WHERE n > 2",
+        "SELECT n, count(*) FROM (SELECT count(*) AS n FROM a) GROUP BY n",
+        "SELECT count(*) FROM (SELECT DISTINCT k, m FROM a)",
+        "SELECT m, count(*) FROM (SELECT DISTINCT k, m FROM a) WHERE k > 2 GROUP BY m",
+        "SELECT x FROM (SELECT x, id FROM a ORDER BY id LIMIT 7) WHERE x > 3",
+        "SELECT x + 1 FROM (SELECT x, id FROM a ORDER BY id DESC LIMIT 7 OFFSET 2) LIMIT 3 OFFSET 1",
+        "SELECT sum(x), count(*) FROM (SELECT x FROM a ORDER BY id LIMIT 10)",
+        "SELECT count(*) FROM (SELECT x FROM a LIMIT 10)",
+        "SELECT count(*) FROM (SELECT x FROM a OFFSET 3)",
+        "SELECT a.id, b.n, b.s FROM a JOIN (SELECT k, count(*) AS n, max(s) AS s FROM b GROUP BY k) AS b ON a.k = b.k WHERE b.n > 1",
+        "SELECT a.k, b.n, c.n FROM (SELECT k, sum(x) AS n FROM a GROUP BY k) a, (SELECT k, count(*) AS n FROM b GROUP BY k) b, (SELECT DISTINCT k, m AS n FROM c) c WHERE a.k = b.k AND b.k = c.k",
+        "SELECT count(*) FROM a JOIN (SELECT id, k FROM b ORDER BY id LIMIT 3) AS b USING (k)",
+        "SELECT * FROM (SELECT * FROM (SELECT s, sum(x) AS x FROM a GROUP BY s) WHERE x > 5) WHERE s LIKE '%1%' OR s = 'x'",
+        "SELECT length(s), regexp_replace(s, '[0-9]', 'n'), n FROM (SELECT s, count(*) AS n FROM a GROUP BY s) WHERE regexp_matches(s, 'o|1') OR s IS NULL",
+        "SELECT day, n FROM (SELECT day, money, count(*) AS n FROM a GROUP BY day, money) WHERE money > 3 AND day > '1994-08-23'",
+        "WITH q AS (SELECT k, count(*) AS n FROM a GROUP BY k) SELECT q.k, r.n FROM q JOIN q AS r ON q.k = r.n",
+        "WITH q AS (SELECT k, sum(y) AS n FROM a GROUP BY k) SELECT k FROM q WHERE n = (SELECT max(n) FROM q)",
+        "WITH q AS (SELECT k, m FROM a), r AS (SELECT k, count(*) AS n FROM q GROUP BY k), q2 AS (SELECT max(n) AS n FROM r) SELECT r.k FROM r, q2 WHERE r.n = q2.n",
+        "WITH q AS (SELECT 1 AS n) SELECT (WITH q AS (SELECT n + 1 AS n FROM q) SELECT n FROM q), n FROM q",
+        "WITH q AS (SELECT k, s FROM a ORDER BY id LIMIT 5) SELECT count(*) FROM q WHERE k > (SELECT min(k) FROM q WHERE s IS NOT NULL)",
+        "WITH q (z) AS (VALUES (1), (2), (3)) SELECT a.id, z FROM a JOIN q ON a.k = q.z",
+    ]);
+}
+
+#[test]
+fn queries_without_a_table() {
+    compare_fixed("no-table", &[
+        "SELECT 42",
+        "SELECT 42 AS n, 'a text that is longer than 12 bytes', NULL, 1.50, DATE '1994-01-01', true",
+        "SELECT count(*)",
+        "SELECT count(*), sum(5), max('x') WHERE false",
+        "SELECT 1 WHERE false",
+        "SELECT 1 WHERE true ORDER BY 1 LIMIT 5",
+        "SELECT * FROM (SELECT 1 AS n) WHERE n = 1",
+        "VALUES (1, 'a'), (2, 'b')",
+        "VALUES (1), (2), (NULL) ORDER BY 1 DESC LIMIT 2",
+        "SELECT col1, col0 + 1 FROM (VALUES (1, 'a'), (2, NULL), (3, 'a text that is longer than 12 bytes'))",
+        "SELECT b, sum(a) FROM (VALUES (1, 'x'), (2.5, 'y'), (3, 'x')) AS t (a, b) GROUP BY b",
+        "SELECT a.id, t.n FROM a, (VALUES (1, 'one'), (3, 'three')) t(k, n) WHERE a.k = t.k",
+        "SELECT * FROM (VALUES ((SELECT max(x) FROM a), 1 + 1), (5, (SELECT count(*) FROM b)))",
+        "SELECT 2 * (SELECT 21), (SELECT count(*) FROM a), EXISTS (SELECT 1)",
+        "SELECT s.n, a.id FROM a, (SELECT 3 AS n) AS s WHERE a.k = s.n",
+    ]);
+}
+
+/// The queries around it can be of any kind, and only the innermost one reads a table.
+#[test]
+fn forty_levels() {
+    let nested = |inner: &str, around: &dyn Fn(usize, String) -> String| (1..40).fold(inner.to_string(), |sql, level| around(level, sql));
+    let queries = [
+        nested("SELECT max(x) FROM a", &|level, sql| format!("SELECT ({sql}) + {}", level % 3)),
+        nested("SELECT x, id FROM a", &|level, sql| format!("SELECT x + 1 AS x, id FROM ({sql}) WHERE x <> {level}")),
+        nested("SELECT x, id FROM a", &|level, sql| format!("SELECT max(x) + 1 AS x, id FROM ({sql}) WHERE id <> {level} GROUP BY id")),
+        nested("SELECT x, id FROM a", &|level, sql| format!("SELECT x, id FROM ({sql}) ORDER BY id LIMIT {}", 50 - level)),
+        nested("SELECT max(x) FROM a", &|level, sql| format!("SELECT count(*) FROM {} WHERE x > ({sql})", TABLES[level % 5])),
+        nested("SELECT x FROM a WHERE x > 20", &|level, sql| format!("SELECT x FROM {} WHERE {}EXISTS ({sql})", TABLES[level % 5], if level % 3 == 0 { "NOT " } else { "" })),
+    ];
+    compare_fixed("forty", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+/// `check` ignores the order of rows, so this looks at it on its own.
+#[test]
+fn the_order_of_a_subquery_stays() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int32(&(0..300_000).map(|i| i * 7919 % 300_007).collect::<Vec<_>>()))]));
+    let numbers = |sql: &str| cells(&engine.query(sql).unwrap()).into_iter().map(|row| row[0].as_ref().unwrap().number()).collect::<Vec<_>>();
+    let sorted = numbers("SELECT x FROM t ORDER BY x");
+    assert!(sorted.is_sorted());
+    assert_eq!(numbers("SELECT x FROM (SELECT x FROM t ORDER BY x)"), sorted);
+    assert_eq!(numbers("SELECT x FROM (SELECT x FROM t ORDER BY x) WHERE x > 5 LIMIT 3"), [6, 7, 8]);
+    assert_eq!(numbers("SELECT y - 1 FROM (SELECT x + 1 AS y FROM t ORDER BY x DESC) LIMIT 2"), [sorted[299_999], sorted[299_998]]);
+    // This one is stored in between, and has several morsels.
+    assert_eq!(numbers("SELECT x FROM (SELECT x FROM t ORDER BY x LIMIT 200000) WHERE x >= 10"), sorted[10..200_000]);
+    assert_eq!(numbers("SELECT x FROM (SELECT x FROM t LIMIT 5) OFFSET 1"), numbers("SELECT x FROM t LIMIT 4 OFFSET 1"));
+}
+
+#[test]
+fn errors() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int32(&[1, 2, i32::MAX])), ("y".into(), MemoryColumn::int32(&[1, 1, 2]))]));
+    let several = "a subquery that's used as a value has more than one row";
+    for (sql, expected) in [
+        ("SELECT (SELECT x FROM t)", several),
+        // Also if no row needs it.
+        ("SELECT (SELECT x FROM t) FROM t WHERE false", several),
+        ("SELECT (SELECT x, y FROM t)", "not supported: a subquery with 2 columns as a value"),
+        ("SELECT (SELECT z FROM t)", "there is no column `z`"),
+        // Nothing runs if there's a mistake anywhere else.
+        ("SELECT nothing, (SELECT x FROM t) FROM t", "there is no column `nothing`"),
+        ("SELECT * FROM (SELECT max(x) AS x FROM t) AS s WHERE s.y = 1", "there is no column `s.y`"),
+        ("SELECT x FROM t WHERE x > (SELECT max(x + 1) FROM t)", "the result of a calculation or a cast is out of range for its type"),
+    ] {
+        assert_eq!(engine.query(sql).unwrap_err().to_string(), expected, "{sql}");
+    }
+    // What isn't used can't fail, and neither can a group that the condition removes.
+    for (sql, expected) in [
+        ("SELECT n FROM (SELECT y, max(x + 1) AS big, count(*) AS n FROM t GROUP BY y) ORDER BY n", vec![1, 2]),
+        ("SELECT big FROM (SELECT y, max(x + 1) AS big FROM t GROUP BY y) WHERE y = 1", vec![3]),
+    ] {
+        assert_eq!(rows(&engine.query(sql).unwrap()), expected.into_iter().map(|number| vec![Some(number)]).collect::<Vec<_>>(), "{sql}");
+    }
+}
+
+/// Results count towards the limit of the whole statement.
+#[test]
+fn stored_results_need_memory() {
+    let run = |megabytes: usize| {
+        let mut engine = Engine::new(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
+        engine.query("SELECT max(x) FROM (SELECT x FROM t LIMIT 900000) WHERE x > 5").map(|result| rows(&result)).map_err(|error| error.to_string())
+    };
+    assert_eq!(run(200).unwrap(), [[Some(899_999)]]);
+    assert_eq!(run(4).unwrap_err(), "the query needs more than the limit of 4 MB of memory");
 }

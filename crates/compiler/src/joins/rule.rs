@@ -80,8 +80,17 @@ impl Candidate {
 impl Progress<'_> {
     /// Whether all rows that have a match in a stored table certainly have one in an earlier one as well.
     fn covers(&self, table: usize, earlier: &Stage) -> bool {
-        let Some(Stage { lookups, filters, keys, .. }) = self.stored(table) else { return false };
-        earlier.keys.is_subset(keys) && lookups.iter().chain(filters).any(|other| *other == earlier.table || self.covers(*other, earlier))
+        // Tables that were read again can have filtered what they look up.
+        let (mut next, mut seen) = (vec![table], BTreeSet::new());
+        while let Some(Stage { table, lookups, filters, keys, .. }) = next.pop().and_then(|table| self.stored(table)) {
+            if seen.insert(*table) && earlier.keys.is_subset(keys) {
+                if lookups.iter().chain(filters).any(|other| *other == earlier.table) {
+                    return true;
+                }
+                next.extend(lookups.iter().chain(filters));
+            }
+        }
+        false
     }
 
     /// The links that aren't done yet, and that only this table can do, because all others with their keys are looked up already.
@@ -103,7 +112,7 @@ impl Joins {
         while !progress.is_done() {
             let stage = if stages.is_empty() { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last) };
             let is_possible = progress.add(&stage);
-            debug_assert!(is_possible, "{stage:?} after {stages:?} and {finished:?}");
+            debug_assert!(is_possible && stages.len() < 5 * self.tables.len(), "{stage:?} after {stages:?} and {finished:?}");
             stages.push(stage);
         }
         stages
@@ -171,11 +180,17 @@ impl Joins {
                 let others: Vec<usize> = left.iter().copied().filter(|other| *other != table && self.tables[*other].side == side).collect();
                 let root = side.filter(|link| self.links[*link].right == table);
                 if others.is_empty() {
+                    // The last one has to wait for the other sides.
+                    if side.is_none() && left.len() > 1 {
+                        continue;
+                    }
                     ready.push(candidate(table, side.map_or(BTreeSet::new(), |link| self.links[link].keys.clone())));
                     continue;
                 }
                 let shared = self.shared(table, others.iter().copied());
-                if root.is_some() {
+                // The table with the keys of a side is the last one there, and the same goes for the only one that can do a full join.
+                let is_full = |link: usize| self.links[link].kind == LinkKind::Full;
+                if root.is_some() || progress.own_links(self, table).into_iter().any(is_full) {
                     continue;
                 } else if others.iter().any(|other| shared.is_subset(&self.keys_of(*other))) {
                     ready.push(candidate(table, shared));
@@ -185,18 +200,30 @@ impl Joins {
                 }
                 continue;
             }
-            for link in own {
+            // Those that it was stored for come first.
+            let is_stored = |link: usize| {
+                let is_waiting = progress.waiting.contains(&table) && !progress.is_marked(table);
+                is_waiting && progress.stored(table).is_some_and(|stage| stage.keys == self.links[link].keys)
+            };
+            let has_stored = own.iter().any(|link| is_stored(*link));
+            for link in own.into_iter().filter(|link| !has_stored || is_stored(*link)) {
                 let super::Link { right, kind, ref keys, .. } = self.links[link];
-                let has_others = left.len() > 2;
+                // A full join also has to be the end.
+                let is_full = |other: &usize| *other != link && !progress.done.contains(other) && self.links[*other].kind == LinkKind::Full;
+                let has_others = left.len() > 2 || (0..self.links.len()).any(|other| is_full(&other));
                 if left.iter().any(|other| *other != right && self.links_around(self.tables[*other].side).contains(&link)) {
                     continue;
                 }
-                let is_stored = progress.stored(table).is_some_and(|stage| stage.keys == *keys) && progress.waiting.contains(&table) && !progress.is_marked(table);
-                match (is_stored, kind) {
+                match (is_stored(link), kind) {
                     // It was stored for that.
                     (true, LinkKind::Semi | LinkKind::Anti | LinkKind::Mark) => return (vec![self.candidate(right, BTreeSet::new(), Some(table), &left, progress)], vec![]),
                     (true, LinkKind::Left | LinkKind::Full) if !has_others && self.can_come_last(link, table) => {
-                        return (vec![self.candidate(right, BTreeSet::new(), None, &left, progress)], vec![]);
+                        let last = self.candidate(right, BTreeSet::new(), None, &left, progress);
+                        if progress.clone().add(&last.stage) {
+                            return (vec![last], vec![]);
+                        }
+                        // It has to look up others that have been stored since then.
+                        ready.push(candidate(table, keys.clone()));
                     }
                     (true, _) => {}
                     (false, LinkKind::Semi | LinkKind::Anti | LinkKind::Mark) => ready.push(candidate(table, keys.clone())),

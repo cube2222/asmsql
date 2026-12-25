@@ -787,7 +787,7 @@ pub fn finish(shared: &Groups, workers: Vec<Worker>, cancel: &Cancel) -> Result<
 mod tests {
     use super::*;
     use crate::{Engine, MemoryColumn, MemoryTable, Table};
-    use compiler::{Aggregate, Comparison, Expr, Pipelines, Plan, Type};
+    use compiler::{Aggregate, Comparison, Expr, Origin, Pipelines, Plan, Type};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// SQL for most of this comes later, as subqueries in `FROM`.
@@ -807,7 +807,7 @@ mod tests {
         let long = |number| Expr::column(number, Type::Int64);
         // SELECT k, count(*), sum(v) FROM t GROUP BY k HAVING count(*) > 1
         let first = || Plan::Filter {
-            input: Box::new(Plan::Aggregate { input: Box::new(Plan::Scan { schema: table.schema() }), keys: vec![long(0)], aggregates: vec![Aggregate::CountRows, Aggregate::Sum(long(1))] }),
+            input: Box::new(Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), schema: table.schema() }), keys: vec![long(0)], aggregates: vec![Aggregate::CountRows, Aggregate::Sum(long(1))] }),
             predicate: Expr::compare(Comparison::Gt, long(1), Expr::constant(1, Type::Int64)),
         };
         let second = |keys: Vec<Expr>, aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(first()), keys, aggregates };
@@ -825,7 +825,7 @@ mod tests {
             let results = all.clone().map(|groups| {
                 let engine = Engine::new(Options { threads: 3, groups, ..Options::default() });
                 let pipelines = Pipelines::new(&plan, engine.options.groups.hash_mask).unwrap();
-                let rows = engine.run_table(&table, &pipelines, &Cancel::new()).unwrap();
+                let rows = engine.run_table(&table, &pipelines, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
                 let mut rows: Vec<Vec<String>> = rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
                 rows.sort();
                 rows
@@ -835,10 +835,10 @@ mod tests {
         };
         // Not even that needs any rows.
         let empty = Table::from(MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[]))]));
-        let total = Plan::Aggregate { input: Box::new(Plan::Scan { schema: empty.schema() }), keys: vec![], aggregates: vec![Aggregate::CountRows] };
+        let total = Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), schema: empty.schema() }), keys: vec![], aggregates: vec![Aggregate::CountRows] };
         let total = Plan::Aggregate { input: Box::new(total), keys: vec![long(0)], aggregates: vec![Aggregate::CountRows, Aggregate::Max(long(0))] };
         let pipelines = Pipelines::new(&Plan::Project { input: Box::new(total), columns: (0..3).map(long).collect() }, u32::MAX).unwrap();
-        let rows = Engine::new(Options::default()).run_table(&empty, &pipelines, &Cancel::new()).unwrap();
+        let rows = Engine::new(Options::default()).run_table(&empty, &pipelines, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
         assert_eq!(rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(), [["0", "1", "0"]]);
 
         let sorted = |mut rows: Vec<Vec<i64>>| {

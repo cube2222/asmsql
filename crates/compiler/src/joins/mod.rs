@@ -9,7 +9,8 @@
 //! ```
 //!
 //! - `tree.rs` makes the tree of joins simpler, and `split.rs` finds out which conditions are about a single table, and what has to be
-//!   the same in several of them. `implied.rs` finds what else follows from these for single tables.
+//!   the same in several of them. `implied.rs` finds what else follows from these for single tables, and
+//!   `equal.rs` what can be a key.
 //!   If a part of the tree has to run on its own first, `separate.rs` makes a plan for it.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
 //!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows. What's possible is
@@ -29,6 +30,7 @@
 //!   again, now with these marks. For outer joins, this has to be the end of the query: the right side is the last table, and all rows
 //!   of the left one without a mark come after it.
 
+mod equal;
 mod implied;
 mod progress;
 mod rule;
@@ -413,6 +415,75 @@ mod tests {
         // Counting them needs no columns, and nothing is left to filter.
         assert_eq!((&last.sources[..], last.pipelines.scan.filters.len()), (&[] as &[ColumnSource], 0));
         assert!(last.scan.is_filtered && last.scan.enough.is_none());
+    }
+
+    /// Queries with all kinds of joins, on both sides of each other. Each stage of the rule has to be possible, and to have pipelines.
+    #[test]
+    fn stages_of_all_kinds_of_joins() {
+        let sizes = [("a", 1000), ("b", 100), ("c", 10_000), ("d", 5)];
+        let mut state = 1u64;
+        let mut below = |n: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let (mut marks, mut rests, mut again) = (0, 0, 0);
+        for _ in 0..3000 {
+            let count = 2 + below(3);
+            let names = &["a", "b", "c", "d"][..count];
+            let mut from = names[0].to_string();
+            let mut visible = vec![names[0]];
+            for name in &names[1..] {
+                let kind = ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"][below(6)];
+                let other = visible[below(visible.len())];
+                let more = ["", "", " AND {a}.z < {b}.z", " AND {b}.y > 5", " AND {a}.y = {b}.z"][below(5)].replace("{a}", other).replace("{b}", name);
+                from = format!("{from} {kind} {name} ON {other}.{} = {name}.{}{more}", ["x", "y"][below(2)], ["x", "y"][below(2)]);
+                if !kind.contains("SEMI") && !kind.contains("ANTI") {
+                    visible.push(name);
+                }
+            }
+            let schema = |name: &str| {
+                let columns = ["x", "y", "z"].map(|column| Column { nullable: true, min: 0, max: 1000, ..Column::new(column, Type::Int32, true) });
+                let rows = sizes.iter().find(|(other, _)| *other == name).unwrap().1;
+                Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns: columns.to_vec(), unsupported: vec![] })
+            };
+            println!("{from}");
+            let query = crate::parse(&format!("SELECT count(*), sum(z1) FROM (SELECT {}.z AS z1 FROM {from})", visible[0]), schema).unwrap();
+            let joins = match Joins::new(&query.plan, u32::MAX) {
+                Ok(joins) => joins.unwrap(),
+                Err(error) => {
+                    // Its parts can run on their own.
+                    assert!(error.to_string().contains("combination"), "{from}: {error}");
+                    let plan = query.plan.with_separate_joins();
+                    Joins::new(&plan, u32::MAX).unwrap_or_else(|error| panic!("{from}: {error}")).unwrap()
+                }
+            };
+            let last = (below(3) == 0).then(|| below(joins.tables.len()));
+            let mut done = vec![];
+            loop {
+                let stages = joins.smallest_first(&done, last, &Sizes(&joins));
+                assert!(joins.is_valid(&done, &stages), "{from}: {stages:?} after {done:?}");
+                again += stages[0].again as usize;
+                println!("    {:?}", stages[0]);
+                assert!(done.len() < 20, "{from}: {:?}", done.iter().map(|finished| &finished.stage).collect::<Vec<_>>());
+                if let [stage] = &stages[..] {
+                    rests += joins.last_stage(stage, &done, u32::MAX).unwrap().rest_of.is_some() as usize;
+                    break;
+                }
+                if stages[0].marks.is_some() {
+                    joins.marking_stage(&stages[0], &done);
+                    marks += 1;
+                    let nothing = Finished { rows: 10, most_matches: 0, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![], stage: stages[0].clone() };
+                    done.push(nothing);
+                } else {
+                    let stage = joins.stored_stage(&stages[0], &done);
+                    let (matches, marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
+                    finish(&joins, &stages[0], 1 + below(2), &mut done);
+                    let last = done.last_mut().unwrap();
+                    (last.matches, last.marks) = (matches, marks);
+                }
+            }
+        }
+        assert!(marks > 100 && rests > 100 && again > 100, "{marks} {rests} {again}");
     }
 
     /// The range of a key in each table is known before anything is read, and what they have in common can be skipped by.

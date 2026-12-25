@@ -199,7 +199,7 @@ impl TextFunction {
     /// How the results are stored.
     pub fn stored(&self) -> ColumnType {
         match self.ty() {
-            _ if let TextFunction::Parse(_) = self => ColumnType::Text,
+            _ if let TextFunction::Parse(_) | TextFunction::Json(_) = self => ColumnType::Text,
             Type::Text | Type::Json => ColumnType::Text,
             _ if self.bounds().is_narrow() => ColumnType::Int32,
             _ => ColumnType::Int64,
@@ -247,6 +247,16 @@ impl TextFunction {
             TextFunction::Json(_) => unreachable!("there may be no result"),
             _ => unreachable!("the result is a number"),
         }
+    }
+
+    /// Whether there's a second number that matters, although the result isn't text: the address of an error, or whether there's a value.
+    pub fn has_second_number(&self) -> bool {
+        matches!(self, TextFunction::Parse(_) | TextFunction::Json(_))
+    }
+
+    /// Whether the second number of a result can be the address of an [error](error_at).
+    pub fn has_errors(&self) -> bool {
+        matches!(self, TextFunction::Parse(_) | TextFunction::Json(JsonFunction { form: json::Form::Cast(_), .. }))
     }
 
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
@@ -361,7 +371,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.memory(),
             TextFunction::Case(case) => case.memory(),
             TextFunction::Parse(_) => Converter::memory(),
-            TextFunction::Json(_) => crate::lines::json::memory().to_vec(),
+            TextFunction::Json(function) => function.memory(),
             _ => vec![],
         };
         parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_kernel).chain([constants()]).collect()

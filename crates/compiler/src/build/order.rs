@@ -13,8 +13,8 @@ pub struct Packing {
     pub key_bits: usize,
     /// What the result needs of the input, apart from the keys. For strings, this is only whether they are null.
     others: Vec<(Expr, Pieces)>,
-    /// The strings of a row, keys or not, and the first of the two words that each one has at the end of the row. Values of texts that are
-    /// [parsed](TextFunction::Parse) are among them, because they also have two numbers.
+    /// The strings of a row, keys or not, and the first of the two words that each one has at the end of the row. Results of functions that
+    /// [aren't text](TextFunction::has_second_number) can also be among them, because they have two numbers as well.
     strings: Vec<(Expr, usize)>,
     pub words: usize,
     /// How many bits all keys take up to this one, and how many of them are text.
@@ -118,7 +118,7 @@ impl Packing {
 
     /// See [`Order::strings`](crate::Order::strings).
     pub fn strings(&self) -> Vec<usize> {
-        self.strings.iter().filter(|(string, _)| !is_parsed(string)).map(|(_, at)| *at).collect()
+        self.strings.iter().filter(|(string, _)| string.ty.is_text() && !has_errors(string)).map(|(_, at)| *at).collect()
     }
 
     /// How many of the first bits and texts of a row belong to these first keys.
@@ -128,7 +128,7 @@ impl Packing {
 
     /// See [`Order::errors`](crate::Order::errors).
     pub fn errors(&self) -> Vec<usize> {
-        self.strings.iter().filter(|(string, _)| is_parsed(string)).map(|(_, at)| at + 1).collect()
+        self.strings.iter().filter(|(string, _)| has_errors(string)).map(|(_, at)| at + 1).collect()
     }
 
     /// See [`Order::texts`](crate::Order::texts).
@@ -270,16 +270,17 @@ impl Key {
     }
 }
 
-/// The text, or the parsed one, that this is one of the two numbers of.
+/// The text, or the other result of a function, that this is one of the two numbers of.
 fn text_of(input: &Expr) -> Option<&Expr> {
     match &input.kind {
         ExprKind::Rest(text) => Some(text),
-        _ => (input.ty.is_text() || is_parsed(input)).then_some(input),
+        ExprKind::OfText { function, .. } if function.has_second_number() => Some(input),
+        _ => input.ty.is_text().then_some(input),
     }
 }
 
-fn is_parsed(expr: &Expr) -> bool {
-    matches!(expr.kind, ExprKind::OfText { function: TextFunction::Parse(_), .. })
+fn has_errors(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::OfText { function, .. } if function.has_errors())
 }
 
 /// Adds the steps for both numbers of a string. Null is an empty one, because whatever is in its place can have an address.

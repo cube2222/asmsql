@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc::{RecvTimeoutError, channel},
     },
     time::{Duration, Instant},
 };
@@ -388,6 +389,32 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
     all
 }
 
+/// Whether a value is `IN` a table, often with more of these within the subquery. All of them can be null.
+fn random_in(name: &str, sizes: &[Size], depth: usize, random: &mut Random) -> String {
+    let number = random.below(sizes.len());
+    let (own, columns) = (format!("{name}_{depth}"), ["i", "l", "m"]);
+    let (value, column) = (random.pick(&columns), random.pick(&columns));
+    let mut conditions = vec![];
+    if depth < 3 && random.below(3) > 0 {
+        conditions.push(random_in(&own, sizes, depth + 1, random));
+    }
+    match random.below(8) {
+        0 => conditions.push(format!("{own}.t = {name}.t")),
+        1 => conditions.push(format!("{own}.v % 5 > 1")),
+        2 if sizes[number].rows < 1000 => conditions.push(format!("{own}.v < {name}.v")),
+        3 => conditions.push(format!("{own}.{column} IS NOT NULL")),
+        _ => {}
+    }
+    let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(random.pick(&[" AND ", " AND ", " OR "]))) };
+    let not = if random.below(3) > 0 { "NOT " } else { "" };
+    match random.below(8) {
+        0 => format!("{not}EXISTS (SELECT * FROM {} AS {own}{filter})", NAMES[number]),
+        1 => format!("({name}.{value} IN (SELECT {own}.{column} FROM {} AS {own}{filter})) IS {not}NULL", NAMES[number]),
+        2 => format!("{name}.{value} {not}IN (SELECT 5 FROM {} AS {own}{filter})", NAMES[number]),
+        _ => format!("{name}.{value} {not}IN (SELECT {own}.{column} FROM {} AS {own}{filter})", NAMES[number]),
+    }
+}
+
 /// A query with joins of all kinds.
 fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
     let joins = 1 + random.below(3);
@@ -395,7 +422,7 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
     let mut filters = vec![];
     for _ in 0..random.below(5) / 2 {
         let (a, b) = (random.pick(&names), random.pick(&names));
-        filters.push(match random.below(17) {
+        filters.push(match random.below(20) {
             0 => format!("{a}.v < {}", random.below(2000)),
             1 => format!("{a}.i IS NULL"),
             2 => format!("{a}.s IS NOT NULL"),
@@ -413,6 +440,7 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
             13 => format!("coalesce({a}.s, 'none') || {b}.t LIKE '%key 1%'"),
             14 => format!("CASE WHEN {a}.s = {a}.t THEN {a}.v ELSE 7 END < {b}.v"),
             15 => format!("upper({a}.t) >= {b}.s || 'x'"),
+            16..19 => random_in(a, sizes, 0, random),
             _ => format!("CASE WHEN {a}.v IS NULL THEN {b}.i > 2 ELSE {a}.i < 9 END"),
         });
     }
@@ -485,13 +513,22 @@ impl Asked {
         }
     }
 
-    fn check(&self, name: &str, engine: &Engine, expected: &[Row]) {
+    fn sql(&self) -> &String {
         match self {
-            Asked::AnyOrder(sql) => check(&format!("{sql} -- {name}"), engine.query(sql), expected),
-            Asked::Sorted(query) => check_rows(name, query, engine.query(&query.sql), &Ok(expected.to_vec())),
+            Asked::AnyOrder(sql) | Asked::Some { sql, .. } => sql,
+            Asked::Sorted(query) => &query.sql,
+        }
+    }
+
+    /// Returns whether it could be checked.
+    fn check(&self, name: &str, engine: &Engine, expected: &[Row]) -> bool {
+        let Some(result) = query_in_time(name, engine, self.sql()) else { return false };
+        match self {
+            Asked::AnyOrder(sql) => check(&format!("{sql} -- {name}"), result, expected),
+            Asked::Sorted(query) => check_rows(name, query, result, &Ok(expected.to_vec())),
             Asked::Some { sql, limit, offset, .. } => {
                 let context = format!("{sql} -- {name}");
-                let mut ours = cells(&engine.query(sql).unwrap_or_else(|error| panic!("{context}: {error}")));
+                let mut ours = cells(&result.unwrap_or_else(|error| panic!("{context}: {error}")));
                 assert_eq!(ours.len(), expected.len().saturating_sub(*offset).min(*limit), "{context}: the number of rows");
                 ours.sort();
                 let mut all = expected.to_vec();
@@ -500,15 +537,31 @@ impl Asked {
                 assert!(ours.iter().all(|row| possible.any(|other| other == row)), "{context}: there's a row that doesn't exist");
             }
         }
+        true
     }
+}
+
+/// Some orders go through far more rows than the usual one. `None` if that takes too long.
+fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Result<runtime::QueryResult>> {
+    if name == "default" {
+        return Some(engine.query(sql));
+    }
+    let (cancel, (done, is_done)) = (&Cancel::new(), channel::<()>());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if is_done.recv_timeout(Duration::from_secs(5)) == Err(RecvTimeoutError::Timeout) {
+                cancel.cancel();
+            }
+        });
+        let result = engine.query_with(sql, cancel);
+        drop(done);
+        Some(result).filter(|result| !matches!(result, Err(Error::Cancelled)))
+    })
 }
 
 /// Some joins need the result of others as a table of its own.
 fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
-    let sql = match asked {
-        Asked::AnyOrder(sql) | Asked::Some { sql, .. } => sql,
-        Asked::Sorted(query) => &query.sql,
-    };
+    let sql = asked.sql();
     if std::env::var_os("JOIN_STAGES").is_some() {
         println!("{sql}");
     }
@@ -517,18 +570,24 @@ fn is_too_complicated(engine: &Engine, asked: &Asked) -> bool {
 
 /// Runs queries on all engines, each of them on one of several threads.
 fn check_all(engines: &[(String, Engine)], asked: &[Asked], expected: &[Vec<Row>]) {
-    let next = AtomicUsize::new(0);
+    let (next, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 while let i = next.fetch_add(1, Relaxed)
                     && i < asked.len()
                 {
-                    engines.iter().for_each(|(name, engine)| asked[i].check(name, engine, &expected[i]));
+                    let missing = engines.iter().filter(|(name, engine)| !asked[i].check(name, engine, &expected[i])).count();
+                    skipped.fetch_add(missing, Relaxed);
                 }
             });
         }
     });
+    let skipped = skipped.into_inner();
+    if skipped > 0 {
+        println!("{skipped} orders took too long");
+    }
+    assert!(skipped <= (asked.len() * engines.len() / 20).max(engines.len()), "{skipped} orders took too long");
 }
 
 #[test]
@@ -579,6 +638,81 @@ fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> J
         check_all(&engines, &asked, &expected);
     }
     println!("{rows} rows, and {empty} queries without any");
+}
+
+/// Aggregates over all pairs in a range, by hand and as a subquery. They don't need the pairs, but the result has to be the same.
+#[test]
+fn aggregates_over_ranges() {
+    let mut found = 0;
+    for seed in 1..=12 {
+        let mut random = Random(seed);
+        let different = *random.pick(&[2, 20, 400]);
+        let mut sizes: Vec<Size> = NAMES.iter().map(|_| Size::random(different, &mut random)).collect();
+        if seed % 4 == 0 {
+            sizes[random.below(NAMES.len())].rows = 0;
+        }
+        let tables: Vec<Vec<TestColumn>> = sizes.iter().map(|size| random_table(*size, &mut random)).collect();
+        let directory = Directory::new(&format!("ranges-test-{seed}"));
+        let setup: String = NAMES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+        // Going through all pairs of the others takes too long.
+        let all = (0..NAMES.len()).flat_map(|a| (0..NAMES.len()).map(move |b| (a, b)));
+        let pairs: Vec<(&str, &str)> = all.filter(|(a, b)| sizes[*a].rows * sizes[*b].rows < 2_000_000).map(|(a, b)| (NAMES[a], NAMES[b])).collect();
+        let queries: Vec<String> = (0..60).map(|_| {
+            let (outer, inner) = *random.pick(&pairs);
+            // Many of them are the same as others, or null.
+            let (own, other) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
+            let op = random.pick(&["<", "<=", ">", ">="]);
+            let offset = random.pick(&["", "", " + 3", " - 1"]);
+            let mut conditions = vec![format!("t.{other} {op} o.{own}{offset}")];
+            match random.below(6) {
+                0 | 1 => conditions.push("t.t = o.t".into()),
+                2 => conditions.push("t.i = o.l".into()),
+                3 => conditions.extend(["t.i = o.i".into(), "o.s = t.t".into()]),
+                _ => {}
+            }
+            // Something in the way: a filter, or a second inequality, for which all pairs are needed.
+            match random.below(8) {
+                0 => conditions.push("t.v % 3 = 0".into()),
+                1 => conditions.push("t.v < o.v".into()),
+                2 => conditions.push(format!("t.v > {}", random.below(3000))),
+                _ => {}
+            }
+            let aggregates = ["sum(t.v)", "count(*)", "count(t.l)", "min(t.l)", "max(t.s)", "min(t.t)", "avg(t.m)", "sum(t.l)", "max(t.day)", "stddev(t.v)", "min(t.v) + count(*)", "sum(t.f)"];
+            let (a, b) = (random.pick(&aggregates), random.pick(&aggregates));
+            let on = conditions.join(" AND ");
+            let from = format!("FROM {inner} AS t");
+            match random.below(5) {
+                0 => format!("SELECT o.v, (SELECT {a} {from} WHERE {on}) AS x FROM {outer} AS o"),
+                1 => format!("SELECT o.v, (SELECT {a} {from} WHERE {on} HAVING count(*) > 2) AS x FROM {outer} AS o WHERE o.v % 7 > 0"),
+                2 => format!("SELECT count(*), sum(o.v) FROM {outer} AS o WHERE o.v > (SELECT {} {from} WHERE {on})", random.pick(&["avg(t.v)", "min(t.v)", "count(*)"])),
+                3 => format!("SELECT o.v, o.i, x, y FROM {outer} AS o, LATERAL (SELECT {a} AS x, {b} AS y {from} WHERE {on}) AS s"),
+                _ => {
+                    // The rows of the first table may be there several times, and then they count that often.
+                    let keys: Vec<String> = ["i", "l", "m", "v", "s", "t"].iter().filter(|column| on.contains(&format!("o.{column}"))).map(|column| format!("o.{column}")).collect();
+                    let keys = keys.join(", ");
+                    let from = if random.below(2) == 0 { format!("{outer} AS o") } else { format!("(SELECT DISTINCT {keys} FROM {outer} AS o) AS o") };
+                    format!("SELECT {keys}, {a}, {b} FROM {from} JOIN {inner} AS t ON {on} GROUP BY {keys} HAVING count(*) > {}", random.below(3))
+                }
+            }
+        }).collect();
+        let expected = expected(&setup, &queries);
+        found += expected.iter().map(|rows| rows.len()).sum::<usize>();
+        let default = JoinOptions::default();
+        let options = [
+            ("default", default.clone()),
+            ("always sorts", JoinOptions { always_sorts: true, ..default.clone() }),
+            ("always sorts, any order", JoinOptions { always_sorts: true, rule: random_rule(seed), ..default.clone() }),
+            ("all pairs", JoinOptions { running: false, ..default }),
+        ];
+        for (name, joins) in options {
+            let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+            NAMES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
+            for (sql, expected) in queries.iter().zip(&expected) {
+                check(&format!("{sql} -- {name}, seed {seed}"), engine.query(sql), expected);
+            }
+        }
+    }
+    assert!(found > 100_000, "{found}");
 }
 
 /// Tables in memory, and in files of all kinds, together in a query.

@@ -50,6 +50,8 @@ struct Branch<'a> {
     keeps_all: bool,
     /// Whether several matches are an error.
     is_single: bool,
+    /// If only one of the matches is needed, whether that's the last one.
+    only_one: Option<bool>,
 }
 
 /// Where the number of the key is that matches in a table.
@@ -64,7 +66,7 @@ enum First<'a> {
 impl<'a> Copies<'a> {
     /// `functions` are those of the query after the joins.
     pub fn new(plan: &'a LastStage, functions: &TextKernels, stored: &'a Stored, memory: &'a QueryMemory) -> Result<Self> {
-        let LastStage { scan, sources, matches, links, rest_of, most_rows, .. } = plan;
+        let LastStage { scan, sources, matches, links, rest_of, running, most_rows, .. } = plan;
         // The tables that are looked up by those that have a branch.
         let mut next: Vec<(usize, First)> = matches.iter().map(|(table, source)| (*table, First::Scan(position(scan, *source)))).collect();
         next.retain(|(table, _)| find(stored, *table).is_needed || Some(*table) == *rest_of);
@@ -90,7 +92,8 @@ impl<'a> Copies<'a> {
             let link = links.iter().find(|link| link.table == *table);
             let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, find(stored, *table), scan, &tables[..=i], stored, memory)).transpose()?;
             let (keeps_all, is_single) = link.map_or((false, false), |CopiedLink { keeps_all, is_single, .. }| (*keeps_all, *is_single));
-            Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single })
+            let only_one = running.filter(|running| running.table == *table).map(|running| running.descending);
+            Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single, only_one })
         };
         let branches = tables.iter().zip(firsts).enumerate().map(branch).collect::<Result<Vec<Branch>>>()?;
         let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
@@ -166,14 +169,27 @@ impl<'a, S: Sink> Worker<'a, S> {
         Worker { shared, batch, stop, morsel: 0, steps, branches: shared.branches.iter().map(buffers).collect(), picked, positions: vec![], inner }
     }
 
-    /// Adds rows of the first branch that have no match in the table that was scanned. They are a morsel of their own.
-    pub fn add_without_match(&mut self, morsel: usize, rows: impl Iterator<Item = Vec<u32>>) -> Result<()> {
+    /// Adds rows of a stored table without one of the table that was scanned. They are a morsel of their own. If they are alone, it's about
+    /// the table of which every row needs only one match, and there's no row of any other table. Otherwise, it's the first branch, and the
+    /// others can have matches.
+    pub fn add_rest(&mut self, morsel: usize, rows: impl Iterator<Item = Vec<u32>>, are_alone: bool) -> Result<()> {
         self.start_morsel(morsel);
         for rows in rows {
             if self.is_done() {
                 break;
             }
-            if !rows.is_empty() {
+            if are_alone {
+                let last = self.steps.last_mut().expect("there's always one");
+                (last.count, last.scanned, last.without_scanned) = (rows.len(), None, true);
+                for (branch, own) in self.shared.branches.iter().zip(&mut last.rows) {
+                    own.clear();
+                    match branch.only_one {
+                        Some(_) => own.extend_from_slice(&rows),
+                        None => own.resize(rows.len(), branch.table.rows as u32),
+                    }
+                }
+                self.pass_on(&mut NoColumns)?;
+            } else if !rows.is_empty() {
                 let first = &mut self.steps[1];
                 (first.count, first.scanned, first.without_scanned) = (rows.len(), None, true);
                 first.rows[0] = rows;
@@ -187,7 +203,7 @@ impl<'a, S: Sink> Worker<'a, S> {
     /// Copies the matches of a branch and of all after it. If there are many, this happens in several parts, so that each step never
     /// has more than a batch.
     fn copy(&mut self, source: &mut dyn Columns, number: usize) -> Result<()> {
-        let Some(Branch { table, first, check, keeps_all, is_single }) = self.shared.branches.get(number) else { return self.pass_on(source) };
+        let Some(Branch { table, first, check, keeps_all, is_single, only_one }) = self.shared.branches.get(number) else { return self.pass_on(source) };
         self.find_keys(source, number, *first)?;
         let marks = self.shared.marks.as_ref().filter(|_| number == 0);
         let is_checked = check.is_some() || *is_single && table.starts().is_some();
@@ -213,6 +229,24 @@ impl<'a, S: Sink> Worker<'a, S> {
             } else {
                 self.branches[number].keys = keys;
             }
+        }
+        if let Some(is_last) = only_one {
+            let starts = starts.expect("it's sorted");
+            let BranchBuffers { keys, left, .. } = &mut self.branches[number];
+            let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
+            let mut found = std::mem::take(&mut after.rows[number]);
+            left.clear();
+            found.clear();
+            for (row, key) in keys.iter().enumerate() {
+                let (start, end) = (starts[*key as usize], starts[*key as usize + 1]);
+                if start < end {
+                    left.push(row as u32);
+                    found.push(if *is_last { end - 1 } else { start });
+                }
+            }
+            after.pick(before, left, 0..number);
+            after.rows[number] = found;
+            return if self.steps[number + 1].count > 0 { self.copy(source, number + 1) } else { Ok(()) };
         }
         match starts {
             None => {

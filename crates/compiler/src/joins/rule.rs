@@ -244,6 +244,13 @@ impl Joins {
                 }
             }
         }
+        // Its rows have to be stored to do without all pairs. That's worth more than reading the smaller table first.
+        let is_stored_first = |candidate: &Candidate| progress.left.len() == 2 && last != Some(candidate.stage.table) && !candidate.stage.keys.is_empty();
+        if let Some(running) = self.running.as_ref().map(|running| running.table)
+            && let Some(at) = ready.iter().position(|candidate| candidate.stage.table == running && is_stored_first(candidate))
+        {
+            return (vec![ready.swap_remove(at)], vec![]);
+        }
         let is_last = |candidate: &Candidate| Some(candidate.stage.table) == last && !candidate.stage.keys.is_empty();
         let others = |candidates: Vec<Candidate>| candidates.into_iter().filter(|candidate| !is_last(candidate)).collect::<Vec<_>>();
         if ready.iter().chain(&with_less).all(is_last) { (ready, with_less) } else { (others(ready), others(with_less)) }

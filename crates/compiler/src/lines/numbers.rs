@@ -4,7 +4,7 @@
 //! "-12.75,"   →  digits 1 2 7 5, moved to the end of 16 lanes  →  12, 75  →  1275  →  -1275 / 100
 //! ```
 
-use super::Source;
+use super::{OfValues, Source};
 use crate::Type;
 use backend::{B16, BitRange, Builder, Cond, Function, H8, Mask, P, S4, Val, Var, X};
 use std::ops::Range;
@@ -128,9 +128,14 @@ fn skip_sign(f: &mut Builder, at: Val<P>) -> (Var<P>, Var<X>) {
     (f.variable(at), f.variable(negative))
 }
 
-/// Whole numbers with 32 or 64 bits.
-pub fn integers<S: Source>(ty: Type) -> Function {
+pub fn integers<S: OfValues>(ty: Type) -> Function {
     let (mut source, at) = S::new();
+    integer(&mut source, at, ty);
+    source.into_function()
+}
+
+/// The next value if it's a whole number, with 32 or 64 bits.
+pub fn integer(source: &mut impl Source, at: Val<P>, ty: Type) {
     let f = source.f();
     let (long, finish) = (f.label(), f.label());
     let (at, negative) = skip_sign(f, at);
@@ -185,7 +190,6 @@ pub fn integers<S: Source>(ty: Type) -> Function {
     let fits = f.and_x(fits, is_short);
     f.set(is_number, fits);
     f.jump(finish);
-    source.into_function()
 }
 
 /// Where the point is among 16 characters, whether there is one, and where the number ends. Without a point, the first of these is the
@@ -212,14 +216,13 @@ fn find_point(source: &mut impl Source, digits: Val<B16>, at: Var<P>) -> [Var<X>
     [first, has_point, f.variable(last)]
 }
 
-/// Decimals with up to 15 digits. Those with more digits after the point than the type has are rounded, and half of the last one goes
-/// away from 0.
-pub fn decimals<S: Source>(digits: u8, scale: u8) -> Function {
-    let (mut source, at) = S::new();
+/// The next value if it's a decimal with up to 15 digits. Those with more digits after the point than the type has are rounded, and half of
+/// the last one goes away from 0.
+pub fn decimal(source: &mut impl Source, at: Val<P>, digits: u8, scale: u8) {
     let ty = Type::Decimal { digits, scale };
     let (at, negative) = skip_sign(source.f(), at);
     let characters = load(source.f(), at.fixed(), 0);
-    let [first, has_point, last] = find_point(&mut source, characters, at);
+    let [first, has_point, last] = find_point(source, characters, at);
     let f = source.f();
     let count = f.sub_x(last, has_point);
     let characters = without_point(f, characters, at, 0, first.fixed());
@@ -251,17 +254,21 @@ pub fn decimals<S: Source>(digits: u8, scale: u8) -> Function {
     let ends = source.ends_at(end);
     let is_usual = source.f().and_x(ends, is_usual);
     source.finish(value, is_usual, ty);
+}
+
+pub fn floats<S: OfValues>(ty: Type) -> Function {
+    let (mut source, at) = S::new();
+    float(&mut source, at, ty);
     source.into_function()
 }
 
-/// The closest float with 32 or 64 bits.
-pub fn floats<S: Source>(ty: Type) -> Function {
-    let (mut source, at) = S::new();
+/// The closest float to the next value, with 32 or 64 bits.
+pub fn float(source: &mut impl Source, at: Val<P>, ty: Type) {
     let f = source.f();
     let (long, finish) = (f.label(), f.label());
     let (at, negative) = skip_sign(f, at);
     let digits = load(f, at.fixed(), 0);
-    let [first, has_point, last] = find_point(&mut source, digits, at);
+    let [first, has_point, last] = find_point(source, digits, at);
     let f = source.f();
     f.branch_x_imm(last, Cond::Eq, 16, long);
 
@@ -307,7 +314,6 @@ pub fn floats<S: Source>(ty: Type) -> Function {
     let f = source.f();
     long_float(f, at, others, [first, has_point], value, is_number, end);
     f.jump(finish);
-    source.into_function()
 }
 
 /// The digits from `offset` on, if the point is at this place. Everything after it moves up.

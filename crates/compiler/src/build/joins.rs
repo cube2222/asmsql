@@ -3,7 +3,7 @@
 use super::{Table, filter::{column, conditions, narrow}};
 use crate::{
     Bounds, Column, Comparison, Error, Expr, ExprKind, Finished, Joins, KeyCondition, KeyRows, KeyValues, Lookup, PipelineColumn, Pipelines, Result,
-    Scan, Schema, Stage, TextCondition,
+    Scan, Schema, Stage, TextCondition, Type,
 };
 
 /// Reads some rows of a table, to find out how many of them are needed.
@@ -110,6 +110,7 @@ impl Joins {
     pub fn skipping(&self, table: usize, checked: &[usize], finished: &[Finished]) -> Scan {
         let of = &self.tables[table];
         let (mut scan, _) = Table::known(&of.schema, of.filter.iter().cloned().reduce(Expr::and).as_ref());
+        self.know_ranges(&mut scan, table);
         checked.iter().for_each(|other| self.know_match(&mut scan, table, find(*other, finished)));
         scan.scan()
     }
@@ -142,7 +143,28 @@ impl Joins {
     /// Starts with the filters of a table.
     fn filtered(&self, table: usize, more: Vec<Expr>) -> Table<'_> {
         let of = &self.tables[table];
-        Table::new(&of.schema, of.filter.iter().cloned().chain(more).reduce(Expr::and).as_ref())
+        let mut scan = Table::new(&of.schema, of.filter.iter().cloned().chain(more).reduce(Expr::and).as_ref());
+        self.know_ranges(&mut scan, table);
+        scan
+    }
+
+    /// The scan can skip rows whose key is smaller or larger than all of another table, going by what's known about whole tables.
+    fn know_ranges(&self, scan: &mut Table, table: usize) {
+        for key in self.keys.iter().filter(|key| key.of.contains_key(&table)) {
+            let value = &key.of[&table];
+            // Some files don't mention NaN in their statistics.
+            if value.ty == Type::Text || key.of.values().any(|value| matches!(value.kind, ExprKind::FloatOrder(_))) {
+                continue;
+            }
+            let bounds = |table: &usize| key.of[table].bounds(&|column| self.tables[*table].schema.columns[column].bounds());
+            let (own, others) = (bounds(&table), key.of.keys().map(bounds));
+            let (min, max) = others.fold((own.min, own.max), |(min, max), other| (min.max(other.min), max.min(other.max)));
+            if min > own.min || max < own.max {
+                let compare = |op, limit: i64| Expr::compare(op, value.clone(), Expr::constant(limit, value.ty));
+                let range = [compare(Comparison::Ge, min), compare(Comparison::Le, max)];
+                scan.conditions.extend(conditions(&range, &|number| scan.schema.columns[number].bounds()));
+            }
+        }
     }
 
     /// Adds what's known about rows of a table that have a match in a finished one. The scan can skip some of the others.

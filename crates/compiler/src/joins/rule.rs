@@ -50,6 +50,9 @@ const ENOUGH_REMOVED: f64 = 0.15;
 /// take at most this share of the time.
 const ENOUGH_FASTER: f64 = 0.8;
 
+/// Roughly how many nanoseconds it takes to read a value.
+const READ: f64 = 1.0;
+
 /// A table that could be stored next.
 struct Candidate {
     table: usize,
@@ -127,7 +130,9 @@ impl Joins {
     fn without_reading(&self, candidates: &[Candidate], estimates: &dyn Estimates) -> Option<usize> {
         let left: Vec<Left> = candidates.iter().map(Candidate::left).collect();
         let most: Vec<usize> = left.iter().map(|left| estimates.most(left)).collect();
-        let smallest = (0..left.len()).min_by_key(|i| (most[*i], Reverse(candidates[*i].keys.len())))?;
+        // If there could be as many, one with a filter probably has fewer.
+        let is_whole = |i: usize| self.tables[candidates[i].table].filter.is_empty();
+        let smallest = (0..left.len()).min_by_key(|i| (most[*i], is_whole(*i), Reverse(candidates[*i].keys.len())))?;
         (left.len() == 1 || most[smallest] <= estimates.price(&left)).then_some(smallest)
     }
 
@@ -214,13 +219,7 @@ fn few_per_key(candidates: Vec<Candidate>, are_all: bool, estimates: &dyn Estima
     candidates.into_iter().zip(rows).filter(move |(_, rows)| *rows <= fewest.max(FEW_PER_KEY)).map(|(candidate, _)| candidate)
 }
 
-/// How long it roughly takes to look up a row, compared with other tables. Every column has to be read, and tables that don't fit in the
-/// cache take longer.
-fn lookup_cost(Finished { stage, rows, .. }: &Finished) -> f64 {
-    let memory = match rows {
-        0..10_000 => 0.0,
-        10_000..200_000 => 1.0,
-        _ => 3.0,
-    };
-    stage.keys.len() as f64 + memory
+/// Roughly how many nanoseconds it takes to look up a row, including reading its columns.
+fn lookup_cost(Finished { stage, lookup_time, .. }: &Finished) -> f64 {
+    stage.keys.len() as f64 * READ + lookup_time
 }

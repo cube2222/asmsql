@@ -165,7 +165,7 @@ impl Run<'_> {
             Some((*key, at))
         });
         let key_values = places.filter_map(|(key, at)| Some((key, table.key_values(at)?))).collect();
-        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, key_values, columns });
+        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, lookup_time: table.index.guess(), key_values, columns });
         self.stored.push((stage.table, table));
         Ok(self.finished.last().expect("it was just added").rows)
     }

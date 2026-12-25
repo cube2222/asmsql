@@ -213,7 +213,9 @@ fn samples_of_all_kinds_of_files() {
         let counted = engine.query(&sql).unwrap().rows.iter().next().unwrap().next().unwrap().unwrap().to_string();
         let said = std::mem::take(&mut *said.lock().unwrap());
         let possible = rows.min(200_000) as f64;
-        for (said, expected) in said.into_iter().zip([rows as f64 * 0.4 * 2.0 / 3.0, possible * 0.2 * 2.0 / 3.0]) {
+        // Row groups with only larger numbers than the keys are never read.
+        let read = rows.min(200_000usize.next_multiple_of(group)) as f64;
+        for (said, expected) in said.into_iter().zip([read * 0.4 * 2.0 / 3.0, possible * 0.2 * 2.0 / 3.0]) {
             let ratio = (said + 200.0) / (expected + 200.0);
             assert!((0.6..1.7).contains(&ratio), "{said} instead of {expected} of {rows} rows, in row groups of {group}. It has {counted}");
         }
@@ -259,7 +261,9 @@ fn rows_per_key() {
     let mut engine = engine_with(rule, 0);
     engine.add("memory", table(&columns));
     engine.add("file", engine.open(&[path]).unwrap());
-    engine.add("b", table(&columns.each_ref().map(|column| TestColumn::new(column.name.clone(), Type::Int64, column.values[..100].to_vec(), false))));
+    // With the first and the last key, so that no row group can be skipped.
+    let some = |column: &TestColumn| [&column.values[..100], &column.values[ROWS - 1..]].concat();
+    engine.add("b", table(&columns.each_ref().map(|column| TestColumn::new(column.name.clone(), Type::Int64, some(column), false))));
     let equalities: Vec<String> = names.iter().map(|name| format!("a.{name} = b.{name}")).collect();
     for from in ["memory", "file"] {
         let ask = || {

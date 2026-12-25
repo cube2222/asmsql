@@ -82,6 +82,8 @@ pub struct Finished {
     pub rows: usize,
     /// The most rows that have the same key.
     pub most_matches: usize,
+    /// Roughly how many nanoseconds it takes to look up a key.
+    pub lookup_time: f64,
     /// What's known about the values of its keys. See [`Stage::keys`].
     pub key_values: BTreeMap<usize, KeyValues>,
     /// About the columns that it still has, by their number in the table.
@@ -150,7 +152,7 @@ impl Joins {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, ColumnSource, Error, JoinedValue};
+    use crate::{Column, ColumnSource, Comparison, Error, JoinedValue};
 
     /// Tables with these names and numbers of rows. They have the whole numbers `x`, `y` and `z`, and `x` can be null.
     fn joins(from: &str, rows: &[(&str, usize)]) -> Joins {
@@ -198,7 +200,7 @@ mod tests {
     fn finish(joins: &Joins, stage: &Stage, most_matches: usize, finished: &mut Vec<Finished>) {
         let columns = joins.stored_stage(stage, finished).columns.into_iter().map(|(number, _)| (number, Bounds::new(3, 50))).collect();
         let key_values = stage.keys.iter().map(|key| (*key, KeyValues::Numbers { min: 3, max: 50, all: None })).collect();
-        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, key_values, columns });
+        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, lookup_time: 1.0, key_values, columns });
     }
 
     #[test]
@@ -314,6 +316,29 @@ mod tests {
         // Counting them needs no columns, and nothing is left to filter.
         assert_eq!((&last.sources[..], last.pipelines.scan.filters.len()), (&[] as &[ColumnSource], 0));
         assert!(last.scan.is_filtered && last.scan.enough.is_none());
+    }
+
+    /// The range of a key in each table is known before anything is read, and what they have in common can be skipped by.
+    #[test]
+    fn ranges_of_whole_tables() {
+        let conditions = |a: (i64, i64), b: (i64, i64), ty: Type| {
+            let schema = |name: &str| {
+                let (min, max) = if name == "a" { a } else { b };
+                let columns = vec![Column { min, max, ..Column::new("x", ty, false) }];
+                Ok::<_, Error>(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] })
+            };
+            let query = crate::parse("SELECT count(*) FROM a, b WHERE a.x = b.x", schema).unwrap();
+            let joins = Joins::new(&query.plan, u32::MAX).unwrap().unwrap();
+            let scans = [0, 1].map(|table| joins.skipping(table, &[], &[]).conditions);
+            scans.map(|conditions| conditions.iter().map(|condition| (condition.op, condition.constant)).collect::<Vec<_>>())
+        };
+        use Comparison::{Ge, Le};
+        assert_eq!(conditions((0, 1000), (0, 1000), Type::Int32), [vec![], vec![]]);
+        assert_eq!(conditions((0, 1000), (200, 300), Type::Int32), [vec![(Ge, 200), (Le, 300)], vec![]]);
+        assert_eq!(conditions((0, 250), (200, 300), Type::Int64), [(); 2].map(|_| vec![(Ge, 200), (Le, 250)]));
+        // Then nothing matches.
+        assert_eq!(conditions((0, 10), (20, 30), Type::Date), [(); 2].map(|_| vec![(Ge, 20), (Le, 10)]));
+        assert_eq!(conditions((0, 10), (2, 3), Type::Float64), [vec![], vec![]]);
     }
 
     /// Only the range of the keys in a finished table is known before looking anything up, and that only helps to skip row groups. If

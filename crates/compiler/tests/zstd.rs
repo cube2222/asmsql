@@ -152,6 +152,24 @@ fn copying() {
     }
 }
 
+/// Corrupt data can have a distance of 0, which is the last one minus 1. The output doesn't matter then, but kernels have to stop, and stay
+/// within their memory.
+#[test]
+fn copying_from_nowhere() {
+    for copier in Copier::ALL {
+        let function = copier.generate();
+        let sequences = [Sequence { literals: 0, len: 100, offset: 3 }, Sequence { literals: 0, len: 5, offset: 3 }];
+        let (literals, mut output) = ([0_u8; 32], [0_u8; 8 + 105 + COPY_SLACK]);
+        let start = output.as_mut_ptr().wrapping_add(8);
+        let mut state = CopyState { sequence: sequences.as_ptr(), literals: literals.as_ptr(), output: start, output_end: start.wrapping_add(105), recent: [1, 4, 8] };
+        let own = &raw const state as usize..(&raw const state).wrapping_add(1) as usize;
+        let memory = [range(&sequences), range(&literals), range(&output), own, statics()];
+        // The distance after 0 would be -1, so that's too far away.
+        assert_eq!(unsafe { function.interpret(&[&raw mut state as u64, 1], &memory) }, 0);
+        assert_eq!((state.output, state.recent[0]), (start.wrapping_add(100), 0), "{copier:?}");
+    }
+}
+
 // ---- Bits ----
 
 /// Bytes that have these numbers in the order that decoders read them, which is backwards. Each has a number of bits. There's some more

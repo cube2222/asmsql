@@ -52,9 +52,10 @@ static REPEAT: [[u8; 32]; 16] = {
     table
 };
 
-/// How many of these 32 bytes to use, so that the next ones start at the first position again.
+/// How many of these 32 bytes to use, so that the next ones start at the first position again. A distance of 0 can only come from corrupt
+/// data, but has to end as well.
 static STEP: [u64; 16] = {
-    let mut table = [0; 16];
+    let mut table = [32; 16];
     let mut distance = 1;
     while distance < 16 {
         table[distance] = (32 / distance * distance) as u64;

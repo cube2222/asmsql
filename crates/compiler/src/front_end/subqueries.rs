@@ -309,7 +309,7 @@ impl Joining<'_, '_> {
     fn merged(&self, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
         let Joining { context, level, look, clauses, .. } = *self;
         let outer = Direct(RefCell::new(scope));
-        let around = Around { context, named: &clauses.named, outer: Some(&outer), level: None };
+        let around = Around { context, named: &clauses.named, outer: Some(&outer), level: None, filters: &clauses.early_filters() };
         let mut inputs = level.next_inputs();
         let mut tables = clauses.from.resolve(None, &mut inputs, around)?;
         // Without tables, it has a single row.
@@ -731,6 +731,9 @@ pub struct Around<'a> {
     pub outer: Option<&'a dyn Outer>,
     /// The rows that an expression is about, if subqueries can be joined with them.
     pub level: Option<&'a Level>,
+    /// Conditions that all rows of the query have to pass in the end, for joins that do much work for each row. If a table has all of
+    /// their names, its rows can be filtered right away.
+    pub filters: &'a [&'a ast::Expr],
 }
 
 impl<'a> Context<'a> {
@@ -817,8 +820,8 @@ impl<'a> Context<'a> {
     }
 
     /// A subquery in `FROM` that uses the tables before it. The scope is theirs, and the level has their rows. If all joins are inner
-    /// ones, `can_merge` is set. Also returns what has to be true for its rows to match.
-    pub fn lateral(&self, query: &ast::Query, clauses: &Clauses, can_merge: bool, level: &Level, scope: &mut dyn Scope) -> Result<(Inputs, Columns, JoinTree, Option<Expr>)> {
+    /// ones, `can_merge` is set. The filter is for the rows before it. Also returns what has to be true for its rows to match.
+    pub fn lateral(&self, query: &ast::Query, clauses: &Clauses, can_merge: bool, level: &Level, filter: Option<Expr>, scope: &mut dyn Scope) -> Result<(Inputs, Columns, JoinTree, Option<Expr>)> {
         let look = self.look(query, clauses, scope)?;
         let mut inputs = level.next_inputs();
         if self.is_looking() {
@@ -831,6 +834,8 @@ impl<'a> Context<'a> {
             return Ok((inputs, columns, tree, None));
         }
         let names = look.outer.iter().map(|used| Ok((used.name.clone(), known(&used.name, scope.column(&seen_from_outside(&used.name))?)?))).collect::<Result<Vec<_>>>()?;
+        // The fewer rows there are, the fewer values it has to run for.
+        filter.into_iter().for_each(|filter| level.filter(filter));
         let (values, exprs) = level.values(self, names);
         // The rows before it may have been stored just now.
         let mut inputs = level.next_inputs();
@@ -853,7 +858,7 @@ impl<'a> Context<'a> {
     /// A query with aggregates but without groups, for each of some values. There's a row for all of them.
     fn only_row(&self, id: SubqueryId, clauses: &Clauses, look: &Look, values: &Values) -> Result<Query> {
         let (level, outer) = values.rows();
-        let mut scope = NoColumns(Around { context: self, named: &clauses.named, outer: Some(&outer), level: Some(&level) });
+        let mut scope = NoColumns(Around { context: self, named: &clauses.named, outer: Some(&outer), level: Some(&level), filters: &[] });
         let (columns, exists) = Joining { context: self, level: &level, look, clauses, id }.only_group(true, &mut scope)?;
         exists.into_iter().for_each(|exists| level.filter(exists));
         let carried = outer.columns.iter().map(|expr| Output { expr: expr.clone(), name: String::new() });
@@ -891,14 +896,14 @@ impl<'a> Context<'a> {
     /// The names in an expression, also those that its subqueries use from the query that it's in.
     pub fn names_in(&self, expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Vec<ast::Expr>> {
         let named = scope.around().named;
-        let (used, _) = self.names_used(scope, |recorder| expression(expr, &mut NoColumns(Around { context: self, named, outer: Some(recorder), level: None })))?;
+        let (used, _) = self.names_used(scope, |recorder| expression(expr, &mut NoColumns(Around { context: self, named, outer: Some(recorder), level: None, filters: &[] })))?;
         Ok(used.into_iter().map(|used| used.name).collect())
     }
 
     /// Adds a query for those of some values for which all of these conditions are true.
     pub fn passing(&self, values: &Values, conditions: &[&ast::Expr], named: &[&ast::Cte]) -> Result<usize> {
         let (level, outer) = values.rows();
-        let mut scope = NoColumns(Around { context: self, named, outer: Some(&outer), level: Some(&level) });
+        let mut scope = NoColumns(Around { context: self, named, outer: Some(&outer), level: Some(&level), filters: &[] });
         for condition in conditions {
             level.filter(predicate(condition, &mut scope)?);
         }

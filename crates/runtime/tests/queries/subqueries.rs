@@ -543,9 +543,9 @@ fn all_kinds() {
         "SELECT id, (SELECT x FROM b WHERE b.k = a.k ORDER BY x, id LIMIT 1 OFFSET 1) FROM a",
         "SELECT id, (WITH t AS (SELECT x FROM b WHERE b.k = a.k) SELECT sum(x) FROM t) FROM a",
         "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k HAVING count(*) > 1) FROM a",
-        "SELECT id, (SELECT count(c.id) FROM b LEFT JOIN c ON c.k = b.k AND c.x > a.x WHERE b.k = a.k) FROM a",
         // A condition without columns, which mustn't be checked before grouping.
         "SELECT n FROM (SELECT count(*) AS n FROM a) AS t WHERE (SELECT count(*) FROM b) < 0",
+        "SELECT id, (SELECT count(c.id) FROM b LEFT JOIN c ON c.k = b.k AND c.x > a.x WHERE b.k = a.k) FROM a",
         // In
         "SELECT id FROM a WHERE x > (SELECT avg(x) FROM b WHERE b.k = a.k)",
         "SELECT (SELECT max(x) FROM b WHERE b.k = a.k) AS most, count(*) FROM a GROUP BY 1",
@@ -782,6 +782,12 @@ fn tables_that_use_the_ones_before() {
             format!("SELECT a.id, s.x, s.id FROM a JOIN LATERAL ({of}) AS s ON s.x < a.x"),
             format!("SELECT a.id, s.x, s.id FROM a LEFT JOIN LATERAL ({of}) AS s ON true"),
             format!("SELECT a.id, s.x, s.id FROM a LEFT JOIN ({of}) AS s ON s.x > 3 WHERE a.x > 0"),
+            // The condition of the join only decides about matches, also if it's about the left side.
+            format!("SELECT a.id, s.x, s.id FROM a LEFT JOIN LATERAL ({of}) AS s ON a.x > 5 AND s.x > 1 WHERE a.m > 0"),
+            // Conditions that can filter the rows before it, or have to wait for a join that adds rows without them.
+            format!("SELECT a.id, d.id, s.x FROM a LEFT JOIN LATERAL ({of}) AS s ON true LEFT JOIN d ON d.k = s.x WHERE a.x > 0 AND a.m IS NOT NULL"),
+            format!("SELECT a.id, d.id, s.x FROM a CROSS JOIN LATERAL ({of}) AS s RIGHT JOIN d ON d.id = a.id WHERE a.x IS NULL"),
+            format!("SELECT a.id, d.id, s.x FROM a CROSS JOIN LATERAL ({of}) AS s FULL JOIN d ON d.id = a.id AND d.x > 5 WHERE a.x IS NULL OR a.k = 3"),
             format!("SELECT a.id, d.id, s.x, s.id FROM d LEFT JOIN a ON a.id = d.k LEFT JOIN LATERAL ({of}) AS s ON true"),
             format!("SELECT a.id, d.id, s.x FROM a, LATERAL ({of}) AS s LEFT JOIN d ON d.k = s.x"),
             // DuckDB has an internal error if it doesn't need one of the columns.
@@ -835,6 +841,9 @@ fn conditions_of_joins() {
     }
     for condition in of_both {
         queries.extend([
+            format!("SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND {condition} WHERE a.x > 5 AND b.x IS NULL"),
+            format!("SELECT a.id, b.id, d.id FROM a LEFT JOIN b ON a.k = b.k AND {condition} RIGHT JOIN d ON d.id = a.id WHERE a.x IS NULL"),
+            format!("SELECT a.id, b.id, d.id FROM a JOIN b ON a.k = b.k AND {condition} JOIN d ON d.id = a.id WHERE a.x > 5 AND b.m > 1 AND d.m > a.m"),
             format!("SELECT a.id, b.id, d.id FROM d, a LEFT JOIN b ON a.k = b.k AND {condition} WHERE d.id = a.m"),
             format!("SELECT d.id, (SELECT count(b.id) + count(*) FROM a LEFT JOIN b ON a.k = b.k AND {condition} WHERE a.m = d.m) FROM d"),
             format!("SELECT d.id, (SELECT count(b.id) FROM a LEFT JOIN b ON a.k = b.k AND b.m = d.m AND {condition} WHERE a.id = d.id) FROM d"),
@@ -960,6 +969,9 @@ fn errors_that_no_outer_row_needs() {
     // A condition that fails for the third part, whose group is gone by then. So it can't be checked before grouping.
     let groups = "(SELECT k, count(*) AS n FROM sales GROUP BY k HAVING count(*) > 1) AS t";
     assert_eq!(run(&format!("SELECT k FROM {groups} WHERE 10 // (k - 3) <> 0 ORDER BY k")).unwrap(), [[Some(1)], [Some(2)]]);
+    // A condition that fails for the second part, which has no match. So it can't be checked before the subquery.
+    let first = "FROM parts, LATERAL (SELECT x FROM sales WHERE sales.k = parts.k AND sales.m < 3 ORDER BY x LIMIT 1) AS s";
+    assert_eq!(run(&format!("SELECT parts.k {first} WHERE 10 // (parts.k - 2) <> 0")).unwrap(), [[Some(1)]]);
 }
 
 #[test]
@@ -1109,6 +1121,26 @@ fn several_stored_results_need_memory() {
     };
     assert_eq!(run(200).unwrap(), [[Some(6 * 899_999)]]);
     assert_eq!(run(35).unwrap_err(), "the query needs more than the limit of 35 MB of memory");
+}
+
+/// A subquery with a limit for each outer row stores its rows before it knows which ones are the first. So `WHERE` has to come first,
+/// although a join runs before it in the text.
+#[test]
+fn outer_rows_are_filtered_first() {
+    let mut engine = Engine::new(Options { threads: 3, query_memory: 60 << 20, ..Default::default() });
+    let numbers: Vec<i64> = (0..5000).collect();
+    engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&numbers)), ("v".into(), MemoryColumn::int64(&numbers))]));
+    let count = |sql: &str| engine.query(sql).map(|result| rows(&result)[0][0].unwrap()).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let first_two = "(SELECT * FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 2) AS s";
+    assert_eq!(count(&format!("SELECT count(*) FROM t, LATERAL {first_two} WHERE t.id < 200")), 397);
+    assert_eq!(count(&format!("SELECT count(*) FROM t JOIN LATERAL {first_two} ON t.id < 200 AND s.v >= 0")), 397);
+    assert_eq!(count(&format!("SELECT count(*) FROM t LEFT JOIN LATERAL {first_two} ON true WHERE t.id < 200")), 398);
+    assert_eq!(count(&format!("SELECT count(*) FROM t JOIN t AS u ON t.id = u.id LEFT JOIN LATERAL {first_two} ON true WHERE u.v < 200 AND s.v IS NOT NULL")), 397);
+    assert_eq!(count("SELECT count((SELECT s.v FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 1)) FROM t WHERE t.id < 200"), 199);
+    assert_eq!(count("SELECT count(*) FROM t WHERE (SELECT s.v FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 1) >= 0 AND t.id < 200"), 199);
+    assert_eq!(count("SELECT count(*) FROM t LEFT JOIN t AS u ON t.id = u.id AND u.v > (SELECT s.v FROM t AS s WHERE s.id < t.id AND s.v < u.v ORDER BY s.id DESC LIMIT 1) WHERE t.id < 200"), 200);
+    // This one needs all pairs.
+    assert!(engine.query(&format!("SELECT count(*) FROM t, LATERAL {first_two}")).is_err());
 }
 
 // ---- Real data ----

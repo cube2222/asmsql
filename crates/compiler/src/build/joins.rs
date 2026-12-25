@@ -1,6 +1,6 @@
 //! Pipelines for queries with joins. See [`Joins`].
 
-use super::{Table, filter::{column, conditions, narrow}, links::CopiedLink};
+use super::{Table, filter::{column, conditions, narrow}, links::{CopiedLink, StoredOrder}};
 use crate::{
     Bounds, Column, ColumnSource, Comparison, Error, Expr, ExprKind, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
     PipelineColumn, Pipelines, Result, Scan, Schema, Stage, TextCondition, Type,
@@ -25,7 +25,7 @@ pub struct StoredStage {
     /// a match are needed as well.
     pub key: KeyRows,
     /// If it helps to sort the rows with the same key, the number to sort them by. Then it's also the last one of each key above.
-    pub order: Option<Expr>,
+    pub order: Option<StoredOrder>,
     /// The columns that are needed later: their numbers in the table, and their positions in the scan.
     pub columns: Vec<(usize, usize)>,
     /// Where the scan has the matches in other tables, by the number of these, and whether there was a match, by the number of the link.
@@ -73,13 +73,15 @@ impl Joins {
     /// The pipelines for a stage whose rows are stored.
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
         let schema = self.stage_schema(stage, finished);
-        let order = self.useful_order(stage, finished);
-        let keys: Vec<&Expr> = stage.keys.iter().map(|key| &self.keys[*key].of[&stage.table]).chain(&order).collect();
+        let (order, keeps_all) = (self.useful_order(stage, finished), self.keeps_all(stage, finished));
+        let mut keys: Vec<Expr> = stage.keys.iter().map(|key| self.keys[*key].of[&stage.table].clone()).collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.
-        let conditions = keys.iter().filter(|_| !self.keeps_all(stage, finished)).map(|key| (*key).clone().is_present()).collect();
+        let conditions = keys.iter().chain(&order).filter(|_| !keeps_all).map(|key| key.clone().is_present()).collect();
         let mut table = self.scan_with_lookups(&schema, stage, finished, conditions);
         let known = table.bounds.clone();
-        let key = table.key_rows(&keys, &known);
+        let order = order.and_then(|by| StoredOrder::new(by, keeps_all, &known));
+        keys.extend(order.as_ref().map(StoredOrder::number));
+        let key = table.key_rows(&keys.iter().collect::<Vec<_>>(), &known);
         let needed = self.needed_later(stage, finished).into_iter();
         let columns: Vec<(usize, usize)> = needed.map(|number| (number, table.column(&Expr::column(number, schema.columns[number].ty)))).collect();
         let (matches, marks) = self.matches(&mut table, stage, finished);
@@ -105,9 +107,11 @@ impl Joins {
     pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32) -> Result<LastStage> {
         let own_schema = self.stage_schema(stage, finished);
         let mut table = self.scan_with_lookups(&own_schema, stage, finished, vec![]);
+        let (matches, marks) = self.matches(&mut table, stage, finished);
+        let (links, covered) = self.copied_links(stage, &mut table, finished);
         let build = |most_rows: usize| {
             let schema = self.joined_schema(stage, finished, &table, most_rows, true);
-            Pipelines::new(&self.plan_over(schema, self.left_for_the_end(stage, finished)), hash_mask)
+            Pipelines::new(&self.plan_over(schema, self.left_for_the_end(stage, finished, &covered)), hash_mask)
         };
         let possible = self.most_rows(stage, finished);
         let (pipelines, most_rows) = match build(possible) {
@@ -115,9 +119,7 @@ impl Joins {
             Err(Error::Unsupported(_)) if possible > FEW_ROWS => (build(FEW_ROWS)?, Some(FEW_ROWS)),
             pipelines => (pipelines?, None),
         };
-        let (matches, marks) = self.matches(&mut table, stage, finished);
         let sources = self.sources(&pipelines.scan.columns, stage.table, &mut table, finished, &marks);
-        let links = self.copied_links(stage, &mut table, finished);
         let joined = self.joined_schema(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let rest_of = self.rest_of(stage);

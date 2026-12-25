@@ -45,7 +45,7 @@ pub use lookup::{Lookup, LookupBuffers};
 use crate::{
     ColumnType, Engine, Error, Input, Part, Result, Rows, Table,
     batch::{Batch, Filtering, Filters, TextKernels},
-    limit::QueryMemory,
+    limit::{QueryMemory, Reservation},
     memory::{self, StoredValues},
     schedule::{self, Cancel, Stop, in_parallel},
     sink::{BATCH, Sink},
@@ -61,7 +61,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use store::Kept;
-use table::{Layout, StoredTable};
+use table::{Layout, StoredColumn, StoredTable};
 
 /// How queries with joins run. Anything but the default is only for tests and experiments.
 #[derive(Clone)]
@@ -218,26 +218,33 @@ impl<'a> Run<'a> {
 
     /// Reads a table to mark the rows of a stored one that have a match. Returns how many of the latter are left.
     fn mark(&mut self, stage: &Stage, stored: usize) -> Result<usize> {
+        let (link, marks, rows, reservation) = self.marks(stage, stored)?;
+        let nothing = Finished { stage: stage.clone(), rows, most_matches: 0, order: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
+        self.finished.push(nothing);
+        self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1.add_marks(link, marks, reservation);
+        Ok(rows)
+    }
+
+    /// Returns the link that this is about, whether each row has a match, how many rows are left, and the memory for the marks.
+    fn marks(&self, stage: &Stage, stored: usize) -> Result<(usize, StoredColumn, usize, Reservation<'a>)> {
         let Run { joins, memory, cancel, .. } = *self;
         let MarkingStage { scan, link, condition } = &joins.marking_stage(stage, &self.finished);
         let table = find(&self.stored, stored);
         let check = condition.as_ref().map(|condition| Check::new(condition, table, scan, &[stored], &self.stored, memory)).transpose()?;
-        let marks = Marks::new(table, check.is_some());
-        let marking = Marking { table, matches: scan.columns.len() + scan.lookups.len() - 1, check, marks };
-        let across = JoinedColumns::new(&scan.joined, &self.stored, memory)?;
-        let filters = self.filters(scan, &across, marking.reads())?;
-        self.scan(stage, scan, &Stop::new(cancel), || Ok(marks::Worker::new(&marking, Batch::new(&filters, &scan.columns))))?;
-        let (column, marked) = marking.marks.column(table);
+        let marks = Marks::new(table, check.as_ref(), memory)?;
+        {
+            let marking = Marking { table, matches: scan.columns.len() + scan.lookups.len() - 1, check, marks: &marks };
+            let across = JoinedColumns::new(&scan.joined, &self.stored, memory)?;
+            let filters = self.filters(scan, &across, marking.reads())?;
+            self.scan(stage, scan, &Stop::new(cancel), || Ok(marks::Worker::new(&marking, Batch::new(&filters, &scan.columns))))?;
+        }
+        let (column, marked) = marks.column(table);
         let rows = match joins.links[*link].kind {
             LinkKind::Semi => marked,
             LinkKind::Anti => table.rows - marked,
             _ => table.rows,
         };
-        let nothing = Finished { stage: stage.clone(), rows, most_matches: 0, order: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
-        drop((filters, marking));
-        self.finished.push(nothing);
-        self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1.marks.push((*link, column));
-        Ok(rows)
+        Ok((*link, column, rows, marks.reservation))
     }
 
     /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.

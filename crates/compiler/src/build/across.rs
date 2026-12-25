@@ -20,7 +20,7 @@ impl Joins {
         others.flat_map(|other| self.single(&other.stage, finished)).chain([stage.table]).collect()
     }
 
-    fn tables_of(&self, expr: &Expr) -> BTreeSet<usize> {
+    pub(super) fn tables_of(&self, expr: &Expr) -> BTreeSet<usize> {
         expr.column_numbers().into_iter().map(|column| self.owner(column)).collect()
     }
 
@@ -77,9 +77,9 @@ impl Joins {
         stages.any(|stage| self.is_checked(condition, stage, finished))
     }
 
-    /// The conditions that are left for the end.
-    pub(super) fn left_for_the_end(&self, last: &Stage, finished: &[Finished]) -> Vec<Expr> {
-        let others = self.others.iter().filter(|condition| !self.is_checked_before_the_end(condition, last, finished));
+    /// The conditions that are left for the end. `covered` are those that hold anyway, because of how matches are copied.
+    pub(super) fn left_for_the_end(&self, last: &Stage, finished: &[Finished], covered: &[Expr]) -> Vec<Expr> {
+        let others = self.others.iter().filter(|condition| !self.is_checked_before_the_end(condition, last, finished) && !covered.contains(condition));
         // If the right side of a link comes last, everything else is below the table that it looks up.
         let last = if self.tables[last.table].side.is_some() { &find(self.rest_of(last).expect("it's an outer join"), finished).stage } else { last };
         let keys = (0..self.keys.len()).flat_map(|key| {

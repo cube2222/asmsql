@@ -85,9 +85,11 @@ impl<'a> Progress<'a> {
         let Joins { tables, links, .. } = self.joins;
         let keys = &self.stored(other).filter(|_| self.waiting.contains(&other) && !self.marked.contains(&other))?.keys;
         if tables[table].side == tables[other].side {
-            // On the right side of a link, nothing is compared later.
-            let is_root = |link: usize| links[link].right == other || !self.shared(other).is_subset(keys);
-            return (keys.is_subset(&self.joins.keys_of(table)) && !tables[other].side.is_some_and(is_root)).then_some(None);
+            // On the right side of a link and on both sides of a full join, nothing is compared later.
+            let is_compared_later = tables[other].side.is_none() && !links.iter().any(|link| link.kind == LinkKind::Full);
+            let is_root = tables[other].side.is_some_and(|link| links[link].right == other);
+            let has_all = is_compared_later || !is_root && self.shared(other).is_subset(keys);
+            return (keys.is_subset(&self.joins.keys_of(table)) && has_all).then_some(None);
         }
         let link = self.joins.link_between(table, other)?;
         let Link { kind, ref left, right, ref keys, outer, .. } = links[link];

@@ -26,7 +26,7 @@ mod sort;
 mod text;
 pub mod zstd;
 
-pub use build::{CopiedLink, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, SampledTable, StoredStage};
+pub use build::{CopiedLink, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, SampledTable, StoredOrder, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
@@ -42,7 +42,7 @@ pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, 
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Concat, Field, FieldType, FirstKey, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeFilter, RowFilter, Scan, Select, Step, TextPart, Totals, Value, Ways,
+    Pipelines, RangeEnd, RangeFilter, RowFilter, Scan, Select, Step, TextPart, Totals, Value, Ways,
 };
 pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,

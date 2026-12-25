@@ -12,7 +12,7 @@ use crate::{
     limit::QueryMemory,
     sink::{BATCH, NO_STATE},
 };
-use compiler::{ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, Scan};
+use compiler::{ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, RangeEnd, Scan};
 
 /// What all threads share.
 pub struct Check<'a> {
@@ -27,9 +27,10 @@ pub struct Check<'a> {
 struct Range<'a> {
     ends: KeyKernel<'a>,
     sources: Sources<'a>,
-    /// Whether the ends are included.
-    from: Option<bool>,
-    to: Option<bool>,
+    from: Option<RangeEnd>,
+    to: Option<RangeEnd>,
+    /// Rows from this number on are never in it.
+    null: Option<i64>,
 }
 
 struct Filter<'a> {
@@ -44,7 +45,7 @@ impl<'a> Check<'a> {
         let sources = |sources, columns| Sources::new(sources, &TextKernels::new(columns), scan.columns.len(), tables, stored, memory);
         let range = pairs.range.as_ref().map(|range| {
             let sources = sources(&range.sources, &range.ends.pipeline.columns)?;
-            Ok::<_, crate::Error>(Range { ends: KeyKernel::new(&range.ends), sources, from: range.from, to: range.to })
+            Ok::<_, crate::Error>(Range { ends: KeyKernel::new(&range.ends), sources, from: range.from, to: range.to, null: range.null })
         });
         let filter = pairs.filter.as_ref().map(|filter| {
             let columns = &filter.scan.columns[..];
@@ -52,6 +53,11 @@ impl<'a> Check<'a> {
             Ok::<_, crate::Error>(Filter { filters, columns, sources: sources(&filter.sources, columns)? })
         });
         Ok(Check { table, range: range.transpose()?, filter: filter.transpose()?, tables: tables.len() })
+    }
+
+    /// Whether there's something to check for each pair. Otherwise, all rows in the range match.
+    pub fn has_filter(&self) -> bool {
+        self.filter.is_some()
     }
 
     /// What is needed of the scan, by its position.
@@ -109,7 +115,7 @@ impl<'a> Checker<'a> {
     /// Finds the rows of the stored table that can match some others, given the numbers of their keys. If these are sorted, this returns
     /// other keys and other starts, which only have the rows in the right range.
     pub fn candidates<'k>(&'k mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, keys: &'k [u32]) -> Result<(&'k [u32], Option<&'k [u32]>)> {
-        let Check { table, range: Some(Range { ends, sources, from, to }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
+        let Check { table, range: Some(Range { ends, sources, from, to, null }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
         let (starts, order) = table.starts().zip(table.order()).expect("it's sorted");
         let Ends { picked, numbers, rows: with_ends, starts: found, keys: positions } = &mut self.ends;
         let mut joined = JoinedBatch { sources, scan, rows, picked, positions: &mut self.positions };
@@ -129,12 +135,18 @@ impl<'a> Checker<'a> {
             }
             let (first, last) = (starts[key] as usize, starts[key + 1] as usize);
             let values = &order[first..last];
-            let start = from.map_or(0, |included| values.partition_point(|value| *value < ends_of_row[0] || !included && *value == ends_of_row[0]));
-            let end = to.map_or(values.len(), |included| {
-                let to = ends_of_row[ends_of_row.len() - 1];
-                values.partition_point(|value| *value < to || included && *value == to)
-            });
-            (found[2 * row], found[2 * row + 1]) = ((first + start) as u32, (first + end.max(start)) as u32);
+            // How many rows are before an end, with or without those that are equal to it.
+            let before = |values: &[i64], RangeEnd { offset, .. }: RangeEnd, end: i64, with_equal: bool| {
+                let is_before = |value: &i64| null.is_none_or(|null| *value < null) && (*value + offset < end || with_equal && *value + offset == end);
+                values.partition_point(is_before)
+            };
+            let start = from.map_or(0, |from| before(values, from, ends_of_row[0], !from.is_included));
+            let values = &values[start..];
+            let count = match to {
+                Some(to) => before(values, *to, ends_of_row[ends_of_row.len() - 1], to.is_included),
+                None => null.map_or(values.len(), |null| values.partition_point(|value| *value < null)),
+            };
+            (found[2 * row], found[2 * row + 1]) = ((first + start) as u32, (first + start + count) as u32);
         }
         positions.clear();
         positions.extend((0..rows.count as u32).map(|row| 2 * row));

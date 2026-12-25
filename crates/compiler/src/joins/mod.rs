@@ -9,9 +9,8 @@
 //! ```
 //!
 //! - `tree.rs` makes the tree of joins simpler, and `split.rs` finds out which conditions are about a single table, and what has to be
-//!   the same in several of them. `implied.rs` finds what else follows from these for single tables, and
-//!   `equal.rs` what can be a key.
-//!   If a part of the tree has to run on its own first, `separate.rs` makes a plan for it.
+//!   the same in several of them. `equal.rs` says what can be a key, and `implied.rs` finds what else follows from these for single
+//!   tables. If a part of the tree has to run on its own first, `separate.rs` makes a plan for it.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
 //!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows. What's possible is
 //!   in `progress.rs`.
@@ -41,7 +40,7 @@ mod tree;
 pub use progress::Progress;
 pub use rule::{Estimates, Left};
 
-use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange, Type};
+use crate::{Bounds, Expr, Pipelines, Plan, Schema, StoredOrder, TextRange, Type};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -166,8 +165,8 @@ pub struct Finished {
     pub rows: usize,
     /// The most rows that have the same key.
     pub most_matches: usize,
-    /// What the rows with the same key are sorted by, if they are. It's a number of this table.
-    pub order: Option<Expr>,
+    /// What the rows with the same key are sorted by, if they are.
+    pub order: Option<StoredOrder>,
     /// Roughly how many nanoseconds it takes to look up a key.
     pub lookup_time: f64,
     /// What's known about the values of its keys. See [`Stage::keys`].
@@ -376,7 +375,7 @@ mod tests {
     /// They are checked where they meet for the first time.
     #[test]
     fn conditions_about_several_tables() {
-        let from = "a, b, c, d WHERE a.x = b.x AND b.y = c.y AND c.z = d.z AND a.z < b.z AND a.y < d.y AND a.z + d.x > 7";
+        let from = "a, b, c, d WHERE a.x = b.x AND b.y = c.y AND c.z = d.z AND a.z < b.z AND a.y < d.y AND a.z * d.x * d.z > 7";
         let joins = joins(from, &[("a", 10), ("b", 20), ("c", 30), ("d", 40)]);
         let stages = joins.smallest_first(&[], None, &Sizes(&joins));
         assert_eq!(stages.iter().map(|stage| stage.table).collect::<Vec<_>>(), [0, 1, 2, 3]);

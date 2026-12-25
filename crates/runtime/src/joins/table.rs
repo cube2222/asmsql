@@ -171,6 +171,12 @@ impl<'a> StoredTable<'a> {
         self.key_values[at].clone()
     }
 
+    /// Adds whether a link has a match, for each row.
+    pub fn add_marks(&mut self, link: usize, marks: StoredColumn, reservation: Reservation<'a>) {
+        self.marks.push((link, marks));
+        self._reservations.push(reservation);
+    }
+
     /// See [`Places::starts`].
     pub fn starts(&self) -> Option<&[u32]> {
         self.starts.as_deref()

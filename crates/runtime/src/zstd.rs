@@ -117,7 +117,7 @@ mod random_zstd;
 #[cfg(test)]
 pub mod tests {
     pub use super::random_zstd::compress;
-    use super::*;
+    use super::{random_zstd, *};
     use crate::{
         parquet::content::FIRST_STEP,
         snappy::tests::{Guarded, Random, samples},
@@ -176,6 +176,27 @@ pub mod tests {
             };
             unsafe { finish(&mut guarded.iter().map(task).collect::<Vec<_>>()) };
             assert!(pages.iter().zip(&guarded).all(|((_, sample), (_, (_, out)))| sample == out), "pages {i}");
+        }
+    }
+
+    /// One kernel needs 8 bytes of output before it starts. Two sequences can have fewer.
+    #[test]
+    fn short_sequences_at_the_start() {
+        let mut data = vec![b'a'; 7];
+        let mut sequences = vec![random_zstd::sequence(1, 1, 3), random_zstd::sequence(1, 0, 3)];
+        // The next one can't refer to 8 bytes before yet.
+        data.extend(b"bcaaaaa");
+        sequences.push(random_zstd::sequence(7, 2, 5));
+        for i in 0..1000 {
+            data.push(i as u8);
+            data.extend_from_within(data.len() - 8..data.len() - 1);
+            sequences.push(random_zstd::sequence(8, 1, 7));
+        }
+        sequences.push(random_zstd::sequence(0, 0, 0));
+        for seed in 0..20 {
+            let mut random = Random(seed);
+            let page = random_zstd::with_matches(&data, &sequences, &mut |n| random.below(n));
+            check(&page, &data, &format!("seed {seed}"));
         }
     }
 

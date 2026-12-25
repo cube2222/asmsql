@@ -28,8 +28,9 @@ const LITERALS_SLACK: usize = 32;
 /// How many rounds a kernel for pairs decodes at once.
 const MOST_ROUNDS: usize = 256;
 
-/// How many tables of each kind there can be: one for each block that is decoded at once, and one from before that.
-const TABLES: usize = LANES + 1;
+/// How many tables of each kind there are. If the first of the blocks that are decoded at once uses an earlier one, only the others can
+/// have new ones.
+const TABLES: usize = LANES;
 
 /// Decompresses one page after the other. It only has memory that's used again for the next blocks.
 pub struct Decoder {

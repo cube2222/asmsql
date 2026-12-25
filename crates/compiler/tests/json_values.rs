@@ -88,7 +88,7 @@ fn node(depth: usize, escapes: bool, random: &mut Random) -> Node {
             Node { text: plain.clone(), plain: Some(plain), values: Values::None }
         }
         3..6 => {
-            let others = ["12", " 7 ", "-1.25", "2020-02-29", "2020-02-30", "2020-01-31 10:20:30.5", "2020-01-31T10:20:30Z", "true", "no", "x", "", "1e3", "nan"];
+            let others = ["12", " 7 ", "-1.25", "2020-02-29", "2020-02-30", "2020-01-31 10:20:30.5", "2020-01-31T10:20:30Z", "true", "no", "x", "", "1e3", "nan", "7,5", "12]", "3}"];
             let plain = if random.below(3) == 0 { random.pick(&others).to_string() } else { words(random) };
             let all = escapes_all(random);
             Node { text: string(&plain, all, random), plain: Some(plain), values: Values::None }
@@ -159,7 +159,7 @@ struct Views {
 
 impl Views {
     fn new(strings: &[Vec<u8>], random: &mut Random) -> Views {
-        let mut slack = |len: usize| random.pick(&[&b"\"a\":1,"[..], b"}", b"]", b"\"", b"\\", b"\n", b" ", b"{\"key\":", b"5", b",", b":"]).iter().cycle().take(len).copied().collect::<Vec<u8>>();
+        let mut slack = |len: usize| random.pick(&[&b"\"a\":1,"[..], b"}", b"]", b"\"", b"\\", b"\n", b" ", b"{\"key\":", b"5", b",", b":", b".", b"e5"]).iter().cycle().take(len).copied().collect::<Vec<u8>>();
         let memory: Vec<Vec<u8>> = strings.iter().map(|text| [&text[..], &slack(TEXT_SLACK)].concat()).collect();
         let mut views: Vec<Text> = memory.iter().zip(strings).map(|(memory, text)| Text::new(&memory[..text.len()])).collect();
         views.extend(slack(TEXT_SLACK).as_chunks::<16>().0.iter().map(|bytes| Text { first: u64::from_le_bytes(bytes[..8].try_into().unwrap()), rest: u64::from_le_bytes(bytes[8..].try_into().unwrap()) }));

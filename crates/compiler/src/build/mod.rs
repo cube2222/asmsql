@@ -15,7 +15,7 @@ mod states;
 mod steps;
 mod totals;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Type, Value, json_values::MOST_TOGETHER};
+use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
 use facts::Facts;
 pub use joins::{LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
@@ -190,9 +190,6 @@ struct Table<'a> {
     of_query: Option<OfQuery<'a>>,
     /// Whether the loops that are made now only get the rows that are left after these.
     after_filters: bool,
-    /// See [`Scan::first_filters`] and [`Scan::has_checks`].
-    first_filters: usize,
-    has_checks: bool,
 }
 
 impl Table<'_> {
@@ -224,8 +221,6 @@ impl Table<'_> {
             joined: vec![],
             of_query: None,
             after_filters: false,
-            first_filters: 0,
-            has_checks: false,
         };
         (table, [safe, others])
     }
@@ -233,14 +228,8 @@ impl Table<'_> {
     /// Makes one pipeline for all conditions on numbers, one for each that needs text, and a last one for those that can
     /// fail. That one is protected by all others, which don't rely on each other, so that they can run in any order.
     fn make_filters(&mut self, safe: Vec<Expr>, others: Vec<Expr>) {
-        let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. } | ExprKind::Concat(_)) || input.compares_texts());
-        let (texts, numbers): (Vec<Expr>, Vec<Expr>) = safe.iter().cloned().partition(is_text);
-        let schema = self.schema;
-        for predicates in [numbers].into_iter().chain(texts.into_iter().map(|expr| vec![expr])) {
-            self.make_filter(&predicates, &|number| schema.columns[number].bounds());
-        }
-        self.any_order = self.filters.len();
-        let known = filter::narrow(&safe, schema.columns.iter().map(|column| column.bounds()).collect());
+        self.filter_in_any_order(&safe);
+        let known = filter::narrow(&safe, self.schema.columns.iter().map(|column| column.bounds()).collect());
         // Text is put together before a filter runs, so whatever comes before it has to rule out rows on its own.
         if others.iter().any(Expr::has_concat) {
             others.iter().for_each(|expr| self.make_filter(std::slice::from_ref(expr), &|number| known[number]));
@@ -249,28 +238,23 @@ impl Table<'_> {
         }
     }
 
-    /// Adds conditions that may fail for the rows that pass the filter so far, and calculations that the query fails for if they do.
-    fn check(&mut self, conditions: &[Expr], checks: &[Expr]) {
-        let known = self.bounds.clone();
-        let known = |number: usize| known[number];
-        let mut steps = Steps::default();
-        // Without any conditions, it keeps all rows.
-        let conditions = conditions.iter().cloned().reduce(Expr::and).unwrap_or(Expr::constant(1, Type::Boolean));
-        steps.keep(&conditions.simplified(&known), &mut |steps, input| self.input(steps, input, input.bounds(&known)));
-        for check in checks {
-            steps.expression(&check.simplified(&known), &mut |steps, input| self.input(steps, input, input.bounds(&known)));
+    fn filter_in_any_order(&mut self, conditions: &[Expr]) {
+        let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. } | ExprKind::Concat(_)) || input.compares_texts());
+        let (texts, numbers): (Vec<Expr>, Vec<Expr>) = conditions.iter().cloned().partition(is_text);
+        let schema = self.schema;
+        for predicates in [numbers].into_iter().chain(texts.into_iter().map(|expr| vec![expr])) {
+            self.make_filter(&predicates, &|number| schema.columns[number].bounds());
         }
-        self.has_checks = !checks.is_empty();
-        self.first_filters = self.filters.len() + self.has_checks as usize;
-        self.add_filter(steps, Input::Batch);
         self.any_order = self.filters.len();
     }
 
-    /// Adds more conditions to the filter, none of which can fail. The scan doesn't skip anything because of them.
-    fn filter_more(&mut self, more: Vec<Expr>) {
-        self.bounds = filter::narrow(&more, std::mem::take(&mut self.bounds));
-        self.filter.extend(more.iter().cloned());
-        self.make_filters(more, vec![]);
+    /// Adds conditions that can fail, but don't have to wait for all others. The scan doesn't skip anything because of them.
+    fn filter_more(&mut self, conditions: &[Expr]) {
+        let schema = self.schema;
+        let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.simplified(&|number| schema.columns[number].bounds())).collect();
+        self.filter_in_any_order(&conditions);
+        self.bounds = filter::narrow(&conditions, std::mem::take(&mut self.bounds));
+        self.filter.extend(conditions);
     }
 
     fn make_filter(&mut self, predicates: &[Expr], known: &dyn Fn(usize) -> Bounds) {
@@ -292,11 +276,11 @@ impl Table<'_> {
 
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
-        let Table { columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, first_filters, has_checks, .. } = self;
-        let is_filtered = !self.filter.is_empty() || !filters.is_empty() || !lookups.is_empty();
+        let Table { columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, .. } = self;
+        let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
-        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, first_filters, has_checks, lookups, joined, enough: None, can_end_early: false, best_first: None }
+        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, best_first: None }
     }
 
     /// Whether putting text together can fail, which happens before any pipeline that needs it.

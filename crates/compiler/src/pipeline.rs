@@ -74,12 +74,8 @@ pub struct Scan {
     /// How many of the first filters can run in any order. The others rely on what these have ruled out, so they come after
     /// them, in this order.
     pub any_order: usize,
-    /// Apart from this many of them, which come before all others and before any lookup, in this order. Whatever follows may rely on them.
-    pub first_filters: usize,
-    /// Whether the last one of these also fails the query for some rows. Then all rows that get there have to be read, whatever other tables
-    /// have.
-    pub has_checks: bool,
-    /// These are filters as well, which can also run in any order. Only for queries with joins.
+    /// These are filters as well, which can also run in any order. Only for queries with joins. Then some of these filters and the keys of
+    /// lookups can fail, but that only counts for rows that no other one rules out.
     pub lookups: Vec<Lookup>,
     /// What the last filters need of the tables in which rows were looked up. The positions of these come after all lookups.
     pub joined: Vec<JoinedColumn>,
@@ -724,15 +720,6 @@ impl Kind {
             Kind::Rows(select) => select.output.order.is_none() && select.output.limit.is_some(),
             Kind::Groups(grouped) => grouped.enough.is_some(),
             Kind::Totals(_) => false,
-        }
-    }
-
-    /// Doesn't stop as soon as there are enough rows, because something can fail for the others.
-    pub fn reads_all(&mut self) {
-        match self {
-            Kind::Rows(select) => select.output.can_fail = true,
-            Kind::Groups(grouped) => grouped.enough = None,
-            Kind::Totals(_) => {}
         }
     }
 

@@ -943,12 +943,6 @@ impl Expr {
     /// This decides what runs first, and then rules out rows for everything else. Dates and timestamps that are calculated from
     /// others should be among that, so it doesn't count that this fails if they are hundreds of thousands of years away.
     pub fn is_fallible(&self) -> bool {
-        let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict());
-        !is_known && (self.fails_on_its_own() || self.parts().iter().any(|part| part.is_fallible()))
-    }
-
-    /// The same without what it's made of.
-    pub fn fails_on_its_own(&self) -> bool {
         const DAYS: i64 = 200_000 * 365;
         let columns = self.columns();
         let any = |number: usize| {
@@ -959,7 +953,8 @@ impl Expr {
                 (ty, _) => ty.map_or(Bounds::ANY, |ty| ty.limits()),
             }
         };
-        self.can_fail_itself(&any)
+        let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict());
+        !is_known && (self.can_fail_itself(&any) || self.parts().iter().any(|part| part.is_fallible()))
     }
 
     /// A condition where only what makes it true matters, so that a null is the same as false.

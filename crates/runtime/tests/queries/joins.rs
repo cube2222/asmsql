@@ -4,7 +4,7 @@ use crate::{common::*, memory::table};
 use compiler::DAY;
 use runtime::{Cancel, Engine, Error, Filtering, Finished, JoinOptions, JoinRule, Joins, KeyFilters, MemoryColumn, MemoryTable, Options, Stage, Tables, Type};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -524,6 +524,64 @@ fn copies_count_for_sums() {
         assert_eq!(run(2, 3, sql).unwrap().last().unwrap().last(), Some(&Some(6 * large as i128)), "{sql}");
         assert_eq!(run(2, 4, sql).unwrap_err(), "the result of a sum doesn't fit in 64 bits", "{sql}");
         assert_eq!(run(4, 2, sql).unwrap_err(), "the result of a sum doesn't fit in 64 bits", "{sql}");
+    }
+}
+
+/// Tables that several threads build, with keys that are close together or far apart, repeat or not, and have one or more columns.
+#[test]
+fn large_tables() {
+    const ROWS: usize = 120_000;
+    // Spreads the bits of a number, and never returns the same one for two of them.
+    let far = |i: i64| (i.wrapping_mul(0x5851_f42d_4c95_7f2d) ^ 0x1234_5678).swap_bytes();
+    let shuffled = |i: usize| (i * 7919 % ROWS) as i64;
+    let mut random = Random(1);
+    let kinds: [(&str, Vec<i64>); 7] = [
+        ("every number", (0..ROWS).map(shuffled).collect()),
+        ("some numbers", (0..ROWS).map(|i| shuffled(i) * 30 - 1_000_000).collect()),
+        ("far apart", (0..ROWS).map(|i| far(shuffled(i))).collect()),
+        ("several rows each", (0..ROWS).map(|_| random.below(ROWS / 4) as i64).collect()),
+        ("several rows each, far apart", (0..ROWS).map(|_| far(random.below(ROWS / 4) as i64)).collect()),
+        ("one with many rows", (0..ROWS).map(|i| far(if i % 3 == 0 { 0 } else { i as i64 })).collect()),
+        ("extremes", (0..ROWS as i64).map(|i| if i % 2 == 0 { i64::MIN + i } else { i64::MAX - i }).collect()),
+    ];
+    let default = JoinOptions::default();
+    let mut engines = vec![("default", default.clone())];
+    engines.extend(KINDS.map(|(tables, filters)| ("forced", JoinOptions { tables, filters, ..default.clone() })));
+    for (name, stored) in kinds {
+        let mut values: HashMap<i64, (i128, i128)> = HashMap::new();
+        for (i, key) in stored.iter().enumerate() {
+            let (count, sum) = values.entry(*key).or_default();
+            (*count, *sum) = (*count + 1, *sum + i as i128);
+        }
+        let most = values.values().map(|(count, _)| *count).max().unwrap();
+        // How many rows of the other table have a match, out of 100.
+        for hits in [3, 100] {
+            // With many matches, few rows are enough.
+            let rows = if most > 1000 { 3000 } else { 5 * ROWS };
+            let looked_up: Vec<i64> = (0..rows).map(|_| if random.below(100) < hits { stored[random.below(ROWS)] } else { far(random.next() as i64 | 1 << 62) }).collect();
+            let matches = || looked_up.iter().filter_map(|key| values.get(key));
+            let expected = vec![vec![Some(matches().map(|(count, _)| count).sum::<i128>()), Some(matches().map(|(_, sum)| sum).sum::<i128>())]];
+            let table = |keys: &[i64]| {
+                let columns = [
+                    ("k", MemoryColumn::int64(keys)),
+                    ("low", MemoryColumn::int64(&keys.iter().map(|key| key & 0xffff).collect::<Vec<_>>())),
+                    ("high", MemoryColumn::int64(&keys.iter().map(|key| key >> 16).collect::<Vec<_>>())),
+                    ("s", MemoryColumn::text(&keys.iter().map(|key| Some(if key % 2 == 0 { key.to_string() } else { format!("a longer one: {key}") })).collect::<Vec<_>>())),
+                    ("v", MemoryColumn::int64(&(0..keys.len() as i64).collect::<Vec<_>>())),
+                ];
+                columns.map(|(name, column)| (name.to_string(), column)).to_vec()
+            };
+            let (a, b) = (table(&looked_up), table(&stored));
+            for (kind, joins) in &engines {
+                let mut engine = Engine::new(Options { threads: 4, joins: JoinOptions { rule: with_last(0), ..joins.clone() }, ..Default::default() });
+                engine.add("a", MemoryTable::new(a.clone()));
+                engine.add("b", MemoryTable::new(b.clone()));
+                for keys in ["k", "s", "low, high", "s, k"] {
+                    let sql = format!("SELECT count(*), sum(b.v) FROM a JOIN b USING ({keys})");
+                    assert_eq!(self::rows(&engine.query(&sql).unwrap()), expected, "{sql} with {name}, {hits}% match, {kind} {:?} {:?}", joins.tables, joins.filters);
+                }
+            }
+        }
     }
 }
 

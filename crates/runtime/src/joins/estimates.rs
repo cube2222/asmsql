@@ -12,7 +12,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, KeyRows, Left, ROWS_PER_STEP, SampledTable, Text};
+use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Text};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -87,6 +87,9 @@ impl Keys {
 impl Estimates for Asked<'_, '_> {
     fn most(&self, Left { table, checked }: &Left) -> usize {
         let Run { tables, joins, finished, .. } = self.run;
+        if let Some(rows) = self.run.rows_of(*table) {
+            return rows;
+        }
         match &*tables[*table] {
             Table::Parquet(parquet) => parquet.needed_rows(&joins.skipping(*table, checked, finished)),
             _ => joins.tables[*table].schema.estimated_rows,
@@ -98,7 +101,7 @@ impl Estimates for Asked<'_, '_> {
         let rows = |left: &Left| {
             let most = self.most(left) as f64;
             let mut samples = self.samples.0.borrow_mut();
-            samples.get_mut(&left.table).and_then(Option::as_mut).map_or(most, |sample| sample.rows_left(self.run, &left.checked).min(most))
+            samples.get_mut(&left.table).and_then(Option::as_mut).map_or(most, |sample| sample.rows_left(self.run, left.table, &left.checked).min(most))
         };
         left.iter().map(rows).collect()
     }
@@ -113,7 +116,7 @@ impl Estimates for Asked<'_, '_> {
     fn reading_texts(&self, Left { table, checked }: &Left, rows: f64) -> f64 {
         let Run { tables, joins, finished, .. } = self.run;
         let (texts, Table::Parquet(parquet)) = (joins.texts_after_filter(*table), &*tables[*table]) else { return 0.0 };
-        if texts.is_empty() {
+        if texts.is_empty() || self.run.rows_of(*table).is_some() {
             return 0.0;
         }
         let (parts, bytes) = parquet.needed_size(&joins.skipping(*table, checked, finished), &texts);
@@ -145,7 +148,7 @@ impl<'a> Asked<'_, 'a> {
     /// Whether it takes a sample to say something about these rows. If it's all of them, there's no need for that.
     fn is_missing(&self, Left { table, checked }: &Left) -> bool {
         let is_all = checked.is_empty() && self.run.joins.tables[*table].filter.is_empty();
-        !is_all && !self.samples.0.borrow().contains_key(table)
+        !is_all && self.run.rows_of(*table).is_none() && !self.samples.0.borrow().contains_key(table)
     }
 
     /// Of all these tables at the same time. `checked` is only used to leave out what can't have a match.
@@ -163,6 +166,12 @@ impl<'a> Asked<'_, 'a> {
 }
 
 impl<'a> Run<'a> {
+    /// How many rows of a table are left, if it's stored already.
+    fn rows_of(&self, table: usize) -> Option<usize> {
+        let is_about = |finished: &&Finished| finished.stage.table == table && !finished.stage.keys.is_empty() || finished.stage.marks == Some(table);
+        self.finished.iter().rfind(is_about).map(|finished| finished.rows)
+    }
+
     fn sample(&self, table: usize, SampledTable { scan, keys }: &SampledTable) -> Result<Sample<'a>> {
         let Run { engine, memory, .. } = *self;
         let kernels: Vec<KeyKernel> = keys.iter().map(|(_, key)| KeyKernel::new(key)).collect();
@@ -310,13 +319,17 @@ impl<'a> Sample<'a> {
     }
 
     /// About how many rows of the table pass its filter, and have a match in all of these tables.
-    fn rows_left(&mut self, run: &Run, checked: &[usize]) -> f64 {
+    fn rows_left(&mut self, run: &Run, of: usize, checked: &[usize]) -> f64 {
         for table in checked {
             if !self.matches.contains_key(table) {
-                let finished = run.finished.iter().find(|finished| finished.stage.table == *table).expect("it's finished");
+                let finished = compiler::find_finished(*table, &run.finished);
                 let (rows, keys) = self.together(&finished.stage.keys);
-                let mut matches = vec![false; self.kept];
-                unsafe { find(&run.stored, *table).look_up(&keys, |key, _| matches[rows[key]] = true) };
+                let needs_match = run.joins.needs_match(of, *table);
+                // If they mustn't have a match, all others are left, and if it doesn't matter, all of them.
+                let mut matches = vec![needs_match != Some(true); self.kept];
+                if let Some(needs_match) = needs_match {
+                    unsafe { find(&run.stored, *table).look_up(&keys, |key, _| matches[rows[key]] = needs_match) };
+                }
                 self.matches.insert(*table, matches);
             }
         }

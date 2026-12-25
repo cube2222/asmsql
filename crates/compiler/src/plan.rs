@@ -199,6 +199,8 @@ pub enum JoinInput {
     Present(usize),
     /// The column of a [`JoinKind::Mark`] or [`JoinKind::In`], which has the number of this input.
     Match,
+    /// The same, if a condition has decided about it already.
+    Known(bool),
 }
 
 impl JoinInput {

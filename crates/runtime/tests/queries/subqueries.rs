@@ -417,6 +417,80 @@ fn values_in_all_places() {
     ]);
 }
 
+/// All that connects these with the query around them are equalities.
+#[test]
+fn connected_by_equalities() {
+    compare_fixed("equalities", &[
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k)",
+        "SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE b.k = a.k AND b.x > 5)",
+        "SELECT id FROM a WHERE k IN (SELECT k FROM b)",
+        "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)",
+        "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE k IS NOT NULL)",
+        "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE false)",
+        "SELECT id FROM a WHERE k IN (SELECT m FROM b WHERE b.k = a.k)",
+        "SELECT id FROM a WHERE x NOT IN (SELECT x FROM b WHERE b.k = a.k)",
+        "SELECT id, k IN (SELECT k FROM b), k NOT IN (SELECT m FROM b WHERE b.k = a.k), EXISTS (SELECT * FROM b WHERE b.k = a.k) FROM a",
+        "SELECT id FROM a WHERE (k, m) IN (SELECT k, m FROM b)",
+        "SELECT id FROM a WHERE (k, m) NOT IN (SELECT k, m FROM b WHERE b.s = a.s)",
+        "SELECT id FROM a WHERE x > 10 OR EXISTS (SELECT * FROM b WHERE b.k = a.k) OR k IN (SELECT m FROM c)",
+        "SELECT id FROM a WHERE x > (SELECT avg(x) FROM b WHERE b.k = a.k)",
+        "SELECT id, (SELECT max(x) FROM b WHERE b.k = a.k), (SELECT count(*) FROM b WHERE b.k = a.k), (SELECT count(x) + 1 FROM b WHERE b.k = a.k AND b.m = a.m) FROM a",
+        "SELECT id, (SELECT a.x + sum(b.x) FROM b WHERE b.k = a.k), (SELECT coalesce(sum(x), a.id) FROM b WHERE b.k = a.k) FROM a",
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k HAVING count(*) > 2), (SELECT count(*) FROM b WHERE b.k = a.k HAVING sum(x) > a.x) FROM a",
+        "SELECT id, (SELECT max(x) FROM b WHERE b.k = a.k + 1), (SELECT max(b.x) FROM b, c WHERE b.k = a.k AND b.m = c.m) FROM a",
+        "SELECT id, (SELECT min(s) FROM b WHERE a.k = b.k), (SELECT max(day) FROM b WHERE b.s = a.s) FROM a",
+        "SELECT id, (SELECT count(DISTINCT x) FROM b WHERE b.k = a.k) FROM a",
+        "SELECT CASE WHEN (SELECT count(*) FROM b WHERE b.k = a.k) > 2 THEN 'many' WHEN EXISTS (SELECT * FROM c WHERE c.k = a.k) THEN 'few' ELSE 'none' END, count(*) FROM a GROUP BY 1",
+        "SELECT sum((SELECT max(x) FROM b WHERE b.k = a.k)), max((SELECT s FROM c WHERE c.id = a.id)) FROM a",
+        "SELECT (SELECT max(x) FROM b WHERE b.k = a.k) AS most, count(*) FROM a GROUP BY most",
+        "SELECT id FROM a ORDER BY (SELECT max(x) FROM b WHERE b.k = a.k), id LIMIT 5",
+        "SELECT k, (SELECT max(x) FROM b WHERE b.k = a.k) FROM a GROUP BY k",
+        "SELECT k, sum(x) FROM a GROUP BY k HAVING sum(x) > (SELECT max(x) FROM b WHERE b.k = a.k)",
+        "SELECT k, count(*) FROM a GROUP BY k HAVING EXISTS (SELECT * FROM b WHERE b.k = a.k) AND count(*) > 1 ORDER BY (SELECT count(*) FROM c WHERE c.m = a.k), k",
+        "SELECT id, (SELECT x FROM b WHERE b.id = a.id), (SELECT coalesce(b.x, a.x) FROM b WHERE b.id = a.id), (SELECT 5 FROM b WHERE b.id = a.id) FROM a",
+        "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.x > (SELECT avg(x) FROM c WHERE c.k = a.k AND c.m = b.m)",
+        "SELECT id FROM a WHERE k IN (SELECT k FROM b GROUP BY k HAVING count(*) > 2)",
+        "SELECT id FROM a WHERE m IN (SELECT m FROM b WHERE b.k = a.k GROUP BY m HAVING sum(x) > 3)",
+        "SELECT id FROM a WHERE x IN (SELECT max(x) FROM b WHERE b.k = a.k)",
+        "SELECT id FROM a WHERE x IN (SELECT max(x) FROM b)",
+        "SELECT id, EXISTS (SELECT count(*) FROM b WHERE b.k = a.k), EXISTS (SELECT count(*) FROM b WHERE b.k = a.k HAVING count(*) > 1) FROM a",
+        "SELECT id FROM a WHERE k IN (SELECT DISTINCT k FROM b WHERE x IN (SELECT x FROM c WHERE c.m = b.m))",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = b.k))",
+        "SELECT id FROM (SELECT * FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k)) AS q WHERE x > (SELECT min(x) FROM c WHERE c.k = q.k)",
+        "SELECT q.id, c.id FROM (SELECT id, k, (SELECT max(x) FROM b WHERE b.k = a.k) AS most FROM a) AS q JOIN c ON q.k = c.k WHERE most > c.x",
+    ]);
+}
+
+/// Everything else, for which the values of the outer rows are needed.
+#[test]
+fn connected_in_any_way() {
+    compare_fixed("any", &[
+        "SELECT id, (SELECT sum(x) FROM b WHERE b.k = a.k AND b.y < a.y) FROM a",
+        "SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k AND (b.x > a.x OR b.m = a.m)) FROM a",
+        "SELECT id, (SELECT sum(b.x * a.x) FROM b WHERE b.k = a.k), (SELECT max(b.x + a.id) FROM b WHERE b.k = a.k AND b.m <> a.m) FROM a",
+        "SELECT id, (SELECT count(*) FROM (SELECT DISTINCT x FROM b WHERE b.k = a.k)) FROM a",
+        "SELECT id, (SELECT max(n) FROM (SELECT m, count(*) AS n FROM b WHERE b.k = a.k GROUP BY m)) FROM a",
+        "SELECT id FROM a WHERE x > (SELECT avg(x) FROM b WHERE b.k = a.k AND b.y > (SELECT min(y) FROM c WHERE c.k = a.k AND c.m = b.m))",
+        "SELECT id, (SELECT sum(b.y) FROM b WHERE b.k = a.k AND b.x > (SELECT avg(c.x) FROM c WHERE c.m = b.m AND c.y < (SELECT max(d.y) FROM d WHERE d.k = a.k AND d.m = c.m))) FROM a",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k AND EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.k = a.k))",
+        "SELECT id FROM a WHERE m IN (SELECT count(*) FROM b WHERE b.k = a.k GROUP BY b.m, a.m)",
+        "SELECT k, (SELECT max(b.x) FROM b WHERE b.k = a.k AND b.m < a.k) FROM a GROUP BY k",
+    ]);
+}
+
+#[test]
+fn several_rows_for_a_value() {
+    let mut engine = engine();
+    let numbers = |values: &[i32]| MemoryColumn::int32(values);
+    engine.add("a", MemoryTable::new(vec![("k".into(), numbers(&[1, 2, 3]))]));
+    engine.add("b", MemoryTable::new(vec![("k".into(), numbers(&[1, 3, 3])), ("x".into(), numbers(&[10, 30, 31]))]));
+    let several = "a subquery that's used as a value has more than one row";
+    let run = |sql: &str| engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string());
+    assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k) FROM a").unwrap_err(), several);
+    assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k AND x < 31) FROM a").unwrap(), [[Some(1), Some(10)], [Some(2), None], [Some(3), Some(30)]]);
+    assert_eq!(run("SELECT k, (SELECT max(x) FROM b WHERE b.k = a.k GROUP BY x) FROM a").unwrap_err(), several);
+}
+
 #[test]
 fn tables_from_subqueries() {
     compare_fixed("tables", &[

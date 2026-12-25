@@ -38,7 +38,9 @@ pub struct Query {
     pub names: Vec<String>,
     /// Which of these its plan really makes.
     pub outputs: Vec<usize>,
-    /// If others can read its result as well, now or in a later program.
+    /// How many others read its result.
+    pub uses: usize,
+    /// If its result can be needed by a later program as well.
     pub shared: Option<SubqueryId>,
 }
 
@@ -99,7 +101,7 @@ pub struct Known {
 
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, shared: None }
+        Query { plan, outputs: (0..names.len()).collect(), names, uses: 0, shared: None }
     }
 
     /// Of the columns that its plan makes.
@@ -147,6 +149,7 @@ impl Program {
     /// Goes backwards from what's needed in the end.
     fn remove_unused(&mut self) {
         let mut used: Vec<Option<BTreeSet<usize>>> = vec![None; self.queries.len()];
+        let mut uses = vec![0; self.queries.len()];
         for number in self.first.iter().map(|first| first.query).chain([self.root]) {
             used[number] = Some((0..self.queries[number].names.len()).collect());
         }
@@ -156,7 +159,9 @@ impl Program {
             let Some(outputs) = used[number].take() else { continue };
             let columns = query.plan.keep_columns(&outputs);
             query.outputs = outputs.into_iter().collect();
+            query.uses = uses[number];
             for (number, range) in query.plan.queries() {
+                uses[number] += 1;
                 used[number].get_or_insert_default().extend(columns.range(range.clone()).map(|column| column - range.start));
             }
         }
@@ -289,7 +294,7 @@ impl Plan {
     }
 
     /// The same operator over another input, and with other expressions.
-    fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
+    pub(crate) fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
         let input = Box::new(input);
         let all = |exprs: &[Expr]| exprs.iter().map(change).collect();
         match self {
@@ -391,7 +396,7 @@ impl Plan {
 }
 
 /// All operators but the tables, starting with the one next to them.
-fn operators(plan: &Plan) -> Vec<&Plan> {
+pub(crate) fn operators(plan: &Plan) -> Vec<&Plan> {
     let mut all = match plan {
         Plan::Scan { .. } | Plan::Join { .. } => return vec![],
         Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => operators(input),

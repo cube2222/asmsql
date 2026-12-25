@@ -91,12 +91,32 @@ impl MemoryColumn {
         self.valid = has_nulls.then_some(bits);
     }
 
-    /// The values from a row on.
-    fn from(&self, start: usize) -> ColumnBatch {
-        ColumnBatch {
-            values: self.values[start * self.ty.stored().width()..].as_ptr(),
-            valid: self.valid.as_ref().map_or(null(), |valid| valid[start / 8..].as_ptr()),
-        }
+    fn all(&self) -> StoredValues {
+        let values = ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ref().map_or(null(), |valid| valid.as_ptr()) };
+        StoredValues { values, width: self.ty.stored().width() }
+    }
+}
+
+/// The values of a column in all rows of a table, which are next to each other.
+#[derive(Clone, Copy)]
+pub struct StoredValues {
+    pub values: ColumnBatch,
+    /// The size of each one in bytes.
+    pub width: usize,
+}
+
+// Nobody changes what the pointers are to.
+unsafe impl Send for StoredValues {}
+unsafe impl Sync for StoredValues {}
+
+impl StoredValues {
+    /// For columns that nobody needs.
+    pub const NONE: StoredValues = StoredValues { values: ColumnBatch { values: null(), valid: null() }, width: 0 };
+
+    /// Those from a row on, which has to be the first one of a batch.
+    fn from(self, start: usize) -> ColumnBatch {
+        let ColumnBatch { values, valid } = self.values;
+        ColumnBatch { values: values.wrapping_add(start * self.width), valid: if valid.is_null() { valid } else { valid.wrapping_add(start / 8) } }
     }
 }
 
@@ -239,8 +259,7 @@ impl MemoryTable {
 
     /// Leaves out the last ones if fewer rows are enough.
     pub(crate) fn morsels(&self, enough: Option<usize>) -> impl Iterator<Item = Range<usize>> {
-        let rows = self.rows.min(enough.unwrap_or(usize::MAX));
-        (0..rows).step_by(MORSEL).map(move |start| start..rows.min(start + MORSEL))
+        morsels(self.rows.min(enough.unwrap_or(usize::MAX)))
     }
 
     /// Some rows from many places.
@@ -252,25 +271,36 @@ impl MemoryTable {
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-        let mut batch = MemoryBatch { table: self, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| Results::default()).collect() };
-        let number = morsel.start / MORSEL;
-        sink.start_morsel(number);
-        for start in morsel.clone().step_by(BATCH) {
-            if stop.is_stopped() || !stop.needs(number) {
-                break;
-            }
-            let rows = BATCH.min(morsel.end - start);
-            (batch.start, batch.rows) = (start, rows);
-            batch.results.iter_mut().for_each(Results::start_batch);
-            unsafe { sink.batch(&mut batch, rows)? };
-        }
-        sink.end_morsel();
-        Ok(())
+        let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.all())).collect();
+        run(&stored, morsel, columns, sink, stop)
     }
 }
 
+/// The parts of a table with this many rows that threads work on.
+pub fn morsels(rows: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..rows).step_by(MORSEL).map(move |start| start..rows.min(start + MORSEL))
+}
+
+/// Passes on some rows of a table, given all of its columns by their number.
+pub fn run(stored: &[StoredValues], morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    let mut batch = MemoryBatch { stored, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| Results::default()).collect() };
+    let number = morsel.start / MORSEL;
+    sink.start_morsel(number);
+    for start in morsel.clone().step_by(BATCH) {
+        if stop.is_stopped() || !stop.needs(number) {
+            break;
+        }
+        let rows = BATCH.min(morsel.end - start);
+        (batch.start, batch.rows) = (start, rows);
+        batch.results.iter_mut().for_each(Results::start_batch);
+        unsafe { sink.batch(&mut batch, rows)? };
+    }
+    sink.end_morsel();
+    Ok(())
+}
+
 struct MemoryBatch<'a> {
-    table: &'a MemoryTable,
+    stored: &'a [StoredValues],
     start: usize,
     rows: usize,
     functions: &'a TextKernels<'a>,
@@ -280,7 +310,7 @@ struct MemoryBatch<'a> {
 
 impl MemoryBatch<'_> {
     fn stored(&self, column: usize) -> ColumnBatch {
-        self.table.columns[self.functions.columns[column].number].as_ref().expect("it was needed when the result was stored").from(self.start)
+        self.stored[self.functions.columns[column].number].from(self.start)
     }
 
     /// Calculates a function of these strings, or of what another function makes of them.

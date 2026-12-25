@@ -6,7 +6,11 @@ use crate::{
     limit::{QueryMemory, Reservation},
 };
 use compiler::{Constants, Expr, ExprKind, First, Joins, Known, Origin, Pipelines, Plan, Program, Schema, Statement, SubqueryId, Wanted};
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 /// A statement while it runs.
 pub struct Execution<'a> {
@@ -15,8 +19,10 @@ pub struct Execution<'a> {
     tables: &'a [Arc<Table>],
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
-    /// Results that several queries read, or that can be needed by a later program.
+    /// Results that can be needed by a later program.
     shared: RefCell<HashMap<SubqueryId, Stored<'a>>>,
+    /// Those that several queries of this program read, by the number of the query, with how many of these haven't run yet.
+    several: RefCell<HashMap<usize, (Stored<'a>, usize)>>,
 }
 
 /// The result of a query as a table.
@@ -29,11 +35,12 @@ struct Stored<'a> {
 impl<'a> Execution<'a> {
     /// Returns the rows of the statement, and the names of their columns.
     pub fn run(engine: &'a Engine, statement: &Statement, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &'a Cancel) -> Result<(Rows, Vec<String>)> {
-        let execution = Execution { engine, tables, memory, cancel, shared: RefCell::default() };
+        let execution = Execution { engine, tables, memory, cancel, shared: RefCell::default(), several: RefCell::default() };
         let schemas: Vec<Schema> = tables.iter().map(|table| table.schema()).collect();
         let mut known = Known::default();
         loop {
             let mut program = statement.program(&schemas, &known)?;
+            execution.several.borrow_mut().clear();
             let ready: Vec<First> = program.first.extract_if(.., |first| first.is_ready).collect();
             if ready.is_empty() {
                 let rows = execution.rows(&program, &program.queries[program.root].plan)?;
@@ -49,7 +56,7 @@ impl<'a> Execution<'a> {
 
     /// Runs a plan, which can read the results of others in the program. These run first.
     pub fn rows(&self, program: &Program, plan: &Plan) -> Result<Rows> {
-        let (engine, mut plan, hash_mask) = (self.engine, plan.clone(), self.engine.options.groups.hash_mask);
+        let (engine, mut plan, hash_mask) = (self.engine, plan.clone().with_separate_joins(), self.engine.options.groups.hash_mask);
         let mut stored = vec![];
         // What a join needs of its tables is known before they are.
         let has_results = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_) | Origin::Plan(_)));
@@ -80,17 +87,24 @@ impl<'a> Execution<'a> {
             Origin::Plan(plan) => self.stored(program, &plan.with_conditions(conditions), &(0..schema.columns.len()).collect::<Vec<_>>(), schema),
             Origin::Query(number) => {
                 let query = &program.queries[*number];
-                let Some(id) = query.shared else {
+                if let Some(stored) = query.shared.and_then(|id| self.shared.borrow().get(&id).cloned()) {
+                    return Ok(stored);
+                }
+                if let Entry::Occupied(mut entry) = self.several.borrow_mut().entry(*number) {
+                    entry.get_mut().1 -= 1;
+                    return Ok(if entry.get().1 == 0 { entry.remove().0 } else { entry.get().0.clone() });
+                }
+                if query.shared.is_none() && query.uses == 1 {
                     // Its plan only has some of the columns.
                     let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
                     let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.map_columns(&position)).collect();
                     return self.stored(program, &query.plan.with_conditions(&conditions), &query.outputs, schema);
-                };
-                if let Some(stored) = self.shared.borrow().get(&id) {
-                    return Ok(stored.clone());
                 }
                 let stored = self.stored(program, &query.plan, &query.outputs, schema)?;
-                self.shared.borrow_mut().insert(id, stored.clone());
+                match query.shared {
+                    Some(id) => _ = self.shared.borrow_mut().insert(id, stored.clone()),
+                    None => _ = self.several.borrow_mut().insert(*number, (stored.clone(), query.uses - 1)),
+                }
                 Ok(stored)
             }
             Origin::Joined => unreachable!("a join reads its own tables"),

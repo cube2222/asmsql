@@ -21,7 +21,7 @@ mod split;
 
 pub use rule::{Estimates, Left};
 
-use crate::{Bounds, Expr, Pipelines, Plan, Schema};
+use crate::{Bounds, Expr, Pipelines, Plan, Schema, TextRange};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -81,10 +81,18 @@ pub struct Finished {
     pub rows: usize,
     /// The most rows that have the same key.
     pub most_matches: usize,
-    /// The smallest and largest number of each of its keys, if they are numbers. See [`Stage::keys`].
-    pub key_ranges: BTreeMap<usize, (i64, i64)>,
+    /// What's known about the values of its keys. See [`Stage::keys`].
+    pub key_values: BTreeMap<usize, KeyValues>,
     /// About the columns that it still has, by their number in the table.
     pub columns: BTreeMap<usize, Bounds>,
+}
+
+/// The values of a key in a table that is stored.
+#[derive(Clone, Debug)]
+pub enum KeyValues {
+    /// The smallest and largest number, and all of them in order if there are only a few.
+    Numbers { min: i64, max: i64, all: Option<Arc<[i64]>> },
+    Texts(TextRange),
 }
 
 /// Decides about all stages that are left, given those that are finished. It's asked again after each of them, and only the next
@@ -175,8 +183,8 @@ mod tests {
     /// Adds what's known once the next stage is finished. All of its keys and columns have numbers from 3 to 50.
     fn finish(joins: &Joins, stage: &Stage, most_matches: usize, finished: &mut Vec<Finished>) {
         let columns = joins.stored_stage(stage, finished).columns.into_iter().map(|(number, _)| (number, Bounds::new(3, 50))).collect();
-        let key_ranges = stage.keys.iter().map(|key| (*key, (3, 50))).collect();
-        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, key_ranges, columns });
+        let key_values = stage.keys.iter().map(|key| (*key, KeyValues::Numbers { min: 3, max: 50, all: None })).collect();
+        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, key_values, columns });
     }
 
     #[test]
@@ -301,9 +309,10 @@ mod tests {
         let joins = joins("a, b WHERE a.x = b.x", &[("a", 100), ("b", 20)]);
         let mut done = vec![];
         finish(&joins, &joins.smallest_first(&[], None, &Sizes(&joins))[0], 1, &mut done);
-        done[0].key_ranges.insert(0, (7, 7));
+        done[0].key_values.insert(0, KeyValues::Numbers { min: 7, max: 7, all: Some([7].into()) });
         let sampled = joins.sampled(0, &[1], &done);
-        assert_eq!((sampled.scan.conditions.len(), sampled.scan.columns.len(), sampled.keys[0].1.pipeline.columns.len()), (2, 1, 1));
+        assert_eq!((sampled.scan.conditions.len(), sampled.scan.key_conditions.len()), (2, 1));
+        assert_eq!((sampled.scan.columns.len(), sampled.keys[0].1.pipeline.columns.len()), (1, 1));
         assert!(sampled.keys[0].1.can_be_null);
         assert_eq!(joins.sampled(0, &[], &done).scan.conditions, []);
     }

@@ -144,12 +144,12 @@ impl Run<'_> {
         STORED.fetch_add(table.rows, Relaxed);
         // Strings take two numbers.
         let places = stage.keys.iter().scan(0, |next, key| {
-            let (at, is_text) = (*next, plan.key.texts.contains(next));
-            *next += 1 + is_text as usize;
-            Some((*key, (!is_text).then_some(at)))
+            let at = *next;
+            *next += 1 + plan.key.texts.contains(&at) as usize;
+            Some((*key, at))
         });
-        let key_ranges = places.filter_map(|(key, at)| Some((key, table.key_range(at?)?))).collect();
-        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, key_ranges, columns });
+        let key_values = places.filter_map(|(key, at)| Some((key, table.key_values(at)?))).collect();
+        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, key_values, columns });
         self.stored.push((stage.table, table));
         Ok(self.finished.last().expect("it was just added").rows)
     }

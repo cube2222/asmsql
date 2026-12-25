@@ -568,6 +568,7 @@ fn finished_tables_skip_row_groups() {
     let (mut engine, files) = setup_joins(Duration::ZERO, Fails::Never);
     let rows = format!("SELECT range::INTEGER i, printf('%06d', range) s, (range / 8)::DOUBLE f, (range % 1000)::INTEGER a FROM range({ROWS})");
     let sorted = add_file(&mut engine, "sorted", &rows, Duration::ZERO, Fails::Never);
+    add_file(&mut engine, "few", "SELECT unnest([5, 100000, 7])::BIGINT k, unnest(['002047', '002049', 'x']) s", Duration::ZERO, Fails::Never);
     let read = |sql: &str| {
         let before = sorted.0.finished.load(SeqCst);
         let result = rows_of_one(&engine.query(sql).unwrap());
@@ -578,6 +579,11 @@ fn finished_tables_skip_row_groups() {
     assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE small.n = 5"), (410, 2));
     assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE small.s IN ('text 100', 'text 2000')"), (2, 1));
     assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE small.s IN ('text 3000', 'text 4000')"), (2, 1));
+    // Most of them have no key, although they are between the smallest and the largest.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN few ON i = k"), (3, 2));
+    // Of strings, only these two are known.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN few USING (s) WHERE k <> 7"), (2, 2));
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN few USING (s) WHERE k = 7"), (0, 0));
     // The numbers are the same as those of floats.
     assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON f = small.a WHERE small.s IN ('text 300', 'text 301')"), (2, 1));
     // Two tables between them.

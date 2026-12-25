@@ -33,7 +33,7 @@
 //!
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
-use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, TextCondition, TextFunction, Type, conversion_can_fail};
+use crate::{Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, KeyCondition, TextCondition, TextFunction, Type, conversion_can_fail};
 use std::{collections::BTreeSet, fmt};
 
 /// All that a query needs to run.
@@ -52,6 +52,7 @@ pub struct Scan {
     /// them to skip parts of the table.
     pub conditions: Vec<Condition>,
     pub text_conditions: Vec<TextCondition>,
+    pub key_conditions: Vec<KeyCondition>,
     /// Whether rows of the table have to pass a filter, or need a match in another table.
     pub is_filtered: bool,
     /// Finds the rows that are needed. Each of these puts some of its rows into the buffer, and the next one only

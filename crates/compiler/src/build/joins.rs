@@ -1,9 +1,9 @@
 //! Pipelines for queries with joins. See [`Joins`].
 
-use super::{Table, filter::{conditions, narrow}};
+use super::{Table, filter::{column, conditions, narrow}};
 use crate::{
-    Bounds, Column, Comparison, Error, Expr, ExprKind, Finished, Joins, KeyRows, Lookup, PipelineColumn, Pipelines, Result, Scan, Schema,
-    Stage,
+    Bounds, Column, Comparison, Error, Expr, ExprKind, Finished, Joins, KeyCondition, KeyRows, KeyValues, Lookup, PipelineColumn, Pipelines, Result,
+    Scan, Schema, Stage, TextCondition,
 };
 
 /// Reads some rows of a table, to find out how many of them are needed.
@@ -137,18 +137,25 @@ impl Joins {
     }
 
     /// Adds what's known about rows of a table that have a match in a finished one. The scan can skip some of the others.
-    fn know_match(&self, scan: &mut Table, table: usize, Finished { stage, key_ranges, .. }: &Finished) {
+    fn know_match(&self, scan: &mut Table, table: usize, Finished { stage, key_values, .. }: &Finished) {
         for key in &stage.keys {
             let value = &self.keys[*key].of[&table];
             let mut known = vec![value.clone().is_present()];
-            if let Some((min, max)) = key_ranges.get(key) {
-                let compare = |op, limit: i64| Expr::compare(op, value.clone(), Expr::constant(limit, value.ty));
-                let range = [compare(Comparison::Ge, *min), compare(Comparison::Le, *max)];
-                // Some files don't mention NaN in their statistics.
-                if !matches!(value.kind, ExprKind::FloatOrder(_)) || *max <= value.ty.stored().infinity() {
-                    scan.conditions.extend(conditions(&range, &|number| scan.schema.columns[number].bounds()));
+            match key_values.get(key) {
+                Some(KeyValues::Numbers { min, max, all }) => {
+                    let compare = |op, limit: i64| Expr::compare(op, value.clone(), Expr::constant(limit, value.ty));
+                    let range = [compare(Comparison::Ge, *min), compare(Comparison::Le, *max)];
+                    // Some files don't mention NaN in their statistics.
+                    if !matches!(value.kind, ExprKind::FloatOrder(_)) || *max <= value.ty.stored().infinity() {
+                        scan.conditions.extend(conditions(&range, &|number| scan.schema.columns[number].bounds()));
+                        scan.key_conditions.extend(column(value).zip(all.clone()).map(|(column, numbers)| KeyCondition { column, numbers }));
+                    }
+                    known.extend(range);
                 }
-                known.extend(range);
+                Some(KeyValues::Texts(range)) if let ExprKind::Column(column) = value.kind => {
+                    scan.text_conditions.push(TextCondition { column, range: range.clone(), negated: false });
+                }
+                _ => {}
             }
             scan.bounds = narrow(&known, std::mem::take(&mut scan.bounds));
         }

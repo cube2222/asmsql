@@ -2,7 +2,7 @@
 
 use super::thrift::{Field, Reader};
 use crate::{ColumnType, Error, Result, Type};
-use compiler::{Column, Condition, TextCondition, TimeUnit, float_order};
+use compiler::{Column, Condition, KeyCondition, TextCondition, TimeUnit, float_order};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -460,6 +460,12 @@ impl RowGroup {
     ///
     /// Some writers don't mention NaN, which is larger than everything else. DuckDB and DataFusion then skip it as well.
     pub fn can_match(&self, condition: &Condition, leaf: usize) -> bool {
+        let Statistics { min, max, nulls, .. } = self.chunks[leaf].statistics;
+        nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
+    }
+
+    /// The same for the keys of another table.
+    pub fn can_match_key(&self, condition: &KeyCondition, leaf: usize) -> bool {
         let Statistics { min, max, nulls, .. } = self.chunks[leaf].statistics;
         nulls != Some(self.rows) && condition.can_hold(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX))
     }

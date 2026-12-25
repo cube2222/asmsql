@@ -189,7 +189,7 @@ impl ParquetTable {
     }
 
     /// The row groups for that, each with the number of its file.
-    fn needed(&self, Scan { conditions, text_conditions, enough, .. }: &Scan) -> impl Iterator<Item = (usize, usize)> {
+    fn needed(&self, Scan { conditions, text_conditions, key_conditions, enough, .. }: &Scan) -> impl Iterator<Item = (usize, usize)> {
         let groups = self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().enumerate().map(move |(number, group)| (i, number, group)));
         let mut rows = 0;
         let has_enough = move |group: &RowGroup| {
@@ -199,7 +199,9 @@ impl ParquetTable {
         };
         let can_match = |file: usize, group: &RowGroup| {
             let leaf = |column: usize| self.columns[column].files[file].leaf;
-            conditions.iter().all(|c| group.can_match(c, leaf(c.column))) && text_conditions.iter().all(|c| self.files[file].metadata.can_match_text(group, c, leaf(c.column)))
+            conditions.iter().all(|c| group.can_match(c, leaf(c.column)))
+                && key_conditions.iter().all(|c| group.can_match_key(c, leaf(c.column)))
+                && text_conditions.iter().all(|c| self.files[file].metadata.can_match_text(group, c, leaf(c.column)))
         };
         let mut has_enough = has_enough;
         groups.take_while(move |(_, _, group)| !has_enough(group)).filter(move |(file, _, group)| can_match(*file, group)).map(|(file, number, _)| (file, number))

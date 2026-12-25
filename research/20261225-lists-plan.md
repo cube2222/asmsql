@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** proposed, with four [questions](#questions). It's built after the [optimizer](20261225-optimizer-plan.md), at the same time as [`WITH RECURSIVE`](20261225-recursive-plan.md). (Kuba) The design is from Claude.
+**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). It's built after the [optimizer](20261225-optimizer-plan.md), at the same time as [`WITH RECURSIVE`](20261225-recursive-plan.md). (Kuba) The design is from Claude.
 
 ## What for
 
@@ -29,18 +29,29 @@ Tried on 2026-12-25 with PostgreSQL 18.7 and DuckDB 2.0.1. DataFusion's tool can
 
 ## How a list is stored
 
-**A list is one piece of memory with everything in it, and is handled like text:** 16 bytes with its length and address, or the whole list if it's tiny.
+**A list is one gapless range of memory, with its values in binary.** Nothing is ever written out as text. The rest of the engine sees 16 bytes for it, with the length in bytes and the address:
 
 ```text
-numbers:  count | which ones are null | values
+numbers:  count | which ones are null | values, with 4 or 8 bytes each
 texts:    count | which ones are null | where each one ends | bytes
 ```
 
-- **So most of the engine works at once,** as it did for [JSON](20261225-json-type-plan.md): storing, copying, grouping, joining, `DISTINCT`, memory limits, and results.
+**That's how the engine sees a string as well:** some bytes with a length and an address, and it doesn't care what they mean. So most of the engine works at once, as it did for [JSON](20261225-json-type-plan.md): storing, copying, grouping, joining, `DISTINCT`, memory limits, and results.
+
+- **It's efficient to work with:** the values of a list are next to each other, so SIMD can go right over them. Finding the fifth number only takes a few instructions.
+- **Tiny lists,** with at most 12 bytes in total, are in the 16 bytes themselves, without any address.
 - **Two lists are equal if their bytes are.** For that, each list can only be written in one way. For example, -0 becomes 0, and the place of a null is always 0.
-- **Lists in lists** work in the same way, because a list is a text of bytes itself.
-- **The price is copying:** a list from a Parquet file is put together first. Without nulls, the numbers in a page are next to each other already, so they can be copied in one go.
-- **Alternative:** a list of addresses for texts would save copying long ones, but then nothing that works for text would work for lists.
+- **Lists in lists** work in the same way, because the inner ones are just bytes with a length.
+
+**What others do:** DuckDB keeps the values of many lists in one long column, and each list is a place and a length in it. ([`list_entry_t`](https://github.com/duckdb/duckdb/blob/v2.0.1/src/include/duckdb/common/types.hpp)) Arrow, and so DataFusion, does it in a similar way. (from Claude's memory)
+
+| | Ours | One long column |
+|---|---|---|
+| Grouping, joining and sorting by lists, or keeping them in tables | Simple, the same code as for strings | Has to be built for lists |
+| Going over all values of all lists, as for `unnest` | One jump for each list | Fastest |
+| Reading from Parquet | Each list is copied together | Values can stay in the page |
+
+**So the weak spot is reading lists only to go over them once.** There, a list never has to be put together: `unnest`, `x = ANY(a)`, the length, and later distances between vectors can run right on the values of the Parquet page, if nothing else needs the list. That's like functions of strings that run [while their column is read](20261223-operators-architecture.md#strings). Whether it's worth it is measured in step 3.
 
 ## What's possible with them
 
@@ -54,7 +65,7 @@ texts:    count | which ones are null | where each one ends | bytes
 
 - **`array_agg`** works like [`string_agg`](20261225-string-agg-plan.md#how-string_agg-works), only that the pass at the end writes this layout.
 - **`unnest`** makes several rows from one, like a join with several matches. The other columns are copied for each of them, with the kernels for joins.
-- **`x = ANY(a)`** runs right on the values, with SIMD for numbers. In a filter over a Parquet file, the list doesn't have to be put together for that, but that's for later.
+- **`x = ANY(a)`** runs right on the values, with SIMD for numbers.
 
 ## Reading them
 
@@ -66,7 +77,7 @@ texts:    count | which ones are null | where each one ends | bytes
 
 1. **The type,** with `ARRAY[...]`, looking into lists, comparing and printing
 2. **`array_agg` and `unnest`**
-3. **Lists in Parquet files**
+3. **Lists in Parquet files,** also without putting them together where that's faster
 4. **Casts from JSON,** and the other functions
 
 ## Testing
@@ -86,9 +97,11 @@ texts:    count | which ones are null | where each one ends | bytes
 - **Functions with other functions in them,** such as `list_transform(a, x -> x + 1)`.
 - **Distances between vectors.** They'd fit well later, because they're pure SIMD.
 
-## Questions
+## Choices
 
-1. **`array_agg(DISTINCT x)` without an order:** as for `string_agg`, in the order in which they first come?
-2. **How are lists printed?** I'd do it as DuckDB, with `[b, NULL, a]`, because it's easier to read, and looks like JSON.
-3. **Are lists in Parquet files part of this?** I'd say yes, because it's probably the most useful part.
-4. **Can `STRUCT` and `MAP` wait?** Then Parquet files with these can still be read, but not these columns, as today.
+Kuba decided on 2026-12-25:
+
+1. **`array_agg(DISTINCT x)` without an order** returns the values in the order in which they first come, as `string_agg` does.
+2. **Lists are printed like in DuckDB,** as `[b, NULL, a]`.
+3. **Lists in Parquet files** are a part of this.
+4. **`STRUCT` and `MAP` can wait.** Parquet files that have them can still be read, but not these columns.

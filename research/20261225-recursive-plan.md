@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** proposed, with three [questions](#questions). It's built after the [optimizer](20261225-optimizer-plan.md), at the same time as [lists](20261225-lists-plan.md). (Kuba) The design is from Claude.
+**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). It's built after the [optimizer](20261225-optimizer-plan.md), at the same time as [lists](20261225-lists-plan.md). (Kuba) The design is from Claude.
 
 ## What queries use
 
@@ -70,8 +70,10 @@ Tried on 2026-12-25 with PostgreSQL 18.7, DuckDB 2.0.1 and DataFusion 56.0.0:
 - **`USING KEY`,** which only DuckDB has. Rows with the same key replace each other there, which helps with shortest paths.
 - **Several recursive queries that refer to each other.**
 
-## Questions
+## Choices
 
-1. **What's allowed in the second part?** I'd do the same as PostgreSQL for aggregates and the inner side of outer joins, which is an error. DuckDB's result for `max(n)` never ends, and that's easy to miss. But I'd allow the name twice, as DuckDB does, because it's clear what it means.
-2. **Another type in the second part:** I'd make it an error that suggests a cast, as PostgreSQL and DataFusion do. DuckDB rounds 1.5 to 2 there.
-3. **Is it fine to leave out `SEARCH`, `CYCLE` and `USING KEY`?** None of the open queries has a cycle clause or needs one.
+Kuba decided on 2026-12-25:
+
+1. **Aggregates over the recursion, and having it on the inner side of an outer join,** are errors in the second part, as in PostgreSQL. In DuckDB, `max(n)` never ends. The name can be used twice, as in DuckDB.
+2. **Another type in the second part** is an error that suggests a cast, as in PostgreSQL and DataFusion.
+3. **`SEARCH`, `CYCLE` and `USING KEY`** are left out. None of the open queries of SQLStorm has them.

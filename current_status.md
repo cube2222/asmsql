@@ -16,7 +16,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 6. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent, once 3 is done. Kuba agreed to the plan. (order from Kuba, 20:30)
 7. **A review of the whole codebase** is running, by an agent that only reads. Kuba picks from its list. The cleanups come after 3, 4 and 6, and before 8.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan at about 19:50. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
-9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. (Kuba) Both plans have questions for him.
+9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
 
 **How to work:**
 
@@ -35,7 +35,6 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 ### For Kuba afterwards
 
-- **Two plans have questions:** [`WITH RECURSIVE`](research/20261225-recursive-plan.md#questions) and [lists](research/20261225-lists-plan.md#questions).
 - **Choices that nobody agreed to yet** are marked with "(Claude)" in the plans for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md).
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
 - **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. PostgreSQL has an error there as well. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files. PostgreSQL rounds them away from 0.
@@ -258,7 +257,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 15. `WITH RECURSIVE`, and lists
 
-After the optimizer, at the same time. (Kuba, 2026-12-25) The plans for [`WITH RECURSIVE`](research/20261225-recursive-plan.md) and [lists](research/20261225-lists-plan.md) are waiting for him.
+After the optimizer, at the same time. (Kuba, 2026-12-25) He agreed to the plans for [`WITH RECURSIVE`](research/20261225-recursive-plan.md) and [lists](research/20261225-lists-plan.md).
 
 ## Where to find things
 

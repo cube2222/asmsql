@@ -2,7 +2,7 @@
 
 For [step 10](../current_status.md#10-json-type). Kuba asked for it on 2026-12-25, and decided that nested objects are always `JSON`, and don't get types for their fields.
 
-**Status:** the first of three steps is built since 2026-12-25: [the type, and getting values out](#the-first-step-as-built). Comparisons and casts come next. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** two of three steps are built since 2026-12-25: [the type, and getting values out](#the-first-step-as-built), and [comparisons and casts](#the-second-step-as-built). The third one makes it faster. Kuba is away and hasn't seen the details, which are from Claude.
 
 ## What it's for
 
@@ -59,6 +59,18 @@ A value is still the text from the file, and is compared, grouped and returned a
 - **`->` and `->>` come before everything else,** also before `::`. So `n->>'x'::INTEGER` casts the field, and `n->'x' = 1` compares it. In DuckDB 2.0.1, `::` comes first, so the first one casts `'x'` there. (Claude)
 - **JSON files without nested fields are as fast as before:** seven queries were within 0.6% in CPU time.
 - **Random, broken and cut-off texts** are tested against a simple version, also in the interpreter that checks all memory accesses.
+
+## The second step, as built
+
+**Built** on 2026-12-25: casts from JSON to numbers, true and false, dates and timestamps, also as `TRY_CAST`, comparisons, `IN`, `BETWEEN`, `WHERE n->'flag'`, and `json_type`, `json_array_length`, `json_exists` and `json_valid`.
+
+- **No string in between:** a kernel finds the field and converts it right there.
+- **Comparisons go by what the value is.** So `n->'x' = 5` matches 5 and 5.0, but not `"5"`. A value of another kind gives null, so its row is left out.
+- **Numbers are compared as floats,** but exactly from 2^53 on.
+- **`n->>'x' = 5` is an error** that suggests `->` or a cast, because `->>` is text.
+- **Halves** round to even numbers if a number is cast to a whole one, as when reading JSON files. Strings in JSON round like other text, away from 0. (Claude)
+- **Speed, a first look:** 14 queries on files of 100 MB take 4 to 14 times less CPU time than in DuckDB, on a busy machine.
+- **Still slow:** joining a `BIGINT` column with a number in JSON goes through all pairs of rows, both for `n->'id' = t.id` and for `(n->'id')::BIGINT = t.id`. A cast from plain text does as well. All of them are being changed into normal keys: for 300,000 rows of JSON and 2M others, the first one takes 150 ms then. Without that, the second one was stopped after 50 s.
 
 ## Testing
 

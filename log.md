@@ -2,7 +2,15 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
-## 10:58: fast ranges, a faster median, and a fix (not pushed yet)
+## 11:21: sums with an inequality, and JSON step 2 (not pushed yet)
+
+- **Aggregates with an inequality,** such as `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, don't go through all pairs anymore. With 1M rows and 5,000 outer ones, that's 29 ms instead of 3.2 s, and DuckDB takes 15.5 s. ([Numbers](research/20261225-subqueries-plan.md#a-single-inequality-as-built))
+- **Casts and comparisons for JSON:** `(n->'x')::INTEGER`, `n->'x' > 5`, `IN`, `BETWEEN`, `json_type`, `json_array_length`, `json_exists` and `json_valid`. The wrong values with `ORDER BY` are fixed. ([Details](research/20261225-json-type-plan.md#the-second-step-as-built))
+- **All 434 tests pass.**
+- **Everything up to the entry from 10:58 is on GitHub** since Kuba's OK at about 11:18.
+- **`WITH RECURSIVE` is on hold.** (Kuba)
+
+## 10:58: fast ranges, a faster median, and a fix
 
 - **Joins with a range are fast now,** such as `l.v BETWEEN s.id AND s.id + 2`: 18.6 s of CPU time before, 0.27 s now, and 12.1 s in DuckDB. On the five queries that were measured, we take 1.9 to 46 times less than DuckDB. ([Numbers](research/20261224-joins-plan.md#faster-ranges))
 - **The crash in the order of joins is fixed,** and so is one for subqueries over three levels, where the innermost one uses both others. Both are still on GitHub, where such a query fails, but never returns something wrong.

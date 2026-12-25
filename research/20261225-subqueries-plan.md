@@ -2,7 +2,7 @@
 
 For the last part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries). Kuba asked for this plan on 2026-12-25.
 
-**Status:** Kuba agreed to it on 2026-12-25, including all of the [choices](#choices). It's the second version. The first one left some kinds of subqueries out, but Kuba wants it done properly right away, with support for everything that DuckDB can do. [Subqueries on their own](#subqueries-on-their-own-as-built) are built, and so are [those that depend on the outer query](#all-other-subqueries-as-built). What's left is the way for a single inequality, and measuring everything.
+**Status:** Kuba agreed to it on 2026-12-25, including all of the [choices](#choices). It's the second version. The first one left some kinds of subqueries out, but Kuba wants it done properly right away, with support for everything that DuckDB can do. [Subqueries on their own](#subqueries-on-their-own-as-built) are built, and so are [those that depend on the outer query](#all-other-subqueries-as-built). The way for a [single inequality](#a-single-inequality-as-built) is there as well. What's left is measuring everything.
 
 Simple subqueries in `FROM`, which only choose, calculate and filter rows, are [merged into the query around them](20261224-joins-plan.md#simple-subqueries) already. This plan is about all others.
 
@@ -364,6 +364,26 @@ By elapsed time, ten of them were 1.1 to 2.1 times faster, and Q4 wasn't measure
 **Still open:** `LATERAL` with a `LIMIT` for each outer row takes too much memory. It stores and sorts all pairs, and conditions of the outer query run after that. With 5,000 rows on both sides, that's 520 MB, where DuckDB takes 84. Both are being changed: conditions run first, and threads drop rows that can't be among the first ones while they collect them.
 
 `LATERAL` on the right of a `RIGHT JOIN` or `FULL JOIN` doesn't work in DuckDB either.
+
+## A single inequality, as built
+
+**Built** on 2026-12-25, as [planned](#without-an-equality). The time hardly depends on the number of pairs anymore. Best elapsed times in ms, for `(SELECT sum(t.x) FROM t WHERE ...)` with 1M rows in `t`, on a busy Graviton5 with 4 cores:
+
+| Condition | Outer rows | Through pairs | Now | DuckDB |
+|---|---|---|---|---|
+| `t.y < o.y` | 100 | 70 | 18 | 332 |
+| | 1,000 | 602 | 21 | 2,791 |
+| | 5,000 | 3,174 | 29 | 15,525 |
+| `t.k = o.k AND t.y < o.y`, 20 keys | 1,000 | 94 | 28 | 388 |
+| | 5,000 | 329 | 30 | 1,491 |
+| | 20,000 | Not enough memory | 62 | 6,771 |
+| The same with 2,000 keys | 20,000 | 88 | 56 | 161 |
+
+- **It isn't only for subqueries.** The compiler recognizes any grouping by all columns of a table that's joined by a range with a single end, and by any number of equalities.
+- **How it works:** the table with the outer values is stored and sorted. Each row of the other one is only added to the first row that it counts for. Once all threads are merged, each group is added to the next one, in order.
+- **It's used from 8 outer rows per key on.** Going through pairs is faster below that, with 23 against 36 ms for 2 rows per key. If the average is lower, but a few keys have most of the rows, it's used as well. In one such case, that took 28 instead of 689 ms of CPU time.
+- **It isn't used** for `DISTINCT` and `median`, whose states can't be added up, for ranges with two ends, and if an aggregate also needs a column of the outer table.
+- **Tests:** 720 random queries, each compared with DuckDB, with going through all pairs, and in a random order.
 
 ## Testing
 

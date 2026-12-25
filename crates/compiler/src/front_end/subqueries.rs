@@ -215,7 +215,10 @@ impl Joining<'_, '_> {
             Some(keys) => self.with_own_keys(keys, scope)?,
             None => self.with_outer_values(scope)?,
         };
+        // It runs for all keys, and the outer rows may not have the one that fails.
+        let has_own_keys = carried.outer.is_none() && !on.is_empty();
         let query = self.clauses.resolve(self.context, None, &Carried { only_aggregates, ..carried })?;
+        let query = Query { can_fail_without_reason: has_own_keys.then_some(self.id), ..query };
         let mut inputs = self.level.next_inputs();
         let schema = query.schema();
         let (Columns { supported: mut columns, .. }, tree) = inputs.add_table(Origin::Query(self.context.add(query)), schema);
@@ -284,10 +287,8 @@ impl Joining<'_, '_> {
         if look.outer.is_empty() {
             return Some(vec![]);
         }
-        // The best rows would have to be found for each key.
-        let has_limit = !is_single && (clauses.limit.is_some() || clauses.offset.is_some());
         let is_possible = |used: &Used| !used.elsewhere && (is_single || !used.in_results);
-        if has_limit || !look.outer.iter().all(is_possible) {
+        if !look.outer.iter().all(is_possible) {
             return None;
         }
         let mut keys = vec![];

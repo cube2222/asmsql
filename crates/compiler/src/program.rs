@@ -42,6 +42,20 @@ pub struct Query {
     pub uses: usize,
     /// If its result can be needed by a later program as well.
     pub shared: Option<SubqueryId>,
+    /// If only some rows of each group are needed.
+    pub first_of_each: Option<FirstOfEach>,
+    /// If it calculates more than what's needed, so that it may fail for no reason. Then the subquery has to run in another way, see
+    /// [`Known::failed`].
+    pub can_fail_without_reason: Option<SubqueryId>,
+}
+
+/// A limit for all rows that have the same values in the last columns of the result. They come after each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirstOfEach {
+    /// How many columns that are.
+    pub columns: usize,
+    pub offset: usize,
+    pub rows: Option<usize>,
 }
 
 /// Where the rows of a table come from.
@@ -101,7 +115,7 @@ pub struct Known {
 
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, uses: 0, shared: None }
+        Query { plan, outputs: (0..names.len()).collect(), names, uses: 0, shared: None, first_of_each: None, can_fail_without_reason: None }
     }
 
     /// Of the columns that its plan makes.
@@ -132,6 +146,7 @@ impl Program {
             // What several ones read is only calculated once.
             if uses[inner] == 1
                 && queries[inner].shared.is_none()
+                && queries[inner].first_of_each.is_none()
                 && let Some(plan) = queries[number].plan.over(&queries[inner].plan)
             {
                 queries[number].plan = plan;
@@ -156,7 +171,10 @@ impl Program {
         for number in (0..self.queries.len()).rev() {
             let query = &mut self.queries[number];
             // Nothing asks for the others.
-            let Some(outputs) = used[number].take() else { continue };
+            let Some(mut outputs) = used[number].take() else { continue };
+            if let Some(FirstOfEach { columns, .. }) = query.first_of_each {
+                outputs.extend(query.names.len() - columns..query.names.len());
+            }
             let columns = query.plan.keep_columns(&outputs);
             query.outputs = outputs.into_iter().collect();
             query.uses = uses[number];

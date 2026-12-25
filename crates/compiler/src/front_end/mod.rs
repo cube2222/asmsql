@@ -9,7 +9,7 @@ mod tables;
 mod types;
 mod values;
 
-use crate::{Error, Expr, ExprKind, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
+use crate::{Error, Expr, ExprKind, FirstOfEach, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, is_aggregate, predicate};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use statement::{Statement, parse};
@@ -219,23 +219,27 @@ impl<'a> Clauses<'a> {
             let (outputs, sort) = self.outputs(&mut table)?;
             (level.plan(context), outputs, sort, own)
         };
+        let count = own.len();
         outputs.extend(own.into_iter().map(|expr| Output { expr, name: String::new() }));
         let has_limit = !carried.only_aggregates && (self.limit.is_some() || self.offset.is_some());
-        let is_carried = !carried.own.is_empty() || carried.outer.is_some();
-        if has_limit && is_carried {
-            return unsupported("`LIMIT` or `OFFSET` in a subquery that depends on the query around it");
-        }
-        // The order of a table that others join with makes no difference.
-        let sort = if is_carried { vec![] } else { sort };
+        let sort = match (count, has_limit) {
+            (0, _) => sort,
+            // The order of a table that others join with makes no difference.
+            (_, false) => vec![],
+            // The first rows are needed for all values that it carries, so these come after each other.
+            (_, true) => {
+                let same = outputs[outputs.len() - count..].iter().map(|output| SortKey { expr: output.expr.clone(), descending: false, nulls_first: false });
+                same.chain(sort).collect()
+            }
+        };
         let is_distinct = self.select.distinct.is_some() && !carried.only_aggregates;
         let (input, outputs, sort) = if is_distinct { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
         let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort } };
-        let input = if has_limit {
-            let (offset, rows) = self.numbers_of_rows(around)?;
-            Plan::Limit { input: Box::new(input), offset, rows }
-        } else { input };
+        let (offset, rows) = if has_limit { self.numbers_of_rows(around)? } else { (0, None) };
+        let input = if has_limit && count == 0 { Plan::Limit { input: Box::new(input), offset, rows } } else { input };
         let (columns, names) = outputs.into_iter().map(|output| (output.expr, output.name)).unzip();
-        Ok(Query::new(Plan::Project { input: Box::new(input), columns }, names))
+        let first_of_each = (has_limit && count > 0).then_some(FirstOfEach { columns: count, offset, rows });
+        Ok(Query { first_of_each, ..Query::new(Plan::Project { input: Box::new(input), columns }, names) })
     }
 
     /// The columns of the result, and what it's sorted by, for the groups that pass `HAVING`.

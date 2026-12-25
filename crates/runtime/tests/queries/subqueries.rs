@@ -180,7 +180,7 @@ impl Generator<'_> {
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
         let inner = [&[from.names.clone()], scopes].concat();
-        if self.below(5) == 0 && self.correlated == Correlated::Never {
+        if self.below(5) == 0 {
             // The order leaves no doubt which row is the first one.
             let value = self.value(kind, &inner, depth);
             let keys = from.names.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>().join(", ");
@@ -541,6 +541,44 @@ fn connected_in_any_way() {
         "SELECT id, (WITH q AS (SELECT * FROM b WHERE b.k = a.k), r AS (SELECT m, count(*) AS n FROM q GROUP BY m) SELECT max(r.n) FROM r JOIN q ON r.m = q.m) FROM a",
         "SELECT id FROM a WHERE EXISTS (SELECT * FROM (SELECT m, max(x) AS x FROM b WHERE b.k = a.k GROUP BY m) WHERE x > a.x)",
     ]);
+}
+
+/// The first rows are different ones for each outer row.
+#[test]
+fn limits_for_each_outer_row() {
+    compare_fixed("limits", &[
+        "SELECT id, (SELECT x FROM b WHERE b.k = a.k ORDER BY x, id LIMIT 1) FROM a",
+        "SELECT id, (SELECT x FROM b WHERE b.k = a.k ORDER BY y DESC NULLS LAST, id DESC LIMIT 1) FROM a",
+        "SELECT id, (SELECT s FROM b WHERE b.k = a.k ORDER BY s DESC, id LIMIT 1 OFFSET 2) FROM a",
+        "SELECT id, (SELECT x FROM b WHERE b.k = a.k AND b.y < a.y ORDER BY y DESC, id LIMIT 1) FROM a",
+        "SELECT id FROM a WHERE x IN (SELECT x FROM b WHERE b.k = a.k ORDER BY id LIMIT 3)",
+        "SELECT id FROM a WHERE EXISTS (SELECT x FROM b WHERE b.k = a.k OFFSET 2)",
+        "SELECT id, (SELECT DISTINCT m FROM b WHERE b.k = a.k ORDER BY m LIMIT 1 OFFSET 1) FROM a",
+        "SELECT id, (SELECT m FROM b WHERE b.k = a.k GROUP BY m ORDER BY count(*) DESC, m LIMIT 1) FROM a",
+        "SELECT id, (SELECT sum(x) FROM (SELECT x FROM b WHERE b.k = a.k ORDER BY id LIMIT 2)) FROM a",
+        "SELECT id, (SELECT x FROM b WHERE b.s = a.s ORDER BY id LIMIT 1), (SELECT count(*) FROM b WHERE b.s = a.s LIMIT 0) FROM a",
+        "SELECT id, (SELECT max(x) FROM b WHERE b.k = a.k LIMIT 1), (SELECT max(x) FROM b WHERE b.k = a.k OFFSET 1) FROM a",
+    ]);
+}
+
+/// Only what outer rows need can fail.
+#[test]
+fn errors_that_no_outer_row_needs() {
+    let numbers = |values: &[i64]| MemoryColumn::int64(values);
+    let mut engine = engine();
+    let large = i64::MAX;
+    engine.add("parts", MemoryTable::new(vec![("k".into(), numbers(&[1, 2, 3])), ("is_red".into(), numbers(&[1, 0, 1]))]));
+    engine.add("sales", MemoryTable::new(vec![("k".into(), numbers(&[1, 1, 2, 2, 3])), ("x".into(), numbers(&[5, 6, large, large, 7])), ("m".into(), numbers(&[1, 2, 3, 4, 5]))]));
+    engine.add("more", MemoryTable::new(vec![("m".into(), numbers(&[1, 2, 3, 3, 5])), ("y".into(), numbers(&[1, 2, large, large, 5]))]));
+    let run = |sql: &str| engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string());
+    // The sum of the second part doesn't fit, but it isn't red.
+    let sums = "SELECT k, (SELECT sum(x) FROM sales WHERE sales.k = parts.k) FROM parts";
+    assert_eq!(run(&format!("{sums} WHERE is_red = 1")).unwrap(), [[Some(1), Some(11)], [Some(3), Some(7)]]);
+    assert_eq!(run(sums).unwrap_err(), "the result of a sum doesn't fit in 64 bits");
+    // The same two levels down, where another sum fails.
+    let nested = "SELECT k, (SELECT max(x) FROM sales WHERE sales.k = parts.k AND x > (SELECT sum(y) FROM more WHERE more.m = sales.m)) FROM parts";
+    assert_eq!(run(&format!("{nested} WHERE is_red = 1")).unwrap(), [[Some(1), Some(6)], [Some(3), Some(7)]]);
+    assert_eq!(run(nested).unwrap_err(), "the result of a sum doesn't fit in 64 bits");
 }
 
 #[test]

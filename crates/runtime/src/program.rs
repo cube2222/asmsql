@@ -5,9 +5,9 @@ use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     limit::{QueryMemory, Reservation},
 };
-use compiler::{Constants, Expr, ExprKind, First, Joins, Known, Origin, Pipelines, Plan, Program, Schema, Statement, SubqueryId, Wanted};
+use compiler::{Constants, Expr, ExprKind, First, FirstOfEach, Joins, Known, Origin, Pipelines, Plan, Program, Query, Schema, Statement, SubqueryId, Wanted};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
@@ -23,6 +23,8 @@ pub struct Execution<'a> {
     shared: RefCell<HashMap<SubqueryId, Stored<'a>>>,
     /// Those that several queries of this program read, by the number of the query, with how many of these haven't run yet.
     several: RefCell<HashMap<usize, (Stored<'a>, usize)>>,
+    /// A subquery that failed, but maybe for no reason.
+    failed: Cell<Option<SubqueryId>>,
 }
 
 /// The result of a query as a table.
@@ -35,23 +37,36 @@ struct Stored<'a> {
 impl<'a> Execution<'a> {
     /// Returns the rows of the statement, and the names of their columns.
     pub fn run(engine: &'a Engine, statement: &Statement, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &'a Cancel) -> Result<(Rows, Vec<String>)> {
-        let execution = Execution { engine, tables, memory, cancel, shared: RefCell::default(), several: RefCell::default() };
+        let execution = Execution { engine, tables, memory, cancel, shared: RefCell::default(), several: RefCell::default(), failed: Cell::default() };
         let schemas: Vec<Schema> = tables.iter().map(|table| table.schema()).collect();
         let mut known = Known::default();
         loop {
-            let mut program = statement.program(&schemas, &known)?;
-            execution.several.borrow_mut().clear();
-            let ready: Vec<First> = program.first.extract_if(.., |first| first.is_ready).collect();
-            if ready.is_empty() {
-                let rows = execution.rows(&program, &program.queries[program.root].plan)?;
-                return Ok((rows, program.queries.swap_remove(program.root).names));
+            let result = execution.run_program(statement, &schemas, &mut known);
+            match (result, execution.failed.take()) {
+                (Ok(Some(result)), _) => return Ok(result),
+                (Ok(None), _) => {}
+                // Then it only runs for what the query around it needs.
+                (Err(_), Some(subquery)) => _ = known.failed.insert(subquery),
+                (Err(error), None) => return Err(error),
             }
-            for First { query, subquery, wanted, .. } in ready {
-                let rows = execution.rows(&program, &program.queries[query].plan)?;
-                known.values.insert(subquery, value(&rows, wanted, program.queries[query].types()[0])?);
-            }
-            known.results = execution.shared.borrow().iter().map(|(id, stored)| (*id, stored.table.schema())).collect();
         }
+    }
+
+    /// Plans the statement with what's known, and runs what's possible then. Returns the result once that was everything.
+    fn run_program(&self, statement: &Statement, schemas: &[Schema], known: &mut Known) -> Result<Option<(Rows, Vec<String>)>> {
+        self.several.borrow_mut().clear();
+        let mut program = statement.program(schemas, known)?;
+        let ready: Vec<First> = program.first.extract_if(.., |first| first.is_ready).collect();
+        if ready.is_empty() {
+            let rows = self.rows(&program, &program.queries[program.root].plan)?;
+            return Ok(Some((rows, program.queries.swap_remove(program.root).names)));
+        }
+        for First { query, subquery, wanted, .. } in ready {
+            let rows = self.rows(&program, &program.queries[query].plan)?;
+            known.values.insert(subquery, value(&rows, wanted, program.queries[query].types()[0])?);
+        }
+        known.results = self.shared.borrow().iter().map(|(id, stored)| (*id, stored.table.schema())).collect();
+        Ok(None)
     }
 
     /// Runs a plan, which can read the results of others in the program. These run first.
@@ -94,16 +109,17 @@ impl<'a> Execution<'a> {
                     entry.get_mut().1 -= 1;
                     return Ok(if entry.get().1 == 0 { entry.remove().0 } else { entry.get().0.clone() });
                 }
-                if query.shared.is_none() && query.uses == 1 {
+                if query.shared.is_none() && query.uses == 1 && query.first_of_each.is_none() {
                     // Its plan only has some of the columns.
                     let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
                     let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.map_columns(&position)).collect();
-                    return self.stored(program, &query.plan.with_conditions(&conditions), &query.outputs, schema);
+                    return self.query(program, query, &query.plan.with_conditions(&conditions), schema);
                 }
-                let stored = self.stored(program, &query.plan, &query.outputs, schema)?;
+                let stored = self.query(program, query, &query.plan, schema)?;
                 match query.shared {
                     Some(id) => _ = self.shared.borrow_mut().insert(id, stored.clone()),
-                    None => _ = self.several.borrow_mut().insert(*number, (stored.clone(), query.uses - 1)),
+                    None if query.uses > 1 => _ = self.several.borrow_mut().insert(*number, (stored.clone(), query.uses - 1)),
+                    None => {}
                 }
                 Ok(stored)
             }
@@ -111,9 +127,31 @@ impl<'a> Execution<'a> {
         }
     }
 
+    /// The result of a query as a table, given its plan, which can have more conditions.
+    fn query(&self, program: &Program, query: &Query, plan: &Plan, schema: &Schema) -> Result<Stored<'a>> {
+        use compiler::Error::{DivisionByZero, OutOfRange, SeveralRows, SumOverflow};
+        let result = self.rows(program, plan).and_then(|rows| {
+            let rows = match query.first_of_each {
+                Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
+                None => rows,
+            };
+            self.as_table(rows, &query.outputs, schema)
+        });
+        if let Err(crate::Error::Compiler(DivisionByZero | OutOfRange | SeveralRows | SumOverflow)) = &result
+            && self.failed.get().is_none()
+        {
+            // If there's one within this one, that one failed first.
+            self.failed.set(query.can_fail_without_reason);
+        }
+        result
+    }
+
     /// The result of a plan as a table. The plan has some of the columns of the schema, which have these numbers there.
     fn stored(&self, program: &Program, plan: &Plan, outputs: &[usize], schema: &Schema) -> Result<Stored<'a>> {
-        let rows = self.rows(program, plan)?;
+        self.as_table(self.rows(program, plan)?, outputs, schema)
+    }
+
+    fn as_table(&self, rows: Rows, outputs: &[usize], schema: &Schema) -> Result<Stored<'a>> {
         let columns = outputs.iter().map(|number| schema.columns[*number].ty.stored().width() + 1).sum::<usize>();
         let reservation = self.memory.reserve(rows.len() * columns)?;
         let table = MemoryTable::of_result(rows, outputs, &schema.columns, self.engine.options.threads);

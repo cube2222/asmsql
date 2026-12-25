@@ -354,11 +354,15 @@ struct Outcome {
 }
 
 /// Runs queries on all engines, and compares them with DuckDB.
-fn compare(setup: &str, engines: &[Engine], queries: &[String], outcome: &mut Outcome) {
-    for (query, expected) in queries.iter().zip(results(setup, queries)) {
+fn compare(engines: &[Engine], queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
+    for (query, expected) in queries.iter().zip(expected) {
         for (way, engine) in engines.iter().enumerate() {
             let named = format!("{query} -- way {way}");
-            match (&expected, engine.query(query)) {
+            let Ok(ours) = catch_unwind(AssertUnwindSafe(|| engine.query(query))) else {
+                outcome.wrong.push(format!("{named}: it panicked"));
+                continue;
+            };
+            match (&expected, ours) {
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::Unsupported(reason)))) => {
                     let (count, shortest) = outcome.unsupported.entry(reason).or_insert((0, query.clone()));
                     *count += 1;
@@ -398,7 +402,7 @@ fn try_queries() {
     for (query, expected) in queries.iter().zip(results(&setup, &queries)) {
         let sorted = |mut rows: Vec<Row>| {
             rows.sort();
-            rows.iter().take(20).map(|row| row.iter().map(|cell| format!("{cell:?} ")).collect::<String>() + "\n").collect::<String>()
+            rows.iter().take(500).map(|row| row.iter().map(|cell| format!("{cell:?} ")).collect::<String>() + "\n").collect::<String>()
         };
         println!("-- {query}\n{}\n-- DuckDB\n{}", engine.query(query).map_or_else(|error| error.to_string(), |result| sorted(cells(&result))), expected.map_or_else(|error| error, sorted));
     }
@@ -420,7 +424,7 @@ fn random_subqueries(correlated: Correlated) {
         }
         let queries: Vec<String> = (0..100).map(|i| Generator { random: &mut random, correlated, aliases: 0 }.statement(i % 6)).collect();
         println!("seed {seed}");
-        compare(&setup, &engines, &queries, &mut outcome);
+        compare(&engines, &queries, results(&setup, &queries), &mut outcome);
     }
     let Outcome { same, unsupported, only_fails_in_duckdb, wrong } = outcome;
     println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
@@ -443,7 +447,12 @@ fn random_subqueries_that_depend_on_others() {
 
 /// Compares each of these with DuckDB, on several sets of random tables. All of them have to be supported.
 fn compare_fixed(name: &str, queries: &[&str]) {
-    let queries: Vec<String> = queries.iter().map(|query| query.to_string()).collect();
+    compare_rewritten(name, &queries.iter().map(|query| (*query, *query)).collect::<Vec<_>>());
+}
+
+/// The same with another query for DuckDB, if it can't run the first one.
+fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
+    let (queries, others): (Vec<String>, Vec<String>) = queries.iter().map(|(query, other)| (query.to_string(), other.to_string())).unzip();
     let mut outcome = Outcome::default();
     for seed in 1..=6 {
         let tables = random_tables(&mut Random(seed));
@@ -453,7 +462,7 @@ fn compare_fixed(name: &str, queries: &[&str]) {
         for engine in &mut engines {
             TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
         }
-        compare(&setup, &engines, &queries, &mut outcome);
+        compare(&engines, &queries, results(&setup, &others), &mut outcome);
     }
     let Outcome { unsupported, only_fails_in_duckdb, wrong, .. } = outcome;
     assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), wrong[0]);
@@ -542,6 +551,21 @@ fn values_in_all_places() {
     ]);
 }
 
+/// DuckDB doesn't support these.
+#[test]
+fn only_we_can() {
+    compare_rewritten("only we can", &[
+        (
+            "SELECT id FROM a WHERE (k, m) NOT IN (SELECT k, m FROM b WHERE b.s = a.s)",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE b.s = a.s AND (b.k = a.k AND b.m = a.m) IS NOT FALSE)",
+        ),
+        (
+            "SELECT id, (k, m) IN (SELECT k, m FROM b WHERE b.x > a.x) FROM a",
+            "SELECT id, (SELECT CASE WHEN bool_or(b.k = a.k AND b.m = a.m) THEN true WHEN bool_or((b.k = a.k AND b.m = a.m) IS NULL) THEN NULL ELSE false END FROM b WHERE b.x > a.x) FROM a",
+        ),
+    ]);
+}
+
 /// Several subqueries and tables that all have the same key. Only some of them say which rows of the others are needed.
 #[test]
 fn with_the_same_key() {
@@ -557,6 +581,8 @@ fn with_the_same_key() {
     for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
         queries.push(format!("SELECT a.id, d.id, {value} FROM a {join} d ON a.k = d.k"));
         queries.push(format!("SELECT a.id, d.id, {value} FROM a {join} d ON a.k = d.k AND d.x > 5 WHERE a.x > 0"));
+        // The same table once with a condition, and once without.
+        queries.push(format!("SELECT a.id, e.id, {value} FROM a {join} a AS e ON a.k = e.k WHERE a.x > 5"));
         queries.push(format!("SELECT a.id, s.n FROM a {join} (SELECT k, count(*) AS n FROM b GROUP BY k) AS s ON a.k = s.k AND a.x > 5"));
         queries.push(format!("SELECT a.id, d.id, s.n FROM a {join} (SELECT k, count(*) AS n FROM b GROUP BY k) AS s ON a.k = s.k LEFT JOIN d ON d.k = a.k AND d.x > 5"));
     }
@@ -650,6 +676,7 @@ fn connected_by_equalities() {
         "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k)",
         "SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE b.k = a.k AND b.x > 5)",
         "SELECT id FROM a WHERE k IN (SELECT k FROM b)",
+        "SELECT id, EXISTS (SELECT * FROM b WHERE b.k = a.k AND a.x < b.y), EXISTS (SELECT * FROM b WHERE b.k = a.k) FROM a",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE k IS NOT NULL)",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE false)",
@@ -657,7 +684,6 @@ fn connected_by_equalities() {
         "SELECT id FROM a WHERE x NOT IN (SELECT x FROM b WHERE b.k = a.k)",
         "SELECT id, k IN (SELECT k FROM b), k NOT IN (SELECT m FROM b WHERE b.k = a.k), EXISTS (SELECT * FROM b WHERE b.k = a.k) FROM a",
         "SELECT id FROM a WHERE (k, m) IN (SELECT k, m FROM b)",
-        "SELECT id FROM a WHERE (k, m) NOT IN (SELECT k, m FROM b WHERE b.s = a.s)",
         "SELECT id FROM a WHERE x > 10 OR EXISTS (SELECT * FROM b WHERE b.k = a.k) OR k IN (SELECT m FROM c)",
         "SELECT id FROM a WHERE x > (SELECT avg(x) FROM b WHERE b.k = a.k)",
         "SELECT id, (SELECT max(x) FROM b WHERE b.k = a.k), (SELECT count(*) FROM b WHERE b.k = a.k), (SELECT count(x) + 1 FROM b WHERE b.k = a.k AND b.m = a.m) FROM a",

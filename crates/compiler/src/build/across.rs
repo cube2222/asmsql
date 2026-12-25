@@ -25,15 +25,16 @@ impl Joins {
     }
 
     /// Whether a condition was checked once a stage is done, by itself or by one below it.
-    fn is_checked(&self, condition: &Expr, stage: &Stage, finished: &[Finished]) -> bool {
-        self.tables_of(condition).is_subset(&self.single(stage, finished))
+    pub(super) fn is_checked(&self, condition: &Expr, stage: &Stage, finished: &[Finished]) -> bool {
+        // Text is only put together in a query's last stage, if it's from several tables, or compared with something in another one.
+        !condition.has_concat() && self.tables_of(condition).is_subset(&self.single(stage, finished))
     }
 
     /// The tables below a stage, and its own one, that may still have other values of a key. The first one is always the stage's own
     /// if it has the key. Also returns the conditions for all that it can compare.
     fn different(&self, key: usize, stage: &Stage, finished: &[Finished]) -> (Vec<usize>, Vec<Expr>) {
         // On the right side of a link, there's nothing left to compare.
-        if self.tables[stage.table].side.is_some() {
+        if self.tables[stage.table].side.is_some() || self.keys[key].is_constant {
             return (vec![stage.table], vec![]);
         }
         let of = &self.keys[key].of;
@@ -44,7 +45,8 @@ impl Joins {
             tables.extend(self.different(key, other, finished).0.into_iter().filter(|below| !is_same(below)));
         }
         let single = self.single(stage, finished);
-        let Some(at) = tables.iter().position(|table| single.contains(table)) else { return (tables, vec![]) };
+        let is_early = !of.values().any(Expr::has_concat);
+        let Some(at) = tables.iter().position(|table| is_early && single.contains(table)) else { return (tables, vec![]) };
         let first = tables.remove(at);
         let (compared, left): (Vec<usize>, Vec<usize>) = tables.into_iter().partition(|table| single.contains(table));
         ([&[first], &left[..]].concat(), compared.into_iter().map(|other| self.is_same_key(key, first, other)).collect())
@@ -69,12 +71,17 @@ impl Joins {
         others.cloned().chain((0..self.keys.len()).flat_map(|key| self.different(key, stage, finished).1)).collect()
     }
 
+    /// Whether some stage checks a condition, also the last one.
+    pub(super) fn is_checked_before_the_end(&self, condition: &Expr, last: &Stage, finished: &[Finished]) -> bool {
+        let mut stages = finished.iter().map(|finished| &finished.stage).chain([last]).filter(|stage| self.tables[stage.table].side.is_none());
+        stages.any(|stage| self.is_checked(condition, stage, finished))
+    }
+
     /// The conditions that are left for the end.
     pub(super) fn left_for_the_end(&self, last: &Stage, finished: &[Finished]) -> Vec<Expr> {
+        let others = self.others.iter().filter(|condition| !self.is_checked_before_the_end(condition, last, finished));
         // If the right side of a link comes last, everything else is below the table that it looks up.
         let last = if self.tables[last.table].side.is_some() { &find(self.rest_of(last).expect("it's an outer join"), finished).stage } else { last };
-        let stages = || finished.iter().map(|finished| &finished.stage).filter(|stage| self.tables[stage.table].side.is_none()).chain([last]);
-        let others = self.others.iter().filter(|condition| !stages().any(|stage| self.is_checked(condition, stage, finished)));
         let keys = (0..self.keys.len()).flat_map(|key| {
             let tables = self.different(key, last, finished).0;
             let others = tables.iter().skip(1);

@@ -9,6 +9,7 @@ mod calendar;
 mod decode;
 mod decode_text;
 mod finder;
+mod floats;
 mod front_end;
 mod generate;
 mod hash;
@@ -19,6 +20,7 @@ mod narrow;
 mod nulls;
 mod pipeline;
 mod plan;
+mod print;
 mod program;
 mod snappy;
 mod sort;
@@ -29,28 +31,30 @@ pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
+pub use floats::FloatFunction;
 pub use front_end::{Statement, parse};
 pub use generate::{
-    ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
+    CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{Results, Rows};
 pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Stage, find as find_finished};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, ColumnSource, Field, FieldType, FirstKey, FirstText, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps, KeyRows,
-    KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, Scan, Select, Step, Totals, Value, Ways,
+    BestText, Check, Code, ColumnSource, Concat, Field, FieldType, FirstKey, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
+    KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
+    Pipelines, RangeFilter, RowFilter, Scan, Select, Step, TextPart, Totals, Value, Ways,
 };
 pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use narrow::Narrowing;
+pub use print::{printed, write_value};
 pub use program::{Constants, First, FirstOfEach, Known, Origin, Program, Query, SubqueryId, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{
-    CompareFn, ConstantText, End, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, run_text,
+    Case, CompareFn, ConstantText, End, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -73,7 +77,15 @@ pub enum Error {
     OutOfRange,
     #[error("a number is divided by 0")]
     DivisionByZero,
+    #[error("cannot convert {0}")]
+    NotConverted(String),
+}
 
+impl Error {
+    /// Whether something couldn't be calculated for a single row or group, so that it doesn't matter if that isn't needed.
+    pub fn is_about_row(&self) -> bool {
+        matches!(self, Error::OutOfRange | Error::DivisionByZero | Error::NotConverted(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

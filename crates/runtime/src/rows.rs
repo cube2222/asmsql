@@ -59,9 +59,9 @@ impl<'a> Results<'a> {
         Results { first: is_first.then(|| FirstRows::new(results.needed, stop)), ..results }
     }
 
-    /// For groups, whose strings have to stay until there's a result.
-    pub fn of_groups(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
-        Results::with(query, memory, stop, true)
+    /// For groups. `strings_stay` says whether their strings do until there's a result.
+    pub fn of_groups(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, strings_stay: bool) -> Self {
+        Results::with(query, memory, stop, strings_stay)
     }
 
     fn with(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, strings_stay: bool) -> Self {
@@ -179,6 +179,8 @@ pub struct Writer<'a> {
     /// The strings of the rows and of the bound, and where they start in a row.
     texts: Texts<'a>,
     texts_at: Vec<usize>,
+    /// The same for errors.
+    errors_at: Vec<usize>,
 }
 
 impl<'a> Writer<'a> {
@@ -196,6 +198,7 @@ impl<'a> Writer<'a> {
             bound: vec![u64::MAX; order.map_or(0, |order| order.key_bits.div_ceil(64) + 2 * order.texts.len())],
             texts: Texts::new(shared.memory),
             texts_at: order.map_or_else(|| columns.collect(), |order| order.strings.clone()),
+            errors_at: order.map_or(vec![], |order| order.errors.clone()),
         }
     }
 
@@ -267,7 +270,8 @@ impl<'a> Writer<'a> {
         }
         let all = &mut self.chunks.last_mut().unwrap().numbers;
         let start = all.len() - numbers;
-        self.texts_at.iter().try_for_each(|at| unsafe { self.texts.keep_all(&mut all[start..], self.width, *at) })
+        self.texts_at.iter().try_for_each(|at| unsafe { self.texts.keep_all(&mut all[start..], self.width, *at) })?;
+        self.errors_at.iter().try_for_each(|at| unsafe { self.texts.keep_errors(&mut all[start..], self.width, *at) })
     }
 
     /// The next rows are from somewhere else.
@@ -364,7 +368,7 @@ fn string(row: &[i64], at: usize) -> Text {
 pub struct Worker<'a> {
     kernel: &'a TableKernel<'a>,
     batch: Batch<'a>,
-    writer: Writer<'a>,
+    pub writer: Writer<'a>,
     /// Row numbers, passed from one loop to the next.
     numbers: Vec<u32>,
 }

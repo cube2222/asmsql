@@ -21,12 +21,12 @@ fn queries() -> Vec<(usize, &'static str)> {
 #[test]
 fn tpcds() {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/data/tpcds/export").canonicalize().unwrap();
-    let files: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().path()).collect();
+    let files = std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet"));
     let mut engine = Engine::new(Options::default());
     let mut setup = String::new();
-    for file in &files {
+    for file in files {
         let name = file.file_stem().unwrap().to_str().unwrap();
-        engine.add(name, engine.open(&[file]).unwrap());
+        engine.add(name, engine.open(&[&file]).unwrap());
         setup += &format!("CREATE VIEW {name} AS SELECT * FROM '{}';\n", file.display());
     }
     let mut missing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();

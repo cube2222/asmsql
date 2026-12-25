@@ -3,12 +3,17 @@
 use crate::calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND, days, days_in};
 use sqlparser::ast::DateTimeField;
 
-/// Reads `1994-01-31`.
+/// Reads `1994-01-31`. The month and the day can also have a single digit.
 pub fn date(text: &str) -> Option<i64> {
-    let mut parts = text.trim().split('-').map(|part| part.parse::<u32>().ok().map(i64::from));
+    let mut parts = text.trim().split('-').zip([4, 2, 2, 0]).map(|(part, most)| number(part, most));
     let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
-    let exists = parts.next().is_none() && year <= 9999 && (1..=12).contains(&month) && (1..=days_in(year, month)).contains(&day);
+    let exists = parts.next().is_none() && (1..=12).contains(&month) && (1..=days_in(year, month)).contains(&day);
     exists.then(|| days(year, month, day))
+}
+
+/// One with at most this many digits, and nothing else.
+fn number(text: &str, most: usize) -> Option<i64> {
+    if text.len() <= most && text.bytes().all(|byte| byte.is_ascii_digit()) { text.parse().ok() } else { None }
 }
 
 /// In microseconds. More than 6 digits after the point are cut off.
@@ -29,7 +34,7 @@ fn moment(text: &str) -> Option<(i64, i64)> {
     let text = text.trim();
     let Some((date, time)) = text.split_once([' ', 'T']) else { return Some((self::date(text)? * DAY / SECOND, 0)) };
     let (time, fraction) = time.split_once('.').map_or((time, None), |(time, fraction)| (time, Some(fraction)));
-    let mut parts = time.split(':').map(|part| part.parse::<u8>().ok().map(i64::from));
+    let mut parts = time.split(':').map(|part| number(part, 2));
     let (hour, minute, second) = (parts.next()??, parts.next()??, parts.next());
     let exists = parts.next().is_none() && hour < 24 && minute < 60 && (second.is_some() || fraction.is_none());
     let second = second.unwrap_or(Some(0))?;
@@ -99,7 +104,7 @@ mod tests {
         for (text, expected) in [("1970-01-01", 0), ("1969-12-31", -1), ("2000-02-29", 11_016), ("2013-07-15", 15_901), ("0001-01-01", -719_162)] {
             assert_eq!(date(text), Some(expected), "{text}");
         }
-        for text in ["", "1994", "1994-01", "1994-13-01", "1994-00-01", "1994-02-29", "1994-01-32", "1994-01-01-01", "1994-01-01 10:00", "x-01-01"] {
+        for text in ["", "1994", "1994-01", "1994-13-01", "1994-00-01", "1994-02-29", "1994-01-32", "1994-01-01-01", "1994-01-01-", "1994-01-01 10:00", "x-01-01", "+194-01-01", "1994-001-01", "01994-01-01"] {
             assert_eq!(date(text), None, "{text}");
         }
     }
@@ -116,7 +121,7 @@ mod tests {
         ] {
             assert_eq!(timestamp(text), Some(expected), "{text}");
         }
-        for text in ["", "10:00", "1970-01-01 10", "1970-01-01 24:00", "1970-01-01 10:60", "1970-01-01 10:00:60", "1970-01-01 10:00.5", "1970-01-01 10:00:00.", "1970-01-01 10:00:00Z", "1970-01-32 10:00", "1970-01-01 10:00:00.x"] {
+        for text in ["", "10:00", "1970-01-01 10", "1970-01-01 24:00", "1970-01-01 10:60", "1970-01-01 10:00:60", "1970-01-01 10:00.5", "1970-01-01 10:00:00.", "1970-01-01 10:00:00Z", "1970-01-32 10:00", "1970-01-01 10:00:00.x", "1970-01-01 010:00", "1970-01-01 +1:00"] {
             assert_eq!(timestamp(text), None, "{text}");
         }
     }

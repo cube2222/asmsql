@@ -366,6 +366,11 @@ instructions! { cpu;
         "cmp x{a}, #0\ncneg x{d}, x{n}, ne"
         [0xf100001f | a << 5, 0xda800400 | n << 16 | n << 5 | d]
         { if a != 0 { n.wrapping_neg() } else { n } }
+    /// Without its sign. The smallest number stays as it is.
+    abs_x(n: X) -> (d: X)
+        "cmp x{n}, #0\ncneg x{d}, x{n}, lt"
+        [0xf100001f | n << 5, 0xda80a400 | n << 16 | n << 5 | d]
+        { (n as i64).wrapping_abs() as u64 }
     /// Picks `yes` if the comparison holds, else `no`.
     select_x(a: X, cond: Cond, b: X, yes: X, no: X) -> (d: X)
         "cmp x{a}, x{b}\ncsel x{d}, x{yes}, x{no}, {cond}"
@@ -660,6 +665,9 @@ instructions! { cpu;
         "smax v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea06400 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32).max(m[i] as i32) as u32) }
     smin_4s(n: S4, m: S4) -> (d: S4)
         "smin v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea06c00 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32).min(m[i] as i32) as u32) }
+    /// Without their signs. The smallest number stays as it is.
+    abs_4s(n: S4) -> (d: S4) "abs v{d}.4s, v{n}.4s" [0x4ea0b800 | n << 5 | d] { n.map(|n| (n as i32).wrapping_abs() as u32) }
+    abs_2d(n: D2) -> (d: D2) "abs v{d}.2d, v{n}.2d" [0x4ee0b800 | n << 5 | d] { n.map(|n| (n as i64).wrapping_abs() as u64) }
 
     // ---- Vector arithmetic with wider results. `2` is for the high lanes of the inputs ----
 
@@ -780,9 +788,22 @@ instructions! { cpu;
     frintn_2d(n: D2) -> (d: D2)
         "frintn v{d}.2d, v{n}.2d" [0x4e618800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).round_ties_even(), &[n])) }
     /// If two are equally close, the one that's further away from 0.
+    frinta_4s(n: S4) -> (d: S4)
+        "frinta v{d}.4s, v{n}.4s" [0x6e218800 | n << 5 | d] { n.map(|n| floats::or_nan32(f32::from_bits(n).round(), &[n])) }
     frinta_2d(n: D2) -> (d: D2) "frinta v{d}.2d, v{n}.2d" [0x6e618800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).round(), &[n])) }
     /// Without the digits after the point.
     frintz_2d(n: D2) -> (d: D2) "frintz v{d}.2d, v{n}.2d" [0x4ee19800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).trunc(), &[n])) }
+    /// The closest integer that isn't larger.
+    frintm_4s(n: S4) -> (d: S4)
+        "frintm v{d}.4s, v{n}.4s" [0x4e219800 | n << 5 | d] { n.map(|n| floats::or_nan32(f32::from_bits(n).floor(), &[n])) }
+    frintm_2d(n: D2) -> (d: D2) "frintm v{d}.2d, v{n}.2d" [0x4e619800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).floor(), &[n])) }
+    /// The closest integer that isn't smaller.
+    frintp_4s(n: S4) -> (d: S4)
+        "frintp v{d}.4s, v{n}.4s" [0x4ea18800 | n << 5 | d] { n.map(|n| floats::or_nan32(f32::from_bits(n).ceil(), &[n])) }
+    frintp_2d(n: D2) -> (d: D2) "frintp v{d}.2d, v{n}.2d" [0x4ee18800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).ceil(), &[n])) }
+    /// Without their signs, also if they are NaN.
+    fabs_4s(n: S4) -> (d: S4) "fabs v{d}.4s, v{n}.4s" [0x4ea0f800 | n << 5 | d] { n.map(|n| n & !(1 << 31)) }
+    fabs_2d(n: D2) -> (d: D2) "fabs v{d}.2d, v{n}.2d" [0x4ee0f800 | n << 5 | d] { n.map(|n| n & !(1 << 63)) }
     /// From signed integers.
     scvtf_4s(n: S4) -> (d: S4) "scvtf v{d}.4s, v{n}.4s" [0x4e21d800 | n << 5 | d] { n.map(|n| (n as i32 as f32).to_bits()) }
     scvtf_2d(n: D2) -> (d: D2) "scvtf v{d}.2d, v{n}.2d" [0x4e61d800 | n << 5 | d] { n.map(|n| (n as i64 as f64).to_bits()) }
@@ -838,6 +859,8 @@ instructions! { cpu;
     /// Whether the lanes have any set bits in common.
     cmtst_4s(n: S4, m: S4) -> (d: S4)
         "cmtst v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] & m[i] != 0)) }
+    cmtst_2d(n: D2, m: D2) -> (d: D2)
+        "cmtst v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] & m[i] != 0)) }
     cmeq_2d(n: D2, m: D2) -> (d: D2)
         "cmeq v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask64(n[i] == m[i])) }
     cmgt_2d(n: D2, m: D2) -> (d: D2)

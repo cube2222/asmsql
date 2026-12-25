@@ -35,6 +35,8 @@ mod marks;
 mod places;
 mod store;
 mod table;
+#[cfg(test)]
+mod tests;
 
 pub use filter::KeyFilters;
 pub use index::Tables;
@@ -71,6 +73,8 @@ pub struct JoinOptions {
     pub sample_price: usize,
     pub tables: Tables,
     pub filters: KeyFilters,
+    /// Whether to sort rows with the same key if a condition is about a range, even if there are few of them.
+    pub always_sorts: bool,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
@@ -82,6 +86,7 @@ impl Default for JoinOptions {
             sample_price: 150_000,
             tables: Tables::Adaptive,
             filters: KeyFilters::Adaptive,
+            always_sorts: false,
             hash_mask: u64::MAX,
         }
     }
@@ -138,7 +143,6 @@ impl Engine {
             let stages = (self.options.joins.rule)(joins, &run.finished, &Asked { run: &run, samples: &samples });
             debug_assert!(joins.is_valid(&run.finished, &stages), "{stages:?} after {:?}", run.finished);
             let stage = &stages[0];
-            if std::env::var("DEBUG_JOINS").is_ok() { eprintln!("STAGE {stage:?}"); }
             if stages.len() == 1 {
                 let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask)?;
                 return self.run(&LastTable { run: &run, stage, last: &last }, &last.pipelines, self.options.filtering, memory, cancel);
@@ -181,7 +185,8 @@ impl<'a> Run<'a> {
 
         let without_match = |kept: Kept| if let Kept::Match(table) = kept { find(&self.stored, table).no_match() } else { 0 };
         let columns = shared.columns.iter().map(|(_, kept)| (*kept, without_match(*kept))).collect();
-        let layout = Layout { key: &plan.key, columns, can_be_missing: joins.can_be_missing(stage.table), only_keys: plan.only_keys };
+        let width = plan.key.width - plan.order.is_some() as usize;
+        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table), only_keys: plan.only_keys };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
@@ -198,6 +203,7 @@ impl<'a> Run<'a> {
             stage: stage.clone(),
             rows: table.rows,
             most_matches: table.most_matches,
+            order: plan.order.clone().filter(|_| table.order().is_some()),
             lookup_time: table.index.guess(),
             key_values,
             columns,
@@ -215,7 +221,7 @@ impl<'a> Run<'a> {
         let Run { joins, memory, cancel, .. } = *self;
         let MarkingStage { scan, link, condition } = &joins.marking_stage(stage, &self.finished);
         let table = find(&self.stored, stored);
-        let check = condition.as_ref().map(|condition| Check::new(condition, scan, &[stored], &self.stored, memory)).transpose()?;
+        let check = condition.as_ref().map(|condition| Check::new(condition, table, scan, &[stored], &self.stored, memory)).transpose()?;
         let marks = Marks::new(table, check.is_some());
         let marking = Marking { table, matches: scan.columns.len() + scan.lookups.len() - 1, check, marks };
         let across = JoinedColumns::new(&scan.joined, &self.stored, memory)?;
@@ -227,7 +233,7 @@ impl<'a> Run<'a> {
             LinkKind::Anti => table.rows - marked,
             _ => table.rows,
         };
-        let nothing = Finished { stage: stage.clone(), rows, most_matches: 0, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
+        let nothing = Finished { stage: stage.clone(), rows, most_matches: 0, order: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
         drop((filters, marking));
         self.finished.push(nothing);
         self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1.marks.push((*link, column));
@@ -237,7 +243,7 @@ impl<'a> Run<'a> {
     /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.
     fn filters<'s>(&'s self, scan: &'s Scan, across: &'s JoinedColumns, needed_after: Vec<usize>) -> Result<Filters<'s>> {
         let lookup = |lookup: &'s compiler::Lookup| {
-            let check = lookup.condition.as_ref().map(|condition| Check::new(condition, scan, &[lookup.table], &self.stored, self.memory)).transpose()?;
+            let check = lookup.condition.as_ref().map(|condition| Check::new(condition, find(&self.stored, lookup.table), scan, &[lookup.table], &self.stored, self.memory)).transpose()?;
             Ok(Lookup::new(lookup, find(&self.stored, lookup.table), check))
         };
         let lookups = scan.lookups.iter().map(lookup).collect::<Result<_>>()?;

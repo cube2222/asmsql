@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25: joining strings with `||`, `upper` and `lower`, `round` and `abs`, and `median` and `stddev`. The other functions are in the [plan from the day before](20261224-functions-plan.md).
 
-**Status:** being built since 2026-12-25. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done, and so are `upper`, `lower`, `||`, `concat`, and casts to and from text. Kuba is away and hasn't seen the details, which are from Claude.
 
 ## What they do
 
@@ -31,7 +31,9 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 | `stddev` with infinity | `NaN` | `NaN` | `NaN` |
 
 - **`upper` and `lower` go character by character,** so a string never gets more characters. That fits [`ILIKE`](20261223-sql-semantics.md#floats-and-text), which also goes by the lowercase of each character.
-- **`round` for floats** multiplies, rounds and divides, as in DuckDB. In the middle, it goes away from zero, unlike casts.
+- **`round` for floats** goes away from zero in the middle, unlike casts. Whether a number is in the middle is decided by the exact product with the power of 10, as in DuckDB. Simply multiplying, rounding and dividing gives other results sometimes, because the product is rounded as well. The number of digits has to be a constant.
+- **`floor` and `ceil` of whole numbers** stay whole numbers. In both others, they become floats, so in DuckDB, `floor(9007199254740993)` ends in 2. Decimals stay decimals in all three. (Claude)
+- **`abs(x) < 5`** and similar comparisons become a range of `x`. So they never fail, and can skip row groups.
 - **`median` of decimals is a float,** for the same reasons as [`avg`](20261223-sql-semantics.md#they-differ). DuckDB loses a digit there.
 
 **What's nearly free next to these** comes with them: `concat`, `floor` and `ceil`, `stddev_pop`, `var_samp` (also called `variance`) and `var_pop`, and `DISTINCT` in all of the aggregates.
@@ -47,6 +49,29 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **`upper` and `lower`:** 16 bytes of ASCII at once. Everything else goes through a table, and can take up to 1.5 times as many bytes.
 - **`||`:** the sum of the lengths. Several of them in a row, such as `a || '-' || b`, are one function, and don't make strings in between. Its parts can be from several columns, which is new for functions of text.
 - **Casts to text:** a fixed maximum for each type. Floats get the shortest text that gives the same number again, which takes the most work.
+
+**What was built for text,** on 2026-12-25:
+
+- **Joined text is a calculated column.** A kernel puts it together for the rows that are left after the filters, and after that, it's a column like any other. So it can be a key, be sorted, or go into other functions.
+- **Every part of it is up to 16 bytes at a time,** which are always stored as a whole, and only count as far as they're needed. So there are no branches that depend on how long something is. Numbers, dates and timestamps are written in the same way.
+- **Functions of text over groups,** such as `upper(k)` after `GROUP BY k`, now run over the groups as if they were a table. So all functions of text work there, also [regular expressions](20261224-functions-plan.md#regular-expressions), which didn't before.
+- **`upper` and `lower`** give the same as DuckDB for all characters up to U+1FFFF, apart from about 90 pairs that are newer than its version of Unicode.
+- **`.5` becomes `0.5` as text.** In DuckDB, it's `.5`. (Claude)
+- **An exception to the [rules for errors](20261223-sorting-results.md#rules-for-errors):** with `ORDER BY` and `LIMIT`, a calculation inside of joined text that fails is an error, even if its row isn't among the first ones.
+
+**Casts from text,** built on 2026-12-25 for numbers, true and false, dates and timestamps, also as `TRY_CAST`. They use the kernels that already read numbers and dates in JSON and CSV files. Where engines differ:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| `'2.5'::INTEGER` | 3 | Error | 3 |
+| `'1_000'`, `'0x1F'` as whole numbers | Works | Not tested | Error |
+| A timestamp with a time zone | Ignores it | Converts it to UTC | Converts it to UTC |
+| Spaces around true, false and timestamps | Error | Not tested | Fine |
+
+- **Halves go away from 0,** as in DuckDB. In JSON and CSV files, our reader rounds them to even numbers.
+- **A constant that can't be converted** is an error right away, even if no row needs it.
+- **`TRY_CAST`** doesn't work yet between numbers where it can fail, such as from `BIGINT` to `INTEGER`.
+- **Speed, a first look:** 1.3 to 15 times less CPU time than DuckDB for whole queries over 5M rows. The weakest are floats with 16 or more digits.
 
 **`stddev` and the variance** need the number of values, their average, and how far they are from it. Adding up squares is simple but inexact: with 1000000001, 1000000002 and 1000000003, the result has to be exactly 1. There are two ways, and which one is better has to be measured:
 

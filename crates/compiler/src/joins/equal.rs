@@ -112,6 +112,8 @@ fn equality([left, right]: [Expr; 2]) -> Expr {
 fn value_of(expr: &Expr) -> &Expr {
     match &expr.kind {
         ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Convert(value) => value_of(value),
+        // Such as for another number of digits after the point.
+        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(right.kind, ExprKind::Constant(_)) => value_of(left),
         _ => expr,
     }
 }
@@ -154,7 +156,7 @@ mod tests {
     #[test]
     fn text_from_a_case() {
         let [a, b, c] = [0, 1, 2].map(|number| Expr::column(number, Type::Text));
-        let compare = |left: Expr, right: Expr| crate::front_end::compare_texts(Comparison::Eq, left, right);
+        let compare = |left: Expr, right: Expr| Expr::compare_texts(Comparison::Eq, left, right);
         let first = |first: &Expr, second: Expr| Expr::case(first.clone().is_present(), first.clone(), second);
         let has = |condition: &Expr, sides: [Expr; 2]| equal_sides(condition).iter().any(|[a, b]| [a, b] == [&sides[0], &sides[1]] || [b, a] == [&sides[0], &sides[1]]);
         for other in [first(&b, Expr::text(b"x")), first(&b, c.clone()), first(&b, first(&c, Expr::text(b"y"))), Expr::case(c.clone().is_null(), Expr::null(Type::Text), b.clone())] {

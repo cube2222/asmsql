@@ -11,20 +11,20 @@ use crate::{
 pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     let text = text.trim_ascii();
     match ty {
-        Type::Int64 => integer(text),
+        Type::Int64 => whole_number(text, 0, true),
         Type::Float64 => str::from_utf8(text).ok()?.parse::<f64>().ok().map(|float| float.to_bits() as i64),
         Type::Boolean if text.eq_ignore_ascii_case(b"true") => Some(1),
         Type::Boolean if text.eq_ignore_ascii_case(b"false") => Some(0),
         Type::Date => dates::date(str::from_utf8(text).ok()?),
-        Type::Timestamp => timestamp(str::from_utf8(text).ok()?, dates::timestamp, 1),
-        Type::TimestampNs => timestamp(str::from_utf8(text).ok()?, dates::timestamp_ns, 1000),
+        Type::Timestamp => moment(str::from_utf8(text).ok()?, dates::timestamp, 1),
+        Type::TimestampNs => moment(str::from_utf8(text).ok()?, dates::timestamp_ns, 1000),
         _ => None,
     }
 }
 
 /// A timestamp in UTC, or in the time zone that comes after it, such as `Z`, `+02`, `+0200` or `+02:00`. `read` is for one without
 /// a time zone, and returns this many units for each microsecond.
-fn timestamp(text: &str, read: fn(&str) -> Option<i64>, units: i64) -> Option<i64> {
+pub(crate) fn moment(text: &str, read: fn(&str) -> Option<i64>, units: i64) -> Option<i64> {
     if let Some(utc) = text.strip_suffix('Z') {
         return read(utc);
     }
@@ -43,8 +43,9 @@ fn timestamp(text: &str, read: fn(&str) -> Option<i64>, units: i64) -> Option<i6
     if text.as_bytes()[at] == b'+' { local.checked_sub(ahead) } else { local.checked_add(ahead) }
 }
 
-/// The closest integer to a number that can have a point and an exponent. If two are equally close, the even one.
-fn integer(text: &[u8]) -> Option<i64> {
+/// The closest integer to a number that can have a point and an exponent, after moving the point by this many digits. If two are equally
+/// close, it's the even one, or the one that is further away from 0.
+pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64> {
     let (negative, text) = match text {
         [b'-', rest @ ..] => (true, rest),
         [b'+', rest @ ..] => (false, rest),
@@ -61,7 +62,7 @@ fn integer(text: &[u8]) -> Option<i64> {
         return None;
     }
     // How many digits come before the point once it's moved. Those after it only matter for rounding.
-    let kept = whole.len() as i64 + exponent as i64;
+    let kept = whole.len() as i64 + exponent as i64 + scale as i64;
     let mut number = 0i128;
     for (_, digit) in (0..kept).zip(digits()) {
         number = number * 10 + (digit - b'0') as i128;
@@ -82,7 +83,7 @@ fn integer(text: &[u8]) -> Option<i64> {
         let mut rest = digits().skip(kept as usize);
         let first = rest.next().map_or(0, |digit| digit - b'0');
         let is_more = rest.any(|digit| *digit != b'0');
-        number += (first > 5 || first == 5 && (is_more || number % 2 == 1)) as i128;
+        number += (first > 5 || first == 5 && (is_more || !to_even || number % 2 == 1)) as i128;
     }
     i64::try_from(if negative { -number } else { number }).ok()
 }

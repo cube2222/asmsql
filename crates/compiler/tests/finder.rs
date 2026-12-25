@@ -55,7 +55,7 @@ fn run(finder: &KeyFinder, state: &mut KeyState, count: usize, memory: &[Range<u
     let function: Allocated = finder.generate().allocate(pool);
     let state = &raw mut *state;
     if random.below(2) == 0 {
-        let all = [memory, &[constants(), state as usize..state as usize + size_of::<KeyState>()]].concat();
+        let all = [memory, &constants(), &[state as usize..state as usize + size_of::<KeyState>()]].concat();
         return unsafe { function.interpret(&[state as u64, count as u64], &all) } as usize;
     }
     let kernel = Kernel::new(&function);

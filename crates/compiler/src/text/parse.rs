@@ -1,0 +1,260 @@
+//! Casts from text to numbers, dates, timestamps, and true or false.
+//!
+//! The kernels convert the usual ways to write a value, with the same code as for [fields in files](crate::lines), and leave all others to a
+//! simple version in Rust. They can't fail, because nothing knows yet whether a row matters. Instead, each string gets two numbers: its
+//! value, and 0 or the address of an [`error`]. The code that uses the value looks at both.
+
+use super::{Text, TextWork, WorkSize, address, length};
+use crate::{
+    Type,
+    front_end::dates,
+    lines::{Source, dates::{date, timestamp}, moment, no_digits, numbers, whole_number},
+};
+use backend::{B16, Builder, Cond, Function, Label, P, Val, Var, X};
+
+/// More bytes of a string aren't part of the error.
+const MOST_SHOWN: usize = 100;
+
+/// The most that an error has apart from the string. Bytes that aren't valid become up to three of them.
+const AROUND: usize = 64;
+
+/// The error for empty strings. They are common, and nulls look like them.
+static EMPTY: [u8; 4 + 15] = *b"\x0f\0\0\0an empty string";
+
+/// Says which string can't be converted, and to what.
+pub fn description(text: &[u8], ty: Type) -> String {
+    let shown = String::from_utf8_lossy(&text[..text.len().min(MOST_SHOWN)]);
+    let more = if text.len() > MOST_SHOWN { "..." } else { "" };
+    if text.is_empty() { String::from_utf8_lossy(&EMPTY[4..]).into() } else { format!("'{shown}{more}' to {ty}") }
+}
+
+/// The same for generated code. It starts with its size, as 32 bits.
+pub fn error(text: &[u8], ty: Type) -> Vec<u8> {
+    let description = description(text, ty);
+    [&(description.len() as u32).to_le_bytes(), description.as_bytes()].concat()
+}
+
+/// All bytes of such an error.
+///
+/// # Safety
+/// There has to be one at the address, for as long as the result is used.
+pub unsafe fn error_bytes<'a>(address: u64) -> &'a [u8] {
+    let start = address as *const u8;
+    unsafe { std::slice::from_raw_parts(start, 4 + start.cast::<u32>().read_unaligned() as usize) }
+}
+
+/// What it says.
+///
+/// # Safety
+/// There has to be one at the address.
+pub unsafe fn error_at(address: u64) -> String {
+    str::from_utf8(unsafe { &error_bytes(address)[4..] }).expect("it was a string").into()
+}
+
+/// The value of a string. `None` if it can't be converted.
+///
+/// As in DuckDB, spaces around it don't matter, and numbers are rounded if they have more digits than the type, where half of the last one
+/// goes away from 0. A time zone changes a timestamp to UTC. If it becomes a date, that's the one that is written there.
+pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
+    let text = text.trim_ascii();
+    let readable = || str::from_utf8(text).ok();
+    let value = match ty {
+        Type::Boolean => return ["false", "true", "f", "t", "0", "1", "no", "yes", "n", "y"].iter().position(|word| text.eq_ignore_ascii_case(word.as_bytes())).map(|word| word as i64 % 2),
+        Type::Int32 | Type::Int64 => whole_number(text, 0, false),
+        Type::Decimal { scale, .. } => whole_number(text, scale, false),
+        Type::Float32 => return Some(readable()?.parse::<f32>().ok()?.to_bits() as i32 as i64),
+        Type::Float64 => return Some(readable()?.parse::<f64>().ok()?.to_bits() as i64),
+        Type::Timestamp => moment(readable()?, dates::timestamp, 1),
+        Type::TimestampNs => moment(readable()?, dates::timestamp_ns, 1000),
+        Type::Date => {
+            let text = readable()?;
+            // If there's a time, that has to exist as well.
+            dates::date(text).or_else(|| moment(text, dates::timestamp, 1).and_then(|_| dates::date(text.split([' ', 'T']).next()?)))
+        }
+        Type::Text => unreachable!("it's text already"),
+    };
+    value.filter(|value| ty.limits().contains(*value as i128))
+}
+
+/// What the kernel leaves out.
+pub fn parse_unusual(texts: &[Text], ty: Type, results: *mut u8, work: &mut TextWork) {
+    for (number, text) in texts.iter().enumerate() {
+        let text = unsafe { text.bytes() };
+        let result = parse(text, ty).map_or_else(
+            || {
+                let error = error(text, ty);
+                let place = work.strings;
+                unsafe {
+                    place.copy_from_nonoverlapping(error.as_ptr(), error.len());
+                    work.strings = place.add(error.len());
+                }
+                [0, place as u64]
+            },
+            |value| [value as u64, 0],
+        );
+        unsafe { results.cast::<[u64; 2]>().add(number).write_unaligned(result) };
+    }
+}
+
+pub fn work_size(lens: impl Iterator<Item = usize>) -> WorkSize {
+    WorkSize { strings: lens.map(|len| 3 * len.min(MOST_SHOWN) + AROUND).sum(), ..WorkSize::default() }
+}
+
+/// See [`TextFn`](super::TextFn). Stops at the first string that isn't written in the usual way.
+pub fn kernel(ty: Type) -> Function {
+    match ty {
+        Type::Int32 | Type::Int64 => numbers::integers::<InTexts>(ty),
+        Type::Float32 | Type::Float64 => numbers::floats::<InTexts>(ty),
+        Type::Decimal { digits, scale } => numbers::decimals::<InTexts>(digits, scale),
+        Type::Date | Type::Timestamp | Type::TimestampNs => dates_and_times(ty),
+        Type::Boolean => booleans(),
+        Type::Text => unreachable!("it's text already"),
+    }
+}
+
+/// Whole strings.
+struct InTexts {
+    f: Builder,
+    input: Var<P>,
+    left: Var<X>,
+    out: Var<P>,
+    /// Of the current string.
+    len: Var<X>,
+    end: Var<P>,
+    next: Label,
+    empty: Label,
+    unusual: Label,
+}
+
+impl InTexts {
+    fn advance(&mut self) {
+        let f = &mut self.f;
+        for pointer in [self.input, self.out] {
+            let after = f.add_p_imm(pointer, size_of::<Text>());
+            f.set(pointer, after);
+        }
+        let fewer = f.sub_x_imm(self.left, 1);
+        f.set(self.left, fewer);
+        f.branch_not_zero(self.left, self.next);
+        let done = f.mov_x_imm(0);
+        f.ret(done);
+    }
+}
+
+impl Source for InTexts {
+    fn new() -> (InTexts, Val<P>) {
+        let mut f = Builder::new();
+        let (input, left, out, _) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
+        let (some, empty, unusual) = (f.label(), f.label(), f.label());
+        f.branch_not_zero(left, some);
+        let done = f.mov_x_imm(0);
+        f.ret(done);
+        f.place(some);
+        let next = f.place_here();
+        let (first, rest) = f.ldp_x(input, 0);
+        let (first, rest) = (f.variable(first), f.variable(rest));
+        let len = length(&mut f, first);
+        let len = f.variable(len);
+        f.branch_zero(len, empty);
+        let (inside, outside) = (f.add_p_imm(input, 4), address(&mut f, rest));
+        let most = f.constant::<X>(super::SHORT_TEXT as u64);
+        let at = f.select_p(len, Cond::BelowEq, most, inside, outside);
+        let end = f.add_p(at, len);
+        let end = f.variable(end);
+        (InTexts { f, input, left, out, len, end, next, empty, unusual }, at)
+    }
+
+    fn f(&mut self) -> &mut Builder {
+        &mut self.f
+    }
+
+    fn others(&mut self, digits: Val<B16>, at: Val<P>, offset: usize) -> Val<X> {
+        let f = &mut self.f;
+        let others = no_digits(f, digits);
+        // Whatever comes after the end isn't part of it.
+        let left = f.distance(self.end, at);
+        let left = if offset > 0 { f.sub_x_imm(left, offset) } else { left };
+        let nibbles = f.lsl_x(left, 2);
+        let (all, none) = (f.constant::<X>(u64::MAX), f.constant::<X>(0));
+        let after = f.lsl_x_by(all, nibbles);
+        let sixteen = f.constant::<X>(16);
+        let after = f.select_x(left, Cond::Below, sixteen, after, none);
+        f.orr_x(others, after)
+    }
+
+    fn ends_at(&mut self, at: Val<P>) -> Val<X> {
+        let zero = self.f.constant::<X>(0);
+        let left = self.f.distance(self.end, at);
+        self.f.compare_x(left, Cond::Eq, zero)
+    }
+
+    fn finish(&mut self, value: Val<X>, is_usual: Val<X>, _: Type) {
+        let zero = self.f.constant::<X>(0);
+        self.f.stp_x(value, zero, self.out, 0);
+        self.f.branch_zero(is_usual, self.unusual);
+        self.advance();
+    }
+
+    fn into_function(mut self) -> Function {
+        let f = &mut self.f;
+        f.place(self.empty);
+        let (zero, error) = (f.constant::<X>(0), f.constant::<X>(EMPTY.as_ptr() as u64));
+        f.stp_x(zero, error, self.out, 0);
+        self.advance();
+        let mut f = self.f;
+        f.place(self.unusual);
+        let left = f.get(self.left);
+        f.ret(left);
+        f.finish()
+    }
+}
+
+/// A date alone is usual for timestamps, and the other way around.
+fn dates_and_times(ty: Type) -> Function {
+    let (mut texts, at) = InTexts::new();
+    let f = &mut texts.f;
+    let at = f.variable(at);
+    let has_time = f.label();
+    f.branch_x_imm(texts.len, Cond::Ne, b"0000-00-00".len(), has_time);
+    date(&mut texts, at.fixed(), ty);
+    texts.f.place(has_time);
+    timestamp(&mut texts, at.fixed(), ty);
+    texts.into_function()
+}
+
+/// All words are usual, but not spaces around them.
+fn booleans() -> Function {
+    let (mut texts, at) = InTexts::new();
+    let f = &mut texts.f;
+    // At most 8 bytes, without those after the end, and the length in front of them. It's in the way of longer strings, but none of them are
+    // words.
+    let bytes = f.ldur_x(at, 0);
+    let bits = f.lsl_x(texts.len, 3);
+    let all = f.constant::<X>(64);
+    let missing = f.sub_x(all, bits);
+    let bytes = f.lsl_x_by(bytes, missing);
+    let bytes = f.lsr_x_by(bytes, missing);
+    let bytes = f.add_x_lsl(bytes, texts.len, 56);
+    let is_short = f.compare_x_imm(texts.len, Cond::BelowEq, 5);
+    let mut is_one = |words: [&[u8]; 5]| {
+        let mut any = f.mov_x_imm(0);
+        for word in words {
+            let mut letters = [0; 8];
+            letters[..word.len()].copy_from_slice(word);
+            let word_with_len = u64::from_le_bytes(letters) | (word.len() as u64) << 56;
+            // Only letters have another case.
+            let case = letters.map(|byte| if byte.is_ascii_lowercase() { 0x20 } else { 0 });
+            let case = f.constant::<X>(u64::from_le_bytes(case));
+            let small = f.orr_x(bytes, case);
+            let word = f.constant::<X>(word_with_len);
+            let same = f.compare_x(small, Cond::Eq, word);
+            any = f.orr_x(any, same);
+        }
+        any
+    };
+    let (is_true, is_false) = (is_one([b"true", b"t", b"1", b"yes", b"y"]), is_one([b"false", b"f", b"0", b"no", b"n"]));
+    let is_word = f.orr_x(is_true, is_false);
+    let is_usual = f.and_x(is_word, is_short);
+    texts.finish(is_true, is_usual, Type::Boolean);
+    texts.into_function()
+}

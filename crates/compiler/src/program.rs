@@ -159,7 +159,6 @@ impl Program {
         for number in 0..program.first.len() {
             program.first[number].is_ready = program.can_run(program.first[number].query);
         }
-        program.queries.iter_mut().for_each(|query| query.plan.store_groups_for_kernels());
         program
     }
 
@@ -219,39 +218,6 @@ impl Plan {
             Plan::Scan { .. } | Plan::Join { .. } => unreachable!("nothing is below a table"),
             Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => *input,
         }
-    }
-
-    /// Functions with a kernel, such as regular expressions, can only be about the columns of a table. If they're about the keys or
-    /// aggregates of groups, these are stored first.
-    fn store_groups_for_kernels(&mut self) {
-        let is_kernel = |part: &Expr| matches!(&part.kind, ExprKind::OfText { function, .. } if function.needs_work());
-        // A function can be about the result of another one.
-        fn any(expr: &Expr, wanted: fn(&Expr) -> bool) -> bool {
-            wanted(expr) || expr.parts().into_iter().any(|part| any(part, wanted))
-        }
-        let needs_kernel = |operator: &Plan| operator.own_exprs().iter().any(|expr| any(expr, is_kernel));
-        let all = operators(self);
-        let ends = |operator: &Plan| matches!(operator, Plan::Aggregate { .. } | Plan::Project { .. });
-        let is_needed_after = |number: usize| {
-            let end = (number + 1..all.len()).find(|next| ends(all[*next])).expect("there's always a last one");
-            all[number + 1..=end].iter().any(|operator| needs_kernel(operator))
-        };
-        let last = (0..all.len()).rev().find(|number| matches!(all[*number], Plan::Aggregate { .. }) && is_needed_after(*number));
-        let Some(mut last) = last else { return };
-        let Plan::Aggregate { keys, aggregates, .. } = all[last] else { unreachable!("it was one just now") };
-        let types = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty()));
-        let columns: Vec<Expr> = types.enumerate().map(|(number, ty)| Expr::column(number, ty)).collect();
-        let schema = Schema::unknown(columns.iter().map(|column| (column.column_number().to_string(), column.ty)));
-        if let Plan::Filter { .. } = all[last + 1]
-            && !needs_kernel(all[last + 1])
-        {
-            last += 1;
-        }
-        let mut groups = Plan::Project { input: Box::new(all[last].clone()), columns };
-        groups.store_groups_for_kernels();
-        let start = Plan::Scan { origin: Origin::Plan(Box::new(groups)), schema };
-        let plan = all[last + 1..].iter().fold(start, |input, operator| operator.again(input, &Expr::clone));
-        *self = plan;
     }
 
     /// The same rows, but only those for which some conditions are true. They are about these of its columns. If that's not possible

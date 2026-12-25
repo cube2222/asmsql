@@ -14,6 +14,8 @@ use std::slice::{from_raw_parts, from_raw_parts_mut};
 /// What all threads share.
 pub struct Shared<'a> {
     key: KeyKernel<'a>,
+    /// Whether the last number of each key is what the rows with the same key are sorted by.
+    has_order: bool,
     /// What to store, and its position in the scan.
     pub columns: Vec<(usize, Kept)>,
 }
@@ -40,7 +42,7 @@ impl<'a> Shared<'a> {
         // For the others, it's enough that there was a match.
         let matches = plan.matches.iter().filter(|(table, _)| find(stored, *table).is_needed).map(|(table, source)| (position(&plan.scan, *source), Kept::Match(*table)));
         let marks = plan.marks.iter().map(|(link, source)| (position(&plan.scan, *source), Kept::Mark(*link)));
-        Shared { key: KeyKernel::new(&plan.key), columns: columns.chain(matches).chain(marks).collect() }
+        Shared { key: KeyKernel::new(&plan.key), has_order: plan.order.is_some(), columns: columns.chain(matches).chain(marks).collect() }
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -62,6 +64,8 @@ pub struct Chunk<'a> {
     pub keys: Vec<i64>,
     /// The smallest and largest value of each of these numbers.
     pub ranges: Vec<(i64, i64)>,
+    /// What the rows with the same key are sorted by, if they are.
+    pub order: Vec<i64>,
     pub columns: Vec<Values>,
     _reservation: Reservation<'a>,
 }
@@ -85,11 +89,12 @@ pub struct Rows<'a> {
 
 impl<'a> Chunk<'a> {
     fn new(room: usize, shared: &Shared, memory: &'a QueryMemory) -> Result<Self> {
-        let width = shared.key.rows.width;
+        // This may include the number to sort by.
+        let width = shared.key.rows.width - shared.has_order as usize;
         let size = |kept: &Kept| kept.stored().width() + 1;
-        let reservation = memory.reserve(room * (width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
+        let reservation = memory.reserve(room * (shared.key.rows.width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
         let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
-        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], columns: columns.collect(), _reservation: reservation })
+        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], order: Vec::with_capacity(if shared.has_order { room } else { 0 }), columns: columns.collect(), _reservation: reservation })
     }
 }
 
@@ -99,7 +104,7 @@ impl<'a> Chunk<'a> {
     pub fn with_keys(keys: Vec<i64>, width: usize, memory: &'a QueryMemory) -> Self {
         let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
         let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
-        Chunk { rows, room: rows, keys, ranges, columns: vec![], _reservation: memory.reserve(0).unwrap() }
+        Chunk { rows, room: rows, keys, ranges, order: vec![], columns: vec![], _reservation: memory.reserve(0).unwrap() }
     }
 }
 
@@ -234,7 +239,17 @@ impl<'a, 'm> Worker<'a, 'm> {
                 }
             }
         }
-        let Some(Chunk { keys: stored, ranges, .. }) = chunks.last_mut() else { return Ok(()) };
+        let Some(Chunk { keys: stored, ranges, order, .. }) = chunks.last_mut() else { return Ok(()) };
+        let mut width = width;
+        if shared.has_order {
+            order.extend(keys.iter().skip(width - 1).step_by(width));
+            let mut at = 0;
+            keys.retain(|_| {
+                at += 1;
+                at % width != 0
+            });
+            width -= 1;
+        }
         for (at, range) in ranges.iter_mut().enumerate() {
             let widen = |(min, max): (i64, i64), number: &i64| (min.min(*number), max.max(*number));
             *range = if width == 1 { keys.iter().fold(*range, widen) } else { keys.iter().skip(at).step_by(width).fold(*range, widen) };

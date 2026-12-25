@@ -595,7 +595,6 @@ impl Inputs {
             JoinInput::Table { .. } => tables.contains(&(self.first.0 + number)),
             JoinInput::Present(table) => tables.contains(table),
             JoinInput::Match => marks.contains(&(self.first.0 + number)),
-            JoinInput::Known(_) => unreachable!("only simpler versions of a tree have these"),
         };
         let (mut numbers, mut columns, mut next) = (vec![], vec![], self.first.1);
         for (number, input) in self.inputs.iter().enumerate() {

@@ -10,23 +10,23 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 | | What | State |
 |---|---|---|
-| 1 | **Merge the running agents:** `joins` ([tables and lookups](research/20261224-joins-plan.md#who-builds-what)) and `order` (the choice of the join order) | `order` is [merged](research/20261224-joins-plan.md#the-order-as-built). `joins` merges its work with that itself, measures some thresholds again, and then reports |
-| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Starts after 1, with an agent of its own |
-| 3 | **All other subqueries:** the column "Subqueries" there | Starts at the same time as 2, with another agent |
+| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Running in the workspace `order`. The agent first defines how a plan describes them, which has to be passed on to the agent for 3 |
+| 3 | **All other subqueries:** the column "Subqueries" there | Running in the workspace `joins`. Both report after each step, and each step is merged on its own. The first one, [subqueries on their own](research/20261225-subqueries-plan.md#subqueries-on-their-own-as-built), is done. The second one needs the agent for 2 to be merged first |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
-| 5 | **The [JSON type](#10-json-type)** | Has a [detailed plan](research/20261225-json-type-plan.md). Needs the casts from 9 |
+| 5 | **The [JSON type](#10-json-type)** | Running in the workspace `json-type`, with this [plan](research/20261225-json-type-plan.md) |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
-| 7 | **`WITH`,** as far as it's still missing. Simple ones work, and those with groups or used several times come with 3 | |
+| 7 | **`WITH RECURSIVE`** at the very end. All other kinds of `WITH` work | |
 | 8 | **[zstd](#6-zstd)** in Parquet files | Files can be read with the C library since 2026-12-25. An agent in the workspace `json` measures it, and tries [our own decompressor](research/20261225-zstd-plan.md#2-our-own-decompressor) |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
-| 10 | **Queries without a table,** such as `SELECT 42` | Goes to the agent for 3, because subqueries need the same, such as in `LATERAL` |
 
 **How to work without Kuba:**
 
 - **Don't wait for an agreement.** For 5 to 9, Kuba asked for the features, so write a detailed plan into the notes as usual, say in it that Kuba hasn't seen the details, and build it. Where there's a choice, check DuckDB and DataFusion, and pick what's reasonable.
 - **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first, and push it with `main`. Kuba looks at it from time to time. (Kuba)
 - **Write down what Kuba should look at afterwards,** in the [list below](#for-kuba-afterwards): choices that aren't obvious, surprises, and questions.
-- **Up to three agents at a time,** if they don't change the same files. 8 and 9 are independent of joins, so they can use a free place early. 4 needs a quiet machine.
+- **At most four agents at a time,** if they don't change the same files. 4 needs a quiet machine.
+- **Every build and larger test goes through `local/heavy.sh`,** with its full path, also those of the main session: `/home/ubuntu/sql-asm-compiler/local/heavy.sh cargo test -j 2 ...`. Only two of them run at the same time. Without that, the machine ran out of memory with five agents, and nothing moved from 05:33 to 06:25.
+- **The agents of these hours,** by what they're called for `SendMessage`: `a272ebc4908c3f4ce` for the kinds of joins, `a1ee625d0bf8738d8` for subqueries, `a66a822ad4802c3fa` for functions, `a460597e9dba9dc30` for zstd, and `af22dba75e16f3eea` for the JSON type. The two for joins from before are finished.
 - **What Kuba decided** on 2026-12-25, before leaving:
   - **`main` can be pushed** from time to time during these hours, after merges that pass all tests. After that, each push needs a yes again.
   - **zstd:** first with the usual C library, so that such files can be read. Then an agent tries a decompressor of our own, which only goes in if whole queries get faster, as for Snappy.
@@ -37,11 +37,14 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### For Kuba afterwards
 
-Nothing yet.
+- **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have choices that nobody agreed to yet. The most visible one: comparing JSON with text looks for strings, so `m = '5'` finds `"5"` and not the number 5, unlike in DuckDB.
+- **New packages:** `zstd-safe`, which builds the usual C library, and `sqlparser_derive`.
+- **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
+- **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
 
 ### Good to know
 
-- **GitHub** has everything up to the order of joins (`00209e92`). Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
+- **GitHub** has everything up to subqueries on their own. Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
@@ -83,7 +86,7 @@ This is about how many benchmark queries can run after each step, from a rough c
 | After the third slice | 13 | 1 |
 | After strings and floats | 31 | 2 |
 | After the [functions](research/20261224-functions-plan.md) | 35 | 2 |
-| Today, with [distinct counts](research/20261224-distinct-plan.md), inner [joins](research/20261224-joins-plan.md) and simple subqueries | 43 | 11 |
+| Today, with [distinct counts](research/20261224-distinct-plan.md), inner [joins](research/20261224-joins-plan.md) and subqueries that don't depend on others | 43 | 13 |
 | After subqueries | 43 | 22 |
 
 **For every step:** results match DuckDB's on many kinds of data, and it's faster than both DuckDB and DataFusion, also on data it wasn't tuned on. How many ClickBench and TPC-H queries run is only a sign of progress. They are [indicators, not the goal](clarifications.md#benchmarks-and-correctness).
@@ -158,7 +161,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 3. Joins
 
-**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB, but they aren't fast yet. **Running now:** one agent makes [tables and lookups](research/20261224-joins-plan.md#who-builds-what) fast, and one builds the choice of the order. [Simple subqueries](research/20261224-joins-plan.md#simple-subqueries) in `FROM` are done since 2026-12-25. Outer, semi and anti joins come after that, because they change the same files.
+**There's a [detailed plan](research/20261224-joins-plan.md),** and Kuba agreed to it on 2026-12-24. **The [base](research/20261224-joins-plan.md#the-base) is done** since the same evening: inner joins work, with the same results as DuckDB. **[Fast tables and lookups](research/20261224-joins-plan.md#tables-and-lookups-as-built) and the [order](research/20261224-joins-plan.md#the-order-as-built)** are done since 2026-12-25, and we're faster than both others on all 36 queries. [Simple subqueries](research/20261224-joins-plan.md#simple-subqueries) in `FROM` are done since 2026-12-25. Outer, semi and anti joins are being built since then.
 
 - **Hash joins** over several tables, with integer and string keys, and several matches per row.
 - **Pipelines that depend on each other:** the probe side only starts once its build side is done.
@@ -172,7 +175,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. **[Done](research/20261224-distinct-plan.md#results)** on 2026-12-24, together with `SELECT DISTINCT`, and `sum` and `avg` with `DISTINCT`.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
-- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them, and [three of these run](research/20261224-joins-plan.md#simple-subqueries) since 2026-12-25. How to handle the others is in a [detailed plan](research/20261225-subqueries-plan.md), which Kuba agreed to.
+- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them, and five of these run since 2026-12-25: with [simple subqueries](research/20261224-joins-plan.md#simple-subqueries), and with those that [don't depend on the outer query](research/20261225-subqueries-plan.md#subqueries-on-their-own-as-built). How to handle the others is in a [detailed plan](research/20261225-subqueries-plan.md), which Kuba agreed to.
 
 **Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.
 
@@ -286,10 +289,12 @@ crates/backend/             ARM64 instructions → machine code. Knows nothing a
   src/tests/                  random instructions against `clang`, and random programs
 
 crates/compiler/            SQL → functions for the backend
-  src/front_end/mod.rs        SQL → plan. Rejects everything that isn't supported
+  src/front_end/mod.rs        SQL → plan. Rejects everything that isn't supported. `statement.rs` parses, and finds out which tables a statement reads
   src/front_end/expression.rs   expressions: names, constants, aggregates
   src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
+  src/front_end/subqueries.rs, values.rs  subqueries, and `VALUES`
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
+  src/program.rs              a statement as several queries, and merging these where that's possible
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
   src/joins/                  queries over several tables: splitting their conditions, finding what else follows from them (`implied.rs`), and the rule that decides which table is read when
   src/build/mod.rs            plan → pipelines
@@ -302,8 +307,9 @@ crates/compiler/            SQL → functions for the backend
   src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
-  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, and `regex/` for regular expressions, from the pattern to the code
+  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, and `regex/` for regular expressions, from the pattern to the code
   src/calendar.rs             functions of dates, such as the year or the start of a month
+  src/print.rs                how values look as text
   src/interpret.rs            slow interpreter for pipelines
   src/generate/mod.rs         pipelines → functions, and what generated code gets as arguments
   src/generate/batch.rs         loops over batches, with SIMD
@@ -314,7 +320,9 @@ crates/compiler/            SQL → functions for the backend
   src/generate/division.rs      divides whole numbers without slow instructions, where it can
   src/generate/calendar.rs      the functions of dates, with SIMD
   src/generate/texts.rs         strings in groups: comparing keys, the largest and smallest ones, and copying them
+  src/generate/concat.rs        puts text together, also from numbers and dates
   src/hash.rs                 the hash function that both of these have to match
+  src/finder.rs               generates the kernels for joins: finding keys, filters in front of them, and copying matches
   src/decode.rs, decode_text.rs, snappy.rs  generate the kernels for Parquet encodings of numbers and strings, and for Snappy
   src/lines/                  generates the kernels that turn fields of JSON and CSV files into values, and in `csv/` and `json/` those that find them
   src/sort.rs                 generates the kernels for sorting
@@ -323,6 +331,7 @@ crates/compiler/            SQL → functions for the backend
 
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
+  src/program.rs              runs the queries of a statement one after the other
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
   src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
@@ -336,8 +345,8 @@ crates/runtime/             everything around generated code: files, threads, me
   src/order.rs                chooses the order of filters while a query runs
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
-  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies
-  src/joins/                  runs joins: storing rows (`store.rs`), the hash table (`table.rs`), looking up (`lookup.rs`), copying matches (`copies.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
+  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. `group_table.rs` turns groups into a table, for functions of text
+  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), copying matches (`copies.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
@@ -352,6 +361,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
+  tests/queries/subqueries.rs   random subqueries within others, and fixed ones
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool
@@ -717,6 +727,7 @@ While several agents work at once (Kuba, 2026-12-23):
 - **Agents only run the tests and benchmarks that matter most for their part,** because they share 4 cores on the remote machine. They never run the whole benchmark, and compare with other engines only at the end. (Kuba) The main session runs all tests, and the careful benchmarks, after each merge. (Kuba, 2026-12-24)
 - **The main session reviews and merges,** and is the only one that changes this file and `clarifications.md`. Changes can merge without a conflict and still not fit together: one track narrowed the bounds of values, and another one relied on the old ones. So after each merge, look for what one side assumes and the other one changes, and test both together.
 - **Tracks shouldn't change the same files.** Expressions and rows overlapped in 20 of them, and moving one on top of the other was a good part of the work. A smaller base with more of the shared parts would have helped.
+- **Never build on the working copy of another agent.** In `jj`, that's a commit as well, but it changes with every edit, and everything on top of it is rebased along. This rewrote four commits of an agent on 2026-12-25, which was undone with `jj op revert`. So agents start a new commit before they pass one on, and look at other workspaces with `--ignore-working-copy`.
 - **The bucket for S3** has 8.2 GB of test files. It's in the inventory, and its name is in `local/aws/bucket`. The benchmark machine can read it without credentials, because the bucket allows its IP address.
 
 ### Other notes
@@ -731,6 +742,7 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Things that cost time before:**
 
+- With too many builds at once, the remote machine runs out of memory without any error. Programs then get read from the disk again and again, and a build of 2 minutes takes 50. `cat /proc/pressure/io` shows it right away: `full avg60` was above 50. `local/heavy.sh` prevents it, and isn't checked in.
 - On the remote machine, `/tmp` is in memory, with a quota of 7.7 GB for everything together. Several Cargo build folders in there filled it, and tests failed. Put them under `target/` instead.
 - `scripts/compare/compare.py` can't show differences below about 3%, because each process is a bit faster or slower than others. For less, start at least 10 processes per version, compare their medians, and include the old version twice to see the noise. A single thread (`taskset -c 2`) shows extra work best, but hides waiting.
 - With 16 GB of memory, `cargo bench -p cli -- all` keeps so much in memory that large files can drop out of the page cache. `csv, count` then took 2,287 instead of 76 ms, in DuckDB as well. If a time looks strange, repeat that query on its own.

@@ -5,7 +5,7 @@
 //! is replaced by 0 before that.
 
 use super::{calendar::Civil, division, floats};
-use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Type, conversion_can_fail};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, FloatFunction, Type, conversion_can_fail};
 use backend::{Builder, D2, Q, S4, Val, Var, X};
 use std::collections::HashMap;
 
@@ -368,6 +368,23 @@ impl Calculator<'_> {
         let wrong = self.both(Some(wrong), active).unwrap();
         let most = self.f.constant::<D2>([u64::MAX; 2]);
         self.f.uqadd_2d(wrong.cast(), most);
+    }
+
+    /// The numbers without their signs, which have to fit. `is_narrow` is about these, and the result as well.
+    pub fn abs(&mut self, lanes: Lanes, is_narrow: bool) -> Lanes {
+        if is_narrow {
+            let lanes = self.narrow(lanes);
+            return Lanes::Narrow(self.f.abs_4s(lanes));
+        }
+        Lanes::Wide(self.wide(lanes).map(|lanes| self.f.abs_2d(lanes)))
+    }
+
+    pub fn of_float(&mut self, function: FloatFunction, value: Lanes, ty: ColumnType) -> Lanes {
+        if ty == ColumnType::Int32 {
+            let floats = self.narrow(value);
+            return Lanes::Narrow(floats::of_narrow(self.f, function, floats));
+        }
+        Lanes::Wide(self.wide(value).map(|floats| floats::of_wide(self.f, function, floats)))
     }
 
     pub fn float_arithmetic(&mut self, op: Arithmetic, [left, right]: [Lanes; 2], ty: ColumnType) -> Lanes {

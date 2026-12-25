@@ -86,6 +86,9 @@ fn text_functions() -> Vec<TextFunction> {
     vec![TextFunction::Substring(Substring::new(1, Some(14))), TextFunction::Substring(Substring::new(-20, Some(13)))]
 }
 
+/// See [`error_at`](compiler::error_at).
+static ERROR: [u8; 9] = *b"\x05\0\0\0wrong";
+
 /// The two numbers of a text.
 fn numbers(text: Text) -> [i64; 2] {
     [text.first as i64, text.rest as i64]
@@ -171,8 +174,9 @@ struct Expressions<'a> {
     floats: Vec<Expr>,
     /// The ones that can be added in any order.
     exact: Vec<Expr>,
-    /// There are no calculations with these so far.
     texts: Vec<Expr>,
+    /// Whether numbers can come from text. In groups, that would need a table.
+    parses: bool,
     /// Numbers that were used before. They are used again, also where a failure matters in other rows.
     earlier: Vec<Expr>,
 }
@@ -185,13 +189,13 @@ impl Expressions<'_> {
         if columns.is_empty() {
             columns.push(Expr::constant(1, Type::Int32));
         }
-        Expressions { random, columns, floats, exact: vec![], texts, earlier: vec![] }
+        Expressions { random, columns, floats, exact: vec![], texts, parses: false, earlier: vec![] }
     }
 
     fn over_table<'a>(random: &'a mut Random, schema: &Schema) -> Expressions<'a> {
         let is_exact = |(i, column): (usize, &Column)| column.name.starts_with(EXACT).then(|| Expr::column(i, column.ty));
         let exact = schema.columns.iter().enumerate().filter_map(is_exact).collect();
-        Expressions { exact, ..Expressions::new(random, schema.columns.iter().map(|column| column.ty)) }
+        Expressions { exact, parses: true, ..Expressions::new(random, schema.columns.iter().map(|column| column.ty)) }
     }
 
     fn constant(&mut self) -> Expr {
@@ -218,6 +222,10 @@ impl Expressions<'_> {
             return if self.random.chance(85) { self.random.pick(&self.columns) } else { self.constant() };
         }
         let ty = self.random.pick(&TYPES);
+        if self.parses && !self.texts.is_empty() && self.random.chance(15) {
+            let text = self.text(1);
+            return if self.random.chance(30) { Expr::parsed_or_null(text, ty) } else { Expr::parsed(text, ty) };
+        }
         if self.random.chance(15) {
             return self.number(depth - 1).cast(ty);
         }
@@ -240,6 +248,11 @@ impl Expressions<'_> {
         }
         if self.random.chance(15) {
             return self.of_date(depth - 1);
+        }
+        if self.random.chance(10) {
+            // It has the type of the number, unless that's larger than the type can have.
+            let value = self.number(depth - 1);
+            return if value.ty == Type::Boolean { value } else { value.abs() };
         }
         let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder]);
         let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
@@ -274,11 +287,16 @@ impl Expressions<'_> {
                 let [left, right] = [self.float_of(ty, depth - 1), self.float_of(ty, depth - 1)];
                 Expr::float_arithmetic(self.random.pick(&ops), left, right)
             }
+            4 if depth > 0 && self.parses && !self.texts.is_empty() => Expr::parsed(self.text(1), ty),
             4 if depth > 0 => self.float_of(other, depth - 1).convert(ty),
             5 if depth > 0 => self.number(depth - 1).convert(ty),
             6 if depth > 0 => {
                 let [then, otherwise] = [self.float_of(ty, depth - 1), if self.random.chance(20) { Expr::null(ty) } else { self.float_of(ty, depth - 1) }];
                 Expr::case(self.condition(depth - 1), then, otherwise)
+            }
+            7 if depth > 0 => {
+                let functions = [FloatFunction::Abs, FloatFunction::Floor, FloatFunction::Ceil, FloatFunction::Round(0), FloatFunction::Round(2), FloatFunction::Round(-1), FloatFunction::Round(30)];
+                Expr::of_float(self.random.pick(&functions), self.float_of(ty, depth - 1))
             }
             _ if columns.is_empty() => self.random.pick(&self.columns).convert(ty),
             _ => self.random.pick(&columns),
@@ -336,11 +354,7 @@ impl Expressions<'_> {
                     return text.is_null();
                 }
                 if self.random.chance(30) {
-                    let against = |op, value, text: &[u8]| {
-                        let is_same = Expr::of_text(TextFunction::Equals(text.into()), value);
-                        if op == Comparison::Ne { is_same.negated() } else { is_same }
-                    };
-                    return Expr::compare_texts(self.random.pick(&OPS), text, self.text(1), &against);
+                    return Expr::compare_texts(self.random.pick(&OPS), text, self.text(1));
                 }
                 let like = TextFunction::Like(Pattern::new("a%", None, false).into());
                 let functions = [TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Characters, like, TextFunction::Hash];
@@ -517,11 +531,13 @@ struct Data {
 }
 
 impl Data {
-    fn new(rows: Vec<Option<[i64; 2]>>, ty: ColumnType, random: &mut Random) -> Data {
+    fn new(rows: Vec<Option<[i64; 2]>>, column: &PipelineColumn, random: &mut Random) -> Data {
+        let (ty, is_parsed) = (column.ty, matches!(column.function, Some(TextFunction::Parse(_))));
+        let is_text = ty == ColumnType::Text && !is_parsed;
         // Nothing may depend on what's in place of nulls or after the end.
         let mut values = vec![0xab];
         let (mut texts, mut at) = (vec![], 0);
-        if ty == ColumnType::Text {
+        if is_text {
             rows.iter().flatten().for_each(|row| texts.extend(unsafe { text(row).bytes().to_vec() }));
             texts.extend([0xab; TEXT_SLACK]);
         }
@@ -529,7 +545,7 @@ impl Data {
             let mut any = || random.next() as i64 >> random.below(64);
             let any = [any(), any()];
             let mut value = rows.get(i).copied().flatten().unwrap_or(any);
-            if ty == ColumnType::Text && rows.get(i).is_some_and(|row| row.is_some()) {
+            if is_text && rows.get(i).is_some_and(|row| row.is_some()) {
                 let len = text(&value).len();
                 value = numbers(Text::new(&texts[at..at + len]));
                 at += len;
@@ -567,6 +583,7 @@ impl Batch {
         }).collect();
         let few = 1 + random.below(TEXTS.1.len());
         let texts: Vec<Vec<Text>> = schema.columns.iter().map(|_| (0..rows).map(|_| random.pick(&TEXTS.1[..few])).collect()).collect();
+        let errors = random.pick(&[0, 0, 0, 5]);
         let column = |c: &PipelineColumn| {
             let column = &schema.columns[c.number];
             let value = |row: usize, random: &mut Random| match (&c.function, column.ty) {
@@ -580,6 +597,12 @@ impl Batch {
                 (Some(function), _) if function.ty() == Type::Text => {
                     let result = function.apply_text(&argument(columns, &texts, c, row));
                     numbers(*TEXTS.1.iter().find(|text| unsafe { text.bytes() } == result).unwrap())
+                }
+                // Hardly any of the texts stands for a value, so this uses others. They only have to be the same wherever they are needed.
+                (Some(TextFunction::Parse(_)), _) if random.chance(errors) => [0, ERROR.as_ptr() as i64],
+                (Some(TextFunction::Parse(ty)), _) => {
+                    let Bounds { min, max, .. } = ty.limits();
+                    [random.between(min, max), 0]
                 }
                 (Some(function), _) => [function.apply(&argument(columns, &texts, c, row)), 0],
                 (_, Type::Text) => numbers(texts[c.number][row]),
@@ -595,7 +618,7 @@ impl Batch {
             let sides = c.comparison.map_or(vec![c.number], |(_, sides)| sides.map(|side| columns[side].number).to_vec());
             let is_null = (0..rows).map(|row| sides.iter().any(|side| is_null[*side][row]));
             let rows = is_null.enumerate().map(|(row, is_null)| (!is_null).then(|| value(row, random)));
-            Data::new(rows.collect(), c.ty, random)
+            Data::new(rows.collect(), c, random)
         };
         Batch::of(columns.iter().map(column).collect(), rows)
     }
@@ -607,7 +630,7 @@ impl Batch {
 
     /// Only these rows.
     fn some(&self, rows: &[u32], columns: &[PipelineColumn], random: &mut Random) -> Batch {
-        let data = self.data.iter().zip(columns).map(|(data, c)| Data::new(rows.iter().map(|row| data.rows[*row as usize]).collect(), c.ty, random));
+        let data = self.data.iter().zip(columns).map(|(data, c)| Data::new(rows.iter().map(|row| data.rows[*row as usize]).collect(), c, random));
         Batch::of(data.collect(), rows.len())
     }
 
@@ -659,7 +682,7 @@ fn status(result: Result<()>) -> u64 {
         Ok(()) => DONE,
         Err(Error::SumOverflow) => SUM_OVERFLOW,
         // Which one it is depends on the order in which rows are looked at.
-        Err(Error::OutOfRange | Error::DivisionByZero) => OUT_OF_RANGE,
+        Err(Error::OutOfRange | Error::DivisionByZero | Error::NotConverted(_)) => OUT_OF_RANGE,
         Err(error) => panic!("{error}"),
     }
 }
@@ -673,7 +696,8 @@ fn range<T>(slice: &[T]) -> Range<usize> {
 fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: &mut [S], mut memory: Vec<Range<usize>>, random: &mut Random) -> u64 {
     let function = pipeline.generate(nulls, random.chance(50)).allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
     let status = if random.below(2) == 0 {
-        memory.extend([range(state), constants()]);
+        memory.push(range(state));
+        memory.extend(constants());
         for step in pipeline.loops.iter().flat_map(|l| &l.steps) {
             match step {
                 Step::Text { text, .. } => memory.push(text.memory()),
@@ -685,7 +709,8 @@ fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: 
     } else {
         unsafe { Kernel::new(&function).function::<PipelineFn>()(input.as_ptr().cast(), rows, state.as_mut_ptr().cast()) }
     };
-    if status == DIVISION_BY_ZERO { OUT_OF_RANGE } else { status }
+    // The others are addresses of errors.
+    if status >= DIVISION_BY_ZERO { OUT_OF_RANGE } else { status }
 }
 
 /// If a sum of floats is NaN, which one that is depends on the order in which they are added.
@@ -891,6 +916,7 @@ fn best_groups_with_texts() {
             key_bits: 64,
             texts: vec![KeyText { after: 1, at: 1, descending }],
             strings: vec![1],
+            errors: vec![],
             keeps_best: true,
             first: None,
             output: Pipeline::default(),
@@ -1251,6 +1277,8 @@ impl Memory {
             better_text_count: 0,
             text_rooms: memory.text_rooms.as_mut_ptr(),
             text_shift: random.pick(&[30, 32]),
+            strings: null_mut(),
+            valid: null_mut(),
         });
         memory
     }
@@ -1354,8 +1382,9 @@ impl Added<'_> {
         Added { grouping, memory, expected }
     }
 
-    /// Runs the other pipelines of the grouping, and returns the groups that are complete afterwards.
-    fn merged(self, random: &mut Random, context: &dyn Fn() -> String) -> BTreeMap<Vec<i64>, Vec<i64>> {
+    /// Runs the other pipelines of the grouping, and returns the groups that are complete afterwards. `is_only` says whether the stage
+    /// has no other groupings. Those would have the same keys in other partitions, so then it's always all of them.
+    fn merged(self, is_only: bool, random: &mut Random, context: &dyn Fn() -> String) -> BTreeMap<Vec<i64>, Vec<i64>> {
         let Added { grouping: Grouping { partition_groups, merge, .. }, memory, mut expected } = self;
         let layout = &merge.layout;
         let same_partitions = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| -> BTreeMap<usize, Vec<Vec<i64>>> {
@@ -1381,7 +1410,7 @@ impl Added<'_> {
         // If the partition's number was cut off by the mask, all of the groups instead.
         let first = expected.partitions.keys().next().map_or(0, |p| *p as u64);
         let shift = memory.state[0].partition_shift;
-        let whole = shift < 32 && u32::MAX as u64 >> shift < PARTITIONS as u64;
+        let whole = is_only && shift < 32 && u32::MAX as u64 >> shift < PARTITIONS as u64;
         (merged.state[0].partition, merged.state[0].partition_shift) = if whole { (first, shift) } else { (0, 32) };
         let mut expected_merged = merged.results();
         let mut inputs: Vec<(Vec<u8>, Vec<Vec<i64>>)> = vec![(memory.table.clone(), rows(&expected.table))];
@@ -1454,7 +1483,7 @@ fn groups() {
             for (added, grouping) in std::mem::take(&mut added).into_iter().zip(stage) {
                 let layout = &grouping.merge.layout;
                 let times = if number == large { times } else { 1 };
-                let groups: Vec<_> = rows(&added.merged(random, &context)).iter().map(|group| repeated(group, layout, &[], times)).collect();
+                let groups: Vec<_> = rows(&added.merged(stage.len() == 1, random, &context)).iter().map(|group| repeated(group, layout, &[], times)).collect();
                 if number == stages.len() - 1 {
                     failed_later += !check_output(to_rows, output, &groups, random, &context) as usize;
                 }

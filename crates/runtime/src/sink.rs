@@ -2,7 +2,7 @@
 
 use crate::{Result, batch::Columns, kernels::compile};
 use backend::Kernel;
-use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, OUT_OF_RANGE, Pipeline, PipelineFn, SUM_OVERFLOW};
+use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, OUT_OF_RANGE, Pipeline, PipelineFn, SUM_OVERFLOW, error_at};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
 
 /// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
@@ -75,7 +75,7 @@ fn check(status: u64) -> Result<()> {
         SUM_OVERFLOW => Err(Error::SumOverflow.into()),
         OUT_OF_RANGE => Err(Error::OutOfRange.into()),
         DIVISION_BY_ZERO => Err(Error::DivisionByZero.into()),
-        _ => unreachable!("there are no other statuses"),
+        error => Err(Error::NotConverted(unsafe { error_at(error) }).into()),
     }
 }
 
@@ -108,6 +108,8 @@ pub const NO_STATE: GroupState = GroupState {
     better_text_count: 0,
     text_rooms: null_mut(),
     text_shift: 0,
+    strings: null_mut(),
+    valid: null_mut(),
 };
 
 impl<'a> GroupKernel<'a> {

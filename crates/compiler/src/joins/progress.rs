@@ -76,7 +76,7 @@ impl<'a> Progress<'a> {
         let below = self.stored(table).map(|stage| self.below(stage)).unwrap_or_default();
         let others = (0..tables.len()).filter(|other| *other != table && tables[*other].side == tables[table].side && !below.contains(other));
         let of_others: BTreeSet<usize> = others.flat_map(|other| self.joins.keys_of(other)).collect();
-        &self.joins.keys_of(table) & &of_others
+        self.joins.without_constants(&self.joins.keys_of(table) & &of_others)
     }
 
     /// If a stage of this table can look up a stored one, this returns the link for that. Within a side, it's an inner join, which has
@@ -113,7 +113,16 @@ impl<'a> Progress<'a> {
 
     /// Whether a stored table can filter another one.
     pub fn can_filter(&self, table: usize, filter: &Stage) -> bool {
-        filter.table != table && filter.keys.is_subset(&self.joins.keys_of(table)) && self.joins.can_filter(filter.table, table)
+        let is_constant = filter.keys.iter().all(|key| self.joins.keys[*key].is_constant);
+        filter.table != table && !is_constant && filter.keys.is_subset(&self.joins.keys_of(table)) && self.joins.can_filter(filter.table, table)
+    }
+
+    /// Whether something can still look up a table by these keys. Otherwise, rows without them could be missing.
+    fn are_useful(&self, table: usize, keys: &BTreeSet<usize>) -> bool {
+        let Joins { tables, links, .. } = self.joins;
+        let is_same_side = |other: usize| other != table && tables[other].side == tables[table].side && keys.is_subset(&self.joins.keys_of(other));
+        let is_of_link = |link: usize| !self.done.contains(&link) && links[link].keys == *keys && (links[link].right == table || links[link].left.contains(&table));
+        (0..tables.len()).any(is_same_side) || (0..links.len()).any(is_of_link)
     }
 
     /// If a table can mark the rows of a stored one, the link for that.
@@ -160,6 +169,9 @@ impl<'a> Progress<'a> {
         if keys.is_empty() {
             self.has_ended = true;
             return self.is_done();
+        }
+        if !self.are_useful(table, keys) {
+            return false;
         }
         self.stored.retain(|stage| stage.table != table);
         self.stored.push(Stage { lookups: [before, lookups.clone()].concat(), ..stage.clone() });

@@ -133,15 +133,21 @@ impl<'a> Worker<'a> {
             self.rows.push(row as u32);
             self.keys.push(*key);
         }
-        match table.starts() {
+        let mut checker = self.checker.take().expect("there's something to check");
+        let mut scanned = Combinations { count: self.rows.len(), scanned: Some(std::mem::take(&mut self.rows)), rows: vec![vec![]], without_scanned: false };
+        let (keys, starts) = checker.candidates(&mut |position| self.batch.column(source, position), &scanned, &self.keys)?;
+        let (keys, starts) = (keys.to_vec(), starts.map(|starts| starts.to_vec()));
+        self.checker = Some(checker);
+        self.rows = scanned.scanned.take().expect("it was there just now");
+        match &starts {
             None => {
-                let (rows, keys) = (std::mem::take(&mut self.rows), std::mem::take(&mut self.keys));
+                let rows = std::mem::take(&mut self.rows);
                 self.check(source, &rows, &keys)?;
-                (self.rows, self.keys) = (rows, keys);
+                self.rows = rows;
             }
             Some(starts) => {
-                self.matches.start(&self.keys, starts);
-                while self.matches.next(&self.keys, starts) {
+                self.matches.start(&keys, starts);
+                while self.matches.next(&keys, starts) {
                     let Matches { copies, rows, .. } = &mut self.matches;
                     let own: Vec<u32> = copies.iter().map(|copy| self.rows[*copy as usize]).collect();
                     let rows = std::mem::take(rows);

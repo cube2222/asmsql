@@ -238,7 +238,7 @@ This only replaces the search for a join order, and the estimates behind it. Eve
 
 **Building** works like [`GROUP BY`](20261223-grouping-results.md): each thread sends its rows to partitions, by the first bits of their hash or of the number itself, and each partition is then finished by one thread, without locks. Rows are stored like groups, so much of the code that moves them exists already.
 
-**Which kind it becomes is decided once all rows are there.** By then, we know their number, the smallest and largest key, and whether keys repeat:
+**What was planned** is here, and there are a few differences to what was [built](#tables-and-lookups-as-built). **Which kind it becomes is decided once all rows are there.** By then, we know their number, the smallest and largest key, and whether keys repeat:
 
 | | When | What it is |
 |---|---|---|
@@ -292,7 +292,7 @@ SQL → conditions are split → the rule makes stages → pipelines for the nex
 - **The code for the last table** is generated once all others are finished, with the exact smallest and largest values of the stored columns, and the most matches per key.
 - **What all sides of an `OR` have in common** is taken out of it, which Q19 needs.
 
-**It isn't fast yet,** which wasn't the goal. Best of 9 runs in ms on a busy Graviton5 with 4 cores, so these are rough:
+**It wasn't fast at first,** which wasn't the goal. It [is now](#tables-and-lookups-as-built). These are the times of the base, best of 9 runs in ms on a busy Graviton5 with 4 cores, so they're rough:
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
@@ -336,18 +336,20 @@ Source: `cargo bench -p cli -- "joins,"`
 | Synthetic | 24 | 2,904 / 2,433 ms | 1.04 | 1.88 | 5 |
 | Join Order Benchmark | 113 | 22,621 / 20,604 ms | 1.10 | 1.42 | 8 |
 
-**So the [goal](#goals) of at most 1.5x isn't met for 13 of 146 queries:**
+**So the [goal](#goals) of at most 1.5x wasn't met for 13 of 146 queries:**
 
-- **4 synthetic ones,** where storing 3M rows took less time than looking them up. By rows, our orders are nearly the best ones there. This was with the slow lookups of the base, so it has to be measured again.
+- **4 synthetic ones,** which took up to twice as long. That's fixed, see [below](#tables-and-lookups-as-built).
 - **5 short ones,** with at most 22 ms of work, where most of the difference is the time for samples. The worst is 5b, with 9.0 instead of 3.0 ms.
 - **4 with hardly any rows left,** where a sample can't tell the last tables apart.
+
+With the fast lookups, it's met for all 33 queries of TPC-H and the synthetic ones, and the worst one takes 1.23 times as long as the best order. The Join Order Benchmark wasn't compared with other orders again.
 
 These are CPU times of all threads, measured by the agent that built it on a busy Graviton5 with 4 cores, because the elapsed times jumped around. Source: `cargo bench -p cli --bench orders -- tpch`, and the same with `job`
 
 ### How it works
 
 - **A sample has 64 places with 256 rows each,** from 3 to 16 row groups. The real filters run on it, and about 4,096 keys of the rows that pass are looked up in finished tables. The same query always gets the same estimates.
-- **It's only taken if it can pay off:** if the smallest table that could be next has more rows than could be stored in that time. That's 50,000 rows for each table to sample. For remote files it's 2.5M, which is a guess.
+- **It's only taken if it can pay off:** if the smallest table that could be next has more rows than could be stored in that time. That's 150,000 rows for each table to sample. For remote files it's 2.5M, which is a guess.
 - **A sample takes** about 1 ms of CPU time for numbers in DuckDB's files, 5 for PyArrow's `lineitem` with its large pages, and 1.3 to 3 for text, JSON and CSV. In both benchmarks, that's about 4% of the work.
 - **Finished tables filter others** if that removes at least 15% of the rows, also if something else looks them up in the end.
 - **Row groups are skipped** by the smallest and largest key of a finished table. If it has at most 10,000 rows, all of its keys are compared with the row groups. That took one query from 15 to 6 ms.
@@ -363,6 +365,70 @@ These are CPU times of all threads, measured by the agent that built it on a bus
 - **The order of lookups doesn't start with a guess** from the sample yet, but only adapts while the query runs.
 - **Nothing was measured on S3,** where a query first has to wait for the samples.
 - **Reading several tables at the same time,** and fetching the next ones early.
+
+## Tables and lookups, as built
+
+**Built** on 2026-12-25, and merged with the order of joins. Measured by the agent that built it, on a busy Graviton5 with 4 cores.
+
+### How fast it is
+
+**Faster than DuckDB and DataFusion on all 36 queries,** by 1.3 to 4.4x. Some of them, best times in ms:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| 10M rows, all match one of 1,000 | 18 | 16 | 5.9 |
+| 10M rows, all match one of 1M | 34 | 39 | 13.8 |
+| The same, 1% match | 27 | 24 | 7.2 |
+| Keys far apart | 90 | 80 | 35 |
+| Text keys | 204 | 240 | 100 |
+| Two keys | 96 | 109 | 53 |
+| 16 matches for each row | 58 | 37 | 16 |
+| Two tables with 10M rows each | 155 | 162 | 115 |
+| TPC-H's Q3 | 38 | 42 | 22 |
+| Q5 | 40 | 51 | 29 |
+| Q9 | 79 | 82 | 39 |
+| Q19 | 38 | 51 | 15 |
+
+Source: `cargo bench -p cli -- "joins,"`
+
+### Kinds of tables
+
+There are four instead of the [two that were planned](#the-tables). Which one it becomes is decided once all rows are there. In ns per key on one thread, if all keys match:
+
+| | When | Few keys | 1M keys |
+|---|---|---|---|
+| **Subtract the smallest key** | Every number in between exists | 0.5 | 0.5 to 0.8 |
+| **Bitmap that counts** | At most 100 numbers per key, or 1M in total | 1.3 | 2.9 |
+| **Hash table with the keys in it** | All other keys that are a single number | 3 | 4.7 |
+| **Hash table with parts of the hash** | Text, or several keys | 3.5 | 5.8 |
+
+- **The limit for bitmaps is 100 numbers per key, and not 40.** Real kernels made the difference to the hand-written ones from the plan.
+- **The Bloom filter is part of the lookup,** so that the hash is only calculated once. It's only filled once as many keys were looked up as there are in the table, and at most a third of them matched. Then each thread measures now and then whether it still helps. With 1M keys of which 1% match, a lookup takes 3.0 instead of 4.4 ns.
+- **Hash tables are built without partitions.** All threads fill the same one, with atomic instructions. So rows whose key is the only one of its kind never have to move.
+- **A match is the number of a key** and not of a row. Rows with the same key are next to each other.
+
+### Whole tables rule each other out
+
+**Tables with the same key skip what the others don't have, before anything is read.** The smallest and largest key of each file are in its footer. If one table ends at key 3M and another one at 10M, 70% of the latter's row groups aren't needed. This fixed the four slow queries from [above](#how-good-it-is), such as from 55 to 23 ms of CPU time. It's only right for inner joins.
+
+### Tried, but not built
+
+**Several cheap lookups in one kernel,** as in the [loose idea](20261223-operators-architecture.md#strings) about merging filters. In ns per row, for three small tables:
+
+| Rows that pass each one | Separate, as today | One loop |
+|---|---|---|
+| All | 3.4 | 2.7 |
+| 90% | 5.4 | 2.7 |
+| 50% | 2.8 | 2.7 |
+| 10% | 1.4 | 2.7 |
+
+So it only pays off clearly if most rows pass, but not all of them.
+
+### Not measured yet
+
+The M4, whose caches are different, and S3. Some limits, such as the 100 numbers per key, are from Graviton5.
+
+**Which rows a `LIMIT` without `ORDER BY` returns** can now differ between two runs of a join. We [never promised](../clarifications.md#order-of-rows) an order for joins.
 
 ## Simple subqueries
 

@@ -18,6 +18,8 @@ pub struct Building<'a, 'm> {
     pub without_key: usize,
     /// Whether nobody asks for the rows with a key, but only whether there are some.
     pub only_keys: bool,
+    /// Whether to sort rows with the same key if possible, however few they are.
+    pub always_sorts: bool,
     pub threads: usize,
     pub memory: &'m QueryMemory,
     pub cancel: &'a Cancel,
@@ -34,7 +36,7 @@ impl<'a, 'm> Building<'a, 'm> {
             (rows - chunk.rows, chunk)
         };
         let chunks = chunks.map(&mut first).collect();
-        Building { chunks, rows, without_key: 0, only_keys: false, threads, memory, cancel }
+        Building { chunks, rows, without_key: 0, only_keys: false, always_sorts: false, threads, memory, cancel }
     }
 
     /// The smallest and largest value of a number in the keys.

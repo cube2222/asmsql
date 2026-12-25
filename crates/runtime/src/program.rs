@@ -76,9 +76,13 @@ struct Stored<'a> {
 }
 
 impl<'a> Execution<'a> {
+    fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &Cancel) -> Self {
+        Execution { engine, tables, memory, cancel: cancel.inner().into(), shared: RefCell::default(), several: RefCell::default(), failed: Cell::default(), depth: Cell::default() }
+    }
+
     /// Returns the rows of the statement, and the names of their columns.
     pub fn run(engine: &'a Engine, statement: &Statement, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &'a Cancel) -> Result<(Rows, Vec<String>)> {
-        let execution = Execution { engine, tables, memory, cancel: cancel.inner().into(), shared: RefCell::default(), several: RefCell::default(), failed: Cell::default(), depth: Cell::default() };
+        let execution = Execution::new(engine, tables, memory, cancel);
         let schemas: Vec<Schema> = tables.iter().map(|table| table.schema()).collect();
         let mut known = Known { all_failed: engine.options.subqueries.only_outer_values, ..Known::default() };
         loop {
@@ -124,14 +128,26 @@ impl<'a> Execution<'a> {
             Some(joins) => self.filters(program, &plan, joins)?,
             None => (HashMap::new(), HashMap::new()),
         };
-        let mut stored = vec![];
+        // A result that comes several times is only calculated once. So it has to have the rows that any of them needs.
+        let origins: Vec<Origin> = plan.tables().into_iter().map(|(origin, _)| origin.clone()).collect();
+        let mut stored: Vec<Stored> = vec![];
         for (number, (origin, schema)) in plan.tables_mut().into_iter().enumerate() {
-            let conditions = joins.as_ref().map_or(&[][..], |joins| &joins.tables[number].filter);
-            let (table, is_known) = match filters.remove(&number) {
-                Some(table) => (table, false),
-                None => (self.table(program, origin, schema, Needed { conditions, matches: needed.get(&number) })?, matches!(origin, Origin::Table(_))),
+            if let Some(table) = filters.remove(&number) {
+                *schema = table.table.schema();
+                stored.push(table);
+                continue;
+            }
+            let is_same = |other: &usize| !matches!(origin, Origin::Table(_)) && origins[*other] == *origin;
+            let table = match (0..number).find(is_same) {
+                Some(before) => stored[before].clone(),
+                None => {
+                    let is_only = !(number + 1..origins.len()).any(|other| is_same(&other));
+                    let conditions = joins.as_ref().filter(|_| is_only).map_or(&[][..], |joins| &joins.tables[number].filter);
+                    self.table(program, origin, schema, Needed { conditions, matches: needed.get(&number).filter(|_| is_only) })?
+                }
             };
-            if !is_known {
+            if !matches!(origin, Origin::Table(_)) {
+                // Now, everything is known about it.
                 *schema = table.table.schema();
             }
             stored.push(table);
@@ -268,6 +284,12 @@ impl<'a> Execution<'a> {
         let table = MemoryTable::of_result(rows, outputs, &schema.columns, self.engine.options.threads);
         Ok(Stored { table: Arc::new(table.into()), _reservation: Arc::new(reservation) })
     }
+}
+
+/// Runs a plan over tables, which are numbered as in there.
+#[cfg(test)]
+pub fn run_plan(engine: &Engine, plan: &Plan, tables: &[Arc<Table>], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    Execution::new(engine, tables, memory, cancel).rows(&Program { queries: vec![], root: 0, first: vec![] }, plan)
 }
 
 /// How many rows the largest table has that a plan reads.

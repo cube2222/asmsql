@@ -3,8 +3,8 @@
 
 use super::{dates::Interval, unsupported};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, End, Expr, ExprKind, Pattern, Result, TextFunction, TextList, TextRange, Type,
-    calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order,
+    Arithmetic, Bounds, Column, Comparison, Expr, ExprKind, FloatFunction, Pattern, Result, TextFunction, TextList, Type,
+    calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, plan::power_of_ten,
 };
 use std::{cmp::Ordering, sync::Arc};
@@ -194,6 +194,71 @@ pub fn negative(value: Expr) -> Result<Expr> {
     Ok(calculation(Arithmetic::Subtract, Expr::constant(0, ty), value, ty))
 }
 
+/// A function of a float, which is calculated right away for constants.
+fn of_float(function: FloatFunction, value: Expr) -> Expr {
+    match constant(&value) {
+        Some(number) => Expr::constant(function.apply(number, value.ty.stored()), value.ty),
+        None => Expr::of_float(function, value),
+    }
+}
+
+/// `abs`
+pub fn absolute(value: Expr) -> Result<Expr> {
+    let ty = value.ty;
+    if ty.is_float() {
+        return Ok(of_float(FloatFunction::Abs, value));
+    }
+    if !is_number(ty) {
+        return unsupported(format!("`abs` of {ty}"));
+    }
+    Ok(match constant(&value).and_then(i64::checked_abs).filter(|size| ty.limits().contains(*size as i128)) {
+        Some(size) => Expr::constant(size, ty),
+        None => value.abs(),
+    })
+}
+
+/// `round` to this many digits after the point, or before it if that's negative.
+pub fn rounded(value: Expr, places: i32) -> Result<Expr> {
+    let ty = value.ty;
+    if ty.is_float() {
+        return if places.abs() <= MOST_DIGITS { Ok(of_float(FloatFunction::Round(places), value)) } else { unsupported(format!("rounding to {places} digits")) };
+    }
+    let Some((total, scale)) = digits(ty) else { return unsupported(format!("`round` of {ty}")) };
+    if places >= scale as i32 {
+        return Ok(value);
+    }
+    // Rounding up can take one more digit, unless some of those after the point are gone.
+    let kept = places.max(0) as u8;
+    let ty = if let Type::Decimal { .. } = ty { Type::Decimal { digits: (total + (scale == 0) as u8).min(MAX_DIGITS), scale: kept } } else { ty };
+    let calculate = |op, value: Expr, constant: i64| calculation(op, value, Expr::constant(constant, Type::Int64), ty);
+    match scale as i32 - places {
+        removed if removed > total as i32 => Ok(calculate(Arithmetic::Multiply, value, 0)),
+        // The largest power of 10 that fits in 64 bits.
+        removed @ ..=18 => {
+            let units = without_digits(value, removed as u8);
+            Ok(if places < 0 { calculate(Arithmetic::Multiply, units, 10i64.pow(places.unsigned_abs())) } else { converted(units, ty) })
+        }
+        _ => unsupported(format!("rounding {ty} to {places} digits")),
+    }
+}
+
+/// `floor`, or `ceil` if it's `up`. Whole numbers stay as they are.
+pub fn whole(value: Expr, up: bool) -> Result<Expr> {
+    if value.ty.is_float() {
+        return Ok(of_float(if up { FloatFunction::Ceil } else { FloatFunction::Floor }, value));
+    }
+    match digits(value.ty) {
+        Some((_, 0)) => Ok(value),
+        // The largest power of 10 that fits in 64 bits.
+        Some((digits, scale @ ..=18)) => {
+            let ty = Type::Decimal { digits, scale: 0 };
+            let floor = |value: Expr| with_constant(Arithmetic::Floor, value, 10i64.pow(scale as u32), ty);
+            Ok(if up { negative(floor(negative(value)?))? } else { floor(value) })
+        }
+        _ => unsupported(format!("rounding {}", value.ty)),
+    }
+}
+
 pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
     use Type::*;
     match (value.ty, ty) {
@@ -209,8 +274,74 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
+        (_, Text) => concat(vec![value]),
+        (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
+}
+
+/// The same, but null for what can't be converted.
+pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
+    match (value.ty, ty) {
+        (from, to) if from == to => Ok(value),
+        (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
+        (from, to) => {
+            let is_fallible = value.is_fallible();
+            let cast = cast(value, to)?;
+            if cast.is_fallible() && !is_fallible { unsupported(format!("`TRY_CAST` from {from} to {to}")) } else { Ok(cast) }
+        }
+    }
+}
+
+/// Powers of 10 above that don't fit in 64 bits.
+fn can_parse(ty: Type) -> bool {
+    scale(ty) <= 18
+}
+
+/// `||`: the text of all of them, one right after the other. Null if one of them is.
+pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
+    // The largest power of 10 that fits in 64 bits.
+    match parts.iter().find(|part| scale(part.ty) > 18) {
+        Some(part) => unsupported(format!("{} as text", part.ty)),
+        None => Ok(Expr::concat(parts)),
+    }
+}
+
+/// Text is put together before anything knows where it's needed. So if a calculation in it can fail, this makes sure that it only does so
+/// where the condition is true. Elsewhere, the text is null.
+fn needed_where(expr: Expr, condition: &Expr) -> Expr {
+    if !expr.has_concat() || !expr.is_fallible() {
+        return expr;
+    }
+    match expr.kind {
+        ExprKind::Concat(parts) => Expr::concat(parts.into_iter().map(|part| null_unless(part, condition)).collect()),
+        _ => expr.map_parts(|part| needed_where(part.clone(), condition)),
+    }
+}
+
+/// The same for something that a text is made from. Text in it is put together on its own.
+fn null_unless(part: Expr, condition: &Expr) -> Expr {
+    match part.is_fallible() {
+        false => part,
+        true if part.has_concat() => part.map_parts(|part| null_unless(part.clone(), condition)),
+        true => {
+            let null = Expr::null(part.ty);
+            Expr::case(condition.clone(), part, null)
+        }
+    }
+}
+
+/// Both values have the same type.
+pub fn case(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
+    let is_not_true = condition.clone().negated().or(condition.clone().is_null());
+    let (then, otherwise) = (needed_where(then, &condition), needed_where(otherwise, &is_not_true));
+    Expr::case(condition, then, otherwise)
+}
+
+pub fn or(left: Expr, right: Expr) -> Expr {
+    let is_not_true = left.clone().negated().or(left.clone().is_null());
+    let right = needed_where(right, &is_not_true);
+    left.or(right)
 }
 
 // ---- Dates and timestamps ----
@@ -419,13 +550,22 @@ pub fn moved(value: Expr, interval: Interval) -> Option<Expr> {
 
 /// The number divided by a power of 10. Rounds to the closest number, or to the one further away from 0 in the middle.
 fn without_digits(value: Expr, digits: u8) -> Expr {
-    let calculate = |op, left: Expr, right: i64| calculation(op, left, Expr::constant(right, Type::Int64), Type::Int64);
-    let factor = 10i64.pow(digits as u32);
-    let quotient = calculate(Arithmetic::Divide, value.clone(), factor);
-    let rest = calculate(Arithmetic::Multiply, calculate(Arithmetic::Remainder, value, factor), 2);
+    let number = |number: i64| Expr::constant(number, Type::Int64);
+    let calculate = |op, left: Expr, right: Expr| calculation(op, left, right, Type::Int64);
+    let (factor, limits) = (10i64.pow(digits as u32), value.ty.limits());
+    if limits.max.checked_add(factor / 2).is_some() {
+        // After moving it away from 0 by half of that, cutting off the digits is right.
+        let half = match constant(&value) {
+            Some(value) => number(if value < 0 { -factor / 2 } else { factor / 2 }),
+            None => Expr::case(Expr::compare(Comparison::Lt, value.clone(), Expr::constant(0, value.ty)), number(-factor / 2), number(factor / 2)),
+        };
+        return calculate(Arithmetic::Divide, calculate(Arithmetic::Add, value, half), number(factor));
+    }
+    // That could be too large.
+    let quotient = calculate(Arithmetic::Divide, value.clone(), number(factor));
+    let rest = calculate(Arithmetic::Multiply, calculate(Arithmetic::Remainder, value, number(factor)), number(2));
     // 1 or -1 from the middle on.
-    let more = calculate(Arithmetic::Divide, rest, factor);
-    calculation(Arithmetic::Add, quotient, more, Type::Int64)
+    calculate(Arithmetic::Add, quotient, calculate(Arithmetic::Divide, rest, number(factor)))
 }
 
 /// The same number as another type.
@@ -476,7 +616,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             Ok(Expr::compare(op, left, right))
         }
         (Some(_), None) if left.ty == right.ty => compare(op.swapped(), right, left),
-        _ if left.ty == Type::Text && right.ty == Type::Text => Ok(Expr::compare_texts(op, left, right, &against_text)),
+        _ if left.ty == Type::Text && right.ty == Type::Text => Ok(Expr::compare_texts(op, left, right)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
     }
@@ -500,11 +640,32 @@ pub fn against(op: Comparison, value: Expr, number: i128, digits_after: u8) -> R
 /// other side. Then the comparison is about a column, whose statistics can tell that no row passes.
 fn compared(op: Comparison, value: Expr, number: i128) -> Expr {
     let (op, value, number) = without_constants(op, value, number);
+    if let ExprKind::Abs(inner) = value.kind {
+        return size_compared(op, *inner, number);
+    }
     if let Some((value, start, end)) = without_rounding(&value, number) {
         return within(op, value, start, end);
     }
     let ((op, number), ty) = (fit(op, number, value.ty), value.ty);
     Expr::compare(op, value, Expr::constant(number, ty))
+}
+
+/// Compares the number without its sign. This doesn't have to calculate it, so it can't fail either.
+fn size_compared(op: Comparison, value: Expr, number: i128) -> Expr {
+    let against = |op, number: i128| compared(op, value.clone(), number);
+    // This is never true for negative numbers.
+    let is_at_most = |number: i128| against(Comparison::Ge, -number).and(against(Comparison::Le, number));
+    let is_more = |number: i128| against(Comparison::Lt, -number).or(against(Comparison::Gt, number));
+    match op {
+        Comparison::Le => is_at_most(number),
+        Comparison::Lt => is_at_most(number - 1),
+        Comparison::Gt => is_more(number),
+        Comparison::Ge => is_more(number - 1),
+        Comparison::Eq if number < 0 => is_at_most(number),
+        Comparison::Ne if number < 0 => is_more(number),
+        Comparison::Eq => against(Comparison::Eq, number).or(against(Comparison::Eq, -number)),
+        Comparison::Ne => against(Comparison::Ne, number).and(against(Comparison::Ne, -number)),
+    }
 }
 
 /// If larger numbers of something else never make the value smaller: that, its first number for which the value is at least
@@ -579,21 +740,6 @@ pub fn float(number: f64, ty: Type) -> Expr {
     Expr::constant(bits, ty)
 }
 
-/// Compares text with a constant.
-pub fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
-    let is_same = |value| Expr::of_text(TextFunction::Equals(text.into()), value);
-    match op {
-        Comparison::Eq => is_same(value),
-        Comparison::Ne => is_same(value).negated(),
-        Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {
-            let end = Some(End::new(text, matches!(op, Comparison::Le | Comparison::Ge)));
-            let is_start = matches!(op, Comparison::Gt | Comparison::Ge);
-            let range = if is_start { TextRange { from: end, to: None } } else { TextRange { from: None, to: end } };
-            Expr::of_text(TextFunction::Within(range), value)
-        }
-    }
-}
-
 /// The type of a value that can come from several places with these types. As in DuckDB.
 fn common(left: Type, right: Type) -> Result<Type> {
     if left == right {
@@ -623,7 +769,7 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
 
 /// `coalesce`: the first one that isn't null. The others are only calculated if they are needed.
 pub fn first_present(values: Vec<Expr>) -> Expr {
-    let first = |rest: Expr, value: Expr| Expr::case(value.clone().is_null().negated(), value, rest);
+    let first = |rest: Expr, value: Expr| case(value.clone().is_null().negated(), value, rest);
     values.into_iter().rev().reduce(first).unwrap_or(Expr::null(Type::Int32))
 }
 
@@ -641,7 +787,11 @@ pub fn and(left: Expr, right: Expr) -> Expr {
     };
     match (range(&left), range(&right)) {
         (Some((a, value)), Some((b, other))) if value == other => Expr::of_text(TextFunction::Within(a.and(b)), value),
-        _ => left.and(right),
+        _ => {
+            let is_not_false = left.clone().or(left.clone().is_null());
+            let right = needed_where(right, &is_not_false);
+            left.and(right)
+        }
     }
 }
 

@@ -13,7 +13,8 @@ pub struct Packing {
     pub key_bits: usize,
     /// What the result needs of the input, apart from the keys. For strings, this is only whether they are null.
     others: Vec<(Expr, Pieces)>,
-    /// The strings of a row, keys or not, and the first of the two words that each one has at the end of the row.
+    /// The strings of a row, keys or not, and the first of the two words that each one has at the end of the row. Values of texts that are
+    /// [parsed](TextFunction::Parse) are among them, because they also have two numbers.
     strings: Vec<(Expr, usize)>,
     pub words: usize,
     /// See [`Order::keeps_best`](crate::Order::keeps_best).
@@ -103,7 +104,12 @@ impl Packing {
 
     /// See [`Order::strings`](crate::Order::strings).
     pub fn strings(&self) -> Vec<usize> {
-        self.strings.iter().map(|(_, at)| *at).collect()
+        self.strings.iter().filter(|(string, _)| !is_parsed(string)).map(|(_, at)| *at).collect()
+    }
+
+    /// See [`Order::errors`](crate::Order::errors).
+    pub fn errors(&self) -> Vec<usize> {
+        self.strings.iter().filter(|(string, _)| is_parsed(string)).map(|(_, at)| at + 1).collect()
     }
 
     /// See [`Order::texts`](crate::Order::texts).
@@ -194,7 +200,7 @@ impl Packing {
     pub fn input(&self, steps: &mut Steps, loaded: &mut [Option<Value>], input: &Expr, bounds: Bounds) -> Value {
         if let Some(text) = text_of(input) {
             let field = self.string(text) + (text != input) as usize;
-            let value = steps.add(|out| Step::Field { out, field });
+            let value = steps.add_bounded(Bounds { nullable: false, ..bounds }, |out| Step::Field { out, field });
             let Some(pieces) = self.pieces(text).filter(|_| bounds.nullable) else { return value };
             let count = self.present(steps, loaded, pieces);
             return steps.add_bounded(bounds, |out| Step::NullIfNone { out, value, count });
@@ -245,12 +251,16 @@ impl Key {
     }
 }
 
-/// The text that this is one of the two numbers of.
+/// The text, or the parsed one, that this is one of the two numbers of.
 fn text_of(input: &Expr) -> Option<&Expr> {
     match &input.kind {
         ExprKind::Rest(text) => Some(text),
-        _ => (input.ty == Type::Text).then_some(input),
+        _ => (input.ty == Type::Text || is_parsed(input)).then_some(input),
     }
+}
+
+fn is_parsed(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::OfText { function: TextFunction::Parse(_), .. })
 }
 
 /// Adds the steps for both numbers of a string. Null is an empty one, because whatever is in its place can have an address.

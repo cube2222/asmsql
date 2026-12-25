@@ -3,8 +3,8 @@
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
 use crate::{
-    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, Value, converted,
-    float_order, from_float_order, hash, plan::NO_RESULT,
+    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
+    error_at, float_order, from_float_order, hash, plan::NO_RESULT, print::printed,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
@@ -38,6 +38,8 @@ pub struct Results {
     pub buffer: Vec<(usize, Option<i64>)>,
     /// The first words of the largest row that's still good enough.
     pub bound: Vec<u64>,
+    /// The strings that were put together, or `None` for null.
+    pub strings: Vec<Option<Vec<u8>>>,
 }
 
 impl Pipeline {
@@ -120,6 +122,8 @@ impl Row<'_> {
                 Step::FloatArithmetic { out, op, left, right, ty } => {
                     (out, get(left).zip(get(right)).map(|(left, right)| op.apply_to_floats(left, right, *ty)))
                 }
+                Step::Abs { out, value } => (out, get(value).map(i64::abs)),
+                Step::OfFloat { out, function, value, ty } => (out, get(value).map(|value| function.apply(value, *ty))),
                 Step::Convert { out, value, from, to, when } => {
                     let matters = when.is_none_or(|when| values[&when] == Some(1));
                     let convert = |value| match converted(value, *from, *to) {
@@ -127,6 +131,13 @@ impl Row<'_> {
                         result => Ok(result.unwrap_or(0)),
                     };
                     (out, get(value).map(convert).transpose()?)
+                }
+                Step::Parsed { out, value, error, when } => {
+                    let matters = when.is_none_or(|when| values[&when] == Some(1));
+                    if let Some(error) = get(value).and(get(error)).filter(|error| matters && *error != 0) {
+                        return Err(Error::NotConverted(unsafe { error_at(error as u64) }));
+                    }
+                    (out, get(value))
                 }
                 Step::OfDate { out, function, value } => (out, get(value).map(|value| function.apply(value))),
                 Step::CompareFloats { out, op, left, right, ty, .. } => {
@@ -308,6 +319,15 @@ impl Row<'_> {
                     let [left, right] = [left, right].map(|text| text_of(text.map(|part| values[&part])));
                     let order = left.zip(right).map(|(left, right)| text_bytes(&left).cmp(text_bytes(&right)) as i64);
                     (out, order.map(|order| op.holds(order, 0) as i64))
+                }
+                Step::Concat { parts } => {
+                    let part = |part: &TextPart| match part {
+                        TextPart::Constant(text) => Some(text.bytes().to_vec()),
+                        TextPart::Text(text) => text_of(text.map(|part| values[&part])).map(|text| text_bytes(&text).to_vec()),
+                        TextPart::Number { value, ty, optional } => values[value].map(|number| printed(number, *ty).into_bytes()).or(optional.then(Vec::new)),
+                    };
+                    results.strings.push(parts.iter().map(part).collect::<Option<Vec<_>>>().map(|parts| parts.concat()));
+                    continue;
                 }
                 Step::Output { cells } => {
                     results.output.push(cells.iter().map(number).collect());

@@ -18,7 +18,7 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Bounds, Column, ColumnBatch, ColumnType, End, KeyRows, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
+use compiler::{Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
 use std::ptr::null;
 
 pub struct StoredTable<'a> {
@@ -36,8 +36,9 @@ pub struct StoredTable<'a> {
     pub index: Index<'a>,
     /// What's known about the values at each place in the keys.
     key_values: Vec<Option<KeyValues>>,
-    /// See [`Places::starts`].
+    /// See [`Places::starts`] and [`Places::order`].
     starts: Option<Vec<u32>>,
+    order: Option<Vec<i64>>,
     /// What keys and columns have the addresses of.
     _texts: Vec<Texts<'a>>,
     _reservations: Vec<Reservation<'a>>,
@@ -76,7 +77,7 @@ pub fn size_of_values(rows: usize, ty: ColumnType) -> usize {
 /// With up to this many rows, others get to know all keys, to find out which row groups they need.
 const FEW_KEYS: usize = 10_000;
 
-fn key_values(building: &Building, key: &KeyRows, at: usize) -> Option<KeyValues> {
+fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues> {
     let keys = || building.chunks.iter().flat_map(|(_, chunk)| chunk.keys.chunks_exact(key.width));
     let are_few = building.rows <= FEW_KEYS;
     if key.texts.contains(&at) {
@@ -100,7 +101,9 @@ fn key_values(building: &Building, key: &KeyRows, at: usize) -> Option<KeyValues
 
 /// How a table is stored, apart from its rows.
 pub struct Layout<'k> {
-    pub key: &'k KeyRows,
+    /// How many numbers a key has, and which of them start a string.
+    pub width: usize,
+    pub texts: &'k [usize],
     /// What each column of the chunks is, with the value for the row that stands for no match, if that's a number.
     pub columns: Vec<(Kept, u32)>,
     /// Whether some rows may have no match in this table, and still be needed.
@@ -111,21 +114,26 @@ pub struct Layout<'k> {
 impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
     pub fn new(parts: Vec<Rows<'a>>, layout: &Layout, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
-        let Layout { key, only_keys, .. } = *layout;
+        let Layout { width, texts, only_keys, .. } = *layout;
         let mut building = Building::new(parts.iter().flat_map(|part| &part.chunks), options.threads, memory, cancel);
         let chunks = parts.iter().flat_map(|part| &part.chunks).chain(parts.iter().flat_map(|part| &part.without_key));
         let all = Building::new(chunks, options.threads, memory, cancel);
-        (building.without_key, building.only_keys) = (all.rows - building.rows, only_keys);
+        (building.without_key, building.only_keys, building.always_sorts) = (all.rows - building.rows, only_keys, options.joins.always_sorts);
         if all.rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
-        let key_values = (0..key.width).map(|at| key_values(&building, key, at)).collect();
-        let (index, Places { of_rows, starts, most_matches }) = Index::new(&building, key, &options.joins)?;
+        let key_values = (0..width).map(|at| key_values(&building, layout, at)).collect();
+        let (index, Places { of_rows, starts, most_matches, order }) = Index::new(&building, width, texts, &options.joins)?;
         let (columns, mut reservations) = gather(&all, of_rows.as_ref(), layout)?;
         let starts = starts.map(|starts| {
             let (starts, reservation) = unsafe { starts.finish() };
             reservations.push(reservation);
             starts
+        });
+        let order = order.map(|order| {
+            let (order, reservation) = unsafe { order.finish() };
+            reservations.push(reservation);
+            order
         });
         let (mut own, mut matches, mut marks) = (vec![], vec![], vec![]);
         for (kept, values) in columns {
@@ -138,7 +146,7 @@ impl<'a> StoredTable<'a> {
         let rows = if only_keys { index.keys } else { all.rows };
         let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
-        Ok(StoredTable { rows, most_matches, is_needed, columns: own, matches, marks, index, key_values, starts, _texts: texts, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -166,6 +174,11 @@ impl<'a> StoredTable<'a> {
     /// See [`Places::starts`].
     pub fn starts(&self) -> Option<&[u32]> {
         self.starts.as_deref()
+    }
+
+    /// What the rows with the same key are sorted by, by the number of the row, if they are.
+    pub fn order(&self) -> Option<&[i64]> {
+        self.order.as_deref()
     }
 
     /// In place of the number of a key if there's no match.
@@ -292,7 +305,6 @@ fn scatter<const WIDTH: usize>(from: &[u8], first: usize, places: Option<&[u32]>
 mod tests {
     use super::*;
     use crate::joins::{JoinOptions, store::Chunk, KeyFilters, Tables};
-    use compiler::Pipeline;
 
     /// Looks up more keys than fit into a batch, without a scan.
     #[test]
@@ -305,8 +317,7 @@ mod tests {
                 let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory);
                 let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), without_key: vec![], texts: Texts::new(&memory) }];
                 let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
-                let shape = KeyRows { pipeline: Pipeline::default(), can_be_null: false, width, texts: vec![] };
-                let layout = Layout { key: &shape, columns: vec![], can_be_missing: false, only_keys: false };
+                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false };
                 let table = StoredTable::new(rows, &layout, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
                 assert!(matches!(table.key_values(width - 1), Some(KeyValues::Numbers { min: 0, max, all: None }) if max == 9999 * spread));

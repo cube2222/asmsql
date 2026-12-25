@@ -141,7 +141,7 @@ What we expect, before trying it:
 - **There's little to save:** a call and a list of row numbers for each filter and batch of 2,048 rows.
 - **Counting inside of a kernel has a blind spot:** later filters only see the rows that the earlier ones left. So now and then, another order has to be tried anyway.
 
-So the first experiment would be small lookups in one loop, compared with separate kernels, once [joins](20261224-joins-plan.md#the-order-of-lookups) work.
+The first experiment was small lookups in one loop, on 2026-12-25. It was [up to twice as fast](20261224-joins-plan.md#tried-but-not-built) as separate kernels if most rows pass, but not all of them, and up to twice as slow if few do. So it isn't built.
 
 **Loose ideas.** For plain strings, which are most of the bytes in ClickBench:
 

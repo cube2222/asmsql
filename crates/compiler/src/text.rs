@@ -1,15 +1,19 @@
 //! Strings, and functions of them. While a column is read, a kernel calculates a function for many strings at once.
 
+mod case;
 mod like;
 mod order;
+mod parse;
 mod regex;
 mod search;
 mod substring;
 
-use crate::{Bounds, ColumnType, Type, hash};
+use crate::{Bounds, ColumnType, Type, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
+pub use case::Case;
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
+pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, parse as parse_text};
 pub use regex::{Regex, WorkSize};
 pub use substring::Substring;
 use like::is_continuation;
@@ -120,8 +124,13 @@ pub enum TextFunction {
     Prefix(u32),
     /// A part of it, which is a string again.
     Substring(Substring),
+    /// The same string with another case.
+    Case(Case),
     /// Whether it matches a regular expression, or a string that's made from the matches.
     Regex(Arc<Regex>),
+    /// The value that it stands for. This gives two numbers, like a string: the second one isn't 0 if it doesn't stand for one. See
+    /// [`Expr::parsed`](crate::Expr::parsed).
+    Parse(Type),
 }
 
 /// Takes strings, how many there are, and where to write the results. It must be possible to read [`TEXT_SLACK`] bytes after the
@@ -131,21 +140,26 @@ pub enum TextFunction {
 /// [`TextFunction::work_size`] says. New strings are somewhere in it, and this moves on to where more of them can go.
 pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8, *mut TextWork) -> usize;
 
-/// Calculates a function for some strings. `other` returns the kernel for those that the first one can't do.
+/// Calculates a function for some strings. `other` returns the kernel for those that the first one can't do, if there is one.
 ///
 /// # Safety
 /// See [`TextFn`].
 pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn() -> TextFn, texts: &[Text], results: *mut u8, work: &mut TextWork) {
     let width = function.stored().width();
-    let mut run = |kernel: TextFn, start: usize, count: usize| unsafe { kernel(texts[start..].as_ptr(), count, results.add(start * width), work) };
-    let mut left = run(kernel, 0, texts.len());
+    let run = |start: usize, work: &mut TextWork| unsafe { kernel(texts[start..].as_ptr(), texts.len() - start, results.add(start * width), work) };
+    let mut left = run(0, work);
     // If one of them comes after the other, the first kernel would only try each one for nothing.
     let mut most = 1;
     while left > 0 {
         let now = most.min(left);
-        run(other(), texts.len() - left, now);
+        let start = texts.len() - left;
+        if let TextFunction::Parse(ty) = function {
+            parse::parse_unusual(&texts[start..start + now], *ty, results.wrapping_add(start * width), work);
+        } else {
+            unsafe { other()(texts[start..].as_ptr(), now, results.add(start * width), work) };
+        }
         let before = left - now;
-        left = if before > 0 { run(kernel, texts.len() - before, before) } else { 0 };
+        left = if before > 0 { run(texts.len() - before, work) } else { 0 };
         most = if left == before { most * 2 } else { 1 };
     }
 }
@@ -170,14 +184,16 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) => Type::Int64,
-            TextFunction::Substring(_) => Type::Text,
+            TextFunction::Substring(_) | TextFunction::Case(_) => Type::Text,
             TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
+            TextFunction::Parse(ty) => *ty,
         }
     }
 
     /// How the results are stored.
     pub fn stored(&self) -> ColumnType {
         match self.ty() {
+            _ if let TextFunction::Parse(_) = self => ColumnType::Text,
             Type::Text => ColumnType::Text,
             _ if self.bounds().is_narrow() => ColumnType::Int32,
             _ => ColumnType::Int64,
@@ -190,8 +206,8 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
-            TextFunction::Prefix(64) | TextFunction::Substring(_) => Bounds::ANY,
-            TextFunction::Regex(_) => self.ty().limits(),
+            TextFunction::Prefix(64) | TextFunction::Substring(_) | TextFunction::Case(_) => Bounds::ANY,
+            TextFunction::Regex(_) | TextFunction::Parse(_) => self.ty().limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
         }
     }
@@ -211,7 +227,8 @@ impl TextFunction {
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Regex(regex) => regex.apply(text),
-            TextFunction::Substring(_) => unreachable!("the result is a string"),
+            TextFunction::Parse(ty) => parse_text(text, *ty).unwrap_or(0),
+            TextFunction::Substring(_) | TextFunction::Case(_) => unreachable!("the result is a string"),
         }
     }
 
@@ -219,6 +236,7 @@ impl TextFunction {
     pub fn apply_text(&self, text: &[u8]) -> Vec<u8> {
         match self {
             TextFunction::Substring(substring) => substring.apply(text).to_vec(),
+            TextFunction::Case(case) => case.apply(text),
             TextFunction::Regex(regex) => regex.apply_text(text),
             _ => unreachable!("the result is a number"),
         }
@@ -234,6 +252,8 @@ impl TextFunction {
         match self {
             TextFunction::Hash => return hash::of_texts(),
             TextFunction::Regex(regex) => return regex.generate(),
+            TextFunction::Case(case) => return case::kernel(*case),
+            TextFunction::Parse(ty) => return parse::kernel(*ty),
             _ => {}
         }
         let mut f = Builder::new();
@@ -266,12 +286,17 @@ impl TextFunction {
 
     /// Whether its kernel gets a [`TextWork`].
     pub fn needs_work(&self) -> bool {
-        matches!(self, TextFunction::Regex(_))
+        matches!(self, TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_))
     }
 
     /// How much memory that needs for strings with these lengths.
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
-        if let TextFunction::Regex(regex) = self { regex.work_size(lens) } else { WorkSize::default() }
+        match self {
+            TextFunction::Regex(regex) => regex.work_size(lens),
+            TextFunction::Case(case) => case.work_size(lens),
+            TextFunction::Parse(_) => parse::work_size(lens),
+            _ => WorkSize::default(),
+        }
     }
 
     /// Emits the calculation for a single string, unless it's one that has a kernel of its own. This can start new blocks. The constants in the function have to
@@ -286,7 +311,7 @@ impl TextFunction {
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => hash::emit_text(f, first, rest),
-            TextFunction::Regex(_) => unreachable!("it has a kernel of its own"),
+            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Substring(_) => unreachable!("the result is a string"),
         }
@@ -311,7 +336,7 @@ impl TextFunction {
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
             TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) | TextFunction::Substring(_) => None,
-            TextFunction::Regex(_) => None,
+            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse(_) => None,
         }
     }
 
@@ -323,8 +348,13 @@ impl TextFunction {
             TextFunction::In(list) => list.memory().collect(),
             _ => vec![],
         };
-        let of_regex = if let TextFunction::Regex(regex) = self { regex.memory() } else { vec![] };
-        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_regex).chain([constants()]).collect()
+        let of_kernel = match self {
+            TextFunction::Regex(regex) => regex.memory(),
+            TextFunction::Case(case) => case.memory(),
+            TextFunction::Parse(_) => Converter::memory(),
+            _ => vec![],
+        };
+        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_kernel).chain([constants()]).collect()
     }
 }
 
@@ -600,6 +630,8 @@ impl fmt::Debug for TextFunction {
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
+            TextFunction::Case(case) => write!(f, "{case:?}"),
+            TextFunction::Parse(ty) => write!(f, "Parse({ty})"),
             TextFunction::Regex(regex) => write!(f, "{regex:?}"),
         }
     }

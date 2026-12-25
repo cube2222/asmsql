@@ -1,6 +1,6 @@
 //! Dates such as `1994-01-31`, and timestamps such as `1994-01-31 10:20:30.5`, in microseconds or nanoseconds.
 
-use super::{Rows, nibbles, skip_quote};
+use super::{InLines, Source, nibbles};
 use crate::{
     Type,
     calendar::{DAY, MINUTE},
@@ -39,26 +39,52 @@ const fn bits(start: u32, len: u32) -> BitRange {
 }
 
 pub fn dates() -> Function {
-    let (mut rows, at) = Rows::new();
-    let f = &mut rows.f;
-    let (at, quoted) = skip_quote(f, at);
+    let (mut source, at) = InLines::new();
+    date(&mut source, at, Type::Date);
+    source.into_function()
+}
+
+/// The next value if it's a date without a time. `ty` can also be a timestamp.
+pub fn date(source: &mut impl Source, at: Val<P>, ty: Type) {
+    let f = source.f();
     let form = b"0000-00-00";
     let bytes = f.ldr_q(at, 0);
     let (digits, has_form) = digits(f, bytes.cast(), form);
     let (days, exists) = days(f, digits);
-    let exists = f.and_x(exists, has_form);
+    let mut exists = f.and_x(exists, has_form);
+    if ty == Type::TimestampNs {
+        // Those that are too far away are left to others.
+        const FURTHEST: u64 = (i64::MAX / (DAY * 1000)) as u64;
+        let (furthest, all) = (f.constant::<X>(FURTHEST), f.constant::<X>(2 * FURTHEST));
+        let distance = f.add_x(days, furthest);
+        let is_near = f.compare_x(distance, Cond::BelowEq, all);
+        exists = f.and_x(exists, is_near);
+    }
+    let value = match ty {
+        Type::Date => days,
+        _ => {
+            let day = f.constant::<X>(if ty == Type::Timestamp { DAY } else { DAY * 1000 } as u64);
+            f.mul_x(days, day)
+        }
+    };
     let end = f.add_p_imm(at, form.len());
-    let ends = rows.ends_at(end, quoted);
-    let is_usual = rows.f.and_x(ends, exists);
-    rows.finish(days, is_usual, Type::Date).finish()
+    let ends = source.ends_at(end);
+    let is_usual = source.f().and_x(ends, exists);
+    source.finish(value, is_usual, ty);
 }
 
+pub fn timestamps(ty: Type) -> Function {
+    let (mut source, at) = InLines::new();
+    timestamp(&mut source, at, ty);
+    source.into_function()
+}
+
+/// The next value if it's a date and a time, as a timestamp of this type, or only the date.
+///
 /// There's a space or a `T` before the time. After the seconds, there can be a point with up to 9 digits, and then a `Z`. Without
 /// nanoseconds, only the first 6 digits count.
-pub fn timestamps(with_nanos: bool) -> Function {
-    let (mut rows, at) = Rows::new();
-    let f = &mut rows.f;
-    let (at, quoted) = skip_quote(f, at);
+pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type) {
+    let f = source.f();
     let (start, rest) = f.ldp_q(at, 0);
     let (start, has_start) = digits(f, start.cast(), b"0000-00-00?00:00");
     let (rest, has_seconds) = digits(f, rest.cast(), b":00");
@@ -75,9 +101,8 @@ pub fn timestamps(with_nanos: bool) -> Function {
     let is_minute = f.compare_x_imm(minute, Cond::Below, 60);
 
     // How many bytes the point and the digits after it take. Without a point, that's none.
-    let nines = f.constant::<B16>([9; 16]);
-    let others = f.cmhi_16b(rest, nines);
-    let others = nibbles(f, others);
+    let others = source.others(rest, at, 16);
+    let f = source.f();
     let others = f.lsr_x(others, 4 * 4);
     let count = f.trailing_zeros_x(others);
     let count = f.lsr_x(count, 2);
@@ -121,7 +146,7 @@ pub fn timestamps(with_nanos: bool) -> Function {
 
     let checks = [has_start, has_seconds, is_between, is_date, is_hour, is_minute, is_second, has_digits, is_short];
     let mut exists = checks.into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
-    if with_nanos {
+    if ty == Type::TimestampNs {
         // Those at the very end of what's possible are left to others as well.
         const FURTHEST: i64 = i64::MAX / 1000 - 1;
         let furthest = f.constant::<X>(FURTHEST as u64);
@@ -138,9 +163,9 @@ pub fn timestamps(with_nanos: bool) -> Function {
     let is_utc = f.compare_x_imm(zone, Cond::Eq, b'Z' as usize);
     let end = f.add_p(end, is_utc);
     let end = f.add_p_imm(end, 19);
-    let ends = rows.ends_at(end, quoted);
-    let is_usual = rows.f.and_x(ends, exists);
-    rows.finish(timestamp, is_usual, if with_nanos { Type::TimestampNs } else { Type::Timestamp }).finish()
+    let ends = source.ends_at(end);
+    let is_usual = source.f().and_x(ends, exists);
+    source.finish(if ty == Type::Date { days } else { timestamp }, is_usual, ty);
 }
 
 /// Subtracts what a character has to be at least, and says whether all of them are right. In the form, `0` stands for any digit, and

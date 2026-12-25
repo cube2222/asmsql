@@ -2,6 +2,70 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 06:26: an hour lost
+
+**The machine ran out of memory, and nothing moved from 05:33 to 06:25.** I had started a fifth agent. Together, they ran six compilers and several large tests at once, which is too much for 15 GB. Builds of two minutes took 50.
+
+That was my mistake, and I also noticed it late. Now only two builds or large tests run at the same time, and the others wait for their turn. Nothing is lost except for the time.
+
+**Where things are:**
+
+- **Subqueries:** all 22 TPC-H queries run in the agent's version, and 52 of TPC-DS's 99, all with DuckDB's results. That waits for the joins.
+- **Joins:** all kinds work, also without an equality. The agent is testing, and merging the newest `main`.
+- **Casts from text** are done, and being tested for `main`.
+- **zstd:** our own decompressor is close to done.
+- **The JSON type** has just started.
+
+## 05:03: subqueries, `WITH`, `VALUES` and `SELECT 42`
+
+**Every subquery that doesn't depend on the outer query works now:**
+
+- **As a value,** such as `x > (SELECT avg(x) FROM t)`, also within each other. 40 levels are tested.
+- **`EXISTS`,** and `FROM (SELECT ...)` with groups, `DISTINCT`, `ORDER BY` and `LIMIT`.
+- **`WITH`,** also if a name is used several times. Then it's only calculated once.
+- **`SELECT 42`** and `VALUES (1, 'a'), (2, 'b')`.
+
+**How it works:** such a value is calculated first, and the rest is compiled after that, as if you had typed the number. So it can even skip row groups.
+
+- **13 of TPC-H's 22 queries run,** after 11 before. I compared all 13 with DuckDB again, and they're the same.
+- **All 362 tests pass,** among them 600 random queries with up to five levels.
+- **Not measured yet:** whether very short queries got slower. The agent does that next.
+- **Next:** `IN (SELECT ...)`, and subqueries that depend on the outer query. Most of the code is there already, but it needs the other kinds of joins first, which are close to done.
+
+## 04:36: joining strings, `upper` and `lower`, and good news about zstd
+
+- **`||`, `concat`, `upper`, `lower` and casts to text work,** also as keys, in filters, and after grouping. All 353 tests pass, and it's on `main`. How fast they are isn't measured yet.
+- **One exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
+- **Our own zstd decompressor beats the C library.** Whole queries on zstd files are 1.33x faster on average, in a rough measurement with one thread. It decodes up to four blocks at the same time, because within a block, each step has to wait for the one before. It isn't merged yet: measurements with all cores and more tests are missing.
+- **Joins:** outer, semi and anti joins already run in the agent's version, but aren't tested enough yet.
+- **Next from the functions agent:** casts from text, which the JSON type needs.
+
+## 03:57: the first functions, and subqueries are getting there
+
+- **`abs`, `round`, `floor` and `ceil` work,** for whole numbers, decimals and floats. A filter such as `abs(x) < 5` can skip row groups, because it becomes a range. All 346 tests pass, and it's on `main`.
+- **Subqueries that don't depend on the outer query** already run in the agent's version, up to five levels deep. 600 random queries gave no wrong result compared with DuckDB. They're not on `main` yet, because the full tests are still running there.
+- **All kinds of joins** can be described in plans now, and the agent is building how they run.
+- **`||`, `upper`, `lower` and casts to text** are nearly done.
+
+## 03:06: joins are fast now
+
+**We're faster than DuckDB and DataFusion on all 36 join queries,** by 1.3 to 4.4x. Some of them, in ms:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| 10M rows, all match one of 1M | 34 | 39 | 13.8 |
+| Text keys | 204 | 240 | 100 |
+| Two tables with 10M rows each | 155 | 162 | 115 |
+| TPC-H's Q9 | 79 | 82 | 39 |
+
+- **Our order is now at most 1.23 times slower than the best one** that we found, for TPC-H and the synthetic queries. A few were twice as slow before. The fix was simple: files say in their footers which keys they have, so tables with the same key can skip what the others don't have, before anything is read.
+- **Your idea of merging filters into one kernel** was tried for lookups in small tables. It's up to twice as fast if most rows pass, but not all, and up to twice as slow if few do. So it isn't built. ([Numbers](research/20261224-joins-plan.md#tried-but-not-built))
+- **All 340 tests pass.** I also read through the part where threads fill the same hash table without locks, and found nothing wrong.
+
+These times are from a busy machine, so they're rough. [More about how it works](research/20261224-joins-plan.md#tables-and-lookups-as-built)
+
+**Two new agents started:** one for the other kinds of joins (`LEFT JOIN` and so on, and joins without an equality), and one for subqueries. With zstd and the functions, that's four at once.
+
 ## 02:57: Parquet files with zstd can be read
 
 - **It works everywhere where Snappy does:** both versions of pages, dictionaries, nulls, all types, and S3, though that was only tested with our own small server. The random Parquet files in the tests now have zstd as well.

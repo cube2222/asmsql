@@ -1,6 +1,12 @@
 //! What a query computes, with resolved columns and known types.
 
-use crate::{ConstantText, Origin, TextFunction, TextRange, calendar::{self, DateFunction}, front_end::compare_texts};
+use crate::{
+    ConstantText, End, FloatFunction, Origin, TextFunction, TextRange,
+    calendar::{self, DateFunction},
+    parse_text,
+    print::printed,
+    text::unreadable,
+};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -199,8 +205,6 @@ pub enum JoinInput {
     Present(usize),
     /// The column of a [`JoinKind::Mark`] or [`JoinKind::In`], which has the number of this input.
     Match,
-    /// The same, if a condition has decided about it already.
-    Known(bool),
 }
 
 impl JoinInput {
@@ -410,9 +414,13 @@ pub enum ExprKind {
     Rest(Box<Expr>),
     /// Of the same. For everything else that is text, see [`Expr::of_text`].
     OfText { function: TextFunction, value: Box<Expr> },
+    /// The value that a text stands for. Fails if `error` isn't 0, and then it's the address of what's wrong. See [`Expr::parsed`].
+    Parsed { value: Box<Expr>, error: Box<Expr> },
     Constant(i64),
     /// A constant that is text. As for a column, this also stands for the first of its two numbers.
     Text(ConstantText),
+    /// The text of all of these, one right after the other. What isn't text looks as it does in a result. Null if one of them is.
+    Concat(Vec<Expr>),
     /// The constant that isn't there, of any type.
     Null,
     /// A value that isn't known yet: the one of a subquery that has to run first. While a subquery is looked at, it's also one from
@@ -428,8 +436,12 @@ pub enum ExprKind {
     Cast(Box<Expr>),
     /// Of a date. Fails if the result is one that doesn't exist.
     OfDate { function: DateFunction, value: Box<Expr> },
+    /// A number without its sign. Fails if the type can't have it, which is only possible for the smallest integer.
+    Abs(Box<Expr>),
     /// Of two floats that have its type.
     FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
+    /// Of one of them.
+    OfFloat { function: FloatFunction, value: Box<Expr> },
     /// The closest value of another type, where at least one of the two is a float. See [`converted`].
     Convert(Box<Expr>),
     /// An integer that compares to others of its kind like the float does. Both kinds of zero are the same, and
@@ -526,17 +538,63 @@ impl Expr {
         })
     }
 
+    /// The value that a text stands for, as another type. Fails if it doesn't stand for one.
+    pub fn parsed(text: Expr, ty: Type) -> Expr {
+        let error = Expr::parse_error(text.clone(), ty);
+        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::of_text(TextFunction::Parse(ty), text)), error: Box::new(error) } }
+    }
+
+    /// The same, but null instead of a failure.
+    pub fn parsed_or_null(text: Expr, ty: Type) -> Expr {
+        let is_fine = Expr::compare(Comparison::Eq, Expr::parse_error(text.clone(), ty), Expr::constant(0, Type::Int64));
+        Expr::case(is_fine, Expr::of_text(TextFunction::Parse(ty), text), Expr::null(ty))
+    }
+
+    /// 0 if a text stands for a value of this type, and otherwise the address of an error.
+    fn parse_error(text: Expr, ty: Type) -> Expr {
+        text.for_each_case(&|text| match &text.kind {
+            ExprKind::Null => Expr::null(Type::Int64),
+            ExprKind::Text(text) if parse_text(text.bytes(), ty).is_some() => Expr::constant(0, Type::Int64),
+            // This is always long enough to have an address.
+            ExprKind::Text(text) => Expr::text(&unreadable(text.bytes(), ty)).rest(),
+            _ => Expr::of_text(TextFunction::Parse(ty), text).rest(),
+        })
+    }
+
+    /// Puts constants next to each other together, and leaves out what makes no difference.
+    pub fn concat(parts: Vec<Expr>) -> Expr {
+        let mut all: Vec<Expr> = vec![];
+        for part in parts {
+            let part = match part.kind {
+                ExprKind::Null => return Expr::null(Type::Text),
+                ExprKind::Constant(number) if part.ty != Type::Text => Expr::text(printed(number, part.ty).as_bytes()),
+                _ => part,
+            };
+            match (part.kind, all.last_mut().map(|last| &mut last.kind)) {
+                (ExprKind::Concat(parts), _) => all.extend(parts),
+                (ExprKind::Text(text), _) if text.bytes().is_empty() => {}
+                (ExprKind::Text(text), Some(ExprKind::Text(last))) => *last = ConstantText::new(&[last.bytes(), text.bytes()].concat()),
+                (kind, _) => all.push(Expr { ty: part.ty, kind }),
+            }
+        }
+        match &all[..] {
+            [] => Expr::text(b""),
+            [only] if only.ty == Type::Text => only.clone(),
+            _ => Expr { ty: Type::Text, kind: ExprKind::Concat(all) },
+        }
+    }
+
     pub fn compare(op: Comparison, left: Expr, right: Expr) -> Expr {
         Expr::boolean(ExprKind::Compare { op, left: Box::new(left), right: Box::new(right) })
     }
 
-    /// The same for text. `against` compares it with a constant.
-    pub fn compare_texts(op: Comparison, left: Expr, right: Expr, against: &dyn Fn(Comparison, Expr, &[u8]) -> Expr) -> Expr {
+    /// The same for text. Comparing it with a constant is a function of it.
+    pub fn compare_texts(op: Comparison, left: Expr, right: Expr) -> Expr {
         left.for_each_case(&|left| {
             right.clone().for_each_case(&|right| match (&left.kind, &right.kind) {
                 (ExprKind::Null, _) | (_, ExprKind::Null) => Expr::null(Type::Boolean),
-                (_, ExprKind::Text(text)) => against(op, left.clone(), text.bytes()),
-                (ExprKind::Text(text), _) => against(op.swapped(), right, text.bytes()),
+                (_, ExprKind::Text(text)) => against_text(op, left.clone(), text.bytes()),
+                (ExprKind::Text(text), _) => against_text(op.swapped(), right, text.bytes()),
                 _ => Expr::compare(op, left.clone(), right),
             })
         })
@@ -557,6 +615,14 @@ impl Expr {
 
     pub fn float_arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Expr {
         Expr { ty: left.ty, kind: ExprKind::FloatArithmetic { op, left: Box::new(left), right: Box::new(right) } }
+    }
+
+    pub fn abs(self) -> Expr {
+        Expr { ty: self.ty, kind: ExprKind::Abs(Box::new(self)) }
+    }
+
+    pub fn of_float(function: FloatFunction, value: Expr) -> Expr {
+        Expr { ty: value.ty, kind: ExprKind::OfFloat { function, value: Box::new(value) } }
     }
 
     pub fn convert(self, ty: Type) -> Expr {
@@ -588,11 +654,13 @@ impl Expr {
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => vec![],
+            ExprKind::Concat(parts) => parts.iter().collect(),
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
+            ExprKind::Parsed { value, error } => vec![value, error],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
-            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } => vec![value],
+            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
         }
@@ -600,9 +668,13 @@ impl Expr {
 
     /// The same expression with other parts.
     pub fn map_parts(&self, mut change: impl FnMut(&Expr) -> Expr) -> Expr {
+        if let ExprKind::Concat(parts) = &self.kind {
+            return Expr::concat(parts.iter().map(change).collect());
+        }
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => self.kind.clone(),
+            ExprKind::Concat(_) => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -612,11 +684,14 @@ impl Expr {
             ExprKind::Or(left, right) => ExprKind::Or(change(left), change(right)),
             ExprKind::Cast(value) => ExprKind::Cast(change(value)),
             ExprKind::FloatArithmetic { op, left, right } => ExprKind::FloatArithmetic { op: *op, left: change(left), right: change(right) },
+            ExprKind::OfFloat { function, value } => ExprKind::OfFloat { function: *function, value: change(value) },
             ExprKind::Convert(value) => ExprKind::Convert(change(value)),
+            ExprKind::Abs(value) => ExprKind::Abs(change(value)),
             ExprKind::OfDate { function, value } => ExprKind::OfDate { function: *function, value: change(value) },
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
+            ExprKind::Parsed { value, error } => ExprKind::Parsed { value: change(value), error: change(error) },
             ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
             ExprKind::Not(value) => ExprKind::Not(change(value)),
@@ -641,7 +716,7 @@ impl Expr {
             // These have a simpler form for constants and for what a `CASE` picks.
             ExprKind::Rest(value) => part(value).rest(),
             ExprKind::OfText { function, value } => Expr::of_text(function.clone(), part(value)),
-            ExprKind::Compare { op, left, right } if left.ty == Type::Text => compare_texts(*op, part(left), part(right)),
+            ExprKind::Compare { op, left, right } if left.ty == Type::Text => Expr::compare_texts(*op, part(left), part(right)),
             ExprKind::FloatOrder(value) => part(value).float_order(),
             ExprKind::IsNull(value) => part(value).is_null(),
             _ => self.map_parts(part),
@@ -656,8 +731,8 @@ impl Expr {
         match &self.kind {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
-            ExprKind::Rest(_) | ExprKind::FromFloatOrder(_) => Bounds { nullable, ..self.ty.limits() },
-            ExprKind::FloatArithmetic { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Text(_) => self.ty.limits(),
@@ -665,6 +740,7 @@ impl Expr {
             ExprKind::Unknown => Bounds { nullable: true, ..self.ty.limits() },
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
             ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.results(bounds[0], bounds[1]).within(self.ty.limits()) },
+            ExprKind::Abs(_) => Bounds { nullable, ..Exact::from(bounds[0]).abs().within(self.ty.limits()) },
             ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
             ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
             ExprKind::FloatOrder(value) => {
@@ -700,7 +776,9 @@ impl Expr {
         match &self.kind {
             ExprKind::Arithmetic { op, left, right } => !op.range(left.bounds(input), right.bounds(input)).fits(self.ty.limits()),
             ExprKind::Cast(value) => !Exact::from(value.bounds(input)).fits(self.ty.limits()),
+            ExprKind::Abs(value) => !Exact::from(value.bounds(input)).abs().fits(self.ty.limits()),
             ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty),
+            ExprKind::Parsed { .. } => true,
             ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
             _ => false,
         }
@@ -739,6 +817,10 @@ impl Expr {
     /// Replaces whatever is certain, given the columns of its input. Whether a query fails must not depend on
     /// statistics, so anything that can fail stays.
     pub fn simplified(&self, input: &dyn Fn(usize) -> Bounds) -> Expr {
+        // The text may be a constant by now.
+        if let ExprKind::Rest(parsed) = &self.kind && let ExprKind::OfText { function: TextFunction::Parse(ty), value: text } = &parsed.kind {
+            return Expr::parse_error(text.simplified(input), *ty);
+        }
         let expr = self.map_parts(|part| part.simplified(input)).with_smaller_divisor(input);
         let is = |expr: &Expr, value: i64| expr.kind == ExprKind::Constant(value);
         let constant = |value: i64| Expr::constant(value, self.ty);
@@ -752,6 +834,13 @@ impl Expr {
             // What isn't picked can't fail.
             ExprKind::Case { condition, then, .. } if is(condition, 1) => return (**then).clone(),
             ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return (**otherwise).clone(),
+            ExprKind::Parsed { value, error } if is(error, 0) || value.kind == ExprKind::Null => return (**value).clone(),
+            // What was calculated like a column may be a constant by now, or one of several texts.
+            ExprKind::Rest(text) if !text.is_like_column() => return (**text).clone().rest(),
+            ExprKind::OfText { function, value } if !value.is_like_column() => return Expr::of_text(function.clone(), (**value).clone()),
+            ExprKind::Compare { op, left, right } if expr.compares_texts() && !(left.is_like_column() && right.is_like_column()) => {
+                return Expr::compare_texts(*op, (**left).clone(), (**right).clone());
+            }
             // All that matters is whether one of the columns is null.
             ExprKind::IsNull(value) if value.is_strict() && !matches!(value.kind, ExprKind::Column(_)) => {
                 let nullable = value.columns().into_iter().filter(|column| column.bounds(input).nullable);
@@ -782,18 +871,39 @@ impl Expr {
         self.find(|expr| matches!(expr.kind, ExprKind::Column(_)))
     }
 
-    /// What it needs from its input: columns, the rest of those with text, and functions and comparisons of text. Each of
-    /// them once.
+    /// What it needs from its input: columns, the rest of those with text, functions and comparisons of text, and text that's put
+    /// together. Each of them once.
     pub fn inputs(&self) -> Vec<&Expr> {
         self.find(|expr| match &expr.kind {
-            ExprKind::Column(_) | ExprKind::OfText { .. } => true,
+            ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) => true,
             ExprKind::Rest(text) => !matches!(text.kind, ExprKind::Text(_)),
             _ => expr.compares_texts(),
         })
     }
 
+    /// Whether text comes from a column, or is calculated like one.
+    fn is_like_column(&self) -> bool {
+        matches!(self.kind, ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_))
+    }
+
     pub fn compares_texts(&self) -> bool {
         matches!(&self.kind, ExprKind::Compare { left, .. } if left.ty == Type::Text)
+    }
+
+    /// Whether it can only be calculated for the columns of a table, because some of it is text that's put together, or a function of text
+    /// that needs memory.
+    pub fn needs_table(&self) -> bool {
+        let needs_table = |expr: &Expr| match &expr.kind {
+            ExprKind::OfText { function, .. } => function.needs_work(),
+            ExprKind::Concat(_) => true,
+            _ => false,
+        };
+        needs_table(self) || self.parts().iter().any(|part| part.needs_table())
+    }
+
+    /// Whether some of it is text that's put together.
+    pub fn has_concat(&self) -> bool {
+        !self.find(|expr| matches!(expr.kind, ExprKind::Concat(_))).is_empty()
     }
 
     /// The outermost parts of this kind, each of them once.
@@ -872,6 +982,21 @@ impl Expr {
     }
 }
 
+/// Compares text with a constant.
+fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
+    let is_same = |value| Expr::of_text(TextFunction::Equals(text.into()), value);
+    match op {
+        Comparison::Eq => is_same(value),
+        Comparison::Ne => is_same(value).negated(),
+        Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {
+            let end = Some(End::new(text, matches!(op, Comparison::Le | Comparison::Ge)));
+            let is_start = matches!(op, Comparison::Gt | Comparison::Ge);
+            let range = if is_start { TextRange { from: end, to: None } } else { TextRange { from: None, to: end } };
+            Expr::of_text(TextFunction::Within(range), value)
+        }
+    }
+}
+
 /// The bounds of one of two values, given those of both. If one is always null, no number needs room for it.
 pub fn either_bounds(values: [&Expr; 2], [a, b]: [Bounds; 2]) -> Bounds {
     let nullable = a.nullable || b.nullable;
@@ -893,9 +1018,9 @@ pub fn float_order(bits: i64, ty: ColumnType) -> i64 {
     }
 }
 
-/// 10 to the power of the scale.
-pub fn power_of_ten(scale: u8) -> f64 {
-    format!("1e{scale}").parse().unwrap()
+/// The closest float to it.
+pub fn power_of_ten(exponent: impl Into<u32>) -> f64 {
+    format!("1e{}", exponent.into()).parse().unwrap()
 }
 
 /// Whether some value of a type has no counterpart in another one, where at least one of the two is a float.
@@ -1034,6 +1159,12 @@ impl From<Bounds> for Exact {
 impl Exact {
     pub fn fits(self, limits: Bounds) -> bool {
         limits.contains(self.min) && limits.contains(self.max)
+    }
+
+    /// The same numbers without their signs.
+    pub fn abs(self) -> Exact {
+        let [a, b] = [self.min.abs(), self.max.abs()];
+        Exact { min: if self.min <= 0 && self.max >= 0 { 0 } else { a.min(b) }, max: a.max(b) }
     }
 
     /// What's left once everything outside of the limits has failed.
@@ -1242,11 +1373,7 @@ impl Aggregate {
 
     /// The value of which each one only counts once.
     pub fn distinct_value(&self) -> Option<&Expr> {
-        let Aggregate::Distinct(of) = self else { return None };
-        match &**of {
-            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) => Some(value),
-            _ => unreachable!("it makes no difference for the others"),
-        }
+        if let Aggregate::Distinct(of) = self { of.value() } else { None }
     }
 }
 

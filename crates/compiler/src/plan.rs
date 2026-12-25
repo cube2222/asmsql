@@ -153,6 +153,15 @@ pub struct Schema {
     pub unsupported: Vec<UnsupportedColumn>,
 }
 
+impl Schema {
+    /// Columns with these names and types, about which nothing else is known yet.
+    pub fn unknown(columns: impl Iterator<Item = (String, Type)>) -> Schema {
+        // A larger number could rule out plans that are possible.
+        let rows = u32::MAX as usize;
+        Schema { most_rows: rows, estimated_rows: rows, columns: columns.map(|(name, ty)| Column::new(name, ty, true)).collect(), unsupported: vec![] }
+    }
+}
+
 /// A column that exists, but can't be used.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnsupportedColumn {
@@ -306,16 +315,23 @@ impl Plan {
 
     /// The expressions of all operators, including the conditions of joins.
     pub fn exprs(&self) -> Vec<&Expr> {
-        let (input, own): (&Plan, Vec<&Expr>) = match self {
-            Plan::Scan { .. } => return vec![],
-            Plan::Join { tree, .. } => return tree.exprs(),
-            Plan::Filter { input, predicate } => (input, vec![predicate]),
-            Plan::Aggregate { input, keys, aggregates } => (input, keys.iter().chain(aggregates.iter().filter_map(Aggregate::value)).collect()),
-            Plan::Sort { input, keys } => (input, keys.iter().map(|key| &key.expr).collect()),
-            Plan::Limit { input, .. } => (input, vec![]),
-            Plan::Project { input, columns } => (input, columns.iter().collect()),
+        let below = match self {
+            Plan::Scan { .. } | Plan::Join { .. } => vec![],
+            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.exprs(),
         };
-        [own, input.exprs()].concat()
+        [self.own_exprs(), below].concat()
+    }
+
+    /// The same without those of the operators below.
+    pub fn own_exprs(&self) -> Vec<&Expr> {
+        match self {
+            Plan::Scan { .. } | Plan::Limit { .. } => vec![],
+            Plan::Join { tree, .. } => tree.exprs(),
+            Plan::Filter { predicate, .. } => vec![predicate],
+            Plan::Aggregate { keys, aggregates, .. } => keys.iter().chain(aggregates.iter().filter_map(Aggregate::value)).collect(),
+            Plan::Sort { keys, .. } => keys.iter().map(|key| &key.expr).collect(),
+            Plan::Project { columns, .. } => columns.iter().collect(),
+        }
     }
 
     /// The strings in the query that can be part of its result.

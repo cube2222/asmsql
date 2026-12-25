@@ -1,7 +1,7 @@
 //! Subqueries that become a query of their own, and the names that they can use from the queries around them.
 
 use super::{Clauses, expression::Scope, unsupported};
-use crate::{Column, Expr, ExprKind, First, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use crate::{Expr, ExprKind, First, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
     ast::{self, SetExpr},
     tokenizer::Location,
@@ -202,8 +202,7 @@ pub fn value(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 impl Query {
     /// What's known about its result before it runs.
     pub fn schema(&self) -> Schema {
-        let columns = self.names.iter().zip(self.types()).map(|(name, ty)| Column::new(name, ty, true)).collect();
-        Schema { most_rows: usize::MAX, estimated_rows: usize::MAX, columns, unsupported: vec![] }
+        Schema::unknown(self.names.iter().cloned().zip(self.types()))
     }
 }
 

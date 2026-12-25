@@ -49,17 +49,20 @@ impl<'a> Execution<'a> {
 
     /// Runs a plan, which can read the results of others in the program. These run first.
     pub fn rows(&self, program: &Program, plan: &Plan) -> Result<Rows> {
-        let (engine, mut plan) = (self.engine, plan.clone());
+        let (engine, mut plan, hash_mask) = (self.engine, plan.clone(), self.engine.options.groups.hash_mask);
         let mut stored = vec![];
-        for (origin, schema) in plan.tables_mut() {
-            stored.push(self.table(program, origin, schema)?);
+        // What a join needs of its tables is known before they are.
+        let has_results = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_) | Origin::Plan(_)));
+        let joins = if has_results { Joins::new(&plan, hash_mask)? } else { None };
+        for (number, (origin, schema)) in plan.tables_mut().into_iter().enumerate() {
+            let conditions = joins.as_ref().map_or(&[][..], |joins| &joins.tables[number].filter);
+            stored.push(self.table(program, origin, schema, conditions)?);
             if !matches!(origin, Origin::Table(_)) {
                 // Now, everything is known about it.
                 *schema = stored.last().expect("it was just added").table.schema();
             }
         }
         let tables: Vec<Arc<Table>> = stored.iter().map(|stored| stored.table.clone()).collect();
-        let hash_mask = engine.options.groups.hash_mask;
         let rows = match Joins::new(&plan, hash_mask)? {
             Some(joins) => engine.run_joins(&tables, &joins, self.memory, self.cancel)?,
             None => engine.run_table(&tables[0], &Pipelines::new(&plan, hash_mask)?, self.memory, self.cancel)?,
@@ -67,22 +70,27 @@ impl<'a> Execution<'a> {
         Ok(rows.with_constants(plan.constant_texts()))
     }
 
-    fn table(&self, program: &Program, origin: &Origin, schema: &Schema) -> Result<Stored<'a>> {
+    /// Only the rows are needed for which some conditions are true.
+    fn table(&self, program: &Program, origin: &Origin, schema: &Schema, conditions: &[Expr]) -> Result<Stored<'a>> {
         let from = |table: Arc<Table>| -> Result<Stored<'a>> { Ok(Stored { table, _reservation: Arc::new(self.memory.reserve(0)?) }) };
         match origin {
             Origin::Table(number) => from(self.tables[*number].clone()),
             Origin::Constants(constants) => from(Arc::new(constant_table(constants, schema).into())),
             Origin::Known(id) => Ok(self.shared.borrow()[id].clone()),
-            Origin::Plan(plan) => self.stored(program, plan, &(0..schema.columns.len()).collect::<Vec<_>>(), schema),
+            Origin::Plan(plan) => self.stored(program, &plan.with_conditions(conditions), &(0..schema.columns.len()).collect::<Vec<_>>(), schema),
             Origin::Query(number) => {
                 let query = &program.queries[*number];
-                if let Some(stored) = query.shared.and_then(|id| self.shared.borrow().get(&id).cloned()) {
-                    return Ok(stored);
+                let Some(id) = query.shared else {
+                    // Its plan only has some of the columns.
+                    let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
+                    let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.map_columns(&position)).collect();
+                    return self.stored(program, &query.plan.with_conditions(&conditions), &query.outputs, schema);
+                };
+                if let Some(stored) = self.shared.borrow().get(&id) {
+                    return Ok(stored.clone());
                 }
                 let stored = self.stored(program, &query.plan, &query.outputs, schema)?;
-                if let Some(id) = query.shared {
-                    self.shared.borrow_mut().insert(id, stored.clone());
-                }
+                self.shared.borrow_mut().insert(id, stored.clone());
                 Ok(stored)
             }
             Origin::Joined => unreachable!("a join reads its own tables"),

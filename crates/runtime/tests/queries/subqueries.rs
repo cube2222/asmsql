@@ -487,7 +487,7 @@ fn forty_levels() {
 #[test]
 fn the_order_of_a_subquery_stays() {
     let mut engine = engine();
-    engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int32(&(0..300_000).map(|i| i * 7919 % 300_007).collect::<Vec<_>>()))]));
+    engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int32(&(0..300_000i64).map(|i| (i * 7919 % 300_007) as i32).collect::<Vec<_>>()))]));
     let numbers = |sql: &str| cells(&engine.query(sql).unwrap()).into_iter().map(|row| row[0].as_ref().unwrap().number()).collect::<Vec<_>>();
     let sorted = numbers("SELECT x FROM t ORDER BY x");
     assert!(sorted.is_sorted());

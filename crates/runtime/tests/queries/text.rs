@@ -460,7 +460,10 @@ fn unusual_patterns() {
     assert_eq!(matching("x ILIKE 'S'"), ["s"]);
     assert_eq!(matching("x ILIKE 'å'"), ["Å", "å"]);
     assert_eq!(matching("x LIKE '__'"), ["a\\", "ab", "e\u{301}"]);
-    for filter in ["x LIKE 'a!' ESCAPE '!'", "x LIKE 'a' ESCAPE 'ab'", "x LIKE x", "x LIKE NULL", "x IN ('a', NULL)", "x IN (1)", "length(1) = 1"] {
+    // A null in a list only matters if nothing else is the same.
+    assert_eq!(matching("x IN ('ab', NULL, 's')"), ["ab", "s"]);
+    assert_eq!(matching("x NOT IN ('ab', NULL)"), [""; 0]);
+    for filter in ["x LIKE 'a!' ESCAPE '!'", "x LIKE 'a' ESCAPE 'ab'", "x LIKE x", "x LIKE NULL", "x IN (1)", "length(1) = 1"] {
         assert!(matches!(engine.query(&format!("SELECT x FROM t WHERE {filter}")), Err(runtime::Error::Compiler(_))), "{filter}");
     }
 }

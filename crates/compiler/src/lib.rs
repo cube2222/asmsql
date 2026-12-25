@@ -42,7 +42,7 @@ pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, KeyVal
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Concat, Field, FieldType, FirstKey, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
-    KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
+    KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Middle, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
     Pipelines, RangeEnd, RangeFilter, RowFilter, Scan, Select, Step, TextPart, Totals, Value, Ways, merged_spread,
 };
 pub use plan::{

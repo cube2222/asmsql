@@ -31,6 +31,19 @@ pub struct GroupScope<'a> {
     pub level: Option<&'a Level>,
 }
 
+impl GroupScope<'_> {
+    /// The column of an aggregate, which can be there already.
+    fn aggregate(&mut self, aggregate: Aggregate) -> Expr {
+        let ty = aggregate.ty();
+        let known = self.aggregates.iter().position(|other| *other == aggregate);
+        let number = known.unwrap_or_else(|| {
+            self.aggregates.push(aggregate);
+            self.aggregates.len() - 1
+        });
+        Expr::column(self.keys.len() + number, ty)
+    }
+}
+
 impl<'a> Scope<'a> for GroupScope<'a> {
     fn around(&self) -> Around<'a> {
         Around { level: self.level, ..self.table.around() }
@@ -40,14 +53,14 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         if let ast::Expr::Function(function) = expr
             && is_aggregate(function)
         {
-            let aggregate = aggregate(expr, function, &mut self.table)?;
-            let ty = aggregate.ty();
-            let known = self.aggregates.iter().position(|a| *a == aggregate);
-            let number = known.unwrap_or_else(|| {
-                self.aggregates.push(aggregate);
-                self.aggregates.len() - 1
-            });
-            return Ok(Some(Expr::column(self.keys.len() + number, ty)));
+            let aggregates = aggregates(expr, function, &mut self.table)?;
+            let is_median = aggregates[0].middle_value().is_some();
+            let mut columns = aggregates.into_iter().map(|aggregate| self.aggregate(aggregate));
+            let first = columns.next().expect("there is at least one");
+            return Ok(Some(match columns.next() {
+                None if !is_median => first,
+                upper => types::median(first, upper),
+            }));
         }
         let key = |value| self.keys.iter().position(|key| *key == value);
         let key = match expr {
@@ -628,10 +641,11 @@ fn spread(name: &str) -> Option<Spread> {
 
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
-    ["count", "sum", "avg", "min", "max"].contains(&&name[..]) || spread(&name).is_some()
+    ["count", "sum", "avg", "min", "max", "median"].contains(&&name[..]) || spread(&name).is_some()
 }
 
-fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope) -> Result<Aggregate> {
+/// Most need a single one, but a median can be between two values.
+fn aggregates(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope) -> Result<Vec<Aggregate>> {
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
@@ -649,7 +663,7 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
         return unsupported(format!("`{expr}` in a subquery, which is only about the query around it"));
     }
     let value = match argument {
-        FunctionArgExpr::Wildcard if name == "count" && !is_distinct => return Ok(Aggregate::CountRows),
+        FunctionArgExpr::Wildcard if name == "count" && !is_distinct => return Ok(vec![Aggregate::CountRows]),
         FunctionArgExpr::Expr(value) => expression(value, table),
         _ => return unsupported(expr),
     };
@@ -660,15 +674,22 @@ fn aggregate(expr: &ast::Expr, function: &ast::Function, table: &mut TableScope)
             types::cast(value, Type::Float64).map(aggregate)
         } else if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
     };
+    if name == "median" {
+        let value = value?;
+        // Of others, it's the smaller one.
+        let uppers = if types::has_middle(value.ty) { &[false, true][..] } else { &[false] };
+        let aggregates = uppers.iter().map(|upper| Aggregate::Middle { of: value.clone(), upper: *upper });
+        return Ok(aggregates.map(|aggregate| if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }).collect());
+    }
     let aggregate = match &name[..] {
         "count" => Aggregate::Count(value?),
         "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean])?,
         "avg" => of_numbers(&Aggregate::Average, value?, &[])?,
         name if let Some(kind) = spread(name) => of_numbers(&|of| Aggregate::Spread { of, kind }, value?, &[])?,
         // Which values come more than once doesn't matter for these.
-        "min" => return Ok(Aggregate::Min(value?)),
-        "max" => return Ok(Aggregate::Max(value?)),
+        "min" => return Ok(vec![Aggregate::Min(value?)]),
+        "max" => return Ok(vec![Aggregate::Max(value?)]),
         _ => return unsupported(expr),
     };
-    Ok(if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate })
+    Ok(vec![if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }])
 }

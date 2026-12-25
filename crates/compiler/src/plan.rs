@@ -1343,7 +1343,10 @@ pub enum Aggregate {
     Max(Expr),
     /// How far the values are from their average. That's a float with 64 bits, and null if there are too few values.
     Spread { of: Expr, kind: Spread },
-    /// A count, a sum, an average or a spread where each value only counts once.
+    /// The smaller or larger one of the two values in the middle of all, for the median. If there's only one, both are the same. In the last
+    /// stages, where the values are only those in the middle, these are the smallest and largest one.
+    Middle { of: Expr, upper: bool },
+    /// A count, a sum, an average, a spread or a middle where each value only counts once.
     Distinct(Box<Aggregate>),
 }
 
@@ -1355,7 +1358,7 @@ impl Aggregate {
             Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) | Aggregate::Spread { .. } => Type::Float64,
-            Aggregate::Min(value) | Aggregate::Max(value) => value.ty,
+            Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Middle { of: value, .. } => value.ty,
         }
     }
 
@@ -1364,7 +1367,7 @@ impl Aggregate {
         match self {
             Aggregate::CountRows => None,
             Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) => Some(value),
-            Aggregate::Spread { of, .. } => Some(of),
+            Aggregate::Spread { of, .. } | Aggregate::Middle { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
         }
     }
@@ -1377,15 +1380,25 @@ impl Aggregate {
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
             Aggregate::Spread { of, kind } => Aggregate::Spread { of: change(of), kind: *kind },
+            Aggregate::Middle { of, upper } => Aggregate::Middle { of: change(of), upper: *upper },
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
             Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),
         }
     }
 
+    /// The value of which only those in the middle matter, and whether each one only counts once.
+    pub fn middle_value(&self) -> Option<(&Expr, bool)> {
+        match self {
+            Aggregate::Middle { of, .. } => Some((of, false)),
+            Aggregate::Distinct(aggregate) => aggregate.middle_value().map(|(of, _)| (of, true)),
+            _ => None,
+        }
+    }
+
     /// The value of which each one only counts once.
     pub fn distinct_value(&self) -> Option<&Expr> {
-        if let Aggregate::Distinct(of) = self { of.value() } else { None }
+        if let Aggregate::Distinct(of) = self { of.value().filter(|_| of.middle_value().is_none()) } else { None }
     }
 }
 

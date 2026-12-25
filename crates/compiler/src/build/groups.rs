@@ -13,32 +13,45 @@
 //!
 //! So in the first stage, each group is a part of a group of the query, with one value. In the second one, these parts are
 //! merged, and each of them is a single row for the aggregates of that value.
+//!
+//! Medians need the values in the middle of each group. For these, all rows are sorted by the keys and the value, next to the groupings of the
+//! first stage. The few that are left after that are also parts with one value for the second stage, where the median is halfway between the
+//! smallest and the largest one of them. See [`Middle`].
 
 use super::{Ending, Query, Table, facts::Facts, numbers, output::{self, Groups}, states::{Extreme, Kept, Key, State, Stored, states}, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Expr, Grouped, Grouping, Input, Loop, Merge, Next, OverTable, Pipeline, Result, Step, TextFunction, Type, Value, Ways};
+use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, Loop, Merge, Next, OverTable, Pipeline, Result, Step, TextFunction, Type, Value, Ways};
 use std::ops::Range;
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
 pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask: u32) -> Result<Grouped> {
     let mut stages: Vec<Vec<Level>> = vec![];
     let mut facts = table.facts();
+    let mut middles = vec![];
     for query in queries {
-        let (parts, whole) = Level::of(query, facts)?;
+        let keys = query.keys.clone();
+        let (parts, whole, values) = Level::of(query, facts.clone())?;
+        if !values.is_empty() && !stages.is_empty() {
+            return Err(Error::Unsupported("the median of something about groups, in the same query".into()));
+        }
+        middles.extend(values.iter().map(|MiddleValue { value, is_distinct, parts }| {
+            output::middle(&keys, value, *is_distinct, &facts, table, |left| whole.over_table(left, Some(parts), hash_mask))
+        }));
         facts = output::facts(&whole.query, &whole.facts);
-        stages.extend([parts, vec![whole]].into_iter().filter(|stage| !stage.is_empty()));
+        // The first stage can be empty if there's nothing but medians.
+        stages.extend([parts, vec![whole]].into_iter().filter(|stage| !stage.is_empty() || !values.is_empty()));
     }
-    let scan: Vec<Ways<OverTable>> = stages[0].iter().map(|level| level.over_table(table, hash_mask)).collect();
+    let scan: Vec<Ways<OverTable>> = stages[0].iter().map(|level| level.over_table(table, None, hash_mask)).collect();
     let last = &stages.last().expect("there is at least one grouping")[0];
     let (rows, group_table, output) = output::of_groups(&last.query, ending, &last.facts, &last.stored);
     // Not if there's something to count or to filter, or if a row could fail that isn't looked at then.
     let any_is_right = stages.len() == 1 && last.stored.states.is_empty() && last.query.having.is_none() && ending.sort.is_empty();
-    let can_fail = output.can_fail || scan[0].aggregate.all.can_fail() || table.can_fail();
+    let can_fail = output.can_fail || scan.iter().any(|ways| ways.aggregate.all.can_fail()) || table.can_fail();
     let enough = ending.limit.filter(|_| any_is_right && !can_fail).map(|limit| limit.saturating_add(ending.offset));
     let stages = stages.iter().enumerate().map(|(number, stage)| {
         let next: Vec<&Level> = stages.get(number + 1).into_iter().flatten().collect();
         stage.iter().map(|level| level.grouping(&next, hash_mask)).collect()
     });
-    Ok(Grouped { scan, stages: stages.collect(), enough, rows, table: group_table, output })
+    Ok(Grouped { scan, middles, stages: stages.collect(), enough, rows, table: group_table, output })
 }
 
 /// A grouping, before its pipelines are made.
@@ -47,26 +60,50 @@ struct Level {
     /// About its input.
     facts: Facts,
     stored: Stored,
-    /// If its groups are only parts of those in the next stage, what its keys are called there. The last one is the value, which
-    /// is a column that nothing else has. Otherwise, the columns of the next stage are the keys and aggregates of this one.
-    parts_of: Option<Vec<Expr>>,
+    /// If its groups are only parts of those in the next stage. Otherwise, the columns of the next stage are the keys and aggregates of this
+    /// one.
+    parts_of: Option<Parts>,
+}
+
+/// Rows or groups that are parts of the groups in the next stage.
+struct Parts {
+    /// What its keys, or columns, are called there.
+    names: Vec<Expr>,
+    /// The column there that is about its value, which nothing else has. It's the last one of the names.
+    value: Option<usize>,
+}
+
+/// A value of which only those in the middle are needed.
+struct MiddleValue {
+    value: Expr,
+    is_distinct: bool,
+    parts: Parts,
+}
+
+/// What values have to go through before they can be aggregated.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    /// Each of them comes only once.
+    Distinct,
+    /// Only the ones in the middle of a group are left.
+    Middle { is_distinct: bool },
 }
 
 impl Level {
-    /// The grouping of a query, and the ones for its distinct values that come before it.
-    fn of(query: Query, facts: Facts) -> Result<(Vec<Level>, Level)> {
-        let mut values: Vec<Expr> = vec![];
+    /// The grouping of a query, and what comes before it: groupings for its distinct values, and the values for its medians.
+    fn of(query: Query, facts: Facts) -> Result<(Vec<Level>, Level, Vec<MiddleValue>)> {
+        let mut values: Vec<(Expr, Before)> = vec![];
         for aggregate in &query.aggregates {
-            if let Some(value) = aggregate.distinct_value().filter(|value| !values.contains(value)) {
-                values.push(value.clone());
+            if let Some(value) = aggregate.value_before().filter(|value| !values.contains(value)) {
+                values.push(value);
             }
         }
         // The values are more columns of the input. Even if none of them is null, rows for another one don't have it.
         let mut all = facts.clone();
-        all.bounds.extend(values.iter().map(|value| Bounds { nullable: true, ..facts.bounds(&value.clone().ordered()) }));
-        let column = |value: &Expr| {
+        all.bounds.extend(values.iter().map(|(value, _)| Bounds { nullable: true, ..facts.bounds(&value.clone().ordered()) }));
+        let column = |value: &(Expr, Before)| {
             let number = values.iter().position(|other| other == value).expect("it's one of the values");
-            Expr::column(facts.bounds.len() + number, value.ty)
+            Expr::column(facts.bounds.len() + number, value.0.ty)
         };
         let aggregates = query.aggregates.iter().map(|aggregate| aggregate.of_column(&column)).collect();
         let query = Query { aggregates, ..query };
@@ -74,33 +111,53 @@ impl Level {
 
         let is_plain = |state: &&State| state.columns().iter().all(|number| *number < facts.bounds.len());
         let plain: Vec<State> = states.iter().filter(is_plain).cloned().collect();
-        let part = |(number, value): (usize, &Expr)| {
-            let keys = [&query.keys[..], &[value.clone()]].concat();
+        let parts_with = |value: Option<&(Expr, Before)>| {
+            let column = value.map(column);
+            Parts { value: column.as_ref().map(Expr::column_number), names: query.keys.iter().cloned().chain(column).collect() }
+        };
+        let is_distinct = |value: &&(Expr, Before)| value.1 == Before::Distinct;
+        let mut distinct: Vec<Option<&(Expr, Before)>> = values.iter().filter(is_distinct).map(Some).collect();
+        // Rows without a value aren't sorted for a median, so then something else has to know all groups.
+        let has_all_groups = query.keys.is_empty() || values.iter().any(|(value, _)| !facts.bounds(value).nullable);
+        if distinct.is_empty() && !values.is_empty() && !(plain.is_empty() && has_all_groups) {
+            distinct.push(None);
+        }
+        let part = |(number, value): (usize, &Option<&(Expr, Before)>)| {
+            let keys: Vec<Expr> = query.keys.iter().chain(value.map(|(value, _)| value)).cloned().collect();
             // Everything else only has to be calculated once.
             let states = if number == 0 { plain.clone() } else { vec![] };
             let stored = Stored::grouped(&keys, states, &facts, &[State::Rows])?;
-            let parts_of = Some([&query.keys[..], &[column(value)]].concat());
-            Ok(Level { query: Query { keys, aggregates: vec![], having: None }, facts: facts.clone(), stored, parts_of })
+            Ok(Level { query: Query { keys, aggregates: vec![], having: None }, facts: facts.clone(), stored, parts_of: Some(parts_with(*value)) })
         };
-        let parts = values.iter().enumerate().map(part).collect::<Result<_>>()?;
+        let parts = distinct.iter().enumerate().map(part).collect::<Result<_>>()?;
+        let of_middle = |value: &(Expr, Before)| {
+            let Before::Middle { is_distinct } = value.1 else { return None };
+            let parts = parts_with(Some(value));
+            // These rows have the order of floats instead.
+            let parts = Parts { names: parts.names.into_iter().map(Expr::ordered).collect(), ..parts };
+            Some(MiddleValue { value: value.0.clone(), is_distinct, parts })
+        };
+        let middles: Vec<MiddleValue> = values.iter().filter_map(of_middle).collect();
         let never_zero = match &values[..] {
             // It exists even without any rows.
             _ if query.keys.is_empty() => vec![],
-            [value] if !facts.bounds(value).nullable => vec![State::Rows, State::Values(vec![column(value)])],
+            // Some groups may start with rows that nothing is counted with.
+            _ if !middles.is_empty() => vec![],
+            [of @ (value, _)] if !facts.bounds(value).nullable => vec![State::Rows, State::Values(vec![column(of)])],
             [] | [_] => vec![State::Rows],
             // Some groups may start with a value that nothing else is counted with.
             _ => vec![],
         };
         let stored = Stored::grouped(&query.keys, states, &all, &never_zero)?;
-        Ok((parts, Level { query, facts: all, stored, parts_of: None }))
+        Ok((parts, Level { query, facts: all, stored, parts_of: None }, middles))
     }
 
-    /// Adds the rows of a table.
-    fn over_table(&self, table: &mut Table, hash_mask: u32) -> Ways<OverTable> {
+    /// Adds the rows of a table. They can also be parts of groups.
+    fn over_table(&self, table: &mut Table, parts: Option<&Parts>, hash_mask: u32) -> Ways<OverTable> {
         self.ways(|way| {
             table.over_table(&self.stored.layout, |table| {
                 let input = Input::Buffer { filtered: table.is_filtered() };
-                let mut builder = Builder { source: table, facts: &self.facts, stored: &self.stored, hash_mask };
+                let mut builder = Builder { source: &mut Rows { table, parts }, facts: &self.facts, stored: &self.stored, hash_mask };
                 let mut loops = vec![builder.hashes()];
                 let mut steps = Steps::default();
                 let hash = steps.add(Step::BufferedHash);
@@ -124,18 +181,14 @@ impl Level {
 
     /// For a state in the next stage.
     fn origin(&self, state: &State) -> Origin {
-        let Some(names) = &self.parts_of else { return Origin::Values };
-        let value = names.last().expect("the value is always there").column_number();
-        match self.stored.fields(state) {
-            Some(fields) => Origin::Fields(fields),
-            None if state.columns().contains(&value) => Origin::Values,
-            None => Origin::None,
-        }
+        let Some(parts) = &self.parts_of else { return Origin::Values };
+        self.stored.fields(state).map_or_else(|| parts.origin(state), Origin::Fields)
     }
 
     /// The field that counts the values, if the next grouping has a single group that doesn't need anything else of them.
     fn only_counted(&self, next: &Level) -> Option<usize> {
-        let (value, name) = (self.query.keys.last()?, self.parts_of.as_ref()?.last()?);
+        let parts = self.parts_of.as_ref().filter(|parts| parts.value.is_some())?;
+        let (value, name) = (self.query.keys.last()?, parts.names.last()?);
         let mut needed = next.stored.states.iter().filter(|kept| !matches!(self.origin(&kept.state), Origin::None));
         let (Some(kept), None) = (needed.next(), needed.next()) else { return None };
         let is_count = kept.state == State::Values(vec![name.clone()]) && !self.facts.bounds(value).nullable;
@@ -152,7 +205,7 @@ impl Level {
             if self.parts_of.is_none() && (self.query.having.iter().any(|having| having.needs_table()) || next.needs_table()) {
                 let schema = output::as_table(&self.query, &self.facts);
                 let mut table = Table::new(&schema, self.query.having.as_ref());
-                let ways = next.over_table(&mut table, hash_mask);
+                let ways = next.over_table(&mut table, None, hash_mask);
                 let (rows, table) = output::group_table(&self.query, &self.facts, &self.stored, table, ways);
                 return Next::Table(rows, Box::new(table));
             }
@@ -169,20 +222,37 @@ impl Level {
             partition_groups: pipeline(self.stored.partition_groups(&self.facts, hash_mask), Input::Groups),
             merge: pipeline(self.stored.merge(&self.facts, hash_mask), Input::Groups),
             next: next.iter().map(to_next).collect(),
-            is_total: self.query.keys.is_empty(),
+            // A part without any rows doesn't exist.
+            is_total: self.query.keys.is_empty() && self.parts_of.is_none(),
         }
     }
 }
 
 impl Aggregate {
-    /// The same if its input only has different values, in this column.
-    fn of_column(&self, column: &dyn Fn(&Expr) -> Expr) -> Aggregate {
-        let Aggregate::Distinct(of) = self else { return self.clone() };
-        match &**of {
-            Aggregate::Count(value) => Aggregate::Count(column(value)),
-            Aggregate::Sum(value) => Aggregate::Sum(column(value)),
-            Aggregate::Average(value) => Aggregate::Average(column(value)),
-            Aggregate::Spread { of, kind } => Aggregate::Spread { of: column(of), kind: *kind },
+    /// The value that something has to happen to first, if there is one.
+    fn value_before(&self) -> Option<(Expr, Before)> {
+        let middle = self.middle_value().map(|(value, is_distinct)| (value.clone(), Before::Middle { is_distinct }));
+        middle.or_else(|| self.distinct_value().map(|value| (value.clone(), Before::Distinct)))
+    }
+
+    /// The same if that has happened already, and the values are in this column.
+    fn of_column(&self, column: &dyn Fn(&(Expr, Before)) -> Expr) -> Aggregate {
+        let Some(value) = self.value_before() else { return self.clone() };
+        let column = column(&value);
+        match self {
+            Aggregate::Distinct(of) => of.with_value(column),
+            of => of.with_value(column),
+        }
+    }
+
+    fn with_value(&self, value: Expr) -> Aggregate {
+        match self {
+            Aggregate::Count(_) => Aggregate::Count(value),
+            Aggregate::Sum(_) => Aggregate::Sum(value),
+            Aggregate::Average(_) => Aggregate::Average(value),
+            Aggregate::Spread { kind, .. } => Aggregate::Spread { of: value, kind: *kind },
+            Aggregate::Middle { upper: false, .. } => Aggregate::Min(value),
+            Aggregate::Middle { upper: true, .. } => Aggregate::Max(value),
             _ => unreachable!("it makes no difference for the others"),
         }
     }
@@ -226,13 +296,34 @@ enum Origin {
     None,
 }
 
-impl Source for Table<'_> {
+impl Parts {
+    /// Where a state for a single row comes from, if it isn't there already.
+    fn origin(&self, state: &State) -> Origin {
+        if self.value.is_some_and(|value| state.columns().contains(&value)) { Origin::Values } else { Origin::None }
+    }
+
     fn own(&self, expr: &Expr) -> Expr {
-        expr.clone()
+        expr.in_terms_of(&self.names).expect("only keys and the value are needed")
+    }
+}
+
+/// The rows of a table, which can be parts of groups.
+struct Rows<'r, 't> {
+    table: &'r mut Table<'t>,
+    parts: Option<&'r Parts>,
+}
+
+impl Source for Rows<'_, '_> {
+    fn own(&self, expr: &Expr) -> Expr {
+        self.parts.map_or_else(|| expr.clone(), |parts| parts.own(expr))
     }
 
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
-        Table::expression(self, steps, expr)
+        self.table.expression(steps, expr)
+    }
+
+    fn origin(&self, state: &State) -> Origin {
+        self.parts.map_or(Origin::Values, |parts| parts.origin(state))
     }
 }
 
@@ -244,8 +335,7 @@ struct CompleteGroups<'a> {
 
 impl Source for CompleteGroups<'_> {
     fn own(&self, expr: &Expr) -> Expr {
-        let Some(names) = &self.level.parts_of else { return expr.clone() };
-        expr.in_terms_of(names).expect("only keys and the value are needed")
+        self.level.parts_of.as_ref().map_or_else(|| expr.clone(), |parts| parts.own(expr))
     }
 
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
@@ -265,11 +355,11 @@ struct Builder<'a, S> {
     hash_mask: u32,
 }
 
-impl Builder<'_, Table<'_>> {
+impl Builder<'_, Rows<'_, '_>> {
     /// The loop that filters the table and calculates hashes.
     fn hashes(&mut self) -> Loop {
         let mut steps = Steps::default();
-        self.source.filter(&mut steps);
+        self.source.table.filter(&mut steps);
         let hash = self.hash_of_row(&mut steps);
         steps.push(Step::Buffer { hash: Some(hash) });
         steps.build(Input::Batch)

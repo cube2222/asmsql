@@ -1163,6 +1163,25 @@ impl Expressions<'_> {
 impl Expressions<'_> {
     /// The sum or average of floats.
     fn float_sum(&mut self) -> Sql {
+        if self.chance(20) {
+            let is_simple = |column: &&Sql| {
+                let of_numbers = ["_few", "i_tiny", "i_small", "b_small", "price", "discount"].iter().any(|name| column.ours.contains(name)) && column.ty != Type::Float32;
+                column.is_plain() && (of_numbers || matches!(column.ty, Type::Date | Type::Text))
+            };
+            let simple: Vec<Sql> = self.columns.iter().filter(is_simple).cloned().collect();
+            if !simple.is_empty() {
+                let (value, distinct) = (self.random.pick(&simple).clone(), self.pattern(&["", "", "DISTINCT "]));
+                let ty = match value.ty {
+                    Type::Text => Type::Text,
+                    Type::Date => Type::Timestamp,
+                    _ => Type::Float64,
+                };
+                // For decimals, DuckDB rounds to the same number of digits.
+                let cast = if ty == Type::Float64 { "::DOUBLE" } else { "" };
+                let duckdb = format!("median({distinct}{}{cast})", value.duckdb);
+                return Sql { columns: None, rounded: ty == Type::Float64, duckdb, ..Sql::of(&format!("median({distinct}{{}})"), &[&value], ty) };
+            }
+        }
         if self.chance(25) {
             // They are close to 0, so DuckDB's results have hardly any errors.
             let small: Vec<Sql> = self.columns.iter().filter(|column| column.is_plain() && ["_few", "i_tiny", "discount"].iter().any(|name| column.ours.contains(name))).cloned().collect();

@@ -274,6 +274,11 @@ impl<'a> Writer<'a> {
         self.errors_at.iter().try_for_each(|at| unsafe { self.texts.keep_errors(&mut all[start..], self.width, *at) })
     }
 
+    /// All rows, and the strings that they have the addresses of.
+    pub fn into_rows(self) -> (Vec<Chunk<'a>>, Texts<'a>) {
+        (self.chunks, self.texts)
+    }
+
     /// The next rows are from somewhere else.
     fn end_morsel(&mut self) {
         if let Some(first) = &self.shared.first {

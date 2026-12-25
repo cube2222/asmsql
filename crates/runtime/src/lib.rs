@@ -313,7 +313,8 @@ impl Engine {
                 totals::finish(totals, workers, memory, &self.options, &stop, cancel)
             }
             Kind::Groups(grouped) => {
-                let filters = Filters::new(scan, grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]), filtering);
+                let groupings = grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]);
+                let filters = Filters::new(scan, groupings.chain(grouped.middles.iter().map(|middle| &middle.select.rows)), filtering);
                 let shared = groups::Groups::new(grouped, &self.options, memory, &stop);
                 let workers = input.read(&stop, || groups::Worker::new(&shared, Batch::new(&filters, &scan.columns)))?;
                 groups::finish(&shared, workers, cancel)

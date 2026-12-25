@@ -220,6 +220,24 @@ fn events() -> PathBuf {
     output
 }
 
+/// Writes a file where numbers and dates are text, unless it exists. One in ten of the `mixed` ones isn't a number.
+fn as_text() -> PathBuf {
+    let output = data().join("bench/as_text.parquet");
+    if !output.exists() {
+        let columns = [
+            ("whole", "(hash(i) % 2000000000)::BIGINT"),
+            ("price", "((hash(i, 1) % 100000000)::BIGINT / 100)::DECIMAL(15, 2)"),
+            ("exact", "(hash(i, 2) >> 11) / 9007199254740992"),
+            ("day", "DATE '1990-01-01' + (hash(i, 3) % 12000)::INTEGER"),
+            ("time", "TIMESTAMP '1990-01-01' + INTERVAL (hash(i, 4) % 1000000000000) MILLISECOND"),
+            ("mixed", "CASE WHEN hash(i, 5) % 10 = 0 THEN 'N/A' ELSE (hash(i, 6) % 100000)::VARCHAR END"),
+        ];
+        let columns = columns.map(|(name, sql)| format!("({sql})::VARCHAR AS {name}")).join(", ");
+        duckdb(None, &format!("COPY (SELECT {columns} FROM range(2000000) t(i)) TO '{}' (FORMAT parquet);\n", output.display()));
+    }
+    output
+}
+
 /// Tables to join, by their name and number of rows. The rows of `large` have random keys, of which `rare` hardly ever has a match, and
 /// those of `wide` keys are far apart. In `medium`, `few` has 16 rows for each number.
 const JOINED: [(&str, usize, &str); 3] = [
@@ -449,6 +467,10 @@ fn function_queries(queries: &mut Vec<Query>) {
         ("month of a date", format!("SELECT {month}, {revenue} FROM {{}} GROUP BY {month}")),
         ("case, numbers", "SELECT sum(CASE WHEN l_discount > 0.05 THEN l_extendedprice ELSE 0 END), sum(CASE l_linenumber WHEN 1 THEN l_quantity WHEN 2 THEN l_tax END) FROM {}".into()),
         ("case, strings", "SELECT l_linenumber, sum(CASE WHEN l_shipmode IN ('MAIL', 'SHIP') THEN 1 ELSE 0 END), sum(CASE WHEN l_shipinstruct LIKE 'DELIVER%' THEN l_extendedprice ELSE 0 END) FROM {} GROUP BY l_linenumber".into()),
+        ("rounded decimals", "SELECT sum(round(l_extendedprice * (1 - l_discount), 1)) FROM {}".into()),
+        ("upper", "SELECT count(*) FROM {} WHERE upper(l_comment) LIKE '%FOX%'".into()),
+        ("joined text as key", "SELECT l_shipmode || ' ' || l_linenumber, count(*) FROM {} GROUP BY l_shipmode || ' ' || l_linenumber".into()),
+        ("numbers to text", "SELECT sum(length(CAST(l_partkey AS VARCHAR))), max(CAST(l_extendedprice AS VARCHAR)) FROM {}".into()),
         ("regex, rare", "SELECT count(*) FROM {} WHERE regexp_matches(l_comment, 'fox(es)? (sleep|nag)')".into()),
         ("regex, common", "SELECT count(*) FROM {} WHERE regexp_matches(l_comment, '[a-z]+ [a-z]+')".into()),
     ] {
@@ -471,6 +493,29 @@ fn function_queries(queries: &mut Vec<Query>) {
         ("regex, all numbers", "SELECT regexp_replace(message, '[0-9]+', 'N', 'g'), count(*) FROM {} GROUP BY regexp_replace(message, '[0-9]+', 'N', 'g')"),
     ] {
         add(name, sql, &Source::Files(events()));
+    }
+    for (name, sql) in [
+        ("text to whole numbers", "SELECT sum(CAST(whole AS BIGINT)) FROM {}"),
+        ("text to decimals", "SELECT sum(CAST(price AS DECIMAL(15, 2))) FROM {}"),
+        ("text to floats", "SELECT sum(CAST(exact AS DOUBLE)) FROM {}"),
+        ("text to dates", "SELECT max(CAST(day AS DATE)) FROM {}"),
+        ("text to timestamps", "SELECT max(CAST(time AS TIMESTAMP)) FROM {}"),
+        ("text to numbers or null", "SELECT sum(TRY_CAST(mixed AS BIGINT)) FROM {}"),
+    ] {
+        add(name, sql, &Source::Files(as_text()));
+    }
+    for (name, sql) in [
+        ("rounded floats", "SELECT sum(round(x, 2)), sum(abs(y - x)) FROM {}"),
+        ("stddev", "SELECT stddev(x), stddev(price) FROM {}"),
+        ("stddev of whole numbers", "SELECT stddev(a), var_pop(b) FROM {}"),
+        ("stddev, few groups", "SELECT few, stddev(x) FROM {} GROUP BY few"),
+        ("stddev, many groups", "SELECT many, stddev(x), stddev(a) FROM {} GROUP BY many HAVING count(*) > 28"),
+        ("median", "SELECT median(x) FROM {}"),
+        ("median of repeated numbers", "SELECT median(b) FROM {}"),
+        ("median, few groups", "SELECT few, median(x) FROM {} GROUP BY few"),
+        ("median, many groups", "SELECT many, median(a) FROM {} GROUP BY many HAVING count(*) > 28"),
+    ] {
+        add(name, sql, &Source::Files(floats("duckdb_v1")));
     }
 }
 

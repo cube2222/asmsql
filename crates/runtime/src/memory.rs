@@ -130,9 +130,10 @@ impl MemoryTable {
 
     /// Some rows from many places.
     pub(crate) fn sample(&self) -> impl Iterator<Item = Range<usize>> {
-        let distance = (self.rows / sample::PLACES).max(sample::ROWS);
-        // Batches have to start at whole words of a bitmap.
-        (0..self.rows).step_by(distance / 64 * 64).take(sample::PLACES).map(|start| start..self.rows.min(start + sample::ROWS))
+        let words = (self.rows / sample::PLACES).max(sample::ROWS) / sample::WORD;
+        // Patterns in the data often repeat after a power of two, so an odd number is better.
+        let words = if words * sample::WORD > 2 * sample::ROWS { words - (words + 1) % 2 } else { words };
+        (0..self.rows).step_by(words * sample::WORD).take(sample::PLACES).map(|start| start..self.rows.min(start + sample::ROWS))
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {

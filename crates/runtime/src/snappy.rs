@@ -405,6 +405,20 @@ pub mod tests {
         }
     }
 
+    /// If someone only needs the start of a page, the rest isn't decompressed. After that, the steps are larger, so there are few.
+    #[test]
+    fn only_as_much_as_needed() {
+        const LEN: usize = 1_000_000;
+        for i in [0, 2, 3, 4, 6] {
+            let page = snap::raw::Encoder::new().compress_vec(&samples(LEN)[i]).unwrap();
+            let ((_guard, page), out) = (Guarded::at_end(&page, 64), Guarded::new(LEN + SLACK));
+            let sizes: Vec<usize> = unsafe { Pieces::new(page, out.start()) }.map(|piece| match piece {
+                Piece::InPlace(bytes) | Piece::Buffered(bytes) => bytes.len(),
+            }).collect();
+            assert!(sizes[0] <= FIRST_STEP + SLACK && sizes.len() <= 7, "sample {i}: {sizes:?}");
+        }
+    }
+
     #[test]
     fn random_elements() {
         let mut random = Random(2);

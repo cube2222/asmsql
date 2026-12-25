@@ -166,11 +166,13 @@ fn join_query(sizes: &[Size], random: &mut Random) -> JoinQuery {
         });
     }
     let (first, second) = (random.pick(&names).clone(), random.pick(&names).clone());
-    filters.extend(match random.below(8) {
+    filters.extend(match random.below(9) {
         0 => Some(format!("{first}.v < {second}.v")),
         1 => Some(format!("({first}.i < 5 OR {second}.i > 7)")),
         2 => Some(format!("{first}.s <= {second}.t")),
         3 => Some(format!("{first}.l + {second}.l <> 7")),
+        4 => Some(format!("length(substring({first}.t, 3, 9)) <= length({second}.s)")),
+        5 => Some(format!("({first}.s LIKE '%1%' OR {second}.n IS NULL OR substring(substring({second}.t, 2), 2, 3) = 'y 1')")),
         _ => None,
     });
     let mut from = String::new();

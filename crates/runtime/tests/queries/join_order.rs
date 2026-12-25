@@ -84,6 +84,8 @@ fn tables() -> [(&'static str, Vec<TestColumn>); 3] {
     };
     let kinds: Vec<Option<i64>> = numbers.iter().map(|number| Some((number / 7 % 50) as i64)).collect();
     let kind = TestColumn { name: "kind".into(), ty: Type::Text, values: kinds, texts: (0..50).map(|i| format!("this is kind {i}")).collect(), nullable: false };
+    let days = (0..ROWS).map(|row| Some(row as i64 / 1000)).collect();
+    let day_text = TestColumn { name: "day_text".into(), ty: Type::Text, values: days, texts: (0..300).map(|i| format!("day {i}")).collect(), nullable: false };
     let large = vec![
         column("day", &|row, _| Some(row as i64 / 1000)),
         column("a", &|_, number| Some(number as i64 % 1000)),
@@ -92,6 +94,7 @@ fn tables() -> [(&'static str, Vec<TestColumn>); 3] {
         column("v", &|_, number| Some(number as i64 / 1000 % 100)),
         column("w", &|_, number| Some(number as i64 / 1000 % 100 / 10)),
         kind,
+        day_text,
     ];
     let small = |name: &str| {
         let numbers = |divisor: i64| (0..1000).map(|i| Some(i / divisor)).collect();
@@ -128,7 +131,7 @@ fn estimates_are_close() {
     }
     // The second one has its columns in another order.
     setup += &format!("COPY (FROM large WHERE day < 120) TO '{}';\n", path("large_1", "csv"));
-    setup += &format!("COPY (SELECT kind, w, v, b, a, day FROM large WHERE day >= 120) TO '{}';\n", path("large_2", "csv"));
+    setup += &format!("COPY (SELECT kind, w, v, b, a, day_text, day FROM large WHERE day >= 120) TO '{}';\n", path("large_2", "csv"));
     let conditions = [
         ("large.v < 30", "small_a.part = 3"),
         ("large.v < 30 AND large.w < 3", "small_a.part < 5"),
@@ -137,6 +140,8 @@ fn estimates_are_close() {
         ("large.kind LIKE '%kind 1%' AND large.v > 10", "small_a.part > 3"),
         // All of these are close together.
         ("large.day BETWEEN 100 AND 119", "small_a.part < 5"),
+        // The second column is only read where the first one is right.
+        ("large.day BETWEEN 100 AND 139 AND large.day_text LIKE 'day 11_'", "small_a.part < 5"),
         // The same rows are left in both tables.
         ("large.a < 300", "small_a.part < 3 AND small_b.part = 0"),
         ("large.v < 50", "small_b.part = 0"),
@@ -229,7 +234,7 @@ fn rows_per_key() {
         column("wide_id", &|row, _| wide(row)),
         column("few", &|_, number| number % 25),
         column("wide_few", &|_, number| wide(number % 25)),
-        column("some", &|_, number| wide(number % 30_000)),
+        column("several", &|_, number| wide(number % 30_000)),
         // Rows with the same one come right after each other.
         column("sorted", &|row, _| wide(row / 5)),
         // Half of the rows have the same one.
@@ -248,16 +253,27 @@ fn rows_per_key() {
             joins.smallest_first(finished, None, estimates)
         })
     };
+    let directory = Directory::new("rows-per-key-test");
+    let path = directory.0.join("a.parquet");
+    duckdb(&format!("{}COPY a TO '{}' (ROW_GROUP_SIZE 20480);\n", create_named_table("a", &columns, &directory.0), path.display()));
     let mut engine = engine_with(rule, 0);
-    engine.add("a", table(&columns));
+    engine.add("memory", table(&columns));
+    engine.add("file", engine.open(&[path]).unwrap());
     engine.add("b", table(&columns.each_ref().map(|column| TestColumn::new(column.name.clone(), Type::Int64, column.values[..100].to_vec(), false))));
     let equalities: Vec<String> = names.iter().map(|name| format!("a.{name} = b.{name}")).collect();
-    engine.query(&format!("SELECT count(*) FROM a, b WHERE {}", equalities.join(" AND "))).unwrap();
-    let said = said.lock().unwrap().clone();
-    assert_eq!(said.len(), names.len());
-    for (column, rows) in said {
-        let ratio = rows / expected[column];
-        assert!((0.4..2.5).contains(&ratio), "{rows} rows instead of {} for each {}", expected[column], names[column]);
+    for from in ["memory", "file"] {
+        let ask = || {
+            engine.query(&format!("SELECT count(*) FROM {from} AS a, b WHERE {}", equalities.join(" AND "))).unwrap();
+            said.lock().unwrap().clone()
+        };
+        let first = ask();
+        assert_eq!(first.len(), names.len());
+        for (column, rows) in &first {
+            let ratio = rows / expected[*column];
+            assert!((0.4..2.5).contains(&ratio), "{rows} rows instead of {} for each {} in {from}", expected[*column], names[*column]);
+        }
+        // However many threads have read it, and in whatever order.
+        assert!((0..5).all(|_| ask() == first));
     }
 }
 

@@ -633,8 +633,11 @@ fn samples_can_be_cancelled() {
     });
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     wait_until("dropping the reads", || files.iter().all(|file| file.0.reads.load(SeqCst) == 0));
-    // Two are for the footer, and the others are for the samples.
-    assert!(files.iter().all(|file| file.0.started.load(SeqCst) <= 2 + 2 * 16), "it went on");
+    // Two are for the footer, and the others are for the samples. Nobody waited for all of them.
+    for file in files {
+        let (started, finished) = (file.0.started.load(SeqCst), file.0.finished.load(SeqCst));
+        assert!(finished < started && started <= 2 + 2 * 16, "{finished} of {started} reads");
+    }
 }
 
 #[test]

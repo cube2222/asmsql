@@ -4,6 +4,7 @@
 //! everything before it in its page, and pages can be as large as a row group. So most places are at the start of a row group, and
 //! next to each other.
 
+use crate::sink::BATCH;
 use std::ops::Range;
 
 /// How many places there are in a table, and how many rows each of them has. With this many rows, a filter that keeps one in a
@@ -20,8 +21,11 @@ const BYTES: usize = 4 << 20;
 /// The fewest places that are far apart. If there are fewer row groups than this, some places are in the middle of them.
 const FAR_APART: usize = 8;
 
-/// How far apart other places are.
-const DISTANCE: usize = 2048;
+/// How far apart other places are. It's not a power of two, because patterns in the data often repeat after one.
+const DISTANCE: usize = 29 * WORD;
+
+/// Batches have to start at whole words of a bitmap.
+pub const WORD: usize = 64;
 
 /// Picks this many things of `count`, evenly from all of them.
 pub fn pick(count: usize, wanted: usize) -> impl Iterator<Item = usize> {
@@ -41,10 +45,8 @@ pub fn places(rows: usize, parts: usize) -> Vec<Range<usize>> {
     let each = PLACES.div_ceil(windows * parts);
     let window = rows / windows;
     let distance = DISTANCE.min(window / each);
-    // Batches have to start at whole words of a bitmap, so places can move by that much.
-    const WORD: usize = 64;
     if distance < ROWS + WORD {
-        return (0..rows).step_by(DISTANCE).map(|start| start..rows.min(start + DISTANCE)).collect();
+        return (0..rows).step_by(BATCH).map(|start| start..rows.min(start + BATCH)).collect();
     }
     let starts = (0..windows * each).map(|i| (i / each * window + i % each * distance) / WORD * WORD);
     starts.map(|start| start..start + ROWS).collect()

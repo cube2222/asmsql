@@ -286,3 +286,33 @@ fn scatter<const WIDTH: usize>(from: &[u8], first: usize, places: Option<&[u32]>
         unsafe { to.part(*place as usize * WIDTH..(*place as usize + 1) * WIDTH) }.copy_from_slice(value);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::joins::{JoinOptions, KeyFilters, Tables};
+    use compiler::Pipeline;
+
+    /// Looks up more keys than fit into a batch, without a scan.
+    #[test]
+    fn single_keys_are_found() {
+        let memory = QueryMemory::new(1 << 30);
+        for width in [1, 2] {
+            for (spread, tables) in [(1, Tables::Adaptive), (3, Tables::Adaptive), (1 << 40, Tables::Adaptive), (3, Tables::Hashes)] {
+                let key = |i: i64| if width == 1 { vec![i * spread] } else { vec![i % 10, i * spread] };
+                // Two rows for each of 10,000 keys.
+                let chunks = [0..4000, 0..10_000, 4000..10_000].map(|rows| Chunk::with_keys(rows.flat_map(key).collect(), width, &memory));
+                let rows = vec![Rows { chunks: chunks.into(), texts: Texts::new(&memory) }];
+                let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, ..Default::default() };
+                let shape = KeyRows { pipeline: Pipeline::default(), can_be_null: false, width, texts: vec![] };
+                let table = StoredTable::new(rows, &shape, &options, &memory, &Cancel::new()).unwrap();
+                assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
+                assert_eq!(table.key_range(width - 1), Some((0, 9999 * spread)));
+                let keys: Vec<i64> = (5000..15_000).flat_map(key).collect();
+                let mut found = vec![];
+                unsafe { table.look_up(&keys, |key, number| found.push((key, number))) };
+                assert_eq!(found, (0..5000).map(|key| (key, key as u32 + 5000)).collect::<Vec<_>>(), "{width} {spread} {tables:?}");
+            }
+        }
+    }
+}

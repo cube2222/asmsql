@@ -89,6 +89,16 @@ impl<'a> Chunk<'a> {
     }
 }
 
+#[cfg(test)]
+impl<'a> Chunk<'a> {
+    /// Rows that only have a key, given its numbers.
+    pub fn with_keys(keys: Vec<i64>, width: usize, memory: &'a QueryMemory) -> Self {
+        let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
+        let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
+        Chunk { rows, room: rows, keys, ranges, columns: vec![], _reservation: memory.reserve(0).unwrap() }
+    }
+}
+
 /// Strings of a batch that were copied already, each one with its copy. Many columns only have a few different ones, which come from
 /// a dictionary, and then have the same address. In the next batch, something else can be there.
 struct Copied {

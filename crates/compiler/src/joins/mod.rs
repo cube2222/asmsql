@@ -73,6 +73,9 @@ pub struct Joins {
     pub(crate) needed: BTreeSet<usize>,
     /// If the query can do without going through all pairs.
     pub running: Option<Running>,
+    /// Whether conditions of single tables that can fail run before the joins. That's only right if none of them fails, because a row without a
+    /// match must not cause an error. If one does, everything has to run again without this.
+    pub filters_early: bool,
 }
 
 #[derive(Debug)]
@@ -80,11 +83,26 @@ pub struct JoinTable {
     pub schema: Schema,
     /// The number that its first column has among those of all inputs.
     pub first: usize,
-    /// The conditions that are only about this table. None of them can fail.
+    /// The conditions that are only about this table. None of them can fail, unless it's one side of a full join.
     pub filter: Vec<Expr>,
+    /// What else its rows have to pass, because of conditions about other tables. Only if there are checks, otherwise it's in the filter too.
+    pub implied: Vec<Expr>,
+    /// Conditions that come right after the filter. With [`Joins::filters_early`], these can fail. Otherwise, they are true for all rows that
+    /// need a check, and there's no use for them without one.
+    pub then: Vec<Expr>,
+    /// Calculations in conditions about several tables. If one of them fails for a row that has passed everything above apart from what's
+    /// implied, the query does as well, whatever other tables have.
+    pub checks: Vec<Expr>,
     /// The number of the link whose right side it's on. `None` for the tables that the query is about in the first place. All tables on
     /// the same side are only connected by inner joins.
     pub side: Option<usize>,
+}
+
+impl JoinTable {
+    /// Whether some of its rows may not be needed, going only by itself.
+    pub fn is_filtered(&self) -> bool {
+        !self.filter.is_empty() || !self.implied.is_empty() || !self.then.is_empty()
+    }
 }
 
 /// A join that isn't an inner one.
@@ -209,10 +227,10 @@ impl Joins {
 
     /// The columns of a table with text that its filter doesn't need, but something after it does.
     pub fn texts_after_filter(&self, table: usize) -> BTreeSet<usize> {
-        let JoinTable { schema, first, filter, .. } = &self.tables[table];
+        let JoinTable { schema, first, filter, implied, then, .. } = &self.tables[table];
         let needed = self.needed.iter().copied().chain(self.others.iter().flat_map(|condition| condition.column_numbers()));
         let of_table = needed.filter(|column| self.columns[*column] == ColumnOf::Table(table)).map(|column| column - first);
-        let is_filtered = |column: usize| filter.iter().any(|condition| condition.column_numbers().contains(&column));
+        let is_filtered = |column: usize| filter.iter().chain(implied).chain(then).any(|condition| condition.column_numbers().contains(&column));
         of_table.filter(|column| schema.columns[*column].ty.is_text() && !is_filtered(*column)).collect()
     }
 
@@ -234,6 +252,12 @@ impl Joins {
         let keys: Vec<Vec<usize>> = self.keys.iter().map(|key| key.of.keys().copied().collect()).collect();
         let links: Vec<_> = self.links.iter().map(|link| (link.kind, link.outer, &link.left, link.right, &link.keys)).collect();
         format!("sides {sides:?}, tables of keys {keys:?}, links {links:?}")
+    }
+
+    /// Whether another table still has to be read, because something could fail for its rows.
+    pub fn has_checks_left(&self, finished: &[Finished]) -> bool {
+        let is_left = |table: usize| !finished.iter().any(|finished| finished.stage.table == table);
+        (0..self.tables.len()).any(|table| !self.tables[table].checks.is_empty() && is_left(table))
     }
 
     /// Whether a query has no rows if there are none of this table.
@@ -282,13 +306,17 @@ mod tests {
 
     /// Tables with these names and numbers of rows. They have the whole numbers `x`, `y` and `z`, and `x` can be null.
     fn joins(from: &str, rows: &[(&str, usize)]) -> Joins {
+        joins_with(from, rows, true)
+    }
+
+    fn joins_with(from: &str, rows: &[(&str, usize)], filters_early: bool) -> Joins {
         let schema = |name: &str| {
             let columns = ["x", "y", "z"].map(|column| Column { nullable: column == "x", min: 0, max: 1000, ..Column::new(column, Type::Int32, true) });
             let rows = rows.iter().find(|(other, _)| *other == name).unwrap().1;
             Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns: columns.to_vec(), unsupported: vec![] })
         };
         let query = crate::parse(&format!("SELECT count(*) FROM {from}"), schema).unwrap();
-        Joins::new(&query.plan, u32::MAX).unwrap().unwrap()
+        Joins::new(&query.plan, u32::MAX, filters_early).unwrap().unwrap()
     }
 
     /// Nothing but the sizes of the tables, so that nothing has to be read.
@@ -338,8 +366,11 @@ mod tests {
         // `b` has two columns in the second one, so that these also have to be the same.
         assert_eq!(keys, [vec![(0, 0), (1, 0), (2, 0)], vec![(1, 1), (2, 1)]]);
         assert_eq!(joins.tables.iter().map(|table| table.filter.len()).collect::<Vec<_>>(), [2, 2, 2]);
-        // One of them is about two tables, and the other one can fail. Only the latter has to be checked at the end.
-        assert_eq!((joins.others.len(), joins.late.len()), (1, 1));
+        // One of them is about two tables, and the other one can fail. It's either assumed that it doesn't, or it has to be checked at the end.
+        assert_eq!((joins.others.len(), joins.late.len(), joins.tables[0].then.len()), (1, 0, 1));
+        assert_eq!(joins.needed, BTreeSet::new());
+        let joins = joins_with(&format!("a, b, c WHERE {conditions}"), &[("a", 10), ("b", 10), ("c", 10)], false);
+        assert_eq!((joins.others.len(), joins.late.len(), joins.tables[0].then.len()), (1, 1, 0));
         assert_eq!(joins.needed, BTreeSet::from([0, 2]));
     }
 
@@ -525,12 +556,12 @@ mod tests {
             };
             println!("{from}");
             let query = crate::parse(&format!("SELECT count(*), sum(z1) FROM (SELECT {}.z AS z1 FROM {from})", visible[0]), schema).unwrap();
-            if !has_row && let Err(error) = Joins::new(&query.plan, u32::MAX) {
+            if !has_row && let Err(error) = Joins::new(&query.plan, u32::MAX, true) {
                 // Its parts can run on their own.
                 assert!(error.to_string().contains("combination"), "{from}: {error}");
             }
             // It's only a single table if there's nothing else than that row.
-            let Some(joins) = Joins::new(&query.plan.with_separate_joins(), u32::MAX).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
+            let Some(joins) = Joins::new(&query.plan.with_separate_joins(), u32::MAX, true).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
             let last = (below(3) == 0).then(|| below(joins.tables.len()));
             let mut done = vec![];
             loop {
@@ -571,7 +602,7 @@ mod tests {
                 Ok::<_, Error>(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] })
             };
             let query = crate::parse("SELECT count(*) FROM a, b WHERE a.x = b.x", schema).unwrap();
-            let joins = Joins::new(&query.plan, u32::MAX).unwrap().unwrap();
+            let joins = Joins::new(&query.plan, u32::MAX, true).unwrap().unwrap();
             let scans = [0, 1].map(|table| joins.skipping(table, &[], &[]).conditions);
             scans.map(|conditions| conditions.iter().map(|condition| (condition.op, condition.constant)).collect::<Vec<_>>())
         };

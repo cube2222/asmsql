@@ -30,14 +30,42 @@ pub fn converted(value: &[u8], ty: Type) -> Option<i64> {
     ty.limits().contains(number as i128).then_some(number)
 }
 
-/// The same, but only for values that are of this kind in JSON already.
-pub fn same_kind(value: &[u8], ty: Type) -> Option<i64> {
-    let is_kind = match ty {
-        Type::Boolean => matches!(value[0], b't' | b'f'),
-        Type::Int64 => value.iter().all(|byte| matches!(byte, b'-' | b'0'..=b'9')),
-        _ => matches!(value[0], b'-' | b'0'..=b'9'),
-    };
-    if is_kind { converted(value, ty) } else { None }
+/// The whole number that a value is, without rounding anything. `None` if it's something else, or has more than 64 bits. So a value either has
+/// a whole number, or its float isn't the same as any number with 64 bits.
+pub fn whole(value: &[u8]) -> Option<i64> {
+    match value[0] {
+        b't' | b'f' => Some((value[0] == b't') as i64),
+        b'-' | b'0'..=b'9' => exactly_whole(value),
+        b'"' => {
+            let text = unescaped(&value[1..value.len() - 1]);
+            let float = f64::from_bits(parse_text(&text, Type::Float64)? as u64);
+            // Text can be written in more ways, but only large numbers need more than the float.
+            if float.abs() < (1u64 << 53) as f64 { (float.fract() == 0.0).then_some(float as i64) } else { exactly_whole(text.trim_ascii()) }
+        }
+        _ => None,
+    }
+}
+
+/// The same for a number in JSON: `5`, `5.0`, `0.5e1` and `50e-1` are the same. `None` if it isn't one, or has more
+/// than 64 bits.
+fn exactly_whole(number: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(number).ok()?;
+    let (text, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (sign, text) = text.strip_prefix('-').map_or((1, text), |text| (-1, text));
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = [whole, fraction].concat();
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let last = digits.trim_end_matches('0');
+    // How many zeros come after the last digit that isn't one, or how many digits of the fraction are left if it's negative. If the exponent
+    // itself doesn't fit, it can't be a number with 64 bits either.
+    let zeros = exponent.parse::<i32>().ok()? as i64 + (digits.len() - last.len()) as i64 - fraction.len() as i64;
+    if zeros < 0 || zeros + last.len() as i64 > 19 {
+        return None;
+    }
+    i64::try_from(sign * last.parse::<i128>().ok()? * 10i128.pow(zeros as u32)).ok()
 }
 
 /// What can come after a value, and what ends a string.
@@ -84,31 +112,21 @@ impl Source for Values {
     }
 }
 
-/// The rest of the kernel, once the path has been followed. `is_only` is for [`Form::Only`].
-pub fn kernel(mut texts: Texts, ty: Type, is_only: bool) -> Function {
+/// The rest of the kernel, once the path has been followed. Everything that has to be rounded goes to the simple version.
+pub fn kernel(mut texts: Texts, ty: Type) -> Function {
     let (at, missing) = (texts.at, texts.missing);
     let f = &mut texts.f;
     let zero = f.mov_x_imm(0);
     let quoted = f.variable(zero);
     let byte = f.ldrb(at, 0);
-    if is_only && ty == Type::Boolean {
-        f.branch_x_imm(byte, Cond::Below, b'f' as usize, missing);
-        f.branch_x_imm(byte, Cond::Above, b't' as usize, missing);
-        f.branch_x_imm(byte, Cond::Eq, b'n' as usize, missing);
-    } else if is_only {
-        // Everything else starts with a quote, a letter or a bracket.
-        f.branch_x_imm(byte, Cond::Above, b'9' as usize, missing);
-        f.branch_x_imm(byte, Cond::Eq, b'"' as usize, missing);
-    } else {
-        f.branch_x_imm(byte, Cond::Eq, b'n' as usize, missing);
-        // Usually, all values are strings, or none of them.
-        let go_on = f.label();
-        f.branch_x_imm(byte, Cond::Ne, b'"' as usize, go_on);
-        let (inside, one) = (f.add_p_imm(at, 1), f.mov_x_imm(1));
-        f.set(at, inside);
-        f.set(quoted, one);
-        f.place(go_on);
-    }
+    f.branch_x_imm(byte, Cond::Eq, b'n' as usize, missing);
+    // Usually, all values are strings, or none of them.
+    let go_on = f.label();
+    f.branch_x_imm(byte, Cond::Ne, b'"' as usize, go_on);
+    let (inside, one) = (f.add_p_imm(at, 1), f.mov_x_imm(1));
+    f.set(at, inside);
+    f.set(quoted, one);
+    f.place(go_on);
     let mut source = Values { texts, quoted };
     match ty {
         Type::Int32 | Type::Int64 => numbers::integer(&mut source, at.fixed(), ty),

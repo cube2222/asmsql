@@ -159,7 +159,7 @@ impl Joins {
         let left: Vec<Left> = candidates.iter().map(Candidate::left).collect();
         let most: Vec<usize> = left.iter().map(|left| estimates.most(left)).collect();
         // If there could be as many, one with a filter probably has fewer.
-        let is_whole = |i: usize| self.tables[candidates[i].stage.table].filter.is_empty();
+        let is_whole = |i: usize| !self.tables[candidates[i].stage.table].is_filtered();
         let smallest = (0..left.len()).min_by_key(|i| (most[*i], candidates[*i].then.is_some(), is_whole(*i), Reverse(candidates[*i].stage.keys.len())))?;
         (left.len() == 1 || most[smallest] <= estimates.price(&left)).then_some(smallest)
     }

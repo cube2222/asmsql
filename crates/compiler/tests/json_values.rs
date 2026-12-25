@@ -82,7 +82,7 @@ fn node(depth: usize, escapes: bool, random: &mut Random) -> Node {
         0 => Node { text: "null".into(), plain: None, values: Values::None },
         1 | 2 => {
             let plain = random.pick(&[
-                "1", "0", "-0", "-12.5", "2.5", "3.5", "1e10", "123456789012345678", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "18446744073709551615", "18446744073709551616", "123456789012345", "1234567890123456",
+                "1", "0", "-0", "-12.5", "2.5", "3.5", "5.0", "-120.00e-1", "0.5E+1", "0e99999999999", "1e10", "123456789012345678", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "18446744073709551615", "18446744073709551616", "123456789012345", "1234567890123456",
                 "0.30000000000000004", "9999.995", "true", "false", "-1234567890.12345678901234567890E+100", "1E-7", "99999.4",
             ]).to_string();
             Node { text: plain.clone(), plain: Some(plain), values: Values::None }
@@ -279,10 +279,13 @@ fn expected(form: Form, node: Option<&Node>) -> Option<Found> {
     Some(match form {
         Form::Json => Found::Text(text.clone().into_bytes()),
         Form::Text => plain.clone().map_or(Found::Nothing, |plain| Found::Text(plain.into_bytes())),
-        Form::Only(Type::Text) => plain.clone().filter(|_| first == b'"').map_or(Found::Nothing, |plain| Found::Text(plain.into_bytes())),
-        Form::Only(Type::Float64) => some(is_number, if is_number { text.parse::<f64>().unwrap().to_bits() as i64 } else { 0 }),
-        Form::Only(Type::Int64) => some(text.parse::<i64>().is_ok(), text.parse().unwrap_or(0)),
-        Form::Only(Type::Boolean) => some(text == "true" || text == "false", (text == "true") as i64),
+        Form::Whole if first == b'"' => return None,
+        // These are all that a float has as well.
+        Form::Whole if is_number && text.parse::<i64>().is_err() => {
+            let float = text.parse::<f64>().unwrap();
+            some(float.fract() == 0.0 && float.abs() < 1e18, float as i64)
+        }
+        Form::Whole => some(is_number || text == "true" || text == "false", text.parse().unwrap_or((text == "true") as i64)),
         Form::Length => Found::Number(if let Values::Array(values) = values { values.len() as i64 } else { 0 }),
         Form::Kind => Found::Text(match first {
             b'n' => "NULL",
@@ -310,13 +313,13 @@ fn values_at_paths() {
         let casts = [
             Type::Boolean, Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 4 }, Type::Decimal { digits: 4, scale: 0 },
         ].map(Form::Cast);
-        let others = [Form::Only(Type::Text), Form::Only(Type::Float64), Form::Only(Type::Int64), Form::Only(Type::Boolean), Form::Length, Form::Kind];
+        let others = [Form::Whole, Form::Length, Form::Kind];
         for form in [Form::Json, Form::Text, random.pick(&others), random.pick(&casts)] {
             let function = JsonFunction { path: steps.clone().into(), form };
             let compiled = Compiled::new(TextFunction::Json(function.clone()));
             let (results, left_out) = compiled.found(&strings, round % 5 == 0, &mut random);
             // Only these can be written in several ways that nobody expects, apart from numbers.
-            let is_text = !matches!(form, Form::Cast(_) | Form::Only(Type::Float64 | Type::Int64) | Form::Kind);
+            let is_text = !matches!(form, Form::Cast(_) | Form::Whole | Form::Kind);
             let has_slash = steps.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
             assert!(left_out == 0 || !is_text || has_slash || strings.iter().any(|string| string.windows(2).any(|pair| pair == b"\\u")), "{function:?}");
             for ((root, string), result) in nodes.iter().zip(&strings).zip(&results) {
@@ -384,8 +387,8 @@ fn damage(text: &[u8], random: &mut Random) -> Vec<u8> {
     text
 }
 
-const FORMS: [Form; 11] = [
-    Form::Json, Form::Text, Form::Only(Type::Text), Form::Only(Type::Float64), Form::Only(Type::Boolean), Form::Cast(Type::Int32), Form::Cast(Type::Boolean), Form::Cast(Type::Timestamp),
+const FORMS: [Form; 10] = [
+    Form::Json, Form::Text, Form::Whole, Form::Cast(Type::Float64), Form::Cast(Type::Int32), Form::Cast(Type::Boolean), Form::Cast(Type::Timestamp),
     Form::Cast(Type::Decimal { digits: 18, scale: 3 }), Form::Length, Form::Kind,
 ];
 

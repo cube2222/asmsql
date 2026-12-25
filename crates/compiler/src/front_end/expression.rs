@@ -452,7 +452,7 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
 fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     match (side(left, scope)?, side(right, scope)?) {
         (Side::Value(left_value), Side::Value(right_value)) => types::compare(op, left_value, right_value).or_else(|error| if is_text_of_json(left) || is_text_of_json(right) {
-            unsupported(format!("comparing `{left}` with `{right}`, because `->>` returns text. `->` compares by what the value is, and a cast works as well"))
+            unsupported(format!("comparing `{left}` with `{right}`, because `->>` returns text. With `->`, it's converted first, and a cast works as well"))
         } else {
             Err(error)
         }),

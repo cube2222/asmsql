@@ -1,7 +1,6 @@
 //! Simple versions of the kernels in Rust. They go from one value to the next, and everything they see has to be valid.
 
-use super::{super::unreadable, Form, Found, JsonFunction, Step, convert::{converted, same_kind}};
-use crate::Type;
+use super::{super::unreadable, Form, Found, JsonFunction, Step, convert::{converted, whole}};
 
 /// Whether a text is a single value in JSON, with nothing but spaces around it.
 ///
@@ -22,10 +21,9 @@ pub fn find(text: &[u8], JsonFunction { path, form }: &JsonFunction) -> Found {
     match *form {
         Form::Json => Found::Text(value.to_vec()),
         Form::Text | Form::Cast(_) if is_null => Found::Nothing,
-        Form::Text | Form::Only(Type::Text) if is_string => Found::Text(unescaped(&value[1..value.len() - 1])),
+        Form::Text if is_string => Found::Text(unescaped(&value[1..value.len() - 1])),
         Form::Text => Found::Text(value.to_vec()),
-        Form::Only(Type::Text) => Found::Nothing,
-        Form::Only(ty) => number(same_kind(value, ty)),
+        Form::Whole => number(whole(value)),
         Form::Cast(ty) => converted(value, ty).map_or_else(|| Found::Wrong(unreadable(value, ty)), Found::Number),
         Form::Kind => Found::Text(kind(value).into()),
         Form::Length => number(if value[0] == b'[' { Parser { text: value, at: 0 }.count_values() } else { Some(0) }),

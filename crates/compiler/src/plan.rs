@@ -720,6 +720,18 @@ impl Expr {
 
     /// The same for text. Comparing it with a constant is a function of it.
     pub fn compare_texts(op: Comparison, left: Expr, right: Expr) -> Expr {
+        // Whether one of them can't be converted has nothing to do with the other one.
+        let (left, right) = match (left.kind, right.kind) {
+            (ExprKind::Parsed { value, error }, right_kind) => {
+                let compared = Expr::compare_texts(op, *value, Expr { ty: right.ty, kind: right_kind });
+                return Expr::boolean(ExprKind::Parsed { value: Box::new(compared), error });
+            }
+            (left_kind, ExprKind::Parsed { value, error }) => {
+                let compared = Expr::compare_texts(op, Expr { ty: left.ty, kind: left_kind }, *value);
+                return Expr::boolean(ExprKind::Parsed { value: Box::new(compared), error });
+            }
+            (left_kind, right_kind) => (Expr { ty: left.ty, kind: left_kind }, Expr { ty: right.ty, kind: right_kind }),
+        };
         left.for_each_case(&|left| {
             right.clone().for_each_case(&|right| match (&left.kind, &right.kind) {
                 (ExprKind::Null, _) | (_, ExprKind::Null) => Expr::null(Type::Boolean),
@@ -922,6 +934,12 @@ impl Expr {
     /// This decides what runs first, and then rules out rows for everything else. Dates and timestamps that are calculated from
     /// others should be among that, so it doesn't count that this fails if they are hundreds of thousands of years away.
     pub fn is_fallible(&self) -> bool {
+        let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict());
+        !is_known && (self.fails_on_its_own() || self.parts().iter().any(|part| part.is_fallible()))
+    }
+
+    /// The same without what it's made of.
+    pub fn fails_on_its_own(&self) -> bool {
         const DAYS: i64 = 200_000 * 365;
         let columns = self.columns();
         let any = |number: usize| {
@@ -932,8 +950,7 @@ impl Expr {
                 (ty, _) => ty.map_or(Bounds::ANY, |ty| ty.limits()),
             }
         };
-        let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict());
-        !is_known && (self.can_fail_itself(&any) || self.parts().iter().any(|part| part.is_fallible()))
+        self.can_fail_itself(&any)
     }
 
     /// A condition where only what makes it true matters, so that a null is the same as false.

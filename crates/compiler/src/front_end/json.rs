@@ -2,7 +2,7 @@
 
 use super::{expression::{Scope, expression, integer, one_of_constants, string}, types, unsupported};
 use crate::{
-    Comparison, Error, Expr, JsonFunction, Result, Type,
+    Comparison, Error, Expr, ExprKind, JsonFunction, Result, Type,
     json_values::{Form, Step, path, position},
 };
 use sqlparser::ast::{self, AccessExpr, Ident, Subscript};
@@ -88,19 +88,28 @@ fn find(json: Expr, path: Vec<Step>, form: Form) -> Result<Expr> {
 
 // ---- Comparisons ----
 
-/// A value in JSON if it's of this kind already, and otherwise null.
-fn only(json: Expr, ty: Type) -> Expr {
-    Expr::json(JsonFunction { path: [].into(), form: Form::Only(ty) }, json)
+/// The value itself in another form.
+fn in_form(json: Expr, form: Form) -> Expr {
+    Expr::json(JsonFunction { path: [].into(), form }, json)
 }
 
-/// The number for comparing with one that's too large for any type.
+/// Text that's compared with a value in JSON is read as JSON as well. It fails if it isn't valid.
+fn read(text: Expr) -> Result<Expr> {
+    let is_constant = matches!(text.kind, ExprKind::Text(_));
+    types::cast(text, Type::Json).map_err(|error| match error {
+        Error::NotConverted(what) if is_constant => Error::NotJson(what.trim_end_matches(" to JSON").into()),
+        error => error,
+    })
+}
+
+/// The number for comparing with others. It fails for values that aren't one.
 pub fn as_number(value: Expr) -> Expr {
-    if value.ty == Type::Json { only(value, Type::Float64) } else { value }
+    if value.ty == Type::Json { in_form(value, Form::Cast(Type::Float64)) } else { value }
 }
 
-/// A value as a condition. In JSON, only `true` and `false` are one, and everything else is null.
+/// A value as a condition.
 pub fn as_condition(value: Expr) -> Expr {
-    if value.ty == Type::Json { only(value, Type::Boolean) } else { value }
+    if value.ty == Type::Json { in_form(value, Form::Cast(Type::Boolean)) } else { value }
 }
 
 /// Floats have all whole numbers below this one, and none of the others is rounded to one of those.
@@ -114,30 +123,43 @@ fn is_wide(number: &Expr) -> bool {
 /// A condition about the number that a value in JSON is. Usually, it's a float for that. If that isn't exact enough, whole numbers are
 /// compared as such.
 fn by_number(json: Expr, is_wide: bool, condition: &mut dyn FnMut(Expr) -> Result<Expr>) -> Result<Expr> {
-    let float = condition(only(json.clone(), Type::Float64))?;
+    let float = condition(as_number(json.clone()))?;
     if !is_wide {
         return Ok(float);
     }
-    let whole = only(json, Type::Int64);
+    let whole = in_form(json, Form::Whole);
     Ok(types::case(whole.clone().is_present(), condition(whole)?, float))
 }
 
-/// Compares a value in JSON with something of another type, going by what the value is. So the number 5 is the same as 5.0, but not as the
-/// string `'5'`. For values that are of another kind, the result is null.
+/// Whether a value in JSON is the same number as a whole one. It's either an equality of two whole numbers, or never true, so it can also
+/// connect two tables.
+fn is_whole(json: Expr, other: Expr) -> Result<Expr> {
+    let whole = in_form(json.clone(), Form::Whole);
+    let are_numbers = as_number(json).is_present().and(other.clone().is_present());
+    let is_other = types::case(are_numbers, Expr::constant(0, Type::Boolean), Expr::null(Type::Boolean));
+    Ok(types::case(whole.clone().is_present(), types::compare(Comparison::Eq, whole, other)?, is_other))
+}
+
+/// Compares a value in JSON with something of another type, which is the same as casting it first. So it fails for values that can't be
+/// converted. Only text is read as JSON instead, and then both are compared by how they are written.
+///
+/// Numbers are floats for that, whatever the type of the other side is. In DuckDB, 7.5 is the same as 8, because it's rounded first.
 pub fn compare(op: Comparison, json: Expr, other: Expr) -> Result<Expr> {
     match other.ty {
-        ty @ (Type::Text | Type::Boolean) => types::compare(op, only(json, ty), other),
+        Type::Text => types::compare(op, json, read(other)?),
+        Type::Int64 if op == Comparison::Eq && is_wide(&other) => is_whole(json, other),
         ty if types::is_number(ty) || ty.is_float() => by_number(json, is_wide(&other), &mut |number| types::compare(op, number, other.clone())),
-        ty => unsupported(format!("comparing JSON with {ty}. It needs a cast, such as `x::{ty}`")),
+        ty => types::compare(op, types::cast(json, ty)?, other),
     }
 }
 
-/// `x IN (...)` for a value in JSON.
+/// `x IN (...)` for a value in JSON. If it's the same as one of the strings, it doesn't have to be a number.
 pub fn one_of(json: Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let (mut texts, mut numbers, mut others, mut is_any_wide) = (vec![], vec![], vec![], false);
     for expr in list {
         if string(expr).is_some() {
-            texts.push(expr);
+            let ExprKind::Text(text) = read(expression(expr, scope)?)?.kind else { return unsupported(expr) };
+            texts.push(text.bytes().into());
         } else if integer(expr).is_some_and(|number| i64::try_from(number).is_err()) {
             numbers.push(expr);
         } else {
@@ -151,13 +173,12 @@ pub fn one_of(json: Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<E
             }
         }
     }
-    let mut parts = vec![];
-    if !texts.is_empty() {
-        parts.push(one_of_constants(only(json.clone(), Type::Text), &texts, scope)?);
-    }
-    if !numbers.is_empty() {
-        parts.push(by_number(json.clone(), is_any_wide, &mut |number| one_of_constants(number, &numbers, scope))?);
-    }
+    let texts = (!texts.is_empty()).then(|| types::one_of_texts(json.clone(), texts));
+    let numbers = if numbers.is_empty() { None } else { Some(by_number(json.clone(), is_any_wide, &mut |number| one_of_constants(number, &numbers, scope))?) };
+    let mut parts = match (texts, numbers) {
+        (Some(texts), Some(numbers)) => vec![types::case(texts, Expr::constant(1, Type::Boolean), numbers)],
+        (texts, numbers) => texts.into_iter().chain(numbers).collect(),
+    };
     for other in others {
         parts.push(types::compare(Comparison::Eq, json.clone(), other)?);
     }

@@ -3,7 +3,7 @@
 
 use super::{
     ColumnOf, JoinKey, JoinTable, Joins, Link, LinkKind,
-    equal::{equal_sides, null_safe, with_more_bits, without_failing},
+    equal::{equal_sides, null_safe, true_or_failing, what_can_fail, with_more_bits, without_failing},
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, conjuncts, simplified},
 };
@@ -17,10 +17,11 @@ type Same = Vec<(usize, Expr)>;
 type Side = Option<usize>;
 
 impl Joins {
-    /// `None` if there's only one table. For the mask, see [`Pipelines::new`].
-    pub fn new(plan: &Plan, hash_mask: u32) -> Result<Option<Joins>> {
+    /// `None` if there's only one table. For the mask, see [`Pipelines::new`], and for the last one, see [`Joins::filters_early`].
+    pub fn new(plan: &Plan, hash_mask: u32, filters_early: bool) -> Result<Option<Joins>> {
         let Plan::Join { inputs, tree } = plan.source() else { return Ok(None) };
         let (mut split, tree) = Split::new(inputs, tree);
+        split.filters_early = filters_early;
         match split.run(&tree) {
             Ok(keys) => split.finish(keys, plan.clone(), hash_mask).map(Some),
             Err(Stop::Failed(error)) => Err(error),
@@ -177,6 +178,10 @@ pub(super) struct Split {
     sides: Vec<[BTreeSet<usize>; 2]>,
     /// The parts of the first inner join.
     parts: Vec<BTreeSet<usize>>,
+    /// See [`Joins::filters_early`]. Which joins have to run on their own never depends on it.
+    filters_early: bool,
+    /// Conditions about several tables that can't fail anymore once the tables have been checked.
+    checked: Vec<Expr>,
 }
 
 impl Split {
@@ -192,7 +197,7 @@ impl Split {
             match input {
                 JoinInput::Table { schema, .. } => {
                     columns.extend((0..input.width()).map(|_| ColumnOf::Table(tables.len())));
-                    tables.push(JoinTable { schema: schema.clone(), first: first[first.len() - 1], filter: vec![], side: None });
+                    tables.push(JoinTable { schema: schema.clone(), first: first[first.len() - 1], filter: vec![], implied: vec![], then: vec![], checks: vec![], side: None });
                 }
                 JoinInput::Present(table) => columns.push(ColumnOf::Present(numbers[table])),
                 // The tree says of which join it is, unless a condition has decided about it.
@@ -220,6 +225,8 @@ impl Split {
             on: vec![],
             sides: vec![],
             parts: vec![],
+            filters_early: false,
+            checked: vec![],
         };
         (split, tree)
     }
@@ -240,6 +247,7 @@ impl Split {
         }
         self.add(tree, None)?;
         let conditions = std::mem::take(&mut self.conditions);
+        self.find_checks(&conditions);
         conditions.iter().try_for_each(|(side, condition)| self.split(*side, condition))?;
         for number in 0..self.links.len() {
             self.connect(number)?;
@@ -251,7 +259,7 @@ impl Split {
             for (table, expr) in all {
                 match of.get(&table) {
                     // One of them is enough for the key, but they have to be the same as well.
-                    Some(first) => self.tables[table].filter.push(Expr::compare(Comparison::Eq, first.clone(), expr)),
+                    Some(first) => self.tables[table].implied.push(Expr::compare(Comparison::Eq, first.clone(), expr)),
                     None => _ = of.insert(table, expr),
                 }
             }
@@ -262,7 +270,77 @@ impl Split {
         for side in [None].into_iter().chain((0..self.links.len()).map(Some)) {
             self.check_side(side, &mut keys)?;
         }
+        for table in self.tables.iter_mut().filter(|table| table.checks.is_empty()) {
+            table.filter.append(&mut table.implied);
+            if !self.filters_early {
+                table.then.clear();
+            }
+        }
         Ok(keys)
+    }
+
+    /// Finds the calculations in equalities that can fail for a row of one table, whatever the others have. Without them, nobody knows whether
+    /// the row has a match. Other conditions about several tables only fail for rows that have a match everywhere.
+    fn find_checks(&mut self, conditions: &[(Side, Expr)]) {
+        let is_about = |split: &Split, condition: &Expr, table: usize| split.is_of_tables(condition) && split.tables_of(condition) == [table];
+        let add = |split: &mut Split, condition: &Expr, is_own: &dyn Fn(&Split, usize) -> bool, guards: &[Expr]| {
+            let mut found = vec![];
+            let is_equality = !equal_sides(condition).is_empty() || null_safe(condition, &|_| true).is_some();
+            let is_all = is_equality && split.tables_of(condition).len() > 1 && split.is_of_tables(condition) && split.find_failing(condition, &[], &mut found);
+            if !is_all || !found.iter().all(|(table, _)| is_own(split, *table)) {
+                return;
+            }
+            split.checked.push(condition.clone());
+            for (table, part) in found {
+                let ty = part.ty;
+                let when = guards.iter().filter(|guard| is_about(split, guard, table)).filter_map(true_or_failing).reduce(Expr::and);
+                let check = split.within(table, &when.map_or(part.clone(), |when| Expr::case(when, part, Expr::null(ty))));
+                if !split.tables[table].checks.contains(&check) {
+                    split.tables[table].checks.push(check);
+                }
+            }
+        };
+        for (side, condition) in conditions {
+            add(self, condition, &|split, table| split.tables[table].side == *side, &[]);
+        }
+        for number in 0..self.links.len() {
+            // Conditions about the left side don't rule out any of its rows, but for these, the others don't matter.
+            let (on, outer) = (self.on[number].clone(), self.links[number].outer);
+            for condition in &on {
+                add(self, condition, &|split, table| [Some(number), outer].contains(&split.tables[table].side), &on);
+            }
+        }
+    }
+
+    /// Finds everything in an expression that can fail for a row of a single table, given the conditions under which it's calculated. Returns
+    /// false if it can also fail for other reasons.
+    fn find_failing(&self, expr: &Expr, when: &[Expr], found: &mut Vec<(usize, Expr)>) -> bool {
+        if !expr.is_fallible() {
+            return true;
+        }
+        let add = |table: usize, part: Expr, found: &mut Vec<(usize, Expr)>| {
+            // If it's up to another table, only pairs can tell.
+            let is_known = when.iter().all(|condition| self.is_of_tables(condition) && self.tables_of(condition) == [table]);
+            let ty = part.ty;
+            found.extend(is_known.then(|| (table, when.iter().cloned().reduce(Expr::and).map_or(part.clone(), |when| Expr::case(when, part, Expr::null(ty))))));
+            is_known
+        };
+        if let [table] = self.tables_of(expr)[..] {
+            return what_can_fail(expr).is_none_or(|part| add(table, part, found));
+        }
+        match &expr.kind {
+            ExprKind::Case { condition, then, otherwise } => {
+                let is_not_true = (**condition).clone().negated().or((**condition).clone().is_null());
+                let with = |condition: Expr| [when, &[condition]].concat();
+                let parts = [(condition, when.to_vec()), (then, with((**condition).clone())), (otherwise, with(is_not_true))];
+                parts.iter().fold(true, |is_all, (part, when)| self.find_failing(part, when, found) && is_all)
+            }
+            ExprKind::Parsed { value, error } if let [table] = self.tables_of(error)[..] => {
+                let part = Expr { ty: Type::Boolean, kind: ExprKind::Parsed { value: Box::new(Expr::constant(1, Type::Boolean)), error: error.clone() } };
+                add(table, part, found) && self.find_failing(value, when, found)
+            }
+            _ => !expr.fails_on_its_own() && expr.parts().into_iter().fold(true, |is_all, part| self.find_failing(part, when, found) && is_all),
+        }
     }
 
     fn separate<T>(&self, inputs: &BTreeSet<usize>) -> Splitting<T> {
@@ -312,7 +390,8 @@ impl Split {
                 let of_right: BTreeSet<usize> = right.tables().iter().map(|input| self.numbers[input]).collect();
                 for condition in self.parts_of(on) {
                     let tables = self.tables_of(&condition);
-                    let is_own = !condition.is_fallible() && kind != LinkKind::Full && self.is_of_tables(&condition);
+                    let can_be_first = !condition.is_fallible() || self.filters_early && tables.len() == 1;
+                    let is_own = can_be_first && kind != LinkKind::Full && self.is_of_tables(&condition);
                     if is_own && tables.iter().all(|table| of_right.contains(table)) {
                         self.conditions.push((Some(number), condition));
                     } else if is_own && kind == LinkKind::Semi && tables.iter().all(|table| !of_right.contains(table)) {
@@ -371,17 +450,28 @@ impl Split {
     fn split(&mut self, side: Side, condition: &Expr) -> Splitting<()> {
         let tables = self.tables_of(condition);
         let is_own = self.is_of_tables(condition) && tables.iter().all(|table| self.tables[*table].side == side);
-        if let Some(sides) = self.equality(condition).filter(|_| is_own) {
-            // Rows for which it fails have no match, so they never cause an error.
+        if let Some(sides) = self.equality(condition, condition).filter(|_| is_own) {
             merge(&mut self.same, sides);
             return Ok(());
         }
-        let of_full = self.side_of_full(side);
+        let of_full = self.side_of_full(side).cloned();
         // Every row of a full join is needed, so any of them may cause an error.
-        let is_alone = is_own && of_full.is_some_and(|tables| tables.len() == 1);
+        let is_alone = is_own && of_full.as_ref().is_some_and(|tables| tables.len() == 1);
+        if let [table] = tables[..]
+            && condition.is_fallible()
+            && is_own
+            && !is_alone
+        {
+            let condition = self.within(table, condition);
+            if self.filters_early && of_full.is_none() {
+                self.tables[table].then.push(condition);
+                return Ok(());
+            }
+            self.tables[table].then.extend(true_or_failing(&condition));
+        }
         if (condition.is_fallible() || !is_own) && !is_alone {
             return match side {
-                _ if let Some(tables) = of_full => self.separate(tables),
+                _ if let Some(tables) = &of_full => self.separate(tables),
                 // Only rows that have a match everywhere may cause an error.
                 None => {
                     self.late.push(condition.clone());
@@ -410,11 +500,11 @@ impl Split {
             }
             _ => {
                 let same = null_safe(condition, &|column| self.is_nullable(column));
-                if let Some(sides) = same.and_then(|same| same.iter().map(|condition| self.equality(condition)).collect::<Option<Vec<_>>>()) {
+                if let Some(sides) = same.and_then(|same| same.iter().map(|same| self.equality(same, condition)).collect::<Option<Vec<_>>>()) {
                     sides.into_iter().for_each(|sides| merge(&mut self.same, sides));
                     return Ok(());
                 }
-                if let Some(tables) = of_full {
+                if let Some(tables) = &of_full {
                     return self.separate(tables);
                 }
                 self.imply(side, condition, &tables);
@@ -434,7 +524,7 @@ impl Split {
                 && let Some(implied) = for_some_tables(condition, &|part| self.tables_of(part) == [table])
             {
                 let implied = self.within(table, &implied);
-                self.tables[table].filter.push(implied);
+                self.tables[table].implied.push(implied);
             }
         }
     }
@@ -449,9 +539,10 @@ impl Split {
         }
     }
 
-    /// The two sides, if each of them is about another table. Neither of them can fail.
-    fn equality(&self, condition: &Expr) -> Option<[(usize, Expr); 2]> {
-        if !self.is_of_tables(condition) {
+    /// The two sides, if each of them is about another table. Neither of them can fail. If the condition can, or the one that it's from, then
+    /// the tables have to be checked for that.
+    fn equality(&self, condition: &Expr, of: &Expr) -> Option<[(usize, Expr); 2]> {
+        if !self.is_of_tables(condition) || of.is_fallible() && !self.checked.contains(of) {
             return None;
         }
         let side = |side: &Expr| if let [table] = self.tables_of(side)[..] { Some((table, without_failing(&self.within(table, side))?)) } else { None };
@@ -462,13 +553,13 @@ impl Split {
     fn finish(self, keys: Vec<JoinKey>, rest: Plan, hash_mask: u32) -> Result<Joins> {
         let source = rest.source().clone();
         let rest = rest.over_tables(source, &|expr| expr.with_columns(&|column| self.column(column)));
-        let Split { tables, columns, others, late, links, .. } = self;
+        let Split { tables, columns, others, late, links, filters_early, .. } = self;
         let schema = schema(&tables, &columns, &|table| can_be_missing(&links, tables[table].side));
         let pipelines = |conditions: &[Expr]| Pipelines::new(&plan_over(&rest, schema.clone(), conditions.iter().cloned()), hash_mask);
         let without_rows = pipelines(&[&others[..], &late].concat())?;
         // Knowing more about the columns later can only mean that fewer of them are needed. Conditions may be checked before the end.
         let needed = pipelines(&late)?.scan.columns.iter().map(|column| column.number).collect();
-        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, running: None }.with_running())
+        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, running: None, filters_early }.with_running())
     }
 
     /// Finds the keys of a link, and the tables that have them.
@@ -479,8 +570,8 @@ impl Split {
         let mut conditions: Vec<(Expr, Option<[(usize, Expr); 2]>)> = vec![];
         for condition in std::mem::take(&mut self.on[number]) {
             match null_safe(&condition, &|column| self.is_nullable(column)) {
-                Some(same) => conditions.extend(same.iter().map(|same| (condition.clone(), self.equality(same)))),
-                None => conditions.push((condition.clone(), self.equality(&condition))),
+                Some(same) => conditions.extend(same.iter().map(|same| (condition.clone(), self.equality(same, &condition)))),
+                None => conditions.push((condition.clone(), self.equality(&condition, &condition))),
             }
         }
         // The side that needs more than its tables first.
@@ -641,7 +732,7 @@ impl Split {
 
     /// If a key has to be in some range or list in one table, it does in the others as well.
     fn share_filters(&mut self, keys: &[JoinKey]) {
-        let known: Vec<Vec<Expr>> = self.tables.iter().map(|table| table.filter.clone()).collect();
+        let known: Vec<Vec<Expr>> = self.tables.iter().map(|table| [&table.filter[..], &table.implied].concat()).collect();
         for JoinKey { of, .. } in keys {
             for (from, value) in of {
                 for (to, other) in of.iter().filter(|(to, _)| *to != from) {
@@ -650,8 +741,9 @@ impl Split {
                     }
                     let shared = known[*from].iter().filter_map(|condition| for_the_same(condition, value, other));
                     for condition in shared.collect::<Vec<_>>() {
-                        if !self.tables[*to].filter.contains(&condition) {
-                            self.tables[*to].filter.push(condition);
+                        let JoinTable { filter, implied, .. } = &mut self.tables[*to];
+                        if !filter.contains(&condition) && !implied.contains(&condition) {
+                            implied.push(condition);
                         }
                     }
                 }

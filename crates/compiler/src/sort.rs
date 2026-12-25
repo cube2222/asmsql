@@ -31,6 +31,9 @@ pub enum Sorter {
     Distribute { words: usize },
     /// Finds the smallest and largest first word, and whether the rows are in order already.
     Inspect { words: usize },
+    /// Copies rows of a single word that are between `least` and `largest` to the output, and counts those that are smaller. The output needs room
+    /// for one more than there are.
+    KeepBetween,
     /// Makes a pair for each row: its first word, and a pointer to it.
     Refer { words: usize },
     /// Counts how often each value of two digits occurs.
@@ -190,6 +193,7 @@ impl Sorter {
             Sorter::CopyTexts { words } => copy_texts(words),
             Sorter::Distribute { words } => distribute(words),
             Sorter::Inspect { words } => inspect(words),
+            Sorter::KeepBetween => keep_between(),
             Sorter::Refer { words } => refer(words),
             Sorter::Count { words } => count(words),
             Sorter::Scatter { words } => scatter(words),
@@ -334,6 +338,28 @@ fn inspect(words: usize) -> Function {
     f.str_x(previous, state, offset_of!(SortState, previous));
     f.str_x(smaller, state, offset_of!(SortState, smaller));
     f.str_x(larger, state, offset_of!(SortState, larger));
+    l.finish()
+}
+
+fn keep_between() -> Function {
+    let (mut l, (least, largest, smaller, output)) = Loop::new(|f, state| {
+        let numbers = [offset_of!(SortState, least), offset_of!(SortState, largest), offset_of!(SortState, smaller)].map(|field| number(f, state, field));
+        (numbers[0], numbers[1], numbers[2], pointer(f, state, offset_of!(SortState, output)))
+    });
+    let f = &mut l.f;
+    let word = f.ldr_x(l.row, 0);
+    // Written in any case, but only kept if the next one goes somewhere else.
+    f.str_x(word, output, 0);
+    let (distance, range) = (f.sub_x(word, least), f.sub_x(largest, least));
+    let is_between = f.compare_x(distance, Cond::BelowEq, range);
+    let next = f.add_p_scaled(output, is_between, 3);
+    f.set(output, next);
+    let is_smaller = f.compare_x(word, Cond::Below, least);
+    let more = f.add_x(smaller, is_smaller);
+    f.set(smaller, more);
+    l.next(1);
+    l.f.str_p(output, l.state, offset_of!(SortState, output));
+    l.f.str_x(smaller, l.state, offset_of!(SortState, smaller));
     l.finish()
 }
 

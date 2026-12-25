@@ -102,6 +102,12 @@ impl<'a> Clauses<'a> {
         Ok(!self.is_grouped()? && self.select.distinct.is_none() && self.order_by.is_none() && self.limit.is_none() && self.offset.is_none())
     }
 
+    /// Whether there's a subquery in `SELECT` or `WHERE`. To join it, the rows here may have to be stored. That isn't possible anymore if
+    /// this was merged into the query around it, and also needs values from there.
+    fn has_subqueries(&self) -> bool {
+        has_subquery(&self.select.projection) || has_subquery(&self.select.selection)
+    }
+
     /// Whether it's about groups, or about all rows as a single one.
     fn is_grouped(&self) -> Result<bool> {
         Ok(!keys(self.select)?.is_empty() || self.select.having.is_some() || !self.aggregates().is_empty())

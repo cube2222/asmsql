@@ -141,7 +141,10 @@ impl Engine {
         let samples = Samples::default();
         loop {
             let stages = (self.options.joins.rule)(joins, &run.finished, &Asked { run: &run, samples: &samples });
-            debug_assert!(joins.is_valid(&run.finished, &stages), "{stages:?} after {:?}", run.finished);
+            if !joins.is_valid(&run.finished, &stages) {
+                debug_assert!(false, "{stages:?} after {:?}", run.finished);
+                return Err(compiler::Error::Unsupported("these joins, because no order for them was found".into()).into());
+            }
             let stage = &stages[0];
             if stages.len() == 1 {
                 let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask)?;

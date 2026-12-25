@@ -12,15 +12,18 @@
 //! 1. Parts with several groups are sorted. The middle rows of groups that are completely inside are found right away. The rows of the first and
 //!    the last group are kept, because these can continue in other parts.
 //! 2. Now it's known how large all groups are, and which other parts have a middle. Only these are sorted as well.
+//!
+//! If all rows are one group, they don't even have to be moved to parts. Two numbers from a sample are almost certainly on both sides of the middle, and
+//! only the few rows between them are sorted.
 
-use super::{SortOptions, Sorted, Sorting, Task, output, with_tasks};
+use super::{NO_SORT_STATE, SortOptions, Sorted, Sorting, Task, output, overlap, run, with_tasks};
 use crate::{
     Result,
     rows::{Chunk, Results},
     schedule::{Cancel, in_parallel},
     sink::GroupKernel,
 };
-use compiler::{Middle, Order, Text};
+use compiler::{Middle, Order, SortState, Sorter, Text};
 use std::ops::Range;
 
 /// Tells whether two rows belong to the same group.
@@ -152,7 +155,88 @@ fn without_repeats(rows: Rows, groups: &Groups) -> Vec<i64> {
 
 /// The middle rows of all groups, in no particular order, as rows of the result.
 pub fn middles(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
+    if middle_of.group_bits == 0
+        && middle_of.group_texts == 0
+        && !middle_of.is_distinct
+        && order.words == 1
+        && let Some(rows) = of_all(shared, order, options, &chunks, threads, cancel)?
+    {
+        return Ok(rows);
+    }
     with_tasks(shared, order, options, chunks, threads, cancel, |tasks| find(shared, order, middle_of, options, tasks, threads, cancel))
+}
+
+/// How many rows the sample has, and how many of these are on each side between the middle and the numbers that are chosen. That's four times as
+/// far as usual from where the middle of all rows is.
+const SAMPLE: usize = 1 << 14;
+const AROUND: usize = 256;
+
+/// The middle rows if there's only one group, whose rows have a single word. `None` if that's not worth it, or if the sample was unusual.
+fn of_all(shared: &Results, order: &Order, options: &SortOptions, chunks: &[Chunk], threads: usize, cancel: &Cancel) -> Result<Option<Vec<Vec<i64>>>> {
+    let count: usize = chunks.iter().map(|chunk| chunk.numbers.len()).sum();
+    if count <= options.part_size.max(2 * SAMPLE) {
+        return Ok(None);
+    }
+    let (step, mut before) = (count / SAMPLE, 0usize);
+    let mut sample: Vec<u64> = vec![];
+    for chunk in chunks {
+        let first = before.next_multiple_of(step) - before;
+        sample.extend(chunk.numbers.iter().skip(first).step_by(step).map(|word| *word as u64));
+        before += chunk.numbers.len();
+    }
+    sample.sort_unstable();
+    let (least, largest) = (sample[sample.len() / 2 - AROUND], sample[sample.len() / 2 + AROUND]);
+
+    let pieces = chunks.iter().flat_map(|chunk| chunk.numbers.chunks(options.part_size));
+    let start = || Ok((Chunk::new(options.part_size + 1, shared.memory)?, vec![], 0, 0));
+    let found = in_parallel(threads, pieces, cancel, start, |(buffer, kept, smaller, between), rows| {
+        let mut state = SortState { least, largest, output: buffer.numbers.as_mut_ptr().cast(), ..NO_SORT_STATE };
+        unsafe {
+            run(Sorter::KeepBetween, rows, 1, &mut state);
+            buffer.numbers.set_len(state.output.offset_from(buffer.numbers.as_ptr().cast()) as usize);
+        }
+        *smaller += state.smaller as usize;
+        *between += buffer.numbers.len();
+        // If they are all the same, one is enough.
+        if least < largest {
+            kept.extend_from_slice(&buffer.numbers);
+        }
+        Ok(())
+    })?;
+    let smaller: usize = found.iter().map(|(_, _, smaller, _)| smaller).sum();
+    let between: usize = found.iter().map(|(_, _, _, between)| between).sum();
+    let middle = middle(count);
+    if middle.start < smaller || middle.end > smaller + between {
+        return Ok(None);
+    }
+    let kernel = GroupKernel::new(&order.output);
+    if least == largest {
+        return Ok(Some(vec![output(shared, &kernel, Sorted::Rows(&[least as i64]), 1, 0..1)?.numbers]));
+    }
+    let wanted = middle.start - smaller..middle.end - smaller;
+    let mut chunk = Chunk::new(between, shared.memory)?;
+    found.into_iter().for_each(|(_, kept, _, _)| chunk.numbers.extend(kept));
+    let rows = with_tasks(shared, order, options, vec![chunk], threads, cancel, |tasks| {
+        let tasks = tasks.into_iter().filter(|task| overlap(&wanted, task.start, task.rows.len())).map(|task| (task, wanted.clone())).collect();
+        sorted(shared, order, options, &kernel, tasks, threads, cancel)
+    })?;
+    Ok(Some(rows))
+}
+
+/// Sorts these tasks, and returns some of their rows as rows of the result. Which ones is given by their place among all sorted rows.
+fn sorted(shared: &Results, order: &Order, options: &SortOptions, kernel: &GroupKernel, tasks: Vec<(Task, Range<usize>)>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
+    let start = || Ok((Sorting::new(order, options, shared.memory), vec![]));
+    let found = in_parallel(threads.min(tasks.len()), tasks.into_iter(), cancel, start, |(sorting, results), (task, wanted)| {
+        sorting.run(task, &wanted, &mut |start, sorted| {
+            let rows = Rows::new(&sorted, order.words).len();
+            let here = wanted.start.saturating_sub(start).min(rows)..wanted.end.saturating_sub(start).min(rows);
+            if !here.is_empty() {
+                results.push(output(shared, kernel, sorted, order.words, here)?.numbers);
+            }
+            Ok(())
+        })
+    })?;
+    Ok(found.into_iter().flat_map(|(_, results)| results).collect())
 }
 
 fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptions, tasks: Vec<Task>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
@@ -249,23 +333,12 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
     if !wanted.is_empty() {
         results.push(result(&wanted)?);
     }
-    let tasks: Vec<(Task, Range<usize>)> = left.into_iter().filter_map(|(number, task)| {
+    let tasks = left.into_iter().filter_map(|(number, task)| {
         let (_, rows) = in_tasks.iter().find(|(wanted, _)| *wanted == number)?;
-        Some((task, rows.clone()))
-    }).collect();
-    let start = || Ok((Sorting::new(order, options, shared.memory), vec![]));
-    let found = in_parallel(threads.min(tasks.len()), tasks.into_iter(), cancel, start, |(sorting, results), (task, rows)| {
         let wanted = task.start + rows.start..task.start + rows.end;
-        sorting.run(task, &wanted, &mut |start, sorted| {
-            let rows = Rows::new(&sorted, words);
-            let here = wanted.start.saturating_sub(start).min(rows.len())..wanted.end.saturating_sub(start).min(rows.len());
-            if !here.is_empty() {
-                results.push(result(rows.some(here))?);
-            }
-            Ok(())
-        })
-    })?;
-    results.extend(found.into_iter().flat_map(|(_, results)| results));
+        Some((task, wanted))
+    });
+    results.extend(sorted(shared, order, options, kernel, tasks.collect(), threads, cancel)?);
     Ok(results)
 }
 

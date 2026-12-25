@@ -770,6 +770,8 @@ fn tables_that_use_the_ones_before() {
         "SELECT a.id, t.x FROM a, LATERAL (SELECT b.x FROM b WHERE b.k = a.k AND b.x IN (SELECT max(x) FROM c WHERE c.k = b.k GROUP BY m)) AS t".into(),
         "SELECT a.id, t.n FROM a, LATERAL (SELECT b.x + a.x + (SELECT count(*) FROM c WHERE c.k = b.k AND c.x < b.x) AS n FROM b WHERE b.k = a.k) AS t".into(),
         "SELECT a.id, t.x FROM a, LATERAL (SELECT b.x, s.y FROM b, LATERAL (SELECT c.y FROM c WHERE c.k = b.k AND c.x < a.x) AS s WHERE b.m = a.m) AS t".into(),
+        "SELECT a.id, t.n FROM a, (SELECT count(s.n) AS n FROM b, (SELECT (SELECT count(*) FROM d WHERE d.k = c.k AND d.x < a.x) AS n FROM c) AS s) AS t".into(),
+        "SELECT a.id, (SELECT sum(s.n) FROM (SELECT (SELECT max(d.x) FROM d WHERE d.k = c.k AND d.x < a.x) AS n FROM c WHERE c.m = a.m) AS s) FROM a".into(),
         "SELECT a.id, t.n FROM a, LATERAL (SELECT s.n FROM (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s) AS t".into(),
         "SELECT a.id, s.x, t.y FROM a, LATERAL (SELECT a.x + 1 AS x) AS s, LATERAL (SELECT s.x * 2 AS y) AS t".into(),
         "SELECT a.k, sum(s.n) FROM a, LATERAL (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s GROUP BY a.k HAVING sum(s.n) > 2".into(),

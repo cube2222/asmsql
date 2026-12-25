@@ -8,7 +8,7 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 **The order,** as agreed with Kuba at about 12:30:
 
-1. **Get to a settled state.** The two agents that are left properly finish what they have in progress, however long that takes, and start nothing new. The main session merges and tests that.
+1. **Get to a settled state.** The last agent, for JSON, properly finishes what it has in progress, however long that takes, and starts nothing new. The main session merges and tests that.
 2. **All tests, and then the careful benchmarks,** with no agent running: all of ClickBench and TPC-H, joins with the Join Order Benchmark, subqueries, `UNION`, distinct counts, functions, JSON and CSV, zstd. All numbers for these are rough so far, because the machine was never quiet. The first run of a query that needs much memory can take 2 to 4 times as long, so none of the queries should run only once. Before that, look at the whole list of queries in `cli/benches/engines.rs`, whether something new is missing. `cargo bench -p cli -- all` is fine for this, also if it takes long.
 3. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** with two agents. Kuba agreed to the plan and answered all questions.
 
@@ -16,14 +16,12 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 
 | Agent, for `SendMessage` | Workspace | What it finishes |
 |---|---|---|
-| Joins, `a272ebc4908c3f4ce` | `order` | Breaking the code on purpose in 91 places, then a final report |
-| JSON, `af22dba75e16f3eea` | `json-type` | [What Kuba decided](clarifications.md#json-and-csv) about comparisons and errors in join conditions. Then the speed of paths, the benchmark queries, and a final report |
+| JSON, `af22dba75e16f3eea` | `json-type` | [Keys of joins that can fail](clarifications.md#code-generation) only do so for rows that we get to anyway. After that, 56 mistakes on purpose, and a final report |
 
 **What's merged,** in the workspace `json`, where the main session works:
 
 - **`main` and GitHub** are at 4d7e1116, where 445 tests passed.
-- **`848045d6`** has everything else: `LATERAL` with a `LIMIT` that doesn't run out of memory, the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians. **Two tests in `slow_storage` fail there every time,** since the JSON rules: queries with `ORDER BY` and `LIMIT` read more row groups than they have to. The JSON agent is fixing that, and changes keys of joins that can fail, so that they don't stop anything from being skipped.
-- **`slow_storage::a_limit_stops_reading`** can fail now and then, until the fix from the functions agent is in.
+- **`575eb8f7`** has everything else: `LATERAL` with a `LIMIT` that doesn't run out of memory, the [new rules for comparing JSON](clarifications.md#json-and-csv), faster paths in JSON, faster `INTERSECT` and `EXCEPT` with a small side, casts and medians, and new queries for the benchmark. All tests are running on it since 14:42. If they pass, it goes to `main`.
 
 **How to work:**
 
@@ -50,13 +48,13 @@ This is for whoever continues this session, also after a compaction. Kuba comes 
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
 - **Easy wins that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test. And a `UNION ALL` that's joined with a small table stores its rows first, which takes 205 ms of CPU time against 130 in DuckDB.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
-- **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
+- **To measure on the M4:** [some limits for joins and groups](research/20261224-joins-plan.md#whats-left) come from Graviton5, or are guesses.
 
 ### Good to know
 
 - **GitHub** has everything up to `UNION`, and `LATERAL` with fewer rows.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
-- **Scripts that aren't checked in:** `local/experiments/faults`, which puts mistakes into the code of subqueries, one at a time with a single build. `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
+- **Scripts that aren't checked in:** `local/experiments/faults`, which puts mistakes into the code of subqueries and joins, one at a time with a single build. `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 
 ## Where we are
 
@@ -309,7 +307,8 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/sets.rs         `UNION`, `INTERSECT` and `EXCEPT`
   src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
-  src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), and the rule that decides which table is read when
+  src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), aggregates over ranges without all pairs (`running.rs`), and the rule that decides which table is read when
+  src/nulls.rs                what's left of an expression if an outer join found no match for a table
   src/build/mod.rs            plan → pipelines
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
   src/build/steps.rs            the steps of a loop, from expressions
@@ -361,7 +360,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/order.rs                chooses the order of filters while a query runs
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
-  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. `group_table.rs` turns groups into a table, for functions of text
+  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. In `groups/`, `early.rs` merges them if memory gets scarce, and `running.rs` adds each one to the next. `group_table.rs` turns groups into a table, for functions of text
   src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), checking other conditions for each match (`check.rs`), marks (`marks.rs`), copying matches (`copies.rs`, `joined.rs`), checking conditions about several tables (`across.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order

@@ -488,6 +488,28 @@ The M4, whose caches are different, and S3. Some limits, such as the 100 numbers
 - **The search** first compares with the smallest and largest value, and looks for the second end in growing steps from the first one. That took `BETWEEN` from 568 to 267 ms. A search without branches helped there, but made the others 12 to 15% slower.
 - **The rule for the order had to change as well.** It counted a key that's the same constant in all rows as a connection between two tables. So a query with a semi join without an equality and a `FULL JOIN` could end up without any possible order, and crashed. Others went through all pairs of two tables that are really connected through a third one. If the rule doesn't find an order now, the query fails with an error.
 
+### What's left
+
+From the last report of the agent that built all kinds of joins, on 2026-12-25:
+
+- **The search for the ends of a range** is ordinary Rust, and not generated code.
+- **Semi joins with `<`** search in sorted rows, although the smallest or largest value would be enough. `<>` has no shortcut either.
+- **Columns that are only needed for a range** are stored, even if nothing reads them after that.
+- **A calculation with `BIGINT` that can overflow** is never used as a range, so such joins go through all pairs.
+- **Reading doesn't stop** once all rows are marked.
+- **Not measured:** ranges with text as another key, and stored tables that are larger than the caches.
+- **91 mistakes were put into the code on purpose,** and 82 are noticed. Six of the others can't change a result, and three only matter in cases that are hard to test, such as more than 4 billion rows. None of the gaps hid a real bug.
+
+**Limits to check on the M4,** because they were only measured on Graviton5, or are guesses:
+
+| Limit | Where | Based on |
+|---|---|---|
+| Sorting the rows of a key from 8 on | `ENOUGH_TO_SORT` in `joins/places.rs` | Measured. The best value was 4 to 8 with 1M inner rows, and 8 to 16 with 20,000 |
+| A thread's table for `GROUP BY` may grow to 64 MB if memory is scarce | `LARGEST_TABLE` in `groups/early.rs` | A guess. Graviton5 has 48 MB of L3 |
+| It grows if a merge leaves less than a quarter | `MANY_SHARED`, in the same file | A guess |
+| Merging from half of the memory limit on | `limit.rs` | A guess |
+| How large sorted parts are | `joins/places.rs`, `groups/running.rs` | Never varied |
+
 ## Simple subqueries
 
 **Built** on 2026-12-25. Subqueries in `FROM` that only choose, calculate and filter rows are [merged into the query around them](#choices), also over several levels, with joins inside, and next to other tables. Their columns are simply expressions over the tables, which go wherever the names are used. So nothing after the front end knows about them, and unused columns are never read or calculated.

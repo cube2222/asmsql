@@ -17,7 +17,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 | 5 | **The [JSON type](#10-json-type)** | Has a [detailed plan](research/20261225-json-type-plan.md). Needs the casts from 9 |
 | 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
 | 7 | **`WITH`,** as far as it's still missing. Simple ones work, and those with groups or used several times come with 3 | |
-| 8 | **[zstd](#6-zstd)** in Parquet files | Running in the workspace `json`, with this [plan](research/20261225-zstd-plan.md). The agent says when the step with the library is done, so that it can be merged early |
+| 8 | **[zstd](#6-zstd)** in Parquet files | Files can be read with the C library since 2026-12-25. An agent in the workspace `json` measures it, and tries [our own decompressor](research/20261225-zstd-plan.md#2-our-own-decompressor) |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
 | 10 | **Queries without a table,** such as `SELECT 42` | Goes to the agent for 3, because subqueries need the same, such as in `LATERAL` |
 
@@ -188,7 +188,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 6. zstd
 
-- **Parquet files with zstd** can be read. Whether that uses a library or [our own decompressor](#loose-ideas) is open.
+- **Parquet files with zstd can be read** since 2026-12-25, with the usual C library. An agent is trying [our own decompressor](research/20261225-zstd-plan.md), which only replaces it if whole queries get faster.
 
 **Goals:** as with Snappy, first measure how much of a query's time it takes, and compare with the libraries that others use.
 
@@ -255,6 +255,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | Detailed plans for joins, and for distinct counts with their results | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
 | The detailed plan for subqueries | [subqueries](research/20261225-subqueries-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
+| Detailed plans for what's built in these hours, or comes next | [more functions](research/20261225-more-functions-plan.md), [zstd](research/20261225-zstd-plan.md), [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |
@@ -329,6 +330,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling, stopping early
   src/snappy.rs               decompresses a page with the generated kernels, but leaves long literals where they are
+  src/zstd.rs                 the same for zstd, with the C library
   src/kernels.rs              compiles kernels, and keeps the shared ones
   src/batch.rs                reads the columns of a batch when they're needed, and filters first if few rows are left
   src/order.rs                chooses the order of filters while a query runs

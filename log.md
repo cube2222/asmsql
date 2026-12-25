@@ -2,6 +2,12 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 02:57: Parquet files with zstd can be read
+
+- **It works everywhere where Snappy does:** both versions of pages, dictionaries, nulls, all types, and S3, though that was only tested with our own small server. The random Parquet files in the tests now have zstd as well.
+- **With the C library for now,** which is one more dependency, `zstd-safe`. Its agent now measures how much time decompressing takes, and then tries our own.
+- **Not measured yet:** how fast these queries are, and whether those with Snappy are as fast as before. They go through one more check per piece of a page, so I don't expect a difference.
+
 ## 02:25: everything on the list has a plan
 
 - **[JSON type](research/20261225-json-type-plan.md):** `n->'x'`, `n.x`, `n->>'x'`, casts and comparisons, always as `JSON`. It should also work where DuckDB fails, for example `m = 5` if some rows have text in `m`.

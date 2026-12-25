@@ -1,0 +1,110 @@
+//! What values look like as text, in results and after casting them to text. As in DuckDB, but decimals always have a digit before
+//! the point. Generated code does the same, in `generate/concat.rs`.
+
+use crate::{Type, calendar::civil};
+use std::fmt::{self, Write};
+
+/// Writes a value, given the number that stands for it. Not for text.
+pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
+    match ty {
+        Type::Boolean => write!(f, "{}", number == 1),
+        Type::Int32 | Type::Int64 | Type::Decimal { scale: 0, .. } => write!(f, "{number}"),
+        Type::Date => write_date(f, number),
+        Type::Timestamp => write_timestamp(f, number, 6),
+        Type::TimestampNs => write_timestamp(f, number, 9),
+        Type::Decimal { scale, .. } => {
+            let (sign, one, width) = (if number < 0 { "-" } else { "" }, 10u128.pow(scale as u32), scale as usize);
+            let number = number.unsigned_abs() as u128;
+            write!(f, "{sign}{}.{:0width$}", number / one, number % one)
+        }
+        Type::Float32 => {
+            let float = f32::from_bits(number as u32);
+            match () {
+                () if !float.is_finite() => write_unusual(f, float as f64),
+                () => write_float(f, &|digits| format!("{float:.digits$e}"), format!("{float:e}"), &|text| text.parse() == Ok(float.abs())),
+            }
+        }
+        Type::Float64 => {
+            let float = f64::from_bits(number as u64);
+            match () {
+                () if !float.is_finite() => write_unusual(f, float),
+                () => write_float(f, &|digits| format!("{float:.digits$e}"), format!("{float:e}"), &|text| text.parse() == Ok(float.abs())),
+            }
+        }
+        Type::Text => panic!("text has two numbers"),
+    }
+}
+
+/// The same as a string.
+pub fn printed(number: i64, ty: Type) -> String {
+    let mut text = String::new();
+    write_value(&mut text, number, ty).expect("there's always room");
+    text
+}
+
+/// The most bytes that a value of this type can have as text. Not for text.
+pub fn longest(ty: Type) -> usize {
+    match ty {
+        Type::Boolean => 5,
+        Type::Int32 => 11,
+        Type::Int64 => 20,
+        // A sign, a digit before the point, and the point.
+        Type::Decimal { scale, .. } => 20.max(scale as usize + 2) + 1,
+        // Up to 7 digits for the year, and `(BC)` after it.
+        Type::Date => 18,
+        Type::Timestamp => 34,
+        Type::TimestampNs => 37,
+        // Up to 17 digits, or an exponent.
+        Type::Float32 | Type::Float64 => 25,
+        Type::Text => panic!("text can have any length"),
+    }
+}
+
+/// Infinity or NaN, which can also have a sign.
+fn write_unusual(f: &mut dyn Write, float: f64) -> fmt::Result {
+    write!(f, "{}{}", if float.is_sign_negative() { "-" } else { "" }, if float.is_nan() { "nan" } else { "inf" })
+}
+
+/// Writes a float that isn't infinite or NaN, given how Rust prints it with an exponent and with that many digits after the point, and
+/// whether something else is read as the same float.
+fn write_float(f: &mut dyn Write, exact: &dyn Fn(usize) -> String, shortest: String, is_same: &dyn Fn(&str) -> bool) -> fmt::Result {
+    let (digits, exponent) = shortest.split_once('e').expect("it has an exponent");
+    let (sign, digits) = digits.strip_prefix('-').map_or(("", digits), |digits| ("-", digits));
+    let mut digits = digits.replace('.', "");
+    // If two numbers are equally close, Rust takes the larger one, and DuckDB the one whose last digit is even.
+    let longer = exact(digits.len() + 30).split_once('e').expect("it has an exponent").0.replace(['.', '-'], "");
+    let last = digits.pop().expect("there's at least one");
+    let even = format!("{digits}{}", (last as u8 - (last as u8 & 1)) as char);
+    let is_middle = longer[even.len()..].strip_prefix('5').is_some_and(|rest| rest.bytes().all(|digit| digit == b'0'));
+    let digits = if is_middle && is_same(&format!("{even}e{}", exponent.parse::<i32>().expect("it's a number") - even.len() as i32 + 1)) { even } else { format!("{digits}{last}") };
+
+    let exponent: i32 = exponent.parse().expect("it's a number");
+    let or_zero = |digits: &str| if digits.is_empty() { "0".to_string() } else { digits.to_string() };
+    match exponent {
+        0..16 => {
+            let whole = exponent as usize + 1;
+            let digits = format!("{digits:0<whole$}");
+            write!(f, "{sign}{}.{}", &digits[..whole], or_zero(&digits[whole..]))
+        }
+        -4..0 => write!(f, "{sign}0.{}{digits}", "0".repeat(-exponent as usize - 1)),
+        // At least two digits, and always a sign.
+        _ => write!(f, "{sign}{}{}{}e{exponent:+03}", &digits[..1], if digits.len() > 1 { "." } else { "" }, &digits[1..]),
+    }
+}
+
+/// A number of units since 1970, each of which is a second divided by a power of ten.
+fn write_timestamp(f: &mut dyn Write, number: i64, digits: usize) -> fmt::Result {
+    let units = 10i64.pow(digits as u32);
+    let (seconds, rest) = (number.div_euclid(units), number.rem_euclid(units));
+    write_date(f, seconds.div_euclid(86_400))?;
+    let time = seconds.rem_euclid(86_400);
+    write!(f, " {:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)?;
+    if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
+}
+
+fn write_date(f: &mut dyn Write, days: i64) -> fmt::Result {
+    let (year, month, day) = civil(days);
+    // The year before 1 is 1 BC.
+    let (year, era) = if year > 0 { (year, "") } else { (1 - year, " (BC)") };
+    write!(f, "{year:04}-{month:02}-{day:02}{era}")
+}

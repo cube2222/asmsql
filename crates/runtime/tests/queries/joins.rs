@@ -155,7 +155,7 @@ fn table_or_subquery(table: &str, columns: &[&str], random: &mut Random) -> Stri
                 "l" if random.below(2) == 0 => "m AS l".into(),
                 "m" if random.below(2) == 0 => "l AS m".into(),
                 // Not a `CASE`, because we compare each of its values, and then it can't be a key.
-                "s" => random.pick(&["s", "t AS s", "substring(t, 1, 28) AS s", "regexp_replace(s, 'start', 'end') AS s"]).to_string(),
+                "s" => random.pick(&["s", "t AS s", "substring(t, 1, 28) AS s", "regexp_replace(s, 'start', 'end') AS s", "upper(s) AS s", "(s || '/' || t) AS s"]).to_string(),
                 "i" if random.below(2) == 0 => "CASE WHEN v % 4 = 0 THEN 3 ELSE i END AS i".into(),
                 other => other.to_string(),
             };
@@ -236,6 +236,7 @@ fn join_query(sizes: &[Size], columns: &[&str], random: &mut Random) -> JoinQuer
         2 => Some(format!("{first}.s <= {second}.t")),
         3 => Some(format!("{first}.l + {second}.l <> 7")),
         4 => Some(format!("length(substring({first}.t, 3, 9)) <= length({second}.s)")),
+        6 => Some(format!("({first}.s || {second}.i) <> ({second}.t || {first}.i)")),
         5 => Some(format!("({first}.s LIKE '%1%' OR {second}.n IS NULL OR substring(substring({second}.t, 2), 2, 3) = 'y 1')")),
         _ => None,
     });
@@ -262,6 +263,8 @@ fn join_query(sizes: &[Size], columns: &[&str], random: &mut Random) -> JoinQuer
             format!("substring({name}.s, 2, 20)"),
             format!("length(substring({name}.t, 3, 9))"),
             format!("regexp_replace(substring({name}.s, 2), '[0-9]+', 'some number')"),
+            format!("({name}.s || ' of ' || {name}.i)"),
+            format!("upper({name}.t || {name}.n)"),
             format!("CASE WHEN {name}.s < {other}.t THEN {name}.s ELSE {other}.s END"),
         ]
     });
@@ -859,6 +862,13 @@ fn special_joins() {
         "SELECT a.l, b.k, z FROM (a FULL JOIN b ON a.i = b.i) JOIN c ON c.i = b.i OR a.i = 1",
         "SELECT a.l, z FROM a JOIN c ON a.i < c.i ANTI JOIN b ON b.i = a.i AND b.k < z",
         "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i = b.i ANTI JOIN c ON b.i = c.i",
+        // Text that is put together from several tables, or that is a key.
+        "SELECT a.l, b.k FROM a JOIN b ON a.s || '!' = b.s || '!'",
+        "SELECT a.l, b.k, a.s || coalesce(b.s, '?') FROM a LEFT JOIN b ON a.i = b.i AND a.s || b.s <> 'yx'",
+        "SELECT a.l FROM a SEMI JOIN b ON a.i = b.i AND length(a.s || b.s) < 5",
+        "SELECT a.l FROM a ANTI JOIN b ON a.i <= b.i AND upper(a.s) || b.k > 'X'",
+        "SELECT a.l, b.k FROM a FULL JOIN b ON a.i = b.i AND a.s || b.s LIKE '%y%' WHERE a.s || 'z' IS NOT NULL OR b.k > 3",
+        "SELECT a.l, b.k FROM a JOIN b ON length(a.s || 'xy') >= b.i",
         // The same as anti joins, also if other joins come after them.
         "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i = b.i WHERE b.i IS NULL",
         "SELECT a.l, b.k FROM a LEFT JOIN b ON a.i = b.i WHERE b.k IS NULL",

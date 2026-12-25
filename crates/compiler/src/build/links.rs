@@ -87,7 +87,7 @@ impl Joins {
     /// is for the columns of all inputs.
     fn end(&self, condition: &Expr, table: usize) -> Option<(Expr, Comparison, Expr)> {
         let ExprKind::Compare { op, left, right } = &condition.kind else { return None };
-        if matches!(op, Comparison::Eq | Comparison::Ne) || left.ty == Type::Text || condition.is_fallible() {
+        if matches!(op, Comparison::Eq | Comparison::Ne) || left.ty == Type::Text || condition.is_fallible() || condition.has_concat() {
             return None;
         }
         let is_own = |expr: &Expr| expr.column_numbers().into_iter().map(|column| self.columns[column] == ColumnOf::Table(table)).collect::<Vec<_>>();

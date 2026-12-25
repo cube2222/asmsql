@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn text_from_a_case() {
         let [a, b, c] = [0, 1, 2].map(|number| Expr::column(number, Type::Text));
-        let compare = |left: Expr, right: Expr| crate::front_end::compare_texts(Comparison::Eq, left, right);
+        let compare = |left: Expr, right: Expr| Expr::compare_texts(Comparison::Eq, left, right);
         let first = |first: &Expr, second: Expr| Expr::case(first.clone().is_present(), first.clone(), second);
         let has = |condition: &Expr, sides: [Expr; 2]| equal_sides(condition).iter().any(|[a, b]| [a, b] == [&sides[0], &sides[1]] || [b, a] == [&sides[0], &sides[1]]);
         for other in [first(&b, Expr::text(b"x")), first(&b, c.clone()), first(&b, first(&c, Expr::text(b"y"))), Expr::case(c.clone().is_null(), Expr::null(Type::Text), b.clone())] {

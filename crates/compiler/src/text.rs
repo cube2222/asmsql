@@ -1,5 +1,6 @@
 //! Strings, and functions of them. While a column is read, a kernel calculates a function for many strings at once.
 
+mod case;
 mod like;
 mod order;
 mod regex;
@@ -8,6 +9,7 @@ mod substring;
 
 use crate::{Bounds, ColumnType, Type, hash};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
+pub use case::Case;
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use regex::{Regex, WorkSize};
@@ -120,6 +122,8 @@ pub enum TextFunction {
     Prefix(u32),
     /// A part of it, which is a string again.
     Substring(Substring),
+    /// The same string with another case.
+    Case(Case),
     /// Whether it matches a regular expression, or a string that's made from the matches.
     Regex(Arc<Regex>),
 }
@@ -170,7 +174,7 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) => Type::Int64,
-            TextFunction::Substring(_) => Type::Text,
+            TextFunction::Substring(_) | TextFunction::Case(_) => Type::Text,
             TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
         }
     }
@@ -190,7 +194,7 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
             TextFunction::Hash => Type::Int32.limits(),
-            TextFunction::Prefix(64) | TextFunction::Substring(_) => Bounds::ANY,
+            TextFunction::Prefix(64) | TextFunction::Substring(_) | TextFunction::Case(_) => Bounds::ANY,
             TextFunction::Regex(_) => self.ty().limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
         }
@@ -211,7 +215,7 @@ impl TextFunction {
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Regex(regex) => regex.apply(text),
-            TextFunction::Substring(_) => unreachable!("the result is a string"),
+            TextFunction::Substring(_) | TextFunction::Case(_) => unreachable!("the result is a string"),
         }
     }
 
@@ -219,6 +223,7 @@ impl TextFunction {
     pub fn apply_text(&self, text: &[u8]) -> Vec<u8> {
         match self {
             TextFunction::Substring(substring) => substring.apply(text).to_vec(),
+            TextFunction::Case(case) => case.apply(text),
             TextFunction::Regex(regex) => regex.apply_text(text),
             _ => unreachable!("the result is a number"),
         }
@@ -234,6 +239,7 @@ impl TextFunction {
         match self {
             TextFunction::Hash => return hash::of_texts(),
             TextFunction::Regex(regex) => return regex.generate(),
+            TextFunction::Case(case) => return case::kernel(*case),
             _ => {}
         }
         let mut f = Builder::new();
@@ -266,12 +272,16 @@ impl TextFunction {
 
     /// Whether its kernel gets a [`TextWork`].
     pub fn needs_work(&self) -> bool {
-        matches!(self, TextFunction::Regex(_))
+        matches!(self, TextFunction::Regex(_) | TextFunction::Case(_))
     }
 
     /// How much memory that needs for strings with these lengths.
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
-        if let TextFunction::Regex(regex) = self { regex.work_size(lens) } else { WorkSize::default() }
+        match self {
+            TextFunction::Regex(regex) => regex.work_size(lens),
+            TextFunction::Case(case) => case.work_size(lens),
+            _ => WorkSize::default(),
+        }
     }
 
     /// Emits the calculation for a single string, unless it's one that has a kernel of its own. This can start new blocks. The constants in the function have to
@@ -286,7 +296,7 @@ impl TextFunction {
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => hash::emit_text(f, first, rest),
-            TextFunction::Regex(_) => unreachable!("it has a kernel of its own"),
+            TextFunction::Regex(_) | TextFunction::Case(_) => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Substring(_) => unreachable!("the result is a string"),
         }
@@ -311,7 +321,7 @@ impl TextFunction {
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
             TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) | TextFunction::Substring(_) => None,
-            TextFunction::Regex(_) => None,
+            TextFunction::Regex(_) | TextFunction::Case(_) => None,
         }
     }
 
@@ -323,8 +333,12 @@ impl TextFunction {
             TextFunction::In(list) => list.memory().collect(),
             _ => vec![],
         };
-        let of_regex = if let TextFunction::Regex(regex) = self { regex.memory() } else { vec![] };
-        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_regex).chain([constants()]).collect()
+        let of_kernel = match self {
+            TextFunction::Regex(regex) => regex.memory(),
+            TextFunction::Case(case) => case.memory(),
+            _ => vec![],
+        };
+        parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_kernel).chain([constants()]).collect()
     }
 }
 
@@ -600,6 +614,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
+            TextFunction::Case(case) => write!(f, "{case:?}"),
             TextFunction::Regex(regex) => write!(f, "{regex:?}"),
         }
     }

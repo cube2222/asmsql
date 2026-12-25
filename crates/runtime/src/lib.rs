@@ -7,6 +7,7 @@ extern crate self as runtime;
 mod batch;
 mod bound;
 mod first;
+mod group_table;
 mod groups;
 mod joins;
 mod kernels;
@@ -306,7 +307,7 @@ impl Engine {
                 let kernels = totals::Kernels::new(totals);
                 let filters = Filters::new(scan, totals.aggregates.iter().chain(&totals.texts), filtering);
                 let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &kernels, memory, Batch::new(&filters, &scan.columns))))?;
-                totals::finish(totals, workers)
+                totals::finish(totals, workers, memory, &self.options, &stop, cancel)
             }
             Kind::Groups(grouped) => {
                 let filters = Filters::new(scan, grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]), filtering);

@@ -27,33 +27,18 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
         facts = output::facts(&whole.query, &whole.facts);
         stages.extend([parts, vec![whole]].into_iter().filter(|stage| !stage.is_empty()));
     }
-    let scan = stages[0].iter().map(|level| {
-        level.ways(|way| {
-            table.over_table(&level.stored.layout, |table| {
-                let input = Input::Buffer { filtered: table.is_filtered() };
-                let mut builder = Builder { source: table, facts: &level.facts, stored: &level.stored, hash_mask };
-                let mut loops = vec![builder.hashes()];
-                let mut steps = Steps::default();
-                let hash = steps.add(Step::BufferedHash);
-                builder.row(&mut steps, hash, way);
-                loops.push(steps.build(input));
-                loops.extend((!level.stored.layout.texts.is_empty()).then(copy_texts));
-                loops
-            })
-        })
-    });
-    let scan: Vec<Ways<OverTable>> = scan.collect();
+    let scan: Vec<Ways<OverTable>> = stages[0].iter().map(|level| level.over_table(table, hash_mask)).collect();
     let last = &stages.last().expect("there is at least one grouping")[0];
-    let (rows, output) = output::of_groups(&last.query, ending, &last.facts, &last.stored);
+    let (rows, group_table, output) = output::of_groups(&last.query, ending, &last.facts, &last.stored);
     // Not if there's something to count or to filter, or if a row could fail that isn't looked at then.
     let any_is_right = stages.len() == 1 && last.stored.states.is_empty() && last.query.having.is_none() && ending.sort.is_empty();
-    let can_fail = output.can_fail || scan[0].aggregate.all.can_fail();
+    let can_fail = output.can_fail || scan[0].aggregate.all.can_fail() || table.can_fail();
     let enough = ending.limit.filter(|_| any_is_right && !can_fail).map(|limit| limit.saturating_add(ending.offset));
     let stages = stages.iter().enumerate().map(|(number, stage)| {
         let next: Vec<&Level> = stages.get(number + 1).into_iter().flatten().collect();
         stage.iter().map(|level| level.grouping(&next, hash_mask)).collect()
     });
-    Ok(Grouped { scan, stages: stages.collect(), enough, rows, output })
+    Ok(Grouped { scan, stages: stages.collect(), enough, rows, table: group_table, output })
 }
 
 /// A grouping, before its pipelines are made.
@@ -110,6 +95,29 @@ impl Level {
         Ok((parts, Level { query, facts: all, stored, parts_of: None }))
     }
 
+    /// Adds the rows of a table.
+    fn over_table(&self, table: &mut Table, hash_mask: u32) -> Ways<OverTable> {
+        self.ways(|way| {
+            table.over_table(&self.stored.layout, |table| {
+                let input = Input::Buffer { filtered: table.is_filtered() };
+                let mut builder = Builder { source: table, facts: &self.facts, stored: &self.stored, hash_mask };
+                let mut loops = vec![builder.hashes()];
+                let mut steps = Steps::default();
+                let hash = steps.add(Step::BufferedHash);
+                builder.row(&mut steps, hash, way);
+                loops.push(steps.build(input));
+                loops.extend((!self.stored.layout.texts.is_empty()).then(copy_texts));
+                loops
+            })
+        })
+    }
+
+    /// Whether that can only be done with a table.
+    fn needs_table(&self) -> bool {
+        let keys = self.stored.keys.iter().map(|key| &key.expr);
+        keys.chain(self.stored.states.iter().flat_map(|kept| kept.state.values())).any(|expr| expr.needs_table())
+    }
+
     fn ways<P>(&self, mut pipeline: impl FnMut(Way) -> P) -> Ways<P> {
         Ways { aggregate: pipeline(Way::Aggregate), aggregate_new: pipeline(Way::AggregateNew), partition_rows: pipeline(Way::Partition) }
     }
@@ -139,6 +147,14 @@ impl Level {
         let to_next = |next: &&Level| {
             if let Some(field) = self.only_counted(next) {
                 return Next::Count { field };
+            }
+            // Parts of groups have everything already.
+            if self.parts_of.is_none() && (self.query.having.iter().any(|having| having.needs_table()) || next.needs_table()) {
+                let schema = output::as_table(&self.query, &self.facts);
+                let mut table = Table::new(&schema, self.query.having.as_ref());
+                let ways = next.over_table(&mut table, hash_mask);
+                let (rows, table) = output::group_table(&self.query, &self.facts, &self.stored, table, ways);
+                return Next::Table(rows, Box::new(table));
             }
             Next::Rows(next.ways(|way| {
                 let mut steps = Steps::default();

@@ -130,7 +130,6 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     g.finish_buffer(parameters);
 }
 
-/// The memory that generated code reads apart from what it gets as arguments.
 pub fn constants() -> std::ops::Range<usize> {
     let range = MOVE_TO_FRONT.as_ptr_range();
     range.start as usize..range.end as usize
@@ -394,6 +393,13 @@ impl Generator<'_> {
                         Group { lanes, valid: self.calculator().both(left.valid, right.valid) }
                     });
                     (out, groups)
+                }
+                Step::Abs { out, value } => {
+                    let is_narrow = self.bounds(*value).is_narrow();
+                    (out, values[value].map(|group| Group { lanes: self.calculator().abs(group.lanes, is_narrow), ..group }))
+                }
+                Step::OfFloat { out, function, value, ty } => {
+                    (out, values[value].map(|group| Group { lanes: self.calculator().of_float(*function, group.lanes, *ty), ..group }))
                 }
                 Step::Convert { out, value, from, to, when } => {
                     let is_narrow = self.bounds(*value).is_narrow();

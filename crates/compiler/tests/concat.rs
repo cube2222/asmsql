@@ -1,0 +1,267 @@
+//! Puts text together from random values, and compares it with a simple version.
+
+use backend::{Kernel, Pool};
+use compiler::*;
+use std::{ops::Range, ptr::null, result::Result};
+
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+        let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
+        z ^ z >> 31
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())].clone()
+    }
+}
+
+/// Values of a column, in place of which nulls have 0.
+struct Data {
+    name: String,
+    ty: Type,
+    values: Vec<Option<i64>>,
+    /// If it's text, the values are positions in here.
+    texts: Vec<Vec<u8>>,
+}
+
+impl Data {
+    fn numbers(name: &str, ty: Type, values: Vec<Option<i64>>) -> Data {
+        Data { name: name.into(), ty, values, texts: vec![] }
+    }
+
+    fn column(&self) -> Column {
+        let order = |value: &i64| if self.ty.is_float() { float_order(*value, self.ty.stored()) } else { *value };
+        let present = || self.values.iter().flatten().map(order);
+        let column = Column::new(&self.name, self.ty, self.values.contains(&None));
+        if self.ty == Type::Text { return column }
+        Column { min: present().min().unwrap_or(0), max: present().max().unwrap_or(0), ..column }
+    }
+
+    fn text(&self, row: usize) -> Option<Vec<u8>> {
+        self.values[row].map(|value| if self.ty == Type::Text { self.texts[value as usize].clone() } else { printed(value, self.ty).into_bytes() })
+    }
+}
+
+fn range<T>(slice: &[T]) -> Range<usize> {
+    let range = slice.as_ptr_range();
+    range.start as usize..range.end as usize
+}
+
+/// Runs a query with a single column of text, and returns that in all rows.
+fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Option<Vec<u8>>>> {
+    let rows = data[0].values.len();
+    let schema = Schema { most_rows: rows, estimated_rows: rows, columns: data.iter().map(Data::column).collect(), unsupported: vec![] };
+    let query = parse(&format!("SELECT {expr} FROM t"), |_| Ok::<_, Error>(schema.clone())).unwrap();
+    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let columns = &pipelines.scan.columns;
+    // If all values are the same, it's a constant.
+    let Some(concat) = columns.iter().rev().find_map(|column| column.concat.as_ref()) else { return None };
+
+    let mut inputs: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = vec![];
+    for column in columns {
+        let Data { ty, values, texts, .. } = &data[column.number];
+        let strings: Vec<u8> = [&texts.concat()[..], &[0xcd; TEXT_SLACK]].concat();
+        let starts: Vec<usize> = texts.iter().scan(0, |at, text| { *at += text.len(); Some(*at - text.len()) }).collect();
+        let bytes = |value: &Option<i64>| match (value, ty) {
+            (Some(value), Type::Text) => {
+                let Text { first, rest } = Text::new(&strings[starts[*value as usize]..][..texts[*value as usize].len()]);
+                [first.to_le_bytes(), rest.to_le_bytes()].concat()
+            }
+            (value, ty) => [value.unwrap_or(0).to_le_bytes(), [0; 8]].concat()[..ty.stored().width()].to_vec(),
+        };
+        let mut memory: Vec<u8> = values.iter().flat_map(bytes).collect();
+        memory.extend(vec![0; 16 * ROWS_PER_STEP]);
+        let valid = values.chunks(64).flat_map(|values| values.iter().enumerate().fold(0u64, |bits, (i, value)| bits | (value.is_some() as u64) << i).to_le_bytes());
+        inputs.push((memory, valid.collect(), strings));
+    }
+    let nulls = data.iter().any(|data| data.values.contains(&None));
+    let batches: Vec<ColumnBatch> = inputs.iter().map(|(values, valid, _)| ColumnBatch { values: values.as_ptr(), valid: if nulls { valid.as_ptr() } else { null() } }).collect();
+
+    let longest = |column: &usize| (0..rows).map(|row| data[columns[*column].number].text(row).map_or(0, |text| text.len())).sum::<usize>();
+    let size = concat.bytes * rows + concat.texts.iter().map(longest).sum::<usize>() + CONCAT_SLACK;
+    let (mut strings, mut output, mut valid) = (vec![0xee; size], vec![[0u64; 2]; rows], vec![u64::MAX; rows.div_ceil(64)]);
+    let (strings_at, output_at) = (strings.as_mut_ptr(), output.as_mut_ptr());
+    // Nothing else is used.
+    let mut state: GroupState = unsafe { std::mem::zeroed() };
+    (state.strings, state.output, state.valid) = (strings_at, output_at.cast(), valid.as_mut_ptr());
+    let function = concat.pipeline.generate(nulls, false).allocate(pool);
+    let arguments = [batches.as_ptr() as u64, rows as u64, &raw mut state as u64];
+    let status = if interprets {
+        let mut memory: Vec<Range<usize>> = inputs.iter().flat_map(|(values, valid, strings)| [range(values), range(valid), range(strings)]).collect();
+        memory.extend([range(&batches), range(&strings), range(&output), range(&valid), range(std::slice::from_ref(&state))]);
+        memory.extend(constants());
+        unsafe { function.interpret(&arguments, &memory) }
+    } else {
+        unsafe { Kernel::new(&function).function::<PipelineFn>()(batches.as_ptr().cast(), rows, (&raw mut state).cast()) }
+    };
+    assert_eq!(status, DONE);
+    let end = unsafe { state.strings.offset_from(strings_at) };
+    assert!((0..=(size - CONCAT_SLACK) as isize).contains(&end), "{end} of {size} bytes");
+    let text = |row: usize| {
+        let [first, rest] = output[row];
+        let text = Text { first, rest };
+        let is_valid = valid[row / 64] >> (row % 64) & 1 == 1;
+        assert!(is_valid || (first, rest) == (0, 0));
+        // The same numbers as for any other text.
+        let bytes = unsafe { text.bytes().to_vec() };
+        assert_eq!(text.has_address() as u64 * rest + first, Text::new(&bytes).first + text.has_address() as u64 * rest);
+        assert!(text.has_address() || text == Text::new(&bytes));
+        is_valid.then_some(bytes)
+    };
+    Some((0..rows).map(text).collect())
+}
+
+fn check(expr: &str, data: &[Data], expected: &dyn Fn(usize) -> Option<Vec<u8>>, random: &mut Random) {
+    let interprets = data[0].values.len() < 100 && random.below(2) == 0;
+    let rows = run(expr, data, random.pick(&[Pool::ALL, Pool::first(8)]), interprets);
+    for (row, actual) in rows.into_iter().flatten().enumerate() {
+        let expected = expected(row);
+        assert!(actual == expected, "{expr}, row {row}: {:?} instead of {:?}", actual.map(|text| String::from_utf8_lossy(&text).to_string()), expected.map(|text| String::from_utf8_lossy(&text).to_string()));
+    }
+}
+
+const TYPES: [Type; 16] = [
+    Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Float32, Type::Float64,
+    Type::Decimal { digits: 1, scale: 1 }, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 0 }, Type::Decimal { digits: 18, scale: 8 },
+    Type::Decimal { digits: 18, scale: 15 }, Type::Decimal { digits: 18, scale: 16 }, Type::Decimal { digits: 18, scale: 18 }, Type::Decimal { digits: 38, scale: 9 },
+];
+
+/// Any number of digits, and those around powers of ten and at the ends of what's possible.
+fn number(ty: Type, random: &mut Random) -> i64 {
+    let limits = ty.limits();
+    let power = 10i64.pow(random.below(19) as u32);
+    let number = match random.below(4) {
+        0 => random.next() as i64 >> random.below(64),
+        1 => power * (1 + random.below(3) as i64) + random.below(3) as i64 - 1,
+        2 => -power + random.below(3) as i64 - 1,
+        _ => random.pick(&[limits.min, limits.min + 1, limits.max, limits.max - 1, 0, 1, -1]),
+    };
+    // Dates and timestamps around now.
+    let number = match ty {
+        Type::Date if random.below(2) == 0 => random.below(40_000) as i64 - 10_000,
+        Type::Timestamp if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY + (random.next() % DAY as u64) as i64 / power * power,
+        Type::TimestampNs if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY * 1000 + (random.next() % (DAY as u64 * 1000)) as i64 / power * power,
+        _ => number,
+    };
+    match ty {
+        Type::Float32 => random_float(random, ty),
+        Type::Float64 => random_float(random, ty),
+        _ => number.clamp(limits.min, limits.max),
+    }
+}
+
+fn random_float(random: &mut Random, ty: Type) -> i64 {
+    const UNUSUAL: [f64; 18] = [
+        0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, 5e-324, f64::MIN_POSITIVE, f64::MAX, 1e23, 1e22, 1e16, 9999999999999998.0, 1e15, 0.0001, 0.00001, 9007199254740993.0, 123456789012345680.0,
+    ];
+    let float = match random.below(6) {
+        0 => random.pick(&UNUSUAL),
+        // Any bits.
+        1 => f64::from_bits(random.next()),
+        // Few digits.
+        2 => (random.next() % 10u64.pow(random.below(18) as u32 + 1)) as f64 / 10f64.powi(random.below(24) as i32),
+        // Powers of two, and those next to them.
+        3 => f64::from_bits(((random.below(2046) as u64) << 52).wrapping_add(random.below(3) as u64).wrapping_sub(1) & i64::MAX as u64),
+        4 => (random.next() >> random.below(64)) as f64,
+        _ => random.next() as f64 / u64::MAX as f64,
+    };
+    let any = random.next() as u32;
+    match ty {
+        Type::Float32 if random.below(3) == 0 => any as i32 as i64,
+        Type::Float32 => (float as f32).to_bits() as i32 as i64,
+        _ => float.to_bits() as i64,
+    }
+}
+
+fn text(random: &mut Random) -> Vec<u8> {
+    let most = random.pick(&[1, 5, 13, 20, 40, 100]);
+    (0..random.below(most)).map(|_| random.pick(b"abcdefghijklmnopqrstuvwxyz0123456789")).collect()
+}
+
+/// With or without nulls, and sometimes only with values that are close to each other.
+fn values(ty: Type, rows: usize, random: &mut Random) -> Vec<Option<i64>> {
+    let nulls = random.pick(&[0, 0, 10, 90, 100]);
+    let limit = 10i64.pow(random.below(19) as u32);
+    let (is_small, is_positive) = (random.below(2) == 0 && !ty.is_float(), random.below(2) == 0);
+    let mut value = || {
+        let number = number(ty, random);
+        let number = if is_small { number % limit } else { number };
+        if is_positive && !ty.is_float() { number.saturating_abs().min(ty.limits().max) } else { number }
+    };
+    let values: Vec<i64> = (0..rows).map(|_| value()).collect();
+    values.into_iter().map(|value| (random.below(100) >= nulls).then_some(value)).collect()
+}
+
+#[test]
+fn single_values() {
+    let mut random = Random(1);
+    for ty in TYPES {
+        for rows in [1, 7, 63, 64, 65, 2000, 2000, 2000, 50_000] {
+            let data = [Data::numbers("x", ty, values(ty, rows, &mut random))];
+            check("x::VARCHAR", &data, &|row| data[0].text(row), &mut random);
+        }
+    }
+}
+
+/// All floats with 32 bits would take a few minutes, so these are only some of them.
+#[test]
+fn many_floats() {
+    let mut random = Random(2);
+    for ty in [Type::Float32, Type::Float64] {
+        for _ in 0..20 {
+            let data = [Data::numbers("x", ty, (0..100_000).map(|_| Some(random_float(&mut random, ty))).collect())];
+            check("x::VARCHAR", &data, &|row| data[0].text(row), &mut random);
+        }
+    }
+}
+
+#[test]
+fn all_dates() {
+    // All days of a few years, and some days of all others.
+    let near = (-800_000..200_000).step_by(37).chain(-720_000..-718_000).chain(2_932_000..2_934_000).chain(0..3000);
+    let limits = Type::Date.limits();
+    let all = near.chain((limits.min..limits.max).step_by(99_991)).chain([limits.min, limits.max]).map(Some).collect();
+    let data = [Data::numbers("x", Type::Date, all)];
+    check("x::VARCHAR", &data, &|row| data[0].text(row), &mut Random(3));
+}
+
+#[test]
+fn several_parts() {
+    let mut random = Random(4);
+    for _ in 0..600 {
+        let rows = random.pick(&[1, 10, 64, 99, 500]);
+        let mut data: Vec<Data> = (0..1 + random.below(3)).map(|i| {
+            let ty = random.pick(&TYPES);
+            Data::numbers(&format!("n{i}"), ty, values(ty, rows, &mut random))
+        }).collect();
+        for i in 0..1 + random.below(3) {
+            let texts: Vec<Vec<u8>> = (0..1 + random.below(50)).map(|_| text(&mut random)).collect();
+            let nulls = random.pick(&[0, 0, 20]);
+            let values = (0..rows).map(|_| (random.below(100) >= nulls).then_some(random.below(texts.len()) as i64)).collect();
+            data.push(Data { name: format!("s{i}"), ty: Type::Text, values, texts });
+        }
+        // The columns or constants that it's made from.
+        let parts: Vec<Result<usize, Vec<u8>>> = (0..2 + random.below(5)).map(|_| if random.below(3) == 0 { Err(text(&mut random)) } else { Ok(random.below(data.len())) }).collect();
+        if parts.iter().all(|part| part.is_err()) || parts.iter().filter(|part| part.as_ref().is_err_and(|text| text.is_empty())).count() + 1 >= parts.len() {
+            continue;
+        }
+        let part = |part: &Result<usize, Vec<u8>>| match part {
+            Ok(column) => data[*column].name.clone(),
+            Err(text) => format!("'{}'", String::from_utf8_lossy(text)),
+        };
+        let names: Vec<String> = parts.iter().map(part).collect();
+        let text_of = |part: &Result<usize, Vec<u8>>, row: usize| part.as_ref().map_or_else(|text| Some(text.clone()), |column| data[*column].text(row));
+        let of = |row: usize| parts.iter().map(|part| text_of(part, row)).collect::<Vec<Option<Vec<u8>>>>();
+        check(&names.join(" || "), &data, &|row| of(row).into_iter().collect::<Option<Vec<_>>>().map(|parts| parts.concat()), &mut random);
+        check(&format!("concat({})", names.join(", ")), &data, &|row| Some(of(row).into_iter().flatten().collect::<Vec<_>>().concat()), &mut random);
+    }
+}

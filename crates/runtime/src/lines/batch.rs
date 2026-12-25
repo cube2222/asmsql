@@ -64,7 +64,8 @@ impl<'a> ScanPlan<'a> {
         };
         let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().map(field).collect();
         let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
-        let outputs = (0..kernels.columns.len()).map(|column| place(column).expect("all columns are read")).collect();
+        // Nothing asks for those that are calculated from others.
+        let outputs = (0..kernels.columns.len()).map(|column| place(column).unwrap_or_default()).collect();
         let finders = Finders::new(&fields, &*table.format);
         ScanPlan { kernels, columns: fields.iter().map(|field| field.column).collect(), fields, outputs, finders }
     }

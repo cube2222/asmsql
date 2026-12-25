@@ -241,6 +241,11 @@ impl Expressions<'_> {
         if self.random.chance(15) {
             return self.of_date(depth - 1);
         }
+        if self.random.chance(10) {
+            // It has the type of the number, unless that's larger than the type can have.
+            let value = self.number(depth - 1);
+            return if value.ty == Type::Boolean { value } else { value.abs() };
+        }
         let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder]);
         let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
         Expr::arithmetic(op, left, right, ty)
@@ -279,6 +284,10 @@ impl Expressions<'_> {
             6 if depth > 0 => {
                 let [then, otherwise] = [self.float_of(ty, depth - 1), if self.random.chance(20) { Expr::null(ty) } else { self.float_of(ty, depth - 1) }];
                 Expr::case(self.condition(depth - 1), then, otherwise)
+            }
+            7 if depth > 0 => {
+                let functions = [FloatFunction::Abs, FloatFunction::Floor, FloatFunction::Ceil, FloatFunction::Round(0), FloatFunction::Round(2), FloatFunction::Round(-1), FloatFunction::Round(30)];
+                Expr::of_float(self.random.pick(&functions), self.float_of(ty, depth - 1))
             }
             _ if columns.is_empty() => self.random.pick(&self.columns).convert(ty),
             _ => self.random.pick(&columns),
@@ -336,11 +345,7 @@ impl Expressions<'_> {
                     return text.is_null();
                 }
                 if self.random.chance(30) {
-                    let against = |op, value, text: &[u8]| {
-                        let is_same = Expr::of_text(TextFunction::Equals(text.into()), value);
-                        if op == Comparison::Ne { is_same.negated() } else { is_same }
-                    };
-                    return Expr::compare_texts(self.random.pick(&OPS), text, self.text(1), &against);
+                    return Expr::compare_texts(self.random.pick(&OPS), text, self.text(1));
                 }
                 let like = TextFunction::Like(Pattern::new("a%", None, false).into());
                 let functions = [TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Characters, like, TextFunction::Hash];
@@ -673,7 +678,8 @@ fn range<T>(slice: &[T]) -> Range<usize> {
 fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: &mut [S], mut memory: Vec<Range<usize>>, random: &mut Random) -> u64 {
     let function = pipeline.generate(nulls, random.chance(50)).allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
     let status = if random.below(2) == 0 {
-        memory.extend([range(state), constants()]);
+        memory.push(range(state));
+        memory.extend(constants());
         for step in pipeline.loops.iter().flat_map(|l| &l.steps) {
             match step {
                 Step::Text { text, .. } => memory.push(text.memory()),
@@ -1251,6 +1257,8 @@ impl Memory {
             better_text_count: 0,
             text_rooms: memory.text_rooms.as_mut_ptr(),
             text_shift: random.pick(&[30, 32]),
+            strings: null_mut(),
+            valid: null_mut(),
         });
         memory
     }
@@ -1354,8 +1362,9 @@ impl Added<'_> {
         Added { grouping, memory, expected }
     }
 
-    /// Runs the other pipelines of the grouping, and returns the groups that are complete afterwards.
-    fn merged(self, random: &mut Random, context: &dyn Fn() -> String) -> BTreeMap<Vec<i64>, Vec<i64>> {
+    /// Runs the other pipelines of the grouping, and returns the groups that are complete afterwards. `is_only` says whether the stage
+    /// has no other groupings. Those would have the same keys in other partitions, so then it's always all of them.
+    fn merged(self, is_only: bool, random: &mut Random, context: &dyn Fn() -> String) -> BTreeMap<Vec<i64>, Vec<i64>> {
         let Added { grouping: Grouping { partition_groups, merge, .. }, memory, mut expected } = self;
         let layout = &merge.layout;
         let same_partitions = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| -> BTreeMap<usize, Vec<Vec<i64>>> {
@@ -1381,7 +1390,7 @@ impl Added<'_> {
         // If the partition's number was cut off by the mask, all of the groups instead.
         let first = expected.partitions.keys().next().map_or(0, |p| *p as u64);
         let shift = memory.state[0].partition_shift;
-        let whole = shift < 32 && u32::MAX as u64 >> shift < PARTITIONS as u64;
+        let whole = is_only && shift < 32 && u32::MAX as u64 >> shift < PARTITIONS as u64;
         (merged.state[0].partition, merged.state[0].partition_shift) = if whole { (first, shift) } else { (0, 32) };
         let mut expected_merged = merged.results();
         let mut inputs: Vec<(Vec<u8>, Vec<Vec<i64>>)> = vec![(memory.table.clone(), rows(&expected.table))];
@@ -1454,7 +1463,7 @@ fn groups() {
             for (added, grouping) in std::mem::take(&mut added).into_iter().zip(stage) {
                 let layout = &grouping.merge.layout;
                 let times = if number == large { times } else { 1 };
-                let groups: Vec<_> = rows(&added.merged(random, &context)).iter().map(|group| repeated(group, layout, &[], times)).collect();
+                let groups: Vec<_> = rows(&added.merged(stage.len() == 1, random, &context)).iter().map(|group| repeated(group, layout, &[], times)).collect();
                 if number == stages.len() - 1 {
                     failed_later += !check_output(to_rows, output, &groups, random, &context) as usize;
                 }

@@ -305,7 +305,8 @@ impl ParquetTable {
             readers.push(Reader { kind, next: 0 });
         }
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
-        let places = (0..columns.columns.len()).map(|column| find(column).expect("all columns are read")).collect();
+        // Nothing asks for those that are calculated from others.
+        let places = (0..columns.columns.len()).map(|column| find(column).unwrap_or_default()).collect();
         let mut batch = RowGroupBatch { readers, places, start: 0, rows: 0 };
         sink.start_morsel(morsel.number);
         let mut run = |place: Range<usize>| -> Result<()> {

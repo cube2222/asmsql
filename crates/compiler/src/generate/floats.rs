@@ -1,7 +1,7 @@
 //! Calculations with vectors of floats: four with 32 bits, or two with 64. Loops over single rows also use these, and only
 //! look at the first lane, so that they get the same results.
 
-use crate::{Arithmetic, ColumnType, Comparison, Type, plan::power_of_ten};
+use crate::{Arithmetic, ColumnType, Comparison, FloatFunction, Type, floats::ALL_WHOLE, plan::power_of_ten};
 use backend::{Builder, D2, Q, S4, Val};
 
 fn is_narrow(ty: ColumnType) -> bool {
@@ -47,6 +47,59 @@ pub fn arithmetic(f: &mut Builder, op: Arithmetic, ty: ColumnType, left: Val<Q>,
         }
         (Arithmetic::Floor | Arithmetic::Modulo, _) => unreachable!("these are for whole numbers"),
     }
+}
+
+pub fn of_narrow(f: &mut Builder, function: FloatFunction, floats: Val<S4>) -> Val<S4> {
+    match function {
+        FloatFunction::Abs => f.fabs_4s(floats),
+        FloatFunction::Floor => f.frintm_4s(floats),
+        FloatFunction::Ceil => f.frintp_4s(floats),
+        FloatFunction::Round(0) => f.frinta_4s(floats),
+        // In between, 32 bits aren't enough.
+        FloatFunction::Round(_) => {
+            let rounded = widened(f, floats).map(|floats| of_wide(f, function, floats));
+            narrowed(f, rounded)
+        }
+    }
+}
+
+pub fn of_wide(f: &mut Builder, function: FloatFunction, floats: Val<D2>) -> Val<D2> {
+    match function {
+        FloatFunction::Abs => f.fabs_2d(floats),
+        FloatFunction::Floor => f.frintm_2d(floats),
+        FloatFunction::Ceil => f.frintp_2d(floats),
+        FloatFunction::Round(0) => f.frinta_2d(floats),
+        FloatFunction::Round(digits) => rounded(f, floats, digits),
+    }
+}
+
+/// See [`FloatFunction::apply`].
+fn rounded(f: &mut Builder, floats: Val<D2>, digits: i32) -> Val<D2> {
+    let (size, one, zero) = (f.fabs_2d(floats), all(f, power_of_ten(digits.unsigned_abs())), f.constant([0; 2]));
+    // The number of units of the last digit, and whether it was rounded up. What's left after subtracting is exact.
+    let (units, is_less) = if digits < 0 {
+        let units = f.fdiv_2d(size, one);
+        let rest = f.fmls_2d(size, units, one);
+        (units, f.fcmgt_2d(zero, rest))
+    } else {
+        let units = f.fmul_2d(size, one);
+        let rest = f.fmls_2d(units, size, one);
+        (units, f.fcmgt_2d(rest, zero))
+    };
+    let whole = f.frinta_2d(units);
+    // In the middle between two whole numbers, that decides.
+    let distance = f.fsub_2d(whole, units);
+    let (half, unit) = (all(f, 0.5), all(f, 1.0));
+    let is_middle = f.fcmeq_2d(distance, half);
+    let is_wrong = f.and::<D2>(is_middle, is_less);
+    let more = f.and::<D2>(is_wrong, unit);
+    let whole = f.fsub_2d(whole, more);
+    let result = if digits < 0 { f.fmul_2d(whole, one) } else { f.fdiv_2d(whole, one) };
+    let limit = all(f, ALL_WHOLE);
+    let has_no_room = f.fcmge_2d(units, limit);
+    let result = f.select::<D2>(has_no_room, size, result);
+    let bits = f.constant::<D2>([i64::MAX as u64; 2]);
+    f.select(bits, result, floats)
 }
 
 pub fn widened(f: &mut Builder, floats: Val<S4>) -> [Val<D2>; 2] {

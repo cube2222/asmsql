@@ -132,9 +132,9 @@ impl Joins {
     /// Where each column of joined rows comes from, given the scan of the last table and what it knows about links.
     pub(super) fn sources(&self, columns: &[PipelineColumn], own: usize, table: &mut Table, finished: &[Finished], marks: &[(usize, ColumnSource)]) -> Vec<ColumnSource> {
         let mut source = |position: usize| {
-            let PipelineColumn { number, comparison, .. } = columns[position];
-            if comparison.is_some() {
-                return ColumnSource::Comparison;
+            let number = columns[position].number;
+            if columns[position].is_calculated(columns) {
+                return ColumnSource::Calculated;
             }
             match self.columns[number] {
                 ColumnOf::Table(of) if of == own => ColumnSource::Scan(table.same_column(columns, position, self.tables[own].first)),
@@ -319,6 +319,6 @@ impl Table<'_> {
         let PipelineColumn { number, ref function, of, ty, .. } = columns[position];
         let (number, of) = (number - first, of.map(|of| self.same_column(columns, of, first)));
         let nullable = self.schema.columns[number].nullable;
-        self.find_or_add(PipelineColumn { number, function: function.clone(), of, comparison: None, ty, nullable })
+        self.find_or_add(PipelineColumn { number, function: function.clone(), of, comparison: None, concat: None, ty, nullable })
     }
 }

@@ -193,6 +193,16 @@ impl Plan {
         }
     }
 
+    /// The same rows, but only those for which some conditions are true. They are about these of its columns. If that's not possible
+    /// before a limit, it stays the same.
+    pub fn with_conditions(&self, conditions: &[Expr]) -> Plan {
+        let Plan::Project { input, .. } = self else { unreachable!("the front end picks columns at the end") };
+        match conditions.iter().cloned().reduce(Expr::and) {
+            Some(condition) if !matches!(**input, Plan::Limit { .. }) => self.clone().with_condition(condition),
+            _ => self.clone(),
+        }
+    }
+
     /// The same query, but instead of reading the result of another one, both of them together. `None` if that has to be stored in
     /// between.
     ///

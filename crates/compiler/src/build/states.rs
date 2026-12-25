@@ -180,9 +180,9 @@ fn place(types: Vec<(FieldType, Merge)>) -> (Vec<Field>, usize) {
 /// Leaves out keys that are there twice, or that can be calculated from the others, such as `a + 1` if there's also `a`.
 /// Returns the ones that are left, and how to get all of them from these.
 fn derive(keys: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
-    // Not functions of text, because some of these can only be calculated while reading a column.
+    // Not functions of text, or text that's put together, because these are calculated like columns.
     let from = |key: &Expr, others: &[Expr]| {
-        key.in_terms_of(others).filter(|expr| expr.find(|part| matches!(part.kind, ExprKind::OfText { .. })).is_empty())
+        key.in_terms_of(others).filter(|expr| expr.find(|part| matches!(part.kind, ExprKind::OfText { .. } | ExprKind::Concat(_))).is_empty())
     };
     let mut left: Vec<Expr> = vec![];
     for key in keys {
@@ -217,14 +217,19 @@ impl State {
         }
     }
 
+    /// What it's calculated from.
+    pub fn values(&self) -> Vec<&Expr> {
+        match self {
+            State::Rows => vec![],
+            State::Values(exprs) => exprs.iter().collect(),
+            State::Sum(value) | State::FloatSum(value) | State::Halves(value) => vec![value],
+            State::Extreme { value, .. } | State::ExtremeText { value, .. } => vec![value],
+        }
+    }
+
     /// The columns that it's about.
     pub fn columns(&self) -> BTreeSet<usize> {
-        match self {
-            State::Rows => BTreeSet::new(),
-            State::Values(exprs) => exprs.iter().flat_map(Expr::column_numbers).collect(),
-            State::Sum(value) | State::FloatSum(value) | State::Halves(value) => value.column_numbers(),
-            State::Extreme { value, .. } | State::ExtremeText { value, .. } => value.column_numbers(),
-        }
+        self.values().into_iter().flat_map(Expr::column_numbers).collect()
     }
 
     /// The number of rows where the expression isn't null.

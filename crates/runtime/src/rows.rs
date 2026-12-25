@@ -59,9 +59,9 @@ impl<'a> Results<'a> {
         Results { first: is_first.then(|| FirstRows::new(results.needed, stop)), ..results }
     }
 
-    /// For groups, whose strings have to stay until there's a result.
-    pub fn of_groups(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
-        Results::with(query, memory, stop, true)
+    /// For groups. `strings_stay` says whether their strings do until there's a result.
+    pub fn of_groups(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, strings_stay: bool) -> Self {
+        Results::with(query, memory, stop, strings_stay)
     }
 
     fn with(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, strings_stay: bool) -> Self {
@@ -364,7 +364,7 @@ fn string(row: &[i64], at: usize) -> Text {
 pub struct Worker<'a> {
     kernel: &'a TableKernel<'a>,
     batch: Batch<'a>,
-    writer: Writer<'a>,
+    pub writer: Writer<'a>,
     /// Row numbers, passed from one loop to the next.
     numbers: Vec<u32>,
 }

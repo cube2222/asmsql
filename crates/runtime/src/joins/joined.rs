@@ -155,7 +155,7 @@ impl<'a> Sources<'a> {
             let source = match *source {
                 ColumnSource::Scan(position) => Source::Scan(position),
                 ColumnSource::Lookup(number) => Source::Scan(lookups + number),
-                ColumnSource::Comparison => Source::None,
+                ColumnSource::Calculated => Source::None,
                 ColumnSource::Present(table) => match number(table) {
                     Some(number) => Source::Present(number, find(stored, table).rows as u32),
                     None => Source::PresentInScan,
@@ -232,7 +232,7 @@ impl JoinedBatch<'_, '_> {
                 let rows = &self.rows.rows[*table];
                 return Ok(self.picked[column].numbers((0..count).map(|i| (rows[row(i)] != *without) as i32)));
             }
-            Source::None => unreachable!("comparisons aren't read"),
+            Source::None => unreachable!("calculated columns aren't read"),
         };
         let positions = match (some, rows) {
             (None, None) => return Ok(values),

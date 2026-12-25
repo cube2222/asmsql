@@ -428,6 +428,39 @@ mod tests {
         assert!(last.scan.is_filtered && last.scan.enough.is_none());
     }
 
+    /// Conditions above a join can make another kind of it.
+    #[test]
+    fn simpler_kinds_of_joins() {
+        let kinds = |from: &str| {
+            let joins = joins(&format!("(SELECT 1 AS one FROM {from}) AS s"), &[("a", 10), ("b", 20), ("c", 30)]);
+            joins.links.iter().map(|link| (link.kind, link.right)).collect::<Vec<_>>()
+        };
+        use LinkKind::{Anti, Full, Left, Semi};
+        for (from, expected) in [
+            ("a LEFT JOIN b ON a.x = b.x", vec![(Left, 1)]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE a.y > 3", vec![(Left, 1)]),
+            // Rows without a match never pass these.
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.y > 3", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.x IS NOT NULL", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE a.y = 1 AND b.y = 3 OR b.y = 4", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.y > 3 OR a.y = 1", vec![(Left, 1)]),
+            ("a LEFT JOIN b ON a.x = b.x JOIN c ON b.y = c.y", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x LEFT JOIN c ON b.y = c.y WHERE c.x = 5", vec![]),
+            ("a LEFT JOIN b ON a.x = b.x SEMI JOIN c ON b.y = c.y", vec![(Semi, 2)]),
+            ("a FULL JOIN b ON a.x = b.x", vec![(Full, 1)]),
+            ("a FULL JOIN b ON a.x = b.x WHERE a.y = 1", vec![(Left, 1)]),
+            ("a FULL JOIN b ON a.x = b.x WHERE b.y = 1", vec![(Left, 0)]),
+            ("a FULL JOIN b ON a.x = b.x WHERE a.y = b.y", vec![]),
+            // Something has to be null that isn't if there's a match. Here, `x` can be null, but not if it equals something.
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.x IS NULL", vec![(Anti, 1)]),
+            ("a LEFT JOIN b ON a.x = b.x WHERE b.y IS NULL", vec![(Anti, 1)]),
+            ("a LEFT JOIN b ON a.y = b.y WHERE b.x IS NULL", vec![(Left, 1)]),
+            ("a RIGHT JOIN b ON a.x = b.x WHERE a.z IS NULL AND b.y > 3", vec![(Anti, 0)]),
+        ] {
+            assert_eq!(kinds(from), expected, "{from}");
+        }
+    }
+
     /// Queries with all kinds of joins, on both sides of each other. Each stage of the rule has to be possible, and to have pipelines.
     #[test]
     fn stages_of_all_kinds_of_joins() {

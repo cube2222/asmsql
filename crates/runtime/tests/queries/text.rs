@@ -85,10 +85,13 @@ fn derived(columns: &[TestColumn], depth: usize, random: &mut Random) -> String 
     let constant = |random: &mut Random| quoted(random.pick(&column.texts));
     let value = |random: &mut Random| if random.below(4) == 0 { constant(random) } else { derived(columns, depth.saturating_sub(1), random) };
     let simple = ["[a-z]+", "([\\pL\\pN_]+) ?([\\pL\\pN_]*)", "^(.*?)[ /]", "[^a-f]", ".$", "(a|b)*", "([^ ]+) (.*)"];
-    match random.below(if depth == 0 { 1 } else { 11 }) {
+    match random.below(if depth == 0 { 1 } else { 14 }) {
         0 | 1 => column.name.clone(),
         9 => format!("regexp_replace({}, '{}', '{}', '{}')", derived(columns, depth - 1, random), random.pick(&simple), random.pick(&["", "<\\0>", "a longer replacement"]), random.pick(&["", "g"])),
         10 => format!("regexp_extract({}, '{}')", derived(columns, depth - 1, random), random.pick(&simple)),
+        11 => format!("{}({})", random.pick(&["upper", "lower"]), derived(columns, depth - 1, random)),
+        12 => format!("({} || '{}' || {})", derived(columns, depth - 1, random), random.pick(&["", "/", " and É ", "something longer in between"]), value(random)),
+        13 => format!("concat({}, n, {})", value(random), derived(columns, depth - 1, random)),
         2 | 3 => {
             let (start, len) = (random.below(40) as i64 - 20, random.below(30));
             let text = derived(columns, depth - 1, random);
@@ -399,7 +402,10 @@ fn new_strings_that_are_needed_more_than_once() {
     for column in ["many", "few", "nulls"] {
         let new = format!("regexp_replace({column}, '[0-9]+', '<the number \\0>', 'g')");
         let again = format!("regexp_replace({new}, '[a-z]+', '\\0 and \\0', 'g')");
-        let parts = [format!("length({new})"), format!("substring({new}, 3, 20)"), again.clone(), format!("regexp_extract({new}, '<[^>]*>')"), format!("length({again})")];
+        let parts = [
+            format!("length({new})"), format!("substring({new}, 3, 20)"), again.clone(), format!("regexp_extract({new}, '<[^>]*>')"), format!("length({again})"), format!("upper({new})"),
+            format!("({new} || n || other)"), format!("length({column} || other)"), format!("lower(upper({column}) || n || ' Pieces')"),
+        ];
         for filter in ["m < 300", "m < 30", "m < 30 AND n % 3 > 0", "TRUE"] {
             for condition in [
                 format!("{new} LIKE '%number 1%'"),
@@ -460,7 +466,10 @@ fn unusual_patterns() {
     assert_eq!(matching("x ILIKE 'S'"), ["s"]);
     assert_eq!(matching("x ILIKE 'å'"), ["Å", "å"]);
     assert_eq!(matching("x LIKE '__'"), ["a\\", "ab", "e\u{301}"]);
-    for filter in ["x LIKE 'a!' ESCAPE '!'", "x LIKE 'a' ESCAPE 'ab'", "x LIKE x", "x LIKE NULL", "x IN ('a', NULL)", "x IN (1)", "length(1) = 1"] {
+    // A null in a list only matters if nothing else is the same.
+    assert_eq!(matching("x IN ('ab', NULL, 's')"), ["ab", "s"]);
+    assert_eq!(matching("x NOT IN ('ab', NULL)"), [""; 0]);
+    for filter in ["x LIKE 'a!' ESCAPE '!'", "x LIKE 'a' ESCAPE 'ab'", "x LIKE x", "x LIKE NULL", "x IN (1)", "length(1) = 1"] {
         assert!(matches!(engine.query(&format!("SELECT x FROM t WHERE {filter}")), Err(runtime::Error::Compiler(_))), "{filter}");
     }
 }

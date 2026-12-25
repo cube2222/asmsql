@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, civil};
+use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -180,51 +180,19 @@ impl Value<'_> {
 
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            Value::Boolean(value) => value.fmt(f),
-            Value::Integer(value) => value.fmt(f),
-            Value::Date(days) => write_date(f, days),
-            Value::Timestamp(micros) => write_timestamp(f, micros, 6),
-            Value::TimestampNs(nanos) => write_timestamp(f, nanos, 9),
-            Value::Decimal(value, 0) => value.fmt(f),
-            Value::Decimal(value, scale) => {
-                let (sign, one) = (if value < 0 { "-" } else { "" }, 10u64.pow(scale as u32));
-                write!(f, "{sign}{}.{:0width$}", value.unsigned_abs() / one, value.unsigned_abs() % one, width = scale as usize)
-            }
-            Value::Float32(value) if value.is_nan() => write_nan(f, value.is_sign_negative()),
-            Value::Float64(value) if value.is_nan() => write_nan(f, value.is_sign_negative()),
-            Value::Float32(value) => write_float(f, &format!("{value:?}")),
-            Value::Float64(value) => write_float(f, &format!("{value:?}")),
-            Value::Text(text) => f.write_str(&String::from_utf8_lossy(text)),
-        }
+        let (number, ty) = match *self {
+            Value::Boolean(value) => (value as i64, Type::Boolean),
+            Value::Integer(value) => (value, Type::Int64),
+            Value::Date(days) => (days, Type::Date),
+            Value::Timestamp(micros) => (micros, Type::Timestamp),
+            Value::TimestampNs(nanos) => (nanos, Type::TimestampNs),
+            Value::Decimal(value, scale) => (value, Type::Decimal { digits: 38, scale }),
+            Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
+            Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
+            Value::Text(text) => return f.write_str(&String::from_utf8_lossy(text)),
+        };
+        write_value(f, number, ty)
     }
-}
-
-fn write_nan(f: &mut fmt::Formatter, is_negative: bool) -> fmt::Result {
-    f.write_str(if is_negative { "-nan" } else { "nan" })
-}
-
-/// Rust has as few digits in the exponent as possible, and DuckDB at least two and always a sign.
-fn write_float(f: &mut fmt::Formatter, text: &str) -> fmt::Result {
-    let Some((number, exponent)) = text.split_once('e') else { return f.write_str(text) };
-    write!(f, "{number}e{:+03}", exponent.parse::<i32>().expect("it's a number"))
-}
-
-/// A number of units since 1970, each of which is a second divided by a power of ten.
-fn write_timestamp(f: &mut fmt::Formatter, number: i64, digits: usize) -> fmt::Result {
-    let units = 10i64.pow(digits as u32);
-    let (seconds, rest) = (number.div_euclid(units), number.rem_euclid(units));
-    write_date(f, seconds.div_euclid(86_400))?;
-    let time = seconds.rem_euclid(86_400);
-    write!(f, " {:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)?;
-    if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
-}
-
-fn write_date(f: &mut fmt::Formatter, days: i64) -> fmt::Result {
-    let (year, month, day) = civil(days);
-    // The year before 1 is 1 BC.
-    let (year, era) = if year > 0 { (year, "") } else { (1 - year, " (BC)") };
-    write!(f, "{year:04}-{month:02}-{day:02}{era}")
 }
 
 #[cfg(test)]

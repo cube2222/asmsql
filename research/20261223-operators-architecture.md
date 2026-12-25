@@ -279,7 +279,7 @@ It also starts small. Without a filter, the footers say how many row groups are 
 
 **Loose ideas.** Decorrelate by default, but keep the lateral join as a physical operator. Kuba wants it for cases such as joining with an external database that is too large or slow to scan, where point lookups work better. For those, outer rows should be sent in batches.
 
-**Facts.** Neumann and Kemper describe a generic approach to unnesting arbitrary correlated queries. ([Unnesting Arbitrary Queries, BTW 2015](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625)) What it says, and what we could do with it, is in the [plan for subqueries](20261225-subqueries-plan.md), which Kuba has agreed to in part.
+**Facts.** Neumann and Kemper describe a generic approach to unnesting arbitrary correlated queries. ([Unnesting Arbitrary Queries, BTW 2015](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625)) What it says, and what we could do with it, is in the [plan for subqueries](20261225-subqueries-plan.md), which Kuba agreed to.
 
 ## Open questions
 

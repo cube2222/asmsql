@@ -16,7 +16,7 @@ As of 2026-12-25, 01:30. This is for whoever continues this session. Remove what
 **Pending,** in this order:
 
 1. **The agent for the other kinds of joins:** outer, semi and anti joins, and conditions next to the keys. It starts once `joins` and `order` are merged, because all three change the same files. It should also get what's [missing in the base](research/20261224-joins-plan.md#the-base): keys whose calculation can fail, and joins in brackets.
-2. **The other subqueries:** those with groups in `FROM`, and those in expressions, also if they refer to the query around them. TPC-H's other 11 queries need them (2, 4, 11, 13, 15 to 18, and 20 to 22). There's a [detailed plan](research/20261225-subqueries-plan.md) in its second version. Kuba agreed to [parts of it](research/20261225-subqueries-plan.md#choices), and two questions are still open, so nothing gets built before that. Two agents then work [at the same time](research/20261225-subqueries-plan.md#who-builds-what), and the first of them is the one from step 1, which has more to build than what the plan for joins says.
+2. **The other subqueries:** those with groups in `FROM`, and those in expressions, also if they refer to the query around them. TPC-H's other 11 queries need them (2, 4, 11, 13, 15 to 18, and 20 to 22). There's a [detailed plan](research/20261225-subqueries-plan.md) which Kuba agreed to on 2026-12-25. Two agents work on it [at the same time](research/20261225-subqueries-plan.md#who-builds-what), once `joins` and `order` are merged. The first of them is the one from step 1, which has more to build than what the plan for joins says.
 3. **Careful benchmarks on a quiet machine,** once no agent is running: joins, distinct counts, all of ClickBench, and JSON with the check. All numbers for these are rough so far.
 4. **On the laptop,** which only Kuba can start: the M4 and the Graviton5 with 8 cores.
 
@@ -153,7 +153,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 - **`COUNT(DISTINCT)`,** over the whole table and per group. 8 ClickBench queries need it. **[Done](research/20261224-distinct-plan.md#results)** on 2026-12-24, together with `SELECT DISTINCT`, and `sum` and `avg` with `DISTINCT`.
 - **`CASE` and other functions:** what the two benchmarks use, such as `extract`, `date_trunc`, `substring`, the length of strings, and regular expressions. All of them as [generated code](clarifications.md#code-generation), without calling a library. There are [loose ideas](research/20261223-operators-architecture.md#regular-expressions) for regular expressions.
-- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them, and [three of these run](research/20261224-joins-plan.md#simple-subqueries) since 2026-12-25. How to handle the others is in a [detailed plan](research/20261225-subqueries-plan.md), which Kuba has agreed to in part.
+- **Subqueries,** in `FROM` and in expressions, also ones that refer to the query around them. 14 TPC-H queries need them, and [three of these run](research/20261224-joins-plan.md#simple-subqueries) since 2026-12-25. How to handle the others is in a [detailed plan](research/20261225-subqueries-plan.md), which Kuba agreed to.
 
 **Goals:** all 43 ClickBench and all 22 TPC-H queries run, and become part of the full benchmark.
 
@@ -234,7 +234,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 | How fast strings, floats, functions, JSON, CSV and all of ClickBench are | [the latest results](research/20261224-strings-to-csv-results.md) |
 | Detailed plan for strings and floats, and what's built | [strings and floats](research/20261224-strings-and-floats-plan.md) |
 | Detailed plans for joins, and for distinct counts with their results | [joins](research/20261224-joins-plan.md), [distinct counts](research/20261224-distinct-plan.md) |
-| The detailed plan for subqueries, agreed in part | [subqueries](research/20261225-subqueries-plan.md) |
+| The detailed plan for subqueries | [subqueries](research/20261225-subqueries-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |

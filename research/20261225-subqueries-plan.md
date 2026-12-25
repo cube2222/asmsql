@@ -2,7 +2,7 @@
 
 For the last part of [step 4](../current_status.md#4-distinct-counts-functions-and-subqueries). Kuba asked for this plan on 2026-12-25.
 
-**Status on 2026-12-25:** a suggestion from Claude, which Kuba has answered in part. It should be done properly right away, with support for everything that DuckDB can do. (Kuba) So this is the second version, which covers that. What's agreed and what's still open is at the [end](#choices).
+**Status:** Kuba agreed to it on 2026-12-25, including all of the [choices](#choices). It's the second version. The first one left some kinds of subqueries out, but Kuba wants it done properly right away, with support for everything that DuckDB can do. Nothing is built yet.
 
 Simple subqueries in `FROM`, which only choose, calculate and filter rows, are [merged into the query around them](20261224-joins-plan.md#simple-subqueries) already. This plan is about all others.
 
@@ -223,6 +223,7 @@ Steps 3 and 4 only have to know the smallest and largest supplier of each order,
 - **Errors in groups that nobody needs.** Say the subquery sums up sales for each part, and the sum of part 7 is too large. If the outer query is only about red parts, and part 7 is blue, nobody asked for its sum. Taken literally, it would never be calculated. But if the subquery runs for all parts at once, it is.
   - **Only errors count that an outer row needs,** as for [conditions](20261224-expressions-results.md#rules-for-errors). Otherwise, it would depend on our choices for speed whether a query fails.
   - **How:** if a subquery fails, it runs again with the general method, so only for values that outer rows really have. Only if that fails as well, the query does. So queries that don't fail pay nothing for this.
+  - **Speed comes first.** (Kuba) This rule fits that, because it allows every filter, and never needs a check for each row. If it ever stands in the way of something faster, the rule goes.
   - **The other two aren't consistent here.** DuckDB fails, but not if there's also a condition such as `k < 50`, which it can move into the subquery. ([Bugs](other_engine_bugs.md#errors-that-no-row-needs))
 - **A single value with several rows** is an error. If it doesn't depend on the outer query, that's always the case, even if no row needs the value. Both other engines do the same.
 
@@ -294,19 +295,15 @@ Each step is merged on its own. Step 2 for subqueries needs step 1 for joins, an
 
 ## Choices
 
-**Agreed** with Kuba on 2026-12-25:
+Kuba agreed to all of these on 2026-12-25:
 
-1. **The general method is included from the start,** and so is everything that DuckDB supports. Claude had suggested leaving it out at first.
-2. **`SELECT * FROM (SELECT ... ORDER BY x)` returns sorted rows,** as in DuckDB, if the outer query only filters and calculates. With joins or groups in between, the order is lost. DataFusion ignores the `ORDER BY`.
-3. **TPC-DS as a test** for correct results. The data takes 371 MB at the smallest size.
-4. **Two agents at the same time,** once the running ones are merged.
-
-**Chosen by Claude,** as Kuba had no strong opinion: only [errors that an outer row needs](#what-has-to-be-right) count. At first, Claude suggested that all errors in a subquery count, because that's simpler. With the general method, the better rule is easy as well.
-
-**Still open:**
-
-1. **The approach as a whole,** which Kuba had questions about: subqueries always become joins, and there's no fallback that runs them [once per row](#why-not-once-per-row).
-2. **The way for a [single inequality](#without-an-equality),** which is new in this version.
+1. **Subqueries always become joins,** and never run [once per row](#why-not-once-per-row). That suits analytical queries better than what CockroachDB does. (Kuba)
+2. **The general method is included from the start,** and so is everything that DuckDB supports. Claude had suggested leaving it out at first.
+3. **The way for a [single inequality](#without-an-equality)** is included as well.
+4. **Whatever is fastest decides about [errors that no row needs](#what-has-to-be-right).** Kuba has no strong opinion on what should happen with them, but doesn't want them to stand in the way of optimizations.
+5. **`SELECT * FROM (SELECT ... ORDER BY x)` returns sorted rows,** as in DuckDB, if the outer query only filters and calculates. With joins or groups in between, the order is lost. DataFusion ignores the `ORDER BY`.
+6. **TPC-DS as a test** for correct results. The data takes 371 MB at the smallest size.
+7. **Two agents at the same time,** once the running ones are merged.
 
 ## Loose ideas
 

@@ -18,7 +18,7 @@
 //! removed before, or that don't have to be stored at all. That's at most as much as storing the whole table, and if this takes less
 //! time than finding out more, the rule doesn't ask.
 
-use super::{Finished, Joins, LinkKind, Progress, Stage};
+use super::{Finished, Joins, LinkKind, Progress, Stage, independent};
 use std::{cmp::Reverse, collections::BTreeSet};
 
 /// The rows of a table that are left after its filter, and after looking them up in some finished tables. If the table is stored
@@ -51,12 +51,18 @@ pub trait Estimates {
 /// If a key has more rows than this, combining tables by it can make far more rows than there are in the end.
 const FEW_PER_KEY: f64 = 2.0;
 
-/// Looking up rows in one more table is worth it if it removes at least this share of them.
+/// Looking up rows in one more table is worth it if it removes at least this share of them. It hardly matters: from 0.05 to 0.5, all joins
+/// in TPC-H, TPC-DS and our synthetic ones but one kept their order, and so did the first half of the Join Order Benchmark.
 const ENOUGH_REMOVED: f64 = 0.15;
 
 /// If a table can't remove more rows than another one does, it still helps to look them up there first, if that makes both together
-/// take at most this share of the time.
+/// take at most this share of the time. With 0.4, synthetic joins with a cycle or with the same key in three tables took up to 1.5 times
+/// as long, and one query in TPC-H 1.07 times. With 1.0, some got faster and others slower, by less than a tenth.
 const ENOUGH_FASTER: f64 = 0.8;
+
+/// If the last table has at least this many times as many rows as another one, storing the latter is right whatever is left of the others.
+/// Otherwise, it could be better to look up rows from it.
+const FAR_LARGER: usize = 8;
 
 /// Roughly how many nanoseconds it takes to read a value.
 const READ: f64 = 1.0;
@@ -125,6 +131,20 @@ impl Joins {
             }
         }
         stages
+    }
+
+    /// How many of these stages can run at the same time without knowing more, starting with the first one. Each of the others would come later
+    /// anyway, and nothing before it could rule out some of its rows. Whether that's faster depends on how many threads they need.
+    pub fn at_once(&self, stages: &[Stage], finished: &[Finished]) -> usize {
+        let rows = |stage: &Stage| self.tables[stage.table].schema.estimated_rows;
+        let progress = Progress::new(self, finished);
+        let last = stages.last().map_or(0, rows);
+        let is_certain = |number: usize| {
+            let stage = &stages[number];
+            let mut before = progress.all_stored().iter().chain(&stages[..number]);
+            rows(stage).saturating_mul(FAR_LARGER) <= last && !before.any(|other| !stage.lookups.contains(&other.table) && progress.can_filter(stage.table, other))
+        };
+        (0..independent(stages)).take_while(|number| *number == 0 || is_certain(*number)).count().max(1)
     }
 
     /// The candidate with the fewest rows left.

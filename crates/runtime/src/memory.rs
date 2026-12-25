@@ -177,9 +177,6 @@ impl Part<'_> {
                 self.valid[(at + i) / 8] |= (is_present(row) as u8) << ((at + i) % 8);
                 self.found.has_nulls |= !is_present(row);
             }
-        } else {
-            // Other results can have nulls in this column.
-            set_bits(self.valid, at..at + rows().len());
         }
         if stored != ColumnType::Text {
             for row in rows().filter(|row| is_present(row)) {
@@ -188,20 +185,6 @@ impl Part<'_> {
                 (self.found.min, self.found.max) = (self.found.min.min(number), self.found.max.max(number));
             }
         }
-    }
-}
-
-fn set_bits(bits: &mut [u8], range: Range<usize>) {
-    let mask = |range: Range<usize>| (((1u32 << range.len()) - 1) << range.start) as u8;
-    let (first, last) = (range.start / 8, range.end / 8);
-    if first == last {
-        bits[first] |= mask(range.start % 8..range.end % 8);
-        return;
-    }
-    bits[first] |= mask(range.start % 8..8);
-    bits[first + 1..last].fill(u8::MAX);
-    if range.end % 8 > 0 {
-        bits[last] |= mask(0..range.end % 8);
     }
 }
 
@@ -215,20 +198,12 @@ pub struct MemoryTable {
 }
 
 impl MemoryTable {
-    /// The results of some queries, one after the other. Each of them has some of these columns, with these numbers, and only the ones that
-    /// all of them have stay.
-    pub(crate) fn of_results(mut results: Vec<(Rows, &[usize])>, columns: &[Column], threads: usize) -> Self {
+    /// The result of a query, which has some of these columns, with these numbers.
+    pub(crate) fn of_result(rows: Rows, outputs: &[usize], columns: &[Column], threads: usize) -> Self {
+        let count = rows.len();
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
-        results.retain(|(rows, _)| !rows.columns().is_empty());
-        let count = results.iter().map(|(rows, _)| rows.len()).sum::<usize>();
-        let first: &[usize] = results.first().map_or(&[], |(_, outputs)| *outputs);
-        let outputs: Vec<usize> = first.iter().filter(|number| results.iter().all(|(_, outputs)| outputs.contains(number))).copied().collect();
+        let outputs = if rows.columns().is_empty() { &[] } else { outputs };
         let types: Vec<Type> = outputs.iter().map(|number| columns[*number].ty).collect();
-        // Where they are in each result.
-        let places = |(rows, own): &(Rows, &[usize])| -> Vec<OutputColumn> {
-            outputs.iter().map(|number| rows.columns()[own.iter().position(|own| own == number).expect("all of them have it")]).collect()
-        };
-        let from: Vec<Vec<OutputColumn>> = results.iter().map(places).collect();
         let mut values: Vec<Vec<u8>> = types.iter().map(|ty| vec![0; count.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK]).collect();
         let mut valid: Vec<Vec<u8>> = types.iter().map(|_| vec![0; count.div_ceil(64) * 8]).collect();
         let nothing = Found { min: i64::MAX, max: i64::MIN, has_nulls: false };
@@ -241,20 +216,21 @@ impl MemoryTable {
                 task.push(Part { values, valid, found });
             }
         }
-        let pieces: Vec<(&[i64], usize, &[OutputColumn])> = results.iter().zip(&from).flat_map(|((rows, _), from)| rows.pieces().map(|piece| (piece, rows.width(), &from[..]))).collect();
-        let starts: Vec<usize> = pieces.iter().scan(0, |next, (piece, width, _)| Some(std::mem::replace(next, *next + piece.len() / width))).collect();
+        let (width, places) = (rows.width(), rows.columns());
+        let pieces: Vec<&[i64]> = rows.pieces().collect();
+        let starts: Vec<usize> = pieces.iter().scan(0, |next, piece| Some(std::mem::replace(next, *next + piece.len() / width))).collect();
         let run = |number: usize, mut parts: Vec<Part>| {
             let (mut row, end) = (number * MOVED, count.min((number + 1) * MOVED));
             let mut piece = starts.partition_point(|start| *start <= row) - 1;
             while row < end {
-                let (numbers, width, places) = pieces[piece];
+                let numbers = pieces[piece];
                 let from = row - starts[piece];
                 // Few enough that they stay in the cache until all columns have them.
-                let rows = (numbers.len() / width - from).min(end - row).min(BATCH);
-                let part = &numbers[from * width..(from + rows) * width];
+                let count = (numbers.len() / width - from).min(end - row).min(BATCH);
+                let part = &numbers[from * width..(from + count) * width];
                 parts.iter_mut().zip(places).for_each(|(column, from)| column.fill(row - number * MOVED, part, *from, width));
-                row += rows;
-                piece += (from + rows == numbers.len() / width) as usize;
+                row += count;
+                piece += (from + count == numbers.len() / width) as usize;
             }
         };
         let threads = threads.min(tasks.len());
@@ -265,9 +241,9 @@ impl MemoryTable {
             work();
         });
         drop(tasks);
-        let texts: Arc<dyn Any + Send + Sync> = Arc::new(results.into_iter().map(|(rows, _)| rows.into_texts()).collect::<Vec<_>>());
+        let texts = rows.into_texts();
         let mut table = MemoryTable { names: columns.iter().map(|column| column.name.clone()).collect(), columns: vec![None; columns.len()], types: columns.iter().map(|column| column.ty).collect(), rows: count };
-        for ((((number, ty), values), valid), found) in outputs.into_iter().zip(types).zip(values).zip(valid).zip(found) {
+        for ((((number, ty), values), valid), found) in outputs.iter().copied().zip(types).zip(values).zip(valid).zip(found) {
             let all = found.into_iter().fold(nothing, |a, b| Found { min: a.min.min(b.min), max: a.max.max(b.max), has_nulls: a.has_nulls || b.has_nulls });
             let (min, max) = match ty {
                 _ if ty.is_text() => Column::widest(ty),

@@ -94,6 +94,60 @@ fn within_others() {
     ]);
 }
 
+/// The rows of a `UNION ALL` aren't stored if it's joined, so its sides are read by whatever needs them.
+#[test]
+fn in_joins() {
+    let union = |sides: &str| format!("({}) AS u", sides.replace(" + ", " UNION ALL "));
+    // Constants, nulls, other types, and text that's made for each row.
+    let mixed = union("SELECT k, x, s, 'left' AS side, id FROM a + SELECT m, NULL, upper(s), 'right', id * 2 FROM b + SELECT 3, k, 'x', NULL, 7 FROM c WHERE id < 20");
+    let filtered = union("SELECT k, x, id FROM a WHERE x > 5 AND s <> 'x' + (SELECT m, y, id FROM b WHERE y > 10 ORDER BY id LIMIT 30) + SELECT k, count(*), min(id) FROM c GROUP BY k");
+    let nested = "(SELECT k + 1 AS k, x, id FROM (SELECT k, x, id FROM a UNION ALL SELECT m, x, id FROM b WHERE x < 20) AS t WHERE x > 0 UNION ALL SELECT k, x, id FROM c) AS u";
+    let json = union("SELECT k, '{\"a\": 5, \"b\": \"one\"}'::JSON AS j FROM a + SELECT m, ('{\"a\": ' || id || ', \"b\": \"' || k || '\"}')::JSON FROM b");
+    let mut queries = vec![
+        format!("SELECT d.id, u.x, u.s, u.side FROM d JOIN {mixed} ON u.k = d.k"),
+        format!("SELECT d.id, u.id FROM d JOIN {mixed} ON u.k = d.k WHERE u.side = 'right' AND length(u.s) > 1"),
+        format!("SELECT u.side, count(*), count(u.x), max(u.s) FROM d JOIN {mixed} ON u.k = d.k AND u.x < d.x GROUP BY u.side"),
+        format!("SELECT d.id, u.s FROM d JOIN {mixed} ON u.s = d.s AND u.side IS NOT NULL"),
+        format!("SELECT count(*), sum(u.x) FROM d JOIN {mixed} ON upper(u.side) = upper(d.s) OR u.k = d.m"),
+        format!("SELECT d.k, u.j->>'a', u.j->>'b' FROM d JOIN {json} ON u.k = d.k WHERE (u.j->>'a')::INTEGER > 3"),
+        // Functions of text that's calculated: some find nothing, and others return a number and whether something is wrong.
+        format!("SELECT d.k, u.j->>'c', u.j->'a', length(u.j->>'b') FROM d JOIN {json} ON u.k = d.k WHERE u.j->>'d' IS NULL"),
+        "SELECT d.k, u.n::INTEGER, TRY_CAST(u.s AS INTEGER), length(u.s) FROM d JOIN (SELECT k, '12' AS n, 'no' AS s FROM a UNION ALL SELECT m, '7', NULL FROM b UNION ALL SELECT k, '5', '6' FROM c) AS u ON u.k = d.k".into(),
+        // If everything else has a single row, only the union is left.
+        format!("SELECT u.id, u.s, u.x - m.x FROM {mixed}, (SELECT avg(x) AS x, min(k) AS k FROM d) AS m WHERE u.x > m.x OR u.k = m.k"),
+        format!("SELECT u.side, count(*), max(u.x) FROM {mixed}, (SELECT avg(x) AS x FROM d) AS m WHERE u.x < m.x GROUP BY u.side"),
+        // The same rows twice, and several unions.
+        format!("SELECT count(*), sum(u.id) FROM {nested} JOIN {} ON v.k = u.k", filtered.replace("AS u", "AS v")),
+        format!("WITH t AS (SELECT k, x FROM a UNION ALL SELECT m, x FROM b) SELECT p.k, count(*) FROM t AS p JOIN t AS q ON p.k = q.k AND p.x < q.x GROUP BY p.k"),
+        format!("SELECT d.id FROM d JOIN {filtered} ON u.k = d.k ORDER BY d.id, u.id LIMIT 5"),
+    ];
+    for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"] {
+        for union in [&mixed, &filtered, nested] {
+            let value = if kind.starts_with("SEMI") || kind.starts_with("ANTI") { "d.x" } else { "u.x" };
+            queries.push(format!("SELECT count(*), sum({value}), sum(d.id) FROM d {kind} {union} ON u.k = d.k AND u.id > d.m"));
+            queries.push(format!("SELECT count(*), sum(u.x), min(u.id) FROM {union} {kind} d ON u.k = d.k"));
+        }
+    }
+    compare_fixed("unions-in-joins", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+/// Whatever fails in a side fails for all of its rows, as if they were stored first, but not if the filter of the side rules them out.
+#[test]
+fn sides_that_fail_in_joins() {
+    for threads in [1, 3] {
+        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        let numbers = |rows: i64| MemoryColumn::int64(&(0..rows).collect::<Vec<_>>());
+        engine.add("t", MemoryTable::new(vec![("x".into(), numbers(100_000))]));
+        engine.add("few", MemoryTable::new(vec![("x".into(), numbers(10))]));
+        let count = |side: &str| engine.query(&format!("SELECT count(*), sum(u.y) FROM few JOIN (SELECT x, x AS y FROM t UNION ALL {side}) AS u ON few.x = u.x")).map(|result| rows(&result));
+        assert_eq!(count("SELECT x, 10 // (x + 1) FROM t").unwrap(), [[Some(20), Some(45 + 27)]]);
+        assert_eq!(count("SELECT x, 10 // (x - 5) FROM t WHERE x <> 5").unwrap()[0][0], Some(19));
+        for side in ["SELECT x, 10 // (x - 5) FROM t", "SELECT x, 10 // (x - 50000) FROM t", "SELECT x, x FROM t WHERE 10 // (x - 50000) < 3"] {
+            assert!(matches!(count(side), Err(runtime::Error::Compiler(Error::DivisionByZero))), "{side}");
+        }
+    }
+}
+
 #[test]
 fn names_and_types() {
     compare_fixed("types", &[

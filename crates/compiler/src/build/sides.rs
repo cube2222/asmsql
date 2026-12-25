@@ -81,7 +81,7 @@ impl Pipelines {
 }
 
 /// What's true for the rows of all tables.
-fn facts(first: usize, sides: &[Side], tables: &[Table], filter: Option<&Expr>) -> Facts {
+pub(super) fn facts(first: usize, sides: &[Side], tables: &[Table], filter: Option<&Expr>) -> Facts {
     let of_column = |number: usize| {
         let known = sides.iter().zip(tables).filter(|(side, _)| side.schema.most_rows > 0).map(|(side, table)| {
             let value = side.columns[number].clone().ordered();

@@ -759,6 +759,39 @@ fn joins_can_be_cancelled_and_fail() {
     }
 }
 
+/// Small tables don't wait for each other. If the first one of them decides about the query, nobody waits for the others.
+#[test]
+fn small_tables_are_read_at_the_same_time() {
+    const SQL: &str = "SELECT count(*), sum(second.x + second.y), sum(third.x + third.y) FROM large, first, second, third WHERE a = first.id AND b = second.id AND c = third.id AND first.x < LIMIT_OF_FIRST";
+    let setup = |delays: [u64; 3], fails: Fails| {
+        let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
+        let mut add = |name: &str, rows: usize, delay: u64, fails: Fails| {
+            let columns = if name == "large" { "range::INTEGER a, range::INTEGER b, range::INTEGER c" } else { "range::INTEGER id, range::INTEGER x, range::INTEGER y" };
+            add_file(&mut engine, name, &format!("SELECT {columns} FROM range({rows})"), Duration::from_millis(delay), fails)
+        };
+        add("large", 20_000, 0, Fails::Never);
+        let files = [add("first", 100, delays[0], fails), add("second", 200, delays[1], Fails::Never), add("third", 300, delays[2], Fails::Never)];
+        (engine, files)
+    };
+
+    let (engine, files) = setup([200; 3], Fails::Never);
+    std::thread::scope(|scope| {
+        let query = scope.spawn(|| engine.query(&SQL.replace("LIMIT_OF_FIRST", "50")).unwrap());
+        wait_until("reading all three", || files.iter().all(|file| file.0.reads.load(SeqCst) > 0));
+        assert_eq!(rows_of_one(&query.join().unwrap()), 50);
+    });
+
+    for (limit, fails) in [("0", Fails::Never), ("50", Fails::Read(3))] {
+        let (engine, files) = setup([0, 2000, 2000], fails);
+        let start = Instant::now();
+        let result = engine.query(&SQL.replace("LIMIT_OF_FIRST", limit)).map(|result| rows_of_one(&result)).map_err(|error| error.to_string());
+        assert_eq!(result, if limit == "0" { Ok(0) } else { Err("slow: connection lost".into()) });
+        // The last column of the others takes about 2 seconds.
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+        wait_until("dropping the reads", || files.iter().all(|file| file.0.reads.load(SeqCst) == 0));
+    }
+}
+
 /// If the rows are sorted by a column of the last table, it starts with the best row groups there as well.
 #[test]
 fn joins_read_the_best_row_groups_first() {

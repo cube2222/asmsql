@@ -74,6 +74,17 @@ For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 
 
 ## DataFusion
 
+### `INTERSECT ALL` and `EXCEPT ALL` ignore how often a row occurs
+
+```sql
+SELECT * FROM (VALUES (1), (1)) INTERSECT ALL SELECT * FROM (VALUES (1));  -- 1 twice, but should be once
+SELECT * FROM (VALUES (1), (1)) EXCEPT ALL SELECT * FROM (VALUES (1));     -- nothing, but should be 1 once
+```
+
+In standard SQL, a row that's in the first query twice and in the second one once is once in both results. DuckDB returns that. (Found on 2026-12-25)
+
+### The same as in DuckDB
+
 - **`NaN` in files from PyArrow,** **nanoseconds compared with the year 3000,** and **errors that no row needs,** all as above.
 
 ## Libraries that write Parquet files

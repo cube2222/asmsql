@@ -10,12 +10,12 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 | | What | State |
 |---|---|---|
-| 1 | **Merge the running agents:** `joins` ([tables and lookups](research/20261224-joins-plan.md#who-builds-what)) and `order` (the choice of the join order) | `order` is [done](research/20261224-joins-plan.md#the-order-as-built) and being merged. `joins` is testing and measuring |
+| 1 | **Merge the running agents:** `joins` ([tables and lookups](research/20261224-joins-plan.md#who-builds-what)) and `order` (the choice of the join order) | `order` is [merged](research/20261224-joins-plan.md#the-order-as-built). `joins` merges its work with that itself, measures some thresholds again, and then reports |
 | 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | Starts after 1, with an agent of its own |
 | 3 | **All other subqueries:** the column "Subqueries" there | Starts at the same time as 2, with another agent |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
 | 5 | **The [JSON type](#10-json-type)** | Has a [detailed plan](research/20261225-json-type-plan.md). Needs the casts from 9 |
-| 6 | **`UNION`** | Needs a detailed plan |
+| 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). After 3 |
 | 7 | **`WITH`,** as far as it's still missing. Simple ones work, and those with groups or used several times come with 3 | |
 | 8 | **[zstd](#6-zstd)** in Parquet files | Running in the workspace `json`, with this [plan](research/20261225-zstd-plan.md). The agent says when the step with the library is done, so that it can be merged early |
 | 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
@@ -40,7 +40,7 @@ Nothing yet.
 
 ### Good to know
 
-- **GitHub** has everything up to "Describe simple subqueries" (`39b8564c`). Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
+- **GitHub** has everything up to the order of joins (`00209e92`). Pushing needs a yes from Kuba each time, except [until 10:15](#right-now-the-action-plan).
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.

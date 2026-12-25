@@ -8,7 +8,7 @@ What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC)
 
 - **We're ahead of DuckDB and DataFusion on all 33 queries,** by 1.38 to 2.82x. With the C library, some were ties.
 - **The trick:** up to four blocks at once on one core. Within a block, each step has to wait for the one before, so the CPU has time for others. The same idea made our first Snappy version fast.
-- **The C library is only used in tests now,** so there's no C code in the engine.
+- **The C library is only used in tests now.**
 - **A bug in our register allocator came up on the way:** a constant that only unreachable code uses could overwrite a parameter. It's fixed, and 390,000 random programs passed after that.
 
 [All results](research/20261225-zstd-plan.md#results)

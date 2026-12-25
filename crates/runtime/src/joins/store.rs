@@ -8,8 +8,8 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, Stage, StoredStage};
-use std::slice::from_raw_parts;
+use compiler::{ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, Stage, StoredStage, Text};
+use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// What all threads share.
 pub struct Shared<'a> {
@@ -47,101 +47,173 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// Memory that grows, and counts towards the limit of the query.
-pub struct Buffer<'a> {
-    pub bytes: Vec<u8>,
-    memory: &'a QueryMemory,
-    reservation: Option<Reservation<'a>>,
-}
+/// A thread puts its rows into chunks, which never move. The first one has room for a few batches, and each one is twice as large as
+/// the one before, up to this many rows. They are also what threads share the work by when all rows are there.
+const LARGEST_CHUNK: usize = 1 << 16;
+const FIRST_CHUNK: usize = 2 * BATCH;
 
-impl<'a> Buffer<'a> {
-    fn new(memory: &'a QueryMemory) -> Self {
-        Buffer { bytes: vec![], memory, reservation: None }
-    }
-
-    fn add(&mut self, bytes: &[u8]) -> Result<()> {
-        let len = self.bytes.len() + bytes.len();
-        if len > self.bytes.capacity() {
-            let size = len.max(2 * self.bytes.capacity()).max(1 << 12);
-            let reservation = self.memory.reserve(size)?;
-            let mut larger = Vec::with_capacity(size);
-            larger.extend_from_slice(&self.bytes);
-            (self.bytes, self.reservation) = (larger, Some(reservation));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
-    }
+/// Some rows of a thread.
+pub struct Chunk<'a> {
+    pub rows: usize,
+    room: usize,
+    /// The numbers of each key, one row after the other.
+    pub keys: Vec<i64>,
+    /// The smallest and largest value of each of these numbers.
+    pub ranges: Vec<(i64, i64)>,
+    pub columns: Vec<Values>,
+    _reservation: Reservation<'a>,
 }
 
 /// The values of something that is stored.
-pub struct Values<'a> {
+pub struct Values {
     pub kept: Kept,
-    pub values: Buffer<'a>,
-    /// A byte for each row, which is 0 if it's null. Empty if there's no null so far.
-    pub present: Buffer<'a>,
+    pub values: Vec<u8>,
+    /// A byte for each row, which is 0 if it's null. Empty if there's no null in the chunk.
+    pub present: Vec<u8>,
 }
 
 /// The rows of a thread.
 pub struct Rows<'a> {
-    pub count: usize,
-    pub keys: Buffer<'a>,
-    pub columns: Vec<Values<'a>>,
+    pub chunks: Vec<Chunk<'a>>,
     /// All strings of the keys and the values that don't fit into 16 bytes.
     pub texts: Texts<'a>,
 }
 
-impl<'a> Values<'a> {
-    fn add(&mut self, column: ColumnBatch, count: usize, before: usize, texts: &mut Texts<'a>) -> Result<()> {
-        let is_present = |row: usize| column.valid.is_null() || unsafe { *column.valid.add(row / 8) } >> (row % 8) & 1 == 1;
-        if !column.valid.is_null() || !self.present.bytes.is_empty() {
-            if self.present.bytes.is_empty() {
-                self.present.add(&vec![1; before])?;
-            }
-            self.present.add(&(0..count).map(|row| is_present(row) as u8).collect::<Vec<u8>>())?;
-        }
-        let ty = self.kept.stored();
-        if ty != ColumnType::Text {
-            return self.values.add(unsafe { from_raw_parts(column.values, count * ty.width()) });
-        }
-        // What's in place of a null can have an address without a string.
-        let text = |row: usize| if is_present(row) { unsafe { column.values.cast::<[i64; 2]>().add(row).read_unaligned() } } else { [0; 2] };
-        let mut numbers: Vec<i64> = (0..count).flat_map(text).collect();
-        unsafe { texts.keep_all(&mut numbers, 2, 0)? };
-        self.values.add(bytes_of(&numbers))
+impl<'a> Chunk<'a> {
+    fn new(room: usize, shared: &Shared, memory: &'a QueryMemory) -> Result<Self> {
+        let width = shared.key.rows.width;
+        let size = |kept: &Kept| kept.stored().width() + 1;
+        let reservation = memory.reserve(room * (width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
+        let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
+        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], columns: columns.collect(), _reservation: reservation })
     }
 }
 
-fn bytes_of(numbers: &[i64]) -> &[u8] {
-    unsafe { from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) }
+#[cfg(test)]
+impl<'a> Chunk<'a> {
+    /// Rows that only have a key, given its numbers.
+    pub fn with_keys(keys: Vec<i64>, width: usize, memory: &'a QueryMemory) -> Self {
+        let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
+        let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
+        Chunk { rows, room: rows, keys, ranges, columns: vec![], _reservation: memory.reserve(0).unwrap() }
+    }
+}
+
+/// Strings of a batch that were copied already, each one with its copy. Many columns only have a few different ones, which come from
+/// a dictionary, and then have the same address. In the next batch, something else can be there.
+struct Copied {
+    texts: [(Text, Text); 1 << COPIED_BITS],
+    /// How many batches of the column to go without this, because most strings weren't in there.
+    pause: usize,
+}
+
+const COPIED_BITS: usize = 8;
+const PAUSE: usize = 32;
+const NO_TEXT: Text = Text { first: 0, rest: 0 };
+
+impl Copied {
+    fn new() -> Copied {
+        Copied { texts: [(NO_TEXT, NO_TEXT); 1 << COPIED_BITS], pause: 0 }
+    }
+
+    /// Replaces strings by copies that stay.
+    ///
+    /// # Safety
+    /// There have to be strings at their addresses.
+    unsafe fn keep_all(&mut self, all: &mut [Text], texts: &mut Texts) -> Result<()> {
+        self.texts.fill((NO_TEXT, NO_TEXT));
+        let mut new = 0;
+        for text in all.iter_mut().filter(|text| text.has_address()) {
+            let place = text.rest.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - COPIED_BITS);
+            let (known, copy) = &mut self.texts[place as usize];
+            if *known != *text {
+                (*known, *copy) = (*text, unsafe { texts.keep(*text)? });
+                new += 1;
+            }
+            *text = *copy;
+        }
+        self.pause = if new * 2 > all.len() { PAUSE } else { 0 };
+        Ok(())
+    }
+}
+
+impl Values {
+    /// Adds the values of some rows. There are already `before` in the chunk, which has room for `room`.
+    fn add(&mut self, column: ColumnBatch, count: usize, before: usize, room: usize, texts: &mut Texts, copied: Option<&mut Copied>) -> Result<()> {
+        let is_present = |row: usize| column.valid.is_null() || unsafe { *column.valid.add(row / 8) } >> (row % 8) & 1 == 1;
+        if !column.valid.is_null() || !self.present.is_empty() {
+            if self.present.is_empty() {
+                self.present.reserve_exact(room);
+                self.present.resize(before, 1);
+            }
+            self.present.extend((0..count).map(|row| is_present(row) as u8));
+        }
+        let ty = self.kept.stored();
+        let Some(copied) = copied else {
+            self.values.extend_from_slice(unsafe { from_raw_parts(column.values, count * ty.width()) });
+            return Ok(());
+        };
+        // What's in place of a null can have an address without a string.
+        let mut own = [NO_TEXT; BATCH];
+        let own = &mut own[..count];
+        unsafe { own.as_mut_ptr().copy_from_nonoverlapping(column.values.cast(), count) };
+        if !column.valid.is_null() {
+            own.iter_mut().enumerate().filter(|(row, _)| !is_present(*row)).for_each(|(_, text)| *text = NO_TEXT);
+        }
+        if copied.pause == 0 {
+            unsafe { copied.keep_all(own, texts)? };
+        } else {
+            copied.pause -= 1;
+            unsafe { texts.keep_all(numbers_of(own), 2, 0)? };
+        }
+        self.values.extend_from_slice(unsafe { from_raw_parts(own.as_ptr().cast(), size_of_val(own)) });
+        Ok(())
+    }
+}
+
+fn numbers_of(texts: &mut [Text]) -> &mut [i64] {
+    unsafe { from_raw_parts_mut(texts.as_mut_ptr().cast(), 2 * texts.len()) }
 }
 
 /// The end of a scan whose rows are stored. They stay for longer than the scan.
 pub struct Worker<'a, 'm> {
     shared: &'a Shared<'a>,
     batch: Batch<'a>,
+    memory: &'m QueryMemory,
     pub rows: Rows<'m>,
+    /// For each column with text.
+    copied: Vec<Option<Box<Copied>>>,
     keys: Vec<i64>,
     numbers: Vec<u32>,
 }
 
 impl<'a, 'm> Worker<'a, 'm> {
     pub fn new(shared: &'a Shared<'a>, batch: Batch<'a>, memory: &'m QueryMemory) -> Self {
-        let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Buffer::new(memory), present: Buffer::new(memory) }).collect();
-        let rows = Rows { count: 0, keys: Buffer::new(memory), columns, texts: Texts::new(memory) };
-        Worker { shared, batch, rows, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP] }
+        let rows = Rows { chunks: vec![], texts: Texts::new(memory) };
+        let copied = shared.columns.iter().map(|(_, kept)| (kept.stored() == ColumnType::Text).then(|| Box::new(Copied::new()))).collect();
+        Worker { shared, batch, memory, rows, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP] }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
-        let Worker { shared, batch, rows, keys, numbers } = self;
-        for ((position, _), values) in shared.columns.iter().zip(&mut rows.columns) {
-            values.add(batch.column(source, *position)?, count, rows.count, &mut rows.texts)?;
+        let Worker { shared, batch, memory, rows: Rows { chunks, texts }, copied, keys, numbers } = self;
+        if chunks.last().is_none_or(|chunk| chunk.room - chunk.rows < count) {
+            let room = chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
+            chunks.push(Chunk::new(room, shared, memory)?);
+        }
+        let Chunk { rows, room, keys: stored, ranges, columns, .. } = chunks.last_mut().expect("it was just added");
+        for (((position, _), values), copied) in shared.columns.iter().zip(columns).zip(copied) {
+            values.add(batch.column(source, *position)?, count, *rows, *room, texts, copied.as_deref_mut())?;
         }
         batch.with_columns(source, shared.key.reads(), |columns| unsafe { shared.key.run(columns, count, numbers, keys) })?;
         let width = shared.key.rows.width;
         debug_assert_eq!(keys.len(), count * width, "a filter has removed all rows without a key");
-        shared.key.rows.texts.iter().try_for_each(|at| unsafe { rows.texts.keep_all(keys, width, *at) })?;
-        rows.keys.add(bytes_of(keys))?;
-        rows.count += count;
+        shared.key.rows.texts.iter().try_for_each(|at| unsafe { texts.keep_all(keys, width, *at) })?;
+        for (at, range) in ranges.iter_mut().enumerate() {
+            let widen = |(min, max): (i64, i64), number: &i64| (min.min(*number), max.max(*number));
+            *range = if width == 1 { keys.iter().fold(*range, widen) } else { keys.iter().skip(at).step_by(width).fold(*range, widen) };
+        }
+        stored.extend_from_slice(keys);
+        *rows += count;
         Ok(())
     }
 }

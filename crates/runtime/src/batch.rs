@@ -198,6 +198,8 @@ pub struct Filters<'a> {
     filters: Vec<Filter<'a>>,
     /// Which columns are needed after all filters.
     needed_after: Vec<bool>,
+    /// For each lookup, whether something needs to know which keys match. For others, it's enough that there is one.
+    needs_matches: Vec<bool>,
     /// How many of the first ones can run in any order, and what's known about them.
     any_order: usize,
     order: Shared,
@@ -245,12 +247,14 @@ impl<'a> Filters<'a> {
             comparison.iter().flat_map(|(_, columns)| columns).for_each(|column| needed[*column] = true);
         }
         let (any_order, count) = (scan.any_order + lookups.len(), lookups.len());
+        let is_match_read = |position: usize| joined.iter().any(|joined| matches!(joined, Joined::Row { rows, .. } if *rows == position));
+        let needs_matches = (scan.columns.len()..).take(count).map(|position| needed[position] || is_match_read(position)).collect();
         let mut filters: Vec<Filter> = scan.filters.iter().map(|filter| Filter::Condition(BatchKernel::new(filter))).collect();
         let lookups = lookups.into_iter().enumerate().map(|(number, lookup)| Filter::Lookup(number, lookup));
         filters.splice(scan.any_order..scan.any_order, lookups);
         let time = |filter: &Filter| {
             let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
-            reads + if let Filter::Lookup(..) = filter { LOOKUP } else { 0.0 }
+            reads + if let Filter::Lookup(_, lookup) = filter { lookup.guess() } else { 0.0 }
         };
         let order = Shared::new(filters[..any_order].iter().map(time));
         let of_joined = |joined: &Joined| if let Joined::Comparison(op, columns) = joined { Some((*op, *columns)) } else { None };
@@ -258,6 +262,7 @@ impl<'a> Filters<'a> {
         Filters {
             filters,
             needed_after: needed,
+            needs_matches,
             any_order,
             order,
             comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
@@ -281,16 +286,33 @@ impl<'a> Filters<'a> {
     }
 }
 
-/// Roughly how many nanoseconds it takes to look up a key, only for the first few batches.
-const LOOKUP: f64 = 10.0;
-
-/// The same for reading a value.
+/// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
         (Some(TextFunction::Like(_)), _) => 10.0,
         (Some(TextFunction::Regex(_)), _) => 30.0,
         (Some(_), _) | (_, Some(_)) => 4.0,
         _ => 1.0,
+    }
+}
+
+/// Copies the values at some positions to the start of a buffer, which needs room for 7 more.
+///
+/// # Safety
+/// There have to be values at all of these positions.
+pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: &[u32], to: &mut [u8]) {
+    let kernel = decode(Decoder::Gather { ty });
+    let (groups, rest) = positions.as_chunks::<ROWS_PER_STEP>();
+    let (many, last) = to.split_at_mut(groups.len() * ROWS_PER_STEP * ty.width());
+    if !groups.is_empty() {
+        unsafe { kernel(from, groups.len(), groups.as_ptr().cast_mut().cast(), many.as_mut_ptr()) };
+    }
+    if let Some(first) = rest.first() {
+        // The kernel always takes 8 of them.
+        let mut group = [*first; ROWS_PER_STEP];
+        group[..rest.len()].copy_from_slice(rest);
+        assert!(last.len() >= ROWS_PER_STEP * ty.width());
+        unsafe { kernel(from, 1, group.as_mut_ptr().cast(), last.as_mut_ptr()) };
     }
 }
 
@@ -302,11 +324,10 @@ pub struct Picked {
 }
 
 impl Picked {
-    /// Picks the values at some positions. After these come 7 more that are 0.
+    /// Picks the values at some positions.
     pub fn pick(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
-        let groups = positions.len().div_ceil(ROWS_PER_STEP);
         self.values.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
-        unsafe { decode(Decoder::Gather { ty })(from.values, groups, positions.as_ptr().cast_mut().cast(), self.values.as_mut_ptr()) };
+        unsafe { gather(ty, from.values, positions, &mut self.values) };
         if from.valid.is_null() {
             return ColumnBatch { values: self.values.as_ptr(), valid: null() };
         }
@@ -511,7 +532,8 @@ impl<'a> Batch<'a> {
             }
             Filter::Lookup(lookup_number, lookup) => {
                 let (count, buffers) = (self.count(), &mut self.lookups[*lookup_number]);
-                let kept = unsafe { lookup.run(&mut self.columns, count, self.left.as_deref(), &mut self.numbers, buffers)? };
+                let needs_matches = filters.needs_matches[*lookup_number];
+                let kept = unsafe { lookup.run(&mut self.columns, count, self.left.as_deref(), &mut self.numbers, needs_matches, buffers)? };
                 // From here on, this is like a column that was read for all rows.
                 let matches = ColumnBatch { values: buffers.matches.as_ptr().cast(), valid: null() };
                 self.whole[self.types.len() - filters.joined.len() - self.lookups.len() + lookup_number] = Some(matches);
@@ -552,7 +574,7 @@ impl<'a> Batch<'a> {
             let first_joined = self.types.len() - self.filters.joined.len();
             if let Some(Joined::Row { rows, values, ty }) = column.checked_sub(first_joined).map(|number| &self.filters.joined[number]) {
                 self.load(source, &[*rows], position)?;
-                // Nobody else looks at these while the slice exists. After them come some more, which are also numbers of rows.
+                // Nobody else looks at these while the slice exists.
                 let rows = unsafe { from_raw_parts(self.columns[*rows].values.cast::<u32>(), self.count()) };
                 self.columns[column] = self.picked[column].pick(*values, *ty, rows);
                 continue;

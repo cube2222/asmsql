@@ -9,20 +9,28 @@
 //!
 //! 1. A table is read, and only the rows are left that pass its filter and have a match in the tables that it looks up
 //!    (`lookup.rs`). That happens in [`Batch`](crate::batch::Batch), where a lookup is one of the filters. It only writes down the
-//!    first matching row, and nothing is copied yet.
-//! 2. These rows are stored, together with the numbers of the matching ones in other tables, and get a hash table.
+//!    number of the matching key, and nothing is copied yet.
+//! 2. These rows are stored, together with the numbers of the matching keys in other tables (`table.rs`), and an index to find them by
+//!    their own key: a bitmap or a hash table (`index.rs`).
 //! 3. What to read next is decided after every table, by a rule that can ask for estimates (`estimates.rs`).
 //! 4. For the last table, `copies.rs` makes all combinations of a row and its matches, and gets the columns of the stored tables.
 //!    Every row that arrives there has a match everywhere, so none of this work is thrown away. Unless there's a condition that no
 //!    lookup can check.
 
 mod across;
+mod building;
 mod copies;
 mod estimates;
+mod filter;
+mod hash_tables;
+mod index;
 mod lookup;
+mod places;
 mod store;
 mod table;
 
+pub use filter::KeyFilters;
+pub use index::Tables;
 pub use lookup::{Lookup, LookupBuffers};
 
 use crate::{
@@ -50,13 +58,21 @@ pub struct JoinOptions {
     /// How many rows can be stored in the time that it takes to look at some rows of a table. It's only worth it if a wrong choice
     /// could store more than that.
     pub sample_price: usize,
+    pub tables: Tables,
+    pub filters: KeyFilters,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
 
 impl Default for JoinOptions {
     fn default() -> Self {
-        JoinOptions { rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)), sample_price: 50_000, hash_mask: u64::MAX }
+        JoinOptions {
+            rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)),
+            sample_price: 150_000,
+            tables: Tables::Adaptive,
+            filters: KeyFilters::Adaptive,
+            hash_mask: u64::MAX,
+        }
     }
 }
 
@@ -139,7 +155,7 @@ impl Run<'_> {
         let workers = engine.scan(&self.tables[stage.table], &plan.scan, Part::All, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
 
-        let table = StoredTable::new(rows, &plan.key, engine.options.joins.hash_mask, memory, cancel)?;
+        let table = StoredTable::new(rows, &plan.key, &engine.options, memory, cancel)?;
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
         STORED.fetch_add(table.rows, Relaxed);
         // Strings take two numbers.
@@ -149,7 +165,7 @@ impl Run<'_> {
             Some((*key, at))
         });
         let key_values = places.filter_map(|(key, at)| Some((key, table.key_values(at)?))).collect();
-        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, key_values, columns });
+        self.finished.push(Finished { stage: stage.clone(), rows: table.rows, most_matches: table.most_matches, lookup_time: table.index.guess(), key_values, columns });
         self.stored.push((stage.table, table));
         Ok(self.finished.last().expect("it was just added").rows)
     }

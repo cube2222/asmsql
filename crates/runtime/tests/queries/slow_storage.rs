@@ -1,6 +1,6 @@
 //! Reads from a fake storage that is slow and answers out of order, like a remote one would.
 
-use crate::common::*;
+use crate::{common::*, orders::with_last};
 use futures_util::future::try_join_all;
 use runtime::{BoxFuture, Cancel, End, Engine, Error, JoinOptions, Options, QueryResult, Storage};
 use std::{
@@ -560,18 +560,17 @@ fn joins_only_read_what_they_need() {
         [after[0] - before[0], after[1] - before[1]]
     };
     let all = ROWS.div_ceil(2048);
-    // The keys are all that's needed to find out which rows match.
-    assert_eq!(read("SELECT count(*) FROM t, small WHERE t.a = small.a"), [all, 2]);
-    assert_eq!(read("SELECT sum(v) FROM t JOIN small USING (a)"), [2 * all, 2]);
-    assert_eq!(read("SELECT s, count(*) FROM t JOIN small USING (a) GROUP BY s"), [all, 4]);
-    assert_eq!(read("SELECT count(*) FROM t JOIN small USING (a) WHERE n = 5"), [all, 4]);
-    // Only one row group can have such rows.
+    // The keys are all that's needed to find out which rows match. The large table only has those of the small one's first row group.
+    assert_eq!(read("SELECT count(*) FROM t, small WHERE t.a = small.a"), [all, 1]);
+    assert_eq!(read("SELECT sum(v) FROM t JOIN small USING (a)"), [2 * all, 1]);
+    assert_eq!(read("SELECT s, count(*) FROM t JOIN small USING (a) GROUP BY s"), [all, 2]);
+    assert_eq!(read("SELECT count(*) FROM t JOIN small USING (a) WHERE n = 5"), [all, 2]);
     assert_eq!(read("SELECT count(*) FROM t JOIN small ON t.a = small.a WHERE small.a < 10"), [all, 1]);
     // Without a row on one side, nothing has to be read of the other one.
     assert_eq!(read("SELECT count(*), max(v) FROM t JOIN small USING (a) WHERE s = 'text 5x'"), [0, 2]);
     assert_eq!(read("SELECT a, v FROM t JOIN small USING (a) WHERE small.a < 0"), [0, 0]);
     assert_eq!(read("SELECT a, v FROM t JOIN small USING (a) LIMIT 0"), [0, 0]);
-    assert_eq!(read("SELECT v, max(s) FROM t JOIN small USING (a) WHERE s LIKE '%none' GROUP BY v ORDER BY v LIMIT 5"), [0, 4]);
+    assert_eq!(read("SELECT v, max(s) FROM t JOIN small USING (a) WHERE s LIKE '%none' GROUP BY v ORDER BY v LIMIT 5"), [0, 2]);
 }
 
 /// The keys of a finished table say which row groups of the others can have a match.
@@ -603,6 +602,28 @@ fn finished_tables_skip_row_groups() {
     // What a condition says about one of them counts for both.
     assert_eq!(read("SELECT count(*) FROM sorted JOIN small ON i = small.a WHERE i BETWEEN 2100 AND 2200"), (101, 1));
     assert_eq!(files[0].0.reads.load(SeqCst), 0);
+}
+
+/// The smallest and largest key of a table are known from the start, so others can use them before it's read.
+#[test]
+fn whole_tables_skip_row_groups() {
+    let joins = JoinOptions { rule: with_last(1), ..Default::default() };
+    let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+    let rows = format!("SELECT range::INTEGER i, (range + 0.5)::DOUBLE f, -range::BIGINT n FROM range({ROWS})");
+    let sorted = add_file(&mut engine, "sorted", &rows, Duration::ZERO, Fails::Never);
+    add_file(&mut engine, "middle", "SELECT (5000 + range)::BIGINT k, range::DOUBLE f, NULL::INTEGER e FROM range(1000)", Duration::ZERO, Fails::Never);
+    let read = |sql: &str| {
+        let before = sorted.0.finished.load(SeqCst);
+        let result = rows_of_one(&engine.query(sql).unwrap());
+        (result, sorted.0.finished.load(SeqCst) - before)
+    };
+    // Row groups have 2048 rows.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN middle ON i = k"), (1000, 1));
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN middle ON i = k WHERE i < 5010"), (10, 1));
+    // They have nothing in common.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN middle ON n = k"), (0, 0));
+    // There could be NaN in some row group, which files don't have to mention.
+    assert_eq!(read("SELECT count(*) FROM sorted JOIN middle ON sorted.f = middle.f + 0.5"), (1000, ROWS.div_ceil(2048)));
 }
 
 /// A sample only reads some of the row groups, and only if it's worth it.

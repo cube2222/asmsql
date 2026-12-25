@@ -7,7 +7,7 @@
 //! Texts have another one, whose results then go into this one like any other number.
 
 use crate::{SHORT_TEXT, Text, generate::first_bytes, text::{address, length}};
-use backend::{B16, Builder, Cond, D2, Function, P, Q, Val, Var, X, aes_round};
+use backend::{B16, Builder, Cond, D2, Function, Label, P, Q, Val, Var, X, aes_round};
 use std::array::from_fn;
 
 pub const MULTIPLIER: u32 = 0x9e37_79b1;
@@ -69,20 +69,12 @@ pub fn of_text(text: &[u8]) -> i32 {
 pub fn of_texts() -> Function {
     let mut f = Builder::new();
     let (input, left, out) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
-    let (long, finish, done) = (f.label(), f.label(), f.label());
+    let done = f.label();
     let hash = TextHash::new(&mut f);
     f.branch_zero(left, done);
 
     let next = f.place_here();
-    let text = f.ldr_q(input, 0);
-    let text = f.variable(text.cast::<B16>());
-    let len = f.ldr_w(input, 0);
-    let len = f.variable(len);
-    f.branch_x_imm(len, Cond::Above, SHORT_TEXT, long);
-    hash.start_short(&mut f, text.fixed());
-
-    f.place(finish);
-    let result = hash.finish(&mut f);
+    let (result, long) = hash.hash_at(&mut f, input);
     f.str_w(result, out, 0);
     for (pointer, by) in [(input, size_of::<Text>()), (out, 4)] {
         let after = f.add_p_imm(pointer, by);
@@ -92,13 +84,7 @@ pub fn of_texts() -> Function {
     f.set(left, fewer);
     f.branch_not_zero(left, next);
     f.jump(done);
-
-    f.place(long);
-    let at = f.ldr_p(input, 8);
-    let at = f.variable(at);
-    let first = f.dup_lane_2d(text.fixed().cast(), 0);
-    hash.start_long(&mut f, first, at, len);
-    f.jump(finish);
+    hash.place(&mut f, long);
 
     f.place(done);
     let ok = f.mov_x_imm(0);
@@ -125,18 +111,54 @@ pub fn emit_text(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
     hash.start_long(f, first, at, len);
 
     f.place(finish);
-    hash.finish(f)
+    let result = hash.finish(f);
+    f.smov_x_s(result.cast())
 }
 
 /// The hash of a text in generated code. It's either a short one, or one with an address.
-struct TextHash {
+pub struct TextHash {
     keys: [Val<B16>; REGISTERS],
     state: Var<B16>,
 }
 
+/// The code for a long text in a loop, which still has to be placed after it. So short ones don't have to jump over that.
+pub struct LongText {
+    text: Var<B16>,
+    len: Var<X>,
+    address: Var<P>,
+    start: Label,
+    finish: Label,
+}
+
 impl TextHash {
-    fn new(f: &mut Builder) -> Self {
+    pub fn new(f: &mut Builder) -> Self {
         TextHash { keys: KEYS.map(|key| f.constant::<D2>(key).cast::<B16>()), state: f.uninitialized() }
+    }
+
+    /// The hash of a text, given where its two numbers are. All 64 bits are usable, and the low half is what [`of_text`] returns.
+    /// This starts new blocks.
+    pub fn hash_at(&self, f: &mut Builder, address: Var<P>) -> (Val<X>, LongText) {
+        let (start, finish) = (f.label(), f.label());
+        let text = f.ldr_q(address, 0);
+        let text = f.variable(text.cast::<B16>());
+        let len = f.ldr_w(address, 0);
+        let len = f.variable(len);
+        f.branch_x_imm(len, Cond::Above, SHORT_TEXT, start);
+        self.start_short(f, text.fixed());
+
+        f.place(finish);
+        let result = self.finish(f);
+        (f.fmov_x_d(result.cast()), LongText { text, len, address, start, finish })
+    }
+
+    /// Places the code for a long text. Nothing continues here.
+    pub fn place(&self, f: &mut Builder, LongText { text, len, address, start, finish }: LongText) {
+        f.place(start);
+        let at = f.ldr_p(address, 8);
+        let at = f.variable(at);
+        let first = f.dup_lane_2d(text.fixed().cast(), 0);
+        self.start_long(f, first, at, len);
+        f.jump(finish);
     }
 
     /// Takes both of its numbers.
@@ -180,11 +202,10 @@ impl TextHash {
         f.set(self.state, mixed);
     }
 
-    /// The hash, with its sign.
-    fn finish(&self, f: &mut Builder) -> Val<X> {
+    /// The first 32 bits are the hash that [`of_text`] returns.
+    fn finish(&self, f: &mut Builder) -> Val<B16> {
         let mixed = f.aes_16b(self.state, self.keys[1]);
-        let mixed = f.aes_16b(mixed, self.keys[2]);
-        f.smov_x_s(mixed.cast())
+        f.aes_16b(mixed, self.keys[2])
     }
 }
 

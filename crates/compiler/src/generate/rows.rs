@@ -874,7 +874,7 @@ impl Generator<'_> {
             for &at in &rests {
                 let other = load(f, group, fields[at]);
                 let other = f.variable(other);
-                texts::branch_if_different(f, keys[at - 1], [other, keys[at]], collision);
+                texts::branch_if_different(f, keys[at - 1], [other, keys[at]], false, collision);
             }
             f.place(found);
             self.search = Some(Search { collision, compare, empty: Some(Empty { keys, empty, found }) });
@@ -897,7 +897,7 @@ impl Generator<'_> {
             let other = load(f, group, fields[at]);
             let kept = f.select_x(marker, Cond::Eq, zero, keys[at].fixed(), other);
             let kept = f.variable(kept);
-            texts::branch_if_different(f, keys[at - 1], [kept, keys[at]], collision);
+            texts::branch_if_different(f, keys[at - 1], [kept, keys[at]], false, collision);
             keys[at] = kept;
         }
         let is_new = f.compare_x(marker, Cond::Eq, zero);

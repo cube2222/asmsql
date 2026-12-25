@@ -28,7 +28,7 @@ mod zstd;
 pub use batch::Filtering;
 pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Schema, Stage, Type};
 pub use groups::{GroupOptions, Strategy};
-pub use joins::{JoinOptions, JoinedRows};
+pub use joins::{JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};

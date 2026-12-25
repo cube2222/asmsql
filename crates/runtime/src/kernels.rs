@@ -2,7 +2,7 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    ConvertFn, Converter, DecodeFn, Decoder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, csv,
+    ConvertFn, Converter, CopyFn, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, copy_matches, csv,
     json::{self, JsonFindFn, JsonFinder, UnescapeFn},
 };
 use std::{
@@ -118,16 +118,28 @@ pub fn sorter(sorter: Sorter) -> SortFn {
     unsafe { shared(&KERNELS, sorter, Sorter::generate) }
 }
 
+/// The kernel that finds keys in the stored tables of joins. The first caller generates it.
+pub fn key_finder(finder: KeyFinder) -> KeyFindFn {
+    static KERNELS: Shared<KeyFinder> = LazyLock::new(Default::default);
+    unsafe { shared(&KERNELS, finder, |finder| finder.generate()) }
+}
+
+/// The kernel that makes a list of all rows with some keys. The first caller generates it.
+pub fn match_copier() -> CopyFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(copy_matches)).function() }
+}
+
 type Shared<K> = LazyLock<RwLock<HashMap<K, Kernel>>>;
 
 /// The kernel for something that there can be many of. They are never dropped.
 ///
 /// # Safety
 /// See [`Kernel::function`].
-unsafe fn shared<K: Copy + Eq + Hash, F: Copy>(kernels: &Shared<K>, key: K, generate: fn(K) -> Function) -> F {
+unsafe fn shared<K: Clone + Eq + Hash, F: Copy>(kernels: &Shared<K>, key: K, generate: fn(K) -> Function) -> F {
     if let Some(kernel) = kernels.read().unwrap().get(&key) {
         return unsafe { kernel.function() };
     }
     let mut kernels = kernels.write().unwrap();
-    unsafe { kernels.entry(key).or_insert_with(|| compile(|| generate(key))).function() }
+    unsafe { kernels.entry(key.clone()).or_insert_with(|| compile(|| generate(key))).function() }
 }

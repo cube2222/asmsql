@@ -279,6 +279,11 @@ fn join_queries(queries: &mut Vec<Query>) {
         ("16 matches", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON l.few = m.few WHERE l.a < 100000"),
         ("three tables, group", "SELECT s.name, sum(v), max(m.w) FROM {large} l JOIN {medium} m ON l.medium_id = m.id JOIN {small} s ON l.small_id = s.id GROUP BY s.name"),
         ("rows", "SELECT m.name, l.v FROM {large} l JOIN {medium} m ON l.medium_id = m.id WHERE l.a < 10000"),
+        ("two keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON l.medium_id = m.id AND l.wide = m.wide"),
+        ("skewed keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON CASE WHEN l.a < 500000 THEN 7 ELSE l.wide END = m.wide"),
+        ("null keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON CASE WHEN l.a < 300000 THEN l.medium_id END = m.id"),
+        ("short text keys", "SELECT sum(v * w), count(*) FROM {large} l JOIN {medium} m ON substring(l.name, 17, 12) = substring(m.name, 17, 12)"),
+        ("two large tables", "SELECT count(*), sum(a.v) FROM {large} a JOIN {large} b ON a.rare = b.rare"),
     ] {
         add(name, sql, joined());
     }

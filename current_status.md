@@ -36,11 +36,10 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### For Kuba afterwards
 
-- **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have choices that nobody agreed to yet. The most visible one: comparing JSON with text looks for strings, so `m = '5'` finds `"5"` and not the number 5, unlike in DuckDB.
-- **`n->>'x'::INTEGER` casts the field,** because `->` and `->>` come before `::` for us. In DuckDB, it casts `'x'`, so there, it needs brackets. Queries with brackets mean the same in both.
+- **The plans** for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md) have more choices that nobody agreed to yet. They're marked with "(Claude)".
+- **Decided on 2026-12-25:** (Kuba) `n->>'x'::INTEGER` casts the field. A cast or calculation that fails in a join condition is an error, and so is comparing JSON with a number if the value can't be one. Comparing it with text reads the text as JSON, as in DuckDB. The JSON agent is building all of that.
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
-- **More choices for JSON,** from Claude: `n->'x' > 5` is null if the value isn't a number. DuckDB fails there, and DataFusion has no type for JSON, and can't read a file at all where a field has objects and numbers. Kuba finds null fair. `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files.
-- **A cast that fails in the condition of a join,** for example `ON a.text::BIGINT = b.id` with a text that isn't a number: DuckDB 2.0.1 and DataFusion 56 both fail there. The JSON agent built it as no match, which isn't merged. Claude suggests an error as well, since `TRY_CAST` is there for the other. It'd cost little: only rows that pass their own table's conditions would count, and the scan compares one more number per row. The same question goes for calculations that overflow in such a condition, which have no match today. **Kuba decides.**
+- **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files.
 - **New packages:** `sqlparser_derive`, and `zstd-safe` for tests, which builds the usual C library.
 - **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
@@ -50,7 +49,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 ### Good to know
 
-- **GitHub** has everything up to fast ranges, the faster median, and the first step of the JSON type. `main` on this machine also has the second one, and aggregates with an inequality. Pushing needs a yes from Kuba each time.
+- **GitHub** has everything up to aggregates with an inequality, and the second step of the JSON type. Pushing needs a yes from Kuba each time.
 - **Merging:** rebase the agent's commits onto `main` (or make a merge commit, if every commit has conflicts), run `scripts/test.sh`, review, test what both sides changed together, write the notes, and move `main`.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
 - **Scripts that aren't checked in:** `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.

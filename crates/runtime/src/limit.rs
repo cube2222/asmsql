@@ -15,6 +15,11 @@ impl QueryMemory {
         QueryMemory { used: AtomicUsize::new(0), limit }
     }
 
+    /// Whether more than half of it is in use.
+    pub fn is_scarce(&self) -> bool {
+        self.used.load(Relaxed) > self.limit / 2
+    }
+
     pub fn reserve(&self, bytes: usize) -> Result<Reservation<'_>> {
         let reservation = Reservation { memory: self, bytes };
         let used = self.used.fetch_add(bytes, Relaxed) + bytes;

@@ -26,6 +26,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Register allocation is one pass per loop. Long-lived values keep a register for the whole loop, and short-lived ones take any free register until their last use.
 - A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes. The same goes for each group of a `GROUP BY`, even if `HAVING` would remove it. There, sums take 128 bits, or 64 if statistics prove that's enough. Tables in memory have min/max statistics for this as well.
 - Arithmetic on integers and decimals that overflows is an error too, such as `a + 1` for the largest integer. The check is left out where statistics prove that it can't happen. A row that a filter removes never causes an error.
+- An expression means the same everywhere. So a cast or calculation that fails in the condition of a join is an error as well, and doesn't just mean that there's no match. That's for every row that passes the conditions of its own table. For no match, there's `TRY_CAST`. Conditions in `WHERE` only fail for rows that have a match everywhere, because a join is a condition that can remove a row, like any other.
 - `avg` returns a 64-bit float. Its sum is exact and may be larger than 64 bits, and it's only divided at the end.
 - Strings take 16 bytes everywhere: the length, and then either the whole string if it has at most 12 bytes, or its first 4 bytes and an address.
 - Decisions that depend on the data are made while a query runs, from what was measured, and not from what a benchmark happens to need. For example, in which order filters run, and whether an expensive one skips the rows that are already gone.
@@ -77,7 +78,10 @@ This file is written by Agents based on decisions made in conversations. Only de
 - The parser is generated for these types, and may rely on them. If a later value doesn't fit, the query may fail or even crash with a good error message, or return anything for that value. It must never access memory that isn't ours. Fields that aren't in the sample don't exist.
 - Fields that a query doesn't use shouldn't cost anything. After the last one that's needed in a line, the reader goes straight to the next line. So it doesn't notice if the rest of a line is broken.
 - Up to that field, broken lines in JSON are an error, such as with a missing comma, or if a line was cut off. The check may miss some unusual cases, such as misspelled words in fields that aren't needed, but it's worth some speed.
-- Nested JSON is read as text, and so are fields with several types, whose strings keep their quotes. Both get a JSON type later. Empty fields in CSV are null, also `""`. A number with a fraction in a column of whole numbers is rounded.
+- Nested JSON always has the type `JSON`, and so do fields with several types. Nested objects don't get types for their fields. Empty fields in CSV are null, also `""`. A number with a fraction in a column of whole numbers is rounded.
+- Comparing JSON with a number, a boolean, a date or a timestamp means the same as casting it first. So `n->'x' > 5` is an error if the value can't be a number, as in DuckDB, because null would hide mistakes. For null, there's `TRY_CAST`.
+- Comparing JSON with text reads the text as JSON, as DuckDB and PostgreSQL do. So `n->'x' = '"abc"'` matches the string, `= '7'` only the number, and `= 'abc'` is an error. For comparing with text, there's `->>`. Two JSON values are compared by how they're written, as in DuckDB, so 10 is smaller than 9.
+- `->` and `->>` come before all other operators, also before `::`. So `n->>'x'::INTEGER` casts the field, unlike in DuckDB and PostgreSQL.
 
 ## Benchmarks and correctness
 
@@ -89,6 +93,6 @@ This file is written by Agents based on decisions made in conversations. Only de
 - ClickBench is developed against a subset of the partitioned dataset. A few TPC-H queries are added because ClickBench has no joins. For joins, the Join Order Benchmark comes on top, because its real data is much harder to estimate.
 - Performance is compared with the latest versions of both DuckDB and DataFusion.
 - In-memory sources are used to benchmark operators without IO or decoding.
-- Where SQL leaves room, we check what both DuckDB and DataFusion do. If they agree, that's a good reason to do the same. If they don't, we pick the more reasonable one, or something of our own. The [note on semantics](research/20261223-sql-semantics.md) lists what we found and chose.
+- Where SQL leaves room, we check what DuckDB, DataFusion and PostgreSQL do. PostgreSQL is the gold standard for what queries mean. (Kuba) If they agree, that's a good reason to do the same. If they don't, we pick the more reasonable one, or something of our own. The [note on semantics](research/20261223-sql-semantics.md) lists what we found and chose.
 - The queries of TPC-DS are used as well, to test whether results are right. The focus is on analytical queries, so its part that changes data is left out.
 - End-to-end tests check results for equivalence with other engines, starting with DuckDB. Where we chose to behave differently, the tests say so.

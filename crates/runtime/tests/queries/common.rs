@@ -1,7 +1,7 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
-use runtime::{ColumnType, Engine, Filtering, GroupOptions, Options, SortOptions, Strategy, Type, Value};
+use runtime::{ColumnType, Engine, Filtering, GroupOptions, MergeEarly, Options, SortOptions, Strategy, Type, Value};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -20,7 +20,7 @@ pub fn filtering_engines() -> [Engine; 4] {
 
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.
 pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
-    let groups = |strategy, merge_size, hash_mask| GroupOptions { strategy, table_size: 0, merge_size, hash_mask };
+    let groups = |strategy, merge_size, hash_mask| GroupOptions { strategy, table_size: 0, merge_size, hash_mask, ..Default::default() };
     let (all, large) = (u32::MAX, usize::MAX);
     let options = [
         ("default", GroupOptions::default()),
@@ -32,6 +32,8 @@ pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
         // Also at most 64 different slots in each.
         ("bad hashes", groups(Strategy::Adaptive, large, 0xc0fc_0000)),
         ("bad hashes, always direct", groups(Strategy::Partition, large, 0xc0fc_0000)),
+        ("tiny tables, merges early", GroupOptions { merge_early: MergeEarly::Always, ..groups(Strategy::Adaptive, large, all) }),
+        ("always direct, merges early", GroupOptions { merge_early: MergeEarly::Always, ..groups(Strategy::Partition, 1, all) }),
     ];
     let engine = |groups, filtering| Engine::new(Options { threads: 3, groups, filtering, ..Default::default() });
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together].into_iter().cycle();

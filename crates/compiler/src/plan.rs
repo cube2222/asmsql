@@ -335,6 +335,15 @@ impl Plan {
         }
     }
 
+    /// What the rows of the table have to pass, if that's not up to a join.
+    pub fn table_filter(&self) -> Option<&Expr> {
+        match self {
+            Plan::Scan { .. } | Plan::Join { .. } => None,
+            Plan::Filter { input, predicate } if matches!(**input, Plan::Scan { .. }) => Some(predicate),
+            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.table_filter(),
+        }
+    }
+
     /// The same with a filter.
     pub fn filtered(self, predicate: Option<Expr>) -> Plan {
         match (self, predicate) {

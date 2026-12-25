@@ -2,7 +2,7 @@
 
 use crate::{
     Options, Result,
-    batch::{Batch, Columns, TableKernel},
+    batch::{Batch, Columns, OfTable, TableKernel},
     group_table,
     limit::QueryMemory,
     result::Rows,
@@ -31,6 +31,7 @@ const MOST_ROWS: usize = 1 << 30;
 /// What a single thread has calculated so far.
 pub struct Worker<'a> {
     query: &'a Totals,
+    tables: &'a [OfTable<'a, Kernels<'a>>],
     kernels: &'a Kernels<'a>,
     batch: Batch<'a>,
     state: Vec<i64>,
@@ -46,12 +47,14 @@ pub struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    pub fn new(query: &'a Totals, kernels: &'a Kernels<'a>, memory: &'a QueryMemory, batch: Batch<'a>) -> Self {
+    /// The query can be the one of any table.
+    pub fn new(query: &'a Totals, tables: &'a [OfTable<'a, Kernels<'a>>], memory: &'a QueryMemory) -> Self {
+        let (kernels, batch) = (&tables[0].kernels, tables[0].batch());
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
         let numbers = if kernels.texts.is_some() { vec![0; BATCH + 8] } else { vec![] };
         let without_start = (0..fields).filter(|field| layout.fields[*field].merge == Merge::Spread).collect();
-        Worker { query, kernels, batch, state: vec![0; fields], without_start, rows: 0, totals: vec![0; fields], texts: GroupTexts::new(layout, memory), numbers }
+        Worker { query, tables, kernels, batch, state: vec![0; fields], without_start, rows: 0, totals: vec![0; fields], texts: GroupTexts::new(layout, memory), numbers }
     }
 
     /// How many rows of the state have passed the filter.
@@ -106,6 +109,10 @@ impl<'a> Worker<'a> {
 }
 
 impl Sink for Worker<'_> {
+    fn start_table(&mut self, number: usize) {
+        (self.kernels, self.batch) = (&self.tables[number].kernels, self.tables[number].batch());
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let before = self.passed();
         if unsafe { self.batch.start(columns, rows, &NO_STATE)? } > 0 {

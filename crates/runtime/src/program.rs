@@ -5,7 +5,7 @@ use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     limit::{QueryMemory, Reservation},
 };
-use compiler::{Constants, Expr, ExprKind, First, FirstOfEach, Joins, Known, Narrowing, Origin, Pipelines, Plan, Program, Query, Schema, Statement, SubqueryId, Wanted};
+use compiler::{Constants, Expr, ExprKind, First, FirstOfEach, Joins, Known, Narrowing, Origin, Pipelines, Plan, Program, Query, Schema, Side, Statement, SubqueryId, Wanted};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -120,6 +120,13 @@ impl<'a> Execution<'a> {
     /// Runs a plan, which can read the results of others in the program. These run first.
     pub fn rows(&self, program: &Program, plan: &Plan) -> Result<Rows> {
         let cancel = &self.cancel.borrow().clone();
+        if let Plan::Scan { origin: Origin::Union(queries), .. } = plan.source() {
+            let (tables, sides): (Vec<Stored>, Vec<Side>) = self.sides(program, queries, plan)?.into_iter().unzip();
+            let tables: Vec<Arc<Table>> = tables.iter().map(|stored| stored.table.clone()).collect();
+            let rows = self.engine.run_tables(&tables, &Pipelines::over_sides(plan, &sides, self.engine.options.groups.hash_mask)?, self.memory, cancel)?;
+            // Constants from the sides are copied like all other values of their columns.
+            return Ok(rows.with_constants(plan.constant_texts()));
+        }
         let (engine, mut plan, hash_mask) = (self.engine, plan.clone().with_separate_joins(), self.engine.options.groups.hash_mask);
         // What a join needs of its tables is known before they are.
         let has_results = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Query(_) | Origin::Union(_) | Origin::Plan(_)));
@@ -193,6 +200,48 @@ impl<'a> Execution<'a> {
             }
         }
         Ok((filters, needed))
+    }
+
+    /// The tables that a query over the results of several others reads. If one of these only filters a table and calculates something, that's the
+    /// table itself, and its result isn't stored. `plan` is what comes after that.
+    fn sides(&self, program: &Program, queries: &[usize], plan: &Plan) -> Result<Vec<(Stored<'a>, Side)>> {
+        let Plan::Scan { schema: all, .. } = plan.source() else { unreachable!("it reads their results") };
+        let mut sides = vec![];
+        for query in queries.iter().map(|number| &program.queries[*number]) {
+            let (filter, source) = match &query.plan {
+                Plan::Project { input, .. } => match &**input {
+                    Plan::Filter { input, predicate } => (Some(predicate), &**input),
+                    input => (None, input),
+                },
+                _ => unreachable!("the front end picks columns at the end"),
+            };
+            // Its plan only has some of the columns.
+            let own = |number: usize| query.outputs.binary_search(&number).map_or(Expr::null(Type::Int32), |position| query.columns()[position].clone());
+            let columns: Vec<Expr> = (0..query.names.len()).map(own).collect();
+            match source {
+                Plan::Scan { origin: Origin::Union(queries), .. } => {
+                    let above = Plan::Project { input: Box::new(source.clone().filtered(filter.cloned())), columns: columns.clone() };
+                    for (table, side) in self.sides(program, queries, &above)? {
+                        let of_side = |expr: &Expr| expr.with_columns(&|number| side.columns[number].clone());
+                        let filter = side.filter.iter().cloned().chain(filter.map(of_side)).reduce(Expr::and);
+                        sides.push((table, Side { filter, columns: columns.iter().map(of_side).collect(), ..side }));
+                    }
+                }
+                Plan::Scan { origin, schema } if query.first_of_each.is_none() && !query.is_repeated => {
+                    let table = self.table(program, origin, schema, Needed { conditions: &[], matches: None })?;
+                    let schema = table.table.schema();
+                    sides.push((table, Side { schema, filter: filter.cloned(), columns }));
+                }
+                _ => {
+                    let conditions: Vec<Expr> = plan.table_filter().map_or(vec![], |filter| filter.conjuncts().into_iter().filter(|part| !part.is_fallible()).cloned().collect());
+                    let table = self.query(program, query, &with_conditions(query, &conditions), all)?;
+                    let columns = all.columns.iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
+                    let schema = table.table.schema();
+                    sides.push((table, Side { schema, filter: None, columns }));
+                }
+            }
+        }
+        Ok(sides)
     }
 
     fn table(&self, program: &Program, origin: &Origin, schema: &Schema, needed: Needed<'_, 'a>) -> Result<Stored<'a>> {

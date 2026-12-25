@@ -2,7 +2,7 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
-## 11:21: sums with an inequality, and JSON step 2 (not pushed yet)
+## 11:21: sums with an inequality, and JSON step 2
 
 - **Aggregates with an inequality,** such as `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, don't go through all pairs anymore. With 1M rows and 5,000 outer ones, that's 29 ms instead of 3.2 s, and DuckDB takes 15.5 s. ([Numbers](research/20261225-subqueries-plan.md#a-single-inequality-as-built))
 - **Casts and comparisons for JSON:** `(n->'x')::INTEGER`, `n->'x' > 5`, `IN`, `BETWEEN`, `json_type`, `json_array_length`, `json_exists` and `json_valid`. The wrong values with `ORDER BY` are fixed. ([Details](research/20261225-json-type-plan.md#the-second-step-as-built))

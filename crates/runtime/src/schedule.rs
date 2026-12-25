@@ -121,6 +121,11 @@ impl Stop {
         self.enough.cancel();
     }
 
+    /// Whether nothing more is needed. Not if the query was cancelled, which is an error.
+    pub fn has_enough(&self) -> bool {
+        self.enough.is_cancelled()
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.cancel.is_cancelled() || self.enough.is_cancelled()
     }

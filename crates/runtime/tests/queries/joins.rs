@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, Filtering, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type};
+use runtime::{Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -638,6 +638,32 @@ fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> J
         check_all(&engines, &asked, &expected);
     }
     println!("{rows} rows, and {empty} queries without any");
+}
+
+/// Every pair of rows can be on its own until the groups are merged. If there are few groups, that must not need memory for all pairs.
+#[test]
+fn few_groups_of_many_pairs() {
+    let numbers = |count: i64, of: &dyn Fn(i64) -> i64| MemoryColumn::nullable(Type::Int64, &(0..count).map(|i| Some(of(i))).collect::<Vec<_>>());
+    // 2,000 groups of 10,000 pairs. Each thread sees all groups again and again, but there's never a row with the same one next to it.
+    let query = "SELECT g, count(*), sum(x) FROM a JOIN b USING (k) GROUP BY g";
+    let run = |merge_early: MergeEarly, query_memory: usize| {
+        let groups = GroupOptions { strategy: Strategy::Partition, merge_early, ..Default::default() };
+        let mut engine = Engine::new(Options { threads: 3, groups, query_memory, ..Default::default() });
+        let a = vec![("k".into(), numbers(2000, &|i| i % 2)), ("g".into(), numbers(2000, &|i| i))];
+        let b = vec![("k".into(), numbers(20_000, &|i| i % 2)), ("x".into(), numbers(20_000, &|i| i * 7919 % 10_007))];
+        engine.add("a", MemoryTable::new(a));
+        engine.add("b", MemoryTable::new(b));
+        engine.query(query).map(|result| {
+            let mut rows = cells(&result);
+            rows.sort();
+            rows
+        })
+    };
+    let all = run(MergeEarly::Never, 8 << 30).unwrap();
+    assert_eq!(all.len(), 2000);
+    assert!(matches!(run(MergeEarly::Never, 400 << 20), Err(Error::QueryMemory(_))));
+    assert!(run(MergeEarly::IfNeeded, 400 << 20).unwrap() == all);
+    assert!(run(MergeEarly::Always, 400 << 20).unwrap() == all);
 }
 
 /// Aggregates over all pairs in a range, by hand and as a subquery. They don't need the pairs, but the result has to be the same.

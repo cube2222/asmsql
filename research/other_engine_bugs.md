@@ -110,6 +110,14 @@ SELECT * FROM (VALUES (1), (1)) EXCEPT ALL SELECT * FROM (VALUES (1));     -- no
 
 In standard SQL, a row that's in the first query twice and in the second one once is once in both results. DuckDB returns that. (Found on 2026-12-25)
 
+### `ROLLUP` over a constant in the result returns it for the total as well
+
+```sql
+SELECT 'x' AS a, count(*) AS n FROM (VALUES (1), (2)) AS t(k) GROUP BY ROLLUP (1)
+```
+
+Both rows have `x`. In the one for the total, it should be null, as in PostgreSQL 18.7 and DuckDB. Tried on 2026-12-25 with DataFusion 56.0.0.
+
 ### The same as in DuckDB
 
 - **`NaN` in files from PyArrow,** **nanoseconds compared with the year 3000,** and **errors that no row needs,** all as above.

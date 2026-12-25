@@ -313,6 +313,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
   src/front_end/level.rs        the rows of a query while subqueries are joined with them. `outside.rs` finds aggregates that belong to a query further out
   src/front_end/sets.rs         `UNION`, `INTERSECT` and `EXCEPT`
+  src/front_end/grouping.rs     `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping`
   src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
   src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), aggregates over ranges without all pairs (`running.rs`), and the rule that decides which table is read when
@@ -386,6 +387,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
+  tests/queries/grouping_sets.rs   random `ROLLUP`s and the like, with all strategies
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool

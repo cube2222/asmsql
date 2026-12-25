@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** Kuba answered all [questions](#choices) on 2026-12-25. It's built once everything else is finished, tested and benchmarked. The design is from Claude, unless it says something else.
+**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). The [first step of `ROLLUP`](#rollup-as-built) is done. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -165,6 +165,20 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 - **`CUBE` and `GROUPING SETS`** work in the same way. Each set is made from the smallest one that has all of its keys, and if there's none, from the groups by all keys.
 - **`count(DISTINCT x)` and `median`** can't be made from finished groups. For these, `x` becomes one more key of the first level, or the rows are read again for each level.
 - **If the first level hardly makes the rows fewer,** as in Q67, the next ones still have most of the work. That's worth measuring first.
+
+## `ROLLUP`, as built
+
+**The first step works** since 2026-12-25: `ROLLUP`, `CUBE`, `GROUPING SETS`, several of them in one `GROUP BY`, and `grouping()`. They can be used with everything else, such as `HAVING`, distinct counts, medians, joins and subqueries. **84 of TPC-DS's 99 queries run now,** and the others only wait for window functions.
+
+- **It's slow on purpose so far.** Each set is a grouping of its own, and a `UNION ALL` puts them together. The next step replaces that.
+- **Details that Claude chose:**
+  - `grouping` returns an `INTEGER`, as in PostgreSQL. In DuckDB, it's a `BIGINT`.
+  - A total that doesn't fit into 64 bits is an error, as for every other group. PostgreSQL and DuckDB return a larger number.
+  - A constant is only a key if it's written like one. So with `ROLLUP (k)`, where `k` is always 5, `coalesce(k, 5)` is 5 in the row for the total. That's the same in PostgreSQL.
+  - There can be at most 4,096 sets, as in PostgreSQL.
+- **Not supported:** `GROUPING SETS` directly within `GROUPING SETS`, because our SQL parser doesn't know it.
+
+41 small queries were compared with PostgreSQL, DuckDB and DataFusion. (`scripts/semantics/compare.py groups`)
 
 ## Who builds what
 

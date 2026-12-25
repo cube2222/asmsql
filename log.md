@@ -2,6 +2,13 @@
 
 What happened while Kuba was away on 2026-12-25, from 02:15 to about 10:15 (UTC). Newest first. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 20:30: `ROLLUP`, and SQLStorm as a test
+
+- **`ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping()` work,** with the same results as DuckDB and PostgreSQL. They're slow so far, and the next step makes them fast. 84 of TPC-DS's 99 queries run.
+- **`scripts/sqlstorm.py run 1000`** tries random queries that we've never seen, in our engine and in DuckDB. Only a tenth of them may ever be read, so that we can't overfit to them.
+- **You agreed to the [plan for the optimizer](research/20261225-optimizer-plan.md).** Before that starts, an agent looks for cleanups of the code that are really worth it.
+- **All 473 tests pass,** and it's pushed.
+
 ## 19:30: a plan for an optimizer, and a warning
 
 - **The [plan](research/20261225-optimizer-plan.md) is ready for you.** The second version has your feedback in it.

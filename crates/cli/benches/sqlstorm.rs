@@ -69,14 +69,15 @@ fn within(engine: &Engine, sql: &str, limit: Duration) -> runtime::Result<QueryR
     let cancel = Cancel::new();
     let (done, wait) = channel::<()>();
     thread::scope(|scope| {
-        scope.spawn(|| {
+        let cancel = &cancel;
+        scope.spawn(move || {
             if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
                 cancel.cancel();
             }
         });
         // It's dropped in any case, also if the query panics.
         let _done = done;
-        engine.query_with(sql, &cancel)
+        engine.query_with(sql, cancel)
     })
 }
 

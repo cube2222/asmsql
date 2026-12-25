@@ -838,9 +838,12 @@ mod tests {
         same("CASE WHEN a > 1 THEN s ELSE 'b' END < t", "CASE WHEN a > 1 THEN s < t ELSE t > 'b' END");
         same("CASE a WHEN 1 THEN true WHEN 2 THEN false END", "CASE WHEN a = 1 THEN true ELSE CASE WHEN a = 2 THEN false END END");
         same("substr(s, 2, 3) = 'a'", "substring(s FROM 2 FOR 3) = 'a'");
+        // Text that's put together from constants is one as well.
+        same("s = 'a' || upper('b') || 1.50 || true", "s = 'aB1.50true'");
+        same("s || ('' || t) || 'a' || 1 = t", "(s || t || 'a1') = t");
         for sql in [
             "a LIKE '1%'", "s LIKE t", "s LIKE 'a' ESCAPE 'bc'", "s LIKE 'ab' ESCAPE 'b'", "s < 5", "s < a", "s IN ('a', t)", "s IN (1)",
-            "length(a) = 1", "length(s, t) = 1", "length(DISTINCT s) = 1", "upper(s) = 'A'", "s + 1 = 2",
+            "length(a) = 1", "length(s, t) = 1", "length(DISTINCT s) = 1", "upper(a) = 'A'", "s + 1 = 2",
         ] {
             assert!(matches!(filter(sql), Err(Error::Unsupported(_))), "{sql}: {:?}", filter(sql));
         }

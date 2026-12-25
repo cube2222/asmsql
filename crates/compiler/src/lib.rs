@@ -19,6 +19,7 @@ mod lines;
 mod nulls;
 mod pipeline;
 mod plan;
+mod print;
 mod snappy;
 mod sort;
 mod text;
@@ -31,24 +32,25 @@ pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn
 pub use floats::FloatFunction;
 pub use front_end::parse;
 pub use generate::{
-    ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
+    CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{Results, Rows};
 pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, KeyValues, Left, Stage};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, Field, FieldType, FirstKey, FirstText, Grouped, Grouping, Input, JoinedColumn, JoinedValue, KeyRows,
+    BestText, Check, Code, Concat, Field, FieldType, FirstKey, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, KeyRows,
     KeyText, Kind, Layout, Lookup, Loop, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, Pipeline, PipelineColumn,
-    Pipelines, Scan, Select, Step, Totals, Value, Ways,
+    Pipelines, Scan, Select, Step, TextPart, Totals, Value, Ways,
 };
 pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Expr, ExprKind, JoinInput, JoinKind, JoinTree, KeyCondition, Plan, Schema, SortKey, TextCondition, Type, UnsupportedColumn,
     conversion_can_fail, converted, float_order, from_float_order,
 };
+pub use print::{printed, write_value};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{
-    CompareFn, ConstantText, End, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, run_text,
+    Case, CompareFn, ConstantText, End, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, run_text,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +71,13 @@ pub enum Error {
     OutOfRange,
     #[error("a number is divided by 0")]
     DivisionByZero,
+}
+
+impl Error {
+    /// Whether something couldn't be calculated for a single row or group, so that it doesn't matter if that isn't needed.
+    pub fn is_about_row(&self) -> bool {
+        matches!(self, Error::OutOfRange | Error::DivisionByZero)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

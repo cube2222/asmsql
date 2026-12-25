@@ -160,7 +160,7 @@ pub fn copy(f: &mut Builder, from: Val<P>, to: Val<P>, len: Val<X>) {
 }
 
 /// By how many bytes stay, which bytes of another vector come after them.
-static AFTER: [[u8; 16]; 17] = {
+pub static AFTER: [[u8; 16]; 17] = {
     let mut table = [[0xff; 16]; 17];
     let mut stay = 0;
     while stay < 16 {

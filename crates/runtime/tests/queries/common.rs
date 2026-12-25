@@ -674,7 +674,11 @@ fn floats(result: &runtime::QueryResult) -> Vec<Option<bool>> {
 /// Prints these again, because DuckDB sometimes prints other digits for the same float, and more of them if it only has
 /// 32 bits.
 fn printed_again(row: &[Option<Cell>], floats: &[Option<bool>]) -> Row {
-    let print = |text: &str, small: bool| if small { format!("{:?}", text.parse::<f32>().unwrap()) } else { format!("{:?}", text.parse::<f64>().unwrap()) };
+    let bits = |text: &str, small: bool| if small { (text.parse::<f32>().unwrap().to_bits() as i64, Type::Float32) } else { (text.parse::<f64>().unwrap().to_bits() as i64, Type::Float64) };
+    let print = |text: &str, small: bool| {
+        let (bits, ty) = bits(text, small);
+        compiler::printed(bits, ty)
+    };
     let cell = |(cell, small): (&Option<Cell>, &Option<bool>)| match (cell, small) {
         (Some(Cell::Text(text)), Some(small)) => Some(Cell::Text(print(text, *small))),
         (cell, _) => cell.clone(),

@@ -3,8 +3,8 @@
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
 use crate::{
-    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, Value, converted,
-    float_order, from_float_order, hash, plan::NO_RESULT,
+    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
+    float_order, from_float_order, hash, plan::NO_RESULT, print::printed,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
 
@@ -38,6 +38,8 @@ pub struct Results {
     pub buffer: Vec<(usize, Option<i64>)>,
     /// The first words of the largest row that's still good enough.
     pub bound: Vec<u64>,
+    /// The strings that were put together, or `None` for null.
+    pub strings: Vec<Option<Vec<u8>>>,
 }
 
 impl Pipeline {
@@ -310,6 +312,15 @@ impl Row<'_> {
                     let [left, right] = [left, right].map(|text| text_of(text.map(|part| values[&part])));
                     let order = left.zip(right).map(|(left, right)| text_bytes(&left).cmp(text_bytes(&right)) as i64);
                     (out, order.map(|order| op.holds(order, 0) as i64))
+                }
+                Step::Concat { parts } => {
+                    let part = |part: &TextPart| match part {
+                        TextPart::Constant(text) => Some(text.bytes().to_vec()),
+                        TextPart::Text(text) => text_of(text.map(|part| values[&part])).map(|text| text_bytes(&text).to_vec()),
+                        TextPart::Number { value, ty, optional } => values[value].map(|number| printed(number, *ty).into_bytes()).or(optional.then(Vec::new)),
+                    };
+                    results.strings.push(parts.iter().map(part).collect::<Option<Vec<_>>>().map(|parts| parts.concat()));
+                    continue;
                 }
                 Step::Output { cells } => {
                     results.output.push(cells.iter().map(number).collect());

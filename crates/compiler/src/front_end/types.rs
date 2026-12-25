@@ -3,7 +3,7 @@
 
 use super::{dates::Interval, unsupported};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, End, Expr, ExprKind, FloatFunction, Pattern, Result, TextFunction, TextList, TextRange, Type,
+    Arithmetic, Bounds, Column, Comparison, Expr, ExprKind, FloatFunction, Pattern, Result, TextFunction, TextList, Type,
     calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, plan::power_of_ten,
 };
@@ -251,8 +251,55 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
+        (_, Text) => concat(vec![value]),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
+}
+
+/// `||`: the text of all of them, one right after the other. Null if one of them is.
+pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
+    // The largest power of 10 that fits in 64 bits.
+    match parts.iter().find(|part| scale(part.ty) > 18) {
+        Some(part) => unsupported(format!("{} as text", part.ty)),
+        None => Ok(Expr::concat(parts)),
+    }
+}
+
+/// Text is put together before anything knows where it's needed. So if a calculation in it can fail, this makes sure that it only does so
+/// where the condition is true. Elsewhere, the text is null.
+fn needed_where(expr: Expr, condition: &Expr) -> Expr {
+    if !expr.has_concat() || !expr.is_fallible() {
+        return expr;
+    }
+    match expr.kind {
+        ExprKind::Concat(parts) => Expr::concat(parts.into_iter().map(|part| null_unless(part, condition)).collect()),
+        _ => expr.map_parts(|part| needed_where(part.clone(), condition)),
+    }
+}
+
+/// The same for something that a text is made from. Text in it is put together on its own.
+fn null_unless(part: Expr, condition: &Expr) -> Expr {
+    match part.is_fallible() {
+        false => part,
+        true if part.has_concat() => part.map_parts(|part| null_unless(part.clone(), condition)),
+        true => {
+            let null = Expr::null(part.ty);
+            Expr::case(condition.clone(), part, null)
+        }
+    }
+}
+
+/// Both values have the same type.
+pub fn case(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
+    let is_not_true = condition.clone().negated().or(condition.clone().is_null());
+    let (then, otherwise) = (needed_where(then, &condition), needed_where(otherwise, &is_not_true));
+    Expr::case(condition, then, otherwise)
+}
+
+pub fn or(left: Expr, right: Expr) -> Expr {
+    let is_not_true = left.clone().negated().or(left.clone().is_null());
+    let right = needed_where(right, &is_not_true);
+    left.or(right)
 }
 
 // ---- Dates and timestamps ----
@@ -523,7 +570,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             Ok(Expr::compare(op, left, right))
         }
         (Some(_), None) if left.ty == right.ty => compare(op.swapped(), right, left),
-        _ if left.ty == Type::Text && right.ty == Type::Text => Ok(Expr::compare_texts(op, left, right, &against_text)),
+        _ if left.ty == Type::Text && right.ty == Type::Text => Ok(Expr::compare_texts(op, left, right)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
     }
@@ -647,21 +694,6 @@ pub fn float(number: f64, ty: Type) -> Expr {
     Expr::constant(bits, ty)
 }
 
-/// Compares text with a constant.
-fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
-    let is_same = |value| Expr::of_text(TextFunction::Equals(text.into()), value);
-    match op {
-        Comparison::Eq => is_same(value),
-        Comparison::Ne => is_same(value).negated(),
-        Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {
-            let end = Some(End::new(text, matches!(op, Comparison::Le | Comparison::Ge)));
-            let is_start = matches!(op, Comparison::Gt | Comparison::Ge);
-            let range = if is_start { TextRange { from: end, to: None } } else { TextRange { from: None, to: end } };
-            Expr::of_text(TextFunction::Within(range), value)
-        }
-    }
-}
-
 /// The type of a value that can come from several places with these types. As in DuckDB.
 fn common(left: Type, right: Type) -> Result<Type> {
     if left == right {
@@ -691,7 +723,7 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
 
 /// `coalesce`: the first one that isn't null. The others are only calculated if they are needed.
 pub fn first_present(values: Vec<Expr>) -> Expr {
-    let first = |rest: Expr, value: Expr| Expr::case(value.clone().is_null().negated(), value, rest);
+    let first = |rest: Expr, value: Expr| case(value.clone().is_null().negated(), value, rest);
     values.into_iter().rev().reduce(first).expect("there is at least one")
 }
 
@@ -703,7 +735,11 @@ pub fn and(left: Expr, right: Expr) -> Expr {
     };
     match (range(&left), range(&right)) {
         (Some((a, value)), Some((b, other))) if value == other => Expr::of_text(TextFunction::Within(a.and(b)), value),
-        _ => left.and(right),
+        _ => {
+            let is_not_false = left.clone().or(left.clone().is_null());
+            let right = needed_where(right, &is_not_false);
+            left.and(right)
+        }
     }
 }
 

@@ -83,7 +83,7 @@ impl<'a> Copies<'a> {
         for (position, source) in sources.iter().enumerate() {
             let source = match *source {
                 ColumnSource::Scan(position) => Source::Scan(position),
-                ColumnSource::Comparison => Source::None,
+                ColumnSource::Calculated => Source::None,
                 ColumnSource::Stored { table, column } => {
                     let branch = tables.iter().position(|other| *other == table).expect("a table with columns is needed");
                     let StoredTable { rows, .. } = *branches[branch].table;
@@ -268,7 +268,7 @@ impl JoinedBatch<'_, '_> {
         let (values, rows) = match &self.shared.sources[column] {
             Source::Scan(position) => (self.batch.column(self.source, *position)?, self.rows.scanned.as_ref()),
             Source::Branch(branch, values) => (*values, Some(&self.rows.rows[*branch])),
-            Source::None => unreachable!("comparisons aren't read"),
+            Source::None => unreachable!("calculated columns aren't read"),
         };
         let positions = match (some, rows) {
             (None, None) => return Ok(values),

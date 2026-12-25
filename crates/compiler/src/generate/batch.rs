@@ -130,7 +130,6 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     g.finish_buffer(parameters);
 }
 
-/// The memory that generated code reads apart from what it gets as arguments.
 pub fn constants() -> std::ops::Range<usize> {
     let range = MOVE_TO_FRONT.as_ptr_range();
     range.start as usize..range.end as usize

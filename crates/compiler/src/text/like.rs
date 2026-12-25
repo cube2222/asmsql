@@ -127,7 +127,8 @@ fn cases(char: char) -> Vec<char> {
     once(lower).chain(OTHERS.get(&lower).into_iter().flatten().copied()).collect()
 }
 
-fn lower(char: char) -> char {
+/// The lowercase of a single character, which is always one as well.
+pub fn lower(char: char) -> char {
     char.to_lowercase().next().expect("every character has one")
 }
 

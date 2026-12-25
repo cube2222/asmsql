@@ -78,3 +78,58 @@ fn rounding_constants() {
         assert!(matches!(column(&columns, &format!("SELECT {sql} FROM t")), Err(Error::Compiler(compiler::Error::OutOfRange))), "{sql}");
     }
 }
+
+/// Each character has its own entry in a table. DuckDB's table is from an older version of Unicode.
+#[test]
+fn case_of_all_characters() {
+    let new = |char: char| {
+        let number = char as u32;
+        [0x19b, 0x264, 0x277, 0x27c, 0xab4b, 0xab4c, 0xab6c, 0xab6d].contains(&number) || [0x1c89..0x1c8b, 0xa7cb..0xa7e3, 0x10d50..0x10d86, 0x16ea0..0x16ed4, 0x1df40..0x1df80].iter().any(|new| new.contains(&number))
+    };
+    let characters: Vec<char> = ('\u{1}'..='\u{1ffff}').filter(|char| !new(*char)).collect();
+    // Hexadecimal, so that DuckDB doesn't quote any of them.
+    let numbers: Vec<i64> = characters.iter().map(|char| *char as i64).collect();
+    let sql = "SELECT hex(upper(chr(i))), hex(lower(chr(i))) FROM (SELECT unnest(range(1, 131072))::INT AS i) WHERE i NOT BETWEEN 55296 AND 57343 ORDER BY i;\n";
+    let hex = |text: &str| text.bytes().map(|byte| format!("{byte:02X}")).collect::<String>();
+    let theirs = duckdb(sql);
+    let theirs: Vec<(&str, &str)> = theirs.lines().map(|line| line.split_once(',').unwrap()).collect();
+    let all = ('\u{1}'..='\u{1ffff}').zip(theirs).filter(|(char, _)| !new(*char)).map(|(_, both)| both);
+    let texts: Vec<Option<String>> = characters.iter().map(|char| Some(char.to_string())).collect();
+    let columns = [("c", MemoryColumn::text(&texts)), ("n", MemoryColumn::int64(&numbers))];
+    let [upper, lower] = ["upper", "lower"].map(|function| column(&columns, &format!("SELECT {function}(c) FROM t")).unwrap());
+    for ((char, (their_upper, their_lower)), (upper, lower)) in characters.iter().zip(all).zip(upper.iter().zip(&lower)) {
+        assert_eq!((&hex(upper)[..], &hex(lower)[..]), (their_upper, their_lower), "{char:?}, {:x}", *char as u32);
+    }
+    // Together with others, and constants.
+    assert_eq!(column(&columns, "SELECT upper('straße ' || c || lower(' ÄÖ')) FROM t WHERE n = 228").unwrap(), ["STRAẞE Ä ÄÖ"]);
+}
+
+/// Where text is put together: before filters that need it, only for rows that need it, and from groups.
+#[test]
+fn joined_text() {
+    let numbers = [1, 2, i64::MAX, 4];
+    let columns = [("n", MemoryColumn::int64(&numbers)), ("s", MemoryColumn::text(&[Some("a"), None, Some("a string with its own address"), Some("ß")]))];
+    let list = |sql: &str| column(&columns, sql).map(|values| values.join(";"));
+    for (sql, expected) in [
+        ("SELECT s || '-' || n FROM t", "a-1;NULL;a string with its own address-9223372036854775807;ß-4"),
+        ("SELECT concat(s, '-', n, NULL) FROM t", "a-1;-2;a string with its own address-9223372036854775807;ß-4"),
+        ("SELECT upper(s || n) FROM t WHERE n < 5", "A1;NULL;ẞ4"),
+        ("SELECT 'x' || 1.50 || true || DATE '2020-02-03' FROM t WHERE n = 1", "x1.50true2020-02-03"),
+        // Only the third row can't be calculated.
+        ("SELECT CASE WHEN n < 5 THEN 'n' || (n * 2) ELSE 'large' END FROM t", "n2;n4;large;n8"),
+        ("SELECT 'n' || (n * 2) FROM t WHERE n < 5", "n2;n4;n8"),
+        ("SELECT n FROM t WHERE n < 5 AND ('n' || (n * 2)) LIKE '%4'", "2"),
+        ("SELECT 'n' || (n * 2) FROM t LIMIT 2", "n2;n4"),
+        // Groups as a table, which may need none of their columns.
+        ("SELECT 'sum ' || count(*) || '/' || max(n) FROM t", "sum 4/9223372036854775807"),
+        ("SELECT 'n' || (n % 2) AS k FROM t GROUP BY n % 2 HAVING ('h' || count(*)) = 'h2' ORDER BY k DESC", "n1;n0"),
+        ("SELECT DISTINCT 'the same' FROM t GROUP BY n HAVING ('h' || n) <> 'h1'", "the same"),
+        ("SELECT count(DISTINCT 'n' || (n // 2)) FROM t", "4"),
+        ("SELECT 'n' || sum(n) FROM t WHERE n < 0", "NULL"),
+    ] {
+        assert_eq!(list(sql).unwrap(), expected, "{sql}");
+    }
+    for sql in ["SELECT 'n' || (n * 2) FROM t", "SELECT count(*) FROM t WHERE ('n' || (n * 2)) = 'n2'", "SELECT 'n' || (max(n) + 1) FROM t", "SELECT 'n' || (n * 2) FROM t ORDER BY n LIMIT 1"] {
+        assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::OutOfRange))), "{sql}");
+    }
+}

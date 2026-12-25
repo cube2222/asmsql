@@ -216,6 +216,10 @@ impl Sql {
         self.columns.as_ref().is_some_and(|columns| *columns == [self.ours.clone()])
     }
 
+    fn has_new_text(&self) -> bool {
+        ["||", "concat(", "VARCHAR", "TEXT"].iter().any(|part| self.ours.contains(part))
+    }
+
     /// Whether it has a constant in it, or something that looks like one.
     fn has_constant(&self) -> bool {
         self.ours.split([' ', '(', ')']).any(|word| word.parse::<f64>().is_ok())
@@ -794,6 +798,17 @@ impl Expressions<'_> {
         let boolean = |pattern: &str, parts: &[&Sql]| Sql { huge: false, ..Sql::of(pattern, parts, Type::Boolean) };
         let op = *self.random.pick(&["=", "<>", "<", "<=", ">", ">="]);
         match self.random.below(if depth == 0 { 10 } else { 16 }) {
+            _ if !self.has_others() => boolean("({} > '2')", &[&self.text(0)]),
+            _ if self.chance(8) => {
+                let (text, other) = (self.text(1), self.text(1));
+                match self.random.below(4) {
+                    0 => boolean(self.pattern(&["({} LIKE '%1%')", "({} > '2')", "({} = '1')", "(length({}) > 5)", "({} NOT LIKE '-%')"]), &[&text]),
+                    1 => boolean("(regexp_replace({}, '[0-9]+', 'N') LIKE '%N')", &[&text]),
+                    // DuckDB doesn't calculate `x = x`.
+                    _ if text.duckdb == other.duckdb => boolean("({} <> '')", &[&text]),
+                    _ => boolean(&format!("({{}} {op} {{}})"), &[&text, &other]),
+                }
+            }
             _ if self.chance(20) => {
                 let left = self.float(1);
                 let right = if self.chance(50) { self.float(1) } else { self.number_for_floats() };
@@ -884,15 +899,11 @@ impl Expressions<'_> {
 
     /// One of two values, or null.
     fn case(&mut self, depth: usize) -> Sql {
-        // DuckDB can calculate the parts of a condition in another order.
-        let condition = loop {
-            let condition = self.condition(1);
-            if !condition.can_fail {
-                break condition;
-            }
-        };
-        let kind = self.random.below(5);
+        // DuckDB can calculate the parts of a condition in another order. If all columns can fail, there's no condition that can't.
+        let Some(condition) = (0..100).map(|_| self.condition(1)).find(|condition| !condition.can_fail) else { return self.column(|_| true).unwrap() };
+        let kind = self.random.below(6);
         let mut value = || match kind {
+            5 => self.text(depth + 1),
             0 => self.day(depth),
             1 => self.moment(depth),
             2 => self.float(depth),
@@ -922,9 +933,72 @@ impl Expressions<'_> {
         Sql { columns: None, is_constant: false, ..sql }
     }
 
+    /// Text that's made from other values.
+    fn text(&mut self, depth: usize) -> Sql {
+        if depth == 0 || self.chance(20) {
+            return self.column(|ty| ty == Type::Text).unwrap_or_else(|| self.as_text(0));
+        }
+        let texts: Vec<Sql> = (0..2 + self.random.below(3)).map(|_| match self.random.below(4) {
+            0 => Sql::constant(format!("'{}'", self.pattern(&["", "-", " and ", "more than 16 bytes in one part"])), Type::Text),
+            1 => self.text(depth - 1),
+            // Both convert them on their own.
+            2 => self.value_for_text(depth - 1),
+            _ => self.as_text(depth - 1),
+        }).collect();
+        let parts: Vec<&Sql> = texts.iter().collect();
+        if parts.iter().all(|part| part.is_constant) {
+            return self.as_text(depth - 1);
+        }
+        match self.random.below(6) {
+            0 => self.as_text(depth - 1),
+            5 => {
+                let text = self.text(depth - 1);
+                Sql::of(self.pattern(&["upper({})", "lower({})"]), &[&text], Type::Text)
+            }
+            // Null is an empty string there.
+            1 => Sql { columns: None, ..Sql::of(&format!("concat({})", vec!["{}"; parts.len()].join(", ")), &parts, Type::Text) },
+            // Two numbers would be an error in DuckDB.
+            _ => Sql::of(&format!("('' || {})", vec!["{}"; parts.len()].join(" || ")), &parts, Type::Text),
+        }
+    }
+
+    fn as_text(&mut self, depth: usize) -> Sql {
+        let value = self.value_for_text(depth);
+        Sql::of(self.pattern(&["CAST({} AS VARCHAR)", "({}::TEXT)"]), &[&value], Type::Text)
+    }
+
+    /// Something that DuckDB prints in the same way.
+    fn value_for_text(&mut self, depth: usize) -> Sql {
+        for _ in 0..4 {
+            let value = match self.random.below(8) {
+                // Conditions can have text themselves.
+                0 if depth > 0 && self.has_others() => self.condition_as_value(0),
+                1 => self.day(depth),
+                2 => self.moment(depth),
+                3 => self.nano(depth),
+                4 => self.float(depth),
+                _ => self.number(depth),
+            };
+            // It has more digits than necessary for some floats with 32 bits, and only keeps one kind of NaN in a file.
+            let is_odd = value.ty == Type::Float32 || ["_odd", "nan"].iter().any(|name| value.ours.contains(name));
+            if !is_odd && !value.is_constant {
+                return Sql { huge: false, exact: None, guarded: None, both: None, is_moved: false, ..value };
+            }
+        }
+        self.column(|ty| !ty.is_float()).unwrap_or_else(|| Sql::constant("'x'", Type::Text))
+    }
+
+    /// Whether there's anything but text.
+    fn has_others(&self) -> bool {
+        self.columns.iter().any(|column| column.ty != Type::Text)
+    }
+
     fn any(&mut self, depth: usize) -> Sql {
         if depth > 0 && self.chance(15) {
             return self.case(depth - 1);
+        }
+        if self.chance(12) {
+            return self.text(depth);
         }
         match self.random.below(10) {
             0 => self.condition_as_value(depth),
@@ -1102,7 +1176,8 @@ impl Expressions<'_> {
     fn output(&mut self) -> Sql {
         loop {
             let output = if self.chance(30) { self.column(|_| true).unwrap() } else { self.any(2) };
-            if output.fails().is_some() {
+            // Text is put together before sorting, so then it can also fail for rows that aren't part of the result.
+            if output.fails().is_some() && !(output.can_fail && output.has_new_text()) {
                 return output;
             }
         }
@@ -1203,7 +1278,9 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
         group.retain(|key| !key.is_constant);
         group = independent(group).into_iter().map(Sql::without_sign_of_zero).collect();
         if group.is_empty() {
-            group.extend(input.column(|_| true).map(Sql::without_sign_of_zero));
+            // The names of subqueries can stand for constants.
+            let columns: Vec<Sql> = input.columns.iter().filter(|column| !column.is_constant).cloned().collect();
+            group.push(input.random.pick(&columns).clone().without_sign_of_zero());
         }
         let aggregates = (0..1 + input.random.below(3)).map(|_| input.sortable_aggregate());
         let all: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();

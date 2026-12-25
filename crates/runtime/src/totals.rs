@@ -1,10 +1,12 @@
 //! Queries without groups.
 
 use crate::{
-    Result,
+    Options, Result,
     batch::{Batch, Columns, TableKernel},
+    group_table,
     limit::QueryMemory,
     result::Rows,
+    schedule::{Cancel, Stop},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::{self, GroupTexts},
 };
@@ -125,7 +127,7 @@ fn merge(total: &mut i128, part: i128, how: Merge) {
 }
 
 /// The query's only row, or none if a filter or `OFFSET` removes it.
-pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
+pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, options: &Options, stop: &Stop, cancel: &Cancel) -> Result<Rows> {
     let layout = &query.rows.layout;
     let mut totals = vec![0; layout.fields.len()];
     let (mut best_texts, mut texts) = (vec![0; layout.fields.len()], vec![]);
@@ -144,10 +146,17 @@ pub fn finish(query: &Totals, workers: Vec<Worker>) -> Result<Rows> {
     totals[layout.marker] = 1;
     let mut group: Vec<i64> = totals.into_iter().zip(&layout.fields).map(|(total, field)| narrow(total, field.merge)).collect();
     layout.texts.iter().for_each(|&at| group[at..at + 3].copy_from_slice(&best_texts[at..at + 3]));
+    let kernel = GroupKernel::new(&query.rows);
+    if let Some(table) = &query.table {
+        let ending = group_table::Ending::new(table, &query.output, memory, stop);
+        let mut worker = group_table::Worker::new(&ending);
+        unsafe { worker.add(&kernel, group.as_ptr().cast(), 1, NO_STATE)? };
+        return ending.finish(vec![worker], options, cancel);
+    }
     let Output { columns, width, offset, .. } = &query.output;
     let mut row = Vec::with_capacity(*width);
     let mut state = GroupState { output: row.as_mut_ptr(), ..NO_STATE };
-    unsafe { GroupKernel::new(&query.rows).run(group.as_ptr().cast(), 1, &mut state)? };
+    unsafe { kernel.run(group.as_ptr().cast(), 1, &mut state)? };
     unsafe { row.set_len(state.output.offset_from(row.as_ptr()) as usize) };
     let parts = if *offset == 0 { vec![row] } else { vec![] };
     Ok(Rows::new(columns.clone(), *width, parts, texts))

@@ -345,11 +345,7 @@ impl Expressions<'_> {
                     return text.is_null();
                 }
                 if self.random.chance(30) {
-                    let against = |op, value, text: &[u8]| {
-                        let is_same = Expr::of_text(TextFunction::Equals(text.into()), value);
-                        if op == Comparison::Ne { is_same.negated() } else { is_same }
-                    };
-                    return Expr::compare_texts(self.random.pick(&OPS), text, self.text(1), &against);
+                    return Expr::compare_texts(self.random.pick(&OPS), text, self.text(1));
                 }
                 let like = TextFunction::Like(Pattern::new("a%", None, false).into());
                 let functions = [TextFunction::Equals([].into()), TextFunction::Length, TextFunction::Characters, like, TextFunction::Hash];
@@ -682,7 +678,8 @@ fn range<T>(slice: &[T]) -> Range<usize> {
 fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: &mut [S], mut memory: Vec<Range<usize>>, random: &mut Random) -> u64 {
     let function = pipeline.generate(nulls, random.chance(50)).allocate(random.pick(&[Pool::ALL, Pool::first(6)]));
     let status = if random.below(2) == 0 {
-        memory.extend([range(state), constants()]);
+        memory.push(range(state));
+        memory.extend(constants());
         for step in pipeline.loops.iter().flat_map(|l| &l.steps) {
             match step {
                 Step::Text { text, .. } => memory.push(text.memory()),
@@ -1260,6 +1257,8 @@ impl Memory {
             better_text_count: 0,
             text_rooms: memory.text_rooms.as_mut_ptr(),
             text_shift: random.pick(&[30, 32]),
+            strings: null_mut(),
+            valid: null_mut(),
         });
         memory
     }

@@ -6,11 +6,11 @@ use crate::{
     joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
     order::{Order, Shared},
-    sink::{BATCH, BatchKernel},
+    sink::{BATCH, BatchKernel, NO_STATE},
 };
 use backend::Kernel;
 use compiler::{
-    ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, OverTable, PipelineColumn, ROWS_PER_STEP, Scan, Text, TextFn, TextFunction,
+    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Concat, Decoder, GroupState, OverTable, PipelineColumn, ROWS_PER_STEP, Scan, Text, TextFn, TextFunction,
     TextWork, run_text,
     compare_columns,
 };
@@ -41,10 +41,10 @@ pub trait Columns {
 }
 
 /// The columns of the table that a query reads, by number, with the columns of the query that need each of them. There can
-/// be several if it's text.
+/// be several if it's text. Those that are calculated from others aren't among them.
 pub fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
     let mut stored: Vec<(usize, Vec<usize>)> = vec![];
-    for (i, column) in columns.iter().enumerate() {
+    for (i, column) in columns.iter().enumerate().filter(|(_, column)| !column.is_calculated(columns)) {
         match stored.iter_mut().find(|(number, _)| *number == column.number) {
             Some((_, outputs)) => outputs.push(i),
             None => stored.push((column.number, vec![i])),
@@ -72,6 +72,21 @@ impl<'a> TextKernels<'a> {
         let function = self.columns[column].function.as_ref()?;
         let kernel = unsafe { self.kernels[column].get_or_init(|| compile(|| function.generate())).function() };
         Some(TextKernel { function, kernel, other: &self.others[column] })
+    }
+
+    /// Calculates a function of these strings, or of what another function makes of them. If the column has none, that's the strings
+    /// themselves. `results` are those of the batch, by column.
+    pub fn calculate(&self, results: &mut [Results], column: usize, texts: *const Text, count: usize) -> *const u8 {
+        let Some(function) = self.get(column) else { return texts.cast() };
+        // Several functions can need the same one first.
+        if let Some(results) = results[column].get(count) {
+            return results;
+        }
+        let of = &self.columns[column];
+        let texts = of.of.map_or(texts, |of| self.calculate(results, of, texts, count).cast());
+        let (values, work) = results[column].add(count, of.ty);
+        unsafe { function.run(texts, count, values, work) };
+        values
     }
 }
 
@@ -204,6 +219,11 @@ pub struct Filters<'a> {
     any_order: usize,
     order: Shared,
     comparisons: Vec<Option<TextComparison>>,
+    concats: Vec<Option<ConcatKernel<'a>>>,
+    /// Those of text that is calculated from other columns. Whoever reads the table does all others.
+    functions: TextKernels<'a>,
+    /// All columns that one is calculated from, also through others.
+    sources: Vec<Vec<usize>>,
     /// These come after all columns and lookups.
     joined: &'a [Joined],
     filtering: Filtering,
@@ -221,6 +241,12 @@ struct TextComparison {
     kernel: OnceLock<Kernel>,
 }
 
+/// A column with text that is put together from others.
+struct ConcatKernel<'a> {
+    concat: &'a Concat,
+    kernel: BatchKernel<'a>,
+}
+
 impl TextComparison {
     fn new((op, columns): (Comparison, [usize; 2])) -> Self {
         TextComparison { op, columns, kernel: OnceLock::new() }
@@ -233,18 +259,34 @@ impl<'a> Filters<'a> {
         let needed = pipelines.into_iter().flat_map(|pipeline| pipeline.left.reads());
         // Text is so expensive to read that everything else hardly matters.
         let has_text = scan.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
-        let filtering = if has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
+        // Text is put together before a pipeline runs, so only a filter that has run before can keep it from failing.
+        let can_fail = scan.columns.iter().filter_map(|column| column.concat.as_ref()).any(|concat| concat.pipeline.can_fail());
+        let filtering = if can_fail && filtering == Filtering::Together || has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
         Filters::with_lookups(scan, vec![], &[], needed, filtering)
     }
 
     /// `needed_after` are the columns that something needs after all filters, and the matches of lookups, which are numbered
     /// after them. With lookups, filtering always comes first.
     pub fn with_lookups(scan: &'a Scan, lookups: Vec<Lookup<'a>>, joined: &'a [Joined], needed_after: impl IntoIterator<Item = usize>, filtering: Filtering) -> Self {
-        let mut needed = vec![false; scan.columns.len() + lookups.len() + joined.len()];
+        let all_sources = |column: usize| {
+            let (mut all, mut next) = (vec![], vec![column]);
+            while let Some(column) = next.pop() {
+                let number = column.checked_sub(scan.columns.len() + lookups.len());
+                let sources = match (scan.columns.get(column), number.map(|number| &joined[number])) {
+                    (Some(column), _) => column.sources(&scan.columns),
+                    (_, Some(Joined::Comparison(_, sides))) => sides.to_vec(),
+                    _ => vec![],
+                };
+                next.extend(&sources);
+                all.extend(sources);
+            }
+            all
+        };
+        let sources: Vec<Vec<usize>> = (0..scan.columns.len() + lookups.len() + joined.len()).map(all_sources).collect();
+        let mut needed = vec![false; sources.len()];
         for column in needed_after {
             needed[column] = true;
-            let comparison = scan.columns.get(column).and_then(|column| column.comparison);
-            comparison.iter().flat_map(|(_, columns)| columns).for_each(|column| needed[*column] = true);
+            sources[column].iter().for_each(|source| needed[*source] = true);
         }
         let (any_order, count) = (scan.any_order + lookups.len(), lookups.len());
         let is_match_read = |position: usize| joined.iter().any(|joined| matches!(joined, Joined::Row { rows, .. } if *rows == position));
@@ -266,6 +308,9 @@ impl<'a> Filters<'a> {
             any_order,
             order,
             comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
+            concats: scan.columns.iter().map(|column| column.concat.as_ref().map(|concat| ConcatKernel { concat, kernel: BatchKernel::new(&concat.pipeline) })).collect(),
+            functions: TextKernels::new(&scan.columns),
+            sources,
             joined,
             filtering,
             few_left: Default::default(),
@@ -279,7 +324,7 @@ impl<'a> Filters<'a> {
         for (position, filter) in order.iter().enumerate() {
             for &column in self.filters[*filter].reads() {
                 last[column] = last[column].max(position);
-                self.comparisons[column].iter().flat_map(|comparison| comparison.columns).for_each(|column| last[column] = last[column].max(position));
+                self.sources[column].iter().for_each(|source| last[*source] = last[*source].max(position));
             }
         }
         last
@@ -289,6 +334,7 @@ impl<'a> Filters<'a> {
 /// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
+        _ if column.concat.is_some() => 10.0,
         (Some(TextFunction::Like(_)), _) => 10.0,
         (Some(TextFunction::Regex(_)), _) => 30.0,
         (Some(_), _) | (_, Some(_)) => 4.0,
@@ -368,6 +414,16 @@ impl Picked {
     }
 }
 
+/// Text that was put together, or a function of that.
+#[derive(Default)]
+struct Calculated {
+    /// The values, whatever their type is.
+    values: Vec<u64>,
+    valid: Vec<u64>,
+    /// New strings are in there.
+    work: WorkBuffers,
+}
+
 /// A thread's current batch.
 pub struct Batch<'a> {
     filters: &'a Filters<'a>,
@@ -389,6 +445,8 @@ pub struct Batch<'a> {
     /// Whether a row that fails only means that there are no more rows after it, and its error, if there was one.
     ends_at_errors: bool,
     failed: Option<Error>,
+    /// If a column couldn't be calculated for all rows that are left, how many come before the first one that failed.
+    works: usize,
 
     rows: usize,
     is_filtered: bool,
@@ -401,6 +459,7 @@ pub struct Batch<'a> {
     whole: Vec<Option<ColumnBatch>>,
     is_partial: Vec<bool>,
     picked: Vec<Picked>,
+    calculated: Vec<Calculated>,
     lookups: Vec<LookupBuffers>,
     /// Output of a filter.
     numbers: Vec<u32>,
@@ -433,6 +492,7 @@ impl<'a> Batch<'a> {
             few_pass: vec![false; filters.filters.len() + 1],
             ends_at_errors: false,
             failed: None,
+            works: usize::MAX,
             rows: 0,
             is_filtered: false,
             left: None,
@@ -441,6 +501,7 @@ impl<'a> Batch<'a> {
             whole: vec![None; count],
             is_partial: vec![false; count],
             picked: (0..count).map(|_| Picked::default()).collect(),
+            calculated: columns.iter().map(|_| Calculated::default()).collect(),
             lookups: (0..lookups).map(|_| LookupBuffers::default()).collect(),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
@@ -481,6 +542,7 @@ impl<'a> Batch<'a> {
         self.whole.fill(None);
         self.is_partial.fill(false);
         self.has_read_some = false;
+        self.works = usize::MAX;
         self.is_filtered = match self.filters.filtering {
             Filtering::Adaptive => self.filter_first,
             Filtering::First | Filtering::AnyOrder => true,
@@ -554,6 +616,7 @@ impl<'a> Batch<'a> {
         left.truncate(kept);
         self.unused = self.left.replace(left).unwrap_or_default();
         self.is_loaded.fill(false);
+        self.works = usize::MAX;
         Ok(())
     }
 
@@ -569,6 +632,22 @@ impl<'a> Batch<'a> {
                 self.load(source, &comparison.columns, position)?;
                 let (sides, rows) = (comparison.columns.map(|side| self.columns[side]), self.count());
                 self.columns[column] = self.picked[column].compare(comparison, sides, rows);
+                continue;
+            }
+            if let Some(Some(concat)) = self.filters.concats.get(column) {
+                self.load(source, &concat.kernel.reads, position)?;
+                self.concat(concat, column)?;
+                continue;
+            }
+            if let Some(Some(of)) = self.filters.functions.columns.get(column).map(|function| function.of)
+                && self.filters.functions.columns[of].is_calculated(self.filters.functions.columns)
+            {
+                self.load(source, &[of], position)?;
+                let (texts, count, Calculated { values, work, .. }) = (self.columns[of], self.count(), &mut self.calculated[column]);
+                values.resize((BATCH + ROWS_PER_STEP) * self.types[column].width() / 8, 0);
+                let function = self.filters.functions.get(column).expect("it's a function");
+                unsafe { function.run(texts.values.cast(), count, values.as_mut_ptr().cast(), work) };
+                self.columns[column] = ColumnBatch { values: values.as_ptr().cast(), ..texts };
                 continue;
             }
             let first_joined = self.types.len() - self.filters.joined.len();
@@ -599,6 +678,37 @@ impl<'a> Batch<'a> {
                 }
             };
         }
+        Ok(())
+    }
+
+    /// Puts together the text of a column, for the rows that are left. What it's made from is there already.
+    fn concat(&mut self, ConcatKernel { concat, kernel }: &ConcatKernel, column: usize) -> Result<()> {
+        let (count, columns) = (self.count(), &mut self.columns);
+        let len = |of: &usize| {
+            let ColumnBatch { values, valid } = columns[*of];
+            let is_valid = |row: usize| valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
+            (0..count).filter(|row| is_valid(*row)).map(|row| unsafe { &*values.cast::<Text>().add(row) }.len()).sum::<usize>()
+        };
+        let bytes = concat.bytes * count + concat.texts.iter().map(len).sum::<usize>() + CONCAT_SLACK;
+        let Calculated { values, valid, work: WorkBuffers { strings, .. } } = &mut self.calculated[column];
+        values.resize((BATCH + ROWS_PER_STEP) * 2, 0);
+        valid.clear();
+        valid.resize(count.div_ceil(64), u64::MAX);
+        // Nothing is ever in there, so this doesn't copy or write anything.
+        strings.reserve(bytes);
+        let (output, valid_at, strings) = (values.as_mut_ptr().cast(), valid.as_mut_ptr(), strings.as_mut_ptr());
+        let mut run = |rows: usize| {
+            let mut state = GroupState { output, valid: valid_at, strings, ..NO_STATE };
+            if rows > 0 { unsafe { kernel.run(columns, rows, false, &raw mut state) } } else { Ok(()) }
+        };
+        if self.ends_at_errors {
+            self.works = self.works.min(run_until_error(count, &mut self.failed, run)?.0);
+        } else {
+            run(count)?;
+        }
+        let is_all = |(i, bits): (usize, &u64)| bits | u64::MAX.checked_shl((count - i * 64) as u32).unwrap_or(0) == u64::MAX;
+        let has_nulls = !valid.iter().enumerate().all(is_all);
+        self.columns[column] = ColumnBatch { values: values.as_ptr().cast(), valid: if has_nulls { valid.as_ptr().cast() } else { null() } };
         Ok(())
     }
 
@@ -638,7 +748,7 @@ impl<'a> Batch<'a> {
 
     /// Runs a kernel over the rows that are left, or those before the first error. Returns how many rows these are.
     unsafe fn run_kernel(&mut self, kernel: &BatchKernel, few_pass: bool, state: impl Fn(usize) -> GroupState) -> Result<(usize, GroupState)> {
-        let (rows, columns) = (self.count(), &mut self.columns);
+        let (rows, columns) = (self.count().min(self.works), &mut self.columns);
         let mut run = |rows: usize| {
             let mut state = state(rows);
             if rows > 0 {

@@ -1,6 +1,7 @@
 //! Makes pipelines from a plan.
 
 mod across;
+mod concat;
 mod facts;
 mod filter;
 mod groups;
@@ -61,11 +62,6 @@ impl Pipelines {
             [query] if query.keys.is_empty() && !query.has_distinct() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
             _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask)?)),
         };
-        // Their kernels need memory whose size depends on the strings, and that's only there while reading a column.
-        let has_kernel = |step: &Step| matches!(step, Step::OfText { function, .. } if function.needs_work());
-        if kind.over_groups().iter().flat_map(|pipeline| &pipeline.loops).flat_map(|l| &l.steps).any(has_kernel) {
-            return Err(Error::Unsupported("regular expressions that are calculated from the keys or aggregates of a group".into()));
-        }
         let output = kind.output();
         if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {
             return Err(Error::Unsupported(format!("results with rows of more than {LARGEST_ROW} numbers")));
@@ -187,7 +183,7 @@ impl Table<'_> {
     /// Makes one pipeline for all conditions on numbers, one for each that needs text, and a last one for those that can
     /// fail. That one is protected by all others, which don't rely on each other, so that they can run in any order.
     fn make_filters(&mut self, safe: Vec<Expr>, others: Vec<Expr>) {
-        let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. }) || input.compares_texts());
+        let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. } | ExprKind::Concat(_)) || input.compares_texts());
         let (texts, numbers): (Vec<Expr>, Vec<Expr>) = safe.iter().cloned().partition(is_text);
         let schema = self.schema;
         for predicates in [numbers].into_iter().chain(texts.into_iter().map(|expr| vec![expr])) {
@@ -195,7 +191,12 @@ impl Table<'_> {
         }
         self.any_order = self.filters.len();
         let known = filter::narrow(&safe, schema.columns.iter().map(|column| column.bounds()).collect());
-        self.make_filter(&others, &|number| known[number]);
+        // Text is put together before a filter runs, so whatever comes before it has to rule out rows on its own.
+        if others.iter().any(Expr::has_concat) {
+            others.iter().for_each(|expr| self.make_filter(std::slice::from_ref(expr), &|number| known[number]));
+        } else {
+            self.make_filter(&others, &|number| known[number]);
+        }
     }
 
     fn make_filter(&mut self, predicates: &[Expr], known: &dyn Fn(usize) -> Bounds) {
@@ -220,6 +221,11 @@ impl Table<'_> {
         let Table { filter, columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, .. } = self;
         let is_filtered = !filter.is_empty() || !lookups.is_empty();
         Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, best_first: None }
+    }
+
+    /// Whether putting text together can fail, which happens before any pipeline that needs it.
+    fn can_fail(&self) -> bool {
+        self.columns.iter().filter_map(|column| column.concat.as_ref()).any(|concat| concat.pipeline.can_fail())
     }
 
     /// Whether loops have to skip rows that don't pass the filter.
@@ -260,16 +266,19 @@ impl Table<'_> {
 
     /// The position of a column, or of a function of one.
     fn column(&mut self, column: &Expr) -> usize {
+        if let ExprKind::Concat(_) = column.kind {
+            return self.concat(column);
+        }
         if let ExprKind::OfText { function, value } = &column.kind {
             // Another function is calculated first, and has a position of its own.
-            let of = matches!(value.kind, ExprKind::OfText { .. }).then(|| self.column(value));
+            let of = matches!(value.kind, ExprKind::OfText { .. } | ExprKind::Concat(_)).then(|| self.column(value));
             let number = of.map_or_else(|| value.column_number(), |of| self.columns[of].number);
-            let nullable = self.schema.columns[number].nullable;
-            return self.find_or_add(PipelineColumn { number, function: Some(function.clone()), of, comparison: None, ty: function.stored(), nullable });
+            let nullable = of.map_or_else(|| self.schema.columns[number].nullable, |of| self.columns[of].nullable);
+            return self.find_or_add(PipelineColumn { number, function: Some(function.clone()), of, comparison: None, concat: None, ty: function.stored(), nullable });
         }
         let number = column.column_number();
         let column = &self.schema.columns[number];
-        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: None, ty: column.ty.stored(), nullable: column.nullable })
+        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: None, concat: None, ty: column.ty.stored(), nullable: column.nullable })
     }
 
     /// The same for comparing two columns with text.
@@ -277,7 +286,7 @@ impl Table<'_> {
         let sides = [left, right].map(|side| self.column(side));
         let nullable = sides.iter().any(|side| self.columns[*side].nullable);
         let number = self.columns[sides[0]].number;
-        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: Some((op, sides)), ty: ColumnType::Int32, nullable })
+        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: Some((op, sides)), concat: None, ty: ColumnType::Int32, nullable })
     }
 
     fn find_or_add(&mut self, column: PipelineColumn) -> usize {

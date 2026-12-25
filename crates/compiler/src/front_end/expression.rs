@@ -1,7 +1,7 @@
 //! Turns expressions in SQL into typed ones.
 
 use super::{Columns, Output, dates, tables::TableScope, types, unsupported};
-use crate::{Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type};
+use crate::{Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Substring, TextFunction, Type};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
     UnaryOperator,
@@ -153,7 +153,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
                     Some(operand) => comparison(operand, Comparison::Eq, &case.condition, scope)?,
                     None => predicate(&case.condition, scope)?,
                 };
-                result = Expr::case(condition, value, result);
+                result = types::case(condition, value, result);
             }
             Ok(result)
         }
@@ -203,7 +203,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::Modulo => return arithmetic(Arithmetic::Remainder),
         BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
-        BinaryOperator::Or => return Ok(predicate(left, scope)?.or(predicate(right, scope)?)),
+        BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
+        BinaryOperator::StringConcat if is_null(left) || is_null(right) => return Ok(Expr::null(Type::Text)),
+        BinaryOperator::StringConcat => return types::concat(vec![expression(left, scope)?, expression(right, scope)?]),
         BinaryOperator::Eq => Comparison::Eq,
         BinaryOperator::NotEq => Comparison::Ne,
         BinaryOperator::Lt => Comparison::Lt,
@@ -253,6 +255,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
     match (&name[..], &arguments[..]) {
         // In characters, or in bytes.
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
+        ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),
+        ("lower" | "lcase", [text]) => of_text(expr, TextFunction::Case(Case::Lower), text, scope),
         ("strlen", [text]) => of_text(expr, TextFunction::Length, text, scope),
         ("date_part" | "datepart", [part, value]) if let Some(ast::Value::SingleQuotedString(part)) = string(part) => types::part(part, expression(value, scope)?),
         ("date_trunc" | "datetrunc", [part, value]) if let Some(ast::Value::SingleQuotedString(part)) = string(part) => {
@@ -263,9 +267,17 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
             Ok(types::first_present(alternatives(&values, scope)?))
         }
+        ("concat", [_, ..]) => {
+            // Unlike for `||`, null is the same as an empty string.
+            let part = |part: &&ast::Expr| -> Result<Expr> {
+                let text = types::cast(expression(part, scope)?, Type::Text)?;
+                Ok(types::first_present(vec![text, Expr::text(b"")]))
+            };
+            types::concat(arguments.iter().filter(|part| !is_null(part)).collect::<Vec<_>>().iter().map(part).collect::<Result<_>>()?)
+        }
         ("nullif", [value, other]) => {
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
-            Ok(Expr::case(condition, Expr::null(value.ty), value))
+            Ok(types::case(condition, Expr::null(value.ty), value))
         }
         ("regexp_matches" | "regexp_like", [text, others @ ..]) if let Some([pattern, options]) = strings(others) => {
             let is_plain = |char: char| !r"\.+*?()|[]{}^$".contains(char);
@@ -540,6 +552,9 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Ok(Type::Int32),
         DataType::BigInt(None) | DataType::Int8(None) => Ok(Type::Int64),
         DataType::Boolean | DataType::Bool => Ok(Type::Boolean),
+        // As in DuckDB, strings can have any length, even if the type has one.
+        DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
+        DataType::Text | DataType::String(_) => Ok(Type::Text),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         _ if let Some(day) = day_type(ty) => Ok(day),

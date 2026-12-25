@@ -44,10 +44,10 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, FloatFunction, KeyCondition, TextCondition, TextFunction, Type,
+    Arithmetic, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, TextCondition, TextFunction, Type,
     conversion_can_fail,
 };
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 /// All that a query needs to run.
 #[derive(Debug)]
@@ -95,15 +95,15 @@ impl Scan {
     }
 
     fn read_for(&self, position: usize) -> Vec<usize> {
-        let comparison = match self.columns.get(position) {
-            Some(PipelineColumn { comparison: None, .. }) => return vec![position],
-            Some(PipelineColumn { comparison, .. }) => comparison.map(|(_, sides)| sides),
+        let sources = match self.columns.get(position) {
+            Some(column) if !column.is_calculated(&self.columns) => return vec![position],
+            Some(column) => column.sources(&self.columns),
             None => match position.checked_sub(self.columns.len() + self.lookups.len()).map(|number| &self.joined[number].value) {
-                Some(JoinedValue::Comparison(_, sides)) => Some(*sides),
-                _ => None,
+                Some(JoinedValue::Comparison(_, sides)) => sides.to_vec(),
+                _ => vec![],
             },
         };
-        comparison.iter().flatten().flat_map(|side| self.read_for(*side)).collect()
+        sources.into_iter().flat_map(|source| self.read_for(source)).collect()
     }
 }
 
@@ -179,18 +179,6 @@ impl Kind {
             Kind::Groups(grouped) => &grouped.output,
         }
     }
-
-    /// The pipelines that calculate something from complete groups.
-    pub fn over_groups(&self) -> Vec<&Pipeline> {
-        match self {
-            Kind::Rows(_) => vec![],
-            Kind::Totals(totals) => vec![&totals.rows],
-            Kind::Groups(grouped) => {
-                let next = grouped.stages.iter().flatten().flat_map(|grouping| &grouping.next);
-                next.flat_map(Next::named).map(|(_, pipeline)| pipeline).chain([&grouped.rows]).collect()
-            }
-        }
-    }
 }
 
 /// A pipeline over batches of the table.
@@ -227,6 +215,8 @@ pub struct Totals {
     pub halves: Vec<[usize; 2]>,
     /// From the only group to a row of the result.
     pub rows: Pipeline,
+    /// If it's set, that's a row of this table instead.
+    pub table: Option<Box<GroupTable<OverTable>>>,
     pub output: Output,
 }
 
@@ -242,7 +232,22 @@ pub struct Grouped {
     pub enough: Option<usize>,
     /// From groups that are complete to rows of the result or, if there's an order, to rows to sort.
     pub rows: Pipeline,
+    /// If it's set, these are rows of this table instead.
+    pub table: Option<Box<GroupTable<OverTable>>>,
     pub output: Output,
+}
+
+/// Complete groups as a table, whose columns are the keys and aggregates. Some functions of text need that, because they are calculated
+/// for many strings at once, and make new ones. It's filtered like any other table, and `then` is what happens to the rows that are left.
+#[derive(Debug)]
+pub struct GroupTable<T> {
+    pub scan: Scan,
+    /// Where the columns that are needed are in a row, with their numbers in the table.
+    pub columns: Vec<(usize, OutputColumn)>,
+    /// The size of a row, in 64-bit integers.
+    pub width: usize,
+    /// Makes the rows of the result or, if there's an order, rows to sort. If another grouping comes after this, adds the rows to that.
+    pub then: T,
 }
 
 /// Puts together the parts of each group that all threads have.
@@ -264,6 +269,8 @@ pub struct Grouping {
 pub enum Next {
     /// Each of them is a row.
     Rows(Ways<Pipeline>),
+    /// The same, but as a table, whose rows this pipeline makes.
+    Table(Pipeline, Box<GroupTable<Ways<OverTable>>>),
     /// There's only a single group, and all that it needs is how many they are. This is the field for that.
     Count { field: usize },
 }
@@ -429,14 +436,50 @@ pub struct PipelineColumn {
     pub of: Option<usize>,
     /// If it's set, this isn't read, but whether a column with text compares like this to another one. The positions of both.
     pub comparison: Option<(Comparison, [usize; 2])>,
+    /// If it's set, this isn't read, but text that's put together from other columns.
+    pub concat: Option<Arc<Concat>>,
     pub ty: ColumnType,
     pub nullable: bool,
+}
+
+/// Text that's put together from several columns, for the rows of a batch.
+#[derive(Debug)]
+pub struct Concat {
+    /// What it is.
+    pub expr: Expr,
+    /// Appends the text of each row to its output.
+    pub pipeline: Pipeline,
+    /// The most bytes that a row can have, not counting those that come from other text.
+    pub bytes: usize,
+    /// The positions of the columns with that, each of them as often as it can be a part of it.
+    pub texts: Vec<usize>,
+}
+
+impl PartialEq for Concat {
+    fn eq(&self, other: &Self) -> bool {
+        self.expr == other.expr
+    }
 }
 
 impl PipelineColumn {
     /// Something that isn't read from the table, so that only its type matters.
     pub fn plain(ty: ColumnType, nullable: bool) -> Self {
-        PipelineColumn { number: 0, function: None, of: None, comparison: None, ty, nullable }
+        PipelineColumn { number: 0, function: None, of: None, comparison: None, concat: None, ty, nullable }
+    }
+
+    /// The positions of the columns that this is calculated from. Empty if it's read, which includes functions of what's read.
+    pub fn sources(&self, columns: &[PipelineColumn]) -> Vec<usize> {
+        match (&self.concat, self.comparison, self.of) {
+            (Some(concat), ..) => concat.pipeline.reads().into_iter().collect(),
+            (_, Some((_, sides)), _) => sides.to_vec(),
+            (_, _, Some(of)) if columns[of].is_calculated(columns) => vec![of],
+            _ => vec![],
+        }
+    }
+
+    /// Whether whoever reads the table has nothing to do with it.
+    pub fn is_calculated(&self, columns: &[PipelineColumn]) -> bool {
+        self.concat.is_some() || self.comparison.is_some() || self.of.is_some_and(|of| columns[of].is_calculated(columns))
     }
 }
 
@@ -688,6 +731,9 @@ pub enum Step {
     /// A function of a string, given its two numbers. If the result is one as well, `rest` says which of its numbers. While a
     /// table is read, functions are columns instead.
     OfText { out: Value, function: TextFunction, text: [Value; 2], rest: bool },
+    /// Puts together a string from several parts, and appends it to the output. If one of them is null, so is the string, unless that one is
+    /// optional. This is only for the loops that make a [`Concat`].
+    Concat { parts: Vec<TextPart> },
     /// The same for comparing two strings.
     CompareTexts { out: Value, op: Comparison, left: [Value; 2], right: [Value; 2] },
 
@@ -733,6 +779,34 @@ pub enum Step {
     Unpack { out: Value, words: Vec<Value>, packed: Packed },
     /// Appends a row to the result, or to the rows to sort.
     Output { cells: Vec<Value> },
+}
+
+/// A part of a string that's put together.
+#[derive(Clone, Debug)]
+pub enum TextPart {
+    Constant(ConstantText),
+    /// The two numbers of a string.
+    Text([Value; 2]),
+    /// Anything else, which looks as it does in a result. If it's `optional`, null is an empty string.
+    Number { value: Value, ty: Type, optional: bool },
+}
+
+impl TextPart {
+    /// The value that makes the whole string null if it's null.
+    pub fn required(&self) -> Option<Value> {
+        match self {
+            TextPart::Text([value, _]) | TextPart::Number { value, optional: false, .. } => Some(*value),
+            TextPart::Constant(_) | TextPart::Number { .. } => None,
+        }
+    }
+
+    fn uses(&self) -> Vec<Value> {
+        match self {
+            TextPart::Constant(_) => vec![],
+            TextPart::Text(text) => text.to_vec(),
+            TextPart::Number { value, .. } => vec![*value],
+        }
+    }
 }
 
 impl Packed {
@@ -786,7 +860,7 @@ impl Step {
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
             Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
-            Step::OfText { .. } | Step::CompareTexts { .. } => false,
+            Step::OfText { .. } | Step::Concat { .. } | Step::CompareTexts { .. } => false,
         }
     }
 
@@ -867,6 +941,7 @@ impl Step {
             Step::FindGroup { hash, keys: values, .. } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
             Step::Output { cells } => cells.clone(),
             Step::OfText { text, .. } => text.to_vec(),
+            Step::Concat { parts } => parts.iter().flat_map(TextPart::uses).collect(),
             Step::CompareTexts { left, right, .. } => [*left, *right].concat(),
         }
     }
@@ -1015,6 +1090,14 @@ impl fmt::Display for Step {
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),
             Step::Output { cells } => write!(f, "output {}", list(cells)),
             Step::OfText { out, function, text, rest } => write!(f, "{out} = {}{function:?} of {}", if *rest { "rest of " } else { "" }, list(text)),
+            Step::Concat { parts } => {
+                let part = |part: &TextPart| match part {
+                    TextPart::Constant(text) => format!("{text:?}"),
+                    TextPart::Text(text) => list(text),
+                    TextPart::Number { value, ty, optional } => format!("{value} as {ty}{}", if *optional { " or nothing" } else { "" }),
+                };
+                write!(f, "output text of {}", parts.iter().map(part).collect::<Vec<_>>().join(" || "))
+            }
             Step::CompareTexts { out, op, left, right } => write!(f, "{out} = {} {op:?} {}", list(left), list(right)),
         }
     }

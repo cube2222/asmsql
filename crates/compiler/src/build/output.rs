@@ -2,7 +2,8 @@
 //! sorted.
 
 use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, states::{Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}};
-use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, ExprKind, Input, Layout, Order, Output, OutputColumn, Pipeline, Select, Step, Type, Value};
+use crate::{Aggregate, Arithmetic, Bounds, Column, Exact, Expr, ExprKind, GroupTable, Input, Layout, Order, Output, OutputColumn, OverTable, Pipeline, Schema, Select, Step, Type, Value};
+use std::collections::BTreeSet;
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
@@ -42,11 +43,14 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
         loops
     });
     let output = output.expect("the loops were made");
-    Select { output: Output { can_fail: rows.all.can_fail(), ..output }, rows }
+    Select { output: Output { can_fail: rows.all.can_fail() || table.can_fail(), ..output }, rows }
 }
 
 /// For queries about groups, once they are complete.
-pub fn of_groups(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored) -> (Pipeline, Output) {
+pub fn of_groups(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
+    if ending.sort.iter().map(|key| &key.expr).chain(ending.outputs).chain(&query.having).any(|expr| expr.needs_table()) {
+        return through_table(query, ending, facts, stored);
+    }
     let mut steps = Steps::default();
     let mut groups = Groups::new(&mut steps, query, facts, stored);
     let bounds = |number: usize| bounds(query, facts, number);
@@ -68,7 +72,56 @@ pub fn of_groups(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored)
     let input = if query.keys.is_empty() { Input::Groups } else { Input::Slots };
     let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
     let output = Output { can_fail: rows.can_fail(), ..output };
-    (rows, output)
+    (rows, None, output)
+}
+
+/// The same if it needs groups as a table.
+fn through_table(query: &Query, ending: &Ending, facts: &Facts, stored: &Stored) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
+    let schema = as_table(query, facts);
+    let mut table = Table::new(&schema, query.having.as_ref());
+    // A single row doesn't have to be sorted.
+    let sort = if query.keys.is_empty() { &[][..] } else { ending.sort };
+    let Select { rows, output } = of_rows(&Ending { sort, ..*ending }, &mut table);
+    let (pipeline, table) = group_table(query, facts, stored, table, rows);
+    let can_fail = output.can_fail || pipeline.can_fail();
+    (pipeline, Some(Box::new(table)), Output { can_fail, ..output })
+}
+
+/// Complete groups as a table.
+pub fn as_table(query: &Query, facts: &Facts) -> Schema {
+    let types = query.keys.iter().map(|key| key.ty).chain(query.aggregates.iter().map(|aggregate| aggregate.ty()));
+    let column = |(number, ty): (usize, Type)| {
+        let Bounds { min, max, nullable } = bounds(query, facts, number);
+        Column { name: String::new(), ty, nullable, min, max }
+    };
+    let Facts { most_rows, estimated_rows, .. } = self::facts(query, facts);
+    Schema { most_rows, estimated_rows, columns: types.enumerate().map(column).collect(), unsupported: vec![] }
+}
+
+/// Makes the rows of such a table. Everything that needs its columns has to be there already.
+pub fn group_table<T>(query: &Query, facts: &Facts, stored: &Stored, table: Table, then: T) -> (Pipeline, GroupTable<T>) {
+    let types: Vec<Type> = table.schema.columns.iter().map(|column| column.ty).collect();
+    let scan = table.scan();
+    let mut steps = Steps::default();
+    let mut groups = Groups::new(&mut steps, query, facts, stored);
+    let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
+    let (mut cells, mut columns) = (vec![], vec![]);
+    for (number, ty) in types.into_iter().enumerate() {
+        // Also those that aren't needed, because a sum that doesn't fit is an error for every group.
+        let values = groups.column(&mut steps, number);
+        if needed.contains(&number) {
+            columns.push((number, add_cells(&mut steps, &mut cells, ty, &values[..if ty == Type::Text { 2 } else { 1 }])));
+        }
+    }
+    if cells.is_empty() {
+        // Everything is constant, but there's still a row for each group.
+        cells.push(steps.constant(0, Type::Int64));
+    }
+    let width = cells.len();
+    steps.push(Step::Output { cells });
+    let input = if query.keys.is_empty() { Input::Groups } else { Input::Slots };
+    let rows = Pipeline { layout: stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
+    (rows, GroupTable { scan, columns, width, then })
 }
 
 /// Adds the steps that make a row. `is_checked` says whether something before has skipped all rows that aren't good enough.
@@ -98,22 +151,27 @@ pub const MOST_WORDS_TO_MOVE: usize = 2;
 fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn Fn(usize) -> Bounds) -> (Vec<OutputColumn>, usize) {
     let (mut cells, mut columns) = (vec![], vec![]);
     for expr in ending.outputs {
-        let (first, mut present) = (cells.len(), None);
-        for number in numbers(expr.simplified(bounds)) {
-            let value = steps.expression(&number, column);
-            let nullable = steps.bounds(value).nullable;
-            present = nullable.then_some(value);
-            cells.push(if nullable { steps.add(|out| Step::OrZero { out, value }) } else { value });
-        }
-        let present = present.map(|value| {
-            cells.push(steps.add(|out| Step::Present { out, value }));
-            cells.len() - 1
-        });
-        columns.push(OutputColumn { ty: expr.ty, value: first, present });
+        let values: Vec<Value> = numbers(expr.simplified(bounds)).iter().map(|number| steps.expression(number, column)).collect();
+        columns.push(add_cells(steps, &mut cells, expr.ty, &values));
     }
     let width = cells.len();
     steps.push(Step::Output { cells });
     (columns, width)
+}
+
+/// Adds the number of a value to a row, or both of them if it's text, and whether it's null if it can be.
+fn add_cells(steps: &mut Steps, cells: &mut Vec<Value>, ty: Type, values: &[Value]) -> OutputColumn {
+    let (first, mut present) = (cells.len(), None);
+    for &value in values {
+        let nullable = steps.bounds(value).nullable;
+        present = nullable.then_some(value);
+        cells.push(if nullable { steps.add(|out| Step::OrZero { out, value }) } else { value });
+    }
+    let present = present.map(|value| {
+        cells.push(steps.add(|out| Step::Present { out, value }));
+        cells.len() - 1
+    });
+    OutputColumn { ty, value: first, present }
 }
 
 /// What's known about a key or an aggregate, which are numbered in this order. As for the columns of a table, that's about

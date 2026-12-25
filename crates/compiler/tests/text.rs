@@ -2,7 +2,7 @@
 
 use backend::{Builder, Function, Kernel, P, Pool};
 use compiler::{
-    ColumnType, CompareFn, Comparison, End, Pattern, Regex, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
+    Case, ColumnType, CompareFn, Comparison, End, Pattern, Regex, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
     TextRange, TextWork, Type, WorkSize, compare_columns, compare_texts, run_text,
 };
 use std::{ops::Range, ptr::null};
@@ -368,6 +368,33 @@ fn substrings() {
         let function = TextFunction::Substring(Substring::new(start, len));
         assert_eq!(function.apply_text(&strings[0]), expected.as_bytes(), "{start}, {len:?}");
         check(&function, &strings, &Views::new(&strings, &mut random), true, |_| true);
+    }
+}
+
+/// Every character on its own and next to others, and random strings.
+#[test]
+fn upper_and_lower() {
+    let mut random = Random(12);
+    let characters: Vec<char> = ('\0'..=char::MAX).filter(|char| (*char as u32) < 0x3_0000 || (*char as u32).is_multiple_of(97)).collect();
+    for case in [Case::Upper, Case::Lower] {
+        let function = TextFunction::Case(case);
+        for (number, some) in characters.chunks(2000).enumerate() {
+            let around = |char: &char| match number % 3 {
+                0 => format!("{char}"),
+                1 => format!("aZ{char}"),
+                _ => format!("{char}{char}[more than Twelve bytes]@{char}"),
+            };
+            let strings: Vec<Vec<u8>> = some.iter().map(|char| around(char).into_bytes()).collect();
+            check(&function, &strings, &Views::new(&strings, &mut random), number == 0, |_| true);
+        }
+        for round in 0..600 {
+            let strings = texts(&mut random);
+            check(&function, &strings, &Views::new(&strings, &mut random), round % 4 == 0, |_| true);
+            // Bytes that aren't valid only have to stay within the memory.
+            let byte = |random: &mut Random| [b'a', b'Z', 0x80, 0xbf, 0xc3, 0xe2, 0xf0, 0xff, random.next() as u8][random.below(9)];
+            let strings: Vec<Vec<u8>> = (0..30).map(|_| (0..random.below(40)).map(|_| byte(&mut random)).collect()).collect();
+            check(&function, &strings, &Views::new(&strings, &mut random), round % 4 == 0, |_| false);
+        }
     }
 }
 

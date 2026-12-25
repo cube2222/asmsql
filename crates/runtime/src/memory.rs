@@ -167,26 +167,12 @@ impl MemoryBatch<'_> {
     fn stored(&self, column: usize) -> ColumnBatch {
         self.table.columns[self.functions.columns[column].number].from(self.start)
     }
-
-    /// Calculates a function of these strings, or of what another function makes of them.
-    fn calculate(&mut self, column: usize, texts: *const Text, count: usize) -> *const u8 {
-        let Some(function) = self.functions.get(column) else { return texts.cast() };
-        // Several functions can need the same one first.
-        if let Some(results) = self.results[column].get(count) {
-            return results;
-        }
-        let of = &self.functions.columns[column];
-        let texts = of.of.map_or(texts, |of| self.calculate(of, texts, count).cast());
-        let (results, work) = self.results[column].add(count, of.ty);
-        unsafe { function.run(texts, count, results, work) };
-        results
-    }
 }
 
 impl Columns for MemoryBatch<'_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
         let stored = self.stored(column);
-        Ok(ColumnBatch { values: self.calculate(column, stored.values.cast(), self.rows), ..stored })
+        Ok(ColumnBatch { values: self.functions.calculate(&mut self.results, column, stored.values.cast(), self.rows), ..stored })
     }
 
     fn some(&mut self, column: usize, rows: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
@@ -198,6 +184,6 @@ impl Columns for MemoryBatch<'_> {
         let mut texts: Vec<Text> = rows.iter().map(|row| texts[*row as usize]).collect();
         // Functions can read some more.
         texts.reserve(TEXT_SLACK / size_of::<Text>());
-        Ok(Some(ColumnBatch { values: self.calculate(column, texts.as_ptr(), rows.len()), valid: null() }))
+        Ok(Some(ColumnBatch { values: self.functions.calculate(&mut self.results, column, texts.as_ptr(), rows.len()), valid: null() }))
     }
 }

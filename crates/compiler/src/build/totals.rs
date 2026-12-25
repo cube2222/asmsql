@@ -25,8 +25,8 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let texts = (!texts.is_empty()).then(|| extreme_texts(table, &stored.layout, &texts));
     let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);
     let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
-    let (rows, output) = output::of_groups(query, ending, &facts, &stored);
-    Totals { aggregates, texts, passed, halves, rows, output }
+    let (rows, group_table, output) = output::of_groups(query, ending, &facts, &stored);
+    Totals { aggregates, texts, passed, halves, rows, table: group_table, output }
 }
 
 /// Goes row by row, because text can't be compared in several rows at once.

@@ -3,13 +3,13 @@
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
 use super::{
-    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, division, floats,
+    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, concat::TextWriter, division, floats,
     lanes::{Calculator, Known, Lanes},
     pack,
     texts::{self, NewTexts},
 };
 use crate::{
-    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextVars, Type, Value, compare_texts,
+    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
     compare_with, conversion_can_fail, hash,
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
@@ -93,6 +93,8 @@ struct Generator<'a> {
     output: Option<Var<P>>,
     /// Where the numbers of rows go, and how many there are so far.
     buffer: Option<(Var<P>, Var<X>)>,
+    /// Where new strings go, where the bits go that say which ones aren't null, and those of the last 64 rows.
+    strings: Option<(Var<P>, Var<P>, Var<X>)>,
     bound: Vec<Var<X>>,
     /// The cells of the result that a value goes to. Once it's certain that the row stays, they are stored
     /// right after calculating it, so that it doesn't have to be kept in a register.
@@ -143,7 +145,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     });
     let partition = uses(|s| matches!(s, Step::KeepPartition { .. }))
         .then(|| (number(f, offset_of!(GroupState, partition)), number(f, offset_of!(GroupState, partition_shift))));
-    let output = uses(|s| matches!(s, Step::Output { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
+    let output = uses(|s| matches!(s, Step::Output { .. } | Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
     let is_batch = matches!(body.input, Input::Buffer { .. });
     let adds_texts = is_batch && !pipeline.made().texts.is_empty() && uses(|s| matches!(s, Step::FindGroup { .. } | Step::Push { .. }));
     let new_texts = adds_texts.then(|| NewTexts {
@@ -156,6 +158,11 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let buffer = uses(|s| matches!(s, Step::Buffer { .. })).then(|| {
         let none = f.mov_x_imm(0);
         (pointer(f, offset_of!(GroupState, rows)), f.variable(none))
+    });
+
+    let strings = uses(|s| matches!(s, Step::Concat { .. })).then(|| {
+        let none = f.mov_x_imm(0);
+        (pointer(f, offset_of!(GroupState, strings)), pointer(f, offset_of!(GroupState, valid)), f.variable(none))
     });
 
     let bound_words = steps.iter().find_map(|s| if let Step::KeepBest { words, texts } = s { Some(words.len() + 2 * texts.len()) } else { None });
@@ -230,7 +237,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, buffer, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, position, table, search, partitions, partition, new_texts, better_texts, output, buffer, strings, bound, cells, values,
         vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -592,6 +599,7 @@ impl Generator<'_> {
                 let result = compare_with(self.f, *op, left, right);
                 (out, Scalar { number: result, present: present.map(|present| present.fixed()) })
             }
+            Step::Concat { parts } => return self.concat(parts),
             Step::Output { cells } => {
                 return advance(f, self.output.unwrap(), cells.len() * 8);
             }
@@ -611,6 +619,47 @@ impl Generator<'_> {
             | Step::CopyText => unreachable!("`{step}` is for other loops"),
         };
         self.values.insert(*out, value);
+    }
+
+    /// The last step of a loop that makes texts.
+    fn concat(&mut self, parts: &[TextPart]) {
+        let present = parts.iter().filter_map(TextPart::required).filter_map(|value| self.values[&value].present).reduce(|a, b| self.f.and_x(a, b));
+        let options: Vec<Option<Var<X>>> = parts.iter().map(|part| match part {
+            TextPart::Number { value, optional: true, .. } => self.values[value].present.map(|present| self.f.variable(present)),
+            _ => None,
+        }).collect();
+        let present = present.map(|present| self.f.variable(present));
+        // Whatever is there in place of null can have an address without a string.
+        let mut number = |value: &Value| {
+            let number = self.or_zero(self.values[value]);
+            self.f.variable(number)
+        };
+        let numbers: Vec<Vec<Var<X>>> = parts.iter().map(|part| match part {
+            TextPart::Constant(_) => vec![],
+            TextPart::Text(text) => text.iter().map(&mut number).collect(),
+            TextPart::Number { value, .. } => vec![number(value)],
+        }).collect();
+        let (strings, valid, bits) = self.strings.unwrap();
+        let mut writer = TextWriter::new(self.f, strings);
+        for ((part, numbers), present) in parts.iter().zip(numbers).zip(options) {
+            match part {
+                TextPart::Constant(text) => writer.constant(text),
+                TextPart::Text(_) => writer.text([numbers[0], numbers[1]]),
+                TextPart::Number { value, ty, .. } => writer.value(numbers[0], *ty, self.bounds[value.0], present),
+            }
+        }
+        let [first, rest] = writer.finish(present);
+        let (f, output) = (&mut *self.f, self.output.unwrap());
+        f.stp_x(first, rest, output, 0);
+        advance(f, output, size_of::<Text>());
+        let (Some(present), &Position::Batch { row, .. }) = (present, &self.position) else { return };
+        let bit = f.lsl_x_by(present, row);
+        let more = f.orr_x(bits, bit);
+        let word = f.lsr_x(row, 6);
+        f.str_x_at(more, valid, word);
+        let (at, last, zero) = (f.and_x_imm(row, Mask(BitRange { start: 0, len: 6 })), f.constant::<X>(63), f.constant::<X>(0));
+        let next = f.select_x(at, Cond::Eq, last, zero, more);
+        f.set(bits, next);
     }
 
     /// Stores the value that a step made, if it's part of the result.

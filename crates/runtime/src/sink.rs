@@ -108,6 +108,8 @@ pub const NO_STATE: GroupState = GroupState {
     better_text_count: 0,
     text_rooms: null_mut(),
     text_shift: 0,
+    strings: null_mut(),
+    valid: null_mut(),
 };
 
 impl<'a> GroupKernel<'a> {

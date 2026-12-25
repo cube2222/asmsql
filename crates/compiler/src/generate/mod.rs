@@ -1,9 +1,10 @@
 //! Generates the code of pipelines: `batch.rs` for loops that use SIMD, and `rows.rs` for those that
 //! go row by row. `pack.rs` has the steps of both that are for sorting, `floats.rs` those for floats, `texts.rs` those for
-//! texts in groups, `division.rs` divides whole numbers, and `calendar.rs` has functions of dates.
+//! texts in groups, `division.rs` divides whole numbers, `calendar.rs` has functions of dates, and `concat.rs` puts text together.
 
 mod batch;
 mod calendar;
+mod concat;
 pub mod division;
 mod floats;
 mod lanes;
@@ -11,12 +12,18 @@ mod pack;
 mod rows;
 mod texts;
 
-pub use batch::{active_lanes, constants};
+pub use batch::active_lanes;
+pub use concat::CONCAT_SLACK;
 pub use texts::{branch_if_different, first_bytes};
 
 use crate::{Input, Pipeline, PipelineColumn, TEXT_SLACK, Text};
 use backend::{Builder, Function, Label, P, Val, Var, X};
-use std::mem::offset_of;
+use std::{mem::offset_of, ops::Range};
+
+/// The memory that generated code reads apart from what it gets as arguments.
+pub fn constants() -> Vec<Range<usize>> {
+    [vec![batch::constants()], concat::memory()].concat()
+}
 
 pub const ROWS_PER_STEP: usize = 8;
 
@@ -80,6 +87,11 @@ pub struct GroupState {
     /// Where copies go. The texts of a group use number `hash >> text_shift`.
     pub text_rooms: *mut TextRoom,
     pub text_shift: u64,
+    /// For [`Step::Concat`](crate::Step::Concat): where new strings go, with room for all of them and for [`CONCAT_SLACK`] bytes more.
+    /// The output gets a [`Text`] for each row, and this a bit that says whether it isn't null. If none of them can be, nothing is
+    /// written there.
+    pub strings: *mut u8,
+    pub valid: *mut u64,
 }
 
 /// A text that has to be copied.

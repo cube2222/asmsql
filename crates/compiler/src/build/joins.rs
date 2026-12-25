@@ -43,8 +43,8 @@ pub enum ColumnSource {
     Scan(usize),
     /// A column by its number in a table that was stored. If the query needs a function of it, that isn't calculated yet.
     Stored { table: usize, column: usize },
-    /// It's not read, because it compares two others.
-    Comparison,
+    /// It's not read, because it's made from others.
+    Calculated,
 }
 
 /// The largest number of rows that can matter. With more, the bounds of sums would need more than 128 bits, and nobody could wait
@@ -87,12 +87,12 @@ impl Joins {
         };
         let columns = &pipelines.scan.columns;
         let source = |position: usize| {
-            let PipelineColumn { number, comparison, .. } = columns[position];
-            let owner = self.owner(number);
-            match comparison {
-                Some(_) => ColumnSource::Comparison,
-                None if owner == stage.table => ColumnSource::Scan(table.same_column(columns, position, first)),
-                None => ColumnSource::Stored { table: owner, column: number - self.tables[owner].first },
+            let column = &columns[position];
+            let (number, owner) = (column.number, self.owner(column.number));
+            match () {
+                () if column.is_calculated(columns) => ColumnSource::Calculated,
+                () if owner == stage.table => ColumnSource::Scan(table.same_column(columns, position, first)),
+                () => ColumnSource::Stored { table: owner, column: number - self.tables[owner].first },
             }
         };
         let sources = (0..columns.len()).map(source).collect();
@@ -231,6 +231,6 @@ impl Table<'_> {
         let PipelineColumn { number, ref function, of, ty, .. } = columns[position];
         let (number, of) = (number - first, of.map(|of| self.same_column(columns, of, first)));
         let nullable = self.schema.columns[number].nullable;
-        self.find_or_add(PipelineColumn { number, function: function.clone(), of, comparison: None, ty, nullable })
+        self.find_or_add(PipelineColumn { number, function: function.clone(), of, comparison: None, concat: None, ty, nullable })
     }
 }

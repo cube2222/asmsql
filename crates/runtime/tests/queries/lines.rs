@@ -144,6 +144,7 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
             format!("SELECT regexp_replace({x}, '[abc]+', '<\\0>', 'g') AS r, count(*) FROM t WHERE length({x}) > 20 GROUP BY r"),
             format!("SELECT substring({x}, 2, 15), length(regexp_replace({x}, '(a|b)', '\\1\\1', 'g')), {x} FROM t WHERE {x} LIKE '%{start}%' AND substring({x}, 1, 1) <> 'a'"),
             format!("SELECT CASE WHEN small32_never > 0 THEN {x} ELSE substring({x}, 3, 40) END AS c, regexp_matches({x}, 'x.*b') FROM t WHERE length(regexp_replace({x}, 'b', 'ccc', 'g')) > 30"),
+            format!("SELECT upper({x}), lower({x} || small32_never), {x} || '-' || {x} FROM t WHERE upper({x}) LIKE '%B%'"),
             format!("SELECT max(regexp_replace({x}, '[^a-c]', '', 'g')), min(substring({x}, 4)), count(*) FROM t WHERE small32_never = 7 OR {x} = '{text}'"),
         ]);
         queries.extend([

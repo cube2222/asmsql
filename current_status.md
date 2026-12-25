@@ -10,13 +10,13 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 
 | | What | State |
 |---|---|---|
-| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. The agent in the workspace `order` makes range joins faster and tests more. After that: a single inequality for aggregates, once the general method of 3 is there |
-| 3 | **All other subqueries:** the column "Subqueries" there | [Merged](research/20261225-subqueries-plan.md#all-other-subqueries-as-built). The agent in the workspace `joins` measures them, breaks the code on purpose, and then adds the few kinds that are missing |
+| 2 | **Other kinds of joins,** and joins without an equality: the column "Joins" in the [plan for subqueries](research/20261225-subqueries-plan.md#who-builds-what). Also what's [missing in the base](research/20261224-joins-plan.md#the-base) | [Merged](research/20261224-joins-plan.md#all-kinds-of-joins-as-built), also those without an equality. The agent in the workspace `order` has much faster ranges, and is fixing a panic in the order of joins before they can be merged. After that, it goes on with the way for a single inequality with aggregates |
+| 3 | **All other subqueries:** the column "Subqueries" there | [Merged](research/20261225-subqueries-plan.md#all-other-subqueries-as-built). So are the last few kinds. The agent in the workspace `joins` breaks the code on purpose, and compares it with the other engines |
 | 4 | **Careful benchmarks** with no agent running: joins, subqueries, distinct counts, all of ClickBench and TPC-H, and JSON with the check. All numbers for these are rough so far | After 2 and 3 |
 | 5 | **The [JSON type](#10-json-type)** | The [first of three steps](research/20261225-json-type-plan.md#the-first-step-as-built) is merged. The others are being built in the workspace `json-type` |
-| 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Next, by the agent for 3, because it changes the same files |
+| 6 | **`UNION`,** `INTERSECT` and `EXCEPT` | Has a [detailed plan](research/20261225-union-plan.md). Next, by the agent for 9, as soon as `median` is as fast as it should be |
 | 7 | **`WITH RECURSIVE`** at the very end. All other kinds of `WITH` work | |
-| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | Running in the workspace `distinct`, with this [plan](research/20261225-more-functions-plan.md) |
+| 9 | **Functions:** joining strings with `\|\|`, `upper` and `lower`, `round` and `abs`, `median` and `stddev`. Also casts to and from text, which the JSON type needs | All [work](research/20261225-more-functions-plan.md). The agent in the workspace `distinct` makes the median of a whole table faster, and compares everything with the other engines |
 
 **How to work without Kuba:**
 
@@ -42,6 +42,7 @@ Last updated: 2026-12-25. Keep this file current: update it when the state of th
 - **An easy win that nobody has built:** `max(x)` or `min(x)` without a filter could come from the footers. DuckDB and DataFusion do that in 1 to 2 ms, and we read the whole column, which took 120 in one test.
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32. That's because an error would depend on the order of the join.
+- **`GROUP BY` over a join with very many pairs can run out of memory,** even if there are few groups in the end. For example, a sum with an inequality over 1M rows, for 20,000 outer rows with 20 keys, needs more than our limit of 8 GB, while DuckDB takes 6.8 s. The agent for joins fixes this case first, and then the general one.
 - **To measure on the M4:** joins have a few limits that come from Graviton5's caches, such as when a bitmap is better than a hash table.
 
 ### Good to know

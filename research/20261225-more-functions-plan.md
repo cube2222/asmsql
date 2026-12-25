@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25: joining strings with `||`, `upper` and `lower`, `round` and `abs`, and `median` and `stddev`. The other functions are in the [plan from the day before](20261224-functions-plan.md).
 
-**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done, and so are `upper`, `lower`, `||`, `concat`, casts to and from text, `stddev` and the variance. `median` is being tested. Kuba is away and hasn't seen the details, which are from Claude.
+**Status:** being built since 2026-12-25. `abs`, `round`, `floor` and `ceil` are done, and so are `upper`, `lower`, `||`, `concat`, casts to and from text, `stddev`, the variance and `median`. Kuba is away and hasn't seen the details, which are from Claude.
 
 ## What they do
 
@@ -90,12 +90,18 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 - **Squares that are too large for a float** give `NaN` or infinity, and not an error. (Claude)
 - **Not measured yet:** how fast whole queries are, compared with DuckDB and DataFusion.
 
-**`median` needs all values of a group.** Two ways, and again both have to be measured:
+**`median` needs all values of a group.** There are two ways:
 
 - **Sort by key and value,** and take the one in the middle of each key. Our [sorting](20261223-sorting-results.md) is fast, runs on all threads, and doesn't mind if one key has most of the rows.
 - **Group by key and value first,** and count, as for [distinct counts](20261224-distinct-plan.md#the-idea). If values repeat, there's much less to sort after that.
 
-Without a key, the same works with a single group. `median` and other aggregates in one query are joined by their keys, in the way that several distinct counts do it.
+**Built** on 2026-12-25, with sorting. With 8M rows on 4 threads, that takes 60 to 70 ms of CPU time for whole numbers, whatever the keys are, and up to 245 for floats. Grouping first takes about 95 ms before anything is sorted. It only wins if there are few different pairs, such as 17 ms with 1,000 of them.
+
+- **Parts of the rows that can't have a middle are never sorted.**
+- **Next to other aggregates,** the medians are joined with them by their keys, as several distinct counts are.
+- **The median of something about groups,** such as `median(c)` over `SELECT count(*) AS c ... GROUP BY k`, runs as two queries, and the first result is stored.
+- **A first look at the speed,** on 8M rows: 1.9 to 14 times less CPU time than DuckDB for `median`, and 2.5 to 20 times less for `stddev`.
+- **Still slower than DataFusion:** the median of a whole column of 10M floats, with 200 to 400 ms of CPU time against 67. That's being worked on.
 
 ## Testing
 

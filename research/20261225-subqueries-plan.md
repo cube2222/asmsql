@@ -332,11 +332,34 @@ Subqueries within subqueries are part of every step for the second agent, as far
 
 On synthetic data, it's up to 3 times less if 0.1% of the keys are needed, and about the same from 30% on.
 
-**What isn't supported yet,** with a clear error. DuckDB can do all three, and they're being added:
+**Added later on the same day,** because DuckDB can do them as well:
 
 - a subquery in `ON` of a `FULL JOIN` that is about both sides
 - a `FULL JOIN` within a subquery whose condition uses the outer query
-- an aggregate that's only about the outer query, such as `(SELECT sum(a.x) FROM b)`
+- an aggregate that's only about the outer query, such as `(SELECT sum(a.x) FROM b)`. As in standard SQL, it belongs to that query
+- a subquery without a table that uses the outer query, such as `(SELECT a.x)`
+
+**A wrong result, fixed on the same day:** `NOT IN` within another `NOT IN` lost rows if there were nulls. To know about nulls, the outer one gets a copy of its subquery, and what's known about nulls in there wasn't copied.
+
+**The 11 new TPC-H queries against the other two,** in ms of CPU time for one run on all cores. It's from a busy Graviton5 with 4 cores, the best of 4 to 9 rounds taking turns, and without the time that DuckDB and DataFusion take to start:
+
+| | Ours | DuckDB | DataFusion | Less than the better one |
+|---|---|---|---|---|
+| Q2 | 19 | 40 | 49 | 2.1x |
+| Q4 | 57 | 78 | 89 | 1.4x |
+| Q11 | 15 | 31 | 33 | 2.1x |
+| Q13 | 75 | 276 | 200 | 2.7x |
+| Q15 | 32 | 80 | 156 | 2.5x |
+| Q16 | 23 | 40 | 38 | 1.7x |
+| Q17 | 81 | 157 | 421 | 1.9x |
+| Q18 | 115 | 219 | 408 | 1.9x |
+| Q20 | 46 | 109 | 148 | 2.4x |
+| Q21 | 165 | 240 | 332 | 1.5x |
+| Q22 | 18 | 42 | 37 | 2.1x |
+
+By elapsed time, ten of them were 1.1 to 2.1 times faster, and Q4 wasn't measured. That's what people notice, but it says less on a busy machine.
+
+**Queries without subqueries didn't get slower.** TPC-H's Q6 takes 29.4 ms of CPU time on a single core, and took 29.9 before. Planning takes 2.5 to 8 µs longer.
 
 `LATERAL` on the right of a `RIGHT JOIN` or `FULL JOIN` doesn't work in DuckDB either.
 

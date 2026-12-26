@@ -129,10 +129,30 @@ Kuba asked how much of this comes from large pages, and how much from keeping me
 
 - **The first query gets faster because of large pages.** Without them, the settings gain little or nothing there.
 - **Repeated queries get faster because memory is kept.** Large pages add at most 7%.
-- **The setting to keep what's freed had no effect, so it's gone.** With the other two, the process keeps the same amount without it (1,017 instead of 1,061 MB with 2M groups, 2,123 instead of 2,126 MB with 8.6M). On its own, it makes things slower.
+- **The setting to keep what's freed had no effect here, so it was gone** until 2026-12-26, when we [found a case](#large-results-and-memory-in-small-pieces) where it matters. With the other two, the process keeps the same amount without it (1,017 instead of 1,061 MB with 2M groups, 2,123 instead of 2,126 MB with 8.6M). On its own, it makes things slower.
 - **So these settings can't be used to get large pages, but still give memory back.** Only jemalloc did that here.
 
 **Loose idea, from Kuba.** If we ever need to give memory back, for example in a program that runs for a long time, jemalloc with large pages is one possibility to evaluate. The downside is that repeated queries are then no faster than the first one: 33 instead of 23 ms with 2M groups. On the M4, jemalloc made grouping up to twice as slow, so it would only be for Linux.
+
+### Large results, and memory in small pieces
+
+**The setting to keep what's freed is back** since 2026-12-26. The queries above only have groups, whose memory comes from the worker threads. A few large results come from the main thread, and there, Linux's allocator gives back everything above 64 MB as soon as a result is freed. So each query had to get the same memory again.
+
+**How long that takes depends on the state of the machine.** If its free memory is in many small pieces, Linux often has no large page to give, and either tries to make one, or gives 512 small ones. An agent measured both states on the 4-core Graviton5. It made the bad one on purpose, with a program that took 6 GB and gave every other page back. Median of 6 runs in ms, repeated in one process:
+
+| 20M rows | Good state, before | Now | Bad state, before | Now |
+|---|---|---|---|---|
+| `string_agg`, 100 texts of 2.7 MB | 42.7 | 39.4 | 168.5 | 55.1 |
+| Sorting, 2 columns in the result | 44.1 | 43.7 | 44.8 | 43.8 |
+| Sorting, 8 columns | 83.6 | 83.3 | 93.5 | 85.6 |
+| All rows, 4 columns | 30.1 | 29.8 | 31.5 | 31.4 |
+| A window over all rows | 70.4 | 70.5 | 72.6 | 71.3 |
+| 8.6M groups | 71.4 | 71.7 | 72.2 | 71.7 |
+| A join that stores 3M rows | 91.5 | 91.3 | 91.5 | 91.7 |
+
+- **For a process with a single query,** the setting makes no difference, but the state does: in the bad one, sorting with 8 columns takes 382 instead of 96 ms, `string_agg` 269 instead of 53, and the window 129 instead of 79.
+- **What speaks against the setting:** a process with ten different queries, three times each, kept 3,115 instead of 2,462 MB, and still grew in the third round. And the best run of sorting 2 columns got 4% slower, though not the median.
+- **How to see the state:** `thp_fault_fallback` and `compact_stall` in `/proc/vmstat` say how often Linux had no large page, and how often a program had to wait for one. During the measurement, they grew by 1 and 15 in the good state, and by 35,446 and 107,202 in the bad one. The careful benchmark records them for each part.
 
 ### How much memory it takes
 

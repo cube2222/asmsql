@@ -308,11 +308,12 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
     }
     let name = function.name.to_string().to_lowercase();
     // Some come without brackets.
-    let is_only_name = expr.to_string() == function.name.to_string();
+    let is_only_name = matches!(function.args, FunctionArguments::None);
     let arguments: Vec<ast::Expr> = if is_only_name { vec![] } else { unnamed_arguments(expr, function)?.into_iter().cloned().collect() };
     match (&name[..], &arguments[..]) {
         ("now" | "current_timestamp" | "localtimestamp", []) => Ok(now(scope)),
         ("current_date" | "today", []) => types::cast(now(scope), Type::Date),
+        ("date", [value]) => types::cast(expression(value, scope)?, Type::Date),
         ("btrim" | "ltrim" | "rtrim", [text, characters @ ..]) if characters.len() <= 1 => trim(expr, text, characters.first(), [name != "rtrim", name != "ltrim"], scope),
         ("initcap", [text]) => of_text(expr, TextFunction::Capitalize, text, scope),
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
@@ -420,11 +421,16 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
 
 /// The arguments of a function. Nothing else may be in there, as for aggregates.
 pub fn unnamed_arguments<'a>(expr: &ast::Expr, function: &'a ast::Function) -> Result<Vec<&'a ast::Expr>> {
-    let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
+    // With all fields, so that there can't be another one that nobody looks at.
+    let ast::Function { name: _, uses_odbc_syntax: false, parameters: FunctionArguments::None, args: FunctionArguments::List(list), within_group, filter: None, null_treatment: None, over: None } = function else {
+        return unsupported(expr);
+    };
+    let ast::FunctionArgumentList { duplicate_treatment: None, args, clauses } = list else { return unsupported(expr) };
+    if !within_group.is_empty() || !clauses.is_empty() {
+        return unsupported(expr);
+    }
     let argument = |argument: &'a FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument { Some(argument) } else { None };
-    let Some(arguments) = list.args.iter().map(argument).collect::<Option<Vec<&ast::Expr>>>() else { return unsupported(expr) };
-    let texts: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
-    if expr.to_string() == format!("{}({})", function.name, texts.join(", ")) { Ok(arguments) } else { unsupported(expr) }
+    args.iter().map(argument).collect::<Option<_>>().map_or_else(|| unsupported(expr), Ok)
 }
 
 /// These arguments, if they are strings. The last one can be left out, and is empty then.

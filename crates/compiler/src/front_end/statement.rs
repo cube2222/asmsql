@@ -3,7 +3,7 @@
 use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Query, Result, Schema, SubqueryId};
 use sqlparser::{
-    ast::{self, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
+    ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
@@ -200,7 +200,7 @@ fn with_brackets_around_keys(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// Turns everything that isn't a `SELECT` into one. So `VALUES (1), (2) LIMIT 1` becomes `SELECT * FROM (VALUES (1), (2)) LIMIT 1`, and
-/// `a UNION b ORDER BY x` becomes `SELECT * FROM (a UNION b) ORDER BY x`.
+/// `a UNION b ORDER BY x` becomes `SELECT * FROM (a UNION b) ORDER BY x`. The end of a query also gets simpler, see [`only_limit`].
 #[derive(Default)]
 struct OnlySelects {
     /// The addresses of the subqueries in `FROM`. If they are only a list of values, or `UNION` and so on, they stay as they are.
@@ -226,6 +226,18 @@ fn address(query: &ast::Query) -> usize {
 fn is_same_union(operation: (SetOperator, SetQuantifier), side: &SetExpr) -> bool {
     let is_simple = operation.0 == SetOperator::Union && !matches!(operation.1, SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName);
     is_simple && matches!(side, SetExpr::SetOperation { op, set_quantifier, .. } if (*op, *set_quantifier) == operation)
+}
+
+/// Turns `OFFSET 5 ROWS FETCH FIRST 10 ROWS ONLY` into `LIMIT 10 OFFSET 5`. Without a number, it's one row. Other kinds of `FETCH` stay.
+fn only_limit(query: &mut ast::Query) {
+    if let Some(LimitClause::LimitOffset { offset: Some(offset), .. }) = &mut query.limit_clause {
+        offset.rows = ast::OffsetRows::None;
+    }
+    let is_limited = matches!(&query.limit_clause, Some(clause) if !matches!(clause, LimitClause::LimitOffset { limit: None, .. }));
+    let Some(fetch) = query.fetch.take_if(|fetch| !fetch.with_ties && !fetch.percent && !is_limited) else { return };
+    let rows = fetch.quantity.unwrap_or_else(|| ast::Expr::value(ast::Value::Number("1".into(), false)));
+    let offset = if let Some(LimitClause::LimitOffset { offset, .. }) = query.limit_clause.take() { offset } else { None };
+    query.limit_clause = Some(LimitClause::LimitOffset { limit: Some(rows), offset, limit_by: vec![] });
 }
 
 impl OnlySelects {
@@ -257,6 +269,7 @@ impl VisitorMut for OnlySelects {
         {
             *query = (**inner).clone();
         }
+        only_limit(query);
         self.others.extend(query.with.iter().flat_map(|with| &with.cte_tables).map(|named| address(&named.query)));
         let (is_in_from, is_other) = (self.in_from.contains(&address(query)), self.others.contains(&address(query)));
         let stays = match &*query.body {

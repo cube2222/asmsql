@@ -20,8 +20,10 @@
 
 mod columns;
 mod conditions;
+mod empty;
 pub mod extremes;
 pub mod joins;
+mod inline;
 mod merge;
 mod narrow;
 mod needs;
@@ -36,7 +38,7 @@ pub use source::Source;
 use crate::{Error, Expr, ExprKind, Facts, First, FirstOfEach, Known, Named, Origin, Plan, Program, Query, Result, SubqueryId, Type, Wanted};
 use joins::Connections;
 use narrow::Attempt;
-use needs::Needs;
+use needs::{Needs, Rows};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Makes a program, given what's known about the subqueries of a statement.
@@ -123,22 +125,40 @@ pub struct Planner<'a> {
     parts: usize,
     /// The results that are stored, each with the numbers of the columns that it has.
     results: HashMap<usize, (Stored, Vec<usize>)>,
-    /// The results that have all rows, and that another program can use as well.
-    named: HashMap<Named, usize>,
+    named: HashMap<Named, Reusable>,
     /// What turned out to have too many rows to filter anything with them.
     large: Vec<Plan>,
 }
 
 /// What's known about a query, apart from the query itself.
-#[derive(Default)]
 struct State {
     needs: Needs,
     /// How its tables are connected, if it has a join. `None` if that isn't known yet.
     connections: Option<Connections>,
-    /// The conditions that all rows of its result pass, because nobody needs the others.
-    passed: Vec<Expr>,
+    /// Which of its rows it still returns. Nobody needs the others.
+    passed: Rows,
+    /// Conditions about groups or windows that can't be checked any earlier.
+    is_as_early_as_possible: Vec<Expr>,
     /// The stored results in which all of its rows have a match, for the same reason.
     narrowed_by: Vec<usize>,
+    /// A result from before the program that could take its place. Whether it has everything that's needed is only known once the program can't get better
+    /// anymore.
+    before: Option<usize>,
+    /// Whether it's a part of a join that has to run on its own.
+    is_separate: bool,
+}
+
+impl State {
+    fn new(before: Option<usize>) -> Self {
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false }
+    }
+}
+
+/// A result that another program can use as well.
+struct Reusable {
+    part: usize,
+    /// Which rows it has.
+    rows: Rows,
 }
 
 struct Running {
@@ -190,9 +210,8 @@ impl<'a> Planner<'a> {
     fn start(&mut self) -> Result<()> {
         self.is_outdated = false;
         self.program = (self.front_end)(&self.known)?;
-        self.states = self.program.queries.iter().map(|_| State::default()).collect();
+        self.states = self.program.queries.iter().map(|query| State::new(query.named.and_then(|named| self.named.get(&named)).map(|result| result.part))).collect();
         self.store_unrepeatable();
-        self.go_down(rules::FIRST);
         Ok(())
     }
 
@@ -255,9 +274,10 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Whether a query has to stay as it is: because it runs already, or because a later program could need all of its rows.
+    /// Whether a query has to stay as it is: because it runs already, because a later program could need all of its rows, or because there may be a result
+    /// for it.
     fn is_fixed(&self, number: usize) -> bool {
-        matches!(self.program.queries[number].named, Some(Named::Table(_))) || self.is_waiting(number)
+        matches!(self.program.queries[number].named, Some(Named::Table(_))) || self.states[number].before.is_some() || self.is_waiting(number)
     }
 
     fn store(&self, number: usize) -> Then {
@@ -277,9 +297,9 @@ impl<'a> Planner<'a> {
             (For::Query(query), Outcome::Stored(stored)) => {
                 self.results.insert(part, (stored, columns));
                 let (state, is_shared) = (&self.states[query], self.uses(query) > 1);
-                let has_all = |named: &Named| matches!(named, Named::Table(_)) || is_shared && state.passed.is_empty() && state.narrowed_by.is_empty();
-                if let Some(named) = self.program.queries[query].named.filter(has_all) {
-                    self.named.insert(named, part);
+                let is_worth_it = |named: &Named| matches!(named, Named::Table(_)) || is_shared && state.narrowed_by.is_empty();
+                if let Some(named) = self.program.queries[query].named.filter(is_worth_it) {
+                    self.named.insert(named, Reusable { part, rows: state.passed.clone() });
                 }
                 self.replace(query, part);
             }
@@ -317,7 +337,7 @@ impl<'a> Planner<'a> {
         }
         let queries = self.order().into_iter().map(|query| &self.program.queries[query].plan);
         let mut needed: HashSet<usize> = queries.flat_map(|plan| plan.tables()).flat_map(|(origin, _)| origin.stored()).collect();
-        needed.extend(self.named.values());
+        needed.extend(self.named.values().map(|result| result.part));
         self.results.retain(|part, _| needed.contains(part));
     }
 
@@ -338,11 +358,42 @@ impl Planner<'_> {
     fn optimize(&mut self) {
         for round in 0.. {
             debug_assert!(round < MOST_ROUNDS, "the rules don't come to an end: {:?}", self.program);
-            let is_better = self.go_up() | self.go_down(rules::DOWN);
+            let is_better = self.go_up() | self.go_down() || self.reuse_results();
             if !is_better || round == MOST_ROUNDS {
                 break;
             }
         }
+        #[cfg(debug_assertions)]
+        self.check();
+    }
+
+    /// Every query has to return what the others read. Otherwise, they'd read memory that isn't there.
+    #[cfg(debug_assertions)]
+    fn check(&self) {
+        for number in self.order() {
+            let plan = &self.program.queries[number].plan;
+            for needs::NeedsOfTable { origin, columns, .. } in plan.needs_of_tables(vec![vec![]; plan.tables().len()]) {
+                let there = match origin {
+                    Origin::Query(query) => &self.program.queries[*query].outputs,
+                    Origin::Stored(part) => &self.results[part].1,
+                    _ => continue,
+                };
+                assert!(columns.iter().all(|column| there.contains(column)), "{columns:?} of {origin:?}, which only has {there:?}, for {plan:?}");
+            }
+        }
+    }
+
+    /// Uses the results that were there before the program, if they have everything that's needed. Returns whether there were any.
+    fn reuse_results(&mut self) -> bool {
+        let queries: Vec<(usize, usize)> = self.order().into_iter().filter_map(|query| Some((query, self.states[query].before.take()?))).collect();
+        for (query, part) in &queries {
+            let (needs, columns) = (&self.states[*query].needs, &self.results[part].1);
+            let result = self.named.values().find(|result| result.part == *part).expect("it's from there");
+            if needs.columns.iter().all(|column| columns.contains(column)) && result.rows.include(&needs.rows) {
+                self.replace(*query, *part);
+            }
+        }
+        !queries.is_empty()
     }
 
     /// The numbers of all queries that something needs, each one after those that it reads.
@@ -373,18 +424,18 @@ impl Planner<'_> {
     }
 
     /// Finds out what's needed of each query, and runs the rules that go by that.
-    fn go_down(&mut self, rules: &[rules::Rule]) -> bool {
+    fn go_down(&mut self) -> bool {
         self.states.iter_mut().for_each(|state| state.needs = Needs::default());
         for number in self.targets().collect::<Vec<_>>() {
             self.states[number].needs.add((0..self.program.queries[number].names.len()).collect(), vec![]);
         }
         let mut left = self.order();
+        let mut known: HashSet<usize> = left.iter().copied().collect();
         let mut is_better = false;
         while let Some(number) = left.pop() {
-            let before = self.program.queries.len();
-            is_better |= self.apply(rules, number);
-            // Nothing but this query reads the new ones, and the later ones of them can read the others.
-            left.extend(before..self.program.queries.len());
+            is_better |= self.apply(rules::DOWN, number);
+            // If it reads others by now, nothing else does.
+            left.extend(self.program.queries[number].plan.queries().into_iter().filter(|inner| known.insert(*inner)));
             for (inner, columns, conditions) in self.needs_of_inputs(number) {
                 self.states[inner].needs.add(columns, conditions);
             }
@@ -405,20 +456,13 @@ impl Planner<'_> {
 
     fn add(&mut self, query: Query) -> usize {
         self.program.queries.push(query);
-        self.states.push(State::default());
+        self.states.push(State::new(None));
         self.program.queries.len() - 1
     }
 
     fn set_plan(&mut self, number: usize, plan: Plan) {
         self.program.queries[number].plan = plan;
         self.states[number].connections = None;
-    }
-
-    /// Uses a result that was there before the program, if it has everything that's needed of a query.
-    fn reuse(&mut self, number: usize) -> bool {
-        let result = self.program.queries[number].named.and_then(|named| self.named.get(&named)).copied();
-        let has_all = |result: &usize| self.states[number].needs.columns.iter().all(|column| self.results[result].1.contains(column));
-        result.filter(has_all).inspect(|result| self.replace(number, *result)).is_some()
     }
 
     /// From now on, whoever reads the result of a query gets a stored one.
@@ -473,8 +517,8 @@ pub(crate) mod tests {
                 Then::Return(_) => return all,
                 Then::Constant(_, ty) => Outcome::Constant(Expr::constant(7, ty)),
                 Then::Store { unless: Some(_), .. } => Outcome::TooMany,
-                Then::Store { types, columns, .. } => {
-                    let facts = Facts::exact(10, columns.iter().map(|column| Column::any(types[*column], true)).collect());
+                Then::Store { types, .. } => {
+                    let facts = Facts::exact(10, types.iter().map(|ty| Column::any(*ty, true)).collect());
                     Outcome::Stored(Stored { facts, row: None })
                 }
             };
@@ -506,9 +550,9 @@ pub(crate) mod tests {
             parts(&format!("{with} SELECT {select} FROM w AS p LEFT JOIN (SELECT k, avg(n) AS n FROM w GROUP BY k) AS q ON p.k = q.k WHERE p.n > (SELECT avg(n) FROM w)"), Source::default())
         };
         let all = ["Scan Aggregate Project", "Stored Aggregate Limit Project", "Stored Aggregate Project", "Join Project"];
-        assert_eq!(parts("p.k"), all);
+        assert_eq!(parts("p.k, q.n"), all);
         // Here, the program starts with all columns, but nobody needs the last one.
-        assert_eq!(parts("(SELECT count(*) FROM b WHERE b.x = p.k AND b.k IN (SELECT k FROM c WHERE c.x = p.n))")[..4], all);
+        assert_eq!(parts("q.n, (SELECT count(*) FROM b WHERE b.x = p.k AND b.k IN (SELECT k FROM c WHERE c.x = p.n))")[..4], all);
     }
 
     #[test]

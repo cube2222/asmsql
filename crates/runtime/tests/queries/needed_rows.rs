@@ -1,0 +1,171 @@
+//! What the optimizer changes, compared with DuckDB, and with engines that go without some of it.
+
+use crate::{common::*, subqueries::{compare_fixed, compare_without_each}};
+
+/// Each reader of a result needs other rows. These are all that's calculated.
+#[test]
+fn rows_that_several_readers_need() {
+    let groups = "WITH t AS (SELECT k, m, sum(x) AS n, count(*) AS c FROM a GROUP BY k, m)";
+    let windows = "WITH t AS (SELECT id, k, m, row_number() OVER (PARTITION BY k ORDER BY id) AS n, count(*) OVER (PARTITION BY k, m) AS c FROM a)";
+    let sets = "WITH t AS (SELECT k, m, sum(x) AS n, count(*) AS c FROM a GROUP BY ROLLUP (k, m))";
+    let sides = "WITH t AS (SELECT 'a' AS kind, k, m, sum(x) AS n, count(*) AS c FROM a GROUP BY k, m UNION ALL SELECT 'b', k, m, sum(y), count(x) FROM b GROUP BY k, m UNION ALL SELECT s, k, m, id, 5 FROM c)";
+    let readers = [
+        "SELECT p.k, p.n, q.n FROM t AS p JOIN t AS q ON p.k = q.k WHERE p.m = 1 AND q.m = 2",
+        "SELECT p.k, p.n, q.n FROM t AS p JOIN t AS q ON p.k = q.k WHERE p.m = 1 AND p.n > 5 AND q.m = 2",
+        "SELECT p.k, p.n, q.n FROM t AS p LEFT JOIN t AS q ON p.k = q.k AND q.m = 2 WHERE p.k > 3",
+        "SELECT k, n FROM t WHERE k = 1 UNION ALL SELECT m, n FROM t WHERE k = 5 AND n < 100 UNION ALL SELECT k, c FROM t WHERE k > 6 AND m = 2",
+        "SELECT k, n FROM t WHERE k = 1 UNION ALL SELECT k, n FROM t WHERE k = 1 AND n > 5",
+        "SELECT k, n FROM t WHERE k = 1 UNION ALL SELECT k, count(*) FROM t GROUP BY k",
+        "SELECT k, n FROM t WHERE k IS NULL OR n IS NULL UNION ALL SELECT k, n FROM t WHERE k BETWEEN 2 AND 4",
+        "SELECT k, n FROM t WHERE k < 6 AND n > (SELECT avg(n) FROM t WHERE k < 4)",
+        "SELECT k, n FROM t WHERE k < 6 AND n > (SELECT avg(n) FROM t WHERE k < 4) AND c >= (SELECT min(c) FROM t WHERE m = 2)",
+        "SELECT p.k, (SELECT max(q.n) FROM t AS q WHERE q.k = p.k AND q.m = 1) FROM t AS p WHERE p.k > 2",
+        "SELECT k, n FROM t WHERE false UNION ALL SELECT k, n FROM t WHERE k = 2",
+    ];
+    let of_kinds = [
+        "SELECT p.k, p.n, q.n FROM t AS p JOIN t AS q ON p.k = q.k WHERE p.kind = 'a' AND q.kind = 'b'",
+        "SELECT p.k, p.n, q.n FROM t AS p JOIN t AS q ON p.k = q.k WHERE p.kind = 'a' AND p.m = 1 AND q.kind = 'b' AND q.m = 2 AND q.n > 3",
+        "SELECT * FROM t WHERE kind = 'b' AND k > 4",
+        "SELECT kind, count(*) FROM t WHERE kind IN ('b', 'c', 'x') GROUP BY kind",
+        "SELECT count(*), max(n) FROM t WHERE kind = 'nothing like that'",
+    ];
+    let mut queries: Vec<String> = [groups, windows, sets, sides].iter().flat_map(|with| readers.iter().map(move |reader| format!("{with} {reader}"))).collect();
+    queries.extend(of_kinds.iter().map(|reader| format!("{sides} {reader}")));
+    compare_fixed("readers", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+/// `HAVING` and `QUALIFY` can say something about keys, also in a part of a condition.
+#[test]
+fn conditions_about_keys() {
+    compare_fixed("keys", &[
+        "SELECT k, sum(x) FROM a GROUP BY k HAVING k > 3",
+        "SELECT k, sum(x) FROM a GROUP BY k HAVING k > 3 AND sum(x) > 10",
+        "SELECT k, m, sum(x) FROM a GROUP BY k, m HAVING k = 1 AND sum(x) > 10 OR k = 2 AND count(*) > 1 OR k = m",
+        "SELECT k, m, sum(x) FROM a GROUP BY k, m HAVING k = 1 OR sum(x) > 10",
+        "SELECT k, sum(x) FROM a GROUP BY k HAVING k IS NULL",
+        "SELECT k + m, sum(x) FROM a GROUP BY k + m HAVING k + m > 5",
+        "SELECT s, count(*) FROM a GROUP BY s HAVING s LIKE '%o%' AND count(*) > 0",
+        "SELECT k, m, count(*) FROM a GROUP BY ROLLUP (k, m) HAVING k = 2",
+        "SELECT k, m, count(*) FROM a GROUP BY ROLLUP (k, m) HAVING m = 2 OR m IS NULL",
+        "SELECT k, m, count(*) FROM a GROUP BY GROUPING SETS ((k, m), (k)) HAVING k > 4 AND (m > 1 OR count(*) > 2)",
+        "SELECT count(*), max(x) FROM a HAVING count(*) > 5",
+        "SELECT a.k, b.m, count(*) FROM a JOIN b ON a.k = b.k GROUP BY a.k, b.m HAVING a.k > 2 AND b.m = 1",
+        "SELECT a.k, b.m, count(*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k, b.m HAVING b.m IS NULL",
+        "SELECT a.k, b.m, count(*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k, b.m HAVING b.m = 2",
+        "SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS n FROM a QUALIFY k > 3 AND n = 1",
+        "SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS n FROM a QUALIFY k = 3 AND n = 1 OR k = 5",
+        "SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS n FROM a QUALIFY id > 3",
+        "SELECT k, count(*) AS n FROM (SELECT k, m, count(*) AS c FROM a GROUP BY k, m) AS t GROUP BY k HAVING k < 5 AND count(*) > 1",
+    ]);
+}
+
+/// Subqueries from `WITH` that join tables are joined with others directly, or run once.
+#[test]
+fn joins_within_subqueries() {
+    let with = [
+        "WITH t AS (SELECT a.id, a.k, b.m, b.x + 1 AS x, 7 AS seven, coalesce(b.s, 'none') AS s FROM a JOIN b ON a.k = b.k WHERE b.x > 3)",
+        "WITH t AS (SELECT a.id, a.k, b.m, b.x + 1 AS x, 7 AS seven, coalesce(b.s, 'none') AS s FROM a LEFT JOIN b ON a.k = b.k AND b.x > 3)",
+        "WITH t AS (SELECT a.id, a.k, b.m, b.x + 1 AS x, 7 AS seven, coalesce(b.s, 'none') AS s FROM a FULL JOIN b ON a.k = b.k AND b.x > 3)",
+        "WITH t AS (SELECT a.id, a.k, a.m, a.x, 7 AS seven, s FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k) AND a.x < (SELECT max(x) FROM d WHERE d.k = a.k))",
+        "WITH u AS (SELECT a.id, a.k, b.m FROM a, b WHERE a.k = b.k), t AS (SELECT u.id, u.k, u.m, c.x, 7 AS seven, c.s FROM u JOIN c ON c.m = u.m)",
+    ];
+    let around = [
+        "SELECT t.id, t.x, t.s, c.id FROM t JOIN c ON t.m = c.m",
+        "SELECT c.id, t.id, t.x, t.seven, t.s FROM c LEFT JOIN t ON t.m = c.m AND t.k = c.k",
+        "SELECT c.id, t.id, t.x, t.seven, t.s FROM c LEFT JOIN t ON t.m = c.m WHERE t.seven IS NULL OR t.s = 'none'",
+        "SELECT c.id, t.id, t.x, t.seven, t.s FROM t LEFT JOIN c ON t.m = c.m",
+        "SELECT c.id, t.id, t.x, t.seven, t.s FROM c FULL JOIN t ON t.m = c.m AND t.k = c.k",
+        "SELECT c.id FROM c WHERE EXISTS (SELECT * FROM t WHERE t.k = c.k AND t.x > c.x)",
+        "SELECT c.id FROM c WHERE c.k NOT IN (SELECT k FROM t WHERE k IS NOT NULL)",
+        "SELECT c.id, c.k IN (SELECT m FROM t) FROM c",
+        "SELECT c.id, (SELECT count(*) FROM t WHERE t.k = c.k) FROM c",
+        // Used twice: once, or for each.
+        "SELECT p.id, count(*), max(q.x) FROM t AS p JOIN t AS q ON p.id = q.id AND p.m = q.m GROUP BY p.id",
+        "SELECT c.id, count(*), sum(p.id), max(p.s), sum(q.seven) FROM t AS p JOIN c ON c.k = p.k JOIN t AS q ON q.k = c.k WHERE c.x > 20 GROUP BY c.id",
+        "SELECT c.id, count(*), sum(p.id), max(p.s), sum(q.seven) FROM c LEFT JOIN t AS p ON c.k = p.k LEFT JOIN t AS q ON q.k = c.k WHERE c.x > 20 GROUP BY c.id",
+        "SELECT k, x FROM t WHERE k = 2 UNION ALL SELECT k, x FROM t WHERE m = 1",
+        "SELECT k, x FROM t WHERE x > (SELECT avg(x) FROM t WHERE k > 2) AND k > 1",
+    ];
+    let queries: Vec<String> = with.iter().flat_map(|with| around.iter().map(move |around| format!("{with} {around}"))).collect();
+    compare_fixed("joined", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+// ---- Random queries ----
+
+/// All results have these columns: three numbers, a text, and a constant that says where they are from.
+const COLUMNS: [&str; 5] = ["k", "m", "n", "s", "kind"];
+
+/// Something about a result, whose columns start with `of`.
+fn condition(of: &str, random: &mut Random, depth: usize) -> String {
+    if depth > 0 && random.below(3) == 0 {
+        let word = random.pick(&["AND", "OR", "OR"]);
+        return format!("({} {word} {})", condition(of, random, depth - 1), condition(of, random, depth - 1));
+    }
+    let number = random.below(9);
+    match random.below(10) {
+        0 | 1 => format!("{of}k = {number}"),
+        2 => format!("{of}k BETWEEN {} AND {number}", number / 2),
+        3 => format!("{of}m {} {}", random.pick(&["<", ">=", "<>", "="]), number / 2),
+        4 | 5 => format!("{of}n {} {}", random.pick(&["<", ">"]), number * 2),
+        6 => format!("{of}s {}", random.pick(&["= 'x'", "LIKE 'a longer%'", "IS NULL", "<> 'one'"])),
+        7 | 8 => format!("{of}kind {}", random.pick(&["= 'a'", "<> 'a'", "IN ('a', 'c')", "= 'b'"])),
+        _ => format!("{of}{} IS {}NULL", random.pick(&["k", "m", "n"]), random.pick(&["", "NOT "])),
+    }
+}
+
+fn filter(of: &str, random: &mut Random) -> String {
+    if random.below(4) == 0 { "true".into() } else { condition(of, random, 2) }
+}
+
+/// The body of a subquery in `WITH`, which can read the ones before it.
+fn result(before: usize, random: &mut Random, tables: &[&str]) -> String {
+    let [t, u] = [random.pick(tables), random.pick(tables)].map(|table| table.to_string());
+    let kind = random.pick(&["a", "b", "c"]).to_string();
+    let number = random.below(5);
+    match random.below(if before > 0 { 13 } else { 10 }) {
+        0 | 1 => format!("SELECT k, m, {} AS n, max(s) AS s, '{kind}' AS kind FROM {t} GROUP BY k, m", random.pick(&["sum(x)", "count(*)", "min(y)", "count(DISTINCT x)"])),
+        2 => format!("SELECT k, max(m) AS m, sum(x) AS n, s, '{kind}' AS kind FROM {t} GROUP BY k, s HAVING k > {number} OR count(*) > 2"),
+        3 => format!("SELECT k, m, row_number() OVER (PARTITION BY k ORDER BY id) AS n, s, '{kind}' AS kind FROM {t}"),
+        4 => format!("SELECT k, m, sum(x) AS n, max(s) AS s, '{kind}' AS kind FROM {t} GROUP BY ROLLUP (k, m)"),
+        5 | 6 => {
+            let join = random.pick(&["JOIN", "JOIN", "LEFT JOIN", "FULL JOIN"]);
+            format!("SELECT p.k, q.m, p.x AS n, coalesce(q.s, 'none') AS s, '{kind}' AS kind FROM {t} AS p {join} {u} AS q ON p.k = q.k AND p.m = q.m WHERE p.x > {number}")
+        }
+        7 => format!("SELECT k, m, x AS n, s, 'a' AS kind FROM {t} UNION ALL SELECT m, k, count(*), max(s), 'b' FROM {u} GROUP BY k, m UNION ALL SELECT k, k, x, s, 'c' FROM {u} WHERE x > {number}"),
+        8 => format!("SELECT DISTINCT k, m, m + 1 AS n, s, '{kind}' AS kind FROM {t}"),
+        9 => format!("SELECT k, m, x AS n, s, '{kind}' AS kind FROM {t} ORDER BY id LIMIT {}", 10 * number),
+        rest => {
+            let other = format!("t{}", random.below(before));
+            match rest {
+                10 => format!("SELECT k, m, n + 1 AS n, s, kind FROM {other} WHERE {}", filter("", random)),
+                11 => format!("SELECT k, max(m) AS m, count(n) AS n, min(s) AS s, kind FROM {other} GROUP BY k, kind"),
+                _ => format!("SELECT k, m, n, s, kind FROM {other} {} SELECT k, m, x, s, '{kind}' FROM {t}", random.pick(&["UNION", "EXCEPT", "INTERSECT", "UNION ALL"])),
+            }
+        }
+    }
+}
+
+/// Several results, and a query that reads them in several places. Each of these needs other columns and other rows.
+fn readers(random: &mut Random, tables: &[&str]) -> String {
+    let count = 1 + random.below(3);
+    let with: Vec<String> = (0..count).map(|number| format!("t{number} (k, m, n, s, kind) AS ({})", result(number, random, tables))).collect();
+    let read = |random: &mut Random| format!("t{}", random.below(count));
+    let one = |random: &mut Random, of: &str| format!("{of}{}", random.pick(&COLUMNS[..3]));
+    let main = match random.below(6) {
+        0 => (0..2 + random.below(3)).map(|_| format!("SELECT {}, {} FROM {} WHERE {}", one(random, ""), one(random, ""), read(random), filter("", random))).collect::<Vec<_>>().join(" UNION ALL "),
+        1 | 2 => {
+            let join = random.pick(&["JOIN", "JOIN", "LEFT JOIN", "FULL JOIN"]);
+            let list = random.pick(&["p.k, count(*), sum(q.n)", "p.k, max(q.s), min(p.n)", "p.k, count(q.m), max(p.kind)", "p.k, count(DISTINCT q.kind), max(q.m)"]);
+            format!("SELECT {list} FROM {} AS p {join} {} AS q ON p.k = q.k AND p.m = q.m AND {} WHERE {} AND {} GROUP BY p.k", read(random), read(random), condition("q.", random, 0), filter("p.", random), filter("q.", random))
+        }
+        3 => format!("SELECT DISTINCT {}, p.kind FROM {} AS p JOIN {} AS q ON p.k = q.k JOIN {} AS r ON r.k = {}.k WHERE {} AND {}", one(random, "p."), read(random), read(random), random.pick(tables), random.pick(&["p", "q"]), filter("q.", random), filter("p.", random)),
+        4 => format!("SELECT k, n FROM {} WHERE {} AND n >= (SELECT {}(n) FROM {} WHERE {})", read(random), filter("", random), random.pick(&["min", "max", "avg"]), read(random), filter("", random)),
+        _ => format!("SELECT p.k, p.n, (SELECT count(*) FROM {} AS q WHERE q.k = p.k AND {}) FROM {} AS p WHERE {} AND {} (SELECT * FROM {} AS r WHERE r.m = p.m AND {})", read(random), filter("q.", random), read(random), filter("p.", random), random.pick(&["EXISTS", "NOT EXISTS"]), read(random), filter("r.", random)),
+    };
+    format!("WITH {} {main}", with.join(", "))
+}
+
+#[test]
+fn random_readers() {
+    compare_without_each("readers", readers);
+}

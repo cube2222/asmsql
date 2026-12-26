@@ -125,6 +125,10 @@ impl<'a> Clauses<'a> {
         has_subquery(&self.select.projection) || has_subquery(&self.select.selection)
     }
 
+    fn has_joins(&self) -> bool {
+        self.from.has_joins() || self.has_subqueries()
+    }
+
     /// Whether it's about groups, or about all rows as a single one.
     fn is_grouped(&self) -> bool {
         self.group_by.is_there || self.select.having.is_some() || !self.aggregates().is_empty()
@@ -573,8 +577,8 @@ mod tests {
         assert_eq!(all.having, compare(Comparison::Lt, long(4), 3_000_000_000));
         assert_eq!(all.columns, [long(2), int(1), long(3)]);
         // Keys keep their own type.
-        let having = parts("select v from ints group by a, v having 3000000000 > a").having;
-        assert_eq!(having, compare(Comparison::Le, int(0), i32::MAX as i64));
+        let filter = parts("select v from ints group by a, v having 3000000000 > a").filter;
+        assert_eq!(filter, compare(Comparison::Le, int(0), i32::MAX as i64));
         assert!(matches!(plan("select a, count(*) from ints group by v"), Err(Error::NotGrouped(_))));
         assert!(matches!(plan("select a, count(*) from ints"), Err(Error::NotGrouped(_))));
         assert!(matches!(plan("select v from ints group by v having a = 1"), Err(Error::NotGrouped(_))));
@@ -630,12 +634,12 @@ mod tests {
     #[test]
     fn aliases_and_positions_of_groups() {
         let query = |sql| {
-            let Parts { keys, having, .. } = parts(sql);
-            (keys, having)
+            let Parts { keys, having, filter, .. } = parts(sql);
+            (keys, having.or(filter))
         };
         assert_eq!(query("select a as x, count(*) as n from ints group by X having n > 5").0, [int(0)]);
         assert_eq!(query("select a as x, count(*) as n from ints group by 1 having n > 5").1, compare(Comparison::Gt, long(1), 5));
-        assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(0), 5)));
+        assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(1), 5)));
         let all = |sql| plan_with(sql, vec![]).map(|query| query.plan);
         let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price, small, large, t, name") else { panic!() };
         assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp), Expr::column(8, Type::Text)]);
@@ -646,8 +650,8 @@ mod tests {
 
         let sum = Expr::arithmetic(Arithmetic::Add, int(0), Expr::constant(1, Type::Int32), Type::Int32);
         for sql in ["group by a + 1 having a + 1 > 5", "group by x having x > 5", "group by 1 having X > 5", "group by (a + 1) having x > 5"] {
-            let Parts { keys, having, .. } = parts(&format!("select a + 1 as x, count(*) from ints {sql}"));
-            assert_eq!((keys, having), (vec![sum.clone()], compare(Comparison::Gt, int(0), 5)), "{sql}");
+            let Parts { keys, filter, .. } = parts(&format!("select a + 1 as x, count(*) from ints {sql}"));
+            assert_eq!((keys, filter), (vec![sum.clone()], compare(Comparison::Gt, sum.clone(), 5)), "{sql}");
         }
         // Other positions are only possible for constants.
         assert_eq!(query("select 7, count(*) from ints group by 1 having count(*) > 5").0, [Expr::constant(7, Type::Int32)]);
@@ -678,7 +682,7 @@ mod tests {
         assert_eq!(keys, [Expr::arithmetic(Arithmetic::Multiply, int(0), Expr::constant(2, Type::Int32), Type::Int32), int(0), Expr::of_text(TextFunction::Characters, name)]);
 
         // Groups can be grouped again, but a single row is always different.
-        let all = plan("select distinct count(*) from ints group by a having a > 1 limit 5").unwrap().plan;
+        let all = plan("select distinct count(*) from ints group by a having count(*) > 1 limit 5").unwrap().plan;
         let Plan::Project { input, columns } = all else { panic!() };
         assert_eq!(columns, [long(0)]);
         let Plan::Limit { input, .. } = *input else { panic!("{input:?}") };

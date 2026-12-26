@@ -318,6 +318,9 @@ impl MemoryTable {
     }
 
     pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+        // Results of queries only have the columns that something needs. Reading another one would be about memory that isn't there.
+        let missing = columns.columns.iter().find(|column| column.made.is_none() && column.comparison.is_none() && self.columns[column.number].is_none());
+        assert!(missing.is_none(), "{missing:?} isn't in this result");
         let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.all())).collect();
         run(&stored, morsel, columns, sink, stop)
     }

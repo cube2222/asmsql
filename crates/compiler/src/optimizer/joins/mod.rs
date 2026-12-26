@@ -48,6 +48,7 @@ pub use progress::{Progress, independent};
 pub use rule::{Estimates, Left};
 pub use running::Running;
 pub(crate) use equal::without_failing;
+pub(super) use implied::{for_some_tables, without_common};
 pub(crate) use split::plan_over;
 
 use crate::{Bounds, Expr, Facts, Pipelines, Plan, StoredOrder, TextRange};

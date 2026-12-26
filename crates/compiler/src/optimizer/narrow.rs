@@ -58,6 +58,11 @@ struct Narrowing {
 }
 
 impl Connections {
+    /// Whether a table filters another one by a key that both have.
+    pub(super) fn can_narrow(&self, table: usize, other: usize) -> bool {
+        self.can_filter(table, other) && self.keys.iter().any(|key| key.of.contains_key(&table) && key.of.get(&other).is_some_and(|other| !other.is_fallible()))
+    }
+
     /// All of them, given which tables are the results of subqueries.
     fn narrowings(&self, is_subquery: &dyn Fn(usize) -> bool) -> Vec<Narrowing> {
         let (subqueries, tables): (Vec<usize>, Vec<usize>) = (0..self.tables.len()).partition(|table| is_subquery(*table));
@@ -205,7 +210,9 @@ impl Planner<'_> {
     pub(super) fn narrow_side(&mut self, number: usize) -> bool {
         let Plan::Scan { origin: Origin::Union { sides, compared: Some(compared) }, .. } = self.program.queries[number].plan.source() else { return false };
         let (sides, compared) = (sides.clone(), *compared);
-        for number_of_side in [0, 1] {
+        // Without any rows on one of them, there's nothing to compare.
+        let is_over = sides.iter().any(|side| side.facts.most_rows == 0);
+        for number_of_side in [0, 1].into_iter().filter(|_| !is_over) {
             let (side, other) = (&sides[number_of_side], &sides[1 - number_of_side]);
             let Origin::Stored(part) = side.origin else { continue };
             let is_possible = side.is_whole() && !(number_of_side == 1 && compared == Compared::WithFirst);
@@ -234,7 +241,7 @@ impl Planner<'_> {
             sides[1 - number_of_side] = Side::whole(Origin::Query(query), facts);
             return true;
         }
-        if self.small_side(number, [&sides[0], &sides[1]], compared).is_some() {
+        if !is_over && self.small_side(number, [&sides[0], &sides[1]], compared).is_some() {
             return false;
         }
         let Plan::Scan { origin: Origin::Union { compared, .. }, .. } = self.program.queries[number].plan.source_mut() else { unreachable!("it has sides") };

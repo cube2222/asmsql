@@ -248,13 +248,13 @@ fn a_limit_stops_reading() {
     assert!(rows == 20_000 && (2 * 20..2 * 60).contains(&reads), "{reads} reads for {rows} rows");
     // Groups need all rows, unless any of them are right.
     assert_eq!(run("SELECT a, count(*) FROM t GROUP BY a LIMIT 7"), (7, ROWS.div_ceil(2048)));
-    for sql in ["SELECT DISTINCT a FROM t LIMIT 7", "SELECT a FROM t GROUP BY a LIMIT 5 OFFSET 2", "SELECT DISTINCT a, v FROM t WHERE a < 500 LIMIT 7"] {
+    for sql in ["SELECT DISTINCT a FROM t LIMIT 7", "SELECT a FROM t GROUP BY a LIMIT 5 OFFSET 2", "SELECT a FROM t GROUP BY a HAVING a > 5 LIMIT 7", "SELECT DISTINCT a, v FROM t WHERE a < 500 LIMIT 7"] {
         let (rows, reads) = run(sql);
         assert!((5..=7).contains(&rows) && reads < ROWS.div_ceil(2048) / 2, "{reads} reads for {rows} rows: {sql}");
     }
     assert_eq!(run("SELECT DISTINCT a % 5 FROM t LIMIT 7"), (5, ROWS.div_ceil(2048)));
     // The last one could fail, as far as the statistics know.
-    for sql in ["SELECT DISTINCT a FROM t ORDER BY a LIMIT 7", "SELECT a FROM t GROUP BY a HAVING a > 5 LIMIT 7", "SELECT DISTINCT count(*) FROM t GROUP BY v LIMIT 1", "SELECT DISTINCT a // (1 + a - a % 1000) FROM t LIMIT 7"] {
+    for sql in ["SELECT DISTINCT a FROM t ORDER BY a LIMIT 7", "SELECT a FROM t GROUP BY a HAVING count(*) > 5 LIMIT 7", "SELECT DISTINCT count(*) FROM t GROUP BY v LIMIT 1", "SELECT DISTINCT a // (1 + a - a % 1000) FROM t LIMIT 7"] {
         assert_eq!(run(sql).1, ROWS.div_ceil(2048), "{sql}");
     }
     // With several tables, the later ones aren't even started if the first one has enough rows.

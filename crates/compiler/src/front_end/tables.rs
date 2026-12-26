@@ -104,6 +104,16 @@ impl<'a> FromClause<'a> {
         self.parts.iter().flat_map(|part| &part.joins).all(|join| !join.is_swapped && join.kind != Some(JoinKind::Full))
     }
 
+    /// Whether it reads several tables. Those of subqueries with a name count as one, because they have a query of their own.
+    pub fn has_joins(&self) -> bool {
+        let of = |source: &Source| match &source.of {
+            SourceKind::Joined(_) => true,
+            SourceKind::Subquery { body, is_named: false, .. } => body.about_rows().is_some_and(|clauses| clauses.has_joins()),
+            _ => false,
+        };
+        self.parts.len() > 1 || self.parts.iter().any(|part| !part.joins.is_empty() || of(&part.first))
+    }
+
     /// Whether nothing in it keeps rows without a match.
     pub fn is_inner(&self) -> bool {
         self.parts.iter().all(|part| part.is_inner())
@@ -566,8 +576,11 @@ impl<'a> Source<'a> {
             {
                 context.dependent_table(query, body, inputs, around)?
             }
-            SourceKind::Subquery { body, .. } if let Some(clauses) = body.about_rows() => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
+            // Whether a join runs for each use of a name depends on what these uses need.
+            SourceKind::Subquery { query, body, is_named } if let Some(clauses) = body.about_rows() && (!*is_named || !clauses.has_joins() || context.depends(query, body, around)?) => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
             SourceKind::Subquery { query, body, is_named } => nested(&mut || {
+                // It doesn't use any of the outer values, or it would depend on them.
+                let outer = outer.filter(|outer| outer.table().is_none() || context.is_looking());
                 let (origin, schema) = context.table_of(query, body, *is_named, outer)?;
                 Ok(inputs.add_table(origin, schema))
             })?,

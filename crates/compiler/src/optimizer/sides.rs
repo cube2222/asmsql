@@ -10,7 +10,7 @@
 //! That's possible for queries that only filter a table and calculate something. A join can also read all of them as a single table.
 
 use super::Planner;
-use crate::{Expr, Origin, Plan, Side};
+use crate::{Constants, Expr, ExprKind, Origin, Plan, Side};
 
 impl Planner<'_> {
     pub(super) fn read_in_place(&mut self, number: usize) -> bool {
@@ -38,6 +38,33 @@ impl Planner<'_> {
         }
         self.set_plan(number, plan);
         true
+    }
+
+    /// Leaves out the tables of a `UNION ALL` without any row that the query needs. For example, `kind = 'a'` rules out all of a table where that's
+    /// always 'b'.
+    pub(super) fn drop_sides(&mut self, number: usize) -> bool {
+        let query = &self.program.queries[number];
+        if !query.plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Union { compared: None, .. })) {
+            return false;
+        }
+        let (mut plan, mut is_better) = (query.plan.clone(), false);
+        for ((origin, facts), conditions) in plan.tables_mut().into_iter().zip(self.conditions_of_tables(number)) {
+            let Origin::Union { sides, compared: None } = origin else { continue };
+            let before = sides.len();
+            sides.retain(|side| side.can_have(&conditions));
+            is_better |= sides.len() < before;
+            if sides.is_empty() {
+                (*origin, *facts) = Constants::nothing(facts.columns.iter().map(|column| column.ty));
+            }
+        }
+        let only = if let Plan::Scan { origin: Origin::Union { sides, compared: None }, .. } = plan.source() && let [side] = &sides[..] { Some(side.clone()) } else { None };
+        if let Some(merged) = only.and_then(|side| plan.over(&side.plan(), &side.columns)) {
+            (plan, is_better) = (merged, true);
+        }
+        if is_better {
+            self.set_plan(number, plan);
+        }
+        is_better
     }
 
     /// Whether a query only reads the rows of a `UNION ALL`, filters them and calculates something, and nothing else needs its result. Then a
@@ -86,6 +113,13 @@ impl Side {
         let of_inner = |expr: &Expr| expr.with_columns(&|number| inner.columns[number].clone());
         let filter = inner.filter.iter().cloned().chain(self.filter.as_ref().map(of_inner)).reduce(Expr::and);
         Side { origin: inner.origin.clone(), facts: inner.facts.clone(), filter, columns: self.columns.iter().map(of_inner).collect() }
+    }
+
+    /// Whether it may have a row for which all of these are true, going by what's known about its table.
+    fn can_have(&self, conditions: &[Expr]) -> bool {
+        let conditions = conditions.iter().map(|condition| condition.with_columns(&|column| self.columns[column].clone()));
+        let is_never_true = |condition: Expr| condition.as_filter().simplified(&|column| self.facts.of(column)).kind == ExprKind::Constant(0);
+        self.facts.most_rows > 0 && !conditions.chain(self.filter.clone()).any(is_never_true)
     }
 
     /// Whether it's all rows and columns of its table.

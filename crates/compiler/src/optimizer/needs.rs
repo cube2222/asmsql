@@ -1,6 +1,6 @@
 //! What's needed of the result of a query. It's put together from everything that reads it.
 
-use super::Planner;
+use super::{Planner, joins::without_common};
 use crate::{Expr, ExprKind, Facts, Origin, Plan, plan::Numbering};
 use std::{collections::BTreeSet, ops::Range};
 
@@ -8,14 +8,61 @@ use std::{collections::BTreeSet, ops::Range};
 pub struct Needs {
     /// The columns that anything uses.
     pub columns: BTreeSet<usize>,
-    /// For each time that something reads it, the conditions that are true for all rows that are needed there.
-    pub rows: Vec<Vec<Expr>>,
+    pub rows: Rows,
 }
 
 impl Needs {
     pub fn add(&mut self, columns: BTreeSet<usize>, conditions: Vec<Expr>) {
         self.columns.extend(columns);
-        self.rows.push(conditions);
+        self.rows.add(conditions);
+    }
+}
+
+/// Some of the rows of a query: those for which everything in one of these lists is true. Without any list, there are none, and an empty list stands for
+/// all of them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rows(Vec<Vec<Expr>>);
+
+/// With more lists than this, checking them for every row could take longer than what's saved.
+const MOST_LISTS: usize = 8;
+
+impl Rows {
+    pub fn all() -> Self {
+        Rows(vec![vec![]])
+    }
+
+    /// Also those for which these conditions are true.
+    pub fn add(&mut self, conditions: Vec<Expr>) {
+        let new = Rows(vec![conditions]);
+        if !self.include(&new) {
+            self.0.retain(|list| !new.include_list(list));
+            self.0.extend(new.0);
+        }
+    }
+
+    pub fn is_all(&self) -> bool {
+        self.0.iter().any(|list| list.is_empty())
+    }
+
+    /// Whether these are certainly also all of the other ones.
+    pub fn include(&self, other: &Rows) -> bool {
+        other.0.iter().all(|list| self.include_list(list))
+    }
+
+    fn include_list(&self, list: &[Expr]) -> bool {
+        self.0.iter().any(|own| own.iter().all(|condition| list.contains(condition)))
+    }
+
+    /// What's true for these rows, but not for all of the other ones. `None` if that's nothing, or too much to check it.
+    pub fn condition(&self, other: &Rows) -> Option<Expr> {
+        if self.0.len() > MOST_LISTS || self.is_all() {
+            return None;
+        }
+        let is_known = |condition: &Expr| other.0.iter().all(|list| list.contains(condition));
+        let and = |list: &Vec<Expr>| list.iter().filter(|condition| !is_known(condition)).cloned().reduce(Expr::and);
+        // If nothing is left of one of them, it's true for all of them.
+        let any = self.0.iter().map(and).collect::<Option<Vec<Expr>>>()?.into_iter().reduce(Expr::or)?;
+        without_common(&any).into_iter().reduce(Expr::and)
     }
 }
 
@@ -32,20 +79,24 @@ impl Planner<'_> {
     /// What a query needs of others, by their numbers.
     pub(super) fn needs_of_inputs(&self, number: usize) -> Vec<(usize, BTreeSet<usize>, Vec<Expr>)> {
         let plan = &self.program.queries[number].plan;
-        let tables = plan.tables();
-        if tables.iter().all(|(origin, _)| origin.queries().is_empty()) {
+        if plan.queries().is_empty() {
             return vec![];
         }
-        let conditions: Vec<Vec<Expr>> = match &self.states[number].connections {
-            Some(connections) => connections.tables.iter().map(|table| table.filter.clone()).collect(),
-            // If that's a join, it isn't known yet, or it isn't possible at all.
-            None => tables.iter().map(|_| plan.table_filter().map_or(vec![], |filter| filter.conjuncts().into_iter().cloned().collect())).collect(),
-        };
         let of_query = |NeedsOfTable { origin, columns, conditions, .. }| match *origin {
             Origin::Query(number) => Some((number, columns, conditions.into_iter().filter(is_ready).collect())),
             _ => None,
         };
-        plan.needs_of_tables(conditions).into_iter().filter_map(of_query).collect()
+        plan.needs_of_tables(self.conditions_of_tables(number)).into_iter().filter_map(of_query).collect()
+    }
+
+    /// What's true for all rows of each of its tables that a query needs.
+    pub(super) fn conditions_of_tables(&self, number: usize) -> Vec<Vec<Expr>> {
+        let plan = &self.program.queries[number].plan;
+        match &self.states[number].connections {
+            Some(connections) => connections.tables.iter().map(|table| table.filter.clone()).collect(),
+            // If that's a join, it isn't known yet, or it isn't possible at all.
+            None => plan.tables().iter().map(|_| plan.table_filter().map_or(vec![], |filter| filter.conjuncts().into_iter().cloned().collect())).collect(),
+        }
     }
 }
 

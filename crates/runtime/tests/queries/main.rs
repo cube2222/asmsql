@@ -11,6 +11,7 @@ mod json;
 mod json_values;
 mod lines;
 mod memory;
+mod needed_rows;
 mod once;
 mod orders;
 mod parquet;

@@ -90,7 +90,12 @@ fn run(plan: &Plan, tables: &[&[Row]], seed: u64) -> Result<Vec<Vec<Option<i64>>
 
 /// `SELECT a.v FROM a ...` with other kinds of joins. The tables are `a`, `b` and `c`.
 fn plan(joins: &str, tables: &[&[Row]], change: impl FnOnce(Vec<JoinInput>, JoinTree) -> (Vec<JoinInput>, JoinTree, Vec<Expr>)) -> Plan {
-    let schema = |name: &str| Ok::<_, compiler::Error>(table(tables[(name.as_bytes()[0] - b'a') as usize]).schema());
+    // Without any rows, there might be no join.
+    let schema = |name: &str| {
+        let mut schema = table(tables[(name.as_bytes()[0] - b'a') as usize]).schema();
+        schema.facts.most_rows = schema.facts.most_rows.max(1);
+        Ok::<_, compiler::Error>(schema)
+    };
     let mut query = compiler::parse(&format!("SELECT a.v FROM a {joins}"), schema).unwrap();
     let Plan::Join { inputs, tree } = query.plan.source_mut() else { panic!("it has a join") };
     let (new_inputs, new_tree, more) = change(inputs.clone(), tree.clone());

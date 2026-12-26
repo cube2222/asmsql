@@ -1,25 +1,40 @@
 //! Moves conditions as far down as possible, so that fewer rows are read, grouped and stored.
 
-use super::Planner;
-use crate::{Expr, JoinTree, KeySet, Plan};
+use super::{Planner, joins::for_some_tables};
+use crate::{Bounds, Expr, ExprKind, JoinTree, KeySet, Plan};
 
 impl Planner<'_> {
-    /// Leaves out the rows that the only reader of a query doesn't need. That one still checks its conditions as well.
+    /// Leaves out the rows that nothing needs that reads the result of a query. All readers still check their conditions as well.
     pub(super) fn move_conditions(&mut self, number: usize) -> bool {
-        let (query, state) = (&mut self.program.queries[number], &mut self.states[number]);
+        let (query, state) = (&self.program.queries[number], &mut self.states[number]);
+        let needed = &state.needs.rows;
         // If only the first rows count for each value that it carries, all others have to stay until then.
-        let [conditions] = &state.needs.rows[..] else { return false };
-        let new: Vec<Expr> = conditions.iter().filter(|condition| !state.passed.contains(condition)).cloned().collect();
-        if new.is_empty() || query.first_of_each.is_some() || !query.plan.can_have_conditions() {
+        if needed.include(&state.passed) || !state.passed.include(needed) || query.first_of_each.is_some() || !query.plan.can_have_conditions() {
             return false;
         }
+        let Some(condition) = needed.condition(&state.passed) else { return false };
+        state.passed = needed.clone();
         // Its plan only has some of the columns.
-        let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
-        let condition = new.iter().map(|condition| condition.map_columns(&position)).reduce(Expr::and).expect("there are some");
+        let condition = condition.map_columns(&|column| query.outputs.binary_search(&column).expect("it's needed"));
         let plan = query.plan.clone().with_condition(condition);
-        state.passed.extend(new);
         self.set_plan(number, plan);
         true
+    }
+
+    /// Checks what `HAVING` says about keys before the rows are grouped, and the same for window functions.
+    pub(super) fn move_own_conditions(&mut self, number: usize) -> bool {
+        let (plan, state) = (&self.program.queries[number].plan, &mut self.states[number]);
+        let late = |plan: &Plan| plan.late_conditions().into_iter().cloned().collect::<Vec<Expr>>();
+        if plan.late_conditions().iter().all(|condition| state.is_as_early_as_possible.contains(condition)) {
+            return false;
+        }
+        let new = plan.with_early_conditions();
+        state.is_as_early_as_possible = late(&new);
+        let is_better = new != *plan;
+        if is_better {
+            self.set_plan(number, new);
+        }
+        is_better
     }
 }
 
@@ -29,6 +44,24 @@ impl Plan {
         !matches!(self.input(), Some(Plan::Limit { .. }))
     }
 
+    /// Those that are checked for groups, or after window functions.
+    fn late_conditions(&self) -> Vec<&Expr> {
+        self.operators().into_iter().filter_map(|operator| match operator {
+            Plan::Filter { input, predicate } if input.has_own_columns() => Some(predicate),
+            _ => None,
+        }).collect()
+    }
+
+    /// The same rows, but conditions about groups and windows are checked as early as possible.
+    fn with_early_conditions(&self) -> Plan {
+        let Some(input) = self.input() else { return self.clone() };
+        let early = input.with_early_conditions();
+        match self {
+            Plan::Filter { predicate, .. } if input.has_own_columns() => early.with_condition(predicate.clone()),
+            _ => early.then(&[self], &Expr::clone),
+        }
+    }
+
     /// Only the rows for which this is true as well. It's for the columns of the plan, which has no limit. What it says about the keys
     /// of groups is checked before grouping.
     pub(super) fn with_condition(self, condition: Expr) -> Plan {
@@ -36,8 +69,11 @@ impl Plan {
             Plan::Limit { .. } => unreachable!("a limit comes first"),
             Plan::Sort { input, keys, first_of_each } => Plan::Sort { input: Box::new(input.with_condition(condition)), keys, first_of_each },
             Plan::Project { input, columns } => {
-                let condition = condition.with_columns(&|number| columns[number].clone());
-                Plan::Project { input: Box::new(input.with_condition(condition)), columns }
+                // Some of the columns can be constants, which may decide it. Nothing is known about the others.
+                let any = Bounds { nullable: true, ..Bounds::ANY };
+                let condition = condition.with_columns(&|number| columns[number].clone()).as_filter().simplified(&|_| any);
+                let input = if condition.kind == ExprKind::Constant(1) { input } else { Box::new(input.with_condition(condition)) };
+                Plan::Project { input, columns }
             }
             Plan::Filter { input, predicate } => {
                 let all = [predicate.clone()].into_iter().chain(condition.without(&predicate)).reduce(Expr::and).expect("there's at least one");
@@ -47,14 +83,13 @@ impl Plan {
                 let sets = sets_that_pass(sets, keys.len(), &condition);
                 // Without keys, there's a group even if there are no rows.
                 let is_in_all_sets = |number: &usize| *number < keys.len() && sets.iter().all(|set| set.contains(number));
-                let is_about_keys = |part: &&&Expr| !part.is_fallible() && part.column_numbers().iter().all(is_in_all_sets);
+                let is_about_keys = |part: &Expr| !part.is_fallible() && part.column_numbers().iter().all(is_in_all_sets);
                 let has_group_without_rows = keys.is_empty() || sets.iter().any(|set| set.is_empty());
                 let all = condition.conjuncts();
-                let before: Vec<&Expr> = all.iter().filter(is_about_keys).copied().collect();
+                // Some conditions only say a part of it about keys, such as `k = 1 AND n > 5 OR k = 2`.
+                let before = all.iter().filter_map(|part| for_some_tables(part, &is_about_keys)).map(|part| part.with_columns(&|number| keys[number].clone())).reduce(Expr::and);
                 // If something is false for all rows, it's also false for that group.
-                let after = all.iter().filter(|part| !is_about_keys(part) || has_group_without_rows && part.columns().is_empty()).copied();
-                let before = before.into_iter().map(|part| part.with_columns(&|number| keys[number].clone())).reduce(Expr::and);
-                let after = after.cloned().reduce(Expr::and);
+                let after = all.iter().filter(|part| !is_about_keys(part) || has_group_without_rows && part.columns().is_empty()).map(|part| (*part).clone()).reduce(Expr::and);
                 let input = match before {
                     Some(before) => input.with_condition(before),
                     None => *input,
@@ -63,12 +98,12 @@ impl Plan {
             }
             Plan::Window { .. } => {
                 // Whole partitions can go away before.
-                let is_for_all = |part: &Expr| part.columns().is_empty().then(|| part.clone());
-                let before = |part: &Expr| self.about_partitions(part).or_else(|| is_for_all(part)).filter(|_| !part.is_fallible());
-                let (before, after): (Vec<Option<Expr>>, Vec<Expr>) = condition.conjuncts().into_iter().map(|part| (before(part), part.clone())).unzip();
-                let after = after.into_iter().zip(&before).filter(|(_, before)| before.is_none()).map(|(part, _)| part).reduce(Expr::and);
+                let is_about_partitions = |part: &Expr| !part.is_fallible() && (part.columns().is_empty() || self.about_partitions(part).is_some());
+                let all = condition.conjuncts();
+                let before = all.iter().filter_map(|part| for_some_tables(part, &is_about_partitions)).reduce(Expr::and);
+                let after = all.into_iter().filter(|part| !is_about_partitions(part)).cloned().reduce(Expr::and);
                 let Plan::Window { input, kept, keys, functions } = self else { unreachable!("it's a window") };
-                let input = match before.into_iter().flatten().reduce(Expr::and) {
+                let input = match before.map(|before| before.with_columns(&|number| kept[number].clone())) {
                     Some(before) => Box::new(input.with_condition(before)),
                     None => input,
                 };

@@ -49,8 +49,8 @@ impl Planner<'_> {
                     origin.for_each(facts, &mut |origin, _| if *origin == Origin::Table(table) { *origin = Origin::Query(query) });
                 }
             }
-            if let Some(&result) = self.named.get(&Named::Table(table)) {
-                self.replace(query, result);
+            if let Some(part) = self.named.get(&Named::Table(table)).map(|result| result.part) {
+                self.replace(query, part);
             }
         }
     }

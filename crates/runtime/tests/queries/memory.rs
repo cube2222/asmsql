@@ -267,7 +267,9 @@ fn sums_of_groups_that_overflow() {
     let (max, min) = (i64::MAX, i64::MIN);
     let row = |k, sum: i64| vec![Some(k), Some(sum as i128)];
     assert_eq!(run(&[(1, max), (1, max), (1, min), (1, min), (2, min), (3, max), (3, 1), (3, -1)], "").unwrap(), [row(1, -2), row(2, min), row(3, max)]);
-    for rest in ["", "HAVING k = 1", "HAVING count(*) > 5", "ORDER BY k LIMIT 1", "LIMIT 1", "ORDER BY count(*) LIMIT 1"] {
+    // What's said about keys is checked before.
+    assert_eq!(run(&[(1, 5), (2, max), (2, 1)], "HAVING k = 1").unwrap(), [row(1, 5)]);
+    for rest in ["", "HAVING min(k) = 1", "HAVING count(*) > 5", "ORDER BY k LIMIT 1", "LIMIT 1", "ORDER BY count(*) LIMIT 1"] {
         let error = run(&[(1, 5), (2, max), (2, 1)], rest).unwrap_err();
         assert!(matches!(error, Error::Compiler(compiler::Error::SumOverflow)));
         // It also has to be found if there are enough other groups long before.
@@ -307,7 +309,7 @@ fn sums_with_distinct_values_that_overflow() {
     // Every group has to fit, whatever is left of them in the end.
     let sql = "SELECT DISTINCT k % 2 FROM t GROUP BY k HAVING sum(v) < 5";
     assert_eq!(run(&[(1, 0, 1), (2, 0, 7), (3, 0, 1), (4, 0, 7)], sql).unwrap(), [[Some(1)]]);
-    for sql in [sql, "SELECT DISTINCT sum(v) FROM t GROUP BY k HAVING k = 1", "SELECT DISTINCT count(DISTINCT d), sum(v) FROM t GROUP BY k HAVING k = 1"] {
+    for sql in [sql, "SELECT DISTINCT sum(v) FROM t GROUP BY k HAVING min(k) = 1", "SELECT DISTINCT count(DISTINCT d), sum(v) FROM t GROUP BY k HAVING min(k) = 1"] {
         assert!(run(&[(1, 0, 1), (2, 0, max), (2, 0, 1)], sql).is_err(), "{sql}");
     }
     // Values that a filter removes don't have to exist.

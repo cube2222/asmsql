@@ -45,10 +45,13 @@ impl Planner<'_> {
     /// Returns the number of the query. The same joins only have to run once.
     fn add_part(&mut self, plan: Plan) -> usize {
         let known = self.program.queries.iter().position(|query| query.plan == plan && query.outputs.len() == query.names.len() && query.first_of_each.is_none() && !query.is_repeated);
-        known.unwrap_or_else(|| {
+        let part = known.unwrap_or_else(|| {
             let names = (0..Query::new(plan.clone(), vec![]).columns().len()).map(|number| number.to_string()).collect();
             self.add(Query::new(plan, names))
-        })
+        });
+        // Otherwise, they'd become a part of the other joins again.
+        self.states[part].is_separate = true;
+        part
     }
 }
 
@@ -190,7 +193,7 @@ impl JoinTree {
     }
 
     /// Puts something else in place of that part.
-    fn replace(&mut self, tables: &BTreeSet<usize>, other: &JoinTree) {
+    pub(in crate::optimizer) fn replace(&mut self, tables: &BTreeSet<usize>, other: &JoinTree) {
         // A filter above all of them stays, because it can be about other things as well.
         let is_filter = matches!(self, JoinTree::Inner { parts, .. } if parts.len() == 1);
         if self.is_of(tables) && !is_filter {

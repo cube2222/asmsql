@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. What happens with them after that is up to the
 //! [`Planner`](crate::Planner).
 
-use crate::{Expr, Facts, Plan, Type};
+use crate::{Column, Expr, Facts, Plan, Type};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -116,6 +116,12 @@ impl Constants {
     /// A single row without columns, and what that's like as a table.
     pub fn row() -> (Origin, Facts) {
         (Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), Facts::exact(1, vec![]))
+    }
+
+    /// The same for a table without rows, whose columns have these types.
+    pub fn nothing(types: impl IntoIterator<Item = Type>) -> (Origin, Facts) {
+        let columns: Vec<Column> = types.into_iter().map(|ty| Column::any(ty, false)).collect();
+        (Origin::Constants(Arc::new(Constants { rows: 0, columns: vec![vec![]; columns.len()] })), Facts::exact(0, columns))
     }
 }
 

@@ -28,7 +28,7 @@ impl Plan {
     /// between. `columns` are the ones of that result.
     ///
     /// A plan has the form `[Filter] [Aggregate [Filter]]... [Window [Filter] | Sort] [Limit] Project` over its tables, and so does the result.
-    fn over(&self, inner: &Plan, columns: &[Expr]) -> Option<Plan> {
+    pub(super) fn over(&self, inner: &Plan, columns: &[Expr]) -> Option<Plan> {
         let Plan::Project { input, .. } = inner else { unreachable!("the front end picks columns at the end") };
         let of_inner = |expr: &Expr| expr.with_columns(&|number| columns[number].clone());
         let mut below = (**input).clone();

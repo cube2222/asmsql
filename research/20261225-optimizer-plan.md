@@ -168,9 +168,13 @@ A statement is a list of [queries that read each other's results](20261225-subqu
 | A join only looks for the first match, if nothing else is needed of the table | duplicates, columns | yes |
 | A `LEFT JOIN` whose columns nobody reads disappears | columns, unique keys | yes |
 | `DISTINCT` over rows that are unique already disappears | unique columns | yes |
-| Keys of a grouping that others decide aren't compared | decided columns | |
+| Keys of a grouping that others decide aren't compared | decided columns | not as a rule of its own, see below |
 | A side of a `UNION ALL` that can't have any rows disappears | constant columns, conditions | yes |
 | Sorting in a subquery disappears if nobody needs the order | order | partly |
+
+**Keys that others decide** aren't a rule of their own. Files don't say which columns are unique, so we'd only know it for our own results. And if the table with such keys is stored, [grouping by its rows](20261224-joins-plan.md#grouping-by-the-row-of-a-table) does the same, once we've seen that its keys are unique. What's missing is the case where that table comes last. (2026-12-26)
+
+**A lesson about first matches:** the first version turned inner joins into semi joins if a single match was enough. But a semi join fixes which of the two tables comes last, and that made some queries 1.5 times slower. So they stay inner joins now, which stop at the first match in any order. Only if each pair also has to pass a condition such as `a.x <> b.y`, it's still a semi join, because that's over twice as fast there.
 
 **Loose idea:** `min(x)` and `max(x)` without reading everything, also if a footer [doesn't say that its values are exact](20261223-file-formats.md#smallest-and-largest-values-are-only-bounds). As for `ORDER BY x LIMIT 1`, the row group with the best bound comes first, and all others that can't be better than what was found are skipped. (Claude)
 

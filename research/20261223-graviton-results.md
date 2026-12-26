@@ -159,7 +159,7 @@ Kuba asked how much of this comes from large pages, and how much from keeping me
 - **The peak is about twice as high as before,** for example 1,100 instead of 521 MB with 2M groups. Our buffers are often larger than what's used of them. With small pages, the unused parts cost nothing.
 - **The limit for groups still holds.** What's really used for groups is within about 10% of what we count: 914 MB instead of 921 with 2M groups, and 2.2 GB instead of 2.0 with 100M.
 - **With the same queries, what's kept doesn't keep growing.** A process that ran seven different queries over and over held 4.0 GB after the first round, and the same after 60. With mimalloc it was 2.8 GB, and with the default settings 0.6 GB. It isn't counted towards the limit.
-- **With new queries, it does.** (Measured on 2026-12-26) A process that ran 250 different queries of SQLStorm held 2.6 GB after 100 of them, and 4.5 GB at the end, although each one could only take 1 GB. Nothing is lost, though: if the program gives free memory back after each query, with `malloc_trim`, it stays at about 350 MB. That made the queries 2% slower. The benchmark for SQLStorm does it after every 50th query.
+- **With new queries, it does.** (Measured on 2026-12-26) A process that ran 250 different queries of SQLStorm held 2.6 GB after 100 of them, and 4.5 GB at the end, although each one could only take 1 GB. Nothing is lost, though: if the program gives free memory back after each query, with `malloc_trim`, it stays at about 350 MB. That made the queries 2% slower. The benchmark for SQLStorm does it, because it ran out of 11 GB otherwise.
 
 The scripts for these measurements weren't kept.
 

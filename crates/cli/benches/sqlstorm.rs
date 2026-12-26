@@ -19,9 +19,6 @@ use std::{
 const LONG: f64 = 300.0;
 const RUNS: usize = 3;
 
-/// After this many queries, free memory goes back to the system. What the process keeps grows with every new query, up to several GB.
-const GIVE_BACK: usize = 50;
-
 /// Larger results aren't compared, apart from their number of rows.
 const MOST_ROWS: usize = 100_000;
 
@@ -35,17 +32,16 @@ fn main() {
     for file in std::fs::read_dir(tables).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet")) {
         engine.add(file.file_stem().unwrap().to_str().unwrap(), engine.open(&[&file]).unwrap());
     }
-    for (index, number) in stdin().lines().map(Result::unwrap).enumerate() {
+    for number in stdin().lines().map(Result::unwrap) {
         let sql = std::fs::read_to_string(Path::new(queries).join(format!("{number}.sql"))).unwrap();
         let (best, outcome) = run(&engine, sql.trim().trim_end_matches(';'), limit, &Path::new(results).join(format!("{number}.csv")));
         println!("{number}\t{best:.2}\t{outcome}");
-        if index % GIVE_BACK == GIVE_BACK - 1 {
-            give_memory_back();
-        }
+        give_memory_back();
     }
 }
 
-/// Only Linux's allocator has a function for that.
+/// What the process keeps grows with every new query, up to many GB. Without it, each query also starts in the same state. Only Linux's allocator has a function for
+/// that.
 fn give_memory_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {

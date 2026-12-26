@@ -29,6 +29,8 @@ duckdb = repo / "local/tools/bin/duckdb"
 folders = {"tpch": "tpch/tables", "tpcds": "tpcds/export", "job": "job"}
 SECONDS, MOST_ROWS = 5, 100_000
 MEMORY = int(os.environ.get("MEMORY", 4))
+# `string_agg` can return texts of any length.
+csv.field_size_limit(sys.maxsize)
 
 opened = repo / "scripts/sqlstorm_opened.txt"
 moved = set(opened.read_text().split()) if opened.exists() else set()

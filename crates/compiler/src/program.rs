@@ -37,8 +37,8 @@ pub struct Query {
     pub names: Vec<String>,
     /// Which of these its plan really makes.
     pub outputs: Vec<usize>,
-    /// If it's from `WITH`, so that a later program may need its result as well.
-    pub named: Option<SubqueryId>,
+    /// If a later program may need its result as well.
+    pub named: Option<Named>,
     /// If only some rows of each group are needed.
     pub first_of_each: Option<FirstOfEach>,
     /// Whether the last column isn't a part of the result, but says how many times each row comes.
@@ -46,6 +46,15 @@ pub struct Query {
     /// If it calculates more than what's needed, so that it may fail for no reason. Then the subquery has to run in another way, see
     /// [`Known::failed`].
     pub can_fail_without_reason: Option<SubqueryId>,
+}
+
+/// What stays the same in all programs of a statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Named {
+    /// A subquery from `WITH`.
+    Subquery(SubqueryId),
+    /// All rows of a table that can't be read again, by its number in the statement.
+    Table(usize),
 }
 
 /// A limit for all rows that have the same values in the last columns of the result. They come after each other.

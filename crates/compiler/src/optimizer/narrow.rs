@@ -118,7 +118,7 @@ impl Planner<'_> {
 
     /// Which tables of a plan are the results of queries that only have to return the rows that are needed there.
     fn are_subqueries(&self, plan: &Plan) -> impl Fn(usize) -> bool {
-        let is_subquery = |(origin, _): &(&Origin, &Facts)| matches!(origin, Origin::Query(query) if self.uses(*query) == 1 && !self.is_waiting(*query));
+        let is_subquery = |(origin, _): &(&Origin, &Facts)| matches!(origin, Origin::Query(query) if self.uses(*query) == 1 && !self.is_fixed(*query));
         let all: Vec<bool> = plan.tables().iter().map(is_subquery).collect();
         move |table| all[table]
     }

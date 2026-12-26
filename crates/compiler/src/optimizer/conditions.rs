@@ -47,10 +47,14 @@ impl Plan {
                 let sets = sets_that_pass(sets, keys.len(), &condition);
                 // Without keys, there's a group even if there are no rows.
                 let is_in_all_sets = |number: &usize| *number < keys.len() && sets.iter().all(|set| set.contains(number));
-                let is_about_keys = |part: &&Expr| !keys.is_empty() && !part.is_fallible() && part.column_numbers().iter().all(is_in_all_sets);
-                let (before, after): (Vec<&Expr>, Vec<&Expr>) = condition.conjuncts().into_iter().partition(is_about_keys);
+                let is_about_keys = |part: &&&Expr| !part.is_fallible() && part.column_numbers().iter().all(is_in_all_sets);
+                let has_group_without_rows = keys.is_empty() || sets.iter().any(|set| set.is_empty());
+                let all = condition.conjuncts();
+                let before: Vec<&Expr> = all.iter().filter(is_about_keys).copied().collect();
+                // If something is false for all rows, it's also false for that group.
+                let after = all.iter().filter(|part| !is_about_keys(part) || has_group_without_rows && part.columns().is_empty()).copied();
                 let before = before.into_iter().map(|part| part.with_columns(&|number| keys[number].clone())).reduce(Expr::and);
-                let after = after.into_iter().cloned().reduce(Expr::and);
+                let after = after.cloned().reduce(Expr::and);
                 let input = match before {
                     Some(before) => input.with_condition(before),
                     None => *input,
@@ -59,7 +63,9 @@ impl Plan {
             }
             Plan::Window { .. } => {
                 // Whole partitions can go away before.
-                let (before, after): (Vec<Option<Expr>>, Vec<Expr>) = condition.conjuncts().into_iter().map(|part| (self.about_partitions(part).filter(|_| !part.is_fallible()), part.clone())).unzip();
+                let is_for_all = |part: &Expr| part.columns().is_empty().then(|| part.clone());
+                let before = |part: &Expr| self.about_partitions(part).or_else(|| is_for_all(part)).filter(|_| !part.is_fallible());
+                let (before, after): (Vec<Option<Expr>>, Vec<Expr>) = condition.conjuncts().into_iter().map(|part| (before(part), part.clone())).unzip();
                 let after = after.into_iter().zip(&before).filter(|(_, before)| before.is_none()).map(|(part, _)| part).reduce(Expr::and);
                 let Plan::Window { input, kept, keys, functions } = self else { unreachable!("it's a window") };
                 let input = match before.into_iter().flatten().reduce(Expr::and) {

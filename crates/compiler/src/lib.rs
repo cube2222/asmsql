@@ -42,7 +42,7 @@ pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{NumberedRows, Results, Rows};
-pub use optimizer::joins::{ByRow, Estimates, Finished, GroupedRows, JoinKey, JoinRule, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished, independent};
+pub use optimizer::joins::{AtOnce, ByRow, ByRows, Choosing, Estimates, Finished, JoinKey, JoinRule, JoinStep, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
@@ -55,7 +55,7 @@ pub use plan::{
 };
 pub use print::{printed, write_value};
 pub use optimizer::{FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
-pub use program::{Compared, Constants, First, FirstOfEach, Known, Origin, Program, Query, Side, SubqueryId, Wanted};
+pub use program::{Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Side, SubqueryId, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::json as json_values;

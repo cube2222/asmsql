@@ -37,6 +37,12 @@ pub struct Rule {
     pub apply: fn(&mut Planner, usize) -> bool,
 }
 
+/// Those that run once for a new program, before all others. They go by what's needed of the result of a query.
+pub const FIRST: &[Rule] = &[
+    Rule { of: Some(Optimization::UnusedColumns), apply: |planner, query| planner.remove_columns(query) },
+    Rule { of: None, apply: |planner, query| planner.reuse(query) },
+];
+
 /// Those that go by what a query reads. So everything that it reads comes first.
 pub const UP: &[Rule] = &[
     Rule { of: Some(Optimization::SingleRows), apply: |planner, query| planner.use_single_rows(query) },

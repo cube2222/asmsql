@@ -10,7 +10,7 @@
 //! what was resolved already stays right.
 
 use super::{subqueries::{Context, Values}, tables::{Inputs, inner}, types};
-use crate::{Aggregate, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, SortKey, Type, WindowFunction};
+use crate::{Aggregate, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, SortKey, Type, WindowFunction, plan::Numbering};
 use sqlparser::ast;
 use std::cell::{Cell, RefCell};
 
@@ -110,9 +110,10 @@ impl Level {
         let (first, types) = (self.inputs.borrow().first(), self.inputs.borrow().types());
         let own = |expr: &Expr| expr.map_columns(&|column| column - first.1);
         let of_functions: Vec<Type> = functions.iter().map(WindowFunction::ty).collect();
+        let input = self.plan(context);
         let plan = Plan::Window {
-            input: Box::new(self.plan(context)),
-            kept: types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect(),
+            kept: input.columns(&types),
+            input: Box::new(input),
             keys: keys.iter().map(|key| key.map(own)).collect(),
             functions: functions.iter().map(|function| function.map(&own)).collect(),
         };
@@ -237,8 +238,23 @@ impl Level {
 impl Query {
     /// All columns of a plan that doesn't choose them yet.
     pub fn of_all(input: Plan, types: &[Type]) -> Query {
-        let columns = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
+        let columns = input.columns(types);
         let names = (0..types.len()).map(|number| number.to_string()).collect();
         Query::new(Plan::Project { input: Box::new(input), columns }, names)
+    }
+}
+
+impl Plan {
+    /// The first columns that it returns, which have these types. Those that only the conditions of joins can use are null, so that all others keep their
+    /// numbers.
+    fn columns(&self, types: &[Type]) -> Vec<Expr> {
+        let mut columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
+        if let Plan::Join { inputs, tree } = self {
+            let (hidden, numbering) = (tree.only_matched(), Numbering::new(inputs));
+            let of_hidden = |number: &usize| matches!(inputs[*number], JoinInput::Present(table) if hidden.contains(&table)) || hidden.contains(number);
+            let hidden = numbering.inputs().filter(of_hidden).flat_map(|number| numbering.columns_of(number));
+            hidden.filter(|column| *column < types.len()).for_each(|column| columns[column] = Expr::null(types[column]));
+        }
+        columns
     }
 }

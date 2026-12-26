@@ -135,8 +135,13 @@ impl<'a> Execution<'a> {
 impl Table {
     /// What the planner has to know about a table of a statement.
     fn source(&self) -> Source {
-        let row = if let Table::Memory(table) = self { table.only_row() } else { None };
-        Source { is_slow: self.is_remote() || matches!(self, Table::Lines(_)), row }
+        let is_slow = self.is_remote() || matches!(self, Table::Lines(_));
+        match self {
+            Table::Memory(table) => Source { is_slow, is_repeatable: true, row: table.only_row() },
+            Table::Parquet(table) => Source { is_slow, is_repeatable: table.is_repeatable(), row: None },
+            Table::Lines(table) => Source { is_slow, is_repeatable: table.is_repeatable(), row: None },
+            Table::Union(_) => unreachable!("only queries have these"),
+        }
     }
 }
 

@@ -33,6 +33,14 @@ pub enum ExtremeColumn {
     Present(usize),
 }
 
+impl OverExtremes {
+    /// Whether to go by what files say about these rows, although others have to be read as well. That takes a scan of its own for them, so it's
+    /// only worth it if at least `enough` don't have to be read, or if every read takes a while.
+    pub fn is_worth_it(&self, known: usize, left: usize, enough: usize, is_remote: bool) -> bool {
+        left == 0 || known > 0 && (known >= enough || is_remote)
+    }
+}
+
 impl Plan {
     /// `None` if it needs anything else.
     pub fn over_extremes(&self) -> Option<OverExtremes> {

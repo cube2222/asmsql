@@ -15,7 +15,7 @@
 //!   instead of by its columns.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
 //!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows. What's possible is
-//!   in `progress.rs`.
+//!   in `progress.rs`. `next.rs` decides everything else about the next step, such as which tables are read at the same time.
 //! - `build/joins.rs` makes the pipelines, `build/links.rs` what's special about joins that aren't inner ones, and `build/across.rs` the
 //!   conditions about several tables. After the last stage, it's an ordinary query over a single table that has the columns of all others
 //!   as well. So nothing that comes later knows about joins.
@@ -34,6 +34,7 @@
 mod by_row;
 mod equal;
 mod implied;
+mod next;
 mod progress;
 mod rule;
 mod running;
@@ -42,6 +43,7 @@ mod split;
 mod tree;
 
 pub use by_row::{ByRow, GroupedRows};
+pub use next::{AtOnce, ByRows, Choosing, JoinStep};
 pub use progress::{Progress, independent};
 pub use rule::{Estimates, Left};
 pub use running::Running;
@@ -344,6 +346,14 @@ mod tests {
         fn rows_per_key(&self, _: usize, _: &BTreeSet<usize>) -> f64 {
             1.0
         }
+
+        fn is_remote(&self, _: usize) -> bool {
+            false
+        }
+
+        fn is_for_one_thread(&self, _: &Left) -> bool {
+            false
+        }
     }
 
     /// The same sizes, but asking for them costs nothing, and all keys are different. So the rule also looks at ways that leave out a key.
@@ -368,6 +378,14 @@ mod tests {
 
         fn rows_per_key(&self, _: usize, _: &BTreeSet<usize>) -> f64 {
             1.0
+        }
+
+        fn is_remote(&self, _: usize) -> bool {
+            false
+        }
+
+        fn is_for_one_thread(&self, _: &Left) -> bool {
+            false
         }
     }
 

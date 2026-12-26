@@ -48,6 +48,12 @@ pub trait Estimates {
 
     /// About how many rows of a table that pass its filter have the same key. This may have to read something as well.
     fn rows_per_key(&self, table: usize, keys: &BTreeSet<usize>) -> f64;
+
+    /// Whether every read of a table takes a while to start.
+    fn is_remote(&self, table: usize) -> bool;
+
+    /// Whether several threads couldn't share the work of reading these rows.
+    fn is_for_one_thread(&self, left: &Left) -> bool;
 }
 
 /// If a key has more rows than this, combining tables by it can make far more rows than there are in the end.
@@ -77,7 +83,7 @@ struct Candidate {
 
 impl Candidate {
     fn left(&self) -> Left {
-        Left { table: self.stage.table, checked: [&self.stage.lookups[..], &self.stage.filters].concat() }
+        self.stage.left()
     }
 }
 

@@ -306,6 +306,10 @@ impl LineTable {
         self.files.iter().any(|file| file.storage.is_remote())
     }
 
+    pub(crate) fn is_repeatable(&self) -> bool {
+        self.files.iter().all(|file| file.storage.is_repeatable())
+    }
+
     pub fn schema(&self) -> Schema {
         Schema::new(&self.names, self.facts())
     }

@@ -98,6 +98,16 @@ impl JoinTree {
         }
     }
 
+    /// The inputs whose columns can only be used in the condition of a join, and not after it.
+    pub fn only_matched(&self) -> Vec<usize> {
+        match self {
+            JoinTree::Table(_) => vec![],
+            JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.only_matched()).collect(),
+            JoinTree::Other { kind: JoinKind::Left | JoinKind::Full | JoinKind::Single, left, right, .. } => [left.only_matched(), right.only_matched()].concat(),
+            JoinTree::Other { left, right, .. } => [left.only_matched(), right.tables(), right.marks()].concat(),
+        }
+    }
+
     /// All inputs that belong to it: its tables, whether there's a row of them, and its marks.
     pub fn needed(&self, inputs: &[JoinInput], numbering: &Numbering) -> Vec<usize> {
         let (tables, marks) = (self.tables(), self.marks());

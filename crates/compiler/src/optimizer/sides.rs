@@ -61,7 +61,7 @@ impl Planner<'_> {
     pub(super) fn as_side(&self, number: usize) -> Option<Side> {
         let query = &self.program.queries[number];
         let Plan::Scan { origin, facts } = query.plan.source() else { return None };
-        if query.first_of_each.is_some() || query.is_repeated || !query.plan.is_about_table() || self.is_waiting(number) {
+        if query.first_of_each.is_some() || query.is_repeated || !query.plan.is_about_table() || self.is_fixed(number) {
             return None;
         }
         Some(Side { origin: origin.clone(), facts: facts.clone(), filter: query.plan.table_filter().cloned(), columns: query.all_columns() })

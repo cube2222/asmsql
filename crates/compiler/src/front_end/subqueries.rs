@@ -20,7 +20,7 @@ use super::{
     tables::Inputs,
     outputs_of, types, unsupported, walk::walk,
 };
-use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
     ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
@@ -795,7 +795,7 @@ impl<'a> Context<'a> {
         let number = match before {
             Some(number) => number,
             None if is_named => {
-                let query = Query { named: Some(id), ..body.resolve(self, outer)? };
+                let query = Query { named: Some(Named::Subquery(id)), ..body.resolve(self, outer)? };
                 let number = self.add(query);
                 self.state.borrow_mut().named.insert(id, number);
                 number

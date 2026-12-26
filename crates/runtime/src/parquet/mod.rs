@@ -164,6 +164,10 @@ impl ParquetTable {
         self.files.iter().any(|file| file.storage.is_remote())
     }
 
+    pub(crate) fn is_repeatable(&self) -> bool {
+        self.files.iter().all(|file| file.storage.is_repeatable())
+    }
+
     pub fn schema(&self) -> Schema {
         let names = self.columns.iter().map(|column| column.name.clone()).collect();
         Schema { facts: self.facts(), names, unsupported: self.unsupported.clone() }

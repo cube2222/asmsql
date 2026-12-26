@@ -71,6 +71,12 @@ impl<'m> Marks<'m> {
         }
     }
 
+    /// Marks a key, and returns whether it's the first time. All rows have to have a match.
+    pub fn is_first(&self, key: u32) -> bool {
+        let mark = &self.marks[key as usize];
+        mark.load(Relaxed) == 0 && mark.swap(1, Relaxed) == 0
+    }
+
     /// Marks all rows in a range.
     pub fn add_range(&self, start: u32, end: u32) {
         if start < end && self.marks[start as usize].load(Relaxed) < end {

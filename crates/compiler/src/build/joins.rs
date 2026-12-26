@@ -60,6 +60,8 @@ pub struct LastStage {
     pub rest_of: Option<usize>,
     /// If every row only needs a single one of its matches in a stored table, which one. See [`Running`](crate::Running).
     pub running: Option<RunningStage>,
+    /// Whether each key of the only table in `matches` is enough once: nothing is needed of the last table itself, and duplicates make no difference.
+    pub once: bool,
     /// If set, the pipelines are only right for this many rows. With more, the query has to fail.
     pub most_rows: Option<usize>,
 }
@@ -110,7 +112,9 @@ impl Joins {
         let joined = self.joined_facts(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let is_read_again = self.pending(stage, finished).any(|link| self.links[link].left.contains(&stage.table));
-        let only_keys = !self.is_copied(stage.table) && !is_read_again && columns.is_empty() && order.is_none();
+        let has_nothing = columns.is_empty() && order.is_none() && !is_read_again;
+        let is_only_there = !self.is_copied(stage.table) || self.is_only_there(stage.table) && matches.is_empty() && marks.is_empty();
+        let only_keys = has_nothing && is_only_there;
         StoredStage { scan: table.scan(), key, order, columns, matches, marks, only_keys }
     }
 
@@ -171,7 +175,11 @@ impl Joins {
         let best_first = best_first.map(|(key, needed)| (crate::FirstKey { column: key.column - self.tables[stage.table].first, ..key }, needed));
         let scan = Scan { can_end_early: pipelines.scan.can_end_early, best_first, ..table.scan() };
         let running = running.map(|(_, stage)| stage);
-        Ok(LastStage { scan, pipelines, sources, matches, links, rest_of, running, most_rows })
+        // Then all rows with the same matches are the same.
+        let is_needed = |source: &ColumnSource| matches!(source, ColumnSource::Scan(_) | ColumnSource::Lookup(_));
+        let is_only_there = self.is_only_there(stage.table) && !self.tables.iter().any(|table| table.keeps_order) && !sources.iter().any(is_needed);
+        let once = is_only_there && links.is_empty() && rest_of.is_none() && matches.len() == 1;
+        Ok(LastStage { scan, pipelines, sources, matches, links, rest_of, running, once, most_rows })
     }
 
     /// The pipelines for what comes after the groups of the last stage, which are a table with these columns.
@@ -354,9 +362,8 @@ impl Joins {
 
     /// The most rows that a row of a table can turn into, once those of all tables below it are copied. `stage` is its last one.
     fn most_copies(&self, stage: &Stage, finished: &[Finished]) -> usize {
-        let copied = self.children(stage, finished).into_iter().filter(|table| self.is_copied(*table));
-        let copies = copied.map(|table| {
-            let other = find(table, finished);
+        let copied = self.children(stage, finished).into_iter().map(|table| find(table, finished)).filter(|other| self.is_copied_from(other));
+        let copies = copied.map(|other| {
             other.most_matches.max(1).saturating_mul(self.most_copies(&other.stage, finished))
         });
         copies.fold(1, usize::saturating_mul)

@@ -7,6 +7,9 @@
 //!
 //! That's the case below `DISTINCT`, `min` and `max`, and for everything where only the existence of a match matters. Then a table that isn't needed for
 //! anything else doesn't have to return its rows, and an outer join with it does nothing at all.
+//!
+//! But a semi join also decides about the order: its right side can't come last. So if the plan itself shows that duplicates don't matter, inner joins that only
+//! compare keys stay as they are, and [`Joins::is_copied_from`](crate::Joins::is_copied_from) leaves out the rows that nobody needs, in any order.
 
 use super::{Planner, joins::{equal_sides, is_possible}};
 use crate::{Aggregate, Comparison, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, plan::{Kept, Numbering, conditions_of}};
@@ -24,7 +27,10 @@ impl Planner<'_> {
 
     /// Joins that only look for the first match, because nobody needs the others.
     pub(super) fn find_first_matches(&mut self, number: usize) -> bool {
-        self.change_tree(number, |planner, join| if planner.has_duplicates(number) { None } else { join.tree.first_matches(join, &join.used) })
+        self.change_tree(number, |planner, join| {
+            let is_known = planner.program.queries[number].plan.counts_rows().is_some();
+            if planner.has_duplicates(number) { None } else { join.tree.first_matches(join, &join.used, !is_known) }
+        })
     }
 
     /// Removes outer joins if nothing is needed of what they add.
@@ -116,7 +122,7 @@ impl Planner<'_> {
 
 impl Plan {
     /// Whether it makes a difference for what comes out of a plan how often the rows of its tables come. `None` if they come out as they are.
-    fn counts_rows(&self) -> Option<bool> {
+    pub(crate) fn counts_rows(&self) -> Option<bool> {
         self.operators().into_iter().find_map(|operator| match operator {
             Plan::Aggregate { aggregates, .. } => Some(aggregates.iter().any(Aggregate::counts_rows)),
             Plan::Limit { .. } | Plan::Window { .. } | Plan::Sort { first_of_each: Some(_), .. } => Some(true),
@@ -166,28 +172,29 @@ fn all(conditions: Vec<Expr>) -> Option<Expr> {
 }
 
 impl JoinTree {
-    /// The same rows, but not as often. `used` are the columns that something further out needs. `None` if nothing changes.
-    fn first_matches(&self, join: &Join, used: &BTreeSet<usize>) -> Option<JoinTree> {
+    /// The same rows, but not as often. `used` are the columns that something further out needs. See [`only_there`] for `of_all`. It's not about
+    /// the right sides of other joins, where that's always the case. `None` if nothing changes.
+    fn first_matches(&self, join: &Join, used: &BTreeSet<usize>, of_all: bool) -> Option<JoinTree> {
         match self {
             JoinTree::Table(_) => None,
             JoinTree::Inner { parts, on } => {
                 let used_here = used | &columns_in(on);
-                let new: Vec<Option<JoinTree>> = parts.iter().map(|part| part.first_matches(join, &used_here)).collect();
+                let new: Vec<Option<JoinTree>> = parts.iter().map(|part| part.first_matches(join, &used_here, of_all)).collect();
                 let is_changed = new.iter().any(Option::is_some);
                 let parts: Vec<JoinTree> = new.into_iter().zip(parts).map(|(new, part)| new.unwrap_or_else(|| part.clone())).collect();
-                let split = only_there(join, &parts, &conditions_of(on), used);
+                let split = only_there(join, &parts, &conditions_of(on), used, of_all);
                 split.or_else(|| is_changed.then(|| JoinTree::Inner { parts, on: on.clone() }))
             }
             JoinTree::Other { kind, left, right, on } => {
                 let value = if let JoinKind::In(_, value) = kind { Some(value) } else { None };
                 let of_condition = columns_in(on.iter().chain(value));
                 let used_here = used | &of_condition;
-                let new_left = left.first_matches(join, &used_here);
+                let new_left = left.first_matches(join, &used_here, of_all);
                 let new_right = match kind {
                     // Several rows are an error.
                     JoinKind::Single => None,
-                    JoinKind::Left | JoinKind::Full => right.first_matches(join, &used_here),
-                    _ => right.first_matches(join, &of_condition),
+                    JoinKind::Left | JoinKind::Full => right.first_matches(join, &used_here, true),
+                    _ => right.first_matches(join, &of_condition, true),
                 };
                 if new_left.is_none() && new_right.is_none() {
                     return None;
@@ -232,8 +239,9 @@ impl JoinTree {
     }
 }
 
-/// An inner join of these parts, where those that nothing else needs only have to have a match. `None` if there are none.
-fn only_there(join: &Join, parts: &[JoinTree], conditions: &[Expr], used: &BTreeSet<usize>) -> Option<JoinTree> {
+/// An inner join of these parts, where those that nothing else needs only have to have a match. Unless this is about all of them, it's only about those that
+/// have to pass a condition for each pair of rows, and not just the same key. `None` if there are none.
+fn only_there(join: &Join, parts: &[JoinTree], conditions: &[Expr], used: &BTreeSet<usize>, of_all: bool) -> Option<JoinTree> {
     let columns: Vec<BTreeSet<usize>> = parts.iter().map(|part| join.columns_of(part)).collect();
     let mut is_kept: Vec<bool> = columns.iter().map(|columns| !used.is_disjoint(columns)).collect();
     if !is_kept.contains(&true) {
@@ -266,7 +274,7 @@ fn only_there(join: &Join, parts: &[JoinTree], conditions: &[Expr], used: &BTree
     let of_class = |class: &[(usize, Expr)]| -> BTreeSet<usize> { class.iter().map(|(part, _)| *part).collect() };
 
     // The parts that aren't needed belong together if something connects them that isn't also about a needed one.
-    let owners = loop {
+    let mut owners = loop {
         let mut connected = Groups::new(parts.len());
         others.iter().for_each(|(of, _)| connected.connect(of.iter().copied().filter(|part| !is_kept[*part])));
         classes.iter().map(|class| of_class(class)).filter(|class| !class.iter().any(|part| is_kept[*part])).for_each(|class| connected.connect(class));
@@ -284,6 +292,8 @@ fn only_there(join: &Join, parts: &[JoinTree], conditions: &[Expr], used: &BTree
         }
         bridges.into_iter().for_each(|part| is_kept[part] = true);
     };
+    let with_pairs: BTreeSet<usize> = others.iter().map(|(of, _)| of.iter().map(|part| owners[*part]).collect::<BTreeSet<_>>()).filter(|of| of.len() > 1).flatten().collect();
+    owners.iter_mut().filter(|of| !of_all && !with_pairs.contains(of)).for_each(|of| *of = NEEDED);
     let groups: BTreeSet<usize> = owners.iter().copied().filter(|of| *of != NEEDED).collect();
     if groups.is_empty() {
         return None;

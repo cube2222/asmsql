@@ -88,6 +88,8 @@ pub struct Joins {
     pub without_rows: Pipelines,
     /// The columns of all inputs that they need, including the late conditions.
     pub(crate) needed: BTreeSet<usize>,
+    /// Whether it makes a difference how often a row comes.
+    pub(crate) counts_rows: bool,
     /// If the query can do without going through all pairs.
     pub running: Option<Running>,
     /// Whether conditions of single tables that can fail run before the joins. That's only right if none of them fails, because a row without a

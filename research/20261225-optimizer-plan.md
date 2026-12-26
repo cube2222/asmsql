@@ -31,6 +31,16 @@ We tried 304 random queries from SQLStorm on 2026-12-25, over the data of TPC-H,
 
 **A second sample,** later on the same day, with the script and 400 other queries: 175 run, and 166 were compared, now with all values. 153 return the same. The other 13 have a `LIMIT`, where both can be right if several rows are equal, so that has to be checked again. We were slower in 14% of them. But DuckDB had little memory in that run, so this isn't better proof than the first one.
 
+**Three open queries where DuckDB is much faster,** from 317 with `string_agg` or new functions that an agent ran on 2026-12-26. 18 of them took us too long, but in the other 15, DuckDB was slower, or failed as well:
+
+| | DuckDB | Ours | Why, from reading the query |
+|---|---|---|---|
+| tpch/26230 | 113 ms | over 10 s | A condition about `part` and `supplier` together, which no row passes. It's a `LIKE` on text that `WITH` puts together. We probably only check it after a join with `<`, which has billions of pairs. |
+| tpcds/34955 | 132 ms | 1,003 | A subquery with `LIMIT 1` in the condition of a join |
+| job/26895 | 482 ms | 1,260 | Groups by a number, and by long texts that depend on it |
+
+Nobody has looked at our plans for them yet.
+
 **What's missing,** counted in the 4,713 [open queries](#how-we-dont-overfit), where one can miss several:
 
 | | Queries |

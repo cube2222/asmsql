@@ -124,7 +124,31 @@ All of them become [generated code](../clarifications.md#code-generation), witho
 
 **A bug that this fixed:** with only a `LIMIT`, and a function of text that's put together, such as `upper('n' || (n * 2))`, an error in one row could make the function read text from an earlier batch, whose memory may be gone. It was never seen to crash.
 
-**Not measured yet.**
+**Faster than DuckDB and DataFusion on 32 of the 33 new queries,** by 1.1 to 4.9 times. For `power` of a single column, all three take about the same time. Some of them, as best of 9 runs in ms, alone on a Graviton5 with 4 cores, on 2026-12-26:
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| `trim(x)` | 188 | 66 | 30 | 2.2x |
+| `trim(x, '...')` | 530 | 91 | 31 | 2.9x |
+| `replace`, a common word | 168 | 92 | 49 | 1.9x |
+| `replace`, a rare word | 112 | 73 | 32 | 2.3x |
+| `replace`, from other columns | 153 | 133 | 61 | 2.2x |
+| `position` | 110 | 81 | 34 | 2.4x |
+| `reverse` | 86 | 80 | 27 | 2.9x |
+| `lpad` | 133 | 52 | 26 | 2.0x |
+| `lpad` over a dictionary | 98 | 23 | 4.7 | 4.9x |
+| `split_part` | 165 | 60 | 27 | 2.2x |
+| `split_part`, from another column | 217 | 125 | 39 | 3.2x |
+| `concat_ws` | 52 | 67 | 26 | 2.0x |
+| `greatest` | 47 | 29 | 6.1 | 4.8x |
+| `sqrt` | 20 | 20 | 9.1 | 2.2x |
+| `exp` | 13 | 12 | 8.8 | 1.4x |
+| `ln` | 26 | 28 | 20 | 1.3x |
+| `log10` | 34 | 37 | 23 | 1.5x |
+| `power` | 40 | 42 | 39 | 1.0x |
+| `power` of two columns | 43 | 46 | 39 | 1.1x |
+
+Source: `cargo bench -p cli -- "functions, "`. `sign`, `mod`, `initcap`, `rpad` and `right` weren't measured.
 
 ## `string_agg`, as built
 
@@ -135,6 +159,34 @@ All of them become [generated code](../clarifications.md#code-generation), witho
 - **With `DISTINCT`,** the rows are first grouped by the keys and the text, with the first place where it comes. Then only these groups are sorted.
 - **What Claude chose:** a separator that's null is an empty one, as in PostgreSQL and DataFusion. In DuckDB, the result is null then. With `DISTINCT`, the order can be any calculation with the text, such as its length, as in DuckDB.
 - **Not supported,** with a clear error: a separator from a column, `DISTINCT` with an order by something else, frames and orders in `OVER`, and more than 4 GB of text for a group.
+
+**Faster than DuckDB and DataFusion on all 12 queries.** Best of 9 runs in ms, alone on a Graviton5 with 4 cores, on 2026-12-26:
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| Everything in one text | 27 | 19 | 12 | 1.6x |
+| 100 texts of 2.7 MB | 68 | 92 | 45 | 1.5x |
+| Many groups | 115 | 119 | 91 | 1.3x |
+| Groups of 100 rows | 99 | 170 | 71 | 1.4x |
+| Numbers | 124 | 130 | 98 | 1.3x |
+| Ship modes for each order | 73 | 84 | 38 | 1.9x |
+| `ORDER BY`, few large groups | 250 | 588 | 125 | 2.0x |
+| `ORDER BY`, many groups | 628 | 1,027 | 182 | 3.4x |
+| `DISTINCT`, few keys | 70 | 114 | 40 | 1.7x |
+| `DISTINCT`, many keys | 72 | 1,177 | 42 | 1.7x |
+| `DISTINCT`, all pairs different | 310 | 2,343 | 226 | 1.4x |
+| `DISTINCT`, ship modes for each order | 157 | 2,349 | 102 | 1.5x |
+
+Source: `cargo bench -p cli -- "string_agg, "`
+
+- **`DISTINCT` was meant to take at most twice as long as `count(DISTINCT)`,** for short texts. It takes 1.1 times as long with few or many keys. If all pairs are different, with texts of 32 characters, it's 2.07 times.
+- **79 mistakes were put into the code on purpose,** also for the functions. The tests notice 72. Five of the others only cost time, and one was in code that wasn't needed and is gone. The last one is open: if the rows aren't cleared after an error, a function could read text of an earlier batch, and no test would see it.
+
+**Loose ideas for more speed,** from the agent that built it, and not measured:
+
+- **One grouping for `count(DISTINCT x)` and `string_agg(DISTINCT x, ...)`,** because queries often have both.
+- **Sort by the hash of long texts as keys,** and not by the texts.
+- **A simpler `power` if its result can't be large.** It calculates the logarithm as the sum of two floats, because the error can grow 700 times. For small results, one could be enough.
 
 ## Not included
 

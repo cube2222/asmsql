@@ -315,10 +315,26 @@ fn what_comes_before_joining() {
     for (sql, expected) in [
         ("'a' || n + 2", "a7"), ("'a' || n % 4", "a1"), ("n - 2 || s", "3b"), ("'a' || n * 2 + 1 || s", "a11b"), ("-n || s", "-5b"), ("'a' || -n", "a-5"), ("'a' || n::TEXT || s", "a5b"),
         ("'a' || s = 'ab'", "true"), ("'ab' = 'a' || s", "true"), ("'a' || s < 'a'", "false"), ("NOT 'a' || s = 'ab'", "false"), ("'a' || s LIKE 'a%'", "true"),
-        ("'a' || s NOT LIKE '%c'", "true"), ("'a' || s IN ('x', 'a' || 'b')", "true"), ("'b' || s BETWEEN 'a' || s AND 'c' || s", "true"), ("'a' || s IS NULL", "false"),
+        ("'ab' LIKE 'a' || '%'", "true"), ("'a' || s NOT LIKE '%' || 'c'", "true"), ("'a' || s IN ('x', 'a' || 'b')", "true"), ("'b' || s BETWEEN 'a' || s AND 'c' || s", "true"), ("'a' || s IS NULL", "false"),
         ("'a' || s = 'ab' AND 'a' || s <> 'b'", "true"), ("'x' || '{\"a\": 1}'::JSON ->> 'a' || 'y'", "x1y"),
     ] {
         assert_eq!(column(&columns, &format!("SELECT {sql} FROM t")).unwrap(), [expected], "{sql}");
+    }
+}
+
+/// Wherever only a constant text works, it can also be put together from several ones.
+#[test]
+fn constants_put_together() {
+    let columns = [("s", MemoryColumn::text(&[Some("dark green")])), ("k", MemoryColumn::text(&[Some("%")]))];
+    for (sql, expected) in [
+        ("s LIKE '%' || 'green' || '%'", "true"), ("s LIKE ('dark' || '_' || 'green')", "true"), ("s ILIKE 'DARK' || '%'", "true"),
+        ("regexp_matches(s, '^d' || '.*n$')", "true"), ("regexp_replace(s, 'r' || 'k', '')", "da green"), ("btrim(s, 'd' || 'n')", "ark gree"), ("replace(s, 'a' || 'r', 'i' || 'n')", "dink green"),
+        ("string_agg(s, ',' || ' ')", "dark green"), ("'{\"ab\": 1}'::JSON ->> ('a' || 'b')", "1"), ("date_part('ye' || 'ar', DATE '2026-05-06')", "2026"),
+    ] {
+        assert_eq!(column(&columns, &format!("SELECT {sql} FROM t")).unwrap(), [expected], "{sql}");
+    }
+    for sql in ["s LIKE k", "s LIKE '%' || k", "s LIKE k || '%'", "regexp_matches(s, 'a' || k)"] {
+        assert!(matches!(column(&columns, &format!("SELECT {sql} FROM t")), Err(Error::Compiler(compiler::Error::Unsupported(_)))), "{sql}");
     }
 }
 

@@ -285,11 +285,11 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
 
 fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option<&ast::Expr>, ignores_case: bool, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
-    let Some(ast::Value::SingleQuotedString(pattern)) = string(pattern).filter(|_| value.ty.is_text()) else { return unsupported(expr) };
+    let Some(pattern) = constant_text(pattern).filter(|_| value.ty.is_text()) else { return unsupported(expr) };
     let escape = match escape {
         None => Some('\\'),
         Some(escape) => {
-            let Some(ast::Value::SingleQuotedString(escape)) = string(escape) else { return unsupported(expr) };
+            let Some(escape) = constant_text(escape) else { return unsupported(expr) };
             let mut chars = escape.chars();
             let first = chars.next();
             let before = pattern.chars().rev().take_while(|char| Some(*char) == first).count();
@@ -300,7 +300,7 @@ fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option
             first
         }
     };
-    Ok(types::like(value, Pattern::new(pattern, escape, ignores_case)))
+    Ok(types::like(value, Pattern::new(&pattern, escape, ignores_case)))
 }
 
 fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Expr> {
@@ -361,9 +361,9 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),
         ("lower" | "lcase", [text]) => of_text(expr, TextFunction::Case(Case::Lower), text, scope),
         ("strlen", [text]) => of_text(expr, TextFunction::Length, text, scope),
-        ("date_part" | "datepart", [part, value]) if let Some(ast::Value::SingleQuotedString(part)) = string(part) => types::part(part, expression(value, scope)?),
-        ("date_trunc" | "datetrunc", [part, value]) if let Some(ast::Value::SingleQuotedString(part)) = string(part) => {
-            types::start_of(part, expression(value, scope)?)
+        ("date_part" | "datepart", [part, value]) if let Some(part) = constant_text(part) => types::part(&part, expression(value, scope)?),
+        ("date_trunc" | "datetrunc", [part, value]) if let Some(part) = constant_text(part) => {
+            types::start_of(&part, expression(value, scope)?)
         }
         ("coalesce" | "ifnull", [_, ..]) => {
             // Null makes no difference.
@@ -385,13 +385,13 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("regexp_matches" | "regexp_like", [text, others @ ..]) if let Some([pattern, options]) = strings(others) => {
             let is_plain = |char: char| !r"\.+*?()|[]{}^$".contains(char);
             if options.is_empty() && pattern.chars().all(is_plain) {
-                return of_text(expr, types::containing(pattern), text, scope);
+                return of_text(expr, types::containing(&pattern), text, scope);
             }
-            let regex = Regex::matches(pattern, options).or_else(|reason| invalid(pattern, reason))?;
+            let regex = Regex::matches(&pattern, &options).or_else(|reason| invalid(&pattern, reason))?;
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)
         }
         ("regexp_replace", [text, others @ ..]) if let Some([pattern, with, options]) = strings(others) => {
-            let regex = Regex::replace(pattern, with, options).or_else(|reason| invalid(pattern, reason))?;
+            let regex = Regex::replace(&pattern, &with, &options).or_else(|reason| invalid(&pattern, reason))?;
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)
         }
         ("regexp_extract", [text, pattern, others @ ..]) => {
@@ -399,7 +399,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let (group, options) = others.split_first().map_or((Some(0), others), |(group, options)| (integer(group), options));
             let group = group.and_then(|group| usize::try_from(group).ok());
             let (Some(group), Some([pattern]), Some([options])) = (group, strings(std::slice::from_ref(pattern)), strings(options)) else { return unsupported(expr) };
-            let regex = Regex::extract(pattern, group, options).or_else(|reason| invalid(pattern, reason))?;
+            let regex = Regex::extract(&pattern, group, &options).or_else(|reason| invalid(&pattern, reason))?;
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)
         }
         ("json_type", _) => json::function(expr, Form::Kind, &arguments, scope),
@@ -434,11 +434,10 @@ pub fn unnamed_arguments<'a>(expr: &ast::Expr, function: &'a ast::Function) -> R
     args.iter().map(argument).collect::<Option<_>>().map_or_else(|| unsupported(expr), Ok)
 }
 
-/// These arguments, if they are strings. The last one can be left out, and is empty then.
-fn strings<const N: usize>(arguments: &[ast::Expr]) -> Option<[&str; N]> {
-    let texts = arguments.iter().map(|argument| if let ast::Value::SingleQuotedString(text) = string(argument)? { Some(&text[..]) } else { None });
-    let mut texts = texts.collect::<Option<Vec<&str>>>()?;
-    texts.extend((texts.len() + 1 == N).then_some(""));
+/// These arguments, if they are constant texts. The last one can be left out, and is empty then.
+fn strings<const N: usize>(arguments: &[ast::Expr]) -> Option<[String; N]> {
+    let mut texts = arguments.iter().map(constant_text).collect::<Option<Vec<String>>>()?;
+    texts.extend((texts.len() + 1 == N).then(String::new));
     texts.try_into().ok()
 }
 
@@ -696,6 +695,16 @@ pub fn integer(expr: &ast::Expr) -> Option<i128> {
 pub fn string(expr: &ast::Expr) -> Option<&ast::Value> {
     match expr {
         ast::Expr::Value(ast::ValueWithSpan { value: value @ ast::Value::SingleQuotedString(_), .. }) => Some(value),
+        _ => None,
+    }
+}
+
+/// A string, also if it's put together from several ones with `||`.
+pub fn constant_text(expr: &ast::Expr) -> Option<String> {
+    match expr {
+        ast::Expr::Nested(inner) => constant_text(inner),
+        ast::Expr::BinaryOp { left, op: BinaryOperator::StringConcat, right } => Some(constant_text(left)? + &constant_text(right)?),
+        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }) => Some(text.clone()),
         _ => None,
     }
 }

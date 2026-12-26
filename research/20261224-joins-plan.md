@@ -513,6 +513,8 @@ In ms, on a quiet Graviton5 with 4 cores, for 10M rows joined with a table of th
 
 So it only pays off clearly if most rows pass, but not all of them.
 
+**Filters by other keys of a finished table.** Today, a finished table filters others by the key that it's looked up by. It could also filter tables that have one of its other keys. An agent counted how often that would be possible, if the finished table has lost at least half of its rows: in 5 of 99 queries of TPC-DS (Q10, Q24, Q69, Q72 and Q85), in none of the Join Order Benchmark and TPC-H, and in 0.6% of 2,533 open queries of SQLStorm. So it's rare. (2026-12-26)
+
 ### Not measured yet
 
 The M4, whose caches are different, and S3. Some limits, such as the 100 numbers per key, are from Graviton5.

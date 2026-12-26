@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). [`ROLLUP`](#rollup-as-built) and [windows](#windows-as-built) are built. What's left is measuring the windows, and checking their tests with mistakes on purpose. The design is from Claude, unless it says something else.
+**Status:** both [`ROLLUP`](#rollup-as-built) and [windows](#windows-as-built) are done since 2026-12-26, after Kuba answered all [questions](#choices). The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -172,7 +172,6 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 
 - **It's a grouping that's joined with its own rows,** as planned. Tables in memory and Parquet files are read twice for that, and everything else is stored: JSON, CSV, files on S3, and the results of joins and groups.
 - **A finished table with a single row becomes constants** instead of being joined, for all queries. That's what `OVER ()` needs.
-- **Rough speed** on a busy machine, for 20M rows: `sum(v) OVER (PARTITION BY k)` takes 130 ms of CPU time with 100 partitions, and 313 with 2M.
 - **Details that Claude chose:**
   - An alias from `SELECT` can't be used in `PARTITION BY`, as in PostgreSQL and DataFusion.
   - `QUALIFY` without any window function is an error, and so are two windows with the same name.
@@ -190,6 +189,56 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 - **Aggregates over whole partitions** go along with a sort by the same partition, if there is one, instead of being grouped.
 - **Functions share a sort** if their partition is the same and one order starts like the other.
 - **With several sorts,** each one leaves the rows in another order for the next. So functions that go by the place in the table come first, starting with the ones with the fewest keys. That's right for all tied rows if the later keys include the earlier ones. If two orders have nothing to do with each other, tied rows go by the order that the first one leaves. The result is the same in every run, also with any number of threads. If the rows are joined with aggregates over whole partitions before, the join always reads the rows last, so that they stay in order.
+
+**Faster than DuckDB and DataFusion on all 23 queries,** by 2.0 to 63 times. Best of 9 runs in ms, alone on a Graviton5 with 4 cores, for 20M rows from Parquet (5M with text, 10M floats):
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| Whole partitions, 100 | 91 | 222 | 27 | 3.4x |
+| Whole partitions, 1M | 394 | 631 | 70 | 5.6x |
+| Over everything | 185 | 39 | 10 | 3.8x |
+| Different values in 100 partitions | 138 | 234 | 39 | 3.6x |
+| `rank`, 100 partitions | 702 | 1,083 | 69 | 10.2x |
+| `rank`, skewed partitions | 857 | 3,392 | 79 | 10.8x |
+| `rank`, 1M partitions | 489 | 1,291 | 61 | 8.0x |
+| `rank`, a single partition | 636 | 1,693 | 60 | 10.5x |
+| `rank`, many ties | 572 | 2,028 | 61 | 9.4x |
+| Running sum, skewed partitions | 1,079 | 4,951 | 104 | 10.4x |
+| Running sum, a single partition | 1,217 | 5,532 | 70 | 17.3x |
+| `lag`, 1M partitions | 513 | 1,113 | 58 | 8.8x |
+| Average of 7 rows | 967 | 1,500 | 79 | 12.2x |
+| Largest of 1,000 rows, with `ROWS` | 6,462 | 4,384 | 69 | 63.3x |
+| Largest within 1,000, with `RANGE` | 5,085 | 3,976 | 115 | 34.7x |
+| Five functions with the same order | 2,564 | 10,975 | 126 | 20.4x |
+| Large rows | 1,235 | 3,934 | 156 | 7.9x |
+| `row_number() = 1`, 100 partitions | 48 | 605 | 23 | 2.1x |
+| `row_number() = 1`, 1M partitions | 255 | 1,036 | 125 | 2.0x |
+| The best 10, skewed partitions | 760 | 3,188 | 62 | 12.2x |
+| Partitions by text | 442 | 498 | 140 | 3.1x |
+| Order by text | 520 | 683 | 187 | 2.8x |
+| Running sum of floats | 620 | 1,078 | 52 | 11.9x |
+
+Source: `cargo bench -p cli -- "windows, "`
+
+- **The weakest cases** are the latest row of each partition, and text.
+- **The running sum over one partition, and the largest of 1,000 rows,** go by a column that's in order in the file already, which makes them easier for us.
+- **74 mistakes were put into the code on purpose.** The tests notice all but 5 of them now, and these can't give a wrong result.
+
+**What Claude chose:**
+
+- The value that `lag` returns if there's no such row gets a common type with the column. In DuckDB, 1.5 becomes 2 for a column of whole numbers.
+- `nth_value` with a number below 1 is an error, and so is a running sum that doesn't fit into 64 bits.
+- `RANGE` takes a plain number of days for dates, as in DuckDB and DataFusion.
+- The best rows are looked for early if at most 1,000 are needed for each partition.
+
+**Not supported,** with a clear error: `string_agg`, medians and `DISTINCT` in frames that aren't the whole partition, frames whose size depends on the row, `RANGE` with several keys or with text as the key, `ntile` with a number that isn't constant, `lag` with `IGNORE NULLS` and a distance that isn't constant, and `FILTER` for functions that aren't aggregates.
+
+**Loose ideas for more speed,** from the agent that built them, and not measured:
+
+- **`row_number() = 1` as a grouping** that keeps the best row of each group. That's where our lead is smallest.
+- **Not reading the other columns** of a row that can't be among the best ones anymore.
+- **Not storing the input** if it's in the right order already, and passing the rows straight on to what comes next.
+- **One sort for `PARTITION BY a` and `PARTITION BY a, b`.** The kernels can do that, but the planning can't yet.
 
 **Loose idea for several windows with different orders:** sort only the key and the place of each row, calculate the function, and write its value back to that place in a new column. All other columns stay where they are, and each sort starts from the order of the file. So ties would be right for free, and with wide rows, it could be faster than today, where each sort moves everything. (Claude)
 

@@ -99,7 +99,27 @@ SELECT (SELECT max(a.x + (SELECT max(c.k) FROM c WHERE c.k = b.k)) FROM b) FROM 
 
 Apart from its subquery, the argument of `max` is only about `a`. So our guess is that DuckDB takes it for an aggregate of the outer query, where `b` doesn't exist. PostgreSQL 18.7 runs it. Found by the agent that built our subqueries, on 2026-12-25.
 
+### Windows fail close to the largest `BIGINT`
+
+```sql
+SELECT x, count(*) OVER (ORDER BY x RANGE BETWEEN 1 FOLLOWING AND 5 FOLLOWING)
+FROM (VALUES (9223372036854775807), (9223372036854775806)) AS t(x);
+-- Out of Range Error: Overflow in addition of INT64 (9223372036854775807 + 1)!
+```
+
+Nothing can be further than the largest number, so its frame is just empty. PostgreSQL returns 0 and 1. (2026-12-26)
+
 ## DataFusion
+
+### Sums of floats in sliding frames lose rows
+
+```sql
+SELECT i, sum(x) OVER (ORDER BY i ROWS 1 PRECEDING) AS s
+FROM (VALUES (1, 1e16::DOUBLE), (2, 1::DOUBLE), (3, 1::DOUBLE), (4, 1::DOUBLE)) AS t(i, x);
+-- the last two are 0, but 1 + 1 is 2
+```
+
+It seems to subtract the values that leave the frame, and 1e16 + 1 has no room for the 1. After that, all later rows are wrong. DuckDB returns 2. (2026-12-26)
 
 ### `INTERSECT ALL` and `EXCEPT ALL` ignore how often a row occurs
 

@@ -2,6 +2,15 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 06:15: window functions are measured
+
+- **They're faster than DuckDB and DataFusion on all 23 queries,** by 2.0 to 63 times. The lead is smallest for the latest row of each partition, and for text. ([Numbers](research/20261225-windows-and-rollup-plan.md#windows-as-built))
+- **Large results don't give their memory back in between anymore,** which matters if a program runs several queries and the machine's free memory is in small pieces. One `string_agg` takes 55 instead of 169 ms then. ([Details](research/20261223-graviton-results.md#large-results-and-memory-in-small-pieces))
+- **`x LIKE '%' || 'green' || '%'` works,** and so do other constant texts that are put together.
+- **Two new bugs in other engines** are in the [list](research/other_engine_bugs.md): sliding sums of floats in DataFusion, and windows close to the largest number in DuckDB.
+- **The careful benchmark waits for a last fix:** grouping by the row of a table made two queries of TPC-DS 5 to 10% slower.
+- **All 535 tests pass,** and it's pushed.
+
 ## 2026-12-26, 05:09: `string_agg` without sorting
 
 - **`string_agg(x, ', ')` doesn't sort anymore,** and always has the order of the table. In first numbers, it's 1.2 to 2.7 times faster than the better one of DuckDB and DataFusion on 10 of 11 queries. The exception is few groups with several MB of text each, which is being worked on.

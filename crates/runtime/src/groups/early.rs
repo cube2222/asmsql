@@ -61,16 +61,11 @@ impl Collector<'_> {
     }
 
     fn merge_partitions(&mut self) -> Result<()> {
-        let Collector { shared, partitions: Some(partitions), texts, pieces, next, .. } = self else { unreachable!("there's something to merge") };
+        let Collector { shared, partitions: Some(partitions), texts, pieces, .. } = self else { unreachable!("there's something to merge") };
         let (layout, mut merger) = (shared.layout(), Merger::new(shared)?);
         partitions.finish();
-        // Better texts of all partitions are in here.
-        let _others = texts.start_again(PARTITION_BITS);
-        let mut pieces_before = Some(pieces.start_again());
-        // Groups that were passed on still have theirs.
-        if !next.is_empty() && let Some(before) = pieces_before.take() {
-            before.leave();
-        }
+        // Better texts and pieces of all partitions are in here.
+        let _others = (texts.start_again(PARTITION_BITS), pieces.start_again());
         for number in 0..partitions.next.len() {
             let (part, chunks) = (Part { number, bits: PARTITION_BITS }, std::mem::take(&mut partitions.chunks[number]));
             if chunks.is_empty() {

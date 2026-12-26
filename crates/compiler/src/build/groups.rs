@@ -432,7 +432,6 @@ impl Level {
             partition_groups: pipeline(self.stored.partition_groups(&self.facts, hash_mask), Input::Groups),
             merge: pipeline(self.stored.merge(&self.facts, hash_mask), Input::Groups),
             next: self.next.iter().map(|edge| (place(edge.to), to_next(edge))).collect(),
-            merged_by: self.next.iter().take_while(|edge| edge.parts.is_some()).count(),
             texts: self.stored.states.iter().filter_map(|kept| if let State::Texts { separator, .. } = &kept.state { Some((kept.fields.start, separator.clone())) } else { None }).collect(),
             stage: 0,
             rows: vec![],

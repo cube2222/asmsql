@@ -2206,13 +2206,11 @@ fn groups() {
             let times = if grouping.stage == large { times } else { 1 };
             // Others only get groups from those before them.
             let groups = added.remove(0).merged(is_only, random, &context);
-            let groups: Vec<_> = rows(&groups).iter().map(|group| repeated(group, layout, &[], times)).collect();
-            let whole: Vec<_> = groups.iter().map(|group| with_whole_texts(group.clone(), layout)).collect();
+            let groups: Vec<_> = rows(&groups).iter().map(|group| with_whole_texts(repeated(group, layout, &[], times), layout)).collect();
             for rows in &grouping.rows {
-                failed_later += !check_output(rows, output, &whole, random, &context) as usize;
+                failed_later += !check_output(rows, output, &groups, random, &context) as usize;
             }
-            for (order, (to, way)) in grouping.next.iter().enumerate() {
-                let groups = if order < grouping.merged_by { &groups } else { &whole };
+            for (to, way) in &grouping.next {
                 let Added { memory, expected, grouping, .. } = &mut added[to - number - 1];
                 let Next::Rows(ways) = way else {
                     // That's up to the runtime.

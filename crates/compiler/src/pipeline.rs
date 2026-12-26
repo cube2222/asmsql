@@ -374,10 +374,9 @@ pub struct Grouping {
     /// From hash tables and partitions to another hash table. Only takes the groups of a single
     /// partition, and adds up those with the same key.
     pub merge: Pipeline,
-    /// From groups that are complete to other groupings, with their numbers. First to those that merge them with others, and there are this many of these.
+    /// From groups that are complete to other groupings, with their numbers.
     pub next: Vec<(usize, Next)>,
-    pub merged_by: usize,
-    /// The first field of each [`Merge::Pieces`], and the separator of its texts. For everything but merging, complete groups need whole texts there.
+    /// The first field of each [`Merge::Pieces`], and the separator of its texts. Once groups are complete, they need whole texts there.
     pub texts: Vec<(usize, ConstantText)>,
     /// From the same groups to rows of the result or, if there's an order, to rows to sort. Several pipelines return them several times.
     pub rows: Vec<Pipeline>,

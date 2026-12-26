@@ -43,7 +43,7 @@ pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
-pub use process::{allow_many_files, use_large_regions};
+pub use process::{allow_many_files, give_memory_back, use_large_regions};
 pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;

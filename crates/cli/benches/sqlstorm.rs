@@ -4,7 +4,7 @@
 //! memory a query may take. The numbers of the queries come from the standard input. For each of them, it prints its number, the best time in ms, and what
 //! happened: `ok` with the number of rows, `slow`, `panic`, or `error` with the message.
 
-use runtime::{Cancel, Engine, Error, Options, QueryResult, use_large_regions};
+use runtime::{Cancel, Engine, Error, Options, QueryResult, give_memory_back, use_large_regions};
 use std::{
     fmt::Write,
     io::stdin,
@@ -36,16 +36,8 @@ fn main() {
         let sql = std::fs::read_to_string(Path::new(queries).join(format!("{number}.sql"))).unwrap();
         let (best, outcome) = run(&engine, sql.trim().trim_end_matches(';'), limit, &Path::new(results).join(format!("{number}.csv")));
         println!("{number}\t{best:.2}\t{outcome}");
+        // Otherwise, what the process keeps grows with every new query, up to many GB. This way, each query also starts in the same state.
         give_memory_back();
-    }
-}
-
-/// What the process keeps grows with every new query, up to many GB. Without it, each query also starts in the same state. Only Linux's allocator has a function for
-/// that.
-fn give_memory_back() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
     }
 }
 

@@ -3,23 +3,32 @@
 //! ```sh
 //! cargo bench -p cli            # a few queries of different kinds, takes about 20 seconds
 //! cargo bench -p cli -- tpch    # only queries whose name contains "tpch". There can be several parts, such as "tpch|sort"
-//! cargo bench -p cli -- all     # everything, takes about an hour, so rarely
+//! cargo bench -p cli -- all     # everything, takes about 10 minutes
+//! cargo bench -p cli -- all --others  # also measures the other engines again, which takes over an hour
 //! cargo bench -p cli -- all --names   # only prints the names of these queries
 //! ```
+//!
+//! The times of the other engines are only measured once, and then kept in `local/data/bench/others.tsv`. If an engine or a query changes, it's measured again.
+//! If data changes, that needs `--others`. At the end, some queries run in DuckDB again. If their times differ from the stored ones, the machine isn't in the same
+//! state, and nothing can be compared.
 //!
 //! It needs the data and tools described in `poc/README.md`, with DuckDB and DataFusion compiled for this
 //! CPU, and makes its own synthetic files the first time. The queries over JSON and CSV files are left out
 //! if `local/data/reviews/books.json` or `local/data/csv/lineitem.csv` is missing. All times are wall-clock
 //! milliseconds: the best and the median run. Files are opened again for every run.
 //!
-//! The machine gets slower when it's hot, so there's a pause before each measurement, and the first
+//! A MacBook gets slower when it's hot, so there's a pause before each measurement, and the first
 //! query is repeated at the end. If its times differ a lot, the others can't be trusted either. It also
 //! needs a while to reach its full speed after a pause, so all engines first run a query a few times
 //! without measuring it, and more often if it's short.
 //!
 //! On Linux, files are first read again from the disk. How they got into the page cache can make a query 2.5 times slower.
 
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, allow_many_files, use_large_regions};
+#[path = "engines/others.rs"]
+mod others;
+
+use others::{Others, measure};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, allow_many_files, give_memory_back, use_large_regions};
 use std::{
     collections::BTreeSet,
     io::Write,
@@ -29,6 +38,9 @@ use std::{
 };
 
 const RUNS: usize = 9;
+
+/// How many queries run in DuckDB again if their times are stored.
+const CHECKED: usize = 15;
 
 /// How long to run a query before measuring it, in seconds.
 const WARMUP: f64 = 0.1;
@@ -1132,17 +1144,17 @@ fn rollup_queries(queries: &mut Vec<Query>) {
 }
 
 /// Milliseconds.
+#[derive(Clone, Copy)]
 struct Times {
     best: f64,
     median: f64,
 }
 
 impl Times {
-    /// Only looks at the last runs.
-    fn new(all: Vec<f64>) -> Self {
-        let mut times = all[all.len() - RUNS..].to_vec();
+    fn new(times: &[f64]) -> Self {
+        let mut times = times.to_vec();
         times.sort_by(f64::total_cmp);
-        Times { best: times[0], median: times[RUNS / 2] }
+        Times { best: times[0], median: times[times.len() / 2] }
     }
 }
 
@@ -1186,7 +1198,8 @@ fn create_lineitem() -> String {
     format!("CREATE TABLE lineitem AS SELECT {} FROM '{}/tpch/lineitem_duckdb.parquet';\n", LINEITEM.map(|(name, _, _)| name).join(", "), data().display())
 }
 
-fn time_duckdb(query: &Query, warmups: usize) -> Times {
+/// The database to open, and what to do with it.
+fn duckdb_script(query: &Query, runs: usize) -> (Option<PathBuf>, String) {
     let (database, setup) = match &query.source {
         Source::Memory("lineitem") => (None, create_lineitem()),
         Source::Memory("floats") => (None, format!("CREATE TABLE floats AS SELECT * FROM '{}';\n", floats("duckdb_v1").display())),
@@ -1200,12 +1213,17 @@ fn time_duckdb(query: &Query, warmups: usize) -> Times {
         sql = sql.replace("FROM '", "FROM read_json('").replace(".json'", ".json', format = 'newline_delimited', columns = {id: 'BIGINT', n: 'JSON'})");
     }
     let mut script = format!("SET enable_progress_bar = false;\nSET binary_as_string = true;\n.mode trash\n{setup}.timer on\n");
-    script += &format!("{sql};\n").repeat(warmups + RUNS);
-    Times::new(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
+    script += &format!("{sql};\n").repeat(runs);
+    (database, script)
+}
+
+fn run_duckdb(query: &Query, runs: usize) -> Option<Vec<f64>> {
+    let (database, script) = duckdb_script(query, runs);
+    Some(milliseconds(&duckdb(database.as_deref(), &script), "Run Time (s): real "))
 }
 
 /// `None` if it can't run the query.
-fn time_datafusion(query: &Query, warmups: usize) -> Option<Times> {
+fn datafusion_script(query: &Query, runs: usize) -> String {
     let setup = match &query.source {
         Source::Memory("lineitem") => create_lineitem(),
         Source::Memory(table) => {
@@ -1222,19 +1240,23 @@ fn time_datafusion(query: &Query, warmups: usize) -> Option<Times> {
     // It has no `//`, but its `/` does the same for whole numbers. Some functions have other names.
     let sql = query.over_files().replace(" // ", " / ").replace("regexp_matches(", "regexp_like(").replace("make_timestamp(", "to_timestamp_micros(");
     let sql = sql.replace(" SEMI JOIN ", " LEFT SEMI JOIN ").replace(" ANTI JOIN ", " LEFT ANTI JOIN ");
-    let queries = format!("{sql};\n").repeat(warmups + RUNS);
-    let setup = format!("SET datafusion.execution.parquet.binary_as_string = true;\n{setup}");
+    let queries = format!("{sql};\n").repeat(runs);
+    format!("SET datafusion.execution.parquet.binary_as_string = true;\n{setup}{queries}")
+}
+
+fn run_datafusion(query: &Query, runs: usize) -> Option<Vec<f64>> {
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
     // It leaves its history in the current directory. This format only prints how many rows there are.
     command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());
-    let times = milliseconds(&run(&mut command, &(setup + &queries)).ok()?, "Elapsed ");
-    // After some errors, it goes on with the next query, and only doesn't print a time.
-    (times.len() >= warmups + RUNS).then(|| Times::new(times))
+    let mut times = milliseconds(&run(&mut command, &datafusion_script(query, runs)).ok()?, "Elapsed ");
+    // After some errors, it goes on with the next query, and only doesn't print a time. The setup prints some as well.
+    (times.len() >= runs).then(|| times.split_off(times.len() - runs))
 }
 
 /// Only for JSON and CSV files, and `None` if it can't run the query. That's the time of the whole process, because it doesn't
 /// print any. It never has a file in memory, so it doesn't need to warm up.
-fn time_octosql(query: &Query) -> Option<f64> {
+/// The query for OctoSQL, and the file that it reads.
+fn octosql_query(query: &Query) -> Option<(String, &Path)> {
     let Source::Files(path) = &query.source else { return None };
     if path.extension()? == "parquet" {
         return None;
@@ -1242,19 +1264,24 @@ fn time_octosql(query: &Query) -> Option<f64> {
     // It has a different name for this function, no quotes for names, and no dates.
     let sql = query.sql.replace("length(", "len(").replace('"', "").replace("DATE ", "").replace("< 24", "< 24.0");
     let sql = sql.replace("l_discount BETWEEN 0.05 AND 0.07", "l_discount >= 0.05 AND l_discount <= 0.07");
-    let run = || {
+    Some((sql.replace("{}", path.file_name()?.to_str()?), path))
+}
+
+fn run_octosql(query: &Query, runs: usize) -> Option<Vec<f64>> {
+    let (sql, path) = octosql_query(query)?;
+    let run = |_| {
         let mut command = Command::new(data().join("../tools/bin/octosql"));
         // Tables are files in the current directory. Without this, it sends statistics about its use.
-        command.args([&sql.replace("{}", path.file_name()?.to_str()?), "-o", "csv"]).current_dir(path.parent()?).env("OCTOSQL_NO_TELEMETRY", "1");
+        command.args([&sql, "-o", "csv"]).current_dir(path.parent()?).env("OCTOSQL_NO_TELEMETRY", "1");
         let start = Instant::now();
         let output = command.output().ok()?;
         output.status.success().then(|| start.elapsed().as_secs_f64() * 1000.0)
     };
-    (0..3).map(|_| run()).collect::<Option<Vec<f64>>>()?.into_iter().reduce(f64::min)
+    (0..runs).map(run).collect()
 }
 
 /// Also returns how many runs were for warming up.
-fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
+fn time_ours(query: &Query, engine: &mut Engine) -> Times {
     let sql = query.over_files();
     let mut tables = if let Source::Named(folder) = &query.source { tables_in(folder) } else { vec![] };
     let words: BTreeSet<&str> = sql.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
@@ -1271,8 +1298,18 @@ fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     };
     run();
     let warmups = (WARMUP / run()).ceil() as usize;
-    let times = (0..warmups + RUNS).map(|_| run() * 1000.0).collect();
-    (Times::new(times), warmups)
+    (0..warmups).for_each(|_| _ = run());
+    Times::new(&[(); RUNS].map(|()| run() * 1000.0))
+}
+
+/// How many times as long some of these queries take in DuckDB as when their times were stored, and how many that are.
+fn compare_with_stored(stored: &[(&Query, Times)]) -> (f64, usize) {
+    // Very short ones are too inexact, because it only prints whole milliseconds.
+    let candidates: Vec<_> = stored.iter().filter(|(_, times)| (20.0..300.0).contains(&times.best)).collect();
+    let chosen: Vec<_> = candidates.iter().step_by(candidates.len().div_ceil(CHECKED).max(1)).collect();
+    let ratio = |(query, before): &&&(&Query, Times)| measure(before.best, |runs| run_duckdb(query, runs)).expect("it ran before").best / before.best;
+    let logarithms = chosen.iter().map(ratio).map(f64::ln).sum::<f64>();
+    ((logarithms / chosen.len().max(1) as f64).exp(), chosen.len())
 }
 
 /// How many kernels a query needs in a new process, and how long it takes to generate them.
@@ -1386,6 +1423,7 @@ fn main() {
     println!("Best (median) of {RUNS} runs, in ms.\n");
     println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
     let (mut last, mut loaded) = (None, BTreeSet::new());
+    let (mut others, mut stored) = (Others::open(std::env::args().any(|arg| arg == "--others")), vec![]);
     for query in &queries {
         let files = match &query.source {
             Source::Memory(_) => None,
@@ -1406,17 +1444,31 @@ fn main() {
                 }
             }
         }
-        let pause = || std::thread::sleep(Duration::from_millis(300));
+        let pause = || {
+            if cfg!(target_os = "macos") {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        };
         pause();
-        let (ours, warmups) = time_ours(query, &mut engine);
+        let ours = time_ours(query, &mut engine);
+        give_memory_back();
         pause();
-        let duckdb = time_duckdb(query, warmups);
+        let (duckdb, is_stored) = others.times("duckdb", &query.name, &format!("{:?}", duckdb_script(query, 1)), |runs| run_duckdb(query, runs));
+        let duckdb = duckdb.expect("it can run everything");
+        if is_stored {
+            stored.push((query, duckdb));
+        }
         pause();
-        let datafusion = time_datafusion(query, warmups);
-        let octosql = time_octosql(query);
-        let faster = duckdb.best.min(datafusion.as_ref().map_or(f64::MAX, |times| times.best)).min(octosql.unwrap_or(f64::MAX)) / ours.best;
-        let datafusion = datafusion.map_or("-".into(), |times| times.to_string());
-        let octosql = octosql.map_or("-".into(), |best| format!("{best:.0}"));
+        let (datafusion, _) = others.times("datafusion-cli", &query.name, &datafusion_script(query, 1), |runs| run_datafusion(query, runs));
+        let octosql = octosql_query(query).and_then(|text| others.times("octosql", &query.name, &format!("{text:?}"), |runs| run_octosql(query, runs)).0);
+        let best = [Some(duckdb), datafusion, octosql].into_iter().flatten().map(|times| times.best).fold(f64::MAX, f64::min);
+        let faster = best / ours.best;
+        let [datafusion, octosql] = [datafusion, octosql].map(|times| times.map_or("-".into(), |times| times.to_string()));
         println!("| {} | {duckdb} | {datafusion} | {octosql} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
+    }
+    if !stored.is_empty() {
+        let (ratio, count) = compare_with_stored(&stored);
+        let verdict = if (ratio - 1.0).abs() > 0.03 { "That's too different, so nothing here can be compared" } else { "So the stored times can be used" };
+        println!("\nDuckDB takes {ratio:.3} times as long as when its times were stored, over {count} queries. {verdict}.");
     }
 }

@@ -17,6 +17,15 @@ pub fn use_large_regions() {
     }
 }
 
+/// Gives all memory that's free back to the system. With [`use_large_regions`], the process keeps it otherwise, and what it keeps grows with every query that's
+/// different from the ones before. On macOS, this does nothing.
+pub fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Allows this process to have as many open files and connections as the system lets it. By default,
 /// that's often only 256 or 1024, which is too few for tables that consist of many files. This is also
 /// for programs to call when they start.

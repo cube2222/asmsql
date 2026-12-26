@@ -95,16 +95,21 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
 **Since the evening of 2026-12-25, these rows aren't stored anymore.** For a join, the union is one more kind of table: whoever scans it doesn't know that it's made of others. So it can be stored, looked up from, come last, or be sampled, and each side skips what it can with its own statistics.
 
 - **A side is still stored first** if it has groups, joins, a sort or a limit, or if calculating one of its columns could fail.
-- **First numbers,** in ms of CPU time on a busy machine, from the agent that built it:
+- **It's 1.8 times faster in total,** and nothing got slower. Best of 10 runs in ms, with both versions taking turns on a quiet Graviton5 with 4 cores, from the agent that built it:
 
-  | | Before | Now |
-  |---|---|---|
-  | Joined with 1,000 rows | 171 | 47 |
-  | The same, 5% match | 196 | 46 |
-  | Joined with 1M rows | 204 | 79 |
-  | A union of groups, joined | 144 | 141 |
-  | TPC-DS's Q54 | 67 | 27 |
-  | TPC-DS's Q2 | 76 | 49 |
+  | | Before | Now | CPU time |
+  |---|---|---|---|
+  | 20M rows, joined with 1,000 | 47.8 | 13.2 | 177 → 43 |
+  | The same, 5% match | 52.7 | 12.7 | 192 → 44 |
+  | Joined with 1M rows | 62.7 | 24.6 | 232 → 86 |
+  | The same, 5% match | 55.4 | 15.5 | 203 → 56 |
+  | Calculated columns | 78.8 | 49.8 | 289 → 187 |
+  | With text | 10.7 | 5.2 | 36 → 17 |
+  | A union that has to be stored | 13.5 | 12.8 | 47 → 46 |
+  | A union of groups | 41.1 | 39.0 | 142 → 141 |
+  | TPC-DS's Q54 | 27.5 | 12.7 | 69 → 25 |
+  | TPC-DS's Q2 | 22.7 | 15.2 | 77 → 49 |
+  | TPC-DS's Q71 | 15.3 | 15.4 | 33 → 32 |
 
 - **Still open:** joins on both sides and then a `UNION ALL`, the last row of the table above. Such a side would store its other tables first, and then pass on the batches of its last one, as for groups. The larger part is that filters from the outer join have to get through the side's own join, which is something for the [optimizer](20261225-optimizer-plan.md).
 

@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 00:57: `ROLLUP` is finished
+
+- **The rare crash is fixed.** It was on `main` for two hours, and never gave a wrong result. It came up because the agent put mistakes into its code on purpose, and then wrote tests for those that nobody had noticed.
+- **It's 2.5 to 6.8 times faster than DuckDB** on all 14 queries, in CPU time. With few groups, all subtotals together cost nearly nothing. ([Numbers](research/20261225-windows-and-rollup-plan.md#rollup-as-built))
+- **Joins over `UNION ALL`** have their final numbers: 1.8 times faster in total, and nothing got slower. ([Numbers](research/20261225-union-plan.md#as-built))
+- **Planning takes too long for very long queries:** 9 ms for 500 sums. That's older, and goes to the optimizer.
+- **All 501 tests pass,** and it's pushed.
+
 ## 2026-12-26, 00:42: grouping by the row of a table
 
 - **`GROUP BY c.name, c.city` after a join** groups by the number of the customer's row now, so the texts aren't compared for each order. 72 synthetic queries together take 4.6 instead of 12.3 s of CPU time. TPC-DS's Q4 takes 251 instead of 593 ms, and Q11 157 instead of 394, which were two of our slowest compared with DuckDB. ([Details](research/20261224-joins-plan.md#grouping-by-the-row-of-a-table))

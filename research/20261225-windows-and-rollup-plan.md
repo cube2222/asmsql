@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). [`ROLLUP`](#rollup-as-built) and [windows](#windows-as-built) are built. What's left is measuring, and checking the tests with mistakes on purpose. The design is from Claude, unless it says something else.
+**Status:** being built since 2026-12-25, after Kuba answered all [questions](#choices). [`ROLLUP`](#rollup-as-built) and [windows](#windows-as-built) are built. What's left is measuring the windows, and checking their tests with mistakes on purpose. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -203,23 +203,34 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 - **A sum only has to fit into 64 bits** in the groups of the result, not in those that others are made from.
 - **If no set has all keys,** rows are still grouped by all of them first. That may hardly make them fewer, as with `GROUPING SETS ((a), (b))` and many different pairs. The optimizer could choose something better there, and one function (`tree` in `build/sets.rs`) decides it.
 
-First numbers in ms of CPU time, for 20M rows (5M for text). They were measured while the machine was busy, so the careful benchmark will replace them:
+CPU time in ms, for 20M rows (5M for text). Ours is the best of 4 runs. The others were partly measured on a busier machine, so the careful benchmark will replace this:
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
-| Few groups | 292 | 765 | 84 |
-| One large group | 873 | 2,195 | 174 |
-| 3 keys, nearly all different | 2,624 | 5,520 | 615 |
-| 8 keys, nearly all different | 7,578 | 3,595 | 1,940 to 2,085 |
-| `CUBE`, many groups | 1,859 | 4,415 | 430 to 446 |
-| Two separate sets | 1,209 | 1,895 | 430 |
-| Text, nearly all different | 1,450 | 1,630 | 580 |
+| Few groups | 292 | 765 | 82 |
+| 1M groups | 1,056 | - | 155 |
+| One large group | 873 | 2,195 | 168 |
+| 3 keys, nearly all different | 2,624 | 5,520 | 597 |
+| 8 keys, nearly all different | 7,578 | 3,595 | 2,068 |
+| `CUBE`, few groups | 438 | 1,940 | 143 |
+| `CUBE`, many groups | 1,859 | 4,415 | 426 |
+| Two separate sets, many groups | 1,209 | 1,895 | 405 |
+| Text | 357 | 535 | 145 |
+| Text, nearly all different | 1,450 | 1,630 | 562 |
+| Distinct values | 1,931 | 2,465 | 513 |
+| Distinct values, nearly all different | 2,427 | 4,610 | 804 |
+| Distinct values, many groups | 1,942 | 4,180 | 563 |
+| Medians | 1,312 | 1,460 | 205 |
 
 Source: `cargo bench -p cli -- rollup`, on the 4-core Graviton5
 
-**Distinct counts and medians** with several sets take 3.0 to 6.4 times less CPU time than in DuckDB, and 4.8 to 7.4 times less than in DataFusion, on all four queries that were measured.
+- **With few groups, `ROLLUP` costs nearly nothing:** 82 to 84 ms, and 83 for only the largest set. If nearly all rows are different, it takes about twice as long as that.
+- **Which way groups take depends on the data.** If a thread's table is full and has fewer than 40 groups per 100 rows, they're passed on to the next level early. Otherwise, they go to partitions. The limit is `few_shared` in `GroupOptions`, and the tests force both ways. Whoever changes it has to check that they still do, because for some hours, no test reached the first one.
+- **35 mistakes were put into the code on purpose.** 7 weren't noticed at first. The tests that were added for them found a real bug, a rare crash with the total of several sets, which was on `main` for two hours. Now only one isn't noticed, and no query can reach that place.
 
-**Tried, but not built:** choosing the partitions by only some of the keys, so that the next level can stay in the same partition. Of 20 queries, one got 10% faster and another one 8%, but one with eight keys got 3% slower.
+**Tried, but not built:** choosing the partitions by only some of the keys, so that the next level can stay in the same partition. Of 20 queries, one got 10% faster and another one 8%, but one with eight keys got 3% slower. Partitioning is cheap, and most of the time goes into hash tables, with 21 to 38 ns for each group and level, which stays the same. (The code is in commit `23c5a172`.)
+
+**Loose idea:** with `GROUPING SETS ((a), (b))` and many different pairs, grouping by both keys first may be wasted. Both sets could read the rows instead. That needs an estimate of the number of groups, so it fits the optimizer. (Claude)
 
 **More details:**
 

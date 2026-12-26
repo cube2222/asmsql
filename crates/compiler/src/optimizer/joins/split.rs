@@ -2,7 +2,7 @@
 //! of them, and what's left.
 
 use super::{
-    ColumnOf, Connections, JoinKey, JoinTable, Joins, Link, LinkKind,
+    ColumnOf, Connections, Finished, JoinKey, JoinTable, Joins, Link, LinkKind,
     equal::{as_key, equal_sides, null_safe, true_or_failing, with_more_bits},
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, simplified},
@@ -108,6 +108,19 @@ impl Joins {
     /// Whether the rows of a table become a part of the result, and not only whether there are some that match.
     pub(crate) fn is_copied(&self, table: usize) -> bool {
         self.links_around(self.tables[table].side).iter().all(|link| self.links[*link].kind.adds_right())
+    }
+
+    /// The same for a table that's stored already. If nothing is needed of its rows anymore, and it makes no difference how often a row comes, it's enough
+    /// that there's a match.
+    pub fn is_copied_from(&self, Finished { stage, columns, matches, marks, .. }: &Finished) -> bool {
+        self.is_copied(stage.table) && !(self.is_only_there(stage.table) && columns.is_empty() && matches.is_empty() && marks.is_empty())
+    }
+
+    /// Whether it makes no difference how many matches there are in a table, as long as nothing needs its rows.
+    pub(crate) fn is_only_there(&self, table: usize) -> bool {
+        // Rows on the left of an outer join are also there without a match.
+        let is_left = self.links.iter().any(|link| link.kind.adds_right() && link.left.contains(&table));
+        !self.counts_rows && self.running.is_none() && self.tables[table].side.is_none() && !is_left && !self.needs_presence(table)
     }
 }
 
@@ -518,7 +531,8 @@ impl Split {
         let without_rows = pipelines(&[&others[..], &late].concat())?;
         // Knowing more about the columns later can only mean that fewer of them are needed. Conditions may be checked before the end.
         let needed = pipelines(&late)?.scan.columns.iter().map(|column| column.number).collect();
-        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, running: None, filters_early }.with_rows().with_running())
+        let counts_rows = rest.counts_rows() != Some(false);
+        Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_rows().with_running())
     }
 
     /// Finds the keys of a link, and the tables that have them.

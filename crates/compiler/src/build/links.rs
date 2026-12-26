@@ -228,7 +228,7 @@ impl Joins {
         for (number, other) in stage.lookups.iter().enumerate() {
             match table.lookups[number].keeps {
                 Keeps::Marked => marks.push((self.link_between(stage.table, *other).expect("there's a link between them"), ColumnSource::Lookup(number))),
-                _ if self.is_copied(*other) => matches.push((*other, ColumnSource::Lookup(number))),
+                _ if self.is_copied_from(find(*other, finished)) => matches.push((*other, ColumnSource::Lookup(number))),
                 _ => {}
             }
         }

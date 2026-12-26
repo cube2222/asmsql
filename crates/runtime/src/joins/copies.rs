@@ -34,6 +34,8 @@ pub struct Copies<'a> {
     sources: Sources<'a>,
     /// Which rows of the first table have a match, if the others have to be added.
     pub marks: Option<Marks<'a>>,
+    /// If each key of the only table that's looked up is needed just once, those that were there already.
+    seen: Option<Marks<'a>>,
     /// How many rows there were so far, if there mustn't be more than some number.
     most_rows: Option<usize>,
     count: AtomicUsize,
@@ -66,7 +68,7 @@ enum First<'a> {
 impl<'a> Copies<'a> {
     /// `functions` are those of the query after the joins.
     pub fn new(plan: &'a LastStage, functions: &TextKernels, stored: &'a Stored, memory: &'a QueryMemory) -> Result<Self> {
-        let LastStage { scan, sources, matches, links, rest_of, running, most_rows, .. } = plan;
+        let LastStage { scan, sources, matches, links, rest_of, running, once, most_rows, .. } = plan;
         // The tables that are looked up by those that have a branch.
         let mut next: Vec<(usize, First)> = matches.iter().map(|(table, source)| (*table, First::Scan(position(scan, *source)))).collect();
         next.retain(|(table, _)| find(stored, *table).is_needed || Some(*table) == *rest_of);
@@ -98,7 +100,8 @@ impl<'a> Copies<'a> {
         let branches = tables.iter().zip(firsts).enumerate().map(branch).collect::<Result<Vec<Branch>>>()?;
         let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
         let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.as_ref(), memory)).transpose()?;
-        Ok(Copies { branches, sources, marks, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0) })
+        let seen = branches.first().filter(|_| *once).map(|branch| Marks::new(branch.table, None, memory)).transpose()?;
+        Ok(Copies { branches, sources, marks, seen, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0) })
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -205,6 +208,15 @@ impl<'a, S: Sink> Worker<'a, S> {
     fn copy(&mut self, source: &mut dyn Columns, number: usize) -> Result<()> {
         let Some(Branch { table, first, check, keeps_all, is_single, only_one }) = self.shared.branches.get(number) else { return self.pass_on(source) };
         self.find_keys(source, number, *first)?;
+        if let Some(seen) = self.shared.seen.as_ref().filter(|_| number == 0) {
+            // Nothing else of these rows is needed.
+            let keys = &mut self.branches[number].keys;
+            keys.retain(|key| seen.is_first(*key));
+            if keys.is_empty() {
+                return Ok(());
+            }
+            self.steps[number].count = keys.len();
+        }
         let marks = self.shared.marks.as_ref().filter(|_| number == 0);
         let is_checked = check.is_some() || *is_single && table.starts().is_some();
         // Without this, it's enough to know how many rows match.

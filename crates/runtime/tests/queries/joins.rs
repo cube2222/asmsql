@@ -375,13 +375,15 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         }
         if random.below(5) == 0 && all.rows * other.rows < 1e6 {
             let (a, b) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
-            on = vec![match random.below(8) {
+            on = vec![match random.below(10) {
                 0 => format!("{left}.{a} BETWEEN {right}.{b} AND {right}.v + 5"),
                 1 => format!("{right}.{b} BETWEEN {left}.{a} - 2 AND {left}.{a} + 2"),
                 2 => format!("({left}.{a} = {right}.{b} OR {left}.s = {right}.t)"),
                 3 => format!("{left}.{a} <> {right}.{b}"),
                 4 => format!("{left}.s > {right}.t"),
+                // Then nothing is needed of a table just for joining it.
                 5 => "true".into(),
+                8 | 9 => format!("{right}.v < {}", random.below(2000)),
                 6 => format!("{left}.f >= {right}.g AND {left}.f <= {right}.f"),
                 _ => format!("{left}.{a} {} {right}.{b}", random.pick(&["<", "<=", ">", ">="])),
             }];
@@ -512,8 +514,21 @@ fn ask(JoinQuery { from, columns, numbers, all }: &JoinQuery, random: &mut Rando
     }
     let aggregates = aggregates.join(", ");
     let distinct = random.pick(&["", "", "DISTINCT "]);
-    match random.below(6) {
+    match random.below(8) {
         0 => Asked::AnyOrder(format!("SELECT {aggregates} FROM {from}")),
+        // It makes no difference how often a row comes, and nothing is needed of most tables.
+        6 | 7 => {
+            // Within a subquery, they are called `q.x0_i` instead of `x0.i`.
+            let one = random.pick(all);
+            let table = &one[..=one.rfind(['.', '_']).expect("all columns have a table")];
+            let own: Vec<String> = all.iter().filter(|column| column.starts_with(table)).cloned().collect();
+            let keys = if random.below(2) == 0 { some(&own, random).join(", ") } else { String::new() };
+            let functions = ["min", "max", "count(DISTINCT"].map(|name| format!("{name}{}{})", if name.contains('(') { " " } else { "(" }, random.pick(&own)));
+            let outputs = [if random.below(3) == 0 { functions[..random.below(2)].join(", ") } else { functions.join(", ") }, keys.clone()];
+            let outputs = outputs.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
+            let outputs = if outputs.is_empty() { format!("max({table}v)") } else { outputs };
+            Asked::AnyOrder(format!("SELECT {outputs} FROM {from}{}", if keys.is_empty() { String::new() } else { format!(" GROUP BY {keys}") }))
+        }
         1 | 2 => {
             let keys = some(if random.below(2) == 0 { all } else { columns }, random).join(", ");
             let having = random.pick(&["", "", " HAVING count(*) > 1"]);
@@ -1140,12 +1155,27 @@ fn copying_matches_can_stop() {
     assert_eq!(rows(&engine.query("SELECT v FROM a JOIN b USING (k) LIMIT 3").unwrap()), [[Some(5)]; 3]);
     let cancel = Cancel::new();
     std::thread::scope(|scope| {
-        let query = scope.spawn(|| engine.query_with("SELECT max(v + a.k) FROM a JOIN b USING (k)", &cancel));
+        let query = scope.spawn(|| engine.query_with("SELECT avg(v + a.k) FROM a JOIN b USING (k)", &cancel));
         std::thread::sleep(Duration::from_millis(300));
         cancel.cancel();
         assert!(matches!(query.join().unwrap(), Err(Error::Cancelled)));
     });
     assert!(start.elapsed() < Duration::from_secs(2), "it took {:?}", start.elapsed());
+}
+
+/// If nothing is needed of a table, and duplicates make no difference, each match only counts once, whichever table comes last. There are four billion pairs.
+#[test]
+fn only_the_first_matches_count() {
+    for last in [0, 1] {
+        let mut engine = Engine::new(Options { threads: 3, joins: JoinOptions { rule: with_last(last), ..Default::default() }, ..Default::default() });
+        let keys = |rows: i32| MemoryColumn::int32(&(0..rows).map(|row| row % 2).collect::<Vec<_>>());
+        engine.add("a", MemoryTable::new(vec![("k".into(), keys(80_000)), ("v".into(), MemoryColumn::int32(&(0..80_000).map(|row| row / 8).collect::<Vec<_>>()))]));
+        engine.add("b", MemoryTable::new(vec![("k".into(), keys(100_000))]));
+        let start = Instant::now();
+        assert_eq!(rows(&engine.query("SELECT min(v), max(v), count(DISTINCT v) FROM a JOIN b USING (k)").unwrap()), [[Some(0), Some(9_999), Some(10_000)]]);
+        assert_eq!(engine.query("SELECT DISTINCT v, a.k FROM a JOIN b USING (k)").unwrap().rows.len(), 20_000);
+        assert!(start.elapsed() < Duration::from_secs(2), "it took {:?}", start.elapsed());
+    }
 }
 
 /// Whatever can fail is only calculated for rows that have a match everywhere.

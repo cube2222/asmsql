@@ -15,7 +15,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 5. **The [slower queries](research/20261225-benchmark-results.md#what-became-of-them):** done, and the agent is finished. The 14 queries take 25% less time together. What's left is mostly for the optimizer. The workspace `joins` is free, but its commits `54e91c44` and `6e4ed402` have to stay.
 6. **A careful benchmark on a quiet machine:** done on 2026-12-26. We're [faster in 698 of 714 queries](research/20261225-benchmark-results.md), and slower in 12. On 859 random queries of SQLStorm, we're [3.1 times as fast](research/20261225-benchmark-results.md#on-queries-that-weve-never-seen) as DuckDB, and none of the results is wrong. The [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark) isn't overfitted.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md):** done, and the agent is finished. The workspace `json-type` is free.
-8. **[The optimizer](research/20261225-optimizer-plan.md),** running since 10:44 on 2026-12-26, by one agent (workspace `order`), from step 1 on. Steps 1 to 3 are on `main` since 16:43. All benchmarks run after that, with `target/careful/round2.sh` in the workspace `json`. The agent first fixes four queries that got slower, then finishes its mistakes on purpose, and goes on with steps 4 and 5, which are partly built. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2. The main session merges after each step, and runs all benchmarks after steps 3 and 5. Meanwhile, it only looks into queries, such as TPC-DS's Q14, Q22 and Q57, without changing code.
+8. **[The optimizer](research/20261225-optimizer-plan.md),** running since 10:44 on 2026-12-26, by one agent (workspace `order`), from step 1 on. Steps 1 to 3 are on `main` since 16:43. The fix for queries that got slower is merged after that, and then all benchmarks run. The agent goes on with 30 mistakes on purpose, and then with steps 4 and 5, which are partly built. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2. The main session merges after each step, and runs all benchmarks after steps 3 and 5. Meanwhile, it only looks into queries, such as TPC-DS's Q14, Q22 and Q57, without changing code.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), [lists](research/20261225-lists-plan.md) with `array_agg`, and a [Parquet reader that's safe](research/20261226-safe-parquet-plan.md) with files that nobody trusts,** after the optimizer and all three at the same time. Kuba agreed to all three plans. The third one was his idea (2026-12-26): a bad file may give wrong results or crash the query, but must [never make us read or write memory that isn't ours](clarifications.md#parquet), or run foreign code. It should cost as little speed as possible. Kuba agreed to the [detailed plan](research/20261226-safe-parquet-plan.md), and would accept up to 10% less speed.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
@@ -767,7 +767,8 @@ cargo test --workspace --test queries -- joins::   # some of them. Always with `
 scripts/compare/compare.py main  # some queries against an earlier version of the engine, taking turns
 cargo bench -p cli               # a few queries against DuckDB and DataFusion, about 30 seconds
 cargo bench -p cli -- tpch       # only queries with "tpch" in their name. `json,` and `csv,` also run OctoSQL
-cargo bench -p cli -- all        # everything, about an hour. Rarely needed, see below
+cargo bench -p cli -- all        # everything, about 10 minutes, with stored times of the other engines
+cargo bench -p cli -- all --others   # also measures the others again, over an hour. Only if their version or the data changes
 scripts/duckdb.sh                # compiles DuckDB for this CPU, which the benchmarks need. About 8 minutes
 
 # Files on S3, from a machine in the same region as the bucket. Takes several minutes.
@@ -776,7 +777,9 @@ S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3
 
 **Later: larger benchmarks.** Nearly all of our queries take a few milliseconds. [Times grow evenly](research/20261223-graviton-results.md#with-25-times-as-many-rows) up to 500M rows, but Kuba suggested adding queries over something larger and different, such as the New York taxi dataset. (Kuba, 2026-12-24)
 
-**Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. Run all of them only when a slice is finished, because that takes about an hour by now. (Kuba, 2026-12-24)
+**Don't spend too much time on benchmarks after every change** (Kuba, 2026-12-23). Changes that shouldn't affect speed don't need one. For the others, the default queries or just the affected ones are enough. All of them run when a larger piece is finished.
+
+**The other engines are only measured once,** and their times are kept in `local/data/bench/others.tsv`. (Agreed with Kuba, 2026-12-26) They took over 90% of the time of a benchmark, and only differed by 1 to 2% from one day to the next. At the end of each run, up to 15 queries run in DuckDB again. If they differ by more than 3% from the stored times, the machine isn't in the same state, and nothing can be compared.
 
 **Linux and Graviton5.** Copy the repository to an Ubuntu machine on ARM64, without `local/` and `target/`, and run `./scripts/linux_setup.sh` in it. After that, the same commands work. We have such a machine for a full benchmark now and then:
 
@@ -813,7 +816,11 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
 
-**Checking the tests.** Break the code in a scratch copy of the repository, one place at a time, and see whether a test fails. Copy files without their old timestamps, or cargo keeps using code from the previous change.
+**Checking the tests with mistakes on purpose.** Break the code in a scratch copy of the repository, one place at a time, and see whether a test fails. All mistakes can be in a single build, each behind a number that's set from outside. This takes a lot of time, and only about one in ten has shown a gap in the tests so far, so there are limits. (Agreed with Kuba, 2026-12-26)
+
+- **15 to 20 mistakes for a piece of work,** where a wrong result would come silently. None that only make something slower. If the tests miss more than two of them, do more in the same area.
+- **First find out which tests reach a place.** The code can note down that it got there, in a single run of all tests. If no test does, that's a gap right away. For all others, only the tests that reach them have to run, shortest first, until one fails.
+- Copy files without their old timestamps, or cargo keeps using code from the previous change.
 
 **Test data.** Evenly spaced numbers, such as `i * 7919 % 1000`, have only two distinct differences, so delta packing and Snappy shrink them to almost nothing. DuckDB's `hash(i)` gives numbers that don't compress.
 

@@ -16,7 +16,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 6. **A careful benchmark on a quiet machine:** done on 2026-12-26. We're [faster in 698 of 714 queries](research/20261225-benchmark-results.md), and slower in 12. On 859 random queries of SQLStorm, we're [3.1 times as fast](research/20261225-benchmark-results.md#on-queries-that-weve-never-seen) as DuckDB, and none of the results is wrong. The [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark) isn't overfitted.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md):** done, and the agent is finished. The workspace `json-type` is free.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** running since 10:44 on 2026-12-26, by one agent (workspace `order`), from step 1 on. By 14:00, the planner of step 1 works, and the rules of steps 2 and 3 are written, but none of it is fully tested or merged. The agent passes on all three together. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2. The main session merges after each step, and runs all benchmarks after steps 3 and 5. Meanwhile, it only looks into queries, such as TPC-DS's Q14, Q22 and Q57, without changing code.
-9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
+9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), [lists](research/20261225-lists-plan.md) with `array_agg`, and a Parquet reader that's safe with files that nobody trusts,** after the optimizer and all three at the same time. Kuba agreed to the first two plans. The third one is from him as well (2026-12-26): a bad file may give wrong results, but must never make us write outside of our memory, or run foreign code. It should cost as little speed as possible. A detailed plan comes first.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
 **SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.
@@ -259,9 +259,11 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 **[Planned](research/20261225-optimizer-plan.md).** Kuba agreed on 2026-12-25. Queries are planned again while they run, from exact numbers and measured time.
 
-### 15. `WITH RECURSIVE`, and lists
+### 15. `WITH RECURSIVE`, lists, and Parquet files that nobody trusts
 
 After the optimizer, at the same time. (Kuba, 2026-12-25) He agreed to the plans for [`WITH RECURSIVE`](research/20261225-recursive-plan.md) and [lists](research/20261225-lists-plan.md).
+
+**A Parquet reader that's safe with bad files** comes at the same time. (Kuba, 2026-12-26) Today, [files are trusted](#known-limits). Results of a bad file may be wrong, but it must never cause writes outside of our memory, or run foreign code. The goal is a balance between speed and safety.
 
 ### 16. Experiments with stored results
 

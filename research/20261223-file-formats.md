@@ -65,6 +65,12 @@ Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodi
 
 Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), [`DefaultV2ValuesWriterFactory`](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/column/values/factory/DefaultV2ValuesWriterFactory.java) and [`ParquetProperties`](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/column/ParquetProperties.java) in parquet-java
 
+### Smallest and largest values are only bounds
+
+**The format allows values that aren't in the column.** The smallest and largest value in a footer "can also be (more compact) values that do not exist", such as `B` for `Blart Versenwald III`. Only if `is_min_value_exact` or `is_max_value_exact` is set, they are certain. So they're always fine for skipping row groups, but `min(x)` can only be answered from them if they're marked. DuckDB 2.0.1 marks them, and the files of ClickBench don't have these fields. (An agent looked at the files on 2026-12-26)
+
+Source: [metadata definition](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift), `Statistics`
+
 ### Floats in the footer
 
 **PyArrow 27 leaves out `NaN`** when it finds the smallest and largest value of a column. So a file with 1, 2, 3 and `NaN` says that the largest value is 3. DuckDB 2.0.1 writes neither of the two if there's a `NaN`. DuckDB and DataFusion [skip rows](20261223-sql-semantics.md#floats-and-text) because of this, and so do we.

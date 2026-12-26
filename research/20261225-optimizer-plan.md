@@ -154,6 +154,8 @@ A statement is a list of [queries that read each other's results](20261225-subqu
 | A side of a `UNION ALL` that can't have any rows disappears | constant columns, conditions | |
 | Sorting in a subquery disappears if nobody needs the order | order | partly |
 
+**Loose idea:** `min(x)` and `max(x)` without reading everything, also if a footer [doesn't say that its values are exact](20261223-file-formats.md#smallest-and-largest-values-are-only-bounds). As for `ORDER BY x LIMIT 1`, the row group with the best bound comes first, and all others that can't be better than what was found are skipped. (Claude)
+
 **Each optimization is a small function of its own,** which reads facts and needs and changes the plan. All of them are in `crates/compiler/src/optimizer/`, and what exists already moves there.
 
 **Some things come first,** because everything else relies on them: constants are calculated, simple subqueries are merged, outer joins become inner ones where that's the same, and joins that have to run on their own are split off. The last one happens twice today.

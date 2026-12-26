@@ -16,7 +16,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - **`ROLLUP`:** done, and its agent is finished, so workspace `distinct` is free. All of it is on `main` since 00:57 on 2026-12-26.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it: on `main` since 23:37, and [1.8 times faster](research/20261225-union-plan.md#as-built) in total.
-   - Reading small tables at the same time: also on `main`, but it hardly helps for most local files. Three queries of TPC-DS may gain 8 to 17%, which the agent measures on its own now. Without a clear gain, it only stays on for remote files (`42a09162`). A small table that's empty has to get as fast as before in any case.
+   - Reading small tables at the same time: stays on, with a better rule. 7 queries of TPC-DS are 5 to 14% faster at the same CPU time. The new rule (`892e1e85`) is being tested by the agent, and gets merged after that.
    - Grouping by the row of a table that's looked up: on `main` since 00:42 on 2026-12-26.
    - Next: looking up by a part of a key that's unique by itself, `min` and `max` from footers, and maybe filters by other keys of a finished table.
    - Last: [reading stored results in small batches](research/20261226-stored-results.md#plan-reading-rows-in-small-batches), instead of turning all of their rows into columns first. Only if it turns out to be a proper improvement. (Kuba, 2026-12-26)

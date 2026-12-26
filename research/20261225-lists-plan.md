@@ -18,7 +18,7 @@ Tried on 2026-12-25 with PostgreSQL 18.7 and DuckDB 2.0.1. DataFusion's tool can
 |---|---|---|
 | `array_agg` with nulls | They stay in the list, unlike for `string_agg` | The same |
 | `array_agg` without any row | Null | Null |
-| `array_agg(DISTINCT x)` | Sorted, nulls last | In the order in which they first come |
+| `array_agg(DISTINCT x)` | Sorted, nulls last | Any order (corrected on 2026-12-26) |
 | `(ARRAY[10, 20, 30])[1]` | 10, so counting starts with 1 | The same |
 | `[0]` or `[5]` of that | Null | Null |
 | `[2:3]` | Both ends count | The same |

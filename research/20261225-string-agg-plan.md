@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25, after [SQLStorm](20261225-optimizer-plan.md#how-we-dont-overfit) had shown that they're missing.
 
-**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). The [functions](#the-functions-as-built) are built since 2026-12-26, and `string_agg` is being tested. The design is from Claude.
+**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). The [functions](#the-functions-as-built) and [`string_agg`](#string_agg-as-built) are built since 2026-12-26. The design is from Claude.
 
 ## What queries use
 
@@ -37,7 +37,7 @@ Tried on 2026-12-25 with PostgreSQL 18.7, DuckDB 2.0.1 and DataFusion 56.0.0:
 | A group with only nulls | Null | Null | Null |
 | No rows at all | Null | Null | Null |
 | Without `ORDER BY` | In the order of the rows | The same | The same |
-| `DISTINCT` without `ORDER BY` | Sorted | In the order in which they first come | Any order |
+| `DISTINCT` without `ORDER BY` | Sorted | Any order | Any order |
 | `DISTINCT` with `ORDER BY` something else | Error | Error | Error |
 | `string_agg` of a number | Error | Works | Works |
 | Without a separator | Error | A comma | Error |
@@ -110,7 +110,7 @@ All of them become [generated code](../clarifications.md#code-generation), witho
   - `repeat` fails for more than 1 GB, as in PostgreSQL.
 - **Not supported:** `FETCH FIRST ... WITH TIES` or `PERCENT`, and `WITH RECURSIVE` for queries that use themselves, which has its [own plan](20261225-recursive-plan.md).
 
-**After that, 3,549 of the 4,713 open queries of SQLStorm** can be planned. What the others need:
+**After that, 3,549 of the 4,713 open queries of SQLStorm** could be planned, and 4,301 with `string_agg`. What the others needed before `string_agg`:
 
 | | Queries |
 |---|---|
@@ -125,6 +125,15 @@ All of them become [generated code](../clarifications.md#code-generation), witho
 **A bug that this fixed:** with only a `LIMIT`, and a function of text that's put together, such as `upper('n' || (n * 2))`, an error in one row could make the function read text from an earlier batch, whose memory may be gone. It was never seen to crash.
 
 **Not measured yet.**
+
+## `string_agg`, as built
+
+**It works** since 2026-12-26, with `DISTINCT`, `ORDER BY` inside, both, `FILTER`, for numbers and dates, several in one query, with `ROLLUP`, joins, `UNION ALL` and subqueries, and over whole partitions as a window function.
+
+- **All rows are sorted once,** by the keys and then by the order of the texts, or their place in the table. Each thread goes right on with the groups in its part: it adds up the lengths, and then copies the texts into memory that has exactly the right size. The first and the last group of a part can go on in others, so these are put together at the end.
+- **With `DISTINCT`,** the rows are first grouped by the keys and the text, with the first place where it comes. Then only these groups are sorted.
+- **What Claude chose:** a separator that's null is an empty one, as in PostgreSQL and DataFusion. In DuckDB, the result is null then. With `DISTINCT`, the order can be any calculation with the text, such as its length, as in DuckDB.
+- **Not supported,** with a clear error: a separator from a column, `DISTINCT` with an order by something else, frames and orders in `OVER`, and more than 4 GB of text for a group.
 
 ## Not included
 
@@ -152,7 +161,7 @@ One agent, in two steps: the functions first, because they're independent of eve
 
 Kuba decided on 2026-12-25:
 
-1. **`string_agg(DISTINCT x, ', ')` without an order** puts the texts in the order in which they first come, as DuckDB did in our test. PostgreSQL sorts them.
+1. **`string_agg(DISTINCT x, ', ')` without an order** puts the texts in the order in which they first come. **Correction from 2026-12-26:** this plan said that DuckDB does the same, but that was a coincidence. It returns them in any order, which even changes between runs. PostgreSQL sorts them.
 2. **Numbers are allowed,** as in DuckDB and DataFusion. In PostgreSQL, they need a cast first. **A missing separator is an error,** as in PostgreSQL and DataFusion. DuckDB takes a comma.
 3. **Math without a real result is an error,** and an infinite one is infinity, as for our `1 / 0`.
 4. **The list of functions** is fine as it is.

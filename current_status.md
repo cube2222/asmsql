@@ -46,6 +46,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 
 ### For Kuba afterwards
 
+- **`string_agg(DISTINCT x, ', ')` without an order:** you chose the order in which the texts first come, also because DuckDB seemed to do that. It doesn't: its order is random. PostgreSQL sorts the texts. Ours is still the one you chose, and always returns the same. Is that fine, or should we sort as PostgreSQL does?
 - **Choices that nobody agreed to yet** are marked with "(Claude)" in the plans for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md).
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
 - **More choices for JSON,** from Claude: `n->>'x' = 5` is an error that suggests `->` or a cast, because `->>` is text. PostgreSQL has an error there as well. And numbers in JSON round halves to even numbers when they're cast to whole ones, as in our JSON files. PostgreSQL rounds them away from 0.
@@ -361,6 +362,7 @@ crates/compiler/            SQL → functions for the backend
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
   src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, one for each of the smaller functions (`capitalize.rs`, `find.rs`, `pad.rs`, `reverse.rs`, `trim.rs`), `row.rs` for functions of several values, `new.rs` for writing new strings, `json/` for finding and checking JSON values, and `regex/` for regular expressions, from the pattern to the code
   src/text/json.rs, json/       values in JSON: finding them, also several at once and right in a line (`find.rs`), turning them into other types (`convert.rs`), and checking text (`check.rs`)
+  src/text/groups.rs          puts the texts of a group together, for `string_agg`
   src/math.rs                 `exp`, `ln`, `log10` and `power`
   src/calendar.rs             functions of dates, such as the year or the start of a month
   src/print.rs                how values look as text
@@ -409,7 +411,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
   src/best.rs                 leaves out rows that can't be among the best ones of their partition
-  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings, `middles.rs` for medians, `firsts.rs` for the first rows of each group, and `windows.rs` for window functions
+  src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings, `middles.rs` for medians, `firsts.rs` for the first rows of each group, `text_groups.rs` for `string_agg`, and `windows.rs` for window functions
   src/text.rs                 copies of strings that outlive the pages they are from
   src/limit.rs                the memory limit of a query
   src/sample.rs               which rows of a table to look at, if a few of them should tell what it's like
@@ -423,6 +425,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
   tests/queries/grouping_sets.rs   random `ROLLUP`s and the like, with all strategies
   tests/queries/windows.rs    window functions
+  tests/queries/string_agg.rs   `string_agg`
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool

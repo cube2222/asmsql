@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 16:43: the first half of the optimizer
+
+- **Steps 1 to 3 are done.** All rules are in one place now, and look at a whole statement. A planner says what runs next, and plans the rest again after each part. ([What it does](research/20261223-query-optimizer.md#what-exists))
+- **New with it:** a `WITH` that's used several times is only calculated once, and only for the rows that are needed. `HAVING` on keys is checked before grouping. Joins stop at the first match if more make no difference, and joins that nobody needs disappear.
+- **In the agent's measurement,** queries over TPC-H's data take 13% less time on average, and those over TPC-DS's 10%. Four queries got slower, up to 1.5 times, and are being fixed. All benchmarks run next.
+- **There's an agreed plan for Parquet files that nobody trusts.** ([Plan](research/20261226-safe-parquet-plan.md)) Today, a bad file can make us write outside of our memory, in at least seven ways. Fixing that should cost little speed.
+- **All 547 tests pass,** and it's pushed.
+
 ## 2026-12-26, 11:02: a wrong guess, and the design of the optimizer
 
 - **A query that groups by several texts of a small table was 4 times slower than it should be,** if a filter on a calendar left few days. It was on `main` since this morning, and takes 9 instead of 33 ms now. ([Why](research/20261224-joins-plan.md#grouping-by-the-row-of-a-table))

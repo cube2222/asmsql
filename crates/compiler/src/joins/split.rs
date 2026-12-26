@@ -5,9 +5,9 @@ use super::{
     ColumnOf, JoinKey, JoinTable, Joins, Link, LinkKind,
     equal::{as_key, equal_sides, null_safe, true_or_failing, with_more_bits},
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
-    tree::{Known, Simplified, conjuncts, simplified},
+    tree::{Known, Simplified, simplified},
 };
-use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Schema, Type};
+use crate::{Column, Comparison, Error, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Schema, Type, plan::{Numbering, conditions_of}};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expressions that have to be the same, each with its table.
@@ -158,13 +158,12 @@ type Splitting<T> = std::result::Result<T, Stop>;
 pub(super) struct Split {
     tables: Vec<JoinTable>,
     columns: Vec<ColumnOf>,
-    types: Vec<Type>,
     /// What conditions have decided about columns, for everything after the joins.
     known: BTreeMap<usize, Known>,
     /// For each input that's a table, its number among these.
     numbers: BTreeMap<usize, usize>,
-    /// The first column of each input.
-    first: Vec<usize>,
+    /// Of the columns of all inputs.
+    numbering: Numbering,
     /// What rows of each side have to pass.
     conditions: Vec<(Side, Expr)>,
     /// Each of these becomes a key.
@@ -189,32 +188,27 @@ impl Split {
         for (input, _) in inputs.iter().enumerate().filter(|(_, input)| matches!(input, JoinInput::Table { .. })) {
             numbers.insert(input, numbers.len());
         }
-        let (mut tables, mut columns, mut first) = (vec![], vec![], vec![]);
+        let numbering = Numbering::new(inputs);
+        let (mut tables, mut columns) = (vec![], vec![]);
         for input in inputs {
-            first.push(columns.len());
             match input {
                 JoinInput::Table { schema, keeps_order, .. } => {
+                    let first = columns.len();
                     columns.extend((0..input.width()).map(|_| ColumnOf::Table(tables.len())));
-                    tables.push(JoinTable { schema: schema.clone(), first: first[first.len() - 1], filter: vec![], then: vec![], side: None, keeps_order: *keeps_order });
+                    tables.push(JoinTable { schema: schema.clone(), first, filter: vec![], then: vec![], side: None, keeps_order: *keeps_order });
                 }
                 JoinInput::Present(table) => columns.push(ColumnOf::Present(numbers[table])),
                 // The tree says of which join it is, unless a condition has decided about it.
                 JoinInput::Match => columns.push(ColumnOf::Nothing),
             }
         }
-        let types = inputs.iter().flat_map(|input| match input {
-            JoinInput::Table { schema, .. } => schema.columns.iter().map(|column| column.ty).collect(),
-            JoinInput::Present(_) | JoinInput::Match => vec![Type::Boolean],
-        });
-        let types = types.collect();
         let Simplified { tree, known } = simplified(tree, inputs);
         let split = Split {
             tables,
             columns,
-            types,
             known,
             numbers,
-            first,
+            numbering,
             conditions: vec![],
             same: vec![],
             others: vec![],
@@ -232,8 +226,8 @@ impl Split {
     pub fn column(&self, number: usize) -> Expr {
         match self.known.get(&number) {
             Some(Known::Match(value)) => Expr::constant(*value as i64, Type::Boolean),
-            Some(Known::Null) => Expr::null(self.types[number]),
-            None => Expr::column(number, self.types[number]),
+            Some(Known::Null) => Expr::null(self.numbering.type_of(number)),
+            None => Expr::column(number, self.numbering.type_of(number)),
         }
     }
 
@@ -293,7 +287,7 @@ impl Split {
                 if let [full @ JoinTree::Other { kind: JoinKind::Full, .. }] = &parts[..]
                     && side.is_none()
                 {
-                    self.late.extend(conjuncts(on));
+                    self.late.extend(conditions_of(on));
                     return self.add(full, side);
                 }
                 parts.iter().try_for_each(|part| self.add(part, side))?;
@@ -308,7 +302,7 @@ impl Split {
                     JoinKind::Semi => LinkKind::Semi,
                     JoinKind::Anti => LinkKind::Anti,
                     JoinKind::Mark(input) => {
-                        self.columns[self.first[*input]] = ColumnOf::Mark(self.links.len());
+                        self.columns[self.numbering.columns_of(*input).start] = ColumnOf::Mark(self.links.len());
                         LinkKind::Mark
                     }
                     JoinKind::In(..) => unreachable!("only marks are left"),
@@ -350,7 +344,7 @@ impl Split {
 
     /// Conditions that all have to be true for this one to be true.
     fn parts_of(&self, on: &Option<Expr>) -> Vec<Expr> {
-        let parts = conjuncts(on).iter().flat_map(without_common).collect::<Vec<_>>().into_iter();
+        let parts = conditions_of(on).iter().flat_map(without_common).collect::<Vec<_>>().into_iter();
         parts.map(|part| if self.tables_of(&part).len() > 1 { with_more_bits(&part) } else { part }).collect()
     }
 

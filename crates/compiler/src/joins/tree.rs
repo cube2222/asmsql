@@ -4,7 +4,7 @@
 //! - If a condition asks whether there's a match, it's a semi or an anti join. `a LEFT JOIN b ON a.x = b.x WHERE b.x IS NULL` is another
 //!   way to write the latter.
 
-use crate::{Bounds, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Type};
+use crate::{Bounds, Expr, ExprKind, JoinInput, JoinKind, JoinTree, plan::{Numbering, conditions_of}};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A simpler tree that gives the same rows.
@@ -25,20 +25,14 @@ pub enum Known {
 /// What a tree is about.
 struct Simplifier<'a> {
     inputs: &'a [JoinInput],
-    /// The number of the first column of each input.
-    first: Vec<usize>,
+    numbering: Numbering,
     /// The columns that an outer join could leave without a value.
     missing: BTreeSet<usize>,
     known: BTreeMap<usize, Known>,
 }
 
 pub fn simplified(tree: &JoinTree, inputs: &[JoinInput]) -> Simplified {
-    let mut next = 0;
-    let first = inputs.iter().map(|input| {
-        next += input.width();
-        next - input.width()
-    });
-    let mut simplifier = Simplifier { inputs, first: first.collect(), missing: BTreeSet::new(), known: BTreeMap::new() };
+    let mut simplifier = Simplifier { inputs, numbering: Numbering::new(inputs), missing: BTreeSet::new(), known: BTreeMap::new() };
     simplifier.missing = simplifier.columns_without_match(tree);
     let tree = simplifier.simplify(tree.clone(), &[]);
     let tree = if simplifier.known.is_empty() { tree } else { simplifier.with_constants(tree, &BTreeSet::new()) };
@@ -46,14 +40,18 @@ pub fn simplified(tree: &JoinTree, inputs: &[JoinInput]) -> Simplified {
 }
 
 impl Simplifier<'_> {
+    /// The first column of an input.
+    fn first(&self, input: usize) -> usize {
+        self.numbering.columns_of(input).start
+    }
+
     /// The columns of all tables in a tree, and those that its joins add.
     fn columns(&self, tree: &JoinTree) -> BTreeSet<usize> {
-        let of_input = |input: usize| self.first[input]..self.first[input] + self.inputs[input].width();
         match tree {
-            JoinTree::Table(input) => of_input(*input).collect(),
+            JoinTree::Table(input) => self.numbering.columns_of(*input).collect(),
             JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| self.columns(part)).collect(),
             JoinTree::Other { kind, left, right, .. } => {
-                let own = if let JoinKind::Mark(input) | JoinKind::In(input, _) = kind { of_input(*input) } else { 0..0 };
+                let own = if let JoinKind::Mark(input) | JoinKind::In(input, _) = kind { self.numbering.columns_of(*input) } else { 0..0 };
                 self.columns(left).into_iter().chain(self.columns(right)).chain(own).collect()
             }
         }
@@ -78,24 +76,24 @@ impl Simplifier<'_> {
     fn is_needed(&self, side: &JoinTree, conditions: &[Expr]) -> bool {
         let missing = self.columns(side);
         // Whether there's a row says the same.
-        let present = self.inputs.iter().zip(&self.first).filter(|(input, _)| matches!(input, JoinInput::Present(table) if missing.contains(&self.first[*table])));
-        let present: BTreeSet<usize> = present.map(|(_, column)| *column).collect();
+        let present = self.inputs.iter().enumerate().filter(|(_, input)| matches!(input, JoinInput::Present(table) if missing.contains(&self.first(*table))));
+        let present: BTreeSet<usize> = present.map(|(input, _)| self.first(input)).collect();
         conditions.iter().any(|condition| condition.needs(&|column| missing.contains(&column), &|column| present.contains(&column)))
     }
 
     /// `conditions` are true for all rows that something above needs.
     fn simplify(&mut self, tree: JoinTree, conditions: &[Expr]) -> JoinTree {
-        let with = |on: &Option<Expr>| [conditions, &conjuncts(on)].concat();
+        let with = |on: &Option<Expr>| [conditions, &conditions_of(on)].concat();
         match tree {
             JoinTree::Table(_) => tree,
             JoinTree::Inner { parts, on } => {
-                let mut own = conjuncts(&on);
+                let mut own = conditions_of(&on);
                 let parts = parts.into_iter().map(|part| self.decided(part, &mut own)).collect::<Vec<_>>();
                 let all = [conditions, &own].concat();
                 let parts = parts.into_iter().map(|part| self.simplify(part, &all)).collect();
                 flat(parts, own)
             }
-            JoinTree::Other { kind: JoinKind::Left, left, right, on } if self.is_needed(&right, conditions) => self.simplify(flat(vec![*left, *right], conjuncts(&on)), conditions),
+            JoinTree::Other { kind: JoinKind::Left, left, right, on } if self.is_needed(&right, conditions) => self.simplify(flat(vec![*left, *right], conditions_of(&on)), conditions),
             JoinTree::Other { kind: JoinKind::Full, left, right, on } if self.is_needed(&right, conditions) => {
                 self.simplify(JoinTree::Other { kind: JoinKind::Left, left: right, right: left, on }, conditions)
             }
@@ -105,8 +103,8 @@ impl Simplifier<'_> {
             JoinTree::Other { kind, left, right, on } => {
                 let (for_left, for_right) = match kind {
                     JoinKind::Full => (vec![], vec![]),
-                    JoinKind::Semi => (with(&on), conjuncts(&on)),
-                    _ => (conditions.to_vec(), conjuncts(&on)),
+                    JoinKind::Semi => (with(&on), conditions_of(&on)),
+                    _ => (conditions.to_vec(), conditions_of(&on)),
                 };
                 let (left, right) = (self.simplify(*left, &for_left), self.simplify(*right, &for_right));
                 JoinTree::Other { kind, left: Box::new(left), right: Box::new(right), on }
@@ -125,7 +123,7 @@ impl Simplifier<'_> {
             return JoinTree::Other { kind: JoinKind::Anti, left, right, on };
         }
         let (JoinKind::Mark(input) | JoinKind::In(input, _)) = kind else { return JoinTree::Other { kind, left, right, on } };
-        let column = self.first[input];
+        let column = self.first(input);
         let decides = |condition: &Expr| match &condition.kind {
             ExprKind::Column(number) if *number == column => Some(true),
             ExprKind::Not(of) if of.kind == ExprKind::Column(column) => Some(false),
@@ -135,7 +133,7 @@ impl Simplifier<'_> {
         let (kind, on) = match (kind, has_match) {
             // Without a value that can be null, or if that's as good as false, it's one more condition.
             (JoinKind::In(_, value), _) if has_match == Some(true) || !self.can_be_null(&value) => {
-                (JoinKind::Mark(input), Some(conjuncts(&on).into_iter().chain([value]).reduce(Expr::and).expect("there's at least the value")))
+                (JoinKind::Mark(input), Some(conditions_of(&on).into_iter().chain([value]).reduce(Expr::and).expect("there's at least the value")))
             }
             (kind, _) => (kind, on),
         };
@@ -149,12 +147,9 @@ impl Simplifier<'_> {
 impl Simplifier<'_> {
     /// Puts constants in place of the columns that conditions have decided about, apart from some of them.
     fn with_constants(&self, tree: JoinTree, except: &BTreeSet<usize>) -> JoinTree {
-        let ty = |column: usize| {
-            let input = self.first.partition_point(|first| *first <= column) - 1;
-            if let JoinInput::Table { schema, .. } = &self.inputs[input] { schema.columns[column - self.first[input]].ty } else { Type::Boolean }
-        };
+        let ty = |column: usize| self.numbering.type_of(column);
         let change = |expr: Expr, except: &BTreeSet<usize>| expr.with_columns(&|column| match self.known.get(&column).filter(|_| !except.contains(&column)) {
-            Some(Known::Match(value)) => Expr::constant(*value as i64, Type::Boolean),
+            Some(Known::Match(value)) => Expr::constant(*value as i64, crate::Type::Boolean),
             Some(Known::Null) => Expr::null(ty(column)),
             None => Expr::column(column, ty(column)),
         });
@@ -184,7 +179,7 @@ impl Simplifier<'_> {
         let is_absent = |condition: &Expr| {
             let ExprKind::IsNull(value) = &condition.kind else { return false };
             let ExprKind::Column(number) = value.kind else { return false };
-            let is_needed = conjuncts(on).iter().any(|condition| condition.needs(&|column| column == number, &|_| false));
+            let is_needed = conditions_of(on).iter().any(|condition| condition.needs(&|column| column == number, &|_| false));
             columns.contains(&number) && (is_needed || !self.is_nullable(number))
         };
         conditions.iter().any(is_absent)
@@ -192,13 +187,9 @@ impl Simplifier<'_> {
 
     /// Going by the tables, and not by outer joins.
     fn is_nullable(&self, column: usize) -> bool {
-        let input = self.first.partition_point(|first| *first <= column) - 1;
-        if let JoinInput::Table { schema, .. } = &self.inputs[input] { schema.columns[column - self.first[input]].nullable } else { false }
+        let input = self.numbering.owner(column);
+        if let JoinInput::Table { schema, .. } = &self.inputs[input] { schema.columns[column - self.first(input)].nullable } else { false }
     }
-}
-
-pub fn conjuncts(on: &Option<Expr>) -> Vec<Expr> {
-    on.iter().flat_map(|on| on.conjuncts()).cloned().collect()
 }
 
 /// An inner join, which also has the parts of the inner joins in it.
@@ -208,7 +199,7 @@ fn flat(parts: Vec<JoinTree>, mut conditions: Vec<Expr>) -> JoinTree {
         match part {
             JoinTree::Inner { parts, on } => {
                 all.extend(parts);
-                conditions.extend(conjuncts(&on));
+                conditions.extend(conditions_of(&on));
             }
             part => all.push(part),
         }

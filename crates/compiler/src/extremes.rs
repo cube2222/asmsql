@@ -10,7 +10,7 @@
 //! part is only counted in the first one of them. All parts that have to be read are like a single one. Then comes a row with only nulls and zeros,
 //! so that a table without any rows still has a count.
 
-use crate::{Aggregate, Bounds, Column, Condition, Expr, ExprKind, Origin, Plan, Schema, Type, build::filter, program::operators};
+use crate::{Aggregate, Bounds, Column, Condition, Expr, ExprKind, Origin, Plan, Schema, Type, build::filter};
 
 /// The same query over that table.
 #[derive(Debug)]
@@ -37,7 +37,7 @@ impl Plan {
     /// `None` if it needs anything else.
     pub fn over_extremes(&self) -> Option<OverExtremes> {
         let Plan::Scan { schema, .. } = self.source() else { return None };
-        let above = operators(self);
+        let above = self.operators();
         let (input, keys, sets, aggregates, above) = match &above[..] {
             [Plan::Filter { .. }, Plan::Aggregate { input, keys, sets, aggregates }, above @ ..] | [Plan::Aggregate { input, keys, sets, aggregates }, above @ ..] => (input, keys, sets, aggregates, above),
             _ => return None,
@@ -83,7 +83,7 @@ impl Plan {
         let of_rest: Vec<Aggregate> = columns.iter().flat_map(of_rest).collect();
         let outputs = of_rest.iter().enumerate().map(|(number, aggregate)| Expr::column(number, aggregate.ty())).collect();
         let rest = Plan::Project { input: Box::new(over((**input).clone(), of_rest)), columns: outputs };
-        Some(OverExtremes { plan: above.iter().fold(groups, |plan, operator| operator.again(plan, &Expr::clone)), columns, conditions, rest })
+        Some(OverExtremes { plan: groups.then(above, &Expr::clone), columns, conditions, rest })
     }
 }
 

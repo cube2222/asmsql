@@ -7,7 +7,7 @@
 //! ```
 
 use super::split::{Split, Stop};
-use crate::{Column, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Schema, Type, program::operators};
+use crate::{Column, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Schema, Type, plan::{Copied, Kept, Numbering}};
 use std::collections::BTreeSet;
 
 impl Plan {
@@ -40,11 +40,11 @@ impl Plan {
         let Plan::Join { inputs, tree } = self.source() else { return self };
         let (split, tree) = Split::new(inputs, tree);
         let (mut new, mut found) = (inputs.clone(), vec![]);
-        let width = inputs.iter().map(|input| input.width()).sum::<usize>();
         let tree = tree.without_in(&mut new, &mut found);
         if found.is_empty() {
             return self;
         }
+        let (width, numbering) = (Numbering::new(inputs).end().1, Numbering::new(&new));
         // The tree already has constants in place of what conditions have decided about.
         let change = |expr: &Expr, is_tree: bool| expr.with_columns(&|column| match found.iter().find(|(of, _)| *of == column) {
             Some((_, nulls)) => {
@@ -54,7 +54,7 @@ impl Plan {
                 Expr::case(boolean(column), Expr::constant(1, Type::Boolean), otherwise)
             }
             None if column < width && !is_tree => split.column(column),
-            None => Expr::column(column, column_type(&new, column)),
+            None => Expr::column(column, numbering.type_of(column)),
         });
         // In a condition, null is as good as false.
         let is_not_in = |condition: &Expr| {
@@ -64,7 +64,7 @@ impl Plan {
         };
         let of_tree = |on: &Expr| on.conjuncts().into_iter().map(|condition| is_not_in(condition).unwrap_or_else(|| change(condition, true))).reduce(Expr::and).expect("there's at least one");
         let tree = tree.changed(&|input| input, &of_tree);
-        self.over_tables(Plan::Join { inputs: new.clone(), tree }, &|expr| change(expr, false))
+        self.over_tables(Plan::Join { inputs: new, tree }, &|expr| change(expr, false))
     }
 
     /// Makes a plan of its own for the joins of these inputs. `None` if that's all there is.
@@ -74,20 +74,12 @@ impl Plan {
             return None;
         }
         let part = tree.part(tables)?;
-        let is_inside = |input: usize| match inputs[input] {
-            JoinInput::Table { .. } => tables.contains(&input),
-            JoinInput::Present(table) => tables.contains(&table),
-            JoinInput::Match => part.matches().contains(&input),
-        };
-        let mut next = 0;
-        let columns: Vec<(usize, usize)> = inputs.iter().enumerate().flat_map(|(number, input)| (0..input.width()).map(move |column| (number, column))).collect();
-        let first: Vec<usize> = inputs.iter().map(|input| {
-            next += input.width();
-            next - input.width()
-        }).collect();
+        let numbering = Numbering::new(inputs);
+        let own = part.needed(inputs, &numbering);
+        let [within, without] = [true, false].map(|is_own| Kept::new(inputs, numbering.clone(), |input| own.contains(&input) == is_own));
 
         // What the others need of it.
-        let above = operators(self);
+        let above = self.operators();
         let used_later = above.iter().scan(true, |is_first, operator| {
             let exprs = is_first.then(|| operator.own_exprs());
             *is_first &= !operator.has_own_columns();
@@ -99,7 +91,7 @@ impl Plan {
         let used: Vec<&Expr> = exprs.iter().flat_map(|expr| expr.columns()).collect();
         let mut needed: Vec<Expr> = vec![];
         for column in used {
-            if is_inside(columns[column.column_number()].0) && !needed.contains(column) {
+            if within.column(column.column_number()).is_some() && !needed.contains(column) {
                 needed.push(column.clone());
             }
         }
@@ -107,79 +99,34 @@ impl Plan {
             // Then only the number of rows matters.
             needed.push(Expr::constant(1, Type::Int32));
         }
-
-        // The numbers of all inputs, in the part and outside of it. Its own table is the last one outside.
-        let new_numbers = |is_wanted: &dyn Fn(usize) -> bool| -> Vec<Option<usize>> {
-            let mut numbers = 0..;
-            (0..inputs.len()).map(|input| if is_wanted(input) { numbers.next() } else { None }).collect()
-        };
-        let (within, without) = (new_numbers(&is_inside), new_numbers(&|input| !is_inside(input)));
-        let kept = |numbers: &[Option<usize>]| -> Vec<JoinInput> {
-            let input = |(input, number): (&JoinInput, &Option<usize>)| number.map(|_| match input {
-                JoinInput::Present(table) => JoinInput::Present(numbers[*table].expect("it goes where its table does")),
-                input => input.clone(),
-            });
-            inputs.iter().zip(numbers).filter_map(input).collect()
-        };
-        let starts = |inputs: &[JoinInput]| -> Vec<usize> { inputs.iter().scan(0, |next, input| Some(std::mem::replace(next, *next + input.width()))).collect() };
-        let (own_inputs, mut other_inputs) = (kept(&within), kept(&without));
-        let own_starts = starts(&own_inputs);
-        let own_column = |column: usize| {
-            let (input, number) = columns[column];
-            own_starts[within[input].expect("it's one of these")] + number
-        };
-        let own_tree = part.changed(&|input| within[input].expect("it's one of these"), &|expr| expr.map_columns(&own_column));
-        let own_plan = Plan::Project {
-            input: Box::new(Plan::Join { inputs: own_inputs, tree: own_tree }),
-            columns: needed.iter().map(|expr| expr.map_columns(&own_column)).collect(),
-        };
+        let own_column = |column: usize| within.column(column).expect("it's from one of these");
+        let own_tree = part.renumbered(&|input| within.input(input).expect("it's one of these"), &own_column);
+        let columns = needed.iter().map(|expr| expr.map_columns(&own_column)).collect();
+        let own_plan = Plan::Project { input: Box::new(Plan::Join { inputs: within.inputs, tree: own_tree }), columns };
         let schema = Schema {
             most_rows: usize::MAX,
             estimated_rows: usize::MAX,
             columns: needed.iter().map(|expr| Column::new("", expr.ty, true)).collect(),
             unsupported: vec![],
         };
+
+        // Its own table is the last one.
+        let mut other_inputs = without.inputs.clone();
+        let (new_table, first) = Numbering::new(&other_inputs).end();
         other_inputs.push(JoinInput::Table { origin: Origin::Plan(Box::new(own_plan)), schema, keeps_order: false });
-        let other_starts = starts(&other_inputs);
-        let new_table = other_inputs.len() - 1;
         let change = |expr: &Expr| expr.with_columns(&|column| {
-            let (input, number) = columns[column];
-            if let Some(input) = without[input] {
-                return Expr::column(other_starts[input] + number, type_of(&inputs[columns[column].0], number));
+            let ty = numbering.type_of(column);
+            if let Some(number) = without.column(column) {
+                return Expr::column(number, ty);
             }
-            let at = needed.iter().position(|other| other.kind == ExprKind::Column(first[input] + number)).expect("it's needed");
-            let own = Expr::column(other_starts[new_table] + at, needed[at].ty);
+            let at = needed.iter().position(|other| other.kind == ExprKind::Column(column)).expect("it's needed");
+            let own = Expr::column(first + at, ty);
             // Without a row of the whole part, there's also none of its tables.
-            if let JoinInput::Present(_) = inputs[input] { Expr::case(own.clone().is_null(), Expr::constant(0, Type::Boolean), own) } else { own }
+            if let JoinInput::Present(_) = inputs[numbering.owner(column)] { Expr::case(own.clone().is_null(), Expr::constant(0, Type::Boolean), own) } else { own }
         });
-        let new_tree = outside.changed(&|input| if input == usize::MAX { new_table } else { without[input].expect("it's outside") }, &change);
+        let new_tree = outside.changed(&|input| if input == usize::MAX { new_table } else { without.input(input).expect("it's outside") }, &change);
         Some(self.over_tables(Plan::Join { inputs: other_inputs, tree: new_tree }, &change))
     }
-
-    /// The same query over other tables. `change` is for all expressions that are about them.
-    pub(super) fn over_tables(&self, tables: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
-        let (mut plan, mut is_first) = (tables, true);
-        for operator in operators(self) {
-            plan = if is_first { operator.again(plan, change) } else { operator.again(plan, &Expr::clone) };
-            is_first &= !operator.has_own_columns();
-        }
-        plan
-    }
-}
-
-/// Of one of the columns that all inputs have together.
-fn column_type(inputs: &[JoinInput], mut column: usize) -> Type {
-    for input in inputs {
-        if column < input.width() {
-            return type_of(input, column);
-        }
-        column -= input.width();
-    }
-    unreachable!("there's no such column")
-}
-
-fn type_of(input: &JoinInput, column: usize) -> Type {
-    if let JoinInput::Table { schema, .. } = input { schema.columns[column].ty } else { Type::Boolean }
 }
 
 impl JoinTree {
@@ -255,11 +202,11 @@ impl JoinTree {
                 let mut columns = vec![];
                 for null in nulls.into_iter().filter(|null| !matches!(null.kind, ExprKind::Constant(0))) {
                     let (right, on) = right.copied(inputs, found, &with(null).expect("it's the condition"));
-                    columns.push(inputs.iter().map(|input| input.width()).sum());
+                    columns.push(Numbering::new(inputs).end().1);
                     inputs.push(JoinInput::Match);
                     tree = JoinTree::Other { kind: JoinKind::Mark(inputs.len() - 1), left: Box::new(tree), right: Box::new(right), on: Some(on) };
                 }
-                found.push((inputs[..input].iter().map(|input| input.width()).sum(), columns));
+                found.push((Numbering::new(inputs).columns_of(input).start, columns));
                 tree
             }
         }
@@ -268,56 +215,11 @@ impl JoinTree {
     /// The same tables again, with inputs of their own. Also returns a condition that is about these instead. What was found about them
     /// is also true for the new ones.
     fn copied(&self, inputs: &mut Vec<JoinInput>, found: &mut Vec<(usize, Vec<usize>)>, condition: &Expr) -> (JoinTree, Expr) {
-        let (tables, matches) = (self.tables(), self.matches());
-        let is_own = |input: usize| tables.contains(&input) || matches.contains(&input) || matches!(inputs[input], JoinInput::Present(table) if tables.contains(&table));
-        let own: Vec<usize> = (0..inputs.len()).filter(|input| is_own(*input)).collect();
-        let first = |inputs: &[JoinInput], number: usize| inputs[..number].iter().map(|input| input.width()).sum::<usize>();
-        let before = inputs.len();
-        let new = |input: usize| own.iter().position(|other| *other == input).map(|at| before + at);
-        let mut columns = vec![];
-        for input in &own {
-            let copy = match &inputs[*input] {
-                JoinInput::Present(table) => JoinInput::Present(new(*table).expect("it goes where its table does")),
-                copy => copy.clone(),
-            };
-            let (from, to) = (first(inputs, *input), first(inputs, inputs.len()));
-            columns.extend((0..copy.width()).map(|column| (from + column, to + column)));
-            inputs.push(copy);
-        }
-        let column = |number: usize| columns.iter().find(|(from, _)| *from == number).map_or(number, |(_, to)| *to);
-        let is_copied = |number: usize| columns.iter().any(|(from, _)| *from == number);
-        let again: Vec<_> = found.iter().filter(|(of, _)| is_copied(*of)).map(|(of, nulls)| (column(*of), nulls.iter().map(|null| column(*null)).collect())).collect();
+        let own = self.needed(inputs, &Numbering::new(inputs));
+        let copied = Copied::new(inputs, (0, 0), own);
+        let column = |number: usize| copied.column(number);
+        let again: Vec<_> = found.iter().filter(|(of, _)| copied.has_column(*of)).map(|(of, nulls)| (column(*of), nulls.iter().map(|null| column(*null)).collect())).collect();
         found.extend(again);
-        let change = |expr: &Expr| expr.map_columns(&column);
-        (self.changed(&|input| new(input).expect("it's one of these"), &change), change(condition))
-    }
-
-    /// The inputs for what its joins say about matches.
-    fn matches(&self) -> BTreeSet<usize> {
-        match self {
-            JoinTree::Table(_) => BTreeSet::new(),
-            JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.matches()).collect(),
-            JoinTree::Other { kind, left, right, .. } => {
-                let own = if let JoinKind::Mark(input) | JoinKind::In(input, _) = kind { Some(*input) } else { None };
-                left.matches().into_iter().chain(right.matches()).chain(own).collect()
-            }
-        }
-    }
-
-    /// The same tree with other numbers of inputs, and other expressions.
-    pub(super) fn changed(&self, input: &dyn Fn(usize) -> usize, expr: &dyn Fn(&Expr) -> Expr) -> JoinTree {
-        let part = |part: &JoinTree| part.changed(input, expr);
-        match self {
-            JoinTree::Table(number) => JoinTree::Table(input(*number)),
-            JoinTree::Inner { parts, on } => JoinTree::Inner { parts: parts.iter().map(part).collect(), on: on.as_ref().map(expr) },
-            JoinTree::Other { kind, left, right, on } => {
-                let kind = match kind {
-                    JoinKind::Mark(number) => JoinKind::Mark(input(*number)),
-                    JoinKind::In(number, value) => JoinKind::In(input(*number), expr(value)),
-                    kind => kind.clone(),
-                };
-                JoinTree::Other { kind, left: Box::new(part(left)), right: Box::new(part(right)), on: on.as_ref().map(expr) }
-            }
-        }
+        (self.renumbered(&|input| copied.input(input), &column), condition.map_columns(&column))
     }
 }

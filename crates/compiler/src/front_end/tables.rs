@@ -20,7 +20,7 @@ use super::{
     types, unsupported, walk::walk_mut,
     values::Rows,
 };
-use crate::{Column, Comparison, Constants, Error, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type};
+use crate::{Column, Comparison, Constants, Error, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
 use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, VisitorMut};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -381,10 +381,9 @@ impl Join<'_> {
         }
         let (mut other_left, mut other_right) = (left.clone(), right.clone());
         for side in [&mut other_left, &mut other_right] {
-            let (tree, columns) = inputs.copy(&side.tree);
+            let (tree, copied) = inputs.copy(&side.tree);
             side.tree = tree;
-            let new = |expr: &Expr| expr.map_columns(&|number| columns.get(&number).copied().unwrap_or(number));
-            side.exprs_mut().for_each(|expr| *expr = new(expr));
+            side.exprs_mut().for_each(|expr| *expr = expr.map_columns(&|column| copied.column(column)));
         }
         let part = |kind: JoinKind, mut left: Tables, mut right: Tables, inputs: &mut Inputs| -> Result<Tables> {
             let join = Join { kind: Some(kind.clone()), is_swapped: false, table: Source { of: SourceKind::Table(""), name: TableName::None, columns: vec![] }, condition: self.condition };
@@ -501,10 +500,6 @@ impl Join<'_> {
 fn exchanged(expr: &Expr, columns: &[Expr], others: &[Expr]) -> Expr {
     let other = |number: usize| columns.iter().position(|column| column.column_number() == number).map_or(number, |position| others[position].column_number());
     expr.map_columns(&other)
-}
-
-fn conditions_of(on: &Option<Expr>) -> Vec<Expr> {
-    on.iter().flat_map(|on| on.conjuncts()).cloned().collect()
 }
 
 impl<'a> Source<'a> {
@@ -677,8 +672,13 @@ impl Inputs {
         self.inputs.iter().filter(|input| matches!(input, JoinInput::Table { .. })).count()
     }
 
+    /// Of its columns.
+    fn numbering(&self) -> Numbering {
+        Numbering::starting_at(self.first, &self.inputs)
+    }
+
     fn next(&self) -> (usize, usize) {
-        (self.first.0 + self.inputs.len(), self.first.1 + self.inputs.iter().map(|input| input.width()).sum::<usize>())
+        self.numbering().end()
     }
 
     /// For more of them, whose columns get the numbers after these.
@@ -694,8 +694,7 @@ impl Inputs {
 
     /// Of all columns.
     pub fn types(&self) -> Vec<Type> {
-        let of = |input: &JoinInput| if let JoinInput::Table { schema, .. } = input { schema.columns.iter().map(|column| column.ty).collect() } else { vec![Type::Boolean] };
-        self.inputs.iter().flat_map(of).collect()
+        self.inputs.iter().flat_map(JoinInput::types).collect()
     }
 
     /// The query whose result this is, if there's nothing else.
@@ -730,12 +729,8 @@ impl Inputs {
 
     /// The numbers of all columns that belong to some tables.
     pub fn columns_of(&self, tables: &[usize]) -> BTreeSet<usize> {
-        let (first_number, mut first) = self.first;
-        let columns = self.inputs.iter().enumerate().map(|(number, input)| {
-            first += input.width();
-            (first_number + number, first - input.width()..first)
-        });
-        columns.filter(|(number, _)| tables.contains(number)).flat_map(|(_, columns)| columns).collect()
+        let numbering = self.numbering();
+        numbering.inputs().filter(|input| tables.contains(input)).flat_map(|input| numbering.columns_of(input)).collect()
     }
 
     /// The condition that a join of these has a row, although an outer join around it may not have found one.
@@ -748,50 +743,20 @@ impl Inputs {
         }
     }
 
-    /// The numbers of the inputs that a tree needs, and of their columns.
-    fn needed(&self, tree: &JoinTree) -> (Vec<usize>, Vec<usize>) {
-        let (tables, marks) = (tree.tables(), tree.marks());
-        let (mut numbers, mut columns, mut next) = (vec![], vec![], self.first.1);
-        for (number, input) in (self.first.0..).zip(&self.inputs) {
-            let is_needed = match input {
-                JoinInput::Table { .. } => tables.contains(&number),
-                JoinInput::Present(table) => tables.contains(table),
-                JoinInput::Match => marks.contains(&number),
-            };
-            if is_needed {
-                numbers.push(number);
-                columns.extend(next..next + input.width());
-            }
-            next += input.width();
-        }
-        (numbers, columns)
-    }
-
-    /// The start of a plan with only some of these. Also returns the types of its columns, and which ones they are here.
-    pub fn only(&self, tree: &JoinTree) -> (Plan, Vec<Type>, Vec<usize>) {
-        let (numbers, columns) = self.needed(tree);
-        let position = |of: &[usize], number: usize| of.binary_search(&number).expect("it's needed");
-        let mut inputs = Inputs { inputs: numbers.iter().map(|number| self.inputs[number - self.first.0].clone()).collect(), first: (0, 0) };
-        inputs.inputs.iter_mut().for_each(|input| if let JoinInput::Present(table) = input { *table = position(&numbers, *table) });
-        let types = inputs.types();
-        let tree = tree.clone().renumbered(&|number| position(&numbers, number), &|column| position(&columns, column));
-        (inputs.into_plan(tree), types, columns)
+    /// The start of a plan with only what a tree needs. Also returns the numbers that the columns have there.
+    pub fn only(&self, tree: &JoinTree) -> (Plan, Kept) {
+        let numbering = self.numbering();
+        let needed = tree.needed(&self.inputs, &numbering);
+        let kept = Kept::new(&self.inputs, numbering, |input| needed.contains(&input));
+        let tree = tree.renumbered(&|input| kept.input(input).expect("it's needed"), &|column| kept.column(column).expect("it's needed"));
+        (Inputs { inputs: kept.inputs.clone(), first: (0, 0) }.into_plan(tree), kept)
     }
 
     /// Adds what a tree reads once more. Also returns which columns are which ones there.
-    fn copy(&mut self, tree: &JoinTree) -> (JoinTree, BTreeMap<usize, usize>) {
-        let (numbers, columns) = self.needed(tree);
-        let (first, first_column) = self.next();
-        let new = |number: usize| first + numbers.binary_search(&number).expect("it's needed");
-        for number in &numbers {
-            let mut input = self.inputs[number - self.first.0].clone();
-            if let JoinInput::Present(table) = &mut input {
-                *table = new(*table);
-            }
-            self.add(input);
-        }
-        let columns: BTreeMap<usize, usize> = columns.into_iter().zip(first_column..).collect();
-        (tree.clone().renumbered(&new, &|column| columns[&column]), columns)
+    fn copy(&mut self, tree: &JoinTree) -> (JoinTree, Copied) {
+        let needed = tree.needed(&self.inputs, &self.numbering());
+        let copied = Copied::new(&mut self.inputs, self.first, needed);
+        (tree.renumbered(&|input| copied.input(input), &|column| copied.column(column)), copied)
     }
 
     /// The start of a plan.
@@ -803,7 +768,7 @@ impl Inputs {
         if self.first != (0, 0) {
             let (input, column) = self.first;
             tree = tree.renumbered(&|number| number - input, &|number| number - column);
-            self.inputs.iter_mut().for_each(|other| if let JoinInput::Present(number) = other { *number -= input });
+            self.inputs.iter_mut().for_each(|other| *other = other.with_table(|number| number - input));
         }
         match (tree, &mut self.inputs[..]) {
             (JoinTree::Table(_), [JoinInput::Table { origin, schema, .. }]) => Plan::Scan { origin: origin.clone(), schema: schema.clone() },

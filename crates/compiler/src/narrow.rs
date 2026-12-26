@@ -8,7 +8,7 @@
 //!
 //! That's only worth it if few rows of the table are left. Whoever runs the plan decides that.
 
-use crate::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Joins, Origin, Plan, Schema, Type};
+use crate::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Joins, Origin, Plan, Schema, Type, plan::Numbering};
 use std::collections::BTreeSet;
 
 /// A table of a join that can filter another one, which is the result of a subquery. Both are numbered as in [`Joins::tables`].
@@ -61,7 +61,7 @@ impl Plan {
             Plan::Join { inputs, tree } => (inputs, tree),
             _ => unreachable!("it starts with tables"),
         };
-        let first = inputs.iter().map(|input| input.width()).sum::<usize>();
+        let (_, first) = Numbering::new(&inputs).end();
         let same = |(outer, own): (&Expr, Expr)| {
             let [own, outer] = [own, outer.map_columns(&|column| column + first)].map(Expr::ordered);
             let are_null = own.clone().is_null().and(outer.clone().is_null());

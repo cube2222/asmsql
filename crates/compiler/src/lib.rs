@@ -21,7 +21,6 @@ mod joins;
 mod lines;
 mod math;
 mod narrow;
-mod nulls;
 pub mod pieces;
 mod pipeline;
 mod plan;

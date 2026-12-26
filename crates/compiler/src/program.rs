@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. This finds out which of them can do
 //! without storing their result, and which columns nobody needs.
 
-use crate::{Aggregate, Expr, ExprKind, JoinInput, KeySet, Plan, Schema, Type, WindowFunction, plan::{columns_of_keys, with_sorted_texts}};
+use crate::{Aggregate, Expr, ExprKind, KeySet, Plan, Schema, Type, WindowFunction, plan::{Numbering, columns_of_keys, with_sorted_texts}};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -247,27 +247,15 @@ impl Program {
 impl Plan {
     /// The queries whose results it reads, each with the numbers of its columns.
     fn queries(&self) -> Vec<(usize, Range<usize>)> {
-        let widths: Vec<usize> = match self.source() {
-            Plan::Join { inputs, .. } => inputs.iter().map(|input| input.width()).collect(),
-            _ => self.tables().iter().map(|(_, schema)| schema.columns.len()).collect(),
+        let columns: Vec<Range<usize>> = match self.source() {
+            Plan::Join { inputs, .. } => {
+                let numbering = Numbering::new(inputs);
+                self.numbers_of_tables().into_iter().map(|input| numbering.columns_of(input)).collect()
+            }
+            _ => self.tables().iter().map(|(_, schema)| 0..schema.columns.len()).collect(),
         };
-        let starts = widths.iter().scan(0, |next, width| Some(std::mem::replace(next, *next + width)));
-        let ranges: Vec<Range<usize>> = starts.zip(&widths).map(|(start, width)| start..start + width).collect();
-        let origin = |number: usize| match self.source() {
-            Plan::Scan { origin, .. } => Some(origin),
-            Plan::Join { inputs, .. } if let JoinInput::Table { origin, .. } = &inputs[number] => Some(origin),
-            _ => None,
-        };
-        let queries = |number: usize| origin(number).map_or(&[][..], |origin| origin.queries());
-        ranges.into_iter().enumerate().flat_map(|(number, range)| queries(number).iter().map(move |query| (*query, range.clone()))).collect()
-    }
-
-    /// What's below an operator that isn't the start.
-    fn into_input(self) -> Plan {
-        match self {
-            Plan::Scan { .. } | Plan::Join { .. } => unreachable!("nothing is below a table"),
-            Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => *input,
-        }
+        let queries = |((origin, _), columns): ((&Origin, &Schema), Range<usize>)| origin.queries().iter().map(|query| (*query, columns.clone())).collect::<Vec<_>>();
+        self.tables().into_iter().zip(columns).flat_map(queries).collect()
     }
 
     /// The same rows, but only those for which some conditions are true. They are about these of its columns. If that's not possible
@@ -288,7 +276,7 @@ impl Plan {
         let Plan::Project { input, columns } = inner else { unreachable!("the front end picks columns at the end") };
         let of_inner = |expr: &Expr| expr.with_columns(&|number| columns[number].clone());
         let mut below = (**input).clone();
-        let mut above = operators(self);
+        let mut above = self.operators();
         let only_picks = |operator: &Plan| matches!(operator, Plan::Limit { .. } | Plan::Project { .. });
         let (mut limit, mut sort) = (None, None);
         if let Plan::Limit { offset, rows, .. } = below {
@@ -297,19 +285,19 @@ impl Plan {
                 return None;
             }
             limit = Some((offset, rows));
-            below = below.into_input();
+            below = below.into_input().expect("it's not a table");
         }
         if let Plan::Sort { ref keys, .. } = below {
             let keeps_order = above.iter().all(|operator| only_picks(operator) || matches!(operator, Plan::Filter { .. }));
             sort = (keeps_order || limit.is_some()).then(|| keys.clone());
-            below = below.into_input();
+            below = below.into_input().expect("it's not a table");
         }
-        if operators(&below).iter().any(|operator| matches!(operator, Plan::Window { .. })) {
+        if below.operators().iter().any(|operator| matches!(operator, Plan::Window { .. })) {
             return if limit.is_none() { below.window_with(&above, columns) } else { None };
         }
         // Values that are sorted have to come from a table.
         let sorts_values = |operator: &&Plan| matches!(operator, Plan::Aggregate { aggregates, sets, .. } if with_sorted_texts(aggregates, sets).iter().any(Aggregate::sorts_values));
-        if above.iter().any(sorts_values) && operators(&below).iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) {
+        if above.iter().any(sorts_values) && below.operators().iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) {
             return None;
         }
         let mut plan = below;
@@ -328,13 +316,7 @@ impl Plan {
             }
             plan = Plan::Limit { input: Box::new(plan), offset, rows };
         }
-        // Up to the first one that has columns of its own.
-        let mut is_inner = true;
-        for operator in above {
-            plan = if is_inner { operator.again(plan, &of_inner) } else { operator.again(plan, &Expr::clone) };
-            is_inner &= !operator.has_own_columns();
-        }
-        Some(plan)
+        Some(plan.then(&above, &of_inner))
     }
 
     /// Window functions, which may have a filter, together with what comes after them. `columns` are the ones of the query that they are in.
@@ -377,41 +359,10 @@ impl Plan {
         let kept = others.iter().map(|expr| expr.with_columns(&|number| kept[number].clone())).collect();
         let window = Plan::Window { input, kept, keys, functions }.filtered(condition);
         let input = match limit {
-            Some(limit) => limit.again(window, &Expr::clone),
+            Some(limit) => window.then(&[limit], &Expr::clone),
             None => window,
         };
         Some(Plan::Project { input: Box::new(input), columns: outputs })
-    }
-
-    /// The same operator over another input, and with other expressions.
-    pub(crate) fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
-        let input = Box::new(input);
-        let all = |exprs: &[Expr]| exprs.iter().map(change).collect();
-        match self {
-            Plan::Scan { .. } | Plan::Join { .. } => unreachable!("they don't have an input"),
-            Plan::Filter { predicate, .. } => Plan::Filter { input, predicate: change(predicate) },
-            Plan::Aggregate { keys, sets, aggregates, .. } => {
-                Plan::Aggregate { input, keys: all(keys), sets: sets.clone(), aggregates: aggregates.iter().map(|aggregate| aggregate.map(change)).collect() }
-            }
-            Plan::Window { kept, keys, functions, .. } => {
-                let functions = functions.iter().map(|function| function.map(change)).collect();
-                Plan::Window { input, kept: all(kept), keys: keys.iter().map(|key| key.map(change)).collect(), functions }
-            }
-            Plan::Sort { keys, first_of_each, .. } => Plan::Sort { input, keys: keys.iter().map(|key| key.map(change)).collect(), first_of_each: *first_of_each },
-            Plan::Limit { offset, rows, .. } => Plan::Limit { input, offset: *offset, rows: *rows },
-            Plan::Project { columns, .. } => Plan::Project { input, columns: all(columns) },
-        }
-    }
-
-    /// The same where the columns of the table have numbers that are larger by this.
-    pub(crate) fn moved(&self, by: usize) -> Plan {
-        let moved = |expr: &Expr| expr.map_columns(&|number| number + by);
-        let (mut plan, mut is_about_table) = (self.source().clone(), true);
-        for operator in operators(self) {
-            plan = if is_about_table { operator.again(plan, &moved) } else { operator.again(plan, &Expr::clone) };
-            is_about_table &= !operator.has_own_columns();
-        }
-        plan
     }
 
     /// Only the rows for which this is true as well. It's for the columns of the plan, which has no limit. What it says about the keys
@@ -566,16 +517,6 @@ impl Plan {
     }
 }
 
-/// All operators but the tables, starting with the one next to them.
-pub(crate) fn operators(plan: &Plan) -> Vec<&Plan> {
-    let mut all = match plan {
-        Plan::Scan { .. } | Plan::Join { .. } => return vec![],
-        Plan::Filter { input, .. } | Plan::Aggregate { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => operators(input),
-    };
-    all.push(plan);
-    all
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,7 +539,7 @@ mod tests {
             _ => "Join",
         };
         let name = |operator: &&Plan| format!("{operator:?}").split(' ').next().unwrap().to_string();
-        [start.to_string()].into_iter().chain(operators(plan).iter().map(name)).collect::<Vec<_>>().join(" ")
+        [start.to_string()].into_iter().chain(plan.operators().iter().map(name)).collect::<Vec<_>>().join(" ")
     }
 
     #[test]
@@ -622,7 +563,7 @@ mod tests {
         let program = program("SELECT n FROM (SELECT k, count(*) AS n, max(x) AS most FROM a GROUP BY k LIMIT 5) AS t WHERE n > 5");
         let query = program.queries.iter().find(|query| query.uses == 1).unwrap();
         assert_eq!(query.outputs, [1]);
-        let Some(Plan::Aggregate { aggregates, .. }) = operators(&query.plan).into_iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) else { panic!("{query:?}") };
+        let Some(Plan::Aggregate { aggregates, .. }) = query.plan.operators().into_iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) else { panic!("{query:?}") };
         assert_eq!(aggregates.len(), 1);
     }
 
@@ -649,7 +590,7 @@ mod tests {
         let sets = |condition: &str| {
             let program = program(&format!("SELECT * FROM (SELECT k, x, count(*) AS n FROM a GROUP BY CUBE (k, x)) AS t WHERE {condition}"));
             let plan = &program.queries[program.root].plan;
-            let Some(Plan::Aggregate { sets, .. }) = operators(plan).into_iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) else { panic!("{plan:?}") };
+            let Some(Plan::Aggregate { sets, .. }) = plan.operators().into_iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) else { panic!("{plan:?}") };
             (shape(&program, program.root), sets.iter().map(|set| set.iter().map(|key| ["k", "x"][*key]).collect::<String>()).collect::<Vec<_>>().join(" "))
         };
         let before = |sets: &str| ("Scan Filter Aggregate Project".to_string(), sets.to_string());

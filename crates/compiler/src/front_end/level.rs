@@ -138,11 +138,11 @@ impl Level {
             let needed = keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
             self.store(context, needed);
         }
-        let (rows, _, columns) = self.inputs.borrow().only(&self.tree.borrow());
+        let (rows, kept) = self.inputs.borrow().only(&self.tree.borrow());
         if keeps_order {
             self.inputs.borrow_mut().keep_order();
         }
-        let own = |expr: &Expr| expr.map_columns(&|column| columns.binary_search(&column).expect("it's a column of these rows"));
+        let own = |expr: &Expr| expr.map_columns(&|column| kept.column(column).expect("it's a column of these rows"));
         let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
         let groups = Plan::Aggregate {
             input: Box::new(rows),
@@ -224,9 +224,9 @@ impl Level {
         let needed = names.iter().flat_map(|(_, expr)| expr.column_numbers()).max().unwrap_or(0);
         if self.is_part {
             // This reads them once more.
-            let (plan, types, columns) = self.inputs.borrow().only(&self.tree.borrow());
-            let query = context.add(Query::of_all(plan, &types));
-            return context.different_values(query, &|column| columns.binary_search(&column).expect("it's a column of these rows"), names);
+            let (plan, kept) = self.inputs.borrow().only(&self.tree.borrow());
+            let query = context.add(Query::of_all(plan, kept.types()));
+            return context.different_values(query, &|column| kept.column(column).expect("it's a column of these rows"), names);
         }
         let first = self.inputs.borrow().first().1;
         let (query, _) = self.store(context, needed);

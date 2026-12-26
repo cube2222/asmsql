@@ -168,10 +168,21 @@ impl<'a> Asked<'_, 'a> {
                 let left = Left { table: last.table, checked: [&last.lookups[..], &last.filters].concat() };
                 // If a sample is cheaper than finding the rows with the same values, it's worth it to know whether that pays off.
                 let to_find: usize = TO_FIND * all.iter().filter(|rows| !rows.are_different).map(|rows| compiler::find_finished(rows.table, finished).rows).sum::<usize>();
-                let rows = if self.price(std::slice::from_ref(&left)) < to_find { self.about(&[left])[0] } else { self.most(&left) as f64 };
+                let rows = if self.price(std::slice::from_ref(&left)) < to_find { self.about(&[left])[0] } else { self.guess(last, &left) };
                 joins.worth_grouping(all, rows, finished)
             }
         }
+    }
+
+    /// About how many rows of the last table are left, without a sample. Of those that are looked up, as many should have a match as there are rows
+    /// left of the other table.
+    fn guess(&self, last: &Stage, left: &Left) -> f64 {
+        let Run { joins, finished, .. } = self.run;
+        let share = |other: &usize| {
+            let (rows, all) = (compiler::find_finished(*other, finished).rows, joins.tables[*other].schema.estimated_rows);
+            if joins.needs_match(last.table, *other) == Some(true) { (rows as f64 / all.max(1) as f64).min(1.0) } else { 1.0 }
+        };
+        self.most(left) as f64 * last.lookups.iter().map(share).product::<f64>()
     }
 
     /// Whether it takes a sample to say something about these rows. If it's all of them, there's no need for that.

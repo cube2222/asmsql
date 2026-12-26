@@ -41,7 +41,7 @@ pub struct GroupedRows {
 }
 
 /// Finding the rows with the same values takes about as long as grouping them. So there have to be at least this many times as many rows to
-/// group.
+/// group. That's from a grid on Graviton5, with 10M rows and tables of 1,000 to 1M, so other CPUs may need another number.
 const ENOUGH_ROWS: f64 = 2.0;
 
 impl Joins {

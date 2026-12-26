@@ -16,7 +16,18 @@
 //!
 //! Medians need the values in the middle of each group. For these, all rows are sorted by the keys and the value, next to the groupings of the
 //! first stage. The few that are left after that are also parts with one value for the second stage, where the median is halfway between the
-//! smallest and the largest one of them. See [`Middle`].
+//! smallest and the largest one of them. See [`SortedGroups`].
+//!
+//! `string_agg` works in the same way, only that the texts of all rows of a group are put together after sorting, so that a single row is left. If each
+//! text only counts once, the rows are grouped by the keys and the text first, and then these groups are sorted by where they came first:
+//!
+//! ```text
+//! SELECT k, string_agg(DISTINCT x, ','), sum(z) FROM t GROUP BY k
+//!
+//!        ┌─→ by k and x, with the first place ─→ sorted by k and place ─→ put together ─┐
+//! table ─┤                                                                              ├─→ by k: text, sum(z) ─→ result
+//!        └─→ by k, with sum(z) ─────────────────────────────────────────────────────────┘
+//! ```
 //!
 //! With several sets of keys, as in `ROLLUP`, there's all of that for each of them. But only the largest one gets the rows of the table, and the
 //! parts of all others are merged from those of a larger one, see [`sets`]. In the end, the groups of all of them are rows of the same result, or
@@ -31,25 +42,30 @@ use super::{
     states::{Extreme, Kept, Key, State, Stored, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, KeySet, Loop, Merge, Middle, Next, Output, OverTable, Pipeline, Result, RunningGroups, Step, TextFunction, Type, Value, Ways};
+use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
 pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask: u32, running: Option<RunningKey>) -> Result<Grouped> {
     let mut levels: Vec<Level> = vec![];
     let mut facts = table.facts();
-    let mut middles = vec![];
+    let mut sorted = vec![];
     // The levels that get the rows of the table, and those whose groups are the rows of the next query.
     let (mut from_table, mut ends): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
     for query in queries {
         let is_first = levels.is_empty();
         let added = Level::add(query, &facts, &mut levels)?;
         if !added.values.is_empty() && !is_first {
-            return Err(Error::Unsupported("the median of something about groups, in the same query".into()));
+            return Err(Error::Unsupported("sorted values of groups, in the same query".into()));
         }
-        for MiddleValue { value, is_distinct, parts, to } in added.values {
+        for SortedValue { value, kind, from, parts, to } in added.values {
             let level = &levels[to];
-            middles.push((to, output::middle(&level.query.keys, &value, is_distinct, &facts, table, |left| level.over_table(left, Some(&parts), hash_mask))));
+            let then = |left: &mut Table| level.over_table(left, Some(&parts), hash_mask);
+            sorted.push((to, match (kind, from) {
+                (Sorted::Middle { is_distinct }, _) => output::middle(&level.query.keys, &value, is_distinct, &facts, table, then),
+                (Sorted::Text(of), None) => output::concat(&level.query.keys, &of, &facts, table, then),
+                (Sorted::Text(of), Some(from)) => output::concat_of_groups(from, levels[from].complete(), &of.separator, order_of_groups(&of, &levels[from].query), then),
+            }));
         }
         for end in ends {
             levels[end].next.extend(added.first.iter().map(|to| Edge { to: *to, parts: None }));
@@ -62,9 +78,12 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
 
     // Each one has to wait for all that it gets something from. These have smaller numbers.
     let mut stages = vec![0; levels.len()];
-    middles.iter().for_each(|(to, _)| stages[*to] = 1);
+    let groups_to_sort = |(to, sorted): &(usize, SortedGroups)| if let RowsToSort::OfGroups { from, .. } = sorted.rows { Some((from, *to)) } else { None };
+    let through_sorting: Vec<(usize, usize)> = sorted.iter().filter_map(groups_to_sort).collect();
+    sorted.iter().for_each(|(to, _)| stages[*to] = 1);
     for (number, level) in levels.iter().enumerate() {
-        level.next.iter().for_each(|edge| stages[edge.to] = stages[edge.to].max(stages[number] + 1));
+        let next = level.next.iter().map(|edge| edge.to).chain(through_sorting.iter().filter(|(from, _)| *from == number).map(|(_, to)| *to));
+        next.for_each(|to| stages[to] = stages[to].max(stages[number] + 1));
     }
     let mut order: Vec<usize> = (0..levels.len()).collect();
     order.sort_by_key(|number| stages[*number]);
@@ -85,12 +104,17 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
         stage: stages[number],
         rows: ends.iter().zip(&mut rows).filter(|(end, _)| **end == number).map(|(_, rows)| std::mem::take(rows)).collect(),
         // The ones after it need complete groups if these are rows for them, or if each value counts once.
-        passes_on: !ends.contains(&number) && levels[number].next.iter().all(|edge| edge.parts.as_ref().is_some_and(|parts| parts.value.is_none())),
+        passes_on: !ends.contains(&number)
+            && levels[number].next.iter().all(|edge| edge.parts.as_ref().is_some_and(|parts| parts.value.is_none()))
+            && through_sorting.iter().all(|(from, _)| *from != number),
         ..levels[number].grouping(&levels, &place, hash_mask, running)
     });
     let groupings = groupings.collect();
-    let middles = middles.into_iter().map(|(to, middle)| Middle { to: place(to), ..middle }).collect();
-    Ok(Grouped { scan, middles, groupings, enough, table: group_table, output })
+    let sorted = sorted.into_iter().map(|(to, sorted)| {
+        let rows = if let RowsToSort::OfGroups { from, rows } = sorted.rows { RowsToSort::OfGroups { from: place(from), rows } } else { sorted.rows };
+        SortedGroups { to: place(to), rows, ..sorted }
+    }).collect();
+    Ok(Grouped { scan, sorted, groupings, enough, table: group_table, output })
 }
 
 /// A grouping, before its pipelines are made.
@@ -122,22 +146,60 @@ struct Parts {
     value: Option<usize>,
 }
 
-/// A value of which only those in the middle are needed.
-struct MiddleValue {
+/// A value that has to be sorted. Then little is left of each group.
+struct SortedValue {
     value: Expr,
-    is_distinct: bool,
+    kind: Sorted,
+    /// The level whose groups are sorted, if these aren't the rows of the table.
+    from: Option<usize>,
+    /// What's left as parts of groups, and the level that they go to.
     parts: Parts,
-    /// The level that they go to.
     to: usize,
 }
 
 /// What values have to go through before they can be aggregated.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Before {
     /// Each of them comes only once.
     Distinct,
-    /// Only the ones in the middle of a group are left.
+    Sorted(Sorted),
+}
+
+/// What's left of sorted values.
+#[derive(Clone, PartialEq)]
+enum Sorted {
+    /// The ones in the middle of a group.
     Middle { is_distinct: bool },
+    /// A single text with all of them.
+    Text(TextOfRows),
+}
+
+impl Sorted {
+    /// If each text only counts once, a grouping finds these first.
+    fn different_texts(&self) -> Option<&TextOfRows> {
+        if let Sorted::Text(of) = self { Some(of).filter(|of| of.is_distinct) } else { None }
+    }
+}
+
+/// What's needed for the order of texts that only count once: these are the aggregates of a grouping by the keys and the text.
+fn aggregates_for_order(of: &TextOfRows) -> Vec<Aggregate> {
+    let others = of.order.iter().map(|key| &key.expr).filter(|expr| **expr != of.text);
+    // All of them are the same. If they don't decide, it's the place where the text comes first.
+    let mut aggregates: Vec<Aggregate> = others.chain([&Expr::place()]).cloned().map(Aggregate::Min).collect();
+    if of.order.iter().any(|key| key.expr == of.text) {
+        aggregates.pop();
+    }
+    aggregates
+}
+
+/// The same order in terms of the columns of these groups.
+fn order_of_groups(of: &TextOfRows, query: &Query) -> Vec<SortKey> {
+    let aggregate = |number: usize| Expr::column(query.keys.len() + number, query.aggregates[number].ty());
+    let text = Expr::column(query.keys.len() - 1, Type::Text);
+    let mut others = (0..query.aggregates.len()).map(aggregate);
+    let mut order: Vec<SortKey> = of.order.iter().map(|key| SortKey { expr: if key.expr == of.text { text.clone() } else { others.next().expect("it's one of them") }, ..*key }).collect();
+    order.extend(others.map(|expr| SortKey { expr, descending: false, nulls_first: false }));
+    order
 }
 
 /// What's known about the levels of a query, once these are there.
@@ -145,7 +207,7 @@ struct Added {
     /// Those that get its rows.
     first: Vec<usize>,
     /// What the last ones need in addition to that.
-    values: Vec<MiddleValue>,
+    values: Vec<SortedValue>,
     /// Those whose groups are the ones of the query. If the same set of keys is there twice, so is its level.
     ends: Vec<usize>,
     /// About its groups.
@@ -179,10 +241,13 @@ impl Level {
         let is_plain = |state: &&State| state.columns().iter().all(|number| *number < facts.bounds.len());
         let plain: Vec<State> = states.iter().filter(is_plain).cloned().collect();
         let is_distinct = |value: &&(Expr, Before)| value.1 == Before::Distinct;
+        let different_texts = |value: &(Expr, Before)| if let Before::Sorted(sorted) = &value.1 { sorted.different_texts().cloned() } else { None };
+        let texts: Vec<(Expr, TextOfRows)> = values.iter().filter_map(|value| Some((column(value), different_texts(value)?))).collect();
         let mut distinct: Vec<Option<&(Expr, Before)>> = values.iter().filter(is_distinct).map(Some).collect();
-        // Rows without a value aren't sorted for a median, so then something else has to know all groups.
+        // Rows without a value aren't sorted, so then something else has to know all groups.
         let has_all_groups = query.keys.is_empty() || values.iter().any(|(value, _)| !facts.bounds(value).nullable);
-        if distinct.is_empty() && !values.is_empty() && !(plain.is_empty() && has_all_groups) {
+        let needs_others = distinct.is_empty() && !values.is_empty() && !(plain.is_empty() && has_all_groups);
+        if needs_others && texts.is_empty() {
             distinct.push(None);
         }
         let keys_of = |set: &KeySet| -> Vec<Expr> { set.iter().map(|number| query.keys[*number].clone()).collect() };
@@ -206,6 +271,26 @@ impl Level {
                 levels.push(Level { query, facts: facts.clone(), stored, view: None, is_part: true, next: vec![] });
                 own.push(new);
             }
+            // The groups of these are sorted once they are complete. If nothing else does it, the first ones also have everything that is plain.
+            for (number, (_, of)) in texts.iter().enumerate() {
+                let keys: Vec<Expr> = keys_of(&node.keys).into_iter().chain([of.text.clone()]).collect();
+                let present = Expr::column(keys.len() - 1, Type::Text).is_present();
+                let having = Some(present).filter(|_| facts.bounds(&of.text).nullable);
+                let query = Query { keys, sets: vec![], aggregates: aggregates_for_order(of), having };
+                let mut states = self::states(&query, facts);
+                if needs_others && number == 0 {
+                    let others: Vec<State> = plain.iter().filter(|state| !states.contains(state)).cloned().collect();
+                    states.extend(others);
+                }
+                let stored = Stored::grouped(&query.keys, states, facts, &[State::Rows])?;
+                let new = levels.len();
+                match node.from {
+                    Some(from) => levels[parts[from][distinct.len() + number]].add_parts_of(new),
+                    None => first.push(new),
+                }
+                levels.push(Level { query, facts: facts.clone(), stored, view: None, is_part: true, next: vec![] });
+                own.push(new);
+            }
             parts.push(own);
         }
 
@@ -221,7 +306,7 @@ impl Level {
             // Some groups may start with a value that nothing else is counted with.
             _ => vec![],
         };
-        let (mut wholes, mut ends, mut middles): (Vec<usize>, Vec<usize>, Vec<MiddleValue>) = (vec![], vec![], vec![]);
+        let (mut wholes, mut ends, mut sorted): (Vec<usize>, Vec<usize>, Vec<SortedValue>) = (vec![], vec![], vec![]);
         for (number, node) in nodes.iter().enumerate() {
             let new = levels.len();
             wholes.push(new);
@@ -239,22 +324,28 @@ impl Level {
             for (part, value) in parts[number].iter().zip(&distinct) {
                 levels[*part].next.push(Edge { to: new, parts: Some(parts_with(&own.keys, *value)) });
             }
+            if let Some((_, of)) = texts.first().filter(|_| needs_others) {
+                let names = own.keys.iter().chain([&of.text]).cloned().collect();
+                levels[parts[number][distinct.len()]].next.push(Edge { to: new, parts: Some(Parts { names, value: None }) });
+            }
             match node.from {
                 _ if !values.is_empty() => {}
                 Some(from) => levels[wholes[from]].add_parts_of(new),
                 None => first.push(new),
             }
             for value in &values {
-                let Before::Middle { is_distinct } = value.1 else { continue };
+                let Before::Sorted(kind) = &value.1 else { continue };
+                let name = column(value);
+                let from = texts.iter().position(|(other, _)| *other == name).map(|position| parts[number][distinct.len() + position]);
                 let parts = parts_with(&own.keys, Some(value));
                 // These rows have the order of floats instead.
                 let parts = Parts { names: parts.names.into_iter().map(Expr::ordered).collect(), ..parts };
-                middles.push(MiddleValue { value: value.0.clone(), is_distinct, parts, to: new });
+                sorted.push(SortedValue { value: value.0.clone(), kind: kind.clone(), from, parts, to: new });
             }
             levels.push(Level { query: own, facts: all.clone(), stored, view, is_part: false, next: vec![] });
             ends.extend(repeat_n(new, node.copies));
         }
-        Ok(Added { first, values: middles, ends, facts: of_groups })
+        Ok(Added { first, values: sorted, ends, facts: of_groups })
     }
 
     /// Another level gets all of its groups by merging these.
@@ -357,7 +448,10 @@ impl Level {
 impl Aggregate {
     /// The value that something has to happen to first, if there is one.
     fn value_before(&self) -> Option<(Expr, Before)> {
-        let middle = self.middle_value().map(|(value, is_distinct)| (value.clone(), Before::Middle { is_distinct }));
+        if let Aggregate::Concat(of) = self {
+            return Some((of.text.clone(), Before::Sorted(Sorted::Text((**of).clone()))));
+        }
+        let middle = self.middle_value().map(|(value, is_distinct)| (value.clone(), Before::Sorted(Sorted::Middle { is_distinct })));
         middle.or_else(|| self.distinct_value().map(|value| (value.clone(), Before::Distinct)))
     }
 
@@ -379,6 +473,8 @@ impl Aggregate {
             Aggregate::Spread { kind, .. } => Aggregate::Spread { of: value, kind: *kind },
             Aggregate::Middle { upper: false, .. } => Aggregate::Min(value),
             Aggregate::Middle { upper: true, .. } => Aggregate::Max(value),
+            // There's only one left.
+            Aggregate::Concat(_) => Aggregate::Max(value),
             _ => unreachable!("it makes no difference for the others"),
         }
     }

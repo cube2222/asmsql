@@ -61,6 +61,8 @@ pub struct Results {
     pub strings: Vec<Option<Vec<u8>>>,
     /// Whether each row has a result that isn't null, if that was written down.
     pub valid: Vec<bool>,
+    /// The place of the first row in the table.
+    pub place: u64,
 }
 
 impl Pipeline {
@@ -155,6 +157,7 @@ impl Row<'_> {
                 Step::Larger { out, left, right } => (out, Some(number(left).max(number(right)))),
                 Step::Smaller { out, left, right } => (out, Some(number(left).min(number(right)))),
                 Step::BufferedHash(out) => (out, self.hash),
+                Step::Place(out) => (out, Some(results.place as i64 + self.row as i64)),
                 Step::Constant { out, value, .. } => (out, Some(*value)),
                 Step::Text { out, text, rest } => (out, Some(if *rest { text.text().rest } else { text.text().first } as i64)),
                 Step::Null { out } => (out, None),

@@ -176,6 +176,8 @@ struct Generator<'a> {
     output: Option<Var<P>>,
     /// Where the numbers of rows go, and how many there are so far.
     buffer: Option<(Var<P>, Var<X>)>,
+    /// Of the first row in the table.
+    place: Option<Var<X>>,
     /// Where new strings go.
     strings: Option<Var<P>>,
     /// Where the bits go that say which rows aren't null, and those of the last 64 rows.
@@ -245,6 +247,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         (pointer(f, offset_of!(GroupState, rows)), f.variable(none))
     });
 
+    let place = uses(|s| matches!(s, Step::Place(_))).then(|| number(f, offset_of!(GroupState, place)));
     let strings = uses(|s| matches!(s, Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, strings)));
     let valid = uses(|s| matches!(s, Step::Concat { .. } | Step::Valid(_))).then(|| {
         let none = f.mov_x_imm(0);
@@ -330,7 +333,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, strings, valid, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, strings, valid, bound, cells, values,
         vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -538,6 +541,10 @@ impl Generator<'_> {
             Step::BufferedHash(out) => {
                 let Position::Batch { index, hashes: Some(hashes), .. } = self.position else { unreachable!("only rows have a buffered hash") };
                 (out, some(f.ldr_w_at(hashes, index)))
+            }
+            Step::Place(out) => {
+                let Position::Batch { row, .. } = self.position else { unreachable!("only rows of a table have a place") };
+                (out, some(f.add_x(self.place.unwrap(), row)))
             }
             Step::Field { out, field } => {
                 let (Position::Group(group) | Position::Pointer { row: group, .. } | Position::Slot { row: group, .. } | Position::Numbered { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };

@@ -17,6 +17,7 @@ mod firsts;
 mod middles;
 mod part;
 mod parts;
+mod text_groups;
 mod texts;
 mod windows;
 
@@ -30,6 +31,7 @@ use crate::{
 use compiler::{GroupState, Order, Place, SortState, Sorter};
 pub use firsts::firsts;
 pub use middles::middles;
+pub use text_groups::text_groups;
 pub use windows::windows;
 use part::{Sorted, Sorting};
 use parts::{Part, split};

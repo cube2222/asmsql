@@ -146,6 +146,7 @@ fn functions_of_text() {
     let list = |sql: &str| column(&columns, &format!("SELECT {sql} FROM t")).map(|values| values.join("|"));
     for (sql, expected) in [
         ("trim(s)", "aéb|NULL||hello wORLD|a,,b,c|the quick brown fox, which jumps over the lazy dog"),
+        ("date('2020-02-0' || i || ' 10:00')", "2020-02-01|2020-02-02|NULL|2020-02-04|2020-02-05|2020-02-06"),
         ("ltrim(s) || '.'", "aéb.|NULL|.|hello wORLD  .|a,,b,c.|the quick brown fox, which jumps over the lazy dog."),
         ("trim(both 'até' from s)", "b|NULL||  hello wORLD  |,,b,c|he quick brown fox, which jumps over the lazy dog"),
         ("trim(trailing 'gb' from s)", "aé|NULL||  hello wORLD  |a,,b,c|the quick brown fox, which jumps over the lazy do"),

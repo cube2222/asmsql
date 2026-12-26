@@ -378,7 +378,7 @@ impl WindowFunction {
                 let number = if let WindowPlace::Nth(number) = place { Some(number) } else { None };
                 [value].into_iter().chain(number).chain(frame.exprs()).collect()
             }
-            WindowValue::Aggregate(aggregate, frame) => aggregate.value().into_iter().chain(frame.exprs()).collect(),
+            WindowValue::Aggregate(aggregate, frame) => aggregate.exprs().into_iter().chain(frame.exprs()).collect(),
             _ => vec![],
         }
     }
@@ -607,7 +607,7 @@ impl Plan {
             Plan::Scan { .. } | Plan::Limit { .. } => vec![],
             Plan::Join { tree, .. } => tree.exprs(),
             Plan::Filter { predicate, .. } => vec![predicate],
-            Plan::Aggregate { keys, aggregates, .. } => keys.iter().chain(aggregates.iter().filter_map(Aggregate::value)).collect(),
+            Plan::Aggregate { keys, aggregates, .. } => keys.iter().chain(aggregates.iter().flat_map(Aggregate::exprs)).collect(),
             Plan::Window { kept, keys, functions, .. } => kept.iter().chain(keys.iter().map(|key| &key.expr)).chain(functions.iter().flat_map(WindowFunction::exprs)).collect(),
             Plan::Sort { keys, .. } => keys.iter().map(|key| &key.expr).collect(),
             Plan::Project { columns, .. } => columns.iter().collect(),
@@ -670,6 +670,9 @@ pub enum ExprKind {
     /// Of several values, of which the first ones are text and all others whole numbers. If some of them are constants, it can be an `OfText` instead,
     /// see [`Expr::of_row`].
     OfRow { function: RowFunction, values: Vec<Expr> },
+    /// A number for the row of the table, which is larger for each row that comes later. The build of a query adds this where the order of the table matters.
+    /// See [`GroupState::place`](crate::GroupState::place).
+    Place,
     /// The constant that isn't there, of any type.
     Null,
     /// A value that isn't known yet: the one of a subquery that has to run first. While a subquery is looked at, it's also one from
@@ -724,6 +727,11 @@ impl Expr {
 
     pub fn text(text: &[u8]) -> Expr {
         Expr { ty: Type::Text, kind: ExprKind::Text(ConstantText::new(text)) }
+    }
+
+    /// See [`ExprKind::Place`].
+    pub fn place() -> Expr {
+        Expr { ty: Type::Int64, kind: ExprKind::Place }
     }
 
     pub fn null(ty: Type) -> Expr {
@@ -1058,7 +1066,7 @@ impl Expr {
     /// The expressions that it's made of, one level down.
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
-            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => vec![],
+            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => vec![],
             ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } => parts.iter().collect(),
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
@@ -1081,7 +1089,7 @@ impl Expr {
         }
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
-            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => self.kind.clone(),
+            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
             ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::Extreme { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
@@ -1153,6 +1161,7 @@ impl Expr {
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Text(_) => self.ty.limits(),
             ExprKind::Null => Bounds::NULL,
+            ExprKind::Place => Bounds::new(0, LAST_PLACE),
             ExprKind::Unknown => Bounds { nullable: true, ..self.ty.limits() },
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
             ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.results(bounds[0], bounds[1]).within(self.ty.limits()) },
@@ -1291,7 +1300,7 @@ impl Expr {
     /// from several columns. Each of them once.
     pub fn inputs(&self) -> Vec<&Expr> {
         self.find(|expr| match &expr.kind {
-            ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } => true,
+            ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::Place => true,
             ExprKind::Rest(text) => !matches!(text.kind, ExprKind::Text(_)),
             _ => expr.compares_texts(),
         })
@@ -1408,6 +1417,11 @@ impl Expr {
         }
     }
 }
+
+/// The largest [`ExprKind::Place`]: the number of the morsel comes before that of the row in there.
+pub const LAST_PLACE: i64 = (1 << (PLACES_IN_MORSEL + 20)) - 1;
+/// How many bits the second one of these has.
+pub const PLACES_IN_MORSEL: u32 = 32;
 
 /// Compares text with a constant.
 fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
@@ -1798,12 +1812,27 @@ pub enum Aggregate {
     Middle { of: Expr, upper: bool },
     /// A count, a sum, an average, a spread or a middle where each value only counts once.
     Distinct(Box<Aggregate>),
+    /// Puts the text of all rows together, see [`TextOfRows`].
+    Concat(Box<TextOfRows>),
+}
+
+/// The texts of all rows where it isn't null, one after the other. Null if there are none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextOfRows {
+    pub text: Expr,
+    /// Comes between any two of them.
+    pub separator: ConstantText,
+    /// Whether the same text only counts once, where it comes first.
+    pub is_distinct: bool,
+    /// Where that doesn't decide, they come in the order of the table. If each text only counts once, all of these are the same for the same text.
+    pub order: Vec<SortKey>,
 }
 
 impl Aggregate {
     pub fn ty(&self) -> Type {
         match self {
             Aggregate::Distinct(of) => of.ty(),
+            Aggregate::Concat(_) => Type::Text,
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
@@ -1819,7 +1848,14 @@ impl Aggregate {
             Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) => Some(value),
             Aggregate::Spread { of, .. } | Aggregate::Middle { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
+            Aggregate::Concat(of) => Some(&of.text),
         }
+    }
+
+    /// What it's calculated from.
+    pub fn exprs(&self) -> Vec<&Expr> {
+        let order = if let Aggregate::Concat(of) = self { &of.order[..] } else { &[] };
+        self.value().into_iter().chain(order.iter().map(|key| &key.expr)).collect()
     }
 
     /// The same about something else.
@@ -1834,6 +1870,10 @@ impl Aggregate {
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
             Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),
+            Aggregate::Concat(of) => {
+                let order = of.order.iter().map(|key| key.map(change)).collect();
+                Aggregate::Concat(Box::new(TextOfRows { text: change(&of.text), order, ..(**of).clone() }))
+            }
         }
     }
 
@@ -1852,6 +1892,17 @@ impl Aggregate {
             Aggregate::Distinct(aggregate) => aggregate.middle_value().map(|(of, _)| (of, true)),
             _ => None,
         }
+    }
+
+    /// Whether it needs all values at once: to sort them, or to find out which ones are the same. For all others, it's enough to go through the
+    /// rows in any order, and to keep a few numbers.
+    pub fn needs_all_values(&self) -> bool {
+        matches!(self, Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_))
+    }
+
+    /// Whether the values have to be sorted.
+    pub fn sorts_values(&self) -> bool {
+        self.middle_value().is_some() || matches!(self, Aggregate::Concat(_))
     }
 
     /// The value of which each one only counts once.

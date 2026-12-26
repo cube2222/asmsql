@@ -46,11 +46,11 @@ pub use joins::{ByRow, Estimates, Finished, GroupedRows, JoinKey, JoinRule, Join
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
-    KeyRows, KeyText, Kind, Layout, Lookup, Loop, Made, MadeOf, Merge, Middle, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeEnd, RangeFilter, RowFilter, RunningGroups, Scan, Select, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
+    KeyRows, KeyText, Kind, Layout, Lookup, Loop, LeftOfGroup, Made, MadeOf, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
+    Pipelines, RangeEnd, RangeFilter, RowFilter, RowsToSort, RunningGroups, Scan, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, Schema, SortKey, Spread, TextCondition, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, PLACES_IN_MORSEL, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use narrow::Narrowing;
@@ -60,8 +60,8 @@ pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, Snapp
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::json as json_values;
 pub use text::{
-    Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pad, Pattern, Regex, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork,
-    Trim, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
+    Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pad, Pattern, Regex, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
+    Trim, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text, text_of,
 };
 pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};
 pub use best::{BestFn, BestOfGroups, BestState, Ties};

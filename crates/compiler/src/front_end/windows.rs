@@ -478,8 +478,8 @@ impl Call {
                 return unsupported(&expr);
             }
             let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
-            if frame != Frame::WHOLE && needs_groups(&aggregates[0]) {
-                return unsupported(format!("`{expr}`, because medians and different values are only possible for whole partitions"));
+            if frame != Frame::WHOLE && aggregates[0].needs_all_values() {
+                return unsupported(format!("`{expr}`, because medians, `string_agg` and different values are only possible for whole partitions"));
             }
             Of::Aggregates(aggregates, frame)
         } else {
@@ -499,7 +499,7 @@ impl Call {
 
     /// Whether it's not enough to go through the rows once.
     fn needs_groups(&self) -> bool {
-        self.aggregates().iter().any(needs_groups)
+        self.aggregates().iter().any(Aggregate::needs_all_values)
     }
 
     /// Whether it makes a difference in which order rows are that have the same place.
@@ -509,10 +509,6 @@ impl Call {
             Of::Function(value) => !matches!(value, WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist),
         }
     }
-}
-
-fn needs_groups(aggregate: &Aggregate) -> bool {
-    aggregate.distinct_value().is_some() || aggregate.middle_value().is_some()
 }
 
 /// `IGNORE NULLS` or `RESPECT NULLS`, which can be after the arguments, or after the brackets.

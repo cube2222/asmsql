@@ -67,13 +67,18 @@ impl<'a> Texts<'a> {
         if !text.has_address() {
             return Ok(text);
         }
-        let to = self.allocate(room, text.len())?;
+        let to = self.allocate_in(room, text.len())?;
         unsafe { to.copy_from_nonoverlapping(text.rest as *const u8, text.len()) };
         Ok(Text { rest: to as u64, ..text })
     }
 
-    /// Memory for this many bytes. What comes after them can be read as well.
-    fn allocate(&mut self, room: usize, bytes: usize) -> Result<*mut u8> {
+    /// Memory for this many bytes. What comes after them can be read and written as well.
+    pub fn allocate(&mut self, bytes: usize) -> Result<*mut u8> {
+        // Even if there are none, something can be written there.
+        self.allocate_in(0, bytes.max(1))
+    }
+
+    fn allocate_in(&mut self, room: usize, bytes: usize) -> Result<*mut u8> {
         self.make_room(room, bytes)?;
         let next = &mut self.rooms[room].next;
         let start = *next;
@@ -122,7 +127,7 @@ impl<'a> Texts<'a> {
     pub unsafe fn keep_errors(&mut self, rows: &mut [i64], words: usize, at: usize) -> Result<()> {
         for error in rows.iter_mut().skip(at).step_by(words).filter(|error| !matches!(**error as u64, 0 | MISSING)) {
             let bytes = unsafe { compiler::error_bytes(*error as u64) };
-            let to = self.allocate(0, bytes.len())?;
+            let to = self.allocate(bytes.len())?;
             unsafe { to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
             *error = to as i64;
         }
@@ -202,7 +207,7 @@ impl<'a> GroupTexts<'a> {
         let size = if room == 1 { 0 } else { unsafe { (room as *const u64).sub(1).read_unaligned() as usize } };
         if text.len() > size {
             let size = text.len().max(2 * size);
-            let start = self.texts.allocate(0, size + 8)?.cast::<u64>();
+            let start = self.texts.allocate(size + 8)?.cast::<u64>();
             unsafe { start.write_unaligned(size as u64) };
             room = start.wrapping_add(1) as u64;
         }

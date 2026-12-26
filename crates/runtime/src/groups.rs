@@ -11,8 +11,8 @@
 //!    if the query has any, or both, in the same thread and while they are still in the cache. The other groupings then work in the
 //!    same way, one stage after the other.
 //!
-//! For medians, there are also threads' rows that are sorted once all of them are read. The few in the middle of each group go to another
-//! grouping, see [`sort::middles`].
+//! For medians and `string_agg`, there are also rows that are sorted once all of them are there. The few that are left of each group after that go to
+//! another grouping, see [`sort::middles`] and [`sort::text_groups`].
 //!
 //! Generated code does all of the work on rows and groups. This makes sure that it has the memory.
 //!
@@ -34,7 +34,7 @@ use crate::{
     sort,
     text::GroupTexts,
 };
-use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, Layout, Next, Output, OverTable, RunningGroups, Ways};
+use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, Layout, LeftOfGroup, Next, Output, OverTable, PLACES_IN_MORSEL, RowsToSort, RunningGroups, Ways};
 use running::complete_all;
 pub use early::MergeEarly;
 use std::{iter::empty, ops::Range, ptr::null_mut, sync::Mutex};
@@ -113,15 +113,15 @@ impl Part {
 pub struct Kernels<'a> {
     /// For each grouping of the first stage.
     groupings: Vec<Ways<TableKernel<'a>>>,
-    /// For each value in the middle.
-    middles: Vec<TableKernel<'a>>,
+    /// For rows that are sorted, unless they are groups.
+    to_sort: Vec<Option<TableKernel<'a>>>,
 }
 
 impl<'a> Kernels<'a> {
     pub fn new(query: &'a Grouped) -> Self {
         Kernels {
             groupings: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
-            middles: query.middles.iter().map(|middle| TableKernel::new(&middle.select.rows)).collect(),
+            to_sort: query.sorted.iter().map(|sorted| sorted.rows_of_table().map(TableKernel::new)).collect(),
         }
     }
 }
@@ -131,7 +131,7 @@ pub struct Groups<'a> {
     options: &'a Options,
     memory: &'a QueryMemory,
     tables: &'a [OfTable<'a, Kernels<'a>>],
-    middles: Vec<Middle<'a>>,
+    sorted: Vec<SortedGroups<'a>>,
     groupings: Vec<Shared<'a>>,
     enough: Option<usize>,
     /// Ends the scan.
@@ -144,14 +144,18 @@ impl<'a> Groups<'a> {
     /// The query can be the one of any table.
     pub fn new(query: &'a Grouped, tables: &'a [OfTable<'a, Kernels<'a>>], options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         let shared = |grouping| Shared::new(grouping, options, memory);
-        let middle = |plan: &'a compiler::Middle| Middle {
+        let sorted = |plan: &'a compiler::SortedGroups| SortedGroups {
             plan,
-            results: Results::new(&plan.select.output, memory, stop),
+            results: match &plan.rows {
+                RowsToSort::OfTable(_) => Results::new(&plan.output, memory, stop),
+                RowsToSort::OfGroups { .. } => Results::of_groups(&plan.output, memory, stop, true),
+            },
+            groups: if let RowsToSort::OfGroups { from, rows } = &plan.rows { Some((*from, GroupKernel::new(rows))) } else { None },
             reader: group_table::Reader::new(&plan.table, [&plan.table.then.aggregate, &plan.table.then.partition_rows]),
             ways: plan.table.then.each(TableKernel::new),
         };
         Groups {
-            middles: query.middles.iter().map(middle).collect(),
+            sorted: query.sorted.iter().map(sorted).collect(),
             options,
             memory,
             tables,
@@ -170,10 +174,12 @@ impl<'a> Groups<'a> {
     }
 }
 
-/// What all threads share for a [value in the middle](compiler::Middle).
-struct Middle<'a> {
-    plan: &'a compiler::Middle,
+/// What all threads share for [rows that are sorted](compiler::SortedGroups).
+struct SortedGroups<'a> {
+    plan: &'a compiler::SortedGroups,
     results: Results<'a>,
+    /// If the rows are the groups of a grouping: its number, and the code that makes them.
+    groups: Option<(usize, GroupKernel<'a>)>,
     reader: group_table::Reader<'a>,
     ways: Ways<TableKernel<'a>>,
 }
@@ -636,25 +642,27 @@ pub struct Worker<'a> {
     batch: Batch<'a>,
     /// One for each grouping of the first stage.
     collectors: Vec<Collector<'a>>,
-    /// One for each value in the middle.
+    /// For all rows that are sorted. If they are groups, nothing is written here.
     writers: Vec<Writer<'a>>,
     /// For passing rows from one loop to the next.
     hashes: Vec<u32>,
     numbers: Vec<u32>,
+    /// The number of the next row, see [`GroupState::place`].
+    place: u64,
 }
 
 impl<'a> Worker<'a> {
     pub fn new(shared: &'a Groups<'a>) -> Result<Self> {
         let buffer = || vec![0; BATCH + 8];
-        let writers = shared.middles.iter().map(|middle| Writer::new(&middle.results)).collect();
+        let writers = shared.sorted.iter().map(|sorted| Writer::new(&sorted.results)).collect();
         let (kernels, batch) = (&shared.tables[0].kernels, shared.tables[0].batch());
         let collectors = shared.stage(0).map(|number| Collector::new(shared, number, START_SLOTS)).collect::<Result<_>>()?;
-        Ok(Worker { shared, kernels, batch, collectors, writers, hashes: buffer(), numbers: buffer() })
+        Ok(Worker { shared, kernels, batch, collectors, writers, hashes: buffer(), numbers: buffer(), place: 0 })
     }
 }
 
-/// Adds the rows of a batch to all groupings of a stage, and to rows that will be sorted. `hashes` and `numbers` are for passing rows from one
-/// loop to the next.
+/// Adds the rows of a batch to all groupings of a stage, and to rows that will be sorted. `place` is the number of the first one. `hashes` and `numbers`
+/// are for passing rows from one loop to the next.
 ///
 /// # Safety
 /// See [`Sink::batch`].
@@ -664,6 +672,7 @@ unsafe fn add_batch<'a, 'b>(
     rows: usize,
     groupings: impl Iterator<Item = (&'b mut Collector<'a>, &'b Ways<TableKernel<'b>>)>,
     rows_to_sort: impl Iterator<Item = (&'b mut Writer<'a>, &'b TableKernel<'b>)>,
+    place: u64,
     [hashes, numbers]: [&mut [u32]; 2],
 ) -> Result<()>
 where
@@ -673,7 +682,7 @@ where
     let mut needed = 0;
     for (collector, ways) in groupings.filter(|_| left > 0) {
         collector.add(left, ways, |kernel, state| {
-            (state.hashes, state.rows) = (hashes.as_mut_ptr(), numbers.as_mut_ptr());
+            (state.hashes, state.rows, state.place) = (hashes.as_mut_ptr(), numbers.as_mut_ptr(), place);
             unsafe { batch.run(columns, kernel, &raw mut *state)? };
             // It's the same for all of them.
             needed = state.buffered as usize;
@@ -682,7 +691,7 @@ where
     }
     for (writer, kernel) in rows_to_sort.filter(|_| left > 0) {
         // If nothing is filtered, generated code doesn't count the rows.
-        let mut state = GroupState { rows: numbers.as_mut_ptr(), buffered: left as u64, ..writer.state(left)? };
+        let mut state = GroupState { rows: numbers.as_mut_ptr(), buffered: left as u64, place, ..writer.state(left)? };
         unsafe { batch.run(columns, kernel, &raw mut state)? };
         needed = state.buffered as usize;
         writer.add(&state)?;
@@ -697,13 +706,18 @@ impl Sink for Worker<'_> {
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let Worker { shared, kernels, batch, collectors, writers, hashes, numbers } = self;
-        let (groupings, rows_to_sort) = (collectors.iter_mut().zip(&kernels.groupings), writers.iter_mut().zip(&kernels.middles));
-        unsafe { add_batch(batch, columns, rows, groupings, rows_to_sort, [hashes, numbers])? };
+        let Worker { shared, kernels, batch, collectors, writers, hashes, numbers, place } = self;
+        let rows_to_sort = writers.iter_mut().zip(&kernels.to_sort).filter_map(|(writer, kernel)| Some((writer, kernel.as_ref()?)));
+        unsafe { add_batch(batch, columns, rows, collectors.iter_mut().zip(&kernels.groupings), rows_to_sort, *place, [hashes, numbers])? };
+        *place += rows as u64;
         if shared.enough.is_some_and(|enough| collectors[0].table.used >= enough) {
             shared.stop.enough();
         }
         Ok(())
+    }
+
+    fn start_morsel(&mut self, number: usize) {
+        self.place = (self.shared.stop.start_morsel(number) as u64) << PLACES_IN_MORSEL;
     }
 }
 
@@ -860,6 +874,8 @@ struct Thread<'a> {
     /// For groupings that need the groups as a table, by the grouping that these are from, and then by the next one.
     tables: Vec<Vec<Option<(Batch<'a>, group_table::Buffers)>>>,
     target: Target<'a>,
+    /// For groups that are sorted. Only there if it has added some.
+    writers: Vec<Option<Writer<'a>>>,
     /// Where in a table the groups are, or the numbers of rows, and hashes.
     offsets: Vec<u32>,
     hashes: Vec<u32>,
@@ -874,6 +890,7 @@ impl<'a> Thread<'a> {
             collectors: shared.groupings.iter().map(|_| None).collect(),
             tables: shared.groupings.iter().map(|grouping| grouping.next.iter().map(table).collect()).collect(),
             target: target(),
+            writers: shared.sorted.iter().map(|_| None).collect(),
             offsets: buffer(),
             hashes: buffer(),
         }
@@ -881,7 +898,7 @@ impl<'a> Thread<'a> {
 
     /// Takes the complete groups of a grouping to wherever they go.
     fn add(&mut self, number: usize, table: &Table) -> Result<()> {
-        let Thread { shared, collectors, tables, target, offsets, hashes } = self;
+        let Thread { shared, collectors, tables, target, writers, offsets, hashes } = self;
         if table.used == 0 {
             return Ok(());
         }
@@ -898,12 +915,21 @@ impl<'a> Thread<'a> {
                             let mut columns = buffers.read(reader, rows, table.pointer(start), slots, state)?;
                             let rows = columns.rows;
                             if rows > 0 {
-                                add_batch(batch, &mut columns, rows, [(&mut *collector, ways)].into_iter(), empty(), [hashes, offsets])?;
+                                add_batch(batch, &mut columns, rows, [(&mut *collector, ways)].into_iter(), empty(), 0, [hashes, offsets])?;
                             }
                         }
                     }
                 }
                 NextKernel::Count { field } => collector.table.add_to_only_group(*field, table.used),
+            }
+        }
+        for (sorted, writer) in shared.sorted.iter().zip(writers) {
+            let Some((_, rows)) = sorted.groups.as_ref().filter(|(from, _)| *from == number) else { continue };
+            let writer = writer.get_or_insert_with(|| Writer::new(&sorted.results));
+            for (start, slots) in parts(table) {
+                let mut state = GroupState { rows: offsets.as_mut_ptr(), ..writer.state(slots)? };
+                unsafe { rows.run(table.pointer(start), slots, &mut state)? };
+                writer.add(&state)?;
             }
         }
         from.rows.iter().try_for_each(|rows| parts(table).try_for_each(|(start, slots)| shared.output(rows, table, target, offsets, start, slots)))
@@ -987,17 +1013,26 @@ fn merge_all<'a, T: Send>(
     Ok((results.into_iter().map(|(_, target)| target).collect(), count))
 }
 
-impl Middle<'_> {
-    /// Sorts the rows of all threads, and adds those in the middle of each group to their grouping.
+impl SortedGroups<'_> {
+    /// Sorts the rows of all threads, and adds what's left of each group to their grouping.
     fn finish<'a>(&self, shared: &'a Groups<'a>, writers: Vec<Writer>, threads: Vec<Thread<'a>>, target: &NewTarget<'a>, cancel: &Cancel) -> Result<Vec<Thread<'a>>> {
         let options = shared.options;
-        let (chunks, texts): (Vec<_>, Vec<_>) = writers.into_iter().map(Writer::into_rows).unzip();
+        let (chunks, mut texts): (Vec<_>, Vec<_>) = writers.into_iter().map(Writer::into_rows).unzip();
         let chunks = chunks.into_iter().flatten().collect();
-        let output = &self.plan.select.output;
-        let rows: Vec<Vec<i64>> = match &output.order {
-            Some(order) => sort::middles(&self.results, order, self.plan, &options.sort, chunks, options.threads, cancel)?,
+        let compiler::SortedGroups { output, group, left, .. } = self.plan;
+        let rows: Vec<Vec<i64>> = match (&output.order, left) {
+            (Some(order), LeftOfGroup::Middle { is_distinct }) => sort::middles(&self.results, order, *group, *is_distinct, &options.sort, chunks, options.threads, cancel)?,
+            (Some(order), LeftOfGroup::Text { .. }) => {
+                let (rows, new) = sort::text_groups(&self.results, order, self.plan, &options.sort, chunks, options.threads, cancel)?;
+                // The keys still have the old ones.
+                if group.texts == 0 {
+                    texts.clear();
+                }
+                texts.extend(new);
+                rows
+            }
             // All of them are the same.
-            None => chunks.into_iter().map(|chunk| chunk.numbers).collect(),
+            (None, _) => chunks.into_iter().map(|chunk| chunk.numbers).collect(),
         };
         let waiting = Mutex::new(threads);
         let start = || Ok((next_thread(shared, &waiting, target), self.reader.batch(), group_table::Buffers::default()));
@@ -1007,7 +1042,7 @@ impl Middle<'_> {
             let mut columns = buffers.of_rows(&self.reader, rows);
             let rows = columns.rows;
             let collector = collector(&mut thread.collectors[to], shared, to, START_SLOTS)?;
-            unsafe { add_batch(batch, &mut columns, rows, [(collector, &self.ways)].into_iter(), empty(), [&mut thread.hashes, &mut thread.offsets]) }
+            unsafe { add_batch(batch, &mut columns, rows, [(collector, &self.ways)].into_iter(), empty(), 0, [&mut thread.hashes, &mut thread.offsets]) }
         })?;
         // Groups have copies of their strings by now.
         drop(texts);
@@ -1040,7 +1075,7 @@ fn finish_with<'a>(
     let target = move || table.map_or_else(|| Target::Rows(Box::new(Writer::new(results))), |table| Target::Table(Box::new(group_table::Worker::new(table))));
     let target: &NewTarget = &target;
     // By value instead of by thread.
-    let mut to_sort: Vec<Vec<Writer>> = shared.middles.iter().map(|_| vec![]).collect();
+    let mut to_sort: Vec<Vec<Writer>> = shared.sorted.iter().map(|_| vec![]).collect();
     let mut threads: Vec<Thread> = vec![];
     for worker in workers {
         let mut thread = Thread::new(shared, target);
@@ -1072,9 +1107,13 @@ fn finish_with<'a>(
             count += groups;
             threads = done.into_iter().chain(waiting.into_inner().unwrap()).collect();
         }
-        // The rows for these are from the table as well.
-        for (middle, writers) in shared.middles.iter().zip(std::mem::take(&mut to_sort)) {
-            threads = middle.finish(shared, writers, threads, target, cancel)?;
+        // Rows of the table are there from the start, and groups once their stage is done.
+        for (number, sorted) in shared.sorted.iter().enumerate() {
+            if sorted.groups.as_ref().map_or(0, |(from, _)| shared.groupings[*from].grouping.stage) == stage {
+                let mut writers = std::mem::take(&mut to_sort[number]);
+                writers.extend(threads.iter_mut().filter_map(|thread| thread.writers[number].take()));
+                threads = sorted.finish(shared, writers, threads, target, cancel)?;
+            }
         }
     }
     let (mut writers, mut workers) = (vec![], vec![]);

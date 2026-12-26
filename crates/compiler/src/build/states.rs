@@ -318,7 +318,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             }
             None => vec![State::Spread(as_float(of))],
         },
-        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
+        Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) => unreachable!("these have become aggregates of values that are different already"),
     }
 }
 

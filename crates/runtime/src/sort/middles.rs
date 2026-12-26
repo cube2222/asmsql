@@ -23,7 +23,7 @@ use crate::{
     schedule::{Cancel, in_parallel},
     sink::GroupKernel,
 };
-use compiler::{GroupBounds, Middle, Order, SortState, Sorter, Text};
+use compiler::{GroupBounds, KeyEnd, Order, SortState, Sorter, Text};
 use std::ops::Range;
 
 /// Tells whether two rows belong to the same group.
@@ -153,26 +153,26 @@ fn without_repeats(rows: Rows, groups: &Groups) -> Vec<i64> {
 }
 
 /// The middle rows of all groups, in no particular order, as rows of the result.
-pub fn middles(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
-    if middle_of.group_bits == 0
-        && middle_of.group_texts == 0
-        && !middle_of.is_distinct
+pub fn middles(shared: &Results, order: &Order, group: KeyEnd, is_distinct: bool, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
+    if group.bits == 0
+        && group.texts == 0
+        && !is_distinct
         && order.words == 1
         && let Some(rows) = of_all(shared, order, options, &chunks, threads, cancel)?
     {
         return Ok(rows);
     }
-    if (1..=MOST_GROUP_BITS).contains(&middle_of.group_bits)
-        && middle_of.group_texts == 0
-        && !middle_of.is_distinct
+    if (1..=MOST_GROUP_BITS).contains(&group.bits)
+        && group.texts == 0
+        && !is_distinct
         && order.texts.is_empty()
         && order.words <= 2
-        && order.key_bits <= middle_of.group_bits + 64
-        && let Some(rows) = of_few(shared, order, middle_of.group_bits, options, &chunks, threads, cancel)?
+        && order.key_bits <= group.bits + 64
+        && let Some(rows) = of_few(shared, order, group.bits, options, &chunks, threads, cancel)?
     {
         return Ok(rows);
     }
-    with_tasks(shared, order, options, chunks, threads, cancel, |tasks| find(shared, order, middle_of, options, tasks, threads, cancel))
+    with_tasks(shared, order, options, chunks, threads, cancel, |tasks| find(shared, order, group, is_distinct, options, tasks, threads, cancel))
 }
 
 /// How many rows the sample has, and how many of these are on each side between the middle and the numbers that are chosen. That's four times as
@@ -347,8 +347,9 @@ fn sorted(shared: &Results, order: &Order, options: &SortOptions, kernel: &Group
     Ok(found.into_iter().flat_map(|(_, results)| results).collect())
 }
 
-fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptions, tasks: Vec<Task>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
-    let groups = &Groups { order, bits: middle_of.group_bits, texts: middle_of.group_texts };
+#[allow(clippy::too_many_arguments)]
+fn find(shared: &Results, order: &Order, group: KeyEnd, is_distinct: bool, options: &SortOptions, tasks: Vec<Task>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
+    let groups = &Groups { order, bits: group.bits, texts: group.texts };
     let (words, kernel) = (order.words, &GroupKernel::new(&order.output));
     let are_pairs = words > compiler::MOST_WORDS_TO_MOVE;
     // Turns some rows, or pairs, into rows of the result.
@@ -361,7 +362,7 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
     type Found<'a, 'r> = (Sorting<'a>, Vec<Vec<i64>>, Vec<Edge>, Vec<(usize, Task<'r>)>);
     let found: Vec<Found> = in_parallel(threads, tasks.into_iter().enumerate(), cancel, start, |(sorting, results, edges, left), (number, task)| {
         let rows = task.rows.len() / words;
-        if !middle_of.is_distinct && groups.all_same(task.rows, words) {
+        if !is_distinct && groups.all_same(task.rows, words) {
             edges.push(Edge { place: (task.start, 0), row: task.rows[..words].to_vec(), piece: Piece::Task { number, rows } });
             left.push((number, task));
             return Ok(());
@@ -371,7 +372,7 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
         sorting.run(task, &(0..usize::MAX), &mut |start, sorted| {
             let kept;
             let mut rows = Rows::new(&sorted, words);
-            if middle_of.is_distinct {
+            if is_distinct {
                 kept = without_repeats(rows, groups);
                 rows = Rows { numbers: &kept, ..rows };
             }
@@ -406,7 +407,7 @@ fn find(shared: &Results, order: &Order, middle_of: &Middle, options: &SortOptio
     // For each task that is left, the rows that are needed of it.
     let mut in_tasks: Vec<(usize, Range<usize>)> = vec![];
     for group in edges.chunk_by_mut(|a, b| groups.same(&a.row, &b.row)) {
-        if middle_of.is_distinct {
+        if is_distinct {
             // A value can go on in the next part, and also fill several of them.
             let mut last: Option<Vec<i64>> = None;
             for edge in group.iter_mut() {

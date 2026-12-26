@@ -8,7 +8,7 @@
 So that we don't overfit to it, only a tenth of the queries is open. It's always the same tenth, whatever the seed is. For all others, this
 only prints totals, and `show` refuses them. The only exception are those with a wrong result or a panic. They have to be fixed, so they
 move to the open part for good, which is recorded in scripts/sqlstorm_opened.txt. Being slow is no reason, or we'd get to see the slowest
-ones over time.
+ones over time. If DuckDB doesn't always return the same itself, a different result is no reason either.
 
 Only open queries are plain files, in local/sqlstorm/open. All others are in an archive, so that nobody finds them by accident, such as with
 `grep`. Don't unpack it by hand.
@@ -151,6 +151,27 @@ def is_same(a, b):
     return a == b or x is not None and y is not None and (math.isclose(x, y, rel_tol=1e-6, abs_tol=1e-9) or math.isnan(x) and math.isnan(y))
 
 
+def in_any_order(rows, sql):
+    """`string_agg` without an order may put its texts together in any order, so only their words are compared."""
+    if isinstance(rows, int) or "string_agg" not in sql.lower():
+        return rows
+    is_words = lambda cell: number(cell) is None and not re.match(r"\d{4}-\d\d-\d\d", cell)
+    return [[" ".join(sorted(re.findall(r"\w+", cell))) if is_words(cell) else cell for cell in row] for row in rows]
+
+
+def varies(name, sql):
+    """Whether DuckDB itself returns something else from time to time, such as for `row_number()` if rows are equal."""
+    duckdb, results = DuckDB(name), []
+    for threads in (1, 2, 4):
+        if not duckdb.process:
+            duckdb.start()
+        duckdb.ask(f"SET threads = {threads}", 5)
+        results.append(duckdb.run("", sql, False)["rows"])
+    duckdb.stop()
+    first, *others = [in_any_order(rows, sql) for rows in results if rows is not None] or [None]
+    return not all(compare(first, rows) for rows in others)
+
+
 def compare(ours, theirs):
     if isinstance(theirs, int) or isinstance(ours, int):
         return (ours if isinstance(ours, int) else len(ours)) == (theirs if isinstance(theirs, int) else len(theirs))
@@ -195,7 +216,7 @@ def run_set(name, queries, folder):
     for entry in other:
         # Another one further inside can still make a difference.
         sql = whole.get(entry["name"].split("/")[1], queries[entry["name"].split("/")[1]])
-        entry["same"] = again.get(entry["name"]) or (None if re.search(r"\b(LIMIT|FETCH)\b", sql, re.I) else again.get(entry["name"], False))
+        entry["same"] = again.get(entry["name"]) or (None if re.search(r"\b(LIMIT|FETCH)\b", sql, re.I) or varies(name, sql) else again.get(entry["name"], False))
     return found
 
 
@@ -214,7 +235,7 @@ def run_both(name, queries, folder, keep=True):
             entry["duckdb"] = theirs["ms"]
             if status == "ok" and theirs["error"] is None:
                 ours = list(csv.reader(io.StringIO((folder / f"{query}.csv").read_text()))) if int(rest) <= MOST_ROWS else int(rest)
-                entry["same"] = compare(ours, theirs["rows"])
+                entry["same"] = compare(*(in_any_order(rows, queries[query]) for rows in (ours, theirs["rows"])))
         found.append(entry)
     duckdb.stop()
     return found
@@ -238,7 +259,7 @@ def report(found):
         print(f"  {times:5}  {what}")
     only = [e for e in found if e["status"] == "ok" and not e.get("duckdb")]
     slow = [e for e in found if e["status"] == "slow" and e.get("duckdb")]
-    print(f"\nOnly we finish within the time: {len(only)}, only DuckDB: {len(slow)}. The same result: {sum(e.get('same') is True for e in found)}. Can't tell, because of a limit: {sum('same' in e and e['same'] is None for e in found)}")
+    print(f"\nOnly we finish within the time: {len(only)}, only DuckDB: {len(slow)}. The same result: {sum(e.get('same') is True for e in found)}. Can't tell, because of a limit, or because DuckDB doesn't always return the same either: {sum('same' in e and e['same'] is None for e in found)}")
     wrong = [(e["name"], "another result") for e in found if e.get("same") is False]
     wrong += [(e["name"], "panic") for e in found if e["status"] == "panic"]
     if wrong:

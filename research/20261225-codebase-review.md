@@ -92,6 +92,14 @@ Test programs have full debug info, which nobody can use, because there's no deb
 - **Kernels aren't what's expensive,** although they're nearly half of the lines. The front end is, because of the parser, and item 3 already removes much of that.
 - **A split that helps needs six crates instead of four:** plans and kernels at the bottom, the front end and the planning side by side above them, and the runtime on top. Some code would have to change for that, because Rust only allows methods in the crate of a type.
 - **Two numbers decide whether it's worth it,** both after items 1 to 3 and on a quiet machine: how long an incremental build takes, and a change in `joins/`. If that still costs more than about 40 s of CPU time for each build of `compiler`, it's worth asking again.
+- **It's slightly above that,** measured on 2026-12-26 on a quiet Graviton5 with 4 cores, after changing a constant in `joins/`:
+
+  | | `compiler` alone | All tests |
+  |---|---|---|
+  | With cargo's incremental builds | 44 s of CPU time, 19 s in total | 60 s, 23 s in total |
+  | Without them | 70 s, 27 s in total | 378 s, 106 s in total |
+
+- **So it's a question for Kuba,** but not an urgent one. A split would only come after the optimizer, which moves much of this code anyway. Incremental builds gain far more: agents had turned them off to save space on the disk, because each workspace needs several GB more with them. That doesn't matter if only one or two of them work.
 - **The first step of the optimizer keeps it possible:** the front end returns a program that isn't optimized yet, and never calls the optimizer.
 
 ## What's fine

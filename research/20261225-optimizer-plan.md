@@ -31,17 +31,20 @@ We tried 304 random queries from SQLStorm on 2026-12-25, over the data of TPC-H,
 
 **A second sample,** later on the same day, with the script and 400 other queries: 175 run, and 166 were compared, now with all values. 153 return the same. The other 13 have a `LIMIT`, where both can be right if several rows are equal, so that has to be checked again. We were slower in 14% of them. But DuckDB had little memory in that run, so this isn't better proof than the first one.
 
-**Three open queries where DuckDB is much faster,** from 317 with `string_agg` or new functions that an agent ran on 2026-12-26. 18 of them took us too long, but in the other 15, DuckDB was slower, or failed as well:
+**Four open queries where DuckDB is much faster.** Three are from 317 with `string_agg` or new functions that an agent ran on 2026-12-26. 18 of them took us too long, but in the other 15, DuckDB was slower, or failed as well. The last one is from the [careful benchmark](20261225-benchmark-results.md#on-queries-that-weve-never-seen):
 
 | | DuckDB | Ours | Why, from reading the query |
 |---|---|---|---|
 | tpch/26230 | 113 ms | over 10 s | A condition about `part` and `supplier` together, which no row passes. It's a `LIKE` on text that `WITH` puts together. We probably only check it after a join with `<`, which has billions of pairs. |
 | tpcds/34955 | 132 ms | 1,003 | A subquery with `LIMIT 1` in the condition of a join |
 | job/26895 | 482 ms | 1,260 | Groups by a number, and by long texts that depend on it |
+| job/28498 | 14 ms | 1,229 | Puts the texts of all movies together, although only a few are left after the joins. The rows outside should filter what's grouped, as in TPC-DS's Q95. |
 
 Nobody has looked at our plans for them yet.
 
-**What's missing,** counted in the 4,713 [open queries](#how-we-dont-overfit), where one can miss several:
+**A third sample, on a quiet machine,** shows a better picture: on 2026-12-26, we were slower in only 5% of 859 queries, and 3.1 times as fast [on average](20261225-benchmark-results.md#on-queries-that-weve-never-seen). So the optimizer is less urgent than it looked, but the few large gaps are still there.
+
+**What was missing on 2026-12-25,** counted in the 4,713 [open queries](#how-we-dont-overfit), where one can miss several:
 
 | | Queries |
 |---|---|

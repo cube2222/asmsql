@@ -1,55 +1,74 @@
-# All benchmarks on 2026-12-25
+# All benchmarks, most recently on 2026-12-26
 
-Everything that the engine can do, against DuckDB 2.0.1, DataFusion 56.0.0, and OctoSQL 0.13.0 for JSON and CSV files. It was measured in the evening on a Graviton5 with 4 cores and 16 GB of memory (`m9g.xlarge`), with nothing else running. The M4 and the Graviton5 with 8 cores weren't measured.
+Everything that the engine can do, against DuckDB 2.0.1, DataFusion 56.0.0, and OctoSQL 0.13.0 for JSON and CSV files. It was measured in the morning on a Graviton5 with 4 cores and 16 GB of memory (`m9g.xlarge`), with nothing else running. The M4 and the Graviton5 with 8 cores weren't measured. The first version of this note was from the evening before, and [little has changed](#did-older-queries-get-slower) since then for queries that ran already.
 
 Times are the best of 9 runs in ms (3 for OctoSQL). "Speedup" always compares with the best of the others, and averages are geometric. DuckDB and DataFusion only print whole milliseconds, so very short queries are less certain.
 
 ## In short
 
-**We're faster in 591 of 608 queries,** about the same in 3, and [slower in 14](#where-were-slower). On average, it's 2.5x.
+**We're faster in 698 of 714 queries,** about the same in 4, and [slower in 12](#where-were-slower). On average, it's 2.6x.
 
 | | Queries | Speedup | On average | Slower |
 |---|---|---|---|---|
-| Filters and sums on numbers | 38 | 1.4 to 4.0x | 2.4x | - |
-| `GROUP BY` | 21 | 1.9 to 6.2x | 3.3x | - |
-| Distinct counts | 22 | 1.7 to 4.9x | 2.5x | - |
-| Sorting | 33 | 2.3 to 8.8x | 4.9x | - |
-| The best rows, and plain rows | 27 | 1.1 to 10.5x | 2.6x | - |
-| Expressions | 31 | 2.1 to 8.2x | 3.5x | - |
-| Floats | 34 | 1.9 to 5.2x | 2.9x | - |
-| Functions | 36 | 1.4 to 12.0x | 2.9x | - |
+| Filters and sums on numbers | 38 | 1.4 to 4.1x | 2.5x | - |
+| `GROUP BY` | 21 | 1.8 to 5.8x | 3.3x | - |
+| Distinct counts | 22 | 1.6 to 4.6x | 2.6x | - |
+| Sorting | 33 | 2.2 to 8.8x | 5.0x | - |
+| The best rows, and plain rows | 27 | 1.1 to 10.3x | 2.6x | - |
+| Expressions | 31 | 1.9 to 8.2x | 3.5x | - |
+| Floats | 34 | 2.0 to 5.3x | 2.9x | - |
+| Functions | 66 | 1.0 to 14.6x | 2.6x | - |
 | Joins, without the benchmarks below | 35 | 1.0 to 32.6x | 2.6x | - |
-| Subqueries, likewise | 24 | 0.7 to 21.6x | 2.8x | 1 |
-| `UNION`, `INTERSECT`, `EXCEPT` | 13 | 1.2 to 3.7x | 2.3x | - |
-| JSON files | 8 | 1.9 to 8.8x | 3.7x | - |
-| Values within JSON | 14 | 3.5 to 8.5x | 5.2x | - |
-| CSV files | 7 | 2.6 to 7.9x | 4.5x | - |
-| zstd | 7 | 1.5 to 2.4x | 1.9x | - |
-| ClickBench | 43 | 0.9 to 5.3x | 2.5x | 1 |
-| TPC-H | 22 | 1.3 to 2.9x | 1.8x | - |
-| TPC-DS, 78 of its 99 queries | 78 | 0.5 to 3.0x | 1.5x | 11 |
-| Join Order Benchmark | 113 | 0.9 to 7.8x | 2.0x | 1 |
-| **All** | 608 | 0.5 to 32.6x | 2.5x | 14 |
+| Subqueries, likewise | 24 | 0.7 to 21.3x | 2.9x | 1 |
+| `UNION`, `INTERSECT`, `EXCEPT` | 13 | 1.3 to 3.4x | 2.2x | - |
+| Window functions | 23 | 2.0 to 70.7x | 8.3x | - |
+| `ROLLUP`, `CUBE`, `GROUPING SETS` | 20 | 1.9 to 6.3x | 3.5x | - |
+| `string_agg` | 12 | 1.3 to 3.3x | 1.7x | - |
+| JSON files | 8 | 2.0 to 7.0x | 3.9x | - |
+| Values within JSON | 14 | 3.6 to 8.2x | 5.4x | - |
+| CSV files | 7 | 2.7 to 8.7x | 5.0x | - |
+| zstd | 7 | 1.5 to 2.5x | 1.9x | - |
+| ClickBench | 43 | 0.8 to 5.3x | 2.5x | 1 |
+| TPC-H | 22 | 1.3 to 2.6x | 1.8x | - |
+| TPC-DS | 99 | 0.4 to 3.7x | 1.6x | 9 |
+| Join Order Benchmark | 113 | 0.8 to 8.0x | 2.0x | 1 |
+| **All** | 714 | 0.4 to 70.7x | 2.6x | 12 |
 
 The last four are standard benchmarks. Added up over all of their queries:
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
-| ClickBench | 5.05 s | 6.26 s | 1.36 s |
-| TPC-H | 0.81 s | 1.12 s | 0.46 s |
-| TPC-DS, 78 of its 99 queries | 2.30 s | 4.52 s | 1.67 s |
-| Join Order Benchmark | 9.37 s | 94.98 s | 4.67 s |
+| ClickBench | 5.04 s | 4.98 s | 1.35 s |
+| TPC-H | 0.80 s | 1.08 s | 0.44 s |
+| TPC-DS | 3.15 s | 6.29 s | 2.06 s |
+| Join Order Benchmark | 9.39 s | 96.13 s | 4.74 s |
 
 - **Most of DataFusion's time for the Join Order Benchmark** goes into the ten variants of Q16 and Q17, which take 2.6 to 10 s each. In DuckDB, none of them takes longer than 0.2 s.
 - **TPC-DS is where we lead the least.** Its queries have many small tables and many parts, and all of its files together have only 371 MB, so little time goes into reading them. (Claude's guess)
+- **Window functions are where we lead the most.** Without the two with frames of about 1,000 rows, which take both others 4 to 6 s, it's 7.0x.
+- **The `ROLLUP` over eight keys** is only compared with DuckDB, because DataFusion needs more than 9 GB of memory for it.
 
-Source: `cargo bench -p cli -- all`, in two parts, because the machine ran out of memory after 518 queries: tables in memory took 3.9 GB until the end, and DataFusion up to 7.4 GB for some joins. These tables are made last now.
+Source: `cargo bench -p cli -- all`. It ran in 15 parts, each in a process of its own, because everything together needs too much memory. 57 queries were in two of these parts.
 
 ## On queries that we've never seen
 
-**We're not as far ahead there.** We tried 304 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), which a language model wrote for the data of TPC-H, TPC-DS and the Join Order Benchmark. 127 run, and we compared 108 with DuckDB: we're slower in 27 of them. The largest gaps are 5x. That was on a busy machine, so it's rough.
+**We're about as far ahead there.** These are 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), which a language model wrote for the data of TPC-H, TPC-DS and the Join Order Benchmark. We've never read 877 of them, and were careful [not to](20261225-optimizer-plan.md#how-we-dont-overfit). Both engines had up to 5 s and 4 GB of memory for each query:
 
-The numbers, and what's missing, are in the [plan for an optimizer](20261225-optimizer-plan.md#on-queries-that-weve-never-seen). So the tables above are right, but they're about queries that we looked at while building.
+| Data | Tried | Run | Compared with DuckDB | On average | Slower | Over 1.5x slower | Ours | DuckDB |
+|---|---|---|---|---|---|---|---|---|
+| TPC-H | 386 | 342 | 337 | 2.9x faster | 4% | 3% | 29.2 s | 98.6 s |
+| TPC-DS | 347 | 328 | 324 | 2.2x | 4% | 1% | 9.7 s | 39.8 s |
+| Join Order Benchmark | 267 | 222 | 198 | 6.3x | 8% | 6% | 41.4 s | 181.8 s |
+| **Those that nobody has read** | 877 | 778 | 747 | 3.1x | 5% | 3% | 73.4 s | 287.1 s |
+| **All** | 1,000 | 892 | 859 | 3.1x | 5% | 3% | 80.3 s | 320.1 s |
+
+- **None of the results is wrong,** as far as we can tell. 809 are the same. For 46, nobody can tell, because of a `LIMIT`, or because DuckDB itself returns something else from time to time. The last 4 only differ in which of several equal rows gets a number from `row_number()`.
+- **33 only finish in our engine,** and 2 only in DuckDB.
+- **108 don't run:** 67 need `WITH RECURSIVE`, 7 `array_agg`, and 10 more than the 4 GB of memory. The others need rare functions.
+- **On the evening before, it looked much worse:** 127 of 304 queries ran, and we were slower than DuckDB in 27 of the 108 that were compared. Window functions and `string_agg` were still missing then, and the machine was busy, so the two can't really be compared.
+- **The largest gap in the open part** is job/28498, with 1.1 s against 14 ms. It's one of the [examples](20261225-optimizer-plan.md#on-queries-that-weve-never-seen) for the optimizer.
+
+Source: `scripts/sqlstorm.py run 1000`. Up to three runs for each query, and the best one counts.
 
 ## DuckDB, compiled for the CPU
 
@@ -73,33 +92,31 @@ Kuba suggested this. The official DuckDB is built for [`armv8-a`](https://github
 
 | Query | DuckDB | DataFusion | Ours | Speedup |
 |---|---|---|---|---|
-| tpcds, q95 | 27 | 52 | 60 | 0.45x |
-| tpcds, q11 | 61 | 162 | 120 | 0.51x |
-| tpcds, q4 | 109 | 277 | 182 | 0.60x |
-| tpcds, q54 | 15 | 30 | 23.5 | 0.64x |
-| subqueries, the latest one before | 12 | - | 18.3 | 0.66x |
-| tpcds, q72 | 39 | 1,117 | 51.9 | 0.75x |
-| tpcds, q87 | 31 | 36 | 39.7 | 0.78x |
-| tpcds, q83 | 11 | 15 | 12.5 | 0.88x |
-| tpcds, q31 | 32 | 62 | 35.8 | 0.89x |
-| job, 2c | 10 | 6 | 6.7 | 0.90x |
-| clickbench, q07 | 7 | 1 | 1.1 | 0.91x |
-| tpcds, q27 | 44 | 99 | 47.7 | 0.92x |
-| tpcds, q41 | 6 | 7 | 6.5 | 0.92x |
-| tpcds, q38 | 28 | 35 | 29.9 | 0.94x |
+| tpcds, q95 | 25 | 53 | 59 | 0.42x |
+| tpcds, q14 | 97 | 185 | 152 | 0.64x |
+| subqueries, the latest one before | 12 | - | 17 | 0.71x |
+| tpcds, q72 | 41 | 1,192 | 52 | 0.79x |
+| tpcds, q87 | 31 | 37 | 38.8 | 0.80x |
+| tpcds, q38 | 28 | 36 | 34.3 | 0.82x |
+| tpcds, q22 | 29 | 231 | 35.5 | 0.82x |
+| job, 2c | 11 | 6 | 7.2 | 0.83x |
+| clickbench, q07 | 7 | 1 | 1.2 | 0.83x |
+| tpcds, q27 | 45 | 103 | 48.6 | 0.93x |
+| tpcds, q83 | 12 | 16 | 12.8 | 0.94x |
+| tpcds, q57 | 23 | 100 | 24.5 | 0.94x |
 
 What's known about them:
 
 - **TPC-DS's Q95 makes all pairs of a table with itself,** although the query only asks whether there are any. The pairs alone take us 11 ms, and DuckDB 33. But DuckDB runs the whole query in 25 ms, so it doesn't seem to make all of them.
-- **Q4, Q11 and Q54 join the rows of a `UNION ALL`,** or of a `WITH` that has one. We [store these rows first](20261225-union-plan.md#as-built).
+- **Q14, Q22 and Q57 are new here,** because they need `ROLLUP` or window functions, which only work since 2026-12-26. Nobody has looked at them yet.
 - **Q87 and Q38 are `EXCEPT` and `INTERSECT` over three text and date columns.** The first of the three parts of Q87 alone takes 14 ms, and 17 in DuckDB, so the time is lost after that.
 - **"The latest one before"** copies all earlier rows of each group, although only the last one is needed.
 - **ClickBench's Q7** is `min` and `max` of a column. DataFusion takes them from the footers of the files.
-- **Q2c of the Join Order Benchmark, and TPC-DS's Q27, Q31, Q41, Q72 and Q83** weren't looked at.
+- **All others** are in the next table.
 
 ### What became of them
 
-An agent worked on these until 2026-12-26. Best of at least 10 runs in ms, on a quiet Graviton5 with 4 cores. Ours include starting a new process, which adds 1 to 2 ms, and DuckDB's don't:
+On the evening of 2026-12-25, 14 queries were slower, and an agent worked on them until the next morning. Best of at least 10 runs in ms, on a quiet Graviton5 with 4 cores. Ours include starting a new process, which adds 1 to 2 ms, and DuckDB's don't:
 
 | Query | Before | Now | DuckDB | What was done, or what's missing |
 |---|---|---|---|---|
@@ -128,9 +145,18 @@ Together, they take 514 instead of 683 ms, and 1,302 instead of 1,903 ms of CPU 
 
 ## Did older queries get slower?
 
-Not that we can tell. We compared 47 queries with the version from 3:00 in the morning, with both versions taking turns. 45 of them take 0.96 to 1.05 times as long as before. The other two were 8 and 10% slower at first, so they were repeated twice: one of them was noise, and `SELECT random, wide ... WHERE a < 100000 ORDER BY wide DESC LIMIT 100` is 3 to 4% slower, which is about as much as this comparison can show.
+No. 608 queries ran on both days, and we're 3% faster than on the evening before on average. DuckDB and DataFusion are the same programs as before, and took 1 and 2% less time, so the two measurements can be compared. Six queries got more than 10% slower:
 
-Source: `scripts/compare/compare.py f61c342dc125`
+| Query | Before | Now |
+|---|---|---|
+| TPC-DS's Q38 | 29.9 | 34.3 |
+| TPC-DS's Q24 | 22.4 | 25.2 |
+| TPC-DS's Q21 | 3.8 | 4.3 |
+| Join Order Benchmark, 23a | 21.0 | 23.3 |
+| Join Order Benchmark, 3a | 95.4 | 105.2 |
+| ClickBench's Q24 | 44.7 | 49.5 |
+
+Only [Q38](#what-became-of-them) was looked at so far.
 
 ## ClickBench
 
@@ -138,30 +164,30 @@ All 43 queries over 10 of its 100 files, which have 10M rows:
 
 | | DuckDB | DataFusion | Ours | Speedup | | DuckDB | DataFusion | Ours | Speedup |
 |---|---|---|---|---|---|---|---|---|---|
-| Q1 | 3 | 1 | 0.9 | 1.1x | Q23 | 255 | 330 | 89.1 | 2.9x |
-| Q2 | 4 | 4 | 1.4 | 2.9x | Q24 | 204 | 2,152 | 44.7 | 4.6x |
-| Q3 | 12 | 10 | 3.3 | 3.0x | Q25 | 30 | 22 | 8.6 | 2.6x |
-| Q4 | 13 | 10 | 3.3 | 3.0x | Q26 | 48 | 33 | 14.6 | 2.3x |
-| Q5 | 39 | 46 | 16.8 | 2.3x | Q27 | 29 | 22 | 9.6 | 2.3x |
-| Q6 | 72 | 63 | 28.4 | 2.2x | Q28 | 212 | 229 | 86.1 | 2.5x |
-| Q7 | 7 | 1 | 1.1 | 0.9x | Q29 | 1,617 | 719 | 135 | 5.3x |
-| Q8 | 4 | 4 | 1.7 | 2.4x | Q30 | 15 | 16 | 4.5 | 3.3x |
-| Q9 | 56 | 69 | 23.2 | 2.4x | Q31 | 83 | 73 | 24.1 | 3.0x |
-| Q10 | 82 | 90 | 30.6 | 2.7x | Q32 | 89 | 68 | 25.1 | 2.7x |
-| Q11 | 18 | 19 | 7.6 | 2.4x | Q33 | 214 | 195 | 47.9 | 4.1x |
-| Q12 | 21 | 23 | 8.6 | 2.4x | Q34 | 279 | 322 | 123 | 2.3x |
-| Q13 | 72 | 56 | 21.9 | 2.6x | Q35 | 291 | 339 | 122 | 2.4x |
-| Q14 | 102 | 90 | 32.8 | 2.7x | Q36 | 47 | 50 | 17.2 | 2.7x |
-| Q15 | 78 | 62 | 23.3 | 2.7x | Q37 | 49 | 53 | 20.2 | 2.4x |
-| Q16 | 45 | 52 | 18.6 | 2.4x | Q38 | 42 | 27 | 12.6 | 2.1x |
-| Q17 | 121 | 126 | 46.7 | 2.6x | Q39 | 19 | 31 | 11.8 | 1.6x |
-| Q18 | 100 | 123 | 33.9 | 2.9x | Q40 | 97 | 106 | 38.1 | 2.5x |
-| Q19 | 211 | 226 | 72.1 | 2.9x | Q41 | 9 | 9 | 4.5 | 2.0x |
-| Q20 | 5 | 9 | 3.3 | 1.5x | Q42 | 9 | 9 | 3.9 | 2.3x |
-| Q21 | 198 | 187 | 67.1 | 2.8x | Q43 | 12 | 10 | 3.9 | 2.6x |
-| Q22 | 142 | 173 | 70.6 | 2.0x |  |  |  |  |  |
+| Q1 | 3 | 1 | 0.6 | 1.7x | Q23 | 247 | 334 | 92.7 | 2.7x |
+| Q2 | 4 | 4 | 1.4 | 2.9x | Q24 | 204 | 866 | 49.5 | 4.1x |
+| Q3 | 12 | 10 | 3.3 | 3.0x | Q25 | 29 | 22 | 8.6 | 2.6x |
+| Q4 | 13 | 10 | 3.3 | 3.0x | Q26 | 48 | 31 | 14.7 | 2.1x |
+| Q5 | 39 | 46 | 17.7 | 2.2x | Q27 | 29 | 22 | 9.1 | 2.4x |
+| Q6 | 72 | 62 | 28 | 2.2x | Q28 | 210 | 222 | 83.7 | 2.5x |
+| Q7 | 7 | 1 | 1.2 | 0.8x | Q29 | 1,624 | 718 | 135 | 5.3x |
+| Q8 | 4 | 4 | 1.7 | 2.4x | Q30 | 15 | 16 | 4.6 | 3.3x |
+| Q9 | 55 | 67 | 22.9 | 2.4x | Q31 | 83 | 71 | 23.4 | 3.0x |
+| Q10 | 82 | 90 | 30.4 | 2.7x | Q32 | 89 | 69 | 24.6 | 2.8x |
+| Q11 | 18 | 19 | 7.5 | 2.4x | Q33 | 213 | 188 | 45.8 | 4.1x |
+| Q12 | 21 | 22 | 8.9 | 2.4x | Q34 | 276 | 352 | 118 | 2.3x |
+| Q13 | 72 | 55 | 20.6 | 2.7x | Q35 | 288 | 341 | 118 | 2.4x |
+| Q14 | 103 | 90 | 32 | 2.8x | Q36 | 46 | 50 | 17 | 2.7x |
+| Q15 | 78 | 62 | 22.6 | 2.7x | Q37 | 47 | 52 | 19.5 | 2.4x |
+| Q16 | 46 | 50 | 18.5 | 2.5x | Q38 | 41 | 27 | 12.5 | 2.2x |
+| Q17 | 121 | 126 | 45.7 | 2.6x | Q39 | 18 | 30 | 11.3 | 1.6x |
+| Q18 | 100 | 124 | 33 | 3.0x | Q40 | 95 | 105 | 37.2 | 2.6x |
+| Q19 | 213 | 228 | 69.5 | 3.1x | Q41 | 8 | 9 | 4.4 | 1.8x |
+| Q20 | 4 | 10 | 3.4 | 1.2x | Q42 | 8 | 9 | 3.7 | 2.2x |
+| Q21 | 199 | 183 | 69.6 | 2.6x | Q43 | 12 | 10 | 3.8 | 2.6x |
+| Q22 | 143 | 175 | 69.6 | 2.1x |  |  |  |  |  |
 
-DataFusion took 0.9 s for Q24 in an earlier run on the same day, so the 2.2 s are probably an outlier.
+DataFusion took 2.2 s for Q24 on the evening before, and 0.9 s in two other runs, so that was probably an outlier.
 
 ## TPC-H
 
@@ -169,14 +195,14 @@ All 22 queries at scale factor 1, over Parquet files from DuckDB:
 
 | | DuckDB | DataFusion | Ours | Speedup | | DuckDB | DataFusion | Ours | Speedup |
 |---|---|---|---|---|---|---|---|---|---|
-| Q1 | 43 | 74 | 20.2 | 2.1x | Q12 | 24 | 27 | 16.5 | 1.5x |
-| Q2 | 13 | 20 | 8.6 | 1.5x | Q13 | 70 | 63 | 21.8 | 2.9x |
-| Q3 | 36 | 42 | 20.5 | 1.8x | Q14 | 31 | 33 | 15.7 | 2.0x |
-| Q4 | 21 | 27 | 16.7 | 1.3x | Q15 | 21 | 44 | 9.8 | 2.1x |
-| Q5 | 38 | 53 | 28.7 | 1.3x | Q16 | 13 | 14 | 9.4 | 1.4x |
-| Q6 | 18 | 21 | 7.7 | 2.3x | Q17 | 41 | 105 | 23.1 | 1.8x |
-| Q7 | 38 | 67 | 25.9 | 1.5x | Q18 | 56 | 110 | 33.6 | 1.7x |
-| Q8 | 45 | 56 | 31.5 | 1.4x | Q19 | 37 | 51 | 15.5 | 2.4x |
-| Q9 | 81 | 79 | 40.2 | 2.0x | Q20 | 32 | 44 | 16.9 | 1.9x |
-| Q10 | 57 | 64 | 41 | 1.4x | Q21 | 68 | 94 | 46.7 | 1.5x |
-| Q11 | 9 | 13 | 5.2 | 1.7x | Q22 | 22 | 20 | 9 | 2.2x |
+| Q1 | 43 | 72 | 20.3 | 2.1x | Q12 | 24 | 26 | 14.7 | 1.6x |
+| Q2 | 13 | 19 | 8.7 | 1.5x | Q13 | 70 | 62 | 23.5 | 2.6x |
+| Q3 | 35 | 40 | 20.7 | 1.7x | Q14 | 30 | 30 | 14.3 | 2.1x |
+| Q4 | 21 | 26 | 16.1 | 1.3x | Q15 | 20 | 42 | 8.9 | 2.2x |
+| Q5 | 37 | 50 | 27.3 | 1.4x | Q16 | 14 | 14 | 8.9 | 1.6x |
+| Q6 | 18 | 20 | 7.7 | 2.3x | Q17 | 41 | 103 | 22.3 | 1.8x |
+| Q7 | 37 | 64 | 23.4 | 1.6x | Q18 | 56 | 103 | 33.1 | 1.7x |
+| Q8 | 44 | 56 | 29.6 | 1.5x | Q19 | 36 | 48 | 14.2 | 2.5x |
+| Q9 | 76 | 74 | 36.1 | 2.0x | Q20 | 31 | 42 | 16 | 1.9x |
+| Q10 | 57 | 64 | 31.5 | 1.8x | Q21 | 66 | 90 | 45.7 | 1.4x |
+| Q11 | 9 | 13 | 5.1 | 1.8x | Q22 | 22 | 19 | 9 | 2.1x |

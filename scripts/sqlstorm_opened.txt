@@ -163,6 +163,7 @@ tpcds/28453
 tpcds/28707
 tpcds/28982
 tpcds/29278
+tpcds/29476
 tpcds/29551
 tpcds/29834
 tpcds/3
@@ -255,12 +256,14 @@ tpch/26114
 tpch/26388
 tpch/2653
 tpch/26640
+tpch/26753
 tpch/26897
 tpch/27157
 tpch/27418
 tpch/27671
 tpch/27902
 tpch/28166
+tpch/28324
 tpch/28416
 tpch/28690
 tpch/28955

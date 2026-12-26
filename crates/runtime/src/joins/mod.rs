@@ -86,6 +86,11 @@ pub struct JoinOptions {
     pub hash_mask: u64,
 }
 
+/// If the last table has at least this many times as many rows as another one, storing the latter is right whatever is left of the others.
+/// Otherwise, it could be better to look up rows from it, which is only known after the first one. Tables with 100,000 rows gain a bit more with 2
+/// instead of 8, but a single thread may also have to store a million rows.
+const FAR_LARGER: usize = 8;
+
 /// Whether to group by the rows of a table instead of by its columns, see [`ByRow`](compiler::ByRow).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ByRows {
@@ -100,7 +105,7 @@ pub enum ByRows {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AtOnce {
     Never,
-    /// Those that only one thread can read, if it's certain that they have to be stored, see [`Joins::at_once`].
+    /// Small ones, if that's probably faster.
     #[default]
     Small,
     Always,
@@ -219,18 +224,25 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    /// How many of the first stages to run at the same time. The first one stores a table.
+    /// How many of the next stages to run at the same time. That's faster if they are small, because a single thread reads such a table.
     fn at_once(&self, stages: &[Stage]) -> usize {
-        let is_small = |stage: &&Stage| {
-            let scan = self.joins.skipping(stage.table, &[&stage.lookups[..], &stage.filters].concat(), &self.finished);
-            self.tables[stage.table].is_for_one_thread(&scan)
+        let scan = |stage: &Stage| self.joins.skipping(stage.table, &[&stage.lookups[..], &stage.filters].concat(), &self.finished);
+        let is_remote = |stage: &Stage| self.tables[stage.table].is_remote();
+        let rows = |stage: &Stage| self.joins.tables[stage.table].schema.estimated_rows;
+        // If the statistics rule out all rows of the first one, the query is probably done after it.
+        let has_rows = |first: &Stage| self.tables[first.table].needed_rows(&scan(first)) > 0;
+        // If they are remote, most of the time goes to waiting, and it doesn't matter much if one was stored for nothing.
+        let is_worth_it = |stage: &&Stage| {
+            let is_small = self.tables[stage.table].is_for_one_thread(&scan(stage));
+            is_small && (is_remote(stage) || rows(stage).saturating_mul(FAR_LARGER) <= rows(&stages[stages.len() - 1]))
+        };
+        let count = match self.engine.options.joins.at_once {
+            AtOnce::Small if has_rows(&stages[0]) => stages[..self.joins.at_once(stages, &self.finished)].iter().take_while(is_worth_it).count(),
+            AtOnce::Always => compiler::independent(stages),
+            _ => 1,
         };
         // A stage on its own can also read a stored table again.
-        match self.engine.options.joins.at_once {
-            AtOnce::Never => 1,
-            AtOnce::Small => stages[..self.joins.at_once(stages, &self.finished)].iter().take_while(is_small).count().max(1),
-            AtOnce::Always => compiler::independent(stages).max(1),
-        }
+        count.max(1)
     }
 
     /// Stores the tables of some stages that don't need each other. If the query ends with one of them, because it fails or has no rows, all
@@ -240,9 +252,9 @@ impl<'a> Run<'a> {
         if let [stage] = stages {
             return Ok(vec![self.store(stage, self.cancel)]);
         }
-        let threads = self.engine.options.threads.min(stages.len());
         let cancels: Vec<Cancel> = stages.iter().map(|_| self.cancel.inner()).collect();
-        let results = in_parallel(threads, stages.iter().enumerate(), self.cancel, || Ok(vec![]), |results, (number, stage)| {
+        // Each has a thread that waits for it, also if there are fewer for the work.
+        let results = in_parallel(stages.len(), stages.iter().enumerate(), self.cancel, || Ok(vec![]), |results, (number, stage)| {
             let result = self.store(stage, &cancels[number]);
             if result.as_ref().map_or(true, |(finished, _)| self.is_enough(stage.table, finished.rows)) {
                 cancels[number + 1..].iter().for_each(Cancel::cancel);

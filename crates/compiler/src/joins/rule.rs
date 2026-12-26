@@ -60,10 +60,6 @@ const ENOUGH_REMOVED: f64 = 0.15;
 /// as long, and one query in TPC-H 1.07 times. With 1.0, some got faster and others slower, by less than a tenth.
 const ENOUGH_FASTER: f64 = 0.8;
 
-/// If the last table has at least this many times as many rows as another one, storing the latter is right whatever is left of the others.
-/// Otherwise, it could be better to look up rows from it.
-const FAR_LARGER: usize = 8;
-
 /// Roughly how many nanoseconds it takes to read a value.
 const READ: f64 = 1.0;
 
@@ -133,18 +129,17 @@ impl Joins {
         stages
     }
 
-    /// How many of these stages can run at the same time without knowing more, starting with the first one. Each of the others would come later
-    /// anyway, and nothing before it could rule out some of its rows. Whether that's faster depends on how many threads they need.
+    /// How many of these stages can run at the same time, starting with the first one, without missing that one could have ruled out some rows of
+    /// another one. It's only faster if they have to wait for something, or can't keep all threads busy. And once it's known how many rows the
+    /// first one has, others could turn out to be better.
     pub fn at_once(&self, stages: &[Stage], finished: &[Finished]) -> usize {
-        let rows = |stage: &Stage| self.tables[stage.table].schema.estimated_rows;
         let progress = Progress::new(self, finished);
-        let last = stages.last().map_or(0, rows);
-        let is_certain = |number: usize| {
+        let is_filtered = |number: usize| {
             let stage = &stages[number];
             let mut before = progress.all_stored().iter().chain(&stages[..number]);
-            rows(stage).saturating_mul(FAR_LARGER) <= last && !before.any(|other| !stage.lookups.contains(&other.table) && progress.can_filter(stage.table, other))
+            before.any(|other| !stage.lookups.contains(&other.table) && progress.can_filter(stage.table, other))
         };
-        (0..independent(stages)).take_while(|number| *number == 0 || is_certain(*number)).count().max(1)
+        (0..independent(stages)).take_while(|number| *number == 0 || !is_filtered(*number)).count().max(1)
     }
 
     /// The candidate with the fewest rows left.

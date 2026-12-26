@@ -700,15 +700,13 @@ mod tests {
     }
 
     #[test]
-    fn stages_that_come_in_any_case() {
+    fn stages_that_filter_none_of_the_others() {
         let count = |from: &str, rows: &[(&str, usize)]| {
             let joins = joins(from, rows);
             joins.at_once(&joins.smallest_first(&[], None, &Sizes(&joins)), &[])
         };
         let star = "a, b, c, d WHERE a.x = b.x AND a.y = c.y AND a.z = d.z";
         assert_eq!(count(star, &[("a", 1000), ("b", 10), ("c", 20), ("d", 30)]), 3);
-        // If few rows are left of the first two, the third one may be better as the last one.
-        assert_eq!(count(star, &[("a", 1000), ("b", 10), ("c", 20), ("d", 300)]), 2);
         // The first one filters the second one.
         assert_eq!(count("a, b, c WHERE a.x = b.x AND a.x = c.x", &[("a", 1000), ("b", 10), ("c", 20)]), 1);
     }

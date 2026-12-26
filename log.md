@@ -2,6 +2,12 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 00:42: grouping by the row of a table
+
+- **`GROUP BY c.name, c.city` after a join** groups by the number of the customer's row now, so the texts aren't compared for each order. 72 synthetic queries together take 4.6 instead of 12.3 s of CPU time. TPC-DS's Q4 takes 251 instead of 593 ms, and Q11 157 instead of 394, which were two of our slowest compared with DuckDB. ([Details](research/20261224-joins-plan.md#grouping-by-the-row-of-a-table))
+- **Next to merge:** a fix for a rare crash with `ROLLUP`. It's on `main` since 22:55, was only seen with tiny tables in tests, and never gives a wrong result.
+- **All 500 tests pass,** and it's pushed.
+
 ## 23:57: window functions, and all of TPC-DS
 
 - **Window functions are complete:** ranks, `lag` and `lead`, running totals, sliding frames with `ROWS`, `RANGE` and `GROUPS`, `EXCLUDE`, `IGNORE NULLS`, `QUALIFY`, and named windows. ([How they work](research/20261225-windows-and-rollup-plan.md#windows-as-built))

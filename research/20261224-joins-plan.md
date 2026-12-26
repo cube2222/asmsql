@@ -439,6 +439,29 @@ If one of them fails or has no rows, the ones after it in the usual order are ca
 
 **For local files, it hardly helps so far:** a join with three small tables takes 7.7 instead of 7.8 ms. If the first of them is empty, it even takes 1.2 instead of 0.95 ms, because the others have started already, and their code was compiled for nothing. (Median of 80 runs, on a Graviton5 with 4 cores) So unless other queries gain clearly, it will only stay on for remote files, where every table waits for its own requests.
 
+### Grouping by the row of a table
+
+**Built** on 2026-12-26. In `SELECT c.name, c.city, sum(o.price) FROM orders AS o JOIN customers AS c ... GROUP BY c.name, c.city`, the number of the row of `c` is enough as a key. So the texts aren't hashed and compared for every order, and are only read once for each group. If only the best 10 groups are needed, that's 10 rows.
+
+- **Rows with the same values count as one,** also those with nulls, and so does the row that stands for no match in outer joins. To find them, the stored rows are put into a hash table by these columns. That isn't needed if the keys show that all rows are different, such as if the customer's number is one of them.
+- **It's only done if a key is text,** and there are at least 2 rows to group for each row of the table. If it isn't known how many rows are left, a sample says so, if that's cheaper than finding equal rows for nothing.
+- **Not for** floats as keys, several sets of keys as in `ROLLUP`, and columns of the table that's read last.
+
+CPU time in ms, from the agent that built it:
+
+| | Before | Now |
+|---|---|---|
+| 72 synthetic queries, 10M rows joined with 1,000 to 1M | 12,300 | 4,600 |
+| The best of them | 235 | 41 |
+| TPC-DS's Q4 | 593 | 251 |
+| TPC-DS's Q11 | 394 | 157 |
+| TPC-DS's Q74 | 112 | 85 |
+| TPC-DS's Q31 | 120 | 98 |
+
+The queries of TPC-DS ran on a busy machine, and with changes by others in between.
+
+- **The limit of 2 rows is a bit too careful for long texts:** with about one row for each row of the table, two long keys take 38 ms, and would take 30. For short ones, it's right.
+
 ### Tried, but not built
 
 **Several cheap lookups in one kernel,** as in the [loose idea](20261223-operators-architecture.md#strings) about merging filters. In ns per row, for three small tables:

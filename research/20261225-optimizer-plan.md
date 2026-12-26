@@ -203,12 +203,13 @@ Here, `lineitem` can be grouped by `l_partkey` first. Then there's one row for e
 
 - **It's a large gain or a large loss.** For [Fent and Neumann 2021](https://vldb.org/pvldb/vol14/p2383-fent.pdf), it made TPC-H's Q13 over 2x faster, and Q17 over 10x slower. (An agent read this.) DuckDB decides it from estimates.
 - **It's the best first example for trying.** Our `GROUP BY` already starts with a small table for each thread, and stops grouping if few rows share a group. The same works in front of a join.
-- **The other half is for the largest table:** if the keys are columns of a table that's looked up, grouping by the number of its row is enough, and its texts are only read at the end. The agent for the slower queries builds that already. By hand, it takes 131 instead of 528 ms of CPU time in one case.
+- **The other half is for the largest table:** if the keys are columns of a table that's looked up, grouping by the number of its row is enough, and its texts are only read at the end. That's [built](20261224-joins-plan.md#grouping-by-the-row-of-a-table) since 2026-12-26.
 
 ### How long planning may take
 
 - **At the start,** we only know the sizes of tables. A quick plan is always made, in about 0.1 to 0.3 ms.
 - **After that, at most about 2% of the time that the rest will take.** So a query that needs another 10 s can spend 200 ms on larger samples, or on comparing more plans, and one that needs 5 ms gets nothing.
+- **Planning isn't linear yet.** 90 sums take 0.81 ms, and 500 take 9.0, although that's only 5.5 times as many. The parser only takes 1.5 ms of that, so something after it is probably quadratic. (Measured on 2026-12-25, best of 200 on a busy Graviton5. Nobody has looked for the reason.)
 - **Planning doesn't stop the other threads.** While one plans, the others work on something that's needed in any case.
 
 ### Seeing and repeating decisions

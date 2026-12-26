@@ -378,16 +378,19 @@ mod tests {
 
     #[test]
     fn joins_that_only_look_for_a_match() {
-        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k"), "(0 semi 1)");
-        assert_eq!(joined("SELECT count(a.x) FROM a JOIN b ON a.k = b.k"), "(0 1)");
-        assert_eq!(joined("SELECT max(b.x) FROM a JOIN b ON a.k = b.k"), "(1 semi 0)");
+        // Each pair has to be checked, so one that passes is enough.
+        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k AND a.x < b.x"), "(0 semi 1)");
+        assert_eq!(joined("SELECT max(b.x) FROM a JOIN b ON a.k = b.k AND a.x < b.x"), "(1 semi 0)");
+        assert_eq!(joined("SELECT count(a.x) FROM a JOIN b ON a.k = b.k AND a.x < b.x"), "(0 1)");
+        // If it's just about keys, the joins find that out while they run, and any of the tables can still come last.
+        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k"), "(0 1)");
+        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k AND a.x < b.x JOIN c ON a.x = c.x"), "((0 2) semi 1)");
         // Tables that are only connected with each other belong together. The others are looked for one by one.
-        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k JOIN c ON b.x = c.x"), "(0 semi (1 2))");
-        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k JOIN c ON a.x = c.x"), "((0 semi 1) semi 2)");
+        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k AND a.x < b.x JOIN c ON b.x = c.x"), "(0 semi (1 2))");
+        assert_eq!(joined("SELECT DISTINCT a.x FROM a JOIN b ON a.k = b.k AND a.x < b.x JOIN c ON a.x = c.x AND a.k < c.k"), "((0 semi 1) semi 2)");
         // With the same key everywhere, `a` and `c` are still connected without `b`. Otherwise, all of their rows would be combined.
-        assert_eq!(joined("SELECT DISTINCT a.x, c.x FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k"), "((0 2) semi 1)");
-        assert_eq!(joined("SELECT DISTINCT a.x, c.x FROM a JOIN b ON a.k = b.k JOIN c ON b.x = c.k"), "(0 1 2)");
-        assert_eq!(joined("SELECT DISTINCT a.x, c.x FROM a JOIN b ON a.k = b.k JOIN c ON b.x = c.k JOIN d ON d.x = b.k"), "((0 1 2) semi 3)");
+        assert_eq!(joined("SELECT DISTINCT a.x, c.x FROM a JOIN b ON a.k = b.k AND a.x < b.x JOIN c ON b.k = c.k"), "((0 2) semi 1)");
+        assert_eq!(joined("SELECT DISTINCT a.x, c.x FROM a JOIN b ON a.k = b.k AND a.x < b.x JOIN c ON b.x = c.k"), "(0 1 2)");
     }
 
     #[test]

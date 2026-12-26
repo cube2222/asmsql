@@ -21,7 +21,9 @@ const MOST_TABLES: usize = 12;
 impl Planner<'_> {
     /// Does that for all results that only this query reads.
     pub(super) fn join_directly(&mut self, number: usize) -> bool {
-        let inner: Vec<usize> = self.program.queries[number].plan.queries().into_iter().filter(|inner| self.uses(*inner) == 1 && self.can_be_joined(*inner)).collect();
+        let plan = &self.program.queries[number].plan;
+        let Plan::Join { .. } = plan.source() else { return false };
+        let inner: Vec<usize> = plan.queries().into_iter().filter(|inner| self.uses(*inner) == 1 && self.can_be_joined(*inner)).collect();
         inner.into_iter().fold(false, |is_better, inner| self.join_tables_of(inner, number) | is_better)
     }
 

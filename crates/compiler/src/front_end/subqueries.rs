@@ -450,7 +450,7 @@ fn is_count(aggregate: &ast::Expr) -> bool {
 
 /// What comes after the aggregates of a subquery with a single group, in the query around it.
 struct OnlyGroup<'s, 'a, 'b> {
-    aggregates: Vec<(ast::Expr, Expr)>,
+    aggregates: HashMap<ast::Expr, Expr>,
     outer: &'s mut dyn Scope<'a>,
     named: &'b [&'b ast::Cte],
 }
@@ -461,7 +461,7 @@ impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
-        if let Some((_, value)) = self.aggregates.iter().find(|(aggregate, _)| aggregate == expr) {
+        if let Some(value) = self.aggregates.get(expr) {
             return Ok(Some(value.clone()));
         }
         match expr {

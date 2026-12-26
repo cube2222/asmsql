@@ -4,14 +4,14 @@ use super::{Expr, KeySet, SortKey, Type};
 use crate::ConstantText;
 
 /// The variance, or its square root, which is the standard deviation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Spread {
     /// Whether the values are only some of those that it should be about. Then it's a bit larger, and there have to be two of them.
     pub of_sample: bool,
     pub is_root: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Aggregate {
     CountRows,
     /// How many values aren't null.
@@ -33,7 +33,7 @@ pub enum Aggregate {
 }
 
 /// The texts of all rows where it isn't null, one after the other. Null if there are none.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextOfRows {
     pub text: Expr,
     /// Comes between any two of them.

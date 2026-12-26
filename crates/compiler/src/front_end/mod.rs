@@ -23,7 +23,10 @@ use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys};
 use level::Level;
 use sets::Body;
-use std::{cell::RefCell, collections::BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+};
 use subqueries::{Around, Carried, Context, EarlyFilter, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
 use walk::walk;
@@ -231,7 +234,7 @@ impl<'a> Clauses<'a> {
                 Ok((table.with_places(key), expression(key, &mut table)?))
             })?;
             let own: Vec<Expr> = own.into_iter().map(|key| keys.carry(key)).collect();
-            let mut groups = GroupScope { table, keys, aggregates: vec![], level: None };
+            let mut groups = GroupScope { table, keys, aggregates: vec![], known: HashMap::new(), level: None };
             let aggregates = self.aggregates().iter().map(|aggregate| expression(aggregate, &mut groups)).collect::<Result<Vec<Expr>>>()?;
             // From here on, subqueries are joined with the groups.
             level.close();

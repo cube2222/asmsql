@@ -148,6 +148,46 @@ fn sides_that_fail_in_joins() {
     }
 }
 
+/// In every batch, other rows of a calculated column are null.
+#[test]
+fn nulls_of_calculated_columns_in_joins() {
+    const ROWS: i64 = 100_000;
+    let has_value = |x: &i64| x % 2 == x / 2048 % 2;
+    for threads in [1, 3] {
+        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..ROWS).collect::<Vec<_>>()))]));
+        let side = "SELECT x, CASE WHEN x % 2 = x // 2048 % 2 THEN x + 1 END AS y FROM t";
+        let sum: i64 = (0..ROWS).filter(has_value).map(|x| x + 1).sum();
+        for (other, count, total) in [("SELECT x, x FROM t", ROWS, ROWS * (ROWS - 1) / 2), ("SELECT x, NULL FROM t", 0, 0)] {
+            let sql = format!("SELECT count(*), count(u.y), sum(u.y) FROM t JOIN ({side} UNION ALL {other}) AS u ON t.x = u.x");
+            let with_value = (0..ROWS).filter(has_value).count() as i64;
+            assert_eq!(rows(&engine.query(&sql).unwrap()), [[2 * ROWS, with_value + count, sum + total].map(|number| Some(number as i128))]);
+        }
+    }
+}
+
+/// Rows from several morsels of each side, where a limit needs some of the second one as well.
+#[test]
+fn limits_over_unions_in_joins() {
+    const ROWS: usize = 300_000;
+    for threads in [1, 3] {
+        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..ROWS as i64).collect::<Vec<_>>()))]));
+        let union = "(SELECT x, 1 AS side FROM t UNION ALL SELECT x, 2 FROM t) AS u";
+        for limit in [10, ROWS / 2, ROWS + 5, ROWS + ROWS / 2, 3 * ROWS] {
+            let run = |from: &str| rows(&engine.query(&format!("SELECT u.side, u.x FROM {from} LIMIT {limit}")).unwrap());
+            let mut joined = run(&format!("t JOIN {union} ON t.x = u.x"));
+            joined.sort_unstable();
+            joined.dedup();
+            assert_eq!(joined.len(), limit.min(2 * ROWS), "{threads} threads, {limit} rows");
+            // Only the union is left of this one, because the other table has a single row. So it comes in the order of its sides.
+            let first = run(&format!("{union}, (SELECT min(x) - 1 AS x FROM t) AS m WHERE u.x > m.x"));
+            let expected = (0..limit.min(2 * ROWS)).map(|row| vec![Some(1 + (row / ROWS) as i128), Some((row % ROWS) as i128)]);
+            assert!(first.into_iter().eq(expected), "{threads} threads, {limit} rows");
+        }
+    }
+}
+
 #[test]
 fn names_and_types() {
     compare_fixed("types", &[

@@ -106,7 +106,7 @@ So they get everything that [grouping](20261223-grouping-results.md) has: small 
   | TPC-DS's Q54 | 67 | 27 |
   | TPC-DS's Q2 | 76 | 49 |
 
-- **Still open:** joins on both sides and then a `UNION ALL`, the last row of the table above.
+- **Still open:** joins on both sides and then a `UNION ALL`, the last row of the table above. Such a side would store its other tables first, and then pass on the batches of its last one, as for groups. The larger part is that filters from the outer join have to get through the side's own join, which is something for the [optimizer](20261225-optimizer-plan.md).
 
 **What didn't help:**
 

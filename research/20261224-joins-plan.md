@@ -437,6 +437,8 @@ There are four instead of the [two that were planned](#the-tables). Which one it
 
 If one of them fails or has no rows, the ones after it in the usual order are cancelled. So the outcome never depends on which thread is faster. Without the last two rules, tables were stored that should have been filtered first, and queries such as TPC-DS's Q83 took more CPU time.
 
+**For local files, it hardly helps so far:** a join with three small tables takes 7.7 instead of 7.8 ms. If the first of them is empty, it even takes 1.2 instead of 0.95 ms, because the others have started already, and their code was compiled for nothing. (Median of 80 runs, on a Graviton5 with 4 cores) So unless other queries gain clearly, it will only stay on for remote files, where every table waits for its own requests.
+
 ### Tried, but not built
 
 **Several cheap lookups in one kernel,** as in the [loose idea](20261223-operators-architecture.md#strings) about merging filters. In ns per row, for three small tables:

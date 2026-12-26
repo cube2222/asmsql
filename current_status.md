@@ -1,10 +1,10 @@
 # Current status
 
-Last updated: 2026-12-25. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
+Last updated: 2026-12-26. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
 
 ## Right now: the action plan
 
-This is for whoever continues this session, also after a compaction. Kuba leaves the main session to it until the whole plan is done (said at 23:10), so go on from one step to the next without waiting. Keep the states up to date, and remove what's done once it's in the notes. All times are in UTC, on 2026-12-25.
+This is for whoever continues this session, also after a compaction. Kuba leaves the main session to it until the whole plan is done (said at 23:10), so go on from one step to the next without waiting. Keep the states up to date, and remove what's done once it's in the notes. All times are in UTC, on 2026-12-25 unless there's another date.
 
 **The order,** as agreed with Kuba at about 12:30:
 
@@ -13,10 +13,12 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
    - **Windows** (workspace `order`): all of it is on `main` since 23:57, and all 99 TPC-DS queries run. The agent still measures the speed, and breaks the code on purpose to check the tests.
-   - **`ROLLUP`** (workspace `distinct`): the fast version is on `main` since 22:55, also with medians and distinct counts. It's 2.5 to 5 times faster than DuckDB in first numbers. The agent still breaks the code on purpose to check the tests, measures distinct counts and medians, and tries one more idea.
+   - **`ROLLUP`** (workspace `distinct`): on `main` since 22:55, and 2.5 to 6.4 times faster than DuckDB in first numbers. The agent put 35 mistakes into the code on purpose, and 7 went unnoticed. It adds tests for these, also for handing groups on early (`pass_on` in `groups.rs`), which no test covers right now. 10 queries by hand were right there. Then comes its last commit.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
-   - Joining a `UNION ALL` without storing it, and reading small tables at the same time: on `main` since 23:37. The final measurements are missing.
-   - Next: grouping by the row of a table that's looked up, looking up by a part of a key that's unique by itself, `min` and `max` from footers, and filters by other keys of a finished table.
+   - Joining a `UNION ALL` without storing it: on `main` since 23:37. The final measurements are missing.
+   - Reading small tables at the same time: also on `main`, but it hardly helps for local files. If the final numbers don't show a clear gain, the agent only leaves it on for remote ones.
+   - Grouping by the row of a table that's looked up: works, with 4.6 instead of 12.3 s of CPU time over 72 synthetic queries. The agent tests it on the newest `main`, and then it gets merged.
+   - Next: looking up by a part of a key that's unique by itself, `min` and `max` from footers, and maybe filters by other keys of a finished table.
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`), since 23:41. Kuba agreed to the plan. The functions come first and get merged on their own, then `string_agg`. The agent pauses for the benchmark in 6.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.

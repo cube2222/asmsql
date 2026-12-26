@@ -1,6 +1,6 @@
 # Log
 
-What happened on 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
+What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
 ## 23:57: window functions, and all of TPC-DS
 
@@ -15,7 +15,7 @@ What happened on 2026-12-25, also while Kuba was away. Newest first, and all tim
 ## 23:37: joins over `UNION ALL`
 
 - **A `UNION ALL` that's joined isn't stored first anymore.** In first numbers, such joins take 47 to 79 ms of CPU time instead of 171 to 204, and TPC-DS's Q54 27 instead of 67. ([Details](research/20261225-union-plan.md#as-built))
-- **Small tables of a join are read at the same time,** if it's certain that they have to be stored anyway.
+- **Small tables of a join are read at the same time,** if it's certain that they have to be stored anyway. For local files, that hardly helps so far.
 - **A crash is still on `main`:** `stddev` of a `CASE` that can be null can panic for whole numbers far from 0. The random tests for windows found it, and the fix comes with them.
 - **All 488 tests pass,** and it's pushed. One random test needed 2.7 GB for DuckDB's results, and now leaves out such large ones.
 

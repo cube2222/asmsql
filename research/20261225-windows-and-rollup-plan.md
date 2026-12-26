@@ -217,6 +217,10 @@ First numbers in ms of CPU time, for 20M rows (5M for text). They were measured 
 
 Source: `cargo bench -p cli -- rollup`, on the 4-core Graviton5
 
+**Distinct counts and medians** with several sets take 3.0 to 6.4 times less CPU time than in DuckDB, and 4.8 to 7.4 times less than in DataFusion, on all four queries that were measured.
+
+**Tried, but not built:** choosing the partitions by only some of the keys, so that the next level can stay in the same partition. Of 20 queries, one got 10% faster and another one 8%, but one with eight keys got 3% slower.
+
 **More details:**
 
 - **What Claude chose:**

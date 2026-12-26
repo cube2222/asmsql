@@ -487,7 +487,8 @@ impl Expressions<'_> {
                 if left.ty != right.ty || left.is_constant || right.is_constant || left.ours == right.ours {
                     return left;
                 }
-                Sql { columns: None, ..Sql::of(self.pattern(&["greatest({}, {})", "least({}, {})"]), &[&left, &right], left.ty) }
+                // For 32 bits, DuckDB forgets the sign of a zero. PostgreSQL doesn't, and neither do we.
+                Sql { columns: None, ..Sql::of(self.pattern(&["(greatest({}, {}) + 0)", "(least({}, {}) + 0)"]), &[&left, &right], left.ty) }
             }
             11 => {
                 let (value, places) = (self.float(depth - 1), self.random.below(9) as i32 - 3);
@@ -1230,8 +1231,23 @@ impl Expressions<'_> {
 }
 
 impl Expressions<'_> {
-    /// The sum or average of floats.
+    /// Texts of all rows. Only the same ones can be at the same place of the order, because the one of the table isn't known in DuckDB.
+    fn text_of_rows(&mut self) -> Option<Sql> {
+        let text = Some(self.text(1)).filter(|text| !text.is_constant && !text.can_fail)?;
+        let number = self.column(|ty| matches!(ty, Type::Int32 | Type::Int64)).filter(|number| number.is_plain())?;
+        let patterns = [
+            "string_agg({}, ', ' ORDER BY {})", "string_agg({}, '' ORDER BY {} DESC)", "string_agg(DISTINCT {}, ',' ORDER BY {})", "string_agg(DISTINCT {}, ' and ' ORDER BY {} DESC NULLS FIRST)",
+            "string_agg({}, ',' ORDER BY {n} DESC, {})", "string_agg({}, ',' ORDER BY {}) FILTER (WHERE {n} > 0)",
+        ];
+        let pattern = self.pattern(&patterns).replace("{n}", &number.ours);
+        Some(Sql { columns: None, ..Sql::of(&pattern, &[&text, &text], Type::Text) })
+    }
+
+    /// The sum or average of floats, or something else that isn't as common.
     fn float_sum(&mut self) -> Sql {
+        if self.chance(20) && let Some(texts) = self.text_of_rows() {
+            return texts;
+        }
         if self.chance(20) {
             let is_simple = |column: &&Sql| {
                 let of_numbers = ["_few", "i_tiny", "i_small", "b_small", "price", "discount"].iter().any(|name| column.ours.contains(name)) && column.ty != Type::Float32;

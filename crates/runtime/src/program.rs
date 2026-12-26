@@ -114,7 +114,7 @@ impl<'a> Execution<'a> {
     /// Plans the statement with what's known, and runs what's possible then. Returns the result once that was everything.
     fn run_program(&self, statement: &Statement, schemas: &[Schema], known: &mut Known) -> Result<Option<(Rows, Vec<String>)>> {
         self.several.borrow_mut().clear();
-        let mut program = statement.program(schemas, known)?;
+        let mut program = statement.program(schemas, known)?.optimized();
         let ready: Vec<First> = program.first.extract_if(.., |first| first.is_ready).collect();
         if ready.is_empty() {
             let rows = self.rows(&program, &program.queries[program.root].plan)?;

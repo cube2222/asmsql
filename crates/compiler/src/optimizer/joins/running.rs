@@ -11,8 +11,8 @@
 //! Every row of `v` needs a group for that, even if nothing was added to it. That's why they also come on their own after all pairs, with
 //! nulls for all other tables. The groups are numbered by the rows of `v`, and one without any pair up to it isn't in the result.
 
-use super::{ColumnOf, Joins};
-use crate::{Aggregate, Comparison, Expr, ExprKind, Finished, Plan, Stage, Type, joins::find};
+use super::{ColumnOf, Joins, find};
+use crate::{Aggregate, Comparison, Expr, ExprKind, Finished, Plan, Stage, Type};
 use std::collections::BTreeSet;
 
 /// A query that can run like this.

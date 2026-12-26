@@ -48,6 +48,18 @@ impl Plan {
         self.over_tables(self.source().clone(), &|expr| expr.map_columns(&|number| number + by))
     }
 
+    /// The same with a limit, if all that matters is how many rows there are, up to this many.
+    pub fn with_at_most(self, most: usize) -> Plan {
+        let Plan::Project { input, columns } = self else { unreachable!("the front end picks columns at the end") };
+        let input = match *input {
+            Plan::Limit { input, offset, rows } => Plan::Limit { input, offset, rows: Some(rows.map_or(most, |rows| rows.min(most))) },
+            // The order makes no difference.
+            Plan::Sort { input, .. } => Plan::Limit { input, offset: 0, rows: Some(most) },
+            input => Plan::Limit { input: Box::new(input), offset: 0, rows: Some(most) },
+        };
+        Plan::Project { input: Box::new(input), columns }
+    }
+
     /// The same operator over another input, and with other expressions.
     fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
         let input = Box::new(input);

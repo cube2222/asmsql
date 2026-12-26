@@ -4,7 +4,7 @@
 //! lookups. If there can be several matches, it's too early for that, and they have to wait until these are copied at the end.
 
 use super::{Table, steps::Steps};
-use crate::{Comparison, Expr, ExprKind, Facts, Finished, Input, JoinedColumn, JoinedValue, Joins, Pipeline, PipelineColumn, Stage, Step, Type, joins::find};
+use crate::{Comparison, Expr, ExprKind, Facts, Finished, Input, JoinedColumn, JoinedValue, Joins, Pipeline, PipelineColumn, Stage, Step, Type, optimizer::joins::find};
 use std::collections::BTreeSet;
 
 impl Joins {

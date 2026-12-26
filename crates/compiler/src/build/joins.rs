@@ -4,7 +4,7 @@ use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{Cop
 use crate::{
     Bounds, Column, ColumnSource, Comparison, Error, Estimate, Expr, ExprKind, Facts, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
     PipelineColumn, Pipelines, Result, Scan, Stage, TextCondition, Type,
-    joins::{ByRow, ColumnOf, JoinTable, Running, find, plan_over, without_failing},
+    optimizer::joins::{ByRow, ColumnOf, JoinTable, Running, find, plan_over, without_failing},
 };
 use std::borrow::Cow;
 

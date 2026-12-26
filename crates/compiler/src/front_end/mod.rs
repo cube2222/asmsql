@@ -18,7 +18,7 @@ mod windows;
 use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
-pub use statement::{Statement, parse};
+pub use statement::Statement;
 use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys};
 use level::Level;
@@ -494,6 +494,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse;
     use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Facts, Schema, TextFunction, Type, UnsupportedColumn, float_order};
 
     fn plan(sql: &str) -> Result<Query> {

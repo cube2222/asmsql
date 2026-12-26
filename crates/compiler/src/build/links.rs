@@ -2,7 +2,7 @@
 //! and conditions about a row and its match. See [`Link`](crate::Link).
 
 use super::Table;
-use crate::{Arithmetic, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Stage, Type, joins::{ColumnOf, find}};
+use crate::{Arithmetic, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Stage, Type, optimizer::joins::{ColumnOf, find}};
 
 /// How the matches in a table are copied, if it's not just all of them.
 #[derive(Debug)]

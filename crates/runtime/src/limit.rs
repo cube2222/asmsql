@@ -1,18 +1,20 @@
 //! The limit for the memory of a query.
 
 use crate::{Error, Result};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}};
 
 /// How much memory a query takes for its groups, for rows that are sorted, for tables that are joined, and for its result, over all
 /// threads.
 pub struct QueryMemory {
     used: AtomicUsize,
     limit: usize,
+    /// What somebody has left for as long as the query needs it.
+    left: Mutex<Vec<Vec<u8>>>,
 }
 
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { used: AtomicUsize::new(0), limit }
+        QueryMemory { used: AtomicUsize::new(0), limit, left: Mutex::default() }
     }
 
     /// Whether more than half of it is in use.
@@ -20,10 +22,25 @@ impl QueryMemory {
         self.used.load(Relaxed) > self.limit / 2
     }
 
+    /// Everything that was left so far. It doesn't count anymore.
+    pub fn take_left(&self) -> Vec<Vec<u8>> {
+        let left = std::mem::take(&mut *self.left.lock().unwrap());
+        self.used.fetch_sub(left.iter().map(Vec::capacity).sum::<usize>(), Relaxed);
+        left
+    }
+
     pub fn reserve(&self, bytes: usize) -> Result<Reservation<'_>> {
         let reservation = Reservation { memory: self, bytes };
         let used = self.used.fetch_add(bytes, Relaxed) + bytes;
         if used > self.limit { Err(Error::QueryMemory(self.limit)) } else { Ok(reservation) }
+    }
+}
+
+impl<'a> Reservation<'a> {
+    /// Leaves memory that this is about until someone [takes](QueryMemory::take_left) it. It still counts.
+    pub fn leave(self, memory: Vec<u8>) {
+        self.memory.left.lock().unwrap().push(memory);
+        std::mem::forget(self);
     }
 }
 

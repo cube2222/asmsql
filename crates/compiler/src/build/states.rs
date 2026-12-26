@@ -1,7 +1,7 @@
 //! What is kept for each group while going through its rows.
 
 use super::{Query, facts::Facts};
-use crate::{Aggregate, Arithmetic, Bounds, Error, Exact, Expr, ExprKind, Field, FieldType, Layout, Merge, Result, Type};
+use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Field, FieldType, Layout, Merge, Result, Type};
 use std::{collections::BTreeSet, ops::Range};
 
 /// Something that is kept for each group. Most of these are a single number.
@@ -21,6 +21,8 @@ pub enum State {
     Extreme { value: Expr, largest: bool },
     /// The largest or smallest text, see [`Merge::Text`].
     ExtremeText { value: Expr, largest: bool },
+    /// The texts of all rows, in the order of the table, with this between them. See [`Merge::Pieces`].
+    Texts { value: Expr, separator: ConstantText },
 }
 
 /// A state, and where it is.
@@ -218,7 +220,7 @@ impl State {
             State::Rows => &[],
             State::Values(values) => values,
             State::Sum(value) | State::FloatSum(value) | State::Spread(value) | State::Halves(value) => std::slice::from_ref(value),
-            State::Extreme { value, .. } | State::ExtremeText { value, .. } => std::slice::from_ref(value),
+            State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => std::slice::from_ref(value),
         }
     }
 
@@ -236,6 +238,7 @@ impl State {
                 vec![(unsigned(is_small), Merge::Max)]
             }
             State::ExtremeText { largest, .. } => [Merge::Text { largest: *largest }, Merge::Rest, Merge::Rest].map(|merge| (FieldType::Int64, merge)).to_vec(),
+            State::Texts { .. } => [Merge::Pieces, Merge::Rest, Merge::Rest].map(|merge| (FieldType::Int64, merge)).to_vec(),
         }
     }
 
@@ -245,7 +248,7 @@ impl State {
             State::Rows => vec![],
             State::Values(exprs) => exprs.iter().collect(),
             State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Spread(value) => vec![value],
-            State::Extreme { value, .. } | State::ExtremeText { value, .. } => vec![value],
+            State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => vec![value],
         }
     }
 
@@ -318,7 +321,8 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             }
             None => vec![State::Spread(as_float(of))],
         },
-        Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) => unreachable!("these have become aggregates of values that are different already"),
+        Aggregate::Concat(of) => vec![State::Texts { value: of.text.clone(), separator: of.separator.clone() }],
+        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
     }
 }
 

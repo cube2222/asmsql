@@ -27,12 +27,13 @@ use crate::{
     batch::{Batch, Columns, OfTable, TableKernel},
     group_table,
     limit::{QueryMemory, Reservation},
+    pieces::{Buffers, Finisher, PieceRoom},
     result::Rows,
     rows::{Results, Writer, collect},
     schedule::{Cancel, Stop, in_parallel, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     sort,
-    text::GroupTexts,
+    text::{GroupTexts, Texts},
 };
 use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, Layout, LeftOfGroup, Next, Output, OverTable, PLACES_IN_MORSEL, RowsToSort, RunningGroups, Ways};
 use running::complete_all;
@@ -193,6 +194,8 @@ struct Shared<'a> {
     merge: GroupKernel<'a>,
     /// With the numbers of the groupings.
     next: Vec<(usize, NextKernel<'a>)>,
+    /// For each text that's put together in the order of the table.
+    finishers: Vec<Finisher<'a>>,
     /// See [`Grouping::rows`].
     rows: Vec<GroupKernel<'a>>,
     /// If each group needs those before it.
@@ -223,6 +226,7 @@ impl<'a> Shared<'a> {
             partition_groups: GroupKernel::new(&grouping.partition_groups),
             merge: GroupKernel::new(&grouping.merge),
             next: grouping.next.iter().map(|(to, way)| (*to, next(way))).collect(),
+            finishers: grouping.texts.iter().map(|text| Finisher::new(&grouping.merge.layout, text, options.threads)).collect(),
             rows: grouping.rows.iter().map(GroupKernel::new).collect(),
             running: grouping.running.as_ref().map(|running| (GroupKernel::new(&running.add), running)),
         }
@@ -232,21 +236,31 @@ impl<'a> Shared<'a> {
         &self.grouping.merge.layout
     }
 
+    fn pieces(&self) -> PieceRoom<'a> {
+        PieceRoom::new(&self.grouping.texts, self.memory)
+    }
+
     /// Adds groups to a table, which must have room for them. Only those that belong to the part.
     ///
     /// # Safety
     /// There must be this many groups or slots.
-    unsafe fn merge(&self, groups: *const u8, count: usize, table: &mut Table, part: Part) -> Result<()> {
+    unsafe fn merge(&self, groups: *const u8, count: usize, table: &mut Table, part: Part, pieces: &mut PieceRoom) -> Result<()> {
         let mut state = GroupState { partition: part.number as u64, partition_shift: 32 - part.bits as u64, ..table.state(part) };
-        unsafe { self.merge.run(groups, count, &mut state)? };
+        pieces.start(&mut state, count)?;
+        unsafe {
+            self.merge.run(groups, count, &mut state)?;
+            pieces.finish(&state)?;
+        }
         table.used = state.used as usize;
         Ok(())
     }
 
     /// Moves everything to a table that is twice as large.
-    fn grow<'b>(&'b self, table: &mut Table<'b>, part: Part) -> Result<()> {
+    fn grow<'b>(&'b self, table: &mut Table<'b>, part: Part, pieces: &mut PieceRoom) -> Result<()> {
         let mut larger = self.table(2 * table.slots)?;
-        unsafe { self.merge(table.pointer(0), table.slots, &mut larger, part)? };
+        for (start, slots) in parts(table) {
+            unsafe { self.merge(table.pointer(start), slots, &mut larger, part, pieces)? };
+        }
         *table = larger;
         Ok(())
     }
@@ -264,6 +278,14 @@ impl<'a> Shared<'a> {
             partitions.added(count, size);
         }
         Ok(())
+    }
+
+    /// Puts the texts of complete groups together.
+    ///
+    /// # Safety
+    /// Nobody else can use the table at the same time, or merge its groups after that.
+    unsafe fn finish_texts(&self, table: &Table, texts: &mut Texts, buffers: &mut Buffers) -> Result<()> {
+        self.finishers.iter().try_for_each(|finisher| parts(table).try_for_each(|(start, slots)| unsafe { finisher.finish(table.pointer(start), slots, texts, buffers) }))
     }
 
     fn table(&self, slots: usize) -> Result<Table<'_>> {
@@ -517,6 +539,7 @@ struct Collector<'a> {
     /// How many rows are in the table's groups.
     rows: usize,
     texts: GroupTexts<'a>,
+    pieces: PieceRoom<'a>,
     /// The largest size of the table, in bytes.
     table_size: usize,
     /// How large the partitions have to be before they are merged early, in bytes.
@@ -534,7 +557,7 @@ impl<'a> Collector<'a> {
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let texts = GroupTexts::new(shared.layout(), shared.memory);
         let (table_size, merge_at) = (shared.options.groups.table_size, shared.options.groups.table_size);
-        Ok(Collector { groups, shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, texts, table_size, merge_at, next: vec![], was_full: false })
+        Ok(Collector { groups, shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, texts, pieces: shared.pieces(), table_size, merge_at, next: vec![], was_full: false })
     }
 
     /// Adds at most this many rows. `run` does it with one of the kernels, and returns how many there were.
@@ -557,8 +580,12 @@ impl<'a> Collector<'a> {
             (kernel, table.state(Part::ALL))
         };
         self.texts.start(&mut state, self.partitions.is_some().then_some(PARTITION_BITS));
+        self.pieces.start(&mut state, most)?;
         let rows = run(kernel, &mut state)?;
-        unsafe { self.texts.finish(&state)? };
+        unsafe {
+            self.texts.finish(&state)?;
+            self.pieces.finish(&state)?;
+        }
         if direct {
             self.direct = self.direct.saturating_sub(rows);
             self.window.rows += rows;
@@ -607,7 +634,7 @@ impl<'a> Collector<'a> {
     fn full(&mut self, most: usize) -> Result<()> {
         let options = &self.shared.options.groups;
         if self.table.bytes() * 2 <= self.table_size || self.table.slots < 2 * most {
-            return self.shared.grow(&mut self.table, Part::ALL);
+            return self.shared.grow(&mut self.table, Part::ALL, &mut self.pieces);
         }
         self.was_full = true;
         let few_share = self.table.used * 100 >= self.rows * options.few_shared;
@@ -732,11 +759,12 @@ struct Merger<'a> {
     split: Partitions<'a>,
     /// How many groups there were so far.
     all: usize,
+    pieces: PieceRoom<'a>,
 }
 
 impl<'a> Merger<'a> {
     fn new(shared: &'a Shared<'a>) -> Result<Self> {
-        Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), all: 0 })
+        Ok(Merger { shared, table: shared.table(1)?, groups: 0, split: Partitions::new(0, 0), all: 0, pieces: shared.pieces() })
     }
 
     /// Merges a part, whose groups are in the chunks and in the threads' tables. `take` gets a table with the result, or
@@ -797,9 +825,9 @@ impl<'a> Merger<'a> {
                         self.groups = (self.table.used * all.div_ceil(merged)) << part.bits;
                         return Ok(false);
                     }
-                    self.shared.grow(&mut self.table, part)?;
+                    self.shared.grow(&mut self.table, part, &mut self.pieces)?;
                 }
-                unsafe { self.shared.merge(groups.add(start * size), count, &mut self.table, part)? };
+                unsafe { self.shared.merge(groups.add(start * size), count, &mut self.table, part, &mut self.pieces)? };
                 merged += count;
             }
         }
@@ -876,6 +904,9 @@ struct Thread<'a> {
     target: Target<'a>,
     /// For groups that are sorted. Only there if it has added some.
     writers: Vec<Option<Writer<'a>>>,
+    /// Texts that were put together from several pieces.
+    texts: Texts<'a>,
+    buffers: Buffers,
     /// Where in a table the groups are, or the numbers of rows, and hashes.
     offsets: Vec<u32>,
     hashes: Vec<u32>,
@@ -891,6 +922,8 @@ impl<'a> Thread<'a> {
             tables: shared.groupings.iter().map(|grouping| grouping.next.iter().map(table).collect()).collect(),
             target: target(),
             writers: shared.sorted.iter().map(|_| None).collect(),
+            texts: Texts::new(shared.memory),
+            buffers: Buffers::default(),
             offsets: buffer(),
             hashes: buffer(),
         }
@@ -898,12 +931,15 @@ impl<'a> Thread<'a> {
 
     /// Takes the complete groups of a grouping to wherever they go.
     fn add(&mut self, number: usize, table: &Table) -> Result<()> {
-        let Thread { shared, collectors, tables, target, writers, offsets, hashes } = self;
+        let Thread { shared, collectors, tables, target, writers, texts, buffers, offsets, hashes } = self;
         if table.used == 0 {
             return Ok(());
         }
         let from = &shared.groupings[number];
-        for ((to, next), own) in from.next.iter().zip(&mut tables[number]) {
+        for (order, ((to, next), own)) in from.next.iter().zip(&mut tables[number]).enumerate() {
+            if order == from.grouping.merged_by {
+                unsafe { from.finish_texts(table, texts, buffers)? };
+            }
             let collector = collector(&mut collectors[*to], shared, *to, table.used)?;
             match next {
                 NextKernel::Rows(ways) => collector.add_groups(table, ways, offsets)?,
@@ -922,6 +958,9 @@ impl<'a> Thread<'a> {
                 }
                 NextKernel::Count { field } => collector.table.add_to_only_group(*field, table.used),
             }
+        }
+        if from.next.len() == from.grouping.merged_by {
+            unsafe { from.finish_texts(table, texts, buffers)? };
         }
         for (sorted, writer) in shared.sorted.iter().zip(writers) {
             let Some((_, rows)) = sorted.groups.as_ref().filter(|(from, _)| *from == number) else { continue };
@@ -1117,7 +1156,9 @@ fn finish_with<'a>(
         }
     }
     let (mut writers, mut workers) = (vec![], vec![]);
+    let mut chunks = shared.memory.take_left();
     for thread in threads {
+        chunks.extend(thread.texts.into_chunks());
         match thread.target {
             Target::Rows(writer) => writers.push(*writer),
             Target::Table(worker) => workers.push(*worker),
@@ -1128,7 +1169,8 @@ fn finish_with<'a>(
         return table.finish(workers, shared.options, cancel);
     }
     let rows = collect(results, writers, shared.options, cancel)?;
-    rows.keep_texts(count, texts.into_iter().flat_map(GroupTexts::into_chunks).collect(), shared.memory)
+    chunks.extend(texts.into_iter().flat_map(GroupTexts::into_chunks));
+    rows.keep_texts(count, chunks, shared.memory)
 }
 
 #[cfg(test)]

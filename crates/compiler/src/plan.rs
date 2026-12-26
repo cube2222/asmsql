@@ -1840,6 +1840,27 @@ pub struct TextOfRows {
     pub order: Vec<SortKey>,
 }
 
+impl TextOfRows {
+    /// Whether the rows have to be sorted for it. Otherwise, all that matters is the order of the table.
+    fn needs_sorting(&self) -> bool {
+        self.is_distinct || !self.order.is_empty()
+    }
+}
+
+/// Decides how texts get into the order of the table. That's easy if the rows of a group come one after the other. But if there are first parts of it that are about
+/// different values, or more keys, then the rows of several of them alternate, so that these texts have to be sorted as well.
+pub fn with_sorted_texts(aggregates: &[Aggregate], sets: &[KeySet]) -> Vec<Aggregate> {
+    let has_parts = !sets.is_empty() || aggregates.iter().any(|aggregate| aggregate.distinct_value().is_some() || aggregate.sorts_values());
+    let sorted = |aggregate: &Aggregate| match aggregate {
+        Aggregate::Concat(of) if has_parts && !of.needs_sorting() => {
+            let order = vec![SortKey { expr: Expr::place(), descending: false, nulls_first: false }];
+            Aggregate::Concat(Box::new(TextOfRows { order, ..(**of).clone() }))
+        }
+        _ => aggregate.clone(),
+    };
+    aggregates.iter().map(sorted).collect()
+}
+
 impl Aggregate {
     pub fn ty(&self) -> Type {
         match self {
@@ -1914,7 +1935,7 @@ impl Aggregate {
 
     /// Whether the values have to be sorted.
     pub fn sorts_values(&self) -> bool {
-        self.middle_value().is_some() || matches!(self, Aggregate::Concat(_))
+        self.middle_value().is_some() || matches!(self, Aggregate::Concat(of) if of.needs_sorting())
     }
 
     /// The value of which each one only counts once.

@@ -16,7 +16,7 @@ pub use batch::active_lanes;
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 
-use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math};
+use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math, pieces::Piece};
 use backend::{Builder, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
@@ -94,6 +94,11 @@ pub struct GroupState {
     pub valid: *mut u64,
     /// For [`Step::Place`](crate::Step::Place): the number of the first row. Later rows of the table always have larger ones.
     pub place: u64,
+    /// Where the next [`Piece`](crate::pieces::Piece) goes. There must be [enough](crate::pieces::least_room) for one with each row or group after the end, and before that,
+    /// they can have more room than they need. Then the list of those whose text has to be copied, starting with null.
+    pub pieces: *mut u8,
+    pub pieces_end: *mut u8,
+    pub far_pieces: *mut Piece,
     /// For [`Input::Numbered`].
     pub windows: *const WindowState,
 }

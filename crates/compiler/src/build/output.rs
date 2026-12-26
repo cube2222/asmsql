@@ -353,7 +353,8 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         // A single value isn't enough for a sample.
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
         Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, facts.bounds(&expr.clone().ordered())),
-        Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) => unreachable!("only the first stages have them"),
+        Aggregate::Concat(texts) => of(&texts.text, Bounds::ANY),
+        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
 
@@ -495,10 +496,12 @@ pub trait Kept {
 
 /// The value of an aggregate, or both of its numbers if it's text.
 pub fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, aggregate: &Aggregate) -> [Value; 2] {
-    if let Aggregate::Min(value) | Aggregate::Max(value) = aggregate
-        && value.ty.is_text()
-    {
-        let state = State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) };
+    let text = match aggregate {
+        Aggregate::Min(value) | Aggregate::Max(value) if value.ty.is_text() => Some((value, State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) })),
+        Aggregate::Concat(of) => Some((&of.text, State::Texts { value: of.text.clone(), separator: of.separator.clone() })),
+        _ => None,
+    };
+    if let Some((value, state)) = text {
         let [first, rest, room] = stored.read_all(steps, &state, Bounds::ANY).try_into().expect("they have three fields");
         if !query.can_be_empty(value, facts) {
             return [first, rest];

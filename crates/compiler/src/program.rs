@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. This finds out which of them can do
 //! without storing their result, and which columns nobody needs.
 
-use crate::{Aggregate, Expr, ExprKind, JoinInput, KeySet, Plan, Schema, Type, WindowFunction, plan::columns_of_keys};
+use crate::{Aggregate, Expr, ExprKind, JoinInput, KeySet, Plan, Schema, Type, WindowFunction, plan::{columns_of_keys, with_sorted_texts}};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -308,7 +308,7 @@ impl Plan {
             return if limit.is_none() { below.window_with(&above, columns) } else { None };
         }
         // Values that are sorted have to come from a table.
-        let sorts_values = |operator: &&Plan| matches!(operator, Plan::Aggregate { aggregates, .. } if aggregates.iter().any(Aggregate::sorts_values));
+        let sorts_values = |operator: &&Plan| matches!(operator, Plan::Aggregate { aggregates, sets, .. } if with_sorted_texts(aggregates, sets).iter().any(Aggregate::sorts_values));
         if above.iter().any(sorts_values) && operators(&below).iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) {
             return None;
         }

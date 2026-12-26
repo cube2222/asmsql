@@ -69,7 +69,7 @@ impl<'a> Worker<'a> {
         let fields = &self.query.rows.layout.fields;
         for (at, field) in fields.iter().enumerate() {
             match field.merge {
-                Merge::Text { .. } | Merge::Rest | Merge::OfSpread => {}
+                Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::OfSpread => {}
                 Merge::Spread => {
                     merge_spread(&mut self.totals[at..at + 4], &self.state[at..at + 4].iter().map(|field| *field as i128).collect::<Vec<_>>());
                     // The next values are measured from the same number.
@@ -149,7 +149,7 @@ fn widen(part: i64, how: Merge) -> i128 {
     match how {
         Merge::Same | Merge::Add => part as i128,
         Merge::Max | Merge::AddFloats => part as u64 as i128,
-        Merge::Text { .. } | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("these are merged separately"),
+        Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("these are merged separately"),
     }
 }
 
@@ -159,13 +159,13 @@ fn narrow(total: i128, how: Merge) -> i64 {
         Merge::Same | Merge::Add | Merge::Spread | Merge::OfSpread => total.try_into().expect("even the largest sum has a small high half"),
         Merge::Max | Merge::AddFloats => total as u64 as i64,
         // They are taken over from the texts.
-        Merge::Text { .. } | Merge::Rest => 0,
+        Merge::Text { .. } | Merge::Pieces | Merge::Rest => 0,
     }
 }
 
 fn merge(total: &mut i128, part: i128, how: Merge) {
     match how {
-        Merge::Same | Merge::Text { .. } | Merge::Rest | Merge::Spread | Merge::OfSpread => {}
+        Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread => {}
         Merge::Add => *total += part,
         Merge::Max => *total = part.max(*total),
         Merge::AddFloats => *total = (f64::from_bits(*total as u64) + f64::from_bits(part as u64)).to_bits() as i128,

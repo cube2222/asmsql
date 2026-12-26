@@ -24,7 +24,7 @@ pub struct Texts<'a> {
 struct TextChunk<'a> {
     room: usize,
     bytes: Vec<u8>,
-    _reservation: Reservation<'a>,
+    reservation: Option<Reservation<'a>>,
 }
 
 /// So that tests notice if something still uses the strings.
@@ -86,6 +86,13 @@ impl<'a> Texts<'a> {
         Ok(start)
     }
 
+    /// Memory for generated code, which needs room for at least this many bytes, and says how much it used. There's much more, so that a new one isn't needed each time.
+    pub fn room(&mut self, bytes: usize) -> Result<&mut TextRoom> {
+        self.sizes[0] = self.sizes[0].max(2 * bytes);
+        self.make_room(0, bytes)?;
+        Ok(&mut self.rooms[0])
+    }
+
     /// Makes sure that this many bytes fit into the last chunk of a room.
     fn make_room(&mut self, room: usize, bytes: usize) -> Result<()> {
         let TextRoom { next, end } = &mut self.rooms[room];
@@ -95,7 +102,7 @@ impl<'a> Texts<'a> {
             let mut bytes: Vec<u8> = Vec::with_capacity(size);
             (*next, *end) = (bytes.as_mut_ptr(), unsafe { bytes.as_mut_ptr().add(size - TEXT_SLACK) });
             self.sizes[room] = size;
-            self.chunks.push(TextChunk { room, bytes, _reservation: reservation });
+            self.chunks.push(TextChunk { room, bytes, reservation: Some(reservation) });
         }
         Ok(())
     }
@@ -132,6 +139,14 @@ impl<'a> Texts<'a> {
             *error = to as i64;
         }
         Ok(())
+    }
+
+    /// Leaves the memory to the query, for as long as it runs.
+    pub fn leave(mut self) {
+        for mut chunk in std::mem::take(&mut self.chunks) {
+            let bytes = std::mem::take(&mut chunk.bytes);
+            chunk.reservation.take().expect("only this takes it").leave(bytes);
+        }
     }
 
     /// The memory, for as long as someone uses the strings.

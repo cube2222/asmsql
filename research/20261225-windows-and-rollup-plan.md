@@ -191,6 +191,8 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 - **Functions share a sort** if their partition is the same and one order starts like the other.
 - **With several sorts,** each one leaves the rows in another order for the next. So functions that go by the place in the table come first. If an earlier sort has other keys, the place becomes one more key, but only for functions where ties matter, and only over a single table or subquery. (Fixed on 2026-12-26. Before that, such rows could be numbered in another order)
 
+**Loose idea for several windows with different orders:** sort only the key and the place of each row, calculate the function, and write its value back to that place in a new column. All other columns stay where they are, and each sort starts from the order of the file. So ties would be right for free, and with wide rows, it could be faster than today, where each sort moves everything. (Claude)
+
 ## `ROLLUP`, as built
 
 **The first step works** since 2026-12-25: `ROLLUP`, `CUBE`, `GROUPING SETS`, several of them in one `GROUP BY`, and `grouping()`. They can be used with everything else, such as `HAVING`, distinct counts, medians, joins and subqueries. With them, 84 of TPC-DS's 99 queries ran. The others needed [windows](#windows-as-built).
@@ -230,8 +232,6 @@ Source: `cargo bench -p cli -- rollup`, on the 4-core Graviton5
 - **35 mistakes were put into the code on purpose.** 7 weren't noticed at first. The tests that were added for them found a real bug, a rare crash with the total of several sets, which was on `main` for two hours. Now only one isn't noticed, and no query can reach that place.
 
 **Tried, but not built:** choosing the partitions by only some of the keys, so that the next level can stay in the same partition. Of 20 queries, one got 10% faster and another one 8%, but one with eight keys got 3% slower. Partitioning is cheap, and most of the time goes into hash tables, with 21 to 38 ns for each group and level, which stays the same. (The code is in commit `23c5a172`.)
-
-**Loose idea for several windows with different orders:** sort only the key and the place of each row, calculate the function, and write its value back to that place in a new column. All other columns stay where they are, and each sort starts from the order of the file. So ties would be right for free, and with wide rows, it could be faster than today, where each sort moves everything. (Claude)
 
 **Loose idea:** with `GROUPING SETS ((a), (b))` and many different pairs, grouping by both keys first may be wasted. Both sets could read the rows instead. That needs an estimate of the number of groups, so it fits the optimizer. (Claude)
 

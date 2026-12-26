@@ -19,8 +19,8 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - Reading small tables at the same time: on `main` with a [better rule](research/20261224-joins-plan.md#small-tables-at-the-same-time) since 03:10 on 2026-12-26.
    - Grouping by the row of a table that's looked up: on `main` since 00:42 on 2026-12-26.
    - [Looking up by a unique part of a key](research/20261224-joins-plan.md#looking-up-by-a-unique-part-of-a-key), and `min`, `max` and `count` [from footers](research/20261223-file-formats.md#smallest-and-largest-values-are-only-bounds): on `main` since 04:12 on 2026-12-26.
-   - Maybe: filters by other keys of a finished table, if that's common enough.
-   - [Reading stored results in small batches](research/20261226-stored-results.md#tried-reading-rows-in-small-batches): tried, and left out, because it only helps very large results. Getting their memory on all threads does help, and gets merged next.
+   - Left: how common filters by other keys of a finished table would be, the 14 queries against DuckDB, and the agent's last report.
+   - [Reading stored results in small batches](research/20261226-stored-results.md#tried-reading-rows-in-small-batches): tried, and left out, because it only helps very large results. Getting their memory on all threads does help, and is on `main` since 05:09 on 2026-12-26.
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`): both are on `main` since 03:10 on 2026-12-26. The agent still measures the speed, compares open SQLStorm queries with DuckDB, and breaks the code on purpose to check the tests. It pauses for the benchmark in 6.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
@@ -363,7 +363,8 @@ crates/compiler/            SQL → functions for the backend
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
   src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, one for each of the smaller functions (`capitalize.rs`, `find.rs`, `pad.rs`, `reverse.rs`, `trim.rs`), `row.rs` for functions of several values, `new.rs` for writing new strings, `json/` for finding and checking JSON values, and `regex/` for regular expressions, from the pattern to the code
   src/text/json.rs, json/       values in JSON: finding them, also several at once and right in a line (`find.rs`), turning them into other types (`convert.rs`), and checking text (`check.rs`)
-  src/text/groups.rs          puts the texts of a group together, for `string_agg`
+  src/text/groups.rs          puts the texts of a group together, for `string_agg` with an order
+  src/pieces.rs               the same in the order of the table, without sorting
   src/math.rs                 `exp`, `ln`, `log10` and `power`
   src/calendar.rs             functions of dates, such as the year or the start of a month
   src/print.rs                how values look as text
@@ -415,6 +416,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/best.rs                 leaves out rows that can't be among the best ones of their partition
   src/sort/                   sorting: splitting rows into parts on all threads, and then sorting each part. `texts.rs` is for strings, `middles.rs` for medians, `firsts.rs` for the first rows of each group, `text_groups.rs` for `string_agg`, and `windows.rs` for window functions
   src/text.rs                 copies of strings that outlive the pages they are from
+  src/pieces.rs               the texts of groups for `string_agg` without an order
   src/limit.rs                the memory limit of a query
   src/sample.rs               which rows of a table to look at, if a few of them should tell what it's like
   src/result.rs               the rows of a result, and their values with types

@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 05:09: `string_agg` without sorting
+
+- **`string_agg(x, ', ')` doesn't sort anymore,** and always has the order of the table. In first numbers, it's 1.2 to 2.7 times faster than the better one of DuckDB and DataFusion on 10 of 11 queries. The exception is few groups with several MB of text each, which is being worked on.
+- **Your idea about scanning rows directly was tried** in its simplest form, reading stored results in small batches. It only helps results of more than about 200 MB, so it's not in the engine. Getting their memory on all threads helps too, with up to 28% less time, and that is. ([Numbers](research/20261226-stored-results.md#tried-reading-rows-in-small-batches))
+- **`'a' || 1 + 2` is `a3` now,** as in PostgreSQL and DuckDB. Before, it was an error.
+- **The careful benchmark is close.** Only the last reports of two agents are missing.
+- **All 534 tests pass,** and it's pushed.
+
 ## 2026-12-26, 04:12: unique parts of keys, and answers from footers
 
 - **Joins with two numbers as a key are about 1.6 times as fast** if one of them is enough to find the row, such as `tenant` and `id`. ([Numbers](research/20261224-joins-plan.md#looking-up-by-a-unique-part-of-a-key))

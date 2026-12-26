@@ -183,10 +183,10 @@ impl ParquetTable {
         self.columns[column].ty
     }
 
-    /// What the footers say about some columns, for each row group where these conditions are true for all rows, and how many rows that are.
-    /// Also returns the table without these row groups.
-    pub(crate) fn extremes(&self, columns: &[ExtremeColumn], conditions: &[Condition]) -> (Vec<Extremes>, usize, ParquetTable) {
-        let (mut all, mut rows, mut known) = (vec![], 0, HashSet::new());
+    /// What the footers say about some columns, for each row group where these conditions are true for all rows. Then how many rows that are, and
+    /// how many have to be read for the others, and the table without the first ones.
+    pub(crate) fn extremes(&self, columns: &[ExtremeColumn], conditions: &[Condition]) -> (Vec<Extremes>, [usize; 2], ParquetTable) {
+        let (mut all, mut rows, mut left, mut known) = (vec![], 0, 0, HashSet::new());
         let groups = self.files.iter().enumerate().flat_map(|(file, ParquetFile { metadata, .. })| metadata.row_groups.iter().enumerate().map(move |(number, group)| (file, number, group)));
         for (file, number, group) in groups {
             let in_file = |column: usize| &self.columns[column].files[file];
@@ -211,9 +211,11 @@ impl ParquetTable {
                 all.push(extremes);
                 rows += group.rows;
                 known.insert((file, number));
+            } else if conditions.iter().all(|condition| group.can_match(condition, in_file(condition.column).leaf)) {
+                left += group.rows;
             }
         }
-        (all, rows, ParquetTable { known: Arc::new(known), ..self.clone() })
+        (all, [rows, left], ParquetTable { known: Arc::new(known), ..self.clone() })
     }
 
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row

@@ -1,6 +1,6 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, expression, integer, one_of_constants, string}, types, unsupported};
+use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, types, unsupported};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, Type,
     json_values::{Form, Step, path, position},
@@ -49,8 +49,8 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
     };
     let step = |part: &AccessExpr| match part {
         AccessExpr::Dot(ast::Expr::Identifier(name)) => Some(key(name)),
-        AccessExpr::Subscript(Subscript::Index { index }) => match string(index) {
-            Some(ast::Value::SingleQuotedString(key)) => Some(Step::Key(key.as_str().into())),
+        AccessExpr::Subscript(Subscript::Index { index }) => match constant_text(index) {
+            Some(key) => Some(Step::Key(key.as_str().into())),
             _ => integer(index).map(place),
         },
         _ => None,
@@ -66,9 +66,9 @@ fn place(number: i128) -> Step {
 
 /// `value->step`, or `value->>step`. The step is a key, a position, or a path that starts with `$`.
 pub fn access(expr: &ast::Expr, value: &ast::Expr, step: &ast::Expr, form: Form, scope: &mut dyn Scope) -> Result<Expr> {
-    let path = match (string(step), integer(step)) {
-        (Some(ast::Value::SingleQuotedString(text)), _) if text.starts_with('$') => path(text).or_else(|reason| unsupported(format!("the path `{text}`: {reason}")))?,
-        (Some(ast::Value::SingleQuotedString(key)), _) => vec![Step::Key(key.as_str().into())],
+    let path = match (constant_text(step), integer(step)) {
+        (Some(text), _) if text.starts_with('$') => path(&text).or_else(|reason| unsupported(format!("the path `{text}`: {reason}")))?,
+        (Some(key), _) => vec![Step::Key(key.as_str().into())],
         (_, Some(number)) => vec![place(number)],
         _ => return unsupported(format!("`{expr}`, because only constants can say where a value in JSON is")),
     };

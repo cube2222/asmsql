@@ -63,9 +63,10 @@ const MOST_NEAR: usize = 256;
 /// How much can be written after the last text.
 const SLACK: usize = 32;
 
-/// How much room pieces have, unless there's a longer text: twice as much as the one before needed, between these.
+/// How much room pieces have, unless there's a longer text: twice as much as the one before needed, between these. More than 8 KB isn't faster, but a larger part of
+/// it isn't used in the end.
 const FIRST_ROOM: usize = 72;
-const MOST_ROOM: usize = 1 << 16;
+const MOST_ROOM: usize = 8 << 10;
 
 const FAR: usize = HEAD + size_of::<Far>();
 

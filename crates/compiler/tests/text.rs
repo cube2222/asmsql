@@ -411,6 +411,44 @@ fn trimmed() {
     assert!(Trim::new("", true, true).is_none());
 }
 
+/// In a page, the strings are right next to each other. So a function must not go on beyond the ends of one, although it looks like the same text there.
+#[test]
+fn among_others() {
+    let mut random = Random(18);
+    for round in 0..600 {
+        let few = [["é", " ", "a"], ["€", "é", "è"], ["a", "b", "ab"]][random.below(3)];
+        let all: Vec<&str> = (0..150).map(|_| { let most = 1 + random.below(3); few[random.below(most)] }).collect();
+        let ends: Vec<usize> = std::iter::once(0).chain(all.iter().scan(0, |end, text| { *end += text.len(); Some(*end) })).collect();
+        let mut memory = all.concat().into_bytes();
+        memory.extend([(); TEXT_SLACK].map(|()| random.next() as u8));
+        let ranges: Vec<Range<usize>> = (0..40).map(|_| {
+            let first = random.below(all.len());
+            ends[first]..ends[(first + random.below(16)).min(all.len())]
+        }).collect();
+        let strings: Vec<Vec<u8>> = ranges.iter().map(|range| memory[range.clone()].to_vec()).collect();
+        let mut views = Views::new(&strings, &mut random);
+        ranges.into_iter().zip(&mut views.views).for_each(|(range, view)| *view = Text::new(&memory[range]));
+        views.memory = vec![memory];
+        let [one, two, three] = [few[0], &few[..2].concat(), &few.concat()].map(|text| ConstantText::new(text.as_bytes()));
+        let number = 1 + random.below(3);
+        let functions = [
+            TextFunction::Trim(Trim::new(&few[..1 + random.below(2)].concat(), true, true).unwrap()),
+            TextFunction::Substring(Substring::new(number as i64, Some(random.below(6) as u64))),
+            TextFunction::Substring(Substring::new(-(number as i64), Some(random.below(6) as u64))),
+            TextFunction::Position(three.clone()),
+            TextFunction::Split { delimiter: one, number: number as i64 },
+            TextFunction::Split { delimiter: two.clone(), number: -(number as i64) },
+            TextFunction::Replace(Replace::new(two.bytes(), b"-")),
+            TextFunction::Capitalize,
+            TextFunction::Reverse,
+            TextFunction::Pad(Pad::new(random.below(20), few[0], random.below(2) == 0)),
+        ];
+        for function in functions {
+            check(&function, &strings, &views, round % 4 == 0, |_| true);
+        }
+    }
+}
+
 /// Texts to look for: parts of these strings, and others. Some of them overlap with themselves.
 fn needle(strings: &[Vec<u8>], random: &mut Random) -> Vec<u8> {
     let text = &strings[random.below(strings.len())];

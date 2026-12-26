@@ -97,6 +97,7 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 steps.push(Step::Extreme { value, slot, start, largest: *largest });
             }
             State::ExtremeText { .. } => unreachable!("text has a loop of its own"),
+            State::Texts { .. } => unreachable!("queries with these have groups"),
         }
     }
     steps.build(Input::Batch)

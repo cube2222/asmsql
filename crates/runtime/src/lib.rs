@@ -18,6 +18,7 @@ mod lines;
 mod memory;
 mod order;
 mod parquet;
+mod pieces;
 mod process;
 mod program;
 mod result;

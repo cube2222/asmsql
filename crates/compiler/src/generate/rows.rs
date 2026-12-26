@@ -9,8 +9,8 @@ use super::{
     texts::{self, NewTexts},
 };
 use crate::{
-    Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, hash,
+    Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
+    WindowState, compare_with, conversion_can_fail, hash, pieces::Pieces,
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -178,6 +178,8 @@ struct Generator<'a> {
     buffer: Option<(Var<P>, Var<X>)>,
     /// Of the first row in the table.
     place: Option<Var<X>>,
+    /// For the texts of groups.
+    pieces: Option<Pieces>,
     /// Where new strings go.
     strings: Option<Var<P>>,
     /// Where the bits go that say which rows aren't null, and those of the last 64 rows.
@@ -247,7 +249,12 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         (pointer(f, offset_of!(GroupState, rows)), f.variable(none))
     });
 
-    let place = uses(|s| matches!(s, Step::Place(_))).then(|| number(f, offset_of!(GroupState, place)));
+    let pieces = uses(|s| matches!(s, Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::MergePieces { .. })).then(|| Pieces {
+        next: pointer(f, offset_of!(GroupState, pieces)),
+        end: pointer(f, offset_of!(GroupState, pieces_end)),
+        far: pointer(f, offset_of!(GroupState, far_pieces)),
+    });
+    let place = uses(|s| matches!(s, Step::Place(_) | Step::AppendText { .. } | Step::OnlyPiece { .. })).then(|| number(f, offset_of!(GroupState, place)));
     let strings = uses(|s| matches!(s, Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, strings)));
     let valid = uses(|s| matches!(s, Step::Concat { .. } | Step::Valid(_))).then(|| {
         let none = f.mov_x_imm(0);
@@ -333,7 +340,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, strings, valid, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, pieces, strings, valid, bound, cells, values,
         vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -777,6 +784,22 @@ impl Generator<'_> {
                 let value = value.each_ref().map(|value| get(value).number);
                 return self.raise_text(*field, value, *largest, &self.steps[number + 1..]);
             }
+            Step::AppendText { field, text, separator } => return self.append_text(*field, *text, separator, &self.steps[number + 1..]),
+            Step::OnlyPiece { out, text, separator } => {
+                let present = get(&text[0]).present.map(|present| f.variable(present));
+                let (text, place) = (self.text(*text), self.place_of_row());
+                self.keep_values(&self.steps[number + 1..]);
+                let piece = self.pieces.expect("there are some").single(self.f, text, present, place, separator);
+                (out, some(piece))
+            }
+            Step::MergePieces { field, part } => {
+                let part = part.each_ref().map(|value| f.variable(get(value).number));
+                self.keep_values(&self.steps[number + 1..]);
+                let (f, table) = (&mut *self.f, self.table.as_ref().unwrap());
+                let of_group = f.add_bytes(table.group, self.made.fields[*field].offset);
+                let of_group = f.variable(of_group);
+                return self.pieces.expect("there are some").merge(f, of_group, part);
+            }
             Step::OnlyGroup => {
                 let table = self.table.as_ref().unwrap();
                 let group = f.get(table.slots);
@@ -1173,7 +1196,8 @@ impl Generator<'_> {
             different = Some(different.map_or(bits, |different| f.orr_x(different, bits)));
         }
         let zero = f.constant::<X>(0);
-        let different = f.select_x(marker, Cond::Eq, zero, zero, different.expect("there is at least one key"));
+        // Without a key, there's only one group.
+        let different = different.map_or(zero, |different| f.select_x(marker, Cond::Eq, zero, zero, different));
         let marker = if rests.is_empty() { marker } else { f.variable(marker).fixed() };
         f.branch_not_zero(different, collision);
         for &at in &rests {
@@ -1240,6 +1264,29 @@ impl Generator<'_> {
         f.place(done);
     }
 
+    /// The place of the current row in the table. Groups don't have any, so for these it's always the same.
+    fn place_of_row(&mut self) -> Var<X> {
+        let first = self.place.expect("it's needed");
+        let place = if let Position::Batch { row, .. } = self.position { self.f.add_x(first, row) } else { self.f.get(first) };
+        self.f.variable(place)
+    }
+
+    fn append_text(&mut self, field: usize, text: [Value; 2], separator: &ConstantText, later: &[Step]) {
+        let present = self.values[&text[0]].present.map(|present| self.f.variable(present));
+        let (text, place) = (self.text(text), self.place_of_row());
+        self.keep_values(later);
+        let (f, group) = (&mut *self.f, self.table.as_ref().unwrap().group);
+        let done = f.label();
+        if let Some(present) = present {
+            f.branch_zero(present, done);
+        }
+        let part = f.add_bytes(group, self.made.fields[field].offset);
+        let part = f.variable(part);
+        self.pieces.expect("there are some").append(f, part, text, place, separator);
+        f.jump(done);
+        f.place(done);
+    }
+
     /// Stores the key of the current group, and counts it if it's new.
     fn store_key(&mut self, keys: &[Var<X>], is_new: Val<X>) {
         let f = &mut *self.f;
@@ -1291,6 +1338,10 @@ impl Generator<'_> {
         }
         if let Some(output) = self.output {
             self.f.str_p(output, self.state, offset_of!(GroupState, output));
+        }
+        if let Some(Pieces { next, far, .. }) = self.pieces {
+            self.f.str_p(next, self.state, offset_of!(GroupState, pieces));
+            self.f.str_p(far, self.state, offset_of!(GroupState, far_pieces));
         }
         if let Some((_, count)) = self.buffer {
             self.f.str_x(count, self.state, offset_of!(GroupState, buffered));

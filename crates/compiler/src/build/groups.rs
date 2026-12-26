@@ -18,8 +18,8 @@
 //! first stage. The few that are left after that are also parts with one value for the second stage, where the median is halfway between the
 //! smallest and the largest one of them. See [`SortedGroups`].
 //!
-//! `string_agg` works in the same way, only that the texts of all rows of a group are put together after sorting, so that a single row is left. If each
-//! text only counts once, the rows are grouped by the keys and the text first, and then these groups are sorted by where they came first:
+//! `string_agg` needs that as well if it says how to sort the texts, only that the ones of all rows of a group are put together after sorting, so that a single row
+//! is left. In the order of the table, there's no need for that in simple cases, see [`pieces`](crate::pieces). If each text only counts once, the rows are grouped by the keys and the text first, and then these groups are sorted by where they came first:
 //!
 //! ```text
 //! SELECT k, string_agg(DISTINCT x, ','), sum(z) FROM t GROUP BY k
@@ -42,7 +42,7 @@ use super::{
     states::{Extreme, Kept, Key, State, Stored, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways};
+use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::with_sorted_texts};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -218,6 +218,7 @@ impl Level {
     /// Adds the grouping of a query, or one for each of its sets of keys, and what comes before that: groupings for its distinct values. The
     /// values for its medians are up to the caller. The facts are about its rows.
     fn add(query: Query, facts: &Facts, levels: &mut Vec<Level>) -> Result<Added> {
+        let query = Query { aggregates: with_sorted_texts(&query.aggregates, &query.sets), ..query };
         let mut values: Vec<(Expr, Before)> = vec![];
         for aggregate in &query.aggregates {
             if let Some(value) = aggregate.value_before().filter(|value| !values.contains(value)) {
@@ -431,6 +432,8 @@ impl Level {
             partition_groups: pipeline(self.stored.partition_groups(&self.facts, hash_mask), Input::Groups),
             merge: pipeline(self.stored.merge(&self.facts, hash_mask), Input::Groups),
             next: self.next.iter().map(|edge| (place(edge.to), to_next(edge))).collect(),
+            merged_by: self.next.iter().take_while(|edge| edge.parts.is_some()).count(),
+            texts: self.stored.states.iter().filter_map(|kept| if let State::Texts { separator, .. } = &kept.state { Some((kept.fields.start, separator.clone())) } else { None }).collect(),
             stage: 0,
             rows: vec![],
             // A part without any rows doesn't exist.
@@ -449,7 +452,7 @@ impl Aggregate {
     /// The value that something has to happen to first, if there is one.
     fn value_before(&self) -> Option<(Expr, Before)> {
         if let Aggregate::Concat(of) = self {
-            return Some((of.text.clone(), Before::Sorted(Sorted::Text((**of).clone()))));
+            return self.sorts_values().then(|| (of.text.clone(), Before::Sorted(Sorted::Text((**of).clone()))));
         }
         let middle = self.middle_value().map(|(value, is_distinct)| (value.clone(), Before::Sorted(Sorted::Middle { is_distinct })));
         middle.or_else(|| self.distinct_value().map(|value| (value.clone(), Before::Distinct)))
@@ -617,7 +620,11 @@ impl<S: Source> Builder<'_, S> {
         }
         steps.push(Step::FindGroup { hash, keys, often_new: way == Way::AggregateNew });
         for kept in &self.stored.states {
-            if let Some(values) = self.state_of_row(steps, &kept.state) {
+            if let State::Texts { value, separator } = &kept.state && let Origin::Values = self.source.origin(&kept.state) {
+                // That doesn't have to become a part of its own first.
+                let text = self.numbers_of_row(steps, value).try_into().expect("text has two numbers");
+                steps.push(Step::AppendText { field: kept.fields.start, text, separator: separator.clone() });
+            } else if let Some(values) = self.state_of_row(steps, &kept.state) {
                 self.stored.merge_state(steps, kept, values);
             }
         }
@@ -703,6 +710,11 @@ impl<S: Source> Builder<'_, S> {
                 let text = self.numbers_of_row(steps, expr).try_into().expect("text has two numbers");
                 return Some(text_and_present(steps, text, nullable).to_vec());
             }
+            State::Texts { value: expr, separator } => {
+                let text = self.numbers_of_row(steps, expr).try_into().expect("text has two numbers");
+                let zero = steps.constant(0, Type::Int64);
+                return Some(vec![zero, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone() }), zero]);
+            }
         };
         Some(vec![value])
     }
@@ -727,6 +739,9 @@ impl Stored {
             let value = values.try_into().expect("they have three fields");
             return steps.push(Step::RaiseText { field: kept.fields.start, value, largest });
         }
+        if let Merge::Pieces = self.layout.fields[kept.fields.start].merge {
+            return steps.push(Step::MergePieces { field: kept.fields.start, part: [values[0], values[1]] });
+        }
         if let Merge::Spread = self.layout.fields[kept.fields.start].merge {
             let [count, start, sum, squares] = values.try_into().expect("they have four fields");
             // Those of a single row have no distance from where they start.
@@ -735,7 +750,7 @@ impl Stored {
         }
         for (field, value) in kept.fields.clone().zip(values) {
             steps.push(match self.layout.fields[field].merge {
-                Merge::Same | Merge::Text { .. } | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("keys aren't merged, and the others are handled above"),
+                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("keys aren't merged, and the others are handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
                 Merge::AddFloats => Step::AddFloat { field, value },

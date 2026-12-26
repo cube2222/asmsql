@@ -3,7 +3,7 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::*;
-use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::null_mut, sync::{LazyLock, Mutex}};
+use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::{null, null_mut}, sync::{LazyLock, Mutex}};
 
 /// SplitMix64.
 struct Random(u64);
@@ -98,14 +98,65 @@ fn text(numbers: &[i64]) -> Text {
     Text { first: numbers[0] as u64, rest: numbers[1] as u64 }
 }
 
-/// The same text in `TEXTS`, wherever it is now.
+/// The same text in `TEXTS`, or among those that were put together from these, wherever it is now.
 fn found(text: &[i64]) -> [i64; 2] {
     let bytes = unsafe { self::text(text).bytes().to_vec() };
-    numbers(*TEXTS.1.iter().find(|text| unsafe { text.bytes() } == bytes).unwrap_or_else(|| panic!("{bytes:?} is no text")))
+    TEXTS.1.iter().find(|text| unsafe { text.bytes() } == bytes).map_or_else(|| numbers(Text::new(OTHERS.of(&bytes, bytes.len()))), |text| numbers(*text))
+}
+
+/// Bytes that stay where they are, each of them once.
+struct Others(Mutex<BTreeMap<Vec<u8>, &'static [u64]>>);
+
+static OTHERS: Others = Others(Mutex::new(BTreeMap::new()));
+
+impl Others {
+    /// This many of these bytes. More can be read after them.
+    fn of(&self, bytes: &[u8], len: usize) -> &'static [u8] {
+        let mut all = self.0.lock().unwrap();
+        let words = all.entry(bytes.to_vec()).or_insert_with(|| {
+            let padded = [bytes, &[0; TEXT_SLACK + 8]].concat();
+            padded.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect::<Vec<u64>>().leak()
+        });
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), len) }
+    }
+}
+
+/// Where all texts are.
+fn texts_memory() -> Vec<Range<usize>> {
+    [range(&TEXTS.0)].into_iter().chain(OTHERS.0.lock().unwrap().values().map(|words| range(words))).collect()
+}
+
+/// For `string_agg`. No text has it.
+const SEPARATOR: &[u8] = b"\x01";
+
+/// All texts of a part of a group, with a separator after each of them. In the tests, their places aren't different, so they are sorted. `None` if there are none.
+fn sorted_texts(part: &[i64]) -> Option<Vec<u8>> {
+    let mut texts: Vec<u8> = vec![];
+    texts.extend(unsafe { pieces::joined(pieces::Part { merged: part[0] as *const _, piece: part[1] as *const _ }, SEPARATOR) }?);
+    let mut texts: Vec<&[u8]> = texts.split(|byte| *byte == SEPARATOR[0]).collect();
+    texts.sort();
+    Some(texts.into_iter().flat_map(|text| [text, SEPARATOR]).flatten().copied().collect())
+}
+
+/// Groups that are complete have a single text instead of pieces.
+fn with_whole_texts(mut group: Vec<i64>, layout: &Layout) -> Vec<i64> {
+    for at in (0..group.len()).filter(|at| layout.fields[*at].merge == Merge::Pieces) {
+        let text = sorted_texts(&group[at..]).map(|texts| found(&numbers(Text::new(OTHERS.of(&texts, texts.len() - SEPARATOR.len())))));
+        group[at..at + 3].copy_from_slice(&text.map_or([0; 3], |[first, rest]| [first, rest, 1]));
+    }
+    group
 }
 
 /// The same for all texts of a group. The room for the largest and smallest ones doesn't matter, only if there is one.
 fn with_found(mut group: Vec<i64>, layout: &Layout) -> Vec<i64> {
+    for at in (0..group.len()).filter(|at| layout.fields[*at].merge == Merge::Pieces) {
+        let piece = sorted_texts(&group[at..]).map(|texts| {
+            let piece = pieces::simple_piece(null(), 0, &texts, b"");
+            let bytes: Vec<u8> = piece.iter().flat_map(|word| word.to_le_bytes()).collect();
+            OTHERS.of(&bytes, bytes.len()).as_ptr() as i64
+        });
+        group[at..at + 2].copy_from_slice(&[0, piece.unwrap_or(0)]);
+    }
     for &at in &layout.texts {
         let text = found(&group[at..]);
         group[at..at + 2].copy_from_slice(&text);
@@ -447,6 +498,9 @@ impl Expressions<'_> {
 
     /// Sometimes only of distinct values.
     fn any_aggregate(&mut self) -> Aggregate {
+        if !self.texts.is_empty() && self.random.chance(20) {
+            return Aggregate::Concat(Box::new(TextOfRows { text: self.text(1), separator: ConstantText::new(SEPARATOR), is_distinct: false, order: vec![] }));
+        }
         let aggregate = self.aggregate();
         let can_be_distinct = matches!(aggregate, Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Average(_) | Aggregate::Spread { .. });
         if can_be_distinct && self.random.chance(25) { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }
@@ -1015,7 +1069,7 @@ fn best_groups_with_texts() {
             }
             let mut expected = memory.results();
             pipeline.interpret(Rows::Groups(&groups), &mut expected).unwrap();
-            let ranges = [vec![range(&slots), range(&TEXTS.0)], memory.ranges()].concat();
+            let ranges = [vec![range(&slots)], texts_memory(), memory.ranges()].concat();
             assert_eq!(self::run(&pipeline, false, &slots, slots.len() / layout.size, &mut memory.state, ranges, random), DONE);
             assert_eq!(memory.written(), expected.output.concat(), "{round}: {pipeline}");
             expected.output
@@ -1139,7 +1193,7 @@ fn check_output(pipeline: &Pipeline, output: &Output, groups: &[Vec<i64>], rando
     let run = |memory: &mut Memory, random: &mut Random| {
         let mut expected = memory.results();
         let status = status(pipeline.interpret(Rows::Groups(groups), &mut expected));
-        let ranges = [vec![range(&bytes), range(&TEXTS.0)], memory.ranges()].concat();
+        let ranges = [vec![range(&bytes)], texts_memory(), memory.ranges()].concat();
         assert_eq!(run(pipeline, false, &bytes, groups.len(), &mut memory.state, ranges, random), status, "{}", context());
         (status == DONE).then_some(expected.output)
     };
@@ -1219,7 +1273,7 @@ fn check_rows(
     let mut memory = Memory::new(&order.output.layout, output.width, room, random);
     let mut expected = Results::default();
     let expected_status = status(order.output.interpret(Rows::Groups(&rows), &mut expected));
-    let ranges = [vec![range(&numbers), range(&pointers), range(&TEXTS.0)], memory.ranges()].concat();
+    let ranges = [vec![range(&numbers), range(&pointers)], texts_memory(), memory.ranges()].concat();
     let status = if order.output.loops[0].input == Input::RowPointers {
         self::run(&order.output, false, &pointers, rows.len(), &mut memory.state, ranges, random)
     } else {
@@ -1856,6 +1910,7 @@ struct Memory {
     copies: Vec<Vec<u8>>,
     /// Those for which there was no room in the ones above.
     more_copies: Vec<Vec<u8>>,
+    pieces: Vec<Vec<u64>>,
     state: Vec<GroupState>,
 }
 
@@ -1879,6 +1934,7 @@ impl Memory {
             text_rooms: vec![],
             copies: (0..4).map(|_| vec![0; random.pick(&[0, 100, 20_000]) + TEXT_SLACK]).collect(),
             more_copies: vec![],
+            pieces: vec![],
             state: vec![],
         };
         let list = 40 * layout.texts.len() + 1;
@@ -1913,9 +1969,23 @@ impl Memory {
             strings: null_mut(),
             valid: null_mut(),
             place: 7 << PLACES_IN_MORSEL | 1000,
+            pieces: null_mut(),
+            pieces_end: null_mut(),
+            far_pieces: null_mut(),
             windows: null_mut(),
         });
         memory
+    }
+
+    /// Makes room for the pieces of texts that this many rows or groups can add.
+    fn start_pieces(&mut self, count: usize, random: &mut Random) {
+        let fields = self.layout.fields.iter().filter(|field| field.merge == Merge::Pieces).count();
+        if fields > 0 {
+            let (least, more) = ((fields * count * pieces::least_room(SEPARATOR.len())).div_ceil(8), random.pick(&[0, 100, 2000]));
+            self.pieces.push(vec![0x5555_5555_5555_5555; least + more]);
+            let start = self.pieces.last_mut().unwrap().as_mut_ptr();
+            (self.state[0].pieces, self.state[0].pieces_end) = (start.cast(), unsafe { start.add(more) }.cast());
+        }
     }
 
     /// Copies what generated code has left, as the runtime does.
@@ -1946,7 +2016,7 @@ impl Memory {
             range(&self.new_texts), range(&self.better_texts), range(&self.text_rooms),
         ];
         let others = self.partitions.iter().chain(&self.copies).chain(&self.more_copies);
-        all.into_iter().chain(others.map(|memory| range(memory))).collect()
+        all.into_iter().chain(others.map(|memory| range(memory))).chain(self.pieces.iter().map(|memory| range(memory))).collect()
     }
 
     fn slots(&self) -> usize {
@@ -2054,7 +2124,8 @@ impl Added<'_> {
         inputs.extend(expected.partitions.values().map(|groups| (write(layout, groups), groups.clone())));
         for (bytes, groups) in &inputs {
             merge.interpret(Rows::Groups(groups), &mut expected_merged).unwrap();
-            let ranges = [constants, &[range(bytes), range(&TEXTS.0)], &memory.ranges(), &merged.ranges()].concat();
+            merged.start_pieces(bytes.len() / layout.size, random);
+            let ranges = [constants, &[range(bytes)], &texts_memory(), &memory.ranges(), &merged.ranges()].concat();
             assert_eq!(run(merge, false, bytes, bytes.len() / layout.size, &mut merged.state, ranges, random), DONE);
         }
         let result = same_nans(layout, &expected_merged.table);
@@ -2071,7 +2142,7 @@ fn constant_texts(grouped: &Grouped) -> Vec<Range<usize>> {
 
 #[test]
 fn groups() {
-    let (mut tested, mut with_stages, mut with_sets, mut with_texts, mut by_text, mut failed, mut failed_between, mut failed_later) = (0, 0, 0, 0, 0, 0, 0, 0);
+    let (mut tested, mut with_stages, mut with_sets, mut with_texts, mut with_pieces, mut by_text, mut failed, mut failed_between, mut failed_later) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
     'queries: for seed in 0..6000 {
         let mut random = Random(seed);
         let random = &mut random;
@@ -2087,6 +2158,7 @@ fn groups() {
         let stages = groupings.last().unwrap().stage + 1;
         with_stages += (stages > 1) as usize;
         with_sets += (groupings.iter().map(|grouping| grouping.rows.len()).sum::<usize>() > 1) as usize;
+        with_pieces += groupings.iter().any(|grouping| !grouping.texts.is_empty()) as usize;
         with_texts += groupings.iter().any(|grouping| !grouping.merge.layout.texts.is_empty()) as usize;
         by_text += output.order.as_ref().is_some_and(|order| !order.texts.is_empty()) as usize;
         let context = || format!("seed {seed}, {:?}\n{pipelines}", groupings.iter().map(|grouping| &grouping.merge.layout).collect::<Vec<_>>());
@@ -2102,6 +2174,7 @@ fn groups() {
                     let status = batch.interpret(&pipeline.all, expected);
                     // Filtering first has the same result.
                     let left = if random.chance(50) { None } else { Some(batch.filtered(&pipelines, nulls, &[], random)) };
+                    memory.start_pieces(batch.rows, random);
                     let actual = match &left {
                         None => {
                             let ranges = [batch.memory(), memory.ranges()].concat();
@@ -2134,10 +2207,12 @@ fn groups() {
             // Others only get groups from those before them.
             let groups = added.remove(0).merged(is_only, random, &context);
             let groups: Vec<_> = rows(&groups).iter().map(|group| repeated(group, layout, &[], times)).collect();
+            let whole: Vec<_> = groups.iter().map(|group| with_whole_texts(group.clone(), layout)).collect();
             for rows in &grouping.rows {
-                failed_later += !check_output(rows, output, &groups, random, &context) as usize;
+                failed_later += !check_output(rows, output, &whole, random, &context) as usize;
             }
-            for (to, way) in &grouping.next {
+            for (order, (to, way)) in grouping.next.iter().enumerate() {
+                let groups = if order < grouping.merged_by { &groups } else { &whole };
                 let Added { memory, expected, grouping, .. } = &mut added[to - number - 1];
                 let Next::Rows(ways) = way else {
                     // That's up to the runtime.
@@ -2154,7 +2229,8 @@ fn groups() {
                         slots.insert(random.below(slots.len() + 1), vec![0; layout.fields.len()]);
                     }
                     let bytes = write(layout, &slots);
-                    let ranges = [&constants[..], &[range(&bytes), range(&TEXTS.0)], &memory.ranges()].concat();
+                    memory.start_pieces(slots.len(), random);
+                    let ranges = [&constants[..], &[range(&bytes)], &texts_memory(), &memory.ranges()].concat();
                     assert_eq!(run(pipeline, false, &bytes, slots.len(), &mut memory.state, ranges, random), status, "{}", context());
                     if status != DONE {
                         failed_between += 1;
@@ -2168,10 +2244,10 @@ fn groups() {
         }
     }
     println!(
-        "{tested} queries, {with_stages} with several stages, {with_sets} with several sets of keys, {with_texts} with texts, {by_text} that sort by them, {failed} that failed, {failed_between} \
+        "{tested} queries, {with_stages} with several stages, {with_sets} with several sets of keys, {with_texts} with texts, {with_pieces} that put them together, {by_text} that sort by them, {failed} that failed, {failed_between} \
          between two stages, and {failed_later} at the end"
     );
-    assert!(tested > 3000 && with_stages > 1000 && with_sets > 500 && with_texts > 500 && by_text > 200 && (400..3000).contains(&failed) && failed_between > 50 && failed_later > 100);
+    assert!(tested > 3000 && with_stages > 1000 && with_sets > 500 && with_texts > 500 && with_pieces > 200 && by_text > 200 && (400..3000).contains(&failed) && failed_between > 50 && failed_later > 100);
 }
 
 /// Values and counts only take 32 bits, and sums a single number, if the table's statistics prove that it's enough.

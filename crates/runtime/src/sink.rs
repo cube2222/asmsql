@@ -114,6 +114,9 @@ pub const NO_STATE: GroupState = GroupState {
     strings: null_mut(),
     valid: null_mut(),
     place: 0,
+    pieces: null_mut(),
+    pieces_end: null_mut(),
+    far_pieces: null_mut(),
     windows: null(),
 };
 

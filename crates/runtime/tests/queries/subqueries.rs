@@ -204,11 +204,16 @@ impl Generator<'_> {
         }
         let aggregate = match kind {
             Kind::Number => self.pick(&["sum", "min", "max", "count", "count DISTINCT"]),
+            Kind::Text => self.pick(&["min", "max", "string_agg", "string_agg DISTINCT"]),
             _ => self.pick(&["min", "max"]),
         };
         let argument = self.value(kind, &inner, depth);
         let aggregate = match aggregate {
             "count DISTINCT" => format!("count(DISTINCT {argument})"),
+            // A subquery in there would be another one in the order.
+            "string_agg" if !argument.contains("SELECT") => format!("string_agg({argument}, ',' ORDER BY {argument})"),
+            "string_agg DISTINCT" if !argument.contains("SELECT") => format!("string_agg(DISTINCT {argument}, ' and ' ORDER BY {argument} DESC)"),
+            "string_agg" | "string_agg DISTINCT" => format!("max({argument})"),
             "count" if self.below(2) == 0 => "count(*)".into(),
             name => format!("{name}({argument})"),
         };

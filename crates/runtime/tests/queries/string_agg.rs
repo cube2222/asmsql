@@ -1,7 +1,7 @@
 //! `string_agg`: with any order, with each text only once, and within all kinds of queries.
 
 use crate::{common::*, memory::table, subqueries::{compare_fixed, compare_rewritten}};
-use runtime::{Error, MemoryColumn, MemoryTable, Type};
+use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, Type};
 use std::collections::BTreeMap;
 
 /// The rows of a table that has texts of one kind.
@@ -241,6 +241,46 @@ fn all_types() {
     for (i, (sql, expected)) in queries.iter().zip(&all).enumerate() {
         for (name, engine) in engines.iter().skip(i % 3).step_by(3) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// Threads take turns with the row groups of a file, but the texts still come in its order.
+#[test]
+fn in_the_order_of_a_file() {
+    let directory = Directory::new("string-agg-file");
+    let path = directory.0.join("t.parquet");
+    let setup = "CREATE TABLE t AS SELECT i, (i * 7919 % 13)::INT AS few, (i * 7919 % 5003)::INT AS many, CASE WHEN i % 11 > 0 THEN 'row ' || i || repeat('-', i % 40) END AS s FROM range(100000) AS r(i);\n";
+    duckdb(&format!("{setup}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
+    let queries = |order: &str| {
+        let call = format!("string_agg(s, ', '{order})");
+        [
+            format!("SELECT {call} FROM t"), format!("SELECT few, {call}, count(*) FROM t GROUP BY few"), format!("SELECT many, {call} FROM t WHERE i % 3 > 0 GROUP BY many"),
+            format!("SELECT many, {call} FROM t GROUP BY many HAVING count(s) > 17"),
+        ]
+    };
+    let expected = expected(setup, &queries(" ORDER BY i"));
+    for (name, mut engine) in grouping_engines() {
+        engine.add("t", engine.open(&[&path]).unwrap());
+        for (sql, expected) in queries("").iter().zip(&expected) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// All texts are in memory at once, whether there's one group or many.
+#[test]
+fn memory_limit() {
+    let texts: Vec<Option<String>> = (0..200_000).map(|row| Some(format!("{row:0>200}"))).collect();
+    let keys: Vec<i64> = (0..200_000).map(|row| row % 1000).collect();
+    for (limit, fits) in [(30, false), (400, true)] {
+        let mut engine = Engine::new(Options { threads: 3, query_memory: limit << 20, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("s".into(), MemoryColumn::text(&texts)), ("k".into(), MemoryColumn::int64(&keys))]));
+        for call in ["string_agg(s, ',')", "string_agg(s, ',' ORDER BY s)", "string_agg(DISTINCT s, ',')"] {
+            for rest in ["", " GROUP BY k"] {
+                let result = engine.query(&format!("SELECT {call} FROM t{rest}"));
+                assert!(if fits { result.is_ok() } else { matches!(result, Err(Error::QueryMemory(_))) }, "{call}{rest} with {limit} MB: {:?}", result.err());
+            }
         }
     }
 }

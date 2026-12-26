@@ -4,9 +4,9 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    error_at, float_order, from_float_order, hash, merged_spread, plan::NO_RESULT, print::printed,
+    error_at, float_order, from_float_order, hash, merged_spread, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::printed,
 };
-use std::{cmp::Ordering, collections::{BTreeMap, HashMap}};
+use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
 /// What a pipeline runs over.
 #[derive(Clone, Copy)]
@@ -63,6 +63,8 @@ pub struct Results {
     pub valid: Vec<bool>,
     /// The place of the first row in the table.
     pub place: u64,
+    /// The memory for the pieces of texts in groups.
+    pub pieces: Vec<Box<[u64]>>,
 }
 
 impl Pipeline {
@@ -363,6 +365,32 @@ impl Row<'_> {
                     };
                     if text[2] != 0 && (before[2] == 0 || is_better()) {
                         before.copy_from_slice(text);
+                    }
+                    continue;
+                }
+                Step::AppendText { field, text, separator } => {
+                    if let Some(text) = text_of(text.map(|part| values[&part])) {
+                        let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
+                        let start = group.len() + field - self.layout.fields.len();
+                        results.pieces.push(simple_piece(group[start + 1] as *const Piece, results.place + self.row as u64, text_bytes(&text), separator.bytes()));
+                        group[start + 1] = results.pieces.last().unwrap().as_ptr() as i64;
+                    }
+                    continue;
+                }
+                Step::OnlyPiece { out, text, separator } => {
+                    let piece = text_of(text.map(|part| values[&part])).map(|text| {
+                        results.pieces.push(simple_piece(null(), results.place + self.row as u64, text_bytes(&text), separator.bytes()));
+                        results.pieces.last().unwrap().as_ptr() as i64
+                    });
+                    (out, Some(piece.unwrap_or(0)))
+                }
+                Step::MergePieces { field, part } => {
+                    let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
+                    let start = group.len() + field - self.layout.fields.len();
+                    let part = part.each_ref().map(number);
+                    if part != [0; 2] {
+                        results.pieces.push([group[start], group[start + 1], part[0], part[1]].map(|number| number as u64).into());
+                        (group[start], group[start + 1]) = (results.pieces.last().unwrap().as_ptr() as i64, 0);
                     }
                     continue;
                 }

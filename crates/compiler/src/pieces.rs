@@ -1,0 +1,430 @@
+//! The texts of a group for `string_agg`, in the order of the table.
+//!
+//! Each thread appends them to a [`Piece`] of its own for each of its groups, with a separator after each text. A new one starts if there's no room left, and
+//! with each morsel, because other threads can have the ones in between. So the texts of a piece are always next to each other in the group:
+//!
+//! ```text
+//! thread 1: group a → "x, y, " → "z, "        morsels 0 and 3
+//! thread 2: group a → "u, v, w, "             morsel 1            →    "x, y, u, v, w, z"
+//! ```
+//!
+//! Merging two parts of a group only makes a [`Merged`] that refers to both. It never changes anything that's there, so a part can also be in several groups, as with
+//! `CUBE`. Once a group is complete, its pieces are put together in the order of their places. A group with a single one has its text there already.
+
+use crate::{
+    ConstantText, FieldType, Layout, PLACES_IN_MORSEL, SHORT_TEXT, TEXT_SLACK, Text,
+    decode_text::copy,
+    text::{address, length, text_at},
+};
+use backend::{Builder, Cond, Function, P, Val, Var, X};
+use std::{array::from_fn, mem::offset_of, ptr::null};
+
+/// Some texts of a group. Their bytes come right after this.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Piece {
+    /// The one of the same thread before it, or null.
+    pub before: *const Piece,
+    /// The place of its first row, see [`GroupState::place`](crate::GroupState::place).
+    pub place: u64,
+    /// How many bytes it has, and how many there's room for. If that's 0, it's a [`Far`] one. Then the first one is 1, so that not even an empty text fits.
+    pub len: u32,
+    pub room: u32,
+}
+
+/// What comes after a piece that only has a single long text, which is somewhere else and has no separator after it. It's copied after the batch.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Far {
+    pub text: Text,
+    /// The next one that has to be copied, or null.
+    pub next: *mut Piece,
+}
+
+/// Two parts of a group.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Merged(pub [Part; 2]);
+
+/// The first two fields of a group. Both can be null.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub merged: *const Merged,
+    /// The last one that isn't in there.
+    pub piece: *const Piece,
+}
+
+const HEAD: usize = size_of::<Piece>();
+
+/// Longer texts are copied later, so that the room for a batch doesn't depend on how long its texts are.
+const MOST_NEAR: usize = 256;
+
+/// How much can be written after the last text.
+const SLACK: usize = 32;
+
+/// How much room pieces have, unless there's a longer text: twice as much as the one before needed, between these.
+const FIRST_ROOM: usize = 72;
+const MOST_ROOM: usize = 1 << 16;
+
+const FAR: usize = HEAD + size_of::<Far>();
+
+/// The most bytes that a new piece or a merged one takes, if there's no memory for more. There has to be room for one of each row.
+pub fn least_room(separator: usize) -> usize {
+    size_of_piece(MOST_NEAR + separator).max(FAR).max(size_of::<Merged>())
+}
+
+fn size_of_piece(room: usize) -> usize {
+    (HEAD + room + SLACK).next_multiple_of(8)
+}
+
+impl Piece {
+    /// Its bytes, and what comes after them.
+    ///
+    /// # Safety
+    /// It has to be there for as long as the result is used.
+    pub unsafe fn bytes<'a>(piece: *const Piece, separator: &'a [u8]) -> [&'a [u8]; 2] {
+        unsafe {
+            if (*piece).room > 0 {
+                return [std::slice::from_raw_parts(piece.add(1).cast(), (*piece).len as usize), &[]];
+            }
+            let text = &*piece.add(1).cast::<Text>();
+            [text.bytes(), separator]
+        }
+    }
+}
+
+/// All pieces of a part, in any order. Simple, for tests.
+///
+/// # Safety
+/// They have to be there.
+pub unsafe fn pieces_of(part: Part) -> Vec<*const Piece> {
+    let (mut left, mut found) = (vec![part], vec![]);
+    while let Some(Part { merged, mut piece }) = left.pop() {
+        while !piece.is_null() {
+            found.push(piece);
+            piece = unsafe { (*piece).before };
+        }
+        if !merged.is_null() {
+            left.extend(unsafe { &(*merged).0 });
+        }
+    }
+    found
+}
+
+/// The text of a part. `None` if there are no rows. Simple, for tests.
+///
+/// # Safety
+/// Like [`pieces_of`].
+pub unsafe fn joined(part: Part, separator: &[u8]) -> Option<Vec<u8>> {
+    let mut pieces = unsafe { pieces_of(part) };
+    pieces.sort_by_key(|piece| unsafe { (**piece).place });
+    let all = pieces.iter().flat_map(|piece| unsafe { Piece::bytes(*piece, separator) }.concat()).collect::<Vec<u8>>();
+    (!pieces.is_empty()).then(|| all[..all.len() - separator.len()].to_vec())
+}
+
+/// Memory for a piece with this text, for the interpreter.
+pub fn simple_piece(before: *const Piece, place: u64, text: &[u8], separator: &[u8]) -> Box<[u64]> {
+    let bytes = [text, separator].concat();
+    let mut memory = vec![0u64; size_of_piece(bytes.len()) / 8];
+    let piece = Piece { before, place, len: bytes.len() as u32, room: bytes.len().max(1) as u32 };
+    unsafe {
+        memory.as_mut_ptr().cast::<Piece>().write(piece);
+        memory.as_mut_ptr().cast::<u8>().add(HEAD).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+    }
+    memory.into()
+}
+
+/// What generated code has while it adds rows or groups.
+#[derive(Clone, Copy)]
+pub struct Pieces {
+    /// Where the next one goes, and up to where they can have more room than they need.
+    pub next: Var<P>,
+    pub end: Var<P>,
+    /// The list of those with [`Far`].
+    pub far: Var<P>,
+}
+
+impl Pieces {
+    fn take(self, f: &mut Builder, bytes: Val<X>) {
+        let after = f.add_p(self.next, bytes);
+        f.set(self.next, after);
+    }
+
+    /// Appends a text to a part of a group, whose two fields are at this address. This starts new blocks.
+    pub fn append(self, f: &mut Builder, part: Var<P>, text: [Var<X>; 2], place: Var<X>, separator: &ConstantText) {
+        let (new, far, fill, done) = (f.label(), f.label(), f.label(), f.label());
+        let len = length(f, text[0]);
+        let len = f.variable(len);
+        let size = f.add_x_imm(len, separator.bytes().len());
+        let size = f.variable(size);
+        let before = f.ldr_x(part, 8);
+        let before = f.variable(before);
+        let first_room = f.constant::<X>(FIRST_ROOM as u64);
+        let (room, to) = (f.variable(first_room), f.uninitialized::<P>());
+        f.branch_zero(before, new);
+        let piece = address(f, before);
+        let there = f.ldr_x(piece, offset_of!(Piece, place));
+        let (used, most) = (f.ldr_w(piece, offset_of!(Piece, len)), f.ldr_w(piece, offset_of!(Piece, room)));
+        // In the next morsel, there are about as many. Otherwise, there are at least twice as many.
+        let twice = f.lsl_x(used, 1);
+        let largest = f.constant::<X>(MOST_ROOM as u64);
+        let twice = f.select_x(twice, Cond::Below, largest, twice, largest);
+        let twice = f.select_x(twice, Cond::Above, first_room, twice, first_room);
+        f.set(room, twice);
+        let other = f.eor_x(there, place);
+        let other = f.lsr_x(other, PLACES_IN_MORSEL as usize);
+        f.branch_not_zero(other, new);
+        let after = f.add_x(used, size);
+        f.branch_x(after, Cond::Above, most, new);
+        f.str_w(after, piece, offset_of!(Piece, len));
+        let end = f.add_p(piece, used);
+        let end = f.add_p_imm(end, HEAD);
+        f.set(to, end);
+        f.jump(fill);
+
+        f.place(new);
+        f.branch_x_imm(len, Cond::Above, MOST_NEAR, far);
+        let one = f.constant::<X>(1);
+        let least = f.select_x(size, Cond::Above, one, size, one);
+        let room = f.select_x(room, Cond::Above, least, room, least);
+        let bytes = whole_size(f, room);
+        let (after, zero_p) = (f.add_p(self.next, bytes), f.constant::<P>(0));
+        let [after, end] = [after, self.end.fixed()].map(|place| f.distance(place, zero_p));
+        // There's always enough for this one.
+        let room = f.select_x(after, Cond::BelowEq, end, room, least);
+        let bytes = whole_size(f, room);
+        let start = f.get(self.next);
+        self.write_head(f, before.fixed(), place.fixed(), size.fixed(), room);
+        f.str_p(start, part, 8);
+        let first = f.add_p_imm(start, HEAD);
+        f.set(to, first);
+        self.take(f, bytes);
+        f.jump(fill);
+
+        f.place(far);
+        let start = f.get(self.next);
+        self.write_far(f, before.fixed(), place.fixed(), text);
+        f.str_p(start, part, 8);
+        f.jump(done);
+
+        f.place(fill);
+        fill_in(f, to, text, len, separator);
+        f.place(done);
+    }
+
+    /// Makes a piece that only has this text, unless `present` is 0. Returns its address, or 0. This starts new blocks.
+    pub fn single(self, f: &mut Builder, text: [Var<X>; 2], present: Option<Var<X>>, place: Var<X>, separator: &ConstantText) -> Val<X> {
+        let (far, done) = (f.label(), f.label());
+        let zero = f.mov_x_imm(0);
+        let (none, result) = (f.constant::<X>(0), f.variable(zero));
+        if let Some(present) = present {
+            f.branch_zero(present, done);
+        }
+        let start = f.get(self.next);
+        let to = f.add_p_imm(start, HEAD);
+        let to = f.variable(to);
+        let zero_p = f.constant::<P>(0);
+        let start = f.distance(start, zero_p);
+        f.set(result, start);
+        let len = length(f, text[0]);
+        let len = f.variable(len);
+        f.branch_x_imm(len, Cond::Above, MOST_NEAR, far);
+        let size = f.add_x_imm(len, separator.bytes().len());
+        // An empty one also needs some room, or it would be a far one.
+        let one = f.constant::<X>(1);
+        let room = f.select_x(size, Cond::Above, one, size, one);
+        self.write_head(f, none, place.fixed(), size, room);
+        let bytes = whole_size(f, room);
+        self.take(f, bytes);
+        fill_in(f, to, text, len, separator);
+        f.jump(done);
+        f.place(far);
+        self.write_far(f, none, place.fixed(), text);
+        f.jump(done);
+        f.place(done);
+        f.get(result)
+    }
+
+    /// Merges a part into another one, whose two fields are at this address. This starts new blocks.
+    pub fn merge(self, f: &mut Builder, part: Var<P>, more: [Var<X>; 2]) {
+        let (first, done) = (f.label(), f.label());
+        let any = f.orr_x(more[0], more[1]);
+        f.branch_zero(any, done);
+        let (merged, piece) = f.ldp_x(part, 0);
+        let any = f.orr_x(merged, piece);
+        f.stp_x(merged, piece, self.next, 0);
+        f.branch_zero(any, first);
+        f.stp_x(more[0], more[1], self.next, 16);
+        let zero = f.constant::<X>(0);
+        let zero_p = f.constant::<P>(0);
+        let new = f.distance(self.next, zero_p);
+        f.stp_x(new, zero, part, 0);
+        let size = f.constant::<X>(size_of::<Merged>() as u64);
+        self.take(f, size);
+        f.jump(done);
+        f.place(first);
+        f.stp_x(more[0], more[1], part, 0);
+        f.place(done);
+    }
+
+    fn write_head(self, f: &mut Builder, before: Val<X>, place: Val<X>, len: Val<X>, room: Val<X>) {
+        f.stp_x(before, place, self.next, 0);
+        f.str_w(len, self.next, offset_of!(Piece, len));
+        f.str_w(room, self.next, offset_of!(Piece, room));
+    }
+
+    fn write_far(self, f: &mut Builder, before: Val<X>, place: Val<X>, [first, rest]: [Var<X>; 2]) {
+        let [len, room] = [1, 0].map(|number| f.constant::<X>(number));
+        self.write_head(f, before, place, len, room);
+        let after = f.add_p_imm(self.next, HEAD);
+        f.stp_x(first, rest, after, 0);
+        f.str_p(self.far, self.next, HEAD + offset_of!(Far, next));
+        let start = f.get(self.next);
+        f.set(self.far, start);
+        let size = f.constant::<X>(FAR as u64);
+        self.take(f, size);
+    }
+}
+
+/// Of a piece with this much room.
+fn whole_size(f: &mut Builder, room: Val<X>) -> Val<X> {
+    let bytes = f.add_x_imm(room, HEAD + SLACK + 7);
+    let rest = f.constant::<X>(!7);
+    f.and_x(bytes, rest)
+}
+
+/// Writes a text and a separator to this address.
+fn fill_in(f: &mut Builder, to: Var<P>, [first, rest]: [Var<X>; 2], len: Var<X>, separator: &ConstantText) {
+    let (long, after) = (f.label(), f.label());
+    f.branch_x_imm(len, Cond::Above, SHORT_TEXT, long);
+    // The bytes are in the numbers.
+    let start = f.lsr_x(first, 32);
+    f.str_w(start, to, 0);
+    let there = f.add_p_imm(to, 4);
+    f.str_x(rest, there, 0);
+    f.jump(after);
+    f.place(long);
+    let from = address(f, rest);
+    let bytes = f.ldr_q(from, 0);
+    f.str_q(bytes, to, 0);
+    f.branch_x_imm(len, Cond::BelowEq, 16, after);
+    let (from, there, left) = (f.add_p_imm(from, 16), f.add_p_imm(to, 16), f.sub_x_imm(len, 16));
+    copy(f, from, there, left);
+    f.jump(after);
+    f.place(after);
+    let end = f.add_p(to, len);
+    write_constant(f, end, separator);
+}
+
+fn write_constant(f: &mut Builder, to: Val<P>, text: &ConstantText) {
+    for (number, chunk) in text.bytes().chunks(8).enumerate() {
+        let bytes = f.constant::<X>(u64::from_le_bytes(from_fn(|i| chunk.get(i).copied().unwrap_or(0))));
+        f.str_x(bytes, to, number * 8);
+    }
+}
+
+/// Turns the two fields of complete groups into the numbers of a text, and sets the one after them to 1 if there is one. That only works if a group has a single
+/// piece. The slots of all others are written to a list.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FinishTexts {
+    /// How large a slot is, and what's 0 if it's empty.
+    size: usize,
+    marker: (usize, FieldType),
+    /// Where the three fields start.
+    at: usize,
+    separator: usize,
+}
+
+/// Takes the slots, how many there are, and where to write addresses of slots. Returns how many of these there are.
+pub type FinishTextsFn = unsafe extern "C" fn(slots: *const u8, count: usize, others: *mut *mut u8) -> usize;
+
+impl FinishTexts {
+    pub fn new(layout: &Layout, field: usize, separator: usize) -> FinishTexts {
+        let marker = layout.fields[layout.marker];
+        FinishTexts { size: layout.size, marker: (marker.offset, marker.ty), at: layout.fields[field].offset, separator }
+    }
+
+    pub fn generate(&self) -> Function {
+        let mut builder = Builder::new();
+        let f = &mut builder;
+        let (slot, left, others) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
+        let start = f.get(others);
+        let first = f.variable(start);
+        let (next, skip, other) = (f.place_here(), f.label(), f.label());
+        let marker = if let FieldType::Int64 = self.marker.1 { f.ldr_x(slot, self.marker.0) } else { f.ldr_w(slot, self.marker.0) };
+        f.branch_zero(marker, skip);
+        let part = f.add_bytes(slot, self.at);
+        let (merged, piece) = f.ldp_x(part, 0);
+        let (merged, piece) = (f.variable(merged), f.variable(piece));
+        let any = f.orr_x(merged, piece);
+        f.branch_zero(any, skip);
+        f.branch_not_zero(merged, other);
+        let at = address(f, piece);
+        let (before, room, len) = (f.ldr_x(at, 0), f.ldr_w(at, offset_of!(Piece, room)), f.ldr_w(at, offset_of!(Piece, len)));
+        let room = f.variable(room);
+        f.branch_not_zero(before, other);
+        f.branch_zero(room, other);
+        let (len, at) = (f.sub_x_imm(len, self.separator), f.add_p_imm(at, HEAD));
+        let [text, rest] = text_at(f, len, at);
+        let (part, one) = (f.add_bytes(slot, self.at), f.constant::<X>(1));
+        f.stp_x(text, rest, part, 0);
+        f.str_x(one, part, 16);
+        f.jump(skip);
+        f.place(other);
+        f.str_p(slot, others, 0);
+        let after = f.add_p_imm(others, 8);
+        f.set(others, after);
+        f.jump(skip);
+        f.place(skip);
+        let after = f.add_bytes(slot, self.size);
+        f.set(slot, after);
+        let fewer = f.sub_x_imm(left, 1);
+        f.set(left, fewer);
+        f.branch_not_zero(left, next);
+        let bytes = f.distance(others, first);
+        let count = f.lsr_x(bytes, 3);
+        f.ret(count);
+        builder.finish()
+    }
+}
+
+/// Some bytes that have to be copied. Up to [`TEXT_SLACK`] bytes after them can be read, and replaced where they go.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Copy {
+    pub from: *const u8,
+    pub to: *mut u8,
+    pub len: usize,
+}
+
+impl Copy {
+    pub const NONE: Copy = Copy { from: null(), to: std::ptr::null_mut(), len: 0 };
+}
+
+/// Takes a list, and how many there are. That can't be 0. The one at [`COPIES_AHEAD`] after the last one is also read, but its bytes aren't.
+pub type CopyFn = unsafe extern "C" fn(copies: *const Copy, count: usize) -> usize;
+
+/// How far ahead it fetches what comes next.
+pub const COPIES_AHEAD: usize = 8;
+
+/// The kernel for [`CopyFn`], for pieces that are mostly short and far from each other.
+pub fn copy_pieces() -> Function {
+    const _: () = assert!(TEXT_SLACK >= SLACK);
+    let mut builder = Builder::new();
+    let f = &mut builder;
+    let (list, left) = (f.parameter::<P>(), f.parameter::<X>());
+    let next = f.place_here();
+    let later = f.ldr_p(list, COPIES_AHEAD * size_of::<Copy>());
+    f.prefetch(later, 0);
+    let (from, to, len) = (f.ldr_p(list, 0), f.ldr_p(list, 8), f.ldr_x(list, 16));
+    copy(f, from, to, len);
+    let after = f.add_p_imm(list, size_of::<Copy>());
+    f.set(list, after);
+    let fewer = f.sub_x_imm(left, 1);
+    f.set(left, fewer);
+    f.branch_not_zero(left, next);
+    let ok = f.mov_x_imm(0);
+    f.ret(ok);
+    builder.finish()
+}

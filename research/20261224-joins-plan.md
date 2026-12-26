@@ -488,13 +488,15 @@ The queries of TPC-DS ran on a busy machine, and with changes by others in betwe
 - **Only for keys of numbers.** With a text as another part, following the addresses of all texts took longer than it saved.
 - **It also helps `INTERSECT`** and everything else that joins by several columns.
 
-First numbers in ms, on a quiet Graviton5 with 4 cores, for 10M rows joined with a table of this size, before → now:
+In ms, on a quiet Graviton5 with 4 cores, for 10M rows joined with a table of this size, before → now:
 
 | | 1,000 | 100,000 | 3M |
 |---|---|---|---|
-| Two numbers | 16.0 → 10.4 | 25.5 → 15.6 | 74.2 → 44.6 |
-| Half of the rows match | 15.8 → 10.9 | 22.7 → 15.6 | 62.0 → 40.9 |
-| Only the last row shows that it isn't unique | 16.2 → 16.2 | 28.5 → 29.5 | 79.0 → 83.2 |
+| Two numbers | 16.2 → 11.0 | 25.5 → 15.7 | 74.3 → 41.2 |
+| Half of the rows match | 16.3 → 11.7 | 22.6 → 16.0 | 62.4 → 38.6 |
+| Number and text, where it isn't used | 31.1 → 31.7 | 49.1 → 49.0 | 117.9 → 117.6 |
+| Only the last row shows that it isn't unique | 16.3 → 16.5 | 28.7 → 26.2 | 79.0 → 78.5 |
+| Two rows for each id, next to each other | 12.8 → 13.0 | 15.0 → 15.6 | 46.1 → 46.3 |
 
 **Loose idea:** the same for parts that are nearly unique, with a short list for each value. (Claude)
 

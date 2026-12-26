@@ -69,7 +69,16 @@ Sources: [Encodings](https://github.com/apache/parquet-format/blob/master/Encodi
 
 **The format allows values that aren't in the column.** The smallest and largest value in a footer "can also be (more compact) values that do not exist", such as `B` for `Blart Versenwald III`. Only if `is_min_value_exact` or `is_max_value_exact` is set, they are certain. So they're always fine for skipping row groups, but `min(x)` can only be answered from them if they're marked. DuckDB 2.0.1 marks them, and the files of ClickBench don't have these fields. (An agent looked at the files on 2026-12-26)
 
-**Since 2026-12-26, `min`, `max` and `count` without groups come from the footers** if all of this is certain. For every row group, a filter has to be true for all of its rows, or for none, and the values have to be marked as exact. All other row groups are read as usual. It isn't used for floats, because of `NaN`, and for text, which can be cut off. For local files, it's only worth it if at least 500,000 rows don't have to be read. `count(*)` with a filter on an ordered column takes 0.6 instead of 1.3 ms for 10M rows.
+**Since 2026-12-26, `min`, `max` and `count` without groups come from the footers** if all of this is certain. For every row group, a filter has to be true for all of its rows, or for none, and the values have to be marked as exact. All other row groups are read as usual. It isn't used for floats, because of `NaN`, and for text, which can be cut off. For local files, it's only worth it if at least 500,000 rows don't have to be read.
+
+| 10M rows, in ms | Before | From the footers |
+|---|---|---|
+| `min` and `max` | 1.7 | 0.7 |
+| `min`, `max` and `count` of a column with nulls | 3.5 | 0.8 |
+| `count(*)` | 0.9 | 0.6 |
+| `count(*)`, with a filter on an ordered column | 1.4 | 0.9 |
+| `min` and `max` of others, with a filter on an ordered column | 2.8 | 1.5 |
+| A filter on a column that isn't ordered | 2.7 | 2.8 |
 
 Source: [metadata definition](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift), `Statistics`
 

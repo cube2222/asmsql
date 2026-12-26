@@ -10,12 +10,12 @@ impl Engine {
     /// `None` if it's another kind of query, or if that's not faster.
     pub(crate) fn run_over_extremes(&self, table: &Table, plan: &Plan, hash_mask: u32, memory: &QueryMemory, cancel: &Cancel) -> Result<Option<Rows>> {
         let (Table::Parquet(table), Some(OverExtremes { plan, columns, conditions, rest })) = (table, plan.over_extremes()) else { return Ok(None) };
-        let rest = Pipelines::new(&rest, hash_mask)?;
-        let (mut parts, known, others) = table.extremes(&columns, &conditions);
-        if others.needed_rows(&rest.scan) > 0 {
+        let (mut parts, [known, left], others) = table.extremes(&columns, &conditions);
+        if left > 0 {
             if known < self.options.enough_known && !table.is_remote() || known == 0 {
                 return Ok(None);
             }
+            let rest = Pipelines::new(&rest, hash_mask)?;
             parts.push(only_row(&self.run_table(&others.into(), &rest, memory, cancel)?, &columns));
         }
         let is_count = |column: &ExtremeColumn| !matches!(column, ExtremeColumn::Values(_));

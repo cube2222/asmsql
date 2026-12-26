@@ -17,6 +17,10 @@ pub enum Optimization {
     UnneededSides,
     /// Nothing is read if there won't be any rows, because something else has none.
     NothingToDo,
+    /// Joins that only look for the first match, because it makes no difference how often a row comes.
+    FirstMatches,
+    /// Outer joins that add nothing that's needed, and `DISTINCT` over rows that are different already.
+    UnneededJoins,
     /// Conditions that are checked as early as possible.
     EarlyConditions,
     /// Small tables that filter larger ones, before these are grouped or compared.
@@ -24,13 +28,15 @@ pub enum Optimization {
 }
 
 impl Optimization {
-    pub const ALL: [Optimization; 8] = [
+    pub const ALL: [Optimization; 10] = [
         Optimization::Merging,
         Optimization::SingleRows,
         Optimization::ReadingInPlace,
         Optimization::UnusedColumns,
         Optimization::UnneededSides,
         Optimization::NothingToDo,
+        Optimization::FirstMatches,
+        Optimization::UnneededJoins,
         Optimization::EarlyConditions,
         Optimization::Narrowing,
     ];
@@ -49,6 +55,7 @@ pub const UP: &[Rule] = &[
     Rule { of: Some(Optimization::Merging), apply: |planner, query| planner.merge(query) },
     Rule { of: Some(Optimization::Merging), apply: |planner, query| planner.join_directly(query) },
     Rule { of: Some(Optimization::ReadingInPlace), apply: |planner, query| planner.read_in_place(query) },
+    Rule { of: Some(Optimization::UnneededJoins), apply: |planner, query| planner.drop_distinct(query) },
     Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.move_own_conditions(query) },
     Rule { of: Some(Optimization::UnneededSides), apply: |planner, query| planner.drop_sides(query) },
     Rule { of: Some(Optimization::NothingToDo), apply: |planner, query| planner.drop_tables(query) },
@@ -59,6 +66,9 @@ pub const UP: &[Rule] = &[
 pub const DOWN: &[Rule] = &[
     Rule { of: Some(Optimization::UnusedColumns), apply: |planner, query| planner.remove_columns(query) },
     Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.move_conditions(query) },
+    Rule { of: None, apply: |planner, query| planner.prepare_joins(query) },
+    Rule { of: Some(Optimization::UnneededJoins), apply: |planner, query| planner.drop_joins(query) },
+    Rule { of: Some(Optimization::FirstMatches), apply: |planner, query| planner.find_first_matches(query) },
     // Conditions can make a simpler join of another one.
     Rule { of: None, apply: |planner, query| planner.separate_joins(query) },
     Rule { of: Some(Optimization::Merging), apply: |planner, query| planner.join_each_time(query) },

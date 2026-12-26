@@ -238,7 +238,11 @@ impl Level {
 impl Query {
     /// All columns of a plan that doesn't choose them yet.
     pub fn of_all(input: Plan, types: &[Type]) -> Query {
-        let columns = input.columns(types);
+        let mut columns = input.columns(types);
+        if columns.is_empty() {
+            // Then only the number of rows matters, but a row can't be empty.
+            columns.push(Expr::constant(1, Type::Int32));
+        }
         let names = (0..types.len()).map(|number| number.to_string()).collect();
         Query::new(Plan::Project { input: Box::new(input), columns }, names)
     }

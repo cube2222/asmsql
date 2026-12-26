@@ -154,6 +154,12 @@ fn are_connected<'k>(keys: impl Iterator<Item = &'k JoinKey> + Clone, tables: &[
     tables.first().is_none_or(|first| reached(keys, *first, tables).len() == tables.len())
 }
 
+/// Whether all of these joins can run together.
+pub(in crate::optimizer) fn is_possible(inputs: &[JoinInput], tree: &JoinTree) -> bool {
+    let (mut split, tree) = Split::new(inputs, tree);
+    split.run(&tree).is_ok()
+}
+
 /// Why a tree can't be split.
 pub(super) enum Stop {
     Failed(Error),

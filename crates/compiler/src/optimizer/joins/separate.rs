@@ -17,11 +17,7 @@ impl Planner<'_> {
         if !matches!(plan.source(), Plan::Join { .. }) || self.states[number].connections.is_some() {
             return false;
         }
-        let mut is_better = plan.add_rows();
-        if let Some(without) = plan.without_nullable_in() {
-            (plan, is_better) = (without, true);
-        }
-        let mut connections = None;
+        let (mut connections, mut is_better) = (None, false);
         while let Plan::Join { inputs, tree } = plan.source() {
             let (mut split, tree) = Split::new(inputs, tree);
             let tables = match split.run(&tree) {
@@ -39,6 +35,22 @@ impl Planner<'_> {
         }
         self.set_plan(number, plan);
         self.states[number].connections = connections;
+        is_better
+    }
+
+    /// Brings joins into the form that everything else expects: no side without a table, and no [`JoinKind::In`].
+    pub(in crate::optimizer) fn prepare_joins(&mut self, number: usize) -> bool {
+        if self.states[number].connections.is_some() {
+            return false;
+        }
+        let mut plan = self.program.queries[number].plan.clone();
+        let mut is_better = plan.add_rows();
+        if let Some(without) = plan.without_nullable_in() {
+            (plan, is_better) = (without, true);
+        }
+        if is_better {
+            self.set_plan(number, plan);
+        }
         is_better
     }
 

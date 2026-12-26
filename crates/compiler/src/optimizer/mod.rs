@@ -20,6 +20,7 @@
 
 mod columns;
 mod conditions;
+mod duplicates;
 mod empty;
 pub mod extremes;
 pub mod joins;
@@ -427,7 +428,7 @@ impl Planner<'_> {
     fn go_down(&mut self) -> bool {
         self.states.iter_mut().for_each(|state| state.needs = Needs::default());
         for number in self.targets().collect::<Vec<_>>() {
-            self.states[number].needs.add((0..self.program.queries[number].names.len()).collect(), vec![]);
+            self.states[number].needs.add((0..self.program.queries[number].names.len()).collect(), vec![], true);
         }
         let mut left = self.order();
         let mut known: HashSet<usize> = left.iter().copied().collect();
@@ -436,8 +437,8 @@ impl Planner<'_> {
             is_better |= self.apply(rules::DOWN, number);
             // If it reads others by now, nothing else does.
             left.extend(self.program.queries[number].plan.queries().into_iter().filter(|inner| known.insert(*inner)));
-            for (inner, columns, conditions) in self.needs_of_inputs(number) {
-                self.states[inner].needs.add(columns, conditions);
+            for (inner, columns, conditions, duplicates) in self.needs_of_inputs(number) {
+                self.states[inner].needs.add(columns, conditions, duplicates);
             }
         }
         is_better

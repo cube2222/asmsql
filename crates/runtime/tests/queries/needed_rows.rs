@@ -90,6 +90,62 @@ fn joins_within_subqueries() {
     compare_fixed("joined", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
 }
 
+/// Where it makes no difference how often a row comes, joins only look for a match, or aren't needed at all.
+#[test]
+fn duplicates_that_do_not_matter() {
+    let from = [
+        "FROM a JOIN b ON a.k = b.k",
+        "FROM a JOIN b ON a.k = b.k AND a.x < b.x",
+        "FROM a JOIN b ON a.k = b.k AND b.x > 5 JOIN c ON c.m = b.m",
+        "FROM a JOIN b ON a.k = b.k JOIN c ON c.k = b.k AND c.m = a.m",
+        "FROM a JOIN b ON a.k = b.k JOIN c ON c.m = a.m AND c.x > b.x",
+        "FROM a JOIN b ON a.s = b.s JOIN c ON b.s = c.s JOIN d ON d.id = a.id",
+        "FROM a, b",
+        "FROM a, b WHERE a.x > b.x",
+        "FROM a LEFT JOIN b ON a.k = b.k",
+        "FROM a LEFT JOIN b ON a.k = b.k AND b.x > a.x LEFT JOIN c ON c.k = b.m",
+        "FROM a LEFT JOIN b ON a.k = b.k WHERE b.x IS NULL OR b.x > 3",
+        "FROM b JOIN c ON b.k = c.k RIGHT JOIN a ON a.k = c.k",
+        "FROM b FULL JOIN a ON a.k = b.k",
+        "FROM a JOIN (SELECT k, m FROM b UNION ALL SELECT m, k FROM c) AS u ON u.k = a.k",
+        "FROM a JOIN b ON a.k = b.k WHERE EXISTS (SELECT * FROM c JOIN d ON c.k = d.k AND c.x <> d.x WHERE c.m = b.m)",
+        "FROM a WHERE a.k IN (SELECT b.k FROM b JOIN c ON b.m = c.m)",
+        "FROM a WHERE a.k NOT IN (SELECT b.k FROM b JOIN c ON b.m = c.m WHERE b.k IS NOT NULL)",
+    ];
+    let select = [
+        "SELECT DISTINCT a.k, a.s",
+        "SELECT min(a.x), max(a.s), count(DISTINCT a.m)",
+        "SELECT a.k, max(a.x), sum(DISTINCT a.m)",
+        // Here, it does matter.
+        "SELECT a.k, max(a.x), count(*)",
+        "SELECT a.k, a.x",
+    ];
+    let query = |select: &str, from: &str| format!("{select} {from}{}", if select.starts_with("SELECT a.k, max") { " GROUP BY a.k" } else { "" });
+    let mut queries: Vec<String> = from.iter().flat_map(|from| select.iter().map(move |select| query(select, from))).collect();
+    let others = [
+        "SELECT a.id FROM a LEFT JOIN (SELECT k, sum(x) AS n FROM b GROUP BY k) AS t ON t.k = a.k",
+        "SELECT a.id FROM a LEFT JOIN (SELECT k, m, sum(x) AS n FROM b GROUP BY k, m) AS t ON t.k = a.k",
+        "SELECT a.id FROM a LEFT JOIN (SELECT k, m, sum(x) AS n FROM b GROUP BY k, m) AS t ON t.k = a.k AND t.m = a.m AND t.n > 5",
+        "SELECT a.id FROM a LEFT JOIN (SELECT DISTINCT k + 1 AS k FROM b) AS t ON t.k = a.k",
+        "SELECT a.id FROM a LEFT JOIN (SELECT k, row_number() OVER (ORDER BY k) AS n FROM b GROUP BY k) AS t ON t.k = a.k",
+        "SELECT count(*) FROM (SELECT a.id, (SELECT max(x) FROM b WHERE b.k = a.k) AS most, a.k IN (SELECT k FROM c) AS is_in FROM a) AS t",
+        "SELECT DISTINCT k, n FROM (SELECT k, count(*) AS n FROM a GROUP BY k) AS t",
+        "SELECT DISTINCT n FROM (SELECT k, count(*) AS n FROM a GROUP BY k) AS t",
+        "SELECT DISTINCT k, m FROM (SELECT DISTINCT k, m, s FROM a) AS t",
+        "SELECT DISTINCT k, m, s FROM (SELECT DISTINCT k, m, s FROM a) AS t WHERE k > 2",
+        "SELECT k, m FROM a UNION (SELECT DISTINCT k, m FROM b)",
+        "SELECT k FROM (SELECT DISTINCT k FROM a) AS t UNION ALL SELECT k FROM (SELECT DISTINCT k FROM b) AS u",
+        "WITH t AS (SELECT a.k, b.m FROM a JOIN b ON a.k = b.k) SELECT DISTINCT k FROM t UNION ALL SELECT max(m) FROM t",
+        "WITH t AS (SELECT a.k, b.m FROM a JOIN b ON a.k = b.k) SELECT DISTINCT k FROM t UNION ALL SELECT count(m) FROM t",
+        "SELECT a.k FROM a JOIN b ON a.k = b.k INTERSECT SELECT c.k FROM c JOIN b ON b.k = c.k",
+        "SELECT a.k FROM a JOIN b ON a.k = b.k EXCEPT ALL SELECT c.k FROM c JOIN b ON b.k = c.k",
+        "SELECT DISTINCT 7 FROM a JOIN b ON a.k = b.k",
+        "SELECT max(t.x) FROM (SELECT a.x FROM a JOIN b ON a.k = b.k ORDER BY a.x, a.id LIMIT 3) AS t",
+    ];
+    queries.extend(others.map(String::from));
+    compare_fixed("duplicates", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
 // ---- Random queries ----
 
 /// All results have these columns: three numbers, a text, and a constant that says where they are from.

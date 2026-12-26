@@ -43,6 +43,14 @@ fn is_usable(value: &Expr) -> bool {
 }
 
 impl Plan {
+    /// The rows of these joins, which may only have a single table by now.
+    pub(super) fn joined(inputs: Vec<JoinInput>, tree: JoinTree) -> Plan {
+        match (&inputs[..], tree) {
+            ([JoinInput::Table { origin, facts, .. }], tree) => Plan::Scan { origin: origin.clone(), facts: facts.clone() }.filtered(tree.into_condition()),
+            (_, tree) => Plan::Join { inputs, tree },
+        }
+    }
+
     /// The same query without such tables, if there are any. `row` has the values of an input if it's a table with a single row.
     fn without_single_rows(&self, row: &dyn Fn(usize) -> Option<Vec<Expr>>) -> Option<Plan> {
         let Plan::Join { inputs, tree } = self.source() else { return None };
@@ -68,12 +76,7 @@ impl Plan {
             }
         });
         let tree = tree.changed(&|input| left.input(input).expect("it's left"), &change);
-        let inputs = left.inputs.clone();
-        let tables = match (&inputs[..], tree) {
-            ([JoinInput::Table { origin, facts, .. }], tree) => Plan::Scan { origin: origin.clone(), facts: facts.clone() }.filtered(tree.into_condition()),
-            (_, tree) => Plan::Join { inputs, tree },
-        };
-        Some(self.over_tables(tables, &change))
+        Some(self.over_tables(Plan::joined(left.inputs.clone(), tree), &change))
     }
 }
 

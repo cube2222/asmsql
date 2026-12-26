@@ -9,12 +9,15 @@ pub struct Needs {
     /// The columns that anything uses.
     pub columns: BTreeSet<usize>,
     pub rows: Rows,
+    /// Whether it matters for anything how often a row comes.
+    pub duplicates: bool,
 }
 
 impl Needs {
-    pub fn add(&mut self, columns: BTreeSet<usize>, conditions: Vec<Expr>) {
+    pub fn add(&mut self, columns: BTreeSet<usize>, conditions: Vec<Expr>, duplicates: bool) {
         self.columns.extend(columns);
         self.rows.add(conditions);
+        self.duplicates |= duplicates;
     }
 }
 
@@ -73,17 +76,20 @@ pub struct NeedsOfTable<'a> {
     pub columns: BTreeSet<usize>,
     /// What's true for all rows that it needs.
     pub conditions: Vec<Expr>,
+    /// Whether all that matters is if there's a match in it.
+    pub only_matched: bool,
 }
 
 impl Planner<'_> {
     /// What a query needs of others, by their numbers.
-    pub(super) fn needs_of_inputs(&self, number: usize) -> Vec<(usize, BTreeSet<usize>, Vec<Expr>)> {
+    pub(super) fn needs_of_inputs(&self, number: usize) -> Vec<(usize, BTreeSet<usize>, Vec<Expr>, bool)> {
         let plan = &self.program.queries[number].plan;
         if plan.queries().is_empty() {
             return vec![];
         }
-        let of_query = |NeedsOfTable { origin, columns, conditions, .. }| match *origin {
-            Origin::Query(number) => Some((number, columns, conditions.into_iter().filter(is_ready).collect())),
+        let has_duplicates = self.has_duplicates(number);
+        let of_query = |NeedsOfTable { origin, columns, conditions, only_matched, .. }| match *origin {
+            Origin::Query(number) => Some((number, columns, conditions.into_iter().filter(is_ready).collect(), has_duplicates && !only_matched)),
             _ => None,
         };
         plan.needs_of_tables(self.conditions_of_tables(number)).into_iter().filter_map(of_query).collect()
@@ -100,13 +106,13 @@ impl Planner<'_> {
     }
 }
 
-fn add<'a>(origin: &'a Origin, facts: &'a Facts, columns: BTreeSet<usize>, conditions: Vec<Expr>, all: &mut Vec<NeedsOfTable<'a>>) {
-    let Origin::Union { sides, .. } = origin else { return all.push(NeedsOfTable { origin, facts, columns, conditions }) };
+fn add<'a>(origin: &'a Origin, facts: &'a Facts, columns: BTreeSet<usize>, conditions: Vec<Expr>, only_matched: bool, all: &mut Vec<NeedsOfTable<'a>>) {
+    let Origin::Union { sides, .. } = origin else { return all.push(NeedsOfTable { origin, facts, columns, conditions, only_matched }) };
     for side in sides {
         let own = columns.iter().map(|column| &side.columns[*column]).chain(&side.filter).flat_map(|expr| expr.column_numbers()).collect();
         let of_side = conditions.iter().map(|condition| condition.with_columns(&|column| side.columns[column].clone()));
         let of_side = of_side.chain(side.filter.iter().flat_map(|filter| filter.conjuncts()).cloned());
-        add(&side.origin, &side.facts, own, of_side.collect(), all);
+        add(&side.origin, &side.facts, own, of_side.collect(), only_matched, all);
     }
 }
 
@@ -119,9 +125,11 @@ impl Plan {
     /// What it needs of each of its tables. `conditions` are what's true for the rows of these.
     pub(super) fn needs_of_tables(&self, conditions: Vec<Vec<Expr>>) -> Vec<NeedsOfTable<'_>> {
         let (needed, mut all) = (self.needed_columns(), vec![]);
-        for (((origin, facts), columns), conditions) in self.tables().into_iter().zip(self.columns_of_tables()).zip(conditions) {
+        let only_matched = if let Plan::Join { tree, .. } = self.source() { tree.only_matched() } else { vec![] };
+        let tables = self.tables().into_iter().zip(self.columns_of_tables()).zip(self.numbers_of_tables());
+        for ((((origin, facts), columns), number), conditions) in tables.zip(conditions) {
             let own = needed.range(columns.clone()).map(|column| column - columns.start).collect();
-            add(origin, facts, own, conditions, &mut all);
+            add(origin, facts, own, conditions, only_matched.contains(&number), &mut all);
         }
         all
     }

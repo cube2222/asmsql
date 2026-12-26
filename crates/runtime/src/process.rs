@@ -1,16 +1,18 @@
 //! Settings for the whole process.
 
-/// Makes the system's allocator take memory in large regions, and as a result, also keep what's freed.
+/// Makes the system's allocator take memory in large regions, and keep what's freed.
 /// This is for programs to call when they start, because it affects everything in the process.
 ///
 /// Linux needs a lot of time to provide fresh memory, and by default, its allocator asks for every larger
 /// buffer separately and gives it back right after. Large regions can also use large pages. Queries with
-/// many groups take about half as long this way. On macOS it isn't needed. See
-/// `research/20261223-graviton-results.md`.
+/// many groups take about half as long this way. If the free memory is in many small pieces, Linux first
+/// has to make large pages, which can take longer than the whole query, so none of them are given back.
+/// On macOS it isn't needed. See `research/20261223-graviton-results.md`.
 pub fn use_large_regions() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // The second one is from which size on buffers are separate.
-    for (setting, value) in [(libc::M_TOP_PAD, 64 << 20), (libc::M_MMAP_THRESHOLD, i32::MAX)] {
+    // The second one is from which size on buffers are separate. The last one is how much can be free at
+    // the end of the first thread's memory before that's given back, and -1 means that it never is.
+    for (setting, value) in [(libc::M_TOP_PAD, 64 << 20), (libc::M_MMAP_THRESHOLD, i32::MAX), (libc::M_TRIM_THRESHOLD, -1)] {
         assert_eq!(unsafe { libc::mallopt(setting, value) }, 1);
     }
 }

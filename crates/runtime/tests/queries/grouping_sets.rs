@@ -67,10 +67,12 @@ fn on_their_own() {
         "SELECT * FROM (SELECT k AS p, k AS q FROM a) AS t GROUP BY ROLLUP (p, q)",
         // What comes after groups.
         "SELECT DISTINCT k FROM a GROUP BY ROLLUP (k, m)",
+        "SELECT DISTINCT count(*) FROM a GROUP BY GROUPING SETS ((), ())",
         "SELECT k, m, sum(x) AS n FROM a GROUP BY ROLLUP (k, m) ORDER BY grouping(k), grouping(m), n, k, m LIMIT 7",
         "SELECT k, m, count(*) FROM a GROUP BY CUBE (k, m) ORDER BY 3 DESC, 1, 2 LIMIT 5 OFFSET 2",
         "SELECT k, m, count(*) FROM a GROUP BY CUBE (k, m) HAVING k > 3",
         "SELECT k, count(*) FROM a GROUP BY ROLLUP (k) UNION ALL SELECT m, count(*) FROM b GROUP BY ROLLUP (m)",
+        "SELECT k, m FROM (SELECT k, m FROM a UNION ALL SELECT k, m FROM b) AS t GROUP BY CUBE (k, m) UNION SELECT k, m FROM b",
     ]);
 }
 
@@ -89,6 +91,8 @@ fn within_others() {
         // Window functions after them, in which a missing key is a partition of its own only together with `grouping`.
         "SELECT k, m, median(sum(x)) OVER (PARTITION BY k, grouping(k)), count(*) OVER () FROM a GROUP BY CUBE (k, m) HAVING count(*) > 1",
         "SELECT t.k, t.n, b.id FROM (SELECT k, count(*) AS n FROM a GROUP BY ROLLUP (k)) AS t JOIN b ON b.k = t.k",
+        // The total is about all rows, and not only those with a null, although both have the same key.
+        "SELECT k, count(*) FROM a GROUP BY ROLLUP (k) INTERSECT SELECT CAST(NULL AS INTEGER), count(*) FROM a",
         "WITH t AS (SELECT k, m, sum(x) AS n FROM a GROUP BY ROLLUP (k, m)) SELECT p.k, p.n, q.n FROM t AS p JOIN t AS q ON p.k = q.k WHERE p.m IS NOT NULL AND q.m IS NULL",
         "SELECT id FROM a WHERE k IN (SELECT m FROM b GROUP BY ROLLUP (m))",
         "SELECT id, (SELECT count(*) FROM (SELECT m FROM b GROUP BY CUBE (m, k)) AS t) FROM a",
@@ -186,19 +190,55 @@ fn many_groups() {
     columns.push(TestColumn { texts, ..TestColumn::new("s", Type::Text, values, false) });
     let mut queries = vec![];
     for sets in ["ROLLUP (few, mid, many)", "ROLLUP (many, mid, few)", "CUBE (few, mid, many)", "GROUPING SETS ((many), (mid, few), (many, few))", "ROLLUP (mid, s, few)", "CUBE (s, many)"] {
-        let keys: Vec<&str> = ["few", "mid", "many", "s"].into_iter().filter(|key| sets.split(|char: char| !char.is_alphanumeric()).any(|word| word == *key)).collect();
-        let keys = keys.join(", ");
+        let keys = keys_in(sets, &["few", "mid", "many", "s"]);
         queries.push(format!("SELECT {keys}, count(*), sum(x), max(s) FROM t GROUP BY {sets} ORDER BY count(*) DESC, sum(x), {keys}, grouping({keys}) LIMIT 1000"));
         queries.push(format!("SELECT g, count(*), sum(n), max(n), sum(d), min(s) FROM (SELECT grouping({keys}) AS g, count(*) AS n, count(DISTINCT x) AS d, min(s) AS s FROM t GROUP BY {sets}) AS u GROUP BY g"));
     }
-    let directory = Directory::new("grouping-many");
-    let all = expected(&create_table(&columns, &directory.0), &queries);
+    compare_strategies("grouping-many", &columns, &queries);
+}
+
+/// The names of the keys that some sets have.
+fn keys_in(sets: &str, all: &[&str]) -> String {
+    let is_in = |key: &&str| sets.split(|char: char| !char.is_alphanumeric()).any(|word| word == *key);
+    all.iter().copied().filter(is_in).collect::<Vec<_>>().join(", ")
+}
+
+fn compare_strategies(name: &str, columns: &[TestColumn], queries: &[String]) {
+    let directory = Directory::new(name);
+    let all = expected(&create_table(columns, &directory.0), queries);
     for (name, mut engine) in grouping_engines().into_iter().filter(|(name, _)| !name.starts_with("bad")) {
-        engine.add("t", table(&columns));
+        engine.add("t", table(columns));
         for (sql, expected) in queries.iter().zip(&all) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);
         }
     }
+}
+
+/// The rows of a group are next to each other, so a thread has seen most of them once its table is full. If these groups are only there for
+/// other sets, it then passes them on right away, also with the usual options. That needs a largest set that isn't in the result, or medians
+/// next to other aggregates.
+#[test]
+fn many_groups_in_order() {
+    let mut random = Random(5);
+    let rows = 300_000;
+    // Null for one in 50 groups, if there are nulls.
+    let column = |name: &str, size: usize, nulls: bool| {
+        let value = |row: usize| (!nulls || row / size % 50 > 0).then_some((row / size) as i64);
+        TestColumn::new(name, Type::Int32, (0..rows).map(value).collect(), nulls)
+    };
+    let mut columns = vec![column("three", 3, false), column("thirty", 30, true), column("large", 5000, true)];
+    columns.push(TestColumn::new("x", Type::Int32, (0..rows).map(|_| Some(random.below(1000) as i64)).collect(), false));
+    let texts: Vec<String> = (0..rows / 30).map(|i| format!("{}{i}", ["", "a", "a longer text that isn't stored in place "][i % 3])).collect();
+    columns.push(TestColumn { texts, ..TestColumn::new("s", Type::Text, (0..rows).map(|row| Some(row as i64 / 30)).collect(), false) });
+    let mut queries = vec![];
+    for sets in ["GROUPING SETS ((thirty), (large))", "GROUPING SETS ((large), (s), ())", "GROUPING SETS ((three, large), (s, thirty), (large))", "ROLLUP (large, thirty, three)", "ROLLUP (s, three)"] {
+        let keys = keys_in(sets, &["three", "thirty", "large", "s"]);
+        for aggregates in ["count(*), sum(x), max(s)", "count(*), median(x), sum(x), min(s)"] {
+            queries.push(format!("SELECT {keys}, {aggregates} FROM t GROUP BY {sets} ORDER BY count(*) DESC, sum(x), {keys}, grouping({keys}) LIMIT 1000"));
+        }
+        queries.push(format!("SELECT g, count(*), sum(n), max(n), sum(m), min(s) FROM (SELECT grouping({keys}) AS g, count(*) AS n, max(x) AS m, min(s) AS s FROM t GROUP BY {sets}) AS u GROUP BY g"));
+    }
+    compare_strategies("grouping-in-order", &columns, &queries);
 }
 
 /// 1,024 of them. They take turns, so that not all have to be in memory at once.

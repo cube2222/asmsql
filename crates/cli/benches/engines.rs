@@ -1059,6 +1059,11 @@ fn rollup_queries(queries: &mut Vec<Query>) {
         ("cube, many groups", "SELECT repeated, a % 1000 AS b, skewed % 100 AS c, sum(random) AS n FROM {} GROUP BY CUBE (repeated, b, c) ORDER BY n DESC LIMIT 10"),
         ("two separate sets", "SELECT a, skewed, count(*) AS n FROM {} GROUP BY GROUPING SETS ((a), (skewed)) ORDER BY n DESC LIMIT 10"),
         ("two separate sets, few groups", "SELECT repeated, a % 1000 AS k, count(*) AS n FROM {} GROUP BY GROUPING SETS ((repeated), (k)) ORDER BY n DESC LIMIT 10"),
+        // Every set needs the different values of its own groups, or all values in their order.
+        ("distinct values", "SELECT repeated, a % 10 AS k, count(DISTINCT skewed) AS n, sum(random) AS s FROM {} GROUP BY ROLLUP (repeated, k) ORDER BY n DESC, s LIMIT 10"),
+        ("distinct values, nearly all different", "SELECT repeated, a % 10 AS k, count(DISTINCT random) AS n FROM {} GROUP BY ROLLUP (repeated, k) ORDER BY n DESC, repeated, k LIMIT 10"),
+        ("distinct values, many groups", "SELECT a % 1000 AS k, a, count(DISTINCT skewed) AS n FROM {} GROUP BY ROLLUP (k, a) ORDER BY n DESC, k, a LIMIT 10"),
+        ("medians", "SELECT repeated, a % 10 AS k, median(random) AS n FROM {} GROUP BY ROLLUP (repeated, k) ORDER BY n DESC, repeated, k LIMIT 10"),
     ] {
         add(name, sql, Source::Files(synthetic("duckdb_v2")));
     }

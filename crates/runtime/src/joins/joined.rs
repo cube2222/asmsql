@@ -167,7 +167,10 @@ impl<'a> Sources<'a> {
                     Some(number) => Source::Present(number, find(stored, table).rows as u32),
                     None => Source::PresentInScan,
                 },
-                ColumnSource::Row(table) => Source::Row(number(table).expect("a table whose rows are numbered is needed")),
+                ColumnSource::Row(table) => {
+                    let number = number(table).expect("a table whose rows are numbered is needed");
+                    find(stored, table).same_rows.as_ref().map_or(Source::Row(number), |rows| Source::Table(number, rows.all()))
+                }
                 ColumnSource::Mark { table, link } => {
                     let marks = find(stored, table).marks.iter().find(|(other, _)| *other == link);
                     Source::Table(number(table).expect("a table with marks is needed"), marks.expect("it's stored").1.all())

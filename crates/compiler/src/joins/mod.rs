@@ -12,7 +12,8 @@
 //!   the same in several of them. `equal.rs` says what can be a key, and `implied.rs` finds what else follows from these for single
 //!   tables. If a part of the tree has to run on its own first, `separate.rs` makes a plan for it.
 //!   `single.rs` puts constants in place of tables that turn out to have a single row.
-//! - `running.rs` finds queries that don't need all pairs of rows in a range.
+//! - `running.rs` finds queries that don't need all pairs of rows in a range, and `by_row.rs` those that can be grouped by the rows of a table
+//!   instead of by its columns.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
 //!   else can decide that as well, because every list of stages that [`Joins::is_valid`] accepts gives the same rows. What's possible is
 //!   in `progress.rs`.
@@ -31,6 +32,7 @@
 //!   again, now with these marks. For outer joins, this has to be the end of the query: the right side is the last table, and all rows
 //!   of the left one without a mark come after it.
 
+mod by_row;
 mod equal;
 mod implied;
 mod progress;
@@ -41,6 +43,7 @@ mod single;
 mod split;
 mod tree;
 
+pub use by_row::{ByRow, GroupedRows};
 pub use progress::{Progress, independent};
 pub use rule::{Estimates, Left};
 pub use running::Running;
@@ -144,7 +147,7 @@ pub(crate) enum ColumnOf {
     Present(usize),
     /// Whether a link has found a match.
     Mark(usize),
-    /// The number of the row of this table.
+    /// The number of the row of this table, or of another one with the same values. See [`Running`] and [`ByRow`].
     Row(usize),
     /// Whether it's more than just a row of that table. See [`Running`].
     Pair,
@@ -430,7 +433,7 @@ mod tests {
             finish(&joins, &stages[0], most_matches, &mut done);
             assert_eq!(joins.stored_stage(&stages[1], &done).columns, []);
             finish(&joins, &stages[1], 1, &mut done);
-            let last = joins.last_stage(&stages[2], &done, u32::MAX, true).unwrap();
+            let last = joins.last_stage(&stages[2], &done, u32::MAX, true, None).unwrap();
             // If there's a single match, it's one of the filters. Otherwise, these have to be copied first.
             let filters = [last.scan.filters.len(), last.pipelines.scan.filters.len()];
             assert_eq!((last.scan.lookups.len(), filters), (1, if most_matches == 1 { [1, 0] } else { [0, 1] }));
@@ -455,7 +458,7 @@ mod tests {
         finish(&joins, &stages[1], 1, &mut done);
         assert_eq!(joins.stored_stage(&stages[2], &done).scan.filters.len(), 0);
         finish(&joins, &stages[2], 1, &mut done);
-        let last = joins.last_stage(&stages[3], &done, u32::MAX, true).unwrap();
+        let last = joins.last_stage(&stages[3], &done, u32::MAX, true, None).unwrap();
         // It finds the row of `a` through those of the two between them. The last condition can fail, so it comes at the very end.
         let matches = last.scan.joined.iter().filter(|column| matches!(column.value, JoinedValue::Match { .. })).count();
         assert_eq!((last.scan.filters.len(), matches, last.scan.joined.len(), last.pipelines.scan.filters.len()), (1, 2, 3, 1));
@@ -486,7 +489,7 @@ mod tests {
         finish(&joins, &stages[0], 3, &mut done);
         finish(&joins, &stages[1], 5, &mut done);
         assert_eq!(joins.most_rows(&stages[2], &done), 100 * 3 * 5);
-        let last = joins.last_stage(&stages[2], &done, u32::MAX, true).unwrap();
+        let last = joins.last_stage(&stages[2], &done, u32::MAX, true, None).unwrap();
         // Counting them needs no columns, and nothing is left to filter.
         assert_eq!((&last.sources[..], last.pipelines.scan.filters.len()), (&[] as &[ColumnSource], 0));
         assert!(last.scan.is_filtered && last.scan.enough.is_none());
@@ -535,7 +538,7 @@ mod tests {
             assert!(joins.is_valid(&done, &stages), "{context}: {stages:?} after {done:?}");
             again += stages[0].again as usize;
             if let [stage] = &stages[..] {
-                return [marks, joins.last_stage(stage, &done, u32::MAX, true).unwrap().rest_of.is_some() as usize, again];
+                return [marks, joins.last_stage(stage, &done, u32::MAX, true, None).unwrap().rest_of.is_some() as usize, again];
             }
             assert!(done.len() < 5 * joins.tables.len(), "{context}: {:?}", done.iter().map(|finished| &finished.stage).collect::<Vec<_>>());
             if stages[0].marks.is_some() {

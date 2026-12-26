@@ -43,6 +43,8 @@ pub struct StoredTable<'a> {
     order: Option<Vec<i64>>,
     /// What keys and columns have the addresses of.
     _texts: Vec<Texts<'a>>,
+    /// If some rows count as the same, the number of one of them for each row.
+    pub same_rows: Option<StoredColumn>,
     _reservations: Vec<Reservation<'a>>,
 }
 
@@ -58,12 +60,12 @@ pub struct StoredColumn {
 }
 
 impl StoredColumn {
-    /// Whether each row has been marked.
-    pub fn of_marks(marks: &[u32]) -> Self {
-        let mut values: Vec<u8> = Vec::with_capacity(size_of_values(marks.len(), ColumnType::Int32));
-        values.extend_from_slice(unsafe { std::slice::from_raw_parts(marks.as_ptr().cast(), size_of_val(marks)) });
+    /// A number for each row, such as whether it has been marked.
+    pub fn of_numbers(numbers: &[u32], bounds: Bounds) -> Self {
+        let mut values: Vec<u8> = Vec::with_capacity(size_of_values(numbers.len(), ColumnType::Int32));
+        values.extend_from_slice(unsafe { std::slice::from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) });
         values.resize(values.capacity(), 0);
-        StoredColumn { values, valid: None, bounds: Bounds::new(0, 1) }
+        StoredColumn { values, valid: None, bounds }
     }
 
     pub fn all(&self) -> ColumnBatch {
@@ -148,7 +150,7 @@ impl<'a> StoredTable<'a> {
         let rows = if only_keys { index.keys } else { all.rows };
         let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
-        Ok(StoredTable { rows, most_matches, has_ties, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, has_ties, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, same_rows: None, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -176,6 +178,12 @@ impl<'a> StoredTable<'a> {
     /// Adds whether a link has a match, for each row.
     pub fn add_marks(&mut self, link: usize, marks: StoredColumn, reservation: Reservation<'a>) {
         self.marks.push((link, marks));
+        self._reservations.push(reservation);
+    }
+
+    /// Adds which rows count as the same, one of them for each row.
+    pub fn add_same_rows(&mut self, rows: StoredColumn, reservation: Reservation<'a>) {
+        self.same_rows = Some(rows);
         self._reservations.push(reservation);
     }
 
@@ -322,7 +330,7 @@ mod tests {
             for (spread, tables) in [(1, Tables::Adaptive), (3, Tables::Adaptive), (1 << 40, Tables::Adaptive), (3, Tables::Hashes)] {
                 let key = |i: i64| if width == 1 { vec![i * spread] } else { vec![i % 10, i * spread] };
                 // Two rows for each of 10,000 keys, and each chunk has some of the keys.
-                let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory);
+                let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory).unwrap();
                 let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), without_key: vec![], texts: Texts::new(&memory) }];
                 let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
                 let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false };

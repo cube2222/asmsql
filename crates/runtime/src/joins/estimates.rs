@@ -3,7 +3,7 @@
 //! The filter of a table runs on these rows like on all others. Of those that pass, some keys are kept, and looked up in every table
 //! that's finished. So conditions that depend on each other aren't a problem, also if they are about several tables.
 
-use super::{Run, find, lookup::KeyKernel};
+use super::{ByRows, Run, find, lookup::KeyKernel};
 use crate::{
     Part, Result, Table,
     batch::{Batch, Columns, Filtering, Filters},
@@ -12,7 +12,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Text};
+use compiler::{Estimates, Finished, GroupedRows, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, Text};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -148,7 +148,32 @@ impl Estimates for Asked<'_, '_> {
     }
 }
 
+/// How many rows can be stored in the time that it takes to find out for one whether others have the same values. Measured on Graviton5 with
+/// texts of different lengths.
+const TO_FIND: usize = 4;
+
 impl<'a> Asked<'_, 'a> {
+    /// The tables whose rows the last stage should be grouped by, instead of by their columns.
+    pub fn grouped_rows(&self, last: &Stage) -> Vec<GroupedRows> {
+        let Run { engine, joins, finished, .. } = self.run;
+        if joins.running.is_some() {
+            return vec![];
+        }
+        let all = joins.grouped_rows(last, finished);
+        match engine.options.joins.by_row {
+            _ if all.is_empty() => all,
+            ByRows::Never => vec![],
+            ByRows::Always => all,
+            ByRows::Adaptive => {
+                let left = Left { table: last.table, checked: [&last.lookups[..], &last.filters].concat() };
+                // If a sample is cheaper than finding the rows with the same values, it's worth it to know whether that pays off.
+                let to_find: usize = TO_FIND * all.iter().filter(|rows| !rows.are_different).map(|rows| compiler::find_finished(rows.table, finished).rows).sum::<usize>();
+                let rows = if self.price(std::slice::from_ref(&left)) < to_find { self.about(&[left])[0] } else { self.most(&left) as f64 };
+                joins.worth_grouping(all, rows, finished)
+            }
+        }
+    }
+
     /// Whether it takes a sample to say something about these rows. If it's all of them, there's no need for that.
     fn is_missing(&self, Left { table, checked }: &Left) -> bool {
         let is_all = checked.is_empty() && !self.run.joins.tables[*table].is_filtered();

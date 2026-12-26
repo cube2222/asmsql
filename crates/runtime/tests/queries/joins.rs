@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{AtOnce, Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
+use runtime::{AtOnce, ByRows, Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -47,7 +47,11 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     }
     // These tables are so small that some of them are read at the same time by default.
     options.push(("one table at a time".into(), JoinOptions { at_once: AtOnce::Never, ..default.clone() }, Filtering::Adaptive));
-    options.push(("as many tables at once as possible".into(), JoinOptions { rule: random_rule(seed + 30), at_once: AtOnce::Always, ..default }, Filtering::First));
+    options.push(("as many tables at once as possible".into(), JoinOptions { rule: random_rule(seed + 30), at_once: AtOnce::Always, ..default.clone() }, Filtering::First));
+    // Groups by rows wherever that's possible, or never.
+    options.push(("grouped by rows".into(), JoinOptions { by_row: ByRows::Always, ..default.clone() }, Filtering::Adaptive));
+    options.push(("grouped by rows, bad hashes".into(), JoinOptions { by_row: ByRows::Always, rule: random_rule(seed + 40), hash_mask: 0xc000_0000_0000_001f, ..default.clone() }, Filtering::First));
+    options.push(("never grouped by rows".into(), JoinOptions { by_row: ByRows::Never, ..default }, Filtering::Adaptive));
     let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
     options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect()
 }
@@ -864,6 +868,94 @@ fn aggregates_over_ranges() {
 }
 
 /// Tables in memory, and in files of all kinds, together in a query.
+/// Several rows can have the same strings, or none at all, and rows without a match belong to the latter.
+#[test]
+fn groups_by_columns_of_stored_tables() {
+    let texts = |name: &str, texts: Vec<String>, values: Vec<Option<i64>>| TestColumn { name: name.into(), ty: Type::Text, values, texts, nullable: true };
+    let ints = |name: &str, values: Vec<i64>| TestColumn::new(name, Type::Int32, values.into_iter().map(Some).collect(), false);
+    let mixed = |i: i64, below: i64| (i * 2_654_435_761 % 4_294_967_291) % below;
+    const DIMS: i64 = 5000;
+    let names: Vec<String> = (0..1000).map(|i| if i % 2 == 0 { format!("name {i}") } else { format!("a name that is longer, {i}") }).collect();
+    let cities: Vec<String> = ["Gdansk", "a city with a long name", "", "Warsaw"].map(String::from).to_vec();
+    let tables = [
+        // Some keys have no match.
+        ("fact", vec![ints("k", (0..100_000).map(|i| mixed(i, DIMS + 500)).collect()), ints("m", (0..100_000).map(|i| i % 3).collect()), ints("x", (0..100_000).map(|i| mixed(i + 7, 1000)).collect())]),
+        ("dim", vec![
+            ints("id", (0..DIMS).collect()),
+            texts("name", names, (0..DIMS).map(|i| (i % 50 > 0).then_some(i % 1000)).collect()),
+            texts("city", cities, (0..DIMS).map(|i| (i % 10 > 0).then(|| mixed(i % 1000, 4))).collect()),
+            ints("n", (0..DIMS).map(|i| i % 1000 / 7).collect()),
+            ints("other", (0..DIMS).map(|i| i % 20).collect()),
+        ]),
+        ("small", vec![ints("id", (0..20).collect()), texts("kind", vec!["one kind".into(), "another kind of these".into()], (0..20).map(|i| (i % 7 > 0).then_some(i % 2)).collect())]),
+    ];
+    let joined = "FROM fact AS f JOIN dim AS d ON f.k = d.id";
+    let left = "FROM fact AS f LEFT JOIN dim AS d ON f.k = d.id";
+    let queries: Vec<String> = [
+        format!("SELECT d.name, sum(x), count(*) {joined} GROUP BY d.name"),
+        format!("SELECT d.name, d.city, min(x), avg(x) {joined} GROUP BY d.name, d.city"),
+        format!("SELECT d.city, d.name, d.n, f.m, max(x) {joined} GROUP BY d.name, d.city, f.m, d.n"),
+        // All of these are different.
+        format!("SELECT d.id, d.name, d.city, sum(x) {joined} GROUP BY d.id, d.name, d.city"),
+        format!("SELECT f.k, d.name, sum(x) {joined} WHERE d.n < 50 GROUP BY f.k, d.name"),
+        // Null in all columns, as in rows without a match.
+        format!("SELECT d.name, d.city, sum(x), count(*), count(d.id) {left} GROUP BY d.name, d.city"),
+        format!("SELECT d.id, d.name, count(*) {left} GROUP BY d.id, d.name"),
+        format!("SELECT d.name, f.m, count(*) {left} AND d.n < 20 GROUP BY d.name, f.m"),
+        "SELECT d.city, d.name, count(*), count(f.x) FROM dim AS d LEFT JOIN fact AS f ON f.k = d.id AND f.x < 30 GROUP BY d.city, d.name".into(),
+        "SELECT d.name, d.city, sum(f.x), count(*) FROM fact AS f FULL JOIN dim AS d ON f.k = d.id AND f.x < 30 GROUP BY d.name, d.city".into(),
+        // Something that's made from these columns, and something that isn't.
+        format!("SELECT upper(d.name), length(d.city), d.name, d.city, sum(x) {joined} GROUP BY upper(d.name), length(d.city), d.name, d.city"),
+        format!("SELECT d.name, d.name || f.m, substring(d.city, 1, 3), sum(x) {joined} GROUP BY d.name, d.name || f.m, substring(d.city, 1, 3)"),
+        // What comes after the groups, with and without the columns.
+        format!("SELECT d.name, d.city, sum(x) AS s {joined} GROUP BY d.name, d.city HAVING sum(x) > 40000"),
+        format!("SELECT d.name, sum(x) AS s {joined} GROUP BY d.name HAVING d.name LIKE '%longer%' AND sum(x) > 40000"),
+        format!("SELECT d.city, count(*), sum(s) FROM (SELECT d.name, d.city, sum(x) AS s {joined} GROUP BY d.name, d.city) AS d GROUP BY d.city"),
+        format!("SELECT count(*), max(s) FROM (SELECT sum(x) AS s {joined} GROUP BY d.name, d.city) AS d"),
+        format!("SELECT DISTINCT d.name, d.city {joined}"),
+        format!("SELECT d.city, count(DISTINCT x), median(x), count(DISTINCT f.m) {joined} GROUP BY d.city"),
+        format!("SELECT d.city, s.kind, d.name, count(*) {joined} JOIN small AS s ON d.other = s.id GROUP BY s.kind, d.city, d.name"),
+        format!("SELECT s.kind, count(*) {left} LEFT JOIN small AS s ON d.other = s.id GROUP BY s.kind"),
+        format!("SELECT d.name, sum(x) {joined} WHERE f.x > 5000 GROUP BY d.name"),
+        // Window functions have columns of their own, and what comes after them is about these.
+        format!("SELECT d.name, d.city, sum(x), rank() OVER (PARTITION BY d.city ORDER BY sum(x) DESC) {joined} GROUP BY d.name, d.city"),
+        format!("SELECT d.city, d.name, sum(sum(x)) OVER (PARTITION BY d.city), count(*) OVER () {left} GROUP BY d.city, d.name"),
+        format!("SELECT d.id, d.name, count(*), rank() OVER (ORDER BY count(*) DESC, d.id) {joined} GROUP BY d.id, d.name"),
+        format!("SELECT d.name, d.city, sum(x) {joined} GROUP BY d.name, d.city QUALIFY row_number() OVER (PARTITION BY d.city ORDER BY sum(x) DESC, d.name) <= 2"),
+        format!("SELECT r, count(*), min(name) FROM (SELECT d.name, rank() OVER (PARTITION BY d.city ORDER BY sum(x)) AS r {joined} GROUP BY d.name, d.city) AS d WHERE r > 3 GROUP BY r"),
+        // Some keys are null for another reason here.
+        format!("SELECT d.city, d.name, sum(x) {joined} GROUP BY ROLLUP (d.city, d.name)"),
+    ]
+    .to_vec();
+    let sorted: Vec<String> = [
+        format!("SELECT d.name, d.city, sum(x) AS s {joined} GROUP BY d.name, d.city ORDER BY s DESC, d.name, d.city LIMIT 10"),
+        format!("SELECT sum(x) AS s, count(*) AS n, d.name {joined} GROUP BY d.id, d.name ORDER BY s DESC, n, d.id LIMIT 10 OFFSET 3"),
+        format!("SELECT d.name, sum(x) AS s {left} GROUP BY d.name ORDER BY d.name DESC NULLS FIRST LIMIT 12"),
+        format!("SELECT d.id, d.city, sum(x) AS s {joined} GROUP BY d.id, d.city ORDER BY s, d.id"),
+    ]
+    .to_vec();
+    let directory = Directory::new("grouped-rows");
+    let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let (expected, expected_in_order) = (expected(&setup, &queries), results(&setup, &sorted));
+    for (by_row, rule, threads) in [(ByRows::Always, None, 3), (ByRows::Always, Some(3), 1), (ByRows::Always, Some(8), 4), (ByRows::Adaptive, None, 3), (ByRows::Never, None, 2)] {
+        let joins = JoinOptions { by_row, ..Default::default() };
+        let joins = if let Some(seed) = rule { JoinOptions { rule: random_rule(seed), ..joins } } else { joins };
+        let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+        tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(&format!("{query} -- {by_row:?}, {rule:?}"), engine.query(query), expected);
+        }
+        for (query, expected) in sorted.iter().zip(&expected_in_order) {
+            assert_eq!(cells(&engine.query(query).unwrap()), *expected.as_ref().unwrap(), "{query} -- {by_row:?}, {rule:?}");
+        }
+        // Only for groups that exist, and also if it comes after the columns are fetched.
+        for having in ["10 // (sum(x) - sum(x)) > 1", "10 // (length(d.name) - length(d.name)) > 1"] {
+            assert!(engine.query(&format!("SELECT d.name {joined} GROUP BY d.name HAVING {having}")).is_err());
+            assert_eq!(engine.query(&format!("SELECT d.name {joined} WHERE x > 5000 GROUP BY d.name HAVING {having}")).unwrap().rows.len(), 0);
+        }
+    }
+}
+
 #[test]
 fn joins_over_all_sources() {
     let mut random = Random(1);

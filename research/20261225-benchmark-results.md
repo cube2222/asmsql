@@ -64,7 +64,9 @@ Everything else in this note was measured before the [optimizer](20261225-optimi
 - **Slower in 8 queries instead of 12:** Q87, Q72, Q38, Q22 and Q95 of TPC-DS, Q2c of the Join Order Benchmark, ClickBench's Q7, and "the latest one before".
 - **The largest gains in ms:** Q14 153 to 59, Q95 59 to 29, Q27 49 to 21, Q31 32 to 17, Q4 102 to 80, and Q11 63 to 51.
 - **Three short queries take 0.7 to 1.5 ms longer,** such as TPC-H's Q12 with 16.2 instead of 14.7. Nobody has looked for the reason yet.
-- **On 861 random queries of SQLStorm,** we're 3.29 times as fast as DuckDB, and it was 3.10 before.
+- **On 861 random queries of SQLStorm,** we're 3.29 times as fast as DuckDB. The version before took part on the same evening as well, and reached 2.95. All queries together take 90 instead of 105 s, and 5 instead of 6% are slower than in DuckDB.
+
+**Totals of SQLStorm from different times can't be compared.** The same old version took 80 s in the morning and 105 in the evening. Queries over 0.3 s only run once there, and with fresh memory, so it matters [how fragmented the memory of the machine is](20261223-graviton-results.md#large-results-and-memory-in-small-pieces). That's Claude's explanation, and it wasn't checked. The averages changed less, from 3.10 to 2.95 times.
 
 ## On queries that we've never seen
 

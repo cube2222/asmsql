@@ -6,7 +6,7 @@ What happened since 2026-12-25, also while Kuba was away. Newest first, and all 
 
 - **A crash is fixed** that was on `main` since the first half of the optimizer: `row_number()` with a condition about its result, and another one that makes a new text, such as `upper(name) LIKE 'A%'`. SQLStorm found it. There's a random test now for all functions like that.
 - **TPC-DS takes 1.82 instead of 2.06 s,** and the Join Order Benchmark 4.61 instead of 4.74. Q14 went from 153 to 59 ms, Q27 from 49 to 21, and Q95 from 59 to 29. We're slower than the others in 8 of 714 queries, and it was 12 in the morning. ([Details](research/20261225-benchmark-results.md#after-the-first-half-of-the-optimizer))
-- **On random queries of SQLStorm, we're 3.29 times as fast as DuckDB,** and it was 3.10 in the morning.
+- **On random queries of SQLStorm, we're 3.29 times as fast as DuckDB,** and the version before reaches 2.95 on the same evening.
 - **Both benchmarks notice now if something else uses the CPU,** and measure a query again. An agent that worked at the same time had made 30 queries look slower that weren't.
 - **All 549 tests pass,** and it's pushed.
 

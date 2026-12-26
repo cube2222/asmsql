@@ -131,14 +131,8 @@ impl Estimates for Asked<'_, '_> {
     fn rows_per_key(&self, table: usize, keys: &BTreeSet<usize>) -> f64 {
         let all = Left { table, checked: vec![] };
         if !self.samples.0.borrow().contains_key(&table) {
-            // There can't be more different keys than numbers between the smallest and the largest.
-            let schema = &self.run.joins.tables[table].schema;
-            let numbers = |key: &usize| {
-                let bounds = self.run.joins.keys[*key].of[&table].bounds(&|column| schema.columns[column].bounds());
-                (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
-            };
             let most = self.most(&all);
-            let fewest = most as f64 / keys.iter().map(numbers).product::<f64>();
+            let fewest = most as f64 / keys.iter().map(|key| self.different_numbers(table, *key)).product::<f64>();
             if fewest > 1.0 || self.run.engine.options.joins.sample_price > most {
                 return fewest.max(1.0);
             }
@@ -174,15 +168,30 @@ impl<'a> Asked<'_, 'a> {
         }
     }
 
-    /// About how many rows of the last table are left, without a sample. Of those that are looked up, as many should have a match as there are rows
-    /// left of the other table.
+    /// About how many rows of the last table are left, without a sample. If its keys are spread evenly, as many have a match in another table as this
+    /// one still has rows for each key that's possible. These are all of its rows, or the numbers between the smallest and largest key in the last
+    /// table if there are fewer. For example, a year is only a small part of a calendar, but a large one of five years of orders.
     fn guess(&self, last: &Stage, left: &Left) -> f64 {
         let Run { joins, finished, .. } = self.run;
         let share = |other: &usize| {
-            let (rows, all) = (compiler::find_finished(*other, finished).rows, joins.tables[*other].schema.estimated_rows);
-            if joins.needs_match(last.table, *other) == Some(true) { (rows as f64 / all.max(1) as f64).min(1.0) } else { 1.0 }
+            if joins.needs_match(last.table, *other) != Some(true) {
+                return 1.0;
+            }
+            let Finished { rows, key_values, .. } = compiler::find_finished(*other, finished);
+            let all = joins.tables[*other].schema.estimated_rows.max(1) as f64;
+            let shared: Vec<&usize> = key_values.keys().filter(|key| joins.keys[**key].of.contains_key(&last.table)).collect();
+            let possible = if shared.is_empty() { all } else { shared.into_iter().map(|key| self.different_numbers(last.table, *key)).product::<f64>().min(all) };
+            (*rows as f64 / possible).min(1.0)
         };
-        self.most(left) as f64 * last.lookups.iter().map(share).product::<f64>()
+        let all = joins.tables[last.table].schema.estimated_rows as f64;
+        (all * last.lookups.iter().map(share).product::<f64>()).min(self.most(left) as f64)
+    }
+
+    /// A table can't have more different values of a key than there are numbers between the smallest and the largest.
+    fn different_numbers(&self, table: usize, key: usize) -> f64 {
+        let joins = self.run.joins;
+        let bounds = joins.keys[key].of[&table].bounds(&|column| joins.tables[table].schema.columns[column].bounds());
+        (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
     }
 
     /// Whether it takes a sample to say something about these rows. If it's all of them, there's no need for that.

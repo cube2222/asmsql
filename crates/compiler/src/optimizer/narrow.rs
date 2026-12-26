@@ -6,23 +6,60 @@
 //! part with the condition  →  its keys filter `lineitem`  →  the averages for these parts  →  the join with the other tables
 //! ```
 //!
-//! That's only worth it if few rows of the table are left. Whoever runs the plan decides that.
+//! That's only worth it if few rows of the table are left. To find out, they are collected before anything else runs, but only up to the number
+//! where it's not worth it anymore. The same goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
-use crate::{Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Joins, Origin, Plan, Type, plan::Numbering};
-use std::collections::BTreeSet;
+use super::{Optimization, Planner, SubqueryFilters, joins::Connections};
+use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};
 
-/// A table of a join that can filter another one, which is the result of a subquery. Both are numbered as in [`Joins::tables`].
-#[derive(Clone, Debug)]
-pub struct Narrowing {
-    pub table: usize,
-    pub subquery: usize,
-    /// What has to be the same in both, first about the table.
-    pub keys: Vec<(Expr, Expr)>,
+/// A table filters a subquery if at most one in this many of its rows are left. If more of the keys are needed, reading them again
+/// costs more than it saves.
+const FEW: usize = 3;
+
+/// For `INTERSECT` and `EXCEPT`: how many times fewer rows one side has to have than the other one, so that it filters that one.
+const FAR_FEWER: usize = 8;
+
+/// What should run before the queries that another one reads.
+pub enum First {
+    Attempt(Attempt),
+    /// One of these queries.
+    Query(usize),
 }
 
-impl Joins {
+/// Some rows that filter others if there turn out to be few of them.
+pub struct Attempt {
+    /// The query that reads all of them.
+    pub reader: usize,
+    place: Place,
+    pub plan: Plan,
+    /// Its columns are these ones of the table, whose types are known for all.
+    pub columns: Vec<usize>,
+    pub types: Vec<Type>,
+    /// If there are as many as this, that's too many.
+    pub most: Option<usize>,
+}
+
+/// Which rows of the reader these are.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Those of a table that pass its filter. By the position among the tables of the plan.
+    Table(usize),
+    /// Those of one side of `INTERSECT` or `EXCEPT`.
+    Side(usize),
+}
+
+/// A table of a join that can filter another one, which is the result of a subquery. Both are numbered as in [`Connections::tables`].
+#[derive(Clone, Debug)]
+struct Narrowing {
+    table: usize,
+    subquery: usize,
+    /// What has to be the same in both, first about the table.
+    keys: Vec<(Expr, Expr)>,
+}
+
+impl Connections {
     /// All of them, given which tables are the results of subqueries.
-    pub fn narrowings(&self, is_subquery: &dyn Fn(usize) -> bool) -> Vec<Narrowing> {
+    fn narrowings(&self, is_subquery: &dyn Fn(usize) -> bool) -> Vec<Narrowing> {
         let (subqueries, tables): (Vec<usize>, Vec<usize>) = (0..self.tables.len()).partition(|table| is_subquery(*table));
         let pairs = subqueries.iter().flat_map(|subquery| tables.iter().map(move |table| (*subquery, *table)));
         let narrowing = |(subquery, table): (usize, usize)| {
@@ -38,17 +75,207 @@ impl Joins {
     }
 }
 
-impl Plan {
-    /// Which columns of its tables a plan needs.
-    pub fn needed_columns(&self) -> BTreeSet<usize> {
-        let Plan::Project { columns, .. } = self else { unreachable!("the front end picks columns at the end") };
-        self.clone().keep_columns(&(0..columns.len()).collect())
+impl Planner<'_> {
+    pub(super) fn can_narrow(&self) -> bool {
+        self.options.filters != SubqueryFilters::Never && !self.options.without.contains(&Optimization::Narrowing)
     }
 
+    /// What should run before anything that a query reads.
+    pub(super) fn attempt(&self, number: usize) -> Option<First> {
+        if !self.can_narrow() {
+            return None;
+        }
+        match self.program.queries[number].plan.source() {
+            Plan::Join { .. } => self.small_table(number).map(First::Attempt),
+            Plan::Scan { origin: Origin::Union { sides, compared: Some(compared) }, .. } => self.small_side(number, [&sides[0], &sides[1]], *compared),
+            _ => None,
+        }
+    }
+
+    /// A filtered table of a join that has a key in common with a subquery.
+    fn small_table(&self, number: usize) -> Option<Attempt> {
+        let (plan, connections) = (&self.program.queries[number].plan, self.states[number].connections.as_ref()?);
+        let tables = plan.tables();
+        for Narrowing { table, subquery, .. } in connections.narrowings(&self.are_subqueries(plan)) {
+            let ((origin @ Origin::Table(_), facts), (Origin::Query(query), _)) = (tables[table], tables[subquery]) else { continue };
+            let (rows, conditions) = (facts.estimated_rows.0, &connections.tables[table].filter);
+            let is_adaptive = self.options.filters == SubqueryFilters::Adaptive;
+            let is_worth_it = !conditions.is_empty() && rows <= self.rows_read(&self.program.queries[*query].plan);
+            if is_adaptive && !is_worth_it {
+                continue;
+            }
+            let range = plan.columns_of_tables().swap_remove(table);
+            let columns: Vec<usize> = plan.needed_columns().range(range.clone()).map(|column| column - range.start).collect();
+            let most = is_adaptive.then_some(rows / FEW + 1);
+            let some_rows = Plan::some_rows(origin.clone(), facts.clone(), conditions, &columns, most);
+            if !self.large.contains(&some_rows) {
+                let types = facts.columns.iter().map(|column| column.ty).collect();
+                return Some(Attempt { reader: number, place: Place::Table(table), plan: some_rows, columns, types, most });
+            }
+        }
+        None
+    }
+
+    /// Which tables of a plan are the results of queries that only have to return the rows that are needed there.
+    fn are_subqueries(&self, plan: &Plan) -> impl Fn(usize) -> bool {
+        let is_subquery = |(origin, _): &(&Origin, &Facts)| matches!(origin, Origin::Query(query) if self.uses(*query) == 1 && !self.is_waiting(*query));
+        let all: Vec<bool> = plan.tables().iter().map(is_subquery).collect();
+        move |table| all[table]
+    }
+
+    /// One side of `INTERSECT` or `EXCEPT` that may have far fewer rows than the other one.
+    fn small_side(&self, number: usize, sides: [&Side; 2], compared: Compared) -> Option<First> {
+        let read = sides.map(|side| self.rows_of(&side.origin, &side.facts));
+        for number_of_side in if read[0] <= read[1] { [0, 1] } else { [1, 0] } {
+            let (side, most) = (sides[number_of_side], self.most_of_side(read[1 - number_of_side]));
+            if number_of_side == 1 && compared == Compared::WithFirst || most == 0 {
+                continue;
+            }
+            let side = match side.origin {
+                Origin::Query(query) => match self.as_side(query) {
+                    Some(own) => side.over(&own),
+                    // It has to be stored in any case.
+                    None => return Some(First::Query(query)),
+                },
+                _ => side.clone(),
+            };
+            match side.origin {
+                // That was used already.
+                Origin::Stored(_) if side.is_whole() => {}
+                _ if read[number_of_side] <= most || side.filter.is_some() => {
+                    let most = most.saturating_add(1);
+                    let plan = side.plan().with_at_most(most);
+                    if !self.large.contains(&plan) {
+                        if let Some(query) = plan.queries().first() {
+                            return Some(First::Query(*query));
+                        }
+                        // All of its columns are compared.
+                        let (columns, types) = (0..side.columns.len(), side.columns.iter().map(|column| column.ty).collect());
+                        return Some(First::Attempt(Attempt { reader: number, place: Place::Side(number_of_side), plan, columns: columns.collect(), types, most: Some(most) }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// How many rows a side may have so that it filters the other one, which reads this many.
+    fn most_of_side(&self, read: usize) -> usize {
+        match self.options.filters {
+            SubqueryFilters::Never => 0,
+            SubqueryFilters::Adaptive => read / FAR_FEWER,
+            SubqueryFilters::Always => usize::MAX - 1,
+        }
+    }
+
+    /// Uses the rows of an attempt, which are stored now.
+    pub(super) fn succeeded(&mut self, Attempt { reader, place, .. }: Attempt, part: usize) {
+        let (stored, columns) = &self.results[&part];
+        let (facts, columns) = (stored.facts.clone(), columns.clone());
+        if let Place::Table(table) = place {
+            let plan = &self.program.queries[reader].plan;
+            let connections = self.states[reader].connections.as_ref().expect("nothing has changed since then");
+            let origins: Vec<Origin> = plan.tables().into_iter().map(|(origin, _)| origin.clone()).collect();
+            let narrowings = connections.narrowings(&self.are_subqueries(plan));
+            for Narrowing { subquery, keys, .. } in narrowings.into_iter().filter(|narrowing| narrowing.table == table) {
+                let Origin::Query(query) = origins[subquery] else { unreachable!("it's a subquery") };
+                self.narrow(query, part, &keys, false);
+            }
+        }
+        let query = &mut self.program.queries[reader];
+        let mut tables = query.plan.tables_mut();
+        match place {
+            Place::Table(table) => {
+                *tables[table].0 = Origin::Stored(part);
+                tables[table].1.become_exact(&facts, &columns);
+            }
+            Place::Side(number) => {
+                let (Origin::Union { sides, .. }, known) = &mut tables[0] else { unreachable!("it has sides") };
+                let mut known = known.clone();
+                known.become_exact(&facts, &columns);
+                sides[number] = Side::whole(Origin::Stored(part), known);
+            }
+        }
+        self.states[reader].connections = None;
+    }
+
+    /// If one side of `INTERSECT` or `EXCEPT` is stored, and has few rows, only those of the other side matter that are also there. If neither of them can have
+    /// few rows, they are like those of a `UNION ALL` from then on.
+    pub(super) fn narrow_side(&mut self, number: usize) -> bool {
+        let Plan::Scan { origin: Origin::Union { sides, compared: Some(compared) }, .. } = self.program.queries[number].plan.source() else { return false };
+        let (sides, compared) = (sides.clone(), *compared);
+        for number_of_side in [0, 1] {
+            let (side, other) = (&sides[number_of_side], &sides[1 - number_of_side]);
+            let Origin::Stored(part) = side.origin else { continue };
+            let is_possible = side.is_whole() && !(number_of_side == 1 && compared == Compared::WithFirst);
+            let is_done = other.is_whole() && matches!(other.origin, Origin::Stored(_));
+            if !is_possible || is_done || side.facts.most_rows > self.most_of_side(self.rows_of(&other.origin, &other.facts)) {
+                continue;
+            }
+            let columns = side.columns.iter().enumerate().skip(1).map(|(number, column)| Expr::column(number, column.ty));
+            let keys: Vec<(Expr, Expr)> = columns.map(|column| (column.clone(), column)).collect();
+            if let Origin::Query(query) = other.origin.clone()
+                && other.is_whole()
+            {
+                let is_new = !self.states[query].narrowed_by.contains(&part);
+                if is_new && self.uses(query) == 1 && self.narrow(query, part, &keys, true) {
+                    return true;
+                }
+                continue;
+            }
+            // It gets a query of its own.
+            let Some(plan) = other.plan().with_matches(Origin::Stored(part), side.facts.clone(), &keys, true) else { continue };
+            let query = Query::new(plan, (0..other.columns.len()).map(|number| number.to_string()).collect());
+            let facts = Facts::unknown(query.types());
+            let query = self.add(query);
+            self.states[query].narrowed_by.push(part);
+            let Plan::Scan { origin: Origin::Union { sides, .. }, .. } = self.program.queries[number].plan.source_mut() else { unreachable!("it has sides") };
+            sides[1 - number_of_side] = Side::whole(Origin::Query(query), facts);
+            return true;
+        }
+        if self.small_side(number, [&sides[0], &sides[1]], compared).is_some() {
+            return false;
+        }
+        let Plan::Scan { origin: Origin::Union { compared, .. }, .. } = self.program.queries[number].plan.source_mut() else { unreachable!("it has sides") };
+        *compared = None;
+        true
+    }
+
+    /// Only keeps the rows of a query that have a match in a result. Nothing changes if that isn't possible.
+    fn narrow(&mut self, number: usize, part: usize, keys: &[(Expr, Expr)], is_null_same: bool) -> bool {
+        let query = &self.program.queries[number];
+        // If only the first rows count for each value that it carries, all others have to stay until then.
+        let carried = query.first_of_each.map_or(0, |first| query.names.len() - first.columns);
+        let keys = keys.iter().filter(|(_, own)| own.column_numbers().iter().all(|column| *column >= carried));
+        // Its plan only has some of the columns.
+        let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
+        let keys: Vec<(Expr, Expr)> = keys.map(|(outer, own)| (outer.clone(), own.map_columns(&position))).collect();
+        let Some(plan) = query.plan.with_matches(Origin::Stored(part), self.results[&part].0.facts.clone(), &keys, is_null_same) else { return false };
+        self.set_plan(number, plan);
+        self.states[number].narrowed_by.push(part);
+        true
+    }
+
+    /// How many rows the largest table has that a plan reads.
+    fn rows_read(&self, plan: &Plan) -> usize {
+        plan.tables().into_iter().map(|(origin, facts)| self.rows_of(origin, facts)).max().unwrap_or(0)
+    }
+
+    fn rows_of(&self, origin: &Origin, facts: &Facts) -> usize {
+        match origin {
+            Origin::Query(number) => self.rows_read(&self.program.queries[*number].plan),
+            Origin::Union { sides, .. } => sides.iter().map(|side| self.rows_of(&side.origin, &side.facts)).max().unwrap_or(0),
+            _ => facts.estimated_rows.0,
+        }
+    }
+}
+
+impl Plan {
     /// The same rows, but only those that have a match in another table. Each key is something about that table, and what has to be the
     /// same in the result of this plan. `is_null_same` says whether null has a match in null. Returns `None` if this can't be known before the
     /// rows are grouped or counted.
-    pub fn with_matches(&self, origin: Origin, facts: Facts, keys: &[(Expr, Expr)], is_null_same: bool) -> Option<Plan> {
+    fn with_matches(&self, origin: Origin, facts: Facts, keys: &[(Expr, Expr)], is_null_same: bool) -> Option<Plan> {
         let own = |own: &Expr| self.before_grouping(own.clone()).filter(|own| !own.columns().is_empty());
         let keys: Vec<(&Expr, Expr)> = keys.iter().filter_map(|(outer, key)| Some((outer, own(key)?))).collect();
         if keys.is_empty() {
@@ -109,7 +336,7 @@ impl Plan {
     }
 
     /// The rows of a table that pass some conditions, or some of these if there are more than `most`. Only with these of its columns.
-    pub fn some_rows(origin: Origin, facts: Facts, conditions: &[Expr], columns: &[usize], most: Option<usize>) -> Plan {
+    fn some_rows(origin: Origin, facts: Facts, conditions: &[Expr], columns: &[usize], most: Option<usize>) -> Plan {
         let mut columns: Vec<Expr> = columns.iter().map(|number| Expr::column(*number, facts.columns[*number].ty)).collect();
         if columns.is_empty() {
             // Then only the number of rows matters, but a row can't be empty.
@@ -124,23 +351,16 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, Known, Program, Schema, Statement};
-
-    /// All tables have the numbers `k` and `x`. Also returns the names of the tables.
-    fn program(sql: &str) -> (Program, Vec<String>) {
-        let statement = Statement::new(sql).unwrap();
-        let schema = Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2]));
-        let schemas = vec![schema; statement.tables().len()];
-        (statement.program(&schemas, &Known::default()).unwrap(), statement.tables().to_vec())
-    }
+    use crate::{Statement, optimizer::tests::program};
 
     #[test]
     fn tables_that_can_filter_a_subquery() {
         let found = |rest: &str| {
-            let (program, names) = program(&format!("SELECT a.x, (SELECT max(x) FROM b WHERE b.k = a.k) {rest}"));
+            let sql = format!("SELECT a.x, (SELECT max(x) FROM b WHERE b.k = a.k) {rest}");
+            let (program, names) = (program(&sql), Statement::new(&sql).unwrap().tables().to_vec());
             let plan = &program.queries[program.root].plan;
             let tables = plan.tables();
-            let narrowings = Joins::new(plan, !0, true).unwrap().unwrap().narrowings(&|table| matches!(tables[table].0, Origin::Query(_)));
+            let narrowings = Connections::of(plan).narrowings(&|table| matches!(tables[table].0, Origin::Query(_)));
             let mut found: Vec<&str> = narrowings.iter().map(|narrowing| if let Origin::Table(number) = tables[narrowing.table].0 { &names[*number][..] } else { panic!("{narrowing:?}") }).collect();
             found.sort();
             found.join(" ")
@@ -159,9 +379,9 @@ mod tests {
     fn where_matches_are_looked_up() {
         let facts = Facts::unknown([Type::Int64]);
         let filtered = |sql: &str, column: usize| {
-            let (mut program, _) = program(sql);
+            let mut program = program(sql);
             let key = Expr::column(0, Type::Int64);
-            program.queries.swap_remove(program.root).plan.with_matches(Origin::Known((0, 0)), facts.clone(), &[(key, Expr::column(column, Type::Int64))], false)
+            program.queries.swap_remove(program.root).plan.with_matches(Origin::Stored(0), facts.clone(), &[(key, Expr::column(column, Type::Int64))], false)
         };
         let plan = filtered("SELECT k, max(x) FROM b WHERE x > 5 GROUP BY k", 0).unwrap();
         let Plan::Join { inputs, tree: JoinTree::Other { kind: JoinKind::Semi, left, right, on: Some(on) } } = plan.source() else { panic!("{plan:?}") };

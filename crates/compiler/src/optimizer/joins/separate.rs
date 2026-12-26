@@ -7,42 +7,70 @@
 //! ```
 
 use super::split::{Split, Stop};
-use crate::{Column, Constants, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Copied, Kept, Numbering}};
+use crate::{Constants, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Type, optimizer::Planner, plan::{Copied, Kept, Numbering}};
 use std::collections::BTreeSet;
 
-impl Plan {
-    /// The same query, where all joins are possible without the result of others.
-    pub fn with_separate_joins(self) -> Plan {
-        let mut plan = self.with_rows().without_nullable_in();
+impl Planner<'_> {
+    /// Makes sure that all joins of a query are possible without the result of others. After that, it's known how its tables are connected.
+    pub(in crate::optimizer) fn separate_joins(&mut self, number: usize) -> bool {
+        let mut plan = self.program.queries[number].plan.clone();
+        if !matches!(plan.source(), Plan::Join { .. }) || self.states[number].connections.is_some() {
+            return false;
+        }
+        let mut is_better = plan.add_rows();
+        if let Some(without) = plan.without_nullable_in() {
+            (plan, is_better) = (without, true);
+        }
+        let mut connections = None;
         while let Plan::Join { inputs, tree } = plan.source() {
             let (mut split, tree) = Split::new(inputs, tree);
-            // Everything else that isn't possible will fail when it runs.
-            let Err(Stop::Separate(tables)) = split.run(&tree) else { break };
+            let tables = match split.run(&tree) {
+                Ok(keys) => {
+                    connections = Some(split.connections(keys));
+                    break;
+                }
+                Err(Stop::Separate(tables)) => tables,
+                // It will fail when it runs.
+                Err(Stop::Failed(_)) => break,
+            };
             let known = plan.over_tables(Plan::Join { inputs: inputs.clone(), tree }, &|expr| expr.with_columns(&|column| split.column(column)));
-            let Some(separate) = known.with_own_table(&tables) else { break };
-            plan = separate;
+            let Some(separate) = known.with_own_table(&tables, &mut |part| self.add_part(part)) else { break };
+            (plan, is_better) = (separate, true);
         }
-        plan
+        self.set_plan(number, plan);
+        self.states[number].connections = connections;
+        is_better
     }
 
+    /// Returns the number of the query. The same joins only have to run once.
+    fn add_part(&mut self, plan: Plan) -> usize {
+        let known = self.program.queries.iter().position(|query| query.plan == plan && query.outputs.len() == query.names.len() && query.first_of_each.is_none() && !query.is_repeated);
+        known.unwrap_or_else(|| {
+            let names = (0..Query::new(plan.clone(), vec![]).columns().len()).map(|number| number.to_string()).collect();
+            self.add(Query::new(plan, names))
+        })
+    }
+}
+
+impl Plan {
     /// Both sides of a join need a table that can look up rows, or whose rows can be looked up. If a side doesn't have any, as in
-    /// `SELECT 1 WHERE 5 IN (SELECT x FROM t)`, it still has a single row.
-    fn with_rows(mut self) -> Plan {
-        if let Plan::Join { inputs, tree } = self.source_mut() {
-            tree.add_rows(inputs);
-        }
-        self
+    /// `SELECT 1 WHERE 5 IN (SELECT x FROM t)`, it still has a single row. Returns whether that was missing.
+    fn add_rows(&mut self) -> bool {
+        let Plan::Join { inputs, tree } = self.source_mut() else { return false };
+        let before = inputs.len();
+        tree.add_rows(inputs);
+        inputs.len() > before
     }
 
     /// Splits joins that say whether something is `IN` another table, if that can be null: one says whether there's a match, and others
-    /// whether there's a null instead.
-    fn without_nullable_in(self) -> Plan {
-        let Plan::Join { inputs, tree } = self.source() else { return self };
+    /// whether there's a null instead. `None` if there are none.
+    fn without_nullable_in(&self) -> Option<Plan> {
+        let Plan::Join { inputs, tree } = self.source() else { return None };
         let (split, tree) = Split::new(inputs, tree);
         let (mut new, mut found) = (inputs.clone(), vec![]);
         let tree = tree.without_in(&mut new, &mut found);
         if found.is_empty() {
-            return self;
+            return None;
         }
         let (width, numbering) = (Numbering::new(inputs).end().1, Numbering::new(&new));
         // The tree already has constants in place of what conditions have decided about.
@@ -64,11 +92,11 @@ impl Plan {
         };
         let of_tree = |on: &Expr| on.conjuncts().into_iter().map(|condition| is_not_in(condition).unwrap_or_else(|| change(condition, true))).reduce(Expr::and).expect("there's at least one");
         let tree = tree.changed(&|input| input, &of_tree);
-        self.over_tables(Plan::Join { inputs: new, tree }, &|expr| change(expr, false))
+        Some(self.over_tables(Plan::Join { inputs: new, tree }, &|expr| change(expr, false)))
     }
 
-    /// Makes a plan of its own for the joins of these inputs. `None` if that's all there is.
-    fn with_own_table(&self, tables: &BTreeSet<usize>) -> Option<Plan> {
+    /// Makes a plan of its own for the joins of these inputs. `add` gets that, and returns the number of its query. `None` if that's all there is.
+    fn with_own_table(&self, tables: &BTreeSet<usize>, add: &mut dyn FnMut(Plan) -> usize) -> Option<Plan> {
         let Plan::Join { inputs, tree } = self.source() else { unreachable!("it has joins") };
         if tree.tables().len() == tables.len() && !matches!(tree, JoinTree::Inner { .. }) || tables.len() < 2 {
             return None;
@@ -103,12 +131,12 @@ impl Plan {
         let own_tree = part.renumbered(&|input| within.input(input).expect("it's one of these"), &own_column);
         let columns = needed.iter().map(|expr| expr.map_columns(&own_column)).collect();
         let own_plan = Plan::Project { input: Box::new(Plan::Join { inputs: within.inputs, tree: own_tree }), columns };
-        let facts = Facts::exact(usize::MAX, needed.iter().map(|expr| Column::any(expr.ty, true)).collect());
+        let facts = Facts::unknown(needed.iter().map(|expr| expr.ty));
 
         // Its own table is the last one.
         let mut other_inputs = without.inputs.clone();
         let (new_table, first) = Numbering::new(&other_inputs).end();
-        other_inputs.push(JoinInput::Table { origin: Origin::Plan(Box::new(own_plan)), facts, keeps_order: false });
+        other_inputs.push(JoinInput::Table { origin: Origin::Query(add(own_plan)), facts, keeps_order: false });
         let change = |expr: &Expr| expr.with_columns(&|column| {
             let ty = numbering.type_of(column);
             if let Some(number) = without.column(column) {
@@ -129,7 +157,7 @@ impl JoinTree {
         self.tables().into_iter().collect::<BTreeSet<_>>() == *tables
     }
 
-    /// See [`Plan::with_rows`].
+    /// See [`Plan::add_rows`].
     fn add_rows(&mut self, inputs: &mut Vec<JoinInput>) {
         match self {
             JoinTree::Table(_) => {}

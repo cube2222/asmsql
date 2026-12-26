@@ -13,17 +13,7 @@
 //! ```
 
 use super::{Parts, Table, filter};
-use crate::{Bounds, Column, Expr, ExprKind, Facts, Kind, Pipelines, Plan, Result, Type};
-
-/// One of the tables.
-#[derive(Clone, Debug)]
-pub struct Side {
-    pub facts: Facts,
-    /// Which of its rows are read.
-    pub filter: Option<Expr>,
-    /// What the columns of the query are.
-    pub columns: Vec<Expr>,
-}
+use crate::{Bounds, Column, Expr, ExprKind, Facts, Kind, Pipelines, Plan, Result, Side, Type};
 
 /// What the columns of a query are in one of its tables. Their numbers come after those of any table.
 pub struct OfQuery<'a> {

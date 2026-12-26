@@ -11,7 +11,6 @@
 //! - `tree.rs` makes the tree of joins simpler, and `split.rs` finds out which conditions are about a single table, and what has to be
 //!   the same in several of them. `equal.rs` says what can be a key, and `implied.rs` finds what else follows from these for single
 //!   tables. If a part of the tree has to run on its own first, `separate.rs` makes a plan for it.
-//!   `single.rs` puts constants in place of tables that turn out to have a single row.
 //! - `running.rs` finds queries that don't need all pairs of rows in a range, and `by_row.rs` those that can be grouped by the rows of a table
 //!   instead of by its columns.
 //! - `rule.rs` decides which table is read when, and which ones look up rows in it. For that, it can ask for [`Estimates`]. Anything
@@ -39,7 +38,6 @@ mod progress;
 mod rule;
 mod running;
 mod separate;
-mod single;
 mod split;
 mod tree;
 
@@ -55,6 +53,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+/// How the tables of a query are connected. That's a part of [`Joins`], which is known before the query can run.
+#[derive(Debug)]
+pub struct Connections {
+    pub tables: Vec<JoinTable>,
+    pub keys: Vec<JoinKey>,
+    pub links: Vec<Link>,
+}
 
 /// What a query needs of several tables. The columns of all inputs together are numbered as in [`Plan::Join`].
 #[derive(Debug)]
@@ -298,7 +304,7 @@ pub fn find(table: usize, finished: &[Finished]) -> &Finished {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, ColumnSource, Comparison, Error, JoinedValue, Schema, Type};
+    use crate::{Column, ColumnSource, Comparison, Error, JoinedValue, Schema, Type, optimizer::tests::optimized};
 
     /// Tables with these names and numbers of rows. They have the whole numbers `x`, `y` and `z`, and `x` can be null.
     fn joins(from: &str, rows: &[(&str, usize)]) -> Joins {
@@ -635,16 +641,14 @@ mod tests {
             let schema = |name: &str| {
                 let columns = [Column::new(Type::Int32, Bounds { min: 0, max: 1000, nullable: true }); 3];
                 let rows = sizes.iter().find(|(other, _)| *other == name).unwrap().1;
-                Ok::<_, Error>(Schema::new(["x", "y", "z"], Facts::exact(rows, columns.to_vec())))
+                Schema::new(["x", "y", "z"], Facts::exact(rows, columns.to_vec()))
             };
             println!("{from}");
-            let query = crate::parse(&format!("SELECT count(*), sum(z1) FROM (SELECT {}.z AS z1 FROM {from})", visible[0]), schema).unwrap();
-            if !has_row && let Err(error) = Joins::new(&query.plan, u32::MAX, true) {
-                // Its parts can run on their own.
-                assert!(error.to_string().contains("combination"), "{from}: {error}");
-            }
+            // Some of its joins can have queries of their own.
+            let mut program = optimized(&format!("SELECT count(*), sum(z1) FROM (SELECT {}.z AS z1 FROM {from})", visible[0]), schema);
+            let query = program.queries.swap_remove(program.root);
             // It's only a single table if there's nothing else than that row.
-            let Some(joins) = Joins::new(&query.plan.with_separate_joins(), u32::MAX, true).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
+            let Some(joins) = Joins::new(&query.plan, u32::MAX, true).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
             let last = (below(3) == 0).then(|| below(joins.tables.len()));
             let [new_marks, new_rests, new_again] = all_stages(&joins, last, &mut below, &from);
             (marks, rests, again) = (marks + new_marks, rests + new_rests, again + new_again);

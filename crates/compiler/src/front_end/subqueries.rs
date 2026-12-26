@@ -791,22 +791,16 @@ impl<'a> Context<'a> {
     /// used.
     pub fn table_of(&self, query: &ast::Query, body: &Body, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
         let id = id(query);
-        if let Some(schema) = self.known.results.get(&id) {
-            return Ok((Origin::Known(id), schema.clone()));
-        }
         let before = self.state.borrow().named.get(&id).copied();
         let number = match before {
-            Some(number) => {
-                self.state.borrow_mut().queries[number].shared = Some(id);
+            Some(number) => number,
+            None if is_named => {
+                let query = Query { named: Some(id), ..body.resolve(self, outer)? };
+                let number = self.add(query);
+                self.state.borrow_mut().named.insert(id, number);
                 number
             }
-            None => {
-                let number = self.add(body.resolve(self, outer)?);
-                if is_named {
-                    self.state.borrow_mut().named.insert(id, number);
-                }
-                number
-            }
+            None => self.add(body.resolve(self, outer)?),
         };
         Ok((Origin::Query(number), self.state.borrow().queries[number].schema()))
     }
@@ -970,7 +964,7 @@ impl<'a> Context<'a> {
 
     /// Whether reading the same rows again is faster than storing them. These can be stored already.
     pub fn is_cheap(&self, origin: &Origin) -> bool {
-        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Known(_) | Origin::Constants(_)) }
+        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Constants(_)) }
     }
 
     pub fn schema_of(&self, query: usize) -> Schema {
@@ -992,7 +986,7 @@ impl<'a> Context<'a> {
                 }
             };
             let query = self.add(query);
-            self.state.borrow_mut().first.push(First { query, subquery: id, wanted, is_ready: false });
+            self.state.borrow_mut().first.push(First { query, subquery: id, wanted });
         }
         Ok(Expr::unknown(ty))
     }

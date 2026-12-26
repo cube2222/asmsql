@@ -1,16 +1,32 @@
 //! Moves conditions as far down as possible, so that fewer rows are read, grouped and stored.
 
-use crate::{Expr, KeySet, Plan};
+use super::Planner;
+use crate::{Expr, JoinTree, KeySet, Plan};
+
+impl Planner<'_> {
+    /// Leaves out the rows that the only reader of a query doesn't need. That one still checks its conditions as well.
+    pub(super) fn move_conditions(&mut self, number: usize) -> bool {
+        let (query, state) = (&mut self.program.queries[number], &mut self.states[number]);
+        // If only the first rows count for each value that it carries, all others have to stay until then.
+        let [conditions] = &state.needs.rows[..] else { return false };
+        let new: Vec<Expr> = conditions.iter().filter(|condition| !state.passed.contains(condition)).cloned().collect();
+        if new.is_empty() || query.first_of_each.is_some() || !query.plan.can_have_conditions() {
+            return false;
+        }
+        // Its plan only has some of the columns.
+        let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
+        let condition = new.iter().map(|condition| condition.map_columns(&position)).reduce(Expr::and).expect("there are some");
+        let plan = query.plan.clone().with_condition(condition);
+        state.passed.extend(new);
+        self.set_plan(number, plan);
+        true
+    }
+}
 
 impl Plan {
-    /// The same rows, but only those for which some conditions are true. They are about these of its columns. If that's not possible
-    /// before a limit, it stays the same.
-    pub fn with_conditions(&self, conditions: &[Expr]) -> Plan {
-        let Plan::Project { input, .. } = self else { unreachable!("the front end picks columns at the end") };
-        match conditions.iter().cloned().reduce(Expr::and) {
-            Some(condition) if !matches!(**input, Plan::Limit { .. }) => self.clone().with_condition(condition),
-            _ => self.clone(),
-        }
+    /// Whether leaving out some of its rows before the end makes no difference for the others.
+    fn can_have_conditions(&self) -> bool {
+        !matches!(self.input(), Some(Plan::Limit { .. }))
     }
 
     /// Only the rows for which this is true as well. It's for the columns of the plan, which has no limit. What it says about the keys
@@ -23,8 +39,10 @@ impl Plan {
                 let condition = condition.with_columns(&|number| columns[number].clone());
                 Plan::Project { input: Box::new(input.with_condition(condition)), columns }
             }
-            Plan::Filter { input, predicate } if input.has_own_columns() => input.with_condition(predicate.and(condition)),
-            Plan::Filter { input, predicate } => input.filtered(Some(predicate.and(condition))),
+            Plan::Filter { input, predicate } => {
+                let all = [predicate.clone()].into_iter().chain(condition.without(&predicate)).reduce(Expr::and).expect("there's at least one");
+                if input.has_own_columns() { input.with_condition(all) } else { input.filtered(Some(all)) }
+            }
             Plan::Aggregate { input, keys, sets, aggregates } => {
                 let sets = sets_that_pass(sets, keys.len(), &condition);
                 // Without keys, there's a group even if there are no rows.
@@ -50,6 +68,10 @@ impl Plan {
                 };
                 Plan::Window { input, kept, keys, functions }.filtered(after)
             }
+            Plan::Join { tree: JoinTree::Inner { on: Some(ref known), .. }, .. } => {
+                let new = condition.without(known);
+                self.filtered(new)
+            }
             Plan::Scan { .. } | Plan::Join { .. } => self.filtered(Some(condition)),
         }
     }
@@ -62,6 +84,14 @@ impl Plan {
         let partition: Vec<Expr> = keys[..partition].iter().map(|key| key.expr.clone()).collect();
         let expr = expr.column_numbers().iter().all(|number| *number < kept.len()).then(|| expr.with_columns(&|number| kept[number].clone()))?;
         (!expr.columns().is_empty() && expr.in_terms_of(&partition).is_some()).then_some(expr)
+    }
+}
+
+impl Expr {
+    /// What a condition says in addition to one that's true already.
+    fn without(&self, known: &Expr) -> Option<Expr> {
+        let known = known.conjuncts();
+        self.conjuncts().into_iter().filter(|part| !known.contains(part)).cloned().reduce(Expr::and)
     }
 }
 
@@ -83,7 +113,7 @@ mod tests {
             let mut program = program(sql);
             let condition = Expr::compare(crate::Comparison::Gt, Expr::column(column, Type::Int64), Expr::constant(5, Type::Int64));
             let root = &mut program.queries[program.root];
-            root.plan = root.plan.with_conditions(&[condition]);
+            root.plan = if root.plan.can_have_conditions() { root.plan.clone().with_condition(condition) } else { root.plan.clone() };
             self::shape(&program, program.root)
         };
         assert_eq!(shape("SELECT k, max(x) FROM a GROUP BY k", 0), "Scan Filter Aggregate Project");

@@ -611,7 +611,7 @@ fn side(random: &mut Random, query: &Schema) -> (Side, Schema) {
     });
     let columns = columns.collect();
     let filter = random.chance(50).then(|| Expressions::over_table(random, &own).condition(2));
-    (Side { facts: own.facts.clone(), filter, columns }, own)
+    (Side { origin: Origin::Table(0), facts: own.facts.clone(), filter, columns }, own)
 }
 
 /// The table, usually with a filter.

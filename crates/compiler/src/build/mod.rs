@@ -22,7 +22,6 @@ pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, S
 pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
-pub use sides::Side;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};
 use steps::Steps;

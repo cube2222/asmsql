@@ -1,5 +1,5 @@
 //! Reads the rows of several tables as if they were a single one, see [`Origin::Union`](crate::Origin::Union). That's for tables of a join.
-//! If there's nothing else than them, the query has [pipelines for each of them](super::Side) instead.
+//! If there's nothing else than them, the query has [pipelines for each of them](super::sides) instead.
 //!
 //! Whoever scans the table only knows about its columns. In each side, these stand for something else, so there's a scan of its own that has all
 //! that's needed for them:
@@ -12,8 +12,8 @@
 //! scan of b: columns y and z, and a pipeline that calculates z * 2
 //! ```
 
-use super::{Side, Table, filter};
-use crate::{ColumnType, Expr, ExprKind, Facts, KeyRows, Scan};
+use super::{Table, filter};
+use crate::{ColumnType, Expr, ExprKind, Facts, KeyRows, Scan, Side};
 
 /// How to read one of the tables.
 #[derive(Debug)]

@@ -494,8 +494,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse;
-    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Facts, Schema, TextFunction, Type, UnsupportedColumn, float_order};
+    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Facts, Known, Schema, TextFunction, Type, UnsupportedColumn, float_order, parse};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
@@ -1008,15 +1007,19 @@ mod tests {
     /// The same for any expressions as the result. The tables are `a` with `k` and `x`, `b` with `k`, `x` and `y`, and `dir/c.parquet` with
     /// `k` and `z`.
     fn joined_values(sql: &str) -> Result<(Vec<Expr>, Vec<String>, JoinTree)> {
-        let Query { plan, names, .. } = parse(sql, |table| {
-            let columns: &[&str] = match table {
+        let statement = Statement::new(sql)?;
+        let schema = |table: &String| {
+            let columns: &[&str] = match &table[..] {
                 "a" => &["k", "x"],
                 "b" => &["k", "x", "y"],
                 _ => &["k", "z"],
             };
-            let facts = Facts::exact(10, vec![Column::any(Type::Int32, false); columns.len()]);
-            Ok::<_, Error>(Schema::new(columns.iter().copied(), facts))
-        })?;
+            Schema::new(columns.iter().copied(), Facts::exact(10, vec![Column::any(Type::Int32, false); columns.len()]))
+        };
+        let schemas: Vec<Schema> = statement.tables().iter().map(schema).collect();
+        let mut program = statement.program(&schemas, &Known::default())?;
+        // Before anything makes the joins better.
+        let Query { plan, names, .. } = program.queries.swap_remove(program.root);
         let Plan::Join { tree, .. } = plan.source() else { panic!("{sql}") };
         let tree = tree.clone();
         let Plan::Project { columns, .. } = plan else { panic!("{sql}") };
@@ -1237,7 +1240,6 @@ mod tests {
             "select sum(url) from (select * from ints)",
             "select sum(a) from (select a, url from ints)",
             "select sum(a) from (select a from ints) as t (a, v)",
-            "select sum(a) from (select a from ints union all select a from ints)",
             "select sum(a) from (from ints)",
             "with recursive t as (select a from ints union all select a + 1 from t) select sum(a) from t",
             "with t as materialized (select a from ints) select sum(a) from t",

@@ -9,12 +9,11 @@
 //! ```
 //!
 //! The front end makes a query for each subquery that can't be merged into the one around it. What happens with them after that is up to the
-//! [optimizer](crate::optimizer).
+//! [`Planner`](crate::Planner).
 
-use crate::{Expr, ExprKind, Facts, Plan, Schema, Type, plan::Numbering};
+use crate::{Expr, Facts, Plan, Type};
 use std::{
     collections::{HashMap, HashSet},
-    ops::Range,
     sync::Arc,
 };
 
@@ -23,7 +22,7 @@ pub type SubqueryId = (usize, usize);
 
 #[derive(Debug, PartialEq)]
 pub struct Program {
-    /// Each of them only reads the results of others before it.
+    /// They can read the results of each other, but never in a circle. Nobody may need some of them.
     pub queries: Vec<Query>,
     /// The number of the one whose result is the statement's.
     pub root: usize,
@@ -31,17 +30,15 @@ pub struct Program {
     pub first: Vec<First>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub plan: Plan,
     /// The names of its columns, also of those that nobody needs.
     pub names: Vec<String>,
     /// Which of these its plan really makes.
     pub outputs: Vec<usize>,
-    /// How many others read its result.
-    pub uses: usize,
-    /// If its result can be needed by a later program as well.
-    pub shared: Option<SubqueryId>,
+    /// If it's from `WITH`, so that a later program may need its result as well.
+    pub named: Option<SubqueryId>,
     /// If only some rows of each group are needed.
     pub first_of_each: Option<FirstOfEach>,
     /// Whether the last column isn't a part of the result, but says how many times each row comes.
@@ -67,23 +64,32 @@ pub enum Origin {
     Table(usize),
     /// The result of another query in the program, by its number.
     Query(usize),
-    /// The rows of several queries, one after the other. All of them have the same types.
-    Union { queries: Vec<usize>, compared: Option<Compared> },
-    /// The result of a plan that nothing else needs. It runs first, and its rows are stored.
-    Plan(Box<Plan>),
-    /// A result from an earlier program.
-    Known(SubqueryId),
+    /// The result of a query that has run already, by the number of the [part](crate::Part) that it was.
+    Stored(usize),
+    /// The rows of several tables, one after the other. All of them have the same types.
+    Union { sides: Vec<Side>, compared: Option<Compared> },
     /// Rows that are a part of the statement.
     Constants(Arc<Constants>),
     /// The rows that a join returns, for what comes after it. They only exist while it runs.
     Joined,
 }
 
-/// Which rows of two queries make a difference, for `INTERSECT` and `EXCEPT`. Going by all of their columns but the first one, which only says
-/// which query a row is from.
+/// One of the tables whose rows come one after the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Side {
+    pub origin: Origin,
+    pub facts: Facts,
+    /// Which of its rows are read.
+    pub filter: Option<Expr>,
+    /// What the columns of all sides are in this one.
+    pub columns: Vec<Expr>,
+}
+
+/// Which rows of two sides make a difference, for `INTERSECT` and `EXCEPT`. Going by all of their columns but the first one, which only says
+/// which side a row is from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Compared {
-    /// Those of the second query only do if the first one has the same.
+    /// Those of the second side only do if the first one has the same.
     WithFirst,
     /// That goes for both.
     WithEachOther,
@@ -100,19 +106,16 @@ pub struct Constants {
 impl Constants {
     /// A single row without columns, and what that's like as a table.
     pub fn row() -> (Origin, Facts) {
-        let facts = Facts::exact(1, vec![]);
-        (Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), facts)
+        (Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), Facts::exact(1, vec![]))
     }
 }
 
 /// A query that has to run first.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct First {
     pub query: usize,
     pub subquery: SubqueryId,
     pub wanted: Wanted,
-    /// Whether it doesn't need the value of another one.
-    pub is_ready: bool,
 }
 
 /// What a query is needed for.
@@ -124,13 +127,11 @@ pub enum Wanted {
     Exists,
 }
 
-/// What's known about subqueries that ran already.
+/// What the front end has to know about subqueries that ran already, and about tables.
 #[derive(Debug, Default)]
 pub struct Known {
     /// Their values as constants.
     pub values: HashMap<SubqueryId, Expr>,
-    /// Results that are still there, with the columns that these have.
-    pub results: HashMap<SubqueryId, Schema>,
     /// Those that failed when they ran for all of their keys. They only run for the ones that outer rows have then.
     pub failed: HashSet<SubqueryId>,
     /// Whether all of them should do that. For tests.
@@ -139,26 +140,63 @@ pub struct Known {
     pub slow_tables: HashSet<usize>,
 }
 
+impl Side {
+    /// All rows and columns of a table with these types.
+    pub fn whole(origin: Origin, facts: Facts) -> Self {
+        let columns = facts.columns.iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
+        Side { origin, facts, filter: None, columns }
+    }
+}
+
 impl Origin {
     /// The numbers of the queries that have to run before this can be read.
-    pub fn queries(&self) -> &[usize] {
+    pub fn queries(&self) -> Vec<usize> {
         match self {
-            Origin::Query(number) => std::slice::from_ref(number),
-            Origin::Union { queries, .. } => queries,
-            _ => &[],
+            Origin::Query(number) => vec![*number],
+            Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.queries()).collect(),
+            _ => vec![],
         }
+    }
+
+    /// The numbers of the parts whose results it reads.
+    pub fn stored(&self) -> Vec<usize> {
+        match self {
+            Origin::Stored(number) => vec![*number],
+            Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.stored()).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Everything that's calculated while it's read.
+    pub fn exprs(&self) -> Vec<&Expr> {
+        let Origin::Union { sides, .. } = self else { return vec![] };
+        sides.iter().flat_map(|side| side.columns.iter().chain(&side.filter).chain(side.origin.exprs())).collect()
+    }
+
+    /// Changes it and those that it's made of, together with what's known about their rows.
+    pub fn for_each(&mut self, facts: &mut Facts, change: &mut dyn FnMut(&mut Origin, &mut Facts)) {
+        if let Origin::Union { sides, .. } = self {
+            sides.iter_mut().for_each(|side| side.origin.for_each(&mut side.facts, change));
+        }
+        change(self, facts);
     }
 }
 
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, uses: 0, shared: None, first_of_each: None, is_repeated: false, can_fail_without_reason: None }
+        Query { plan, outputs: (0..names.len()).collect(), names, named: None, first_of_each: None, is_repeated: false, can_fail_without_reason: None }
     }
 
     /// What its plan returns.
     pub fn columns(&self) -> &[Expr] {
         let Plan::Project { columns, .. } = &self.plan else { unreachable!("the front end picks columns at the end") };
         columns
+    }
+
+    /// The same with all columns that have a name. Those that its plan doesn't make are null.
+    pub fn all_columns(&self) -> Vec<Expr> {
+        let column = |number: usize| self.outputs.binary_search(&number).map_or(Expr::null(Type::Int32), |position| self.columns()[position].clone());
+        (0..self.names.len()).map(column).collect()
     }
 
     /// Returns something else for each row.
@@ -172,36 +210,5 @@ impl Query {
     /// Of the columns that its plan makes.
     pub fn types(&self) -> Vec<Type> {
         self.columns().iter().map(|column| column.ty).collect()
-    }
-
-    /// Whether everything is known that it needs, apart from the results of other queries.
-    fn is_complete(&self) -> bool {
-        let is_known = |expr: &Expr| expr.find(|part| part.kind == ExprKind::Unknown).is_empty();
-        let are_known = |(origin, _): &(&Origin, &Facts)| if let Origin::Constants(rows) = origin { rows.columns.iter().flatten().all(is_known) } else { true };
-        self.plan.exprs().into_iter().all(is_known) && self.plan.tables().iter().all(are_known)
-    }
-}
-
-impl Program {
-    /// Whether everything is known for a query, and for all others that it needs.
-    pub fn can_run(&self, number: usize) -> bool {
-        let query = &self.queries[number];
-        let needed = |origin: &Origin| origin.queries().iter().all(|number| self.can_run(*number));
-        query.is_complete() && query.plan.tables().into_iter().all(|(origin, _)| needed(origin))
-    }
-}
-
-impl Plan {
-    /// The queries whose results it reads, each with the numbers of its columns.
-    pub fn queries(&self) -> Vec<(usize, Range<usize>)> {
-        let columns: Vec<Range<usize>> = match self.source() {
-            Plan::Join { inputs, .. } => {
-                let numbering = Numbering::new(inputs);
-                self.numbers_of_tables().into_iter().map(|input| numbering.columns_of(input)).collect()
-            }
-            _ => self.tables().iter().map(|(_, facts)| 0..facts.columns.len()).collect(),
-        };
-        let queries = |((origin, _), columns): ((&Origin, &Facts), Range<usize>)| origin.queries().iter().map(|query| (*query, columns.clone())).collect::<Vec<_>>();
-        self.tables().into_iter().zip(columns).flat_map(queries).collect()
     }
 }

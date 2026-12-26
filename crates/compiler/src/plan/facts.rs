@@ -62,6 +62,12 @@ impl Facts {
         all.fold((0, Estimate(0)), |(most, about), facts| (both(most, facts.most_rows), Estimate(both(about.0, facts.estimated_rows.0))))
     }
 
+    /// Takes over what's known about a stored result, which only has some of the columns.
+    pub fn become_exact(&mut self, stored: &Facts, columns: &[usize]) {
+        (self.most_rows, self.estimated_rows) = (stored.most_rows, stored.estimated_rows);
+        columns.iter().for_each(|column| self.columns[*column] = stored.columns[*column]);
+    }
+
     /// Of a column.
     pub fn of(&self, column: usize) -> Bounds {
         self.columns[column].bounds

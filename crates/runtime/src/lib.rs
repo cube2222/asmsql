@@ -36,7 +36,7 @@ mod union;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{Bounds, Column, ColumnType, Estimate, Estimates, Facts, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
+pub use compiler::{Bounds, Column, ColumnType, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use joins::{AtOnce, ByRows, JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
@@ -44,7 +44,6 @@ pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use process::{allow_many_files, use_large_regions};
-pub use program::{SubqueryFilters, SubqueryOptions};
 pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;
@@ -228,7 +227,7 @@ pub struct Options {
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub joins: JoinOptions,
-    pub subqueries: SubqueryOptions,
+    pub optimizer: OptimizerOptions,
     pub s3: S3Options,
     pub lines: LineOptions,
 }
@@ -246,7 +245,7 @@ impl Default for Options {
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
-            subqueries: SubqueryOptions::default(),
+            optimizer: OptimizerOptions::default(),
             s3: S3Options::default(),
             lines: LineOptions::default(),
         }
@@ -337,7 +336,7 @@ impl Engine {
         let before = (Compiled::so_far(), JoinedRows::so_far());
         let statement = Statement::new(sql)?;
         let tables = statement.tables().iter().map(|name| self.table(name, cancel)).collect::<Result<Vec<_>>>()?;
-        let (rows, names) = Execution::run(self, &statement, &tables, &QueryMemory::new(self.options.query_memory), cancel)?;
+        let (rows, names) = Execution::new(self, &tables, &QueryMemory::new(self.options.query_memory)).run(&statement, cancel)?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1) })

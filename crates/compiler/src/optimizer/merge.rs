@@ -1,14 +1,35 @@
 //! Runs a query together with the one whose result it reads, so that nothing has to be stored in between.
 
-use crate::{Aggregate, Expr, ExprKind, Plan, plan::with_sorted_texts};
+use super::Planner;
+use crate::{Aggregate, Expr, ExprKind, Origin, Plan, plan::with_sorted_texts};
+
+impl Planner<'_> {
+    pub(super) fn merge(&mut self, number: usize) -> bool {
+        let Plan::Scan { origin: Origin::Query(inner), .. } = *self.program.queries[number].plan.source() else { return false };
+        // What several ones read is only calculated once.
+        if self.uses(inner) > 1 || self.is_waiting(inner) {
+            return false;
+        }
+        let other = &self.program.queries[inner];
+        if other.first_of_each.is_some() || other.is_repeated {
+            return false;
+        }
+        let Some(plan) = self.program.queries[number].plan.over(&other.plan, &other.all_columns()) else { return false };
+        let can_fail = other.can_fail_without_reason;
+        self.set_plan(number, plan);
+        let query = &mut self.program.queries[number];
+        query.can_fail_without_reason = query.can_fail_without_reason.or(can_fail);
+        true
+    }
+}
 
 impl Plan {
     /// The same query, but instead of reading the result of another one, both of them together. `None` if that has to be stored in
-    /// between.
+    /// between. `columns` are the ones of that result.
     ///
     /// A plan has the form `[Filter] [Aggregate [Filter]]... [Window [Filter] | Sort] [Limit] Project` over its tables, and so does the result.
-    pub(super) fn over(&self, inner: &Plan) -> Option<Plan> {
-        let Plan::Project { input, columns } = inner else { unreachable!("the front end picks columns at the end") };
+    fn over(&self, inner: &Plan, columns: &[Expr]) -> Option<Plan> {
+        let Plan::Project { input, .. } = inner else { unreachable!("the front end picks columns at the end") };
         let of_inner = |expr: &Expr| expr.with_columns(&|number| columns[number].clone());
         let mut below = (**input).clone();
         let mut above = self.operators();

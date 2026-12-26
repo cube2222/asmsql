@@ -5,14 +5,47 @@
 //! SELECT t.x - 5.5 FROM t
 //! ```
 
-use crate::{Expr, JoinInput, JoinKind, JoinTree, Plan, Type, plan::{Kept, Numbering}};
+use super::Planner;
+use crate::{Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering, float_order}};
 use std::collections::BTreeSet;
 
+impl Planner<'_> {
+    pub(super) fn use_single_rows(&mut self, number: usize) -> bool {
+        let plan = &self.program.queries[number].plan;
+        let Plan::Join { inputs, .. } = plan.source() else { return false };
+        let row = |input: usize| if let JoinInput::Table { origin, .. } = &inputs[input] { self.only_row(origin) } else { None };
+        let Some(plan) = plan.without_single_rows(&row) else { return false };
+        self.set_plan(number, plan);
+        true
+    }
+
+    /// The values of a table that has a single row, if they are known, and can be used as constants.
+    fn only_row(&self, origin: &Origin) -> Option<Vec<Expr>> {
+        match origin {
+            Origin::Table(number) => self.sources[*number].row.clone(),
+            Origin::Stored(part) => self.results[part].0.row.clone(),
+            Origin::Constants(rows) if rows.rows == 1 => {
+                let row: Vec<Expr> = rows.columns.iter().map(|column| column[0].clone()).collect();
+                row.iter().all(is_usable).then_some(row)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether a value can take the place of a column. Comparing something with NaN could skip a part of a file that doesn't say that it has some.
+fn is_usable(value: &Expr) -> bool {
+    match value.kind {
+        ExprKind::Constant(bits) if value.ty.is_float() => float_order(bits, value.ty.stored()) <= value.ty.stored().infinity(),
+        ExprKind::Unknown => false,
+        _ => true,
+    }
+}
+
 impl Plan {
-    /// The same query without such tables. `row` has the values of an input if it's a table with a single row. Also returns the numbers of
-    /// the inputs that are left.
-    pub fn without_single_rows(self, row: &dyn Fn(usize) -> Option<Vec<Expr>>) -> (Plan, Vec<usize>) {
-        let Plan::Join { inputs, tree } = self.source() else { return (self, vec![0]) };
+    /// The same query without such tables, if there are any. `row` has the values of an input if it's a table with a single row.
+    fn without_single_rows(&self, row: &dyn Fn(usize) -> Option<Vec<Expr>>) -> Option<Plan> {
+        let Plan::Join { inputs, tree } = self.source() else { return None };
         let mut rows: Vec<Option<Vec<Expr>>> = vec![None; inputs.len()];
         let mut tree = tree.clone();
         // Other joins may be connected with the rest by nothing else.
@@ -23,7 +56,7 @@ impl Plan {
         let is_left = |input: usize| rows[input].is_none() && !matches!(inputs[input], JoinInput::Present(table) if rows[table].is_some());
         let left = Kept::new(inputs, numbering.clone(), is_left);
         if left.inputs.len() == inputs.len() {
-            return (self, left.numbers);
+            return None;
         }
         let change = |expr: &Expr| expr.with_columns(&|number| {
             let owner = numbering.owner(number);
@@ -40,7 +73,7 @@ impl Plan {
             ([JoinInput::Table { origin, facts, .. }], tree) => Plan::Scan { origin: origin.clone(), facts: facts.clone() }.filtered(tree.into_condition()),
             (_, tree) => Plan::Join { inputs, tree },
         };
-        (self.over_tables(tables, &change), left.numbers)
+        Some(self.over_tables(tables, &change))
     }
 }
 
@@ -101,8 +134,9 @@ mod tests {
         let plan = crate::parse(sql, schema).unwrap().plan;
         let rows: Vec<usize> = plan.tables().iter().map(|(_, facts)| facts.most_rows).collect();
         let row = |input: usize| (rows[input] == 1).then(|| vec![Expr::constant(7, Type::Int64), Expr::null(Type::Int64)]);
-        let (plan, left) = plan.without_single_rows(&row);
-        (plan, left.len())
+        let plan = plan.without_single_rows(&row).unwrap_or_else(|| plan.clone());
+        let left = plan.tables().len();
+        (plan, left)
     }
 
     #[test]

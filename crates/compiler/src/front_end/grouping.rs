@@ -18,7 +18,7 @@ use super::{
     types, unsupported,
 };
 use crate::{
-    Aggregate, Arithmetic, Error, Expr, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Type,
+    Aggregate, Arithmetic, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Side, Type,
     plan::{missing_keys, type_of_missing_keys},
 };
 use sqlparser::ast;
@@ -269,9 +269,9 @@ impl Keys {
         let types: Vec<Type> = self.types().into_iter().chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
         let others = (!others.is_empty()).then(|| Query::of_all(groups(rows.clone(), others), &types));
         let totals = totals.iter().map(|set| self.total_for_each(set, rows.clone(), aggregates, values, context));
-        let queries = others.into_iter().chain(totals).map(|query| context.add(query)).collect();
-        let columns = types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));
-        Plan::Scan { origin: Origin::Union { queries, compared: None }, facts: Schema::unknown(columns).facts }
+        let facts = Facts::unknown(types.iter().copied());
+        let sides = others.into_iter().chain(totals).map(|query| Side::whole(Origin::Query(context.add(query)), facts.clone())).collect();
+        Plan::Scan { origin: Origin::Union { sides, compared: None }, facts }
     }
 
     /// The groups of a set that has no keys but the values that a subquery carries. Each of the values has a group then, also if there are no

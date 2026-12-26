@@ -30,7 +30,7 @@ mod text;
 mod windows;
 pub mod zstd;
 
-pub use build::{CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Side, SideColumn, SideScan, StoredOrder, StoredStage};
+pub use build::{CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, SideColumn, SideScan, StoredOrder, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
@@ -53,9 +53,9 @@ pub use plan::{
     Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, PLACES_IN_MORSEL, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
-pub use optimizer::narrow::Narrowing;
 pub use print::{printed, write_value};
-pub use program::{Compared, Constants, First, FirstOfEach, Known, Origin, Program, Query, SubqueryId, Wanted};
+pub use optimizer::{FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
+pub use program::{Compared, Constants, First, FirstOfEach, Known, Origin, Program, Query, Side, SubqueryId, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::json as json_values;
@@ -113,8 +113,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
     let statement = Statement::new(sql)?;
     let schemas = statement.tables().iter().map(|name| &name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
-    let mut program = statement.program(&schemas, &Known::default())?.optimized();
-    let query = program.queries.swap_remove(program.root);
-    let is_only = program.first.is_empty() && query.plan.tables().iter().all(|(origin, _)| origin.queries().is_empty());
-    if is_only { Ok(query) } else { Err(Error::Unsupported("subqueries that have to run on their own".into()).into()) }
+    let options = OptimizerOptions::default();
+    let front_end = |known: &Known| statement.program(&schemas, known);
+    let mut planner = Planner::new(&front_end, vec![Source::default(); schemas.len()], &options)?;
+    match planner.next()? {
+        Some(Part { plan, then: Then::Return(names), .. }) => Ok(Query::new(plan, names)),
+        _ => Err(Error::Unsupported("subqueries that have to run on their own".into()).into()),
+    }
 }

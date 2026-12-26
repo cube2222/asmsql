@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, orders::random_rule};
-use runtime::{Engine, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, SubqueryFilters, SubqueryOptions, Type};
+use runtime::{Engine, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, SubqueryFilters, OptimizerOptions, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -393,7 +393,7 @@ struct From {
 /// Engines that run subqueries in different ways: with and without a filter from the query around them, and for all keys or just for the
 /// values that the outer rows have. They also read tables in different orders.
 fn all_ways(seed: u64) -> Vec<Engine> {
-    let default = SubqueryOptions::default();
+    let default = OptimizerOptions::default();
     let usual = JoinOptions::default().rule;
     // With many tables, it takes too long to find any order that's possible.
     let random = |seed: u64| {
@@ -402,12 +402,12 @@ fn all_ways(seed: u64) -> Vec<Engine> {
         JoinOptions { rule, ..Default::default() }
     };
     let options = [
-        (default, JoinOptions::default()),
-        (SubqueryOptions { filters: SubqueryFilters::Never, ..default }, JoinOptions::default()),
-        (SubqueryOptions { filters: SubqueryFilters::Always, ..default }, random(seed)),
-        (SubqueryOptions { only_outer_values: true, ..default }, random(seed + 1)),
+        (default.clone(), JoinOptions::default()),
+        (OptimizerOptions { filters: SubqueryFilters::Never, ..default.clone() }, JoinOptions::default()),
+        (OptimizerOptions { filters: SubqueryFilters::Always, ..default.clone() }, random(seed)),
+        (OptimizerOptions { only_outer_values: true, ..default }, random(seed + 1)),
     ];
-    options.into_iter().enumerate().map(|(i, (subqueries, joins))| Engine::new(Options { threads: 1 + i % 3, subqueries, joins, ..Default::default() })).collect()
+    options.into_iter().enumerate().map(|(i, (optimizer, joins))| Engine::new(Options { threads: 1 + i % 3, optimizer, joins, ..Default::default() })).collect()
 }
 
 /// How queries did.

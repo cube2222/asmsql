@@ -2,7 +2,7 @@
 //! of them, and what's left.
 
 use super::{
-    ColumnOf, JoinKey, JoinTable, Joins, Link, LinkKind,
+    ColumnOf, Connections, JoinKey, JoinTable, Joins, Link, LinkKind,
     equal::{as_key, equal_sides, null_safe, true_or_failing, with_more_bits},
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, simplified},
@@ -76,6 +76,22 @@ fn can_filter(links: &[Link], by: Side, other: Side) -> bool {
     let mut only_by = by.iter().filter(|link| !other.contains(link));
     let mut only_other = other.iter().filter(|link| !by.contains(link));
     only_by.all(|link| links[*link].kind == LinkKind::Semi) && only_other.all(|link| links[*link].kind != LinkKind::Full)
+}
+
+impl Connections {
+    /// Of a plan with a join, all of which is possible.
+    #[cfg(test)]
+    pub fn of(plan: &Plan) -> Connections {
+        let Plan::Join { inputs, tree } = plan.source() else { panic!("it has no join") };
+        let (mut split, tree) = Split::new(inputs, tree);
+        let Ok(keys) = split.run(&tree) else { panic!("not all of it is possible") };
+        split.connections(keys)
+    }
+
+    /// Whether the rows of a table can filter another one, by a key that both have.
+    pub(in crate::optimizer) fn can_filter(&self, by: usize, other: usize) -> bool {
+        can_filter(&self.links, self.tables[by].side, self.tables[other].side)
+    }
 }
 
 impl Joins {
@@ -480,6 +496,11 @@ impl Split {
         let side = |side: &Expr| if let [table] = self.tables_of(side)[..] { Some((table, as_key(&self.within(table, side)))) } else { None };
         let sides = |[left, right]: [Expr; 2]| Some([side(&left)?, side(&right)?]).filter(|[left, right]| left.0 != right.0);
         equal_sides(condition).into_iter().find_map(sides)
+    }
+
+    /// Without anything that only matters when it runs.
+    pub fn connections(self, keys: Vec<JoinKey>) -> Connections {
+        Connections { tables: self.tables, keys, links: self.links }
     }
 
     fn finish(self, keys: Vec<JoinKey>, rest: Plan, hash_mask: u32) -> Result<Joins> {

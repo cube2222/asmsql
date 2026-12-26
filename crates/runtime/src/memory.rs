@@ -8,7 +8,7 @@ use crate::{
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, ColumnType, Expr, OutputColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
-use std::{any::Any, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
+use std::{any::Any, mem::MaybeUninit, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 const MORSEL: usize = 128 * 1024;
 
@@ -142,10 +142,12 @@ impl StoredValues {
 /// How many rows of a result a thread moves to columns at once. A multiple of 64, so that no two of them write to the same byte.
 const MOVED: usize = 1 << 16;
 
-/// The part of a column that a thread writes, and what it finds out about the values.
+/// The part of a column that a thread writes, and what it finds out about the values. Nothing is there before. It takes long to get much memory from
+/// the system or to clear it, so all threads do that, each for its own part.
 struct Part<'a> {
-    values: &'a mut [u8],
-    valid: &'a mut [u8],
+    values: &'a mut [MaybeUninit<u8>],
+    /// Has to be cleared first.
+    valid: &'a mut [MaybeUninit<u8>],
     found: &'a mut Found,
 }
 
@@ -165,16 +167,17 @@ impl Part<'_> {
         let values = &mut self.values[at * stored.width()..];
         let rows = || rows.chunks_exact(width);
         match stored {
-            ColumnType::Int32 => values.chunks_exact_mut(4).zip(rows()).for_each(|(to, row)| to.copy_from_slice(&(row[value] as i32).to_le_bytes())),
-            ColumnType::Int64 => values.chunks_exact_mut(8).zip(rows()).for_each(|(to, row)| to.copy_from_slice(&row[value].to_le_bytes())),
+            ColumnType::Int32 => values.chunks_exact_mut(4).zip(rows()).for_each(|(to, row)| _ = to.write_copy_of_slice(&(row[value] as i32).to_le_bytes())),
+            ColumnType::Int64 => values.chunks_exact_mut(8).zip(rows()).for_each(|(to, row)| _ = to.write_copy_of_slice(&row[value].to_le_bytes())),
             ColumnType::Text => values.chunks_exact_mut(16).zip(rows()).for_each(|(to, row)| {
-                to[..8].copy_from_slice(&row[value].to_le_bytes());
-                to[8..].copy_from_slice(&row[value + 1].to_le_bytes());
+                to[..8].write_copy_of_slice(&row[value].to_le_bytes());
+                to[8..].write_copy_of_slice(&row[value + 1].to_le_bytes());
             }),
         }
         if present.is_some() {
             for (i, row) in rows().enumerate() {
-                self.valid[(at + i) / 8] |= (is_present(row) as u8) << ((at + i) % 8);
+                let valid = unsafe { self.valid[(at + i) / 8].assume_init_mut() };
+                *valid |= (is_present(row) as u8) << ((at + i) % 8);
                 self.found.has_nulls |= !is_present(row);
             }
         }
@@ -204,13 +207,17 @@ impl MemoryTable {
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
         let outputs = if rows.columns().is_empty() { &[] } else { outputs };
         let types: Vec<Type> = outputs.iter().map(|number| columns[*number].ty).collect();
-        let mut values: Vec<Vec<u8>> = types.iter().map(|ty| vec![0; count.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK]).collect();
-        let mut valid: Vec<Vec<u8>> = types.iter().map(|_| vec![0; count.div_ceil(64) * 8]).collect();
+        let size = |ty: &Type| count.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK;
+        let mut values: Vec<Vec<u8>> = types.iter().map(|ty| Vec::with_capacity(size(ty))).collect();
+        let mut valid: Vec<Vec<u8>> = types.iter().map(|_| Vec::with_capacity(count.div_ceil(64) * 8)).collect();
         let nothing = Found { min: i64::MAX, max: i64::MIN, has_nulls: false };
         let mut found = vec![vec![nothing; count.div_ceil(MOVED)]; types.len()];
         // Each task has a part of every column.
         let mut tasks: Vec<Vec<Part>> = (0..count.div_ceil(MOVED)).map(|_| vec![]).collect();
         for (((ty, values), valid), found) in types.iter().zip(&mut values).zip(&mut valid).zip(&mut found) {
+            let (values, rest) = values.spare_capacity_mut()[..size(ty)].split_at_mut(count * ty.stored().width());
+            rest.fill(MaybeUninit::new(0));
+            let valid = &mut valid.spare_capacity_mut()[..count.div_ceil(64) * 8];
             let parts = values.chunks_mut(MOVED * ty.stored().width()).zip(valid.chunks_mut(MOVED / 8)).zip(found);
             for (task, ((values, valid), found)) in tasks.iter_mut().zip(parts) {
                 task.push(Part { values, valid, found });
@@ -222,6 +229,7 @@ impl MemoryTable {
         let run = |number: usize, mut parts: Vec<Part>| {
             let (mut row, end) = (number * MOVED, count.min((number + 1) * MOVED));
             let mut piece = starts.partition_point(|start| *start <= row) - 1;
+            parts.iter_mut().zip(places).filter(|(_, from)| from.present.is_some()).for_each(|(column, _)| column.valid.fill(MaybeUninit::new(0)));
             while row < end {
                 let numbers = pieces[piece];
                 let from = row - starts[piece];
@@ -243,7 +251,7 @@ impl MemoryTable {
         drop(tasks);
         let texts = rows.into_texts();
         let mut table = MemoryTable { names: columns.iter().map(|column| column.name.clone()).collect(), columns: vec![None; columns.len()], types: columns.iter().map(|column| column.ty).collect(), rows: count };
-        for ((((number, ty), values), valid), found) in outputs.iter().copied().zip(types).zip(values).zip(valid).zip(found) {
+        for ((((number, ty), mut values), mut valid), found) in outputs.iter().copied().zip(types).zip(values).zip(valid).zip(found) {
             let all = found.into_iter().fold(nothing, |a, b| Found { min: a.min.min(b.min), max: a.max.max(b.max), has_nulls: a.has_nulls || b.has_nulls });
             let (min, max) = match ty {
                 _ if ty.is_text() => Column::widest(ty),
@@ -251,6 +259,11 @@ impl MemoryTable {
                 _ if all.min > all.max => (0, 0),
                 _ => (all.min, all.max),
             };
+            // Every row was written, and so was what comes after the last one. The bits are only there if the column can have nulls.
+            unsafe {
+                values.set_len(size(&ty));
+                valid.set_len(if all.has_nulls { count.div_ceil(64) * 8 } else { 0 });
+            }
             table.columns[number] = Some(MemoryColumn { ty, rows: count, values, valid: all.has_nulls.then_some(valid), min, max, _texts: texts.clone() });
         }
         table

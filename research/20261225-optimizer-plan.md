@@ -68,8 +68,13 @@ The agent for the slower queries built a part of this as an experiment, or wrote
 | `SELECT DISTINCT` over a join, 160 matches for each row | 380 | 41 | 1,868 |
 | `count(DISTINCT)` over a join | 134 | 74 | 401 |
 | TPC-DS's Q27, a `WITH` calculated once | 150 | 65 | 148 |
+| TPC-DS's Q14, the same | 468 | 231 | 300 |
+| An `INTERSECT` of three joins with many duplicates, which each side drops first | 123 | 61 | 141 |
+| TPC-DS's Q22, a `ROLLUP` over texts of `item`, grouped by item first | 137 | 35 | 102 |
 
-Source: `local/experiments/optimizer/variants.py`, which has 13 of these pairs
+The last three were added on 2026-12-26, on a quiet machine.
+
+Source: `local/experiments/optimizer/variants.py`, which has 16 of these pairs
 
 ## What others do
 
@@ -315,7 +320,7 @@ So all of them are something for a night, now and then, mostly to check results.
 ## Goals
 
 - **On the closed part of SQLStorm, slower than DuckDB in at most 5%** of the queries, and never by more than 1.5x, except for very short ones. The first half of this is reached already on 2026-12-26, before the optimizer: 5% of 747 are slower, but 3% by more than 1.5x.
-- **All 13 pairs of the experiment** take at most 1.2 times as long as written by hand.
+- **All 16 pairs of the experiment** take at most 1.2 times as long as written by hand.
 - **Trying things never costs more than 5%,** also with data that's made to mislead it.
 - **Short queries don't get slower.** Half of TPC-DS's queries are planned in at most 0.3 ms at the start. Today it's 0.1, and at most 0.8.
 - **Nothing returns other results.**

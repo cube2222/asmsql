@@ -226,6 +226,8 @@ These are the cases where we'd need more than the rule, and what each would take
 
 This only replaces the search for a join order, and the estimates behind it. Everything else is still needed: moving filters down to the tables, reading only the columns that are needed, turning subqueries into joins, and grouping before a join if that's better.
 
+The optimizer's plan has a list of [what the work on joins taught us](20261225-optimizer-plan.md#what-the-work-on-joins-taught-us).
+
 ### Why others don't do this
 
 - **The idea is old, but was considered too slow.** Filtering all tables by each other goes back to Yannakakis in 1981. Few systems use it, because doing it with hash tables cost more than it gained. Bloom filters changed that in the last few years. ([Zhao et al. 2025](https://arxiv.org/abs/2502.15181), section 2.2)
@@ -462,7 +464,7 @@ Best of 12 runs in ms on a quiet Graviton5 with 4 cores, with only this turned o
 **Built** on 2026-12-26. In `SELECT c.name, c.city, sum(o.price) FROM orders AS o JOIN customers AS c ... GROUP BY c.name, c.city`, the number of the row of `c` is enough as a key. So the texts aren't hashed and compared for every order, and are only read once for each group. If only the best 10 groups are needed, that's 10 rows.
 
 - **Rows with the same values count as one,** also those with nulls, and so does the row that stands for no match in outer joins. To find them, the stored rows are put into a hash table by these columns. That isn't needed if the keys show that all rows are different, such as if the customer's number is one of them.
-- **It's only done if a key is text,** and there are at least 2 rows to group for each row of the table. If it isn't known how many rows are left, a sample says so, if that's cheaper than finding equal rows for nothing.
+- **It's only done if a key is text,** and there are at least 2 rows to group for each row of the table. If it isn't known how many rows are left, a sample says so, if that's cheaper than finding equal rows for nothing. Otherwise, it's guessed from how many rows the filters left in the other tables. At first, it assumed that all rows are left, which made Q83 slower (17.1 instead of 15.1 ms).
 - **Not for** floats as keys, several sets of keys as in `ROLLUP`, and columns of the table that's read last.
 
 CPU time in ms, from the agent that built it:
@@ -478,7 +480,8 @@ CPU time in ms, from the agent that built it:
 
 The queries of TPC-DS ran on a busy machine, and with changes by others in between.
 
-- **The limit of 2 rows is a bit too careful for long texts:** with about one row for each row of the table, two long keys take 38 ms, and would take 30. For short ones, it's right.
+- **The limit of 2 rows is a bit too careful for long texts:** with about one row for each row of the table, two long keys take 38 ms, and would take 30. For short ones, 10 rows looked better in the grid, but that made Q87 slower (43.5 instead of 41.8 ms), and didn't help Q38. The numbers come from one grid on Graviton5.
+- **Q38 got about 4% slower,** 37.0 instead of 35.7 ms. Probably because each of its three parts takes a sample of its own, but nobody has checked that.
 
 ### Looking up by a unique part of a key
 

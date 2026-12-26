@@ -97,6 +97,35 @@ What's known about them:
 - **ClickBench's Q7** is `min` and `max` of a column. DataFusion takes them from the footers of the files.
 - **Q2c of the Join Order Benchmark, and TPC-DS's Q27, Q31, Q41, Q72 and Q83** weren't looked at.
 
+### What became of them
+
+An agent worked on these until 2026-12-26. Best of at least 10 runs in ms, on a quiet Graviton5 with 4 cores. Ours include starting a new process, which adds 1 to 2 ms, and DuckDB's don't:
+
+| Query | Before | Now | DuckDB | What was done, or what's missing |
+|---|---|---|---|---|
+| Q11 | 127.1 | 66.2 | 60 to 68 | [Groups by the row](20261224-joins-plan.md#grouping-by-the-row-of-a-table) of a table instead of 7 texts |
+| Q4 | 188.9 | 104.0 | 110 | The same |
+| Q54 | 27.3 | 12.6 | 14 | Joins a `UNION ALL` [without storing it](20261225-union-plan.md#as-built) |
+| Q31 | 39.5 | 33.8 | 32 | Filters should reach a `WITH` that's used several times |
+| Q95 | 63.0 | 61.5 | 26 | Only existence matters, and the outer rows should filter the subquery |
+| Q72 | 53.7 | 52.9 | 40 | A [chain of filters](20261225-optimizer-plan.md#what-follows-from-them) |
+| Q87 | 43.5 | 41.8 | 31 | Rows are stored before `EXCEPT` compares them |
+| Q38 | 34.8 | 37.3 | 28 | The same for `INTERSECT`. It got a bit slower |
+| Q83 | 15.2 | 15.0 | 12 | Unknown. Mostly a single thread works |
+| Q27 | 51.7 | 50.9 | 44 | A `WITH` with joins is calculated for each use |
+| The latest one before | 19.9 | 18.6 | 13 | It makes 750,000 pairs to keep 93,000, so it needs an as-of join |
+| Q41 | 8.4 | 8.4 | 6 | It compiles 142 kernels |
+| 2c of the Join Order Benchmark | 8.5 | 8.9 | 11 | Samples take a good part of it |
+| ClickBench's Q7 | 1.7 | 1.7 | 7 | Its files [don't say that their bounds are exact](20261223-file-formats.md#smallest-and-largest-values-are-only-bounds) |
+
+Together, they take 514 instead of 683 ms, and 1,302 instead of 1,903 ms of CPU time. DataFusion wasn't measured again.
+
+**Loose ideas,** from the same agent, and not measured:
+
+- **Compare the sides of `INTERSECT` and `EXCEPT` without storing them first.** In Q87 and Q38, we use less CPU time than DuckDB, but take 10 ms longer.
+- **Find out what Q83 waits for.** It takes 15 ms with 20 ms of CPU time, and DuckDB 12 with 25.
+- **Joins as sides of a `UNION ALL`,** without storing their results.
+
 ## Did older queries get slower?
 
 Not that we can tell. We compared 47 queries with the version from 3:00 in the morning, with both versions taking turns. 45 of them take 0.96 to 1.05 times as long as before. The other two were 8 and 10% slower at first, so they were repeated twice: one of them was noise, and `SELECT random, wide ... WHERE a < 100000 ORDER BY wide DESC LIMIT 100` is 3 to 4% slower, which is about as much as this comparison can show.

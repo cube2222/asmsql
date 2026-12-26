@@ -186,6 +186,18 @@ A statement is a list of [queries that read each other's results](20261225-subqu
 - **A result can also be passed on without storing it.** That's faster for large ones, but then its exact numbers aren't known before the rest is planned. It's an [experiment](20261226-stored-results.md#plan-two-experiments) for later, so nothing here should assume that every part ends with a stored result.
 - **What to run next is chosen for what we'd learn from it,** too. If two plans are close, and a small part would settle it, that one runs first. All plans need it anyway, so it's not wasted.
 
+### What the work on joins taught us
+
+From the agent that worked on the slower queries until 2026-12-26. The parts without a number are its judgement:
+
+- **Today's rule only decides about the next table.** What it assumes about later stages is a guess that leaves out filters. Relying on that gave worse orders, when small tables were read at the same time. So a plan needs an estimate and its filters for every stage.
+- **All uses of a `WITH` have to be looked at together:** whether it's calculated once or for each use, and which filters get in. In TPC-DS, that matters for Q4, Q11, Q27 and Q31.
+- **Q95 needs two things:** that only existence matters, and a subquery that's filtered by the rows that are left outside. With the first one alone, it's still slower than DuckDB, even if the query is written that way by hand.
+- **Which table comes last also decides how to group,** because [grouping by rows](20261224-joins-plan.md#grouping-by-the-row-of-a-table) only works for stored tables. So both have to be chosen together, and grouping before a join as well.
+- **Decisions cost something too.** A sample costs about as much as storing 150,000 rows, and finding rows with the same values about as much as storing 4 rows for each of them. Today, each decision counts that on its own, so a query with several parts pays several times. There should be one budget for the whole query.
+- **Some exact numbers are free after each table:** its rows, the most rows with the same key, and the ranges of its keys. Decisions that used these instead of estimates held.
+- **Where today's decisions are,** apart from the code that runs them: `Joins::at_once`, `Run::at_once`, `Joins::worth_grouping`, `Asked::grouped_rows`, and `Options::enough_known`.
+
 ### Within a part
 
 **The last part is often most of the work,** such as reading the largest table, looking up the others, and grouping. It consists of thousands of morsels, and each one only adds to the same groups or rows. So **each morsel can take another way,** and the result stays the same.

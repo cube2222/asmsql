@@ -56,6 +56,10 @@ fn conditions_about_keys() {
         "SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS n FROM a QUALIFY k = 3 AND n = 1 OR k = 5",
         "SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS n FROM a QUALIFY id > 3",
         "SELECT k, count(*) AS n FROM (SELECT k, m, count(*) AS c FROM a GROUP BY k, m) AS t GROUP BY k HAVING k < 5 AND count(*) > 1",
+        // Some functions of text need a table, and there's none after window functions.
+        "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY k % 3 ORDER BY sum(x) DESC, k, s) AS r FROM a GROUP BY k, s) AS t WHERE r <= 5 AND upper(n) LIKE 'O%'",
+        "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY k % 3 ORDER BY id) AS r FROM a) AS t WHERE r <= 5 AND replace(n, 'o', 'x') || r LIKE 'x%'",
+        "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY s ORDER BY id) AS r FROM a) AS t WHERE r <= 5 AND upper(n) LIKE 'O%'",
     ]);
 }
 
@@ -239,4 +243,73 @@ fn readers(random: &mut Random, tables: &[&str]) -> String {
 #[test]
 fn random_readers() {
     compare_without_each("readers", readers);
+}
+
+/// Functions of text over the rows of a table, of groups, of window functions and of other results, wherever a query can have an expression. Some of them make
+/// new texts or have kernels of their own, which isn't possible everywhere.
+fn functions_of_results(random: &mut Random, tables: &[&str]) -> String {
+    let table = *random.pick(tables);
+    let function = |of: &str, random: &mut Random| match random.below(16) {
+        0 | 1 => format!("upper({of})"),
+        2 => format!("lower({of})"),
+        3 => format!("replace({of}, 'o', '00')"),
+        4 => format!("regexp_replace({of}, '[aeiou]+', '_', 'g')"),
+        5 => format!("regexp_extract({of}, '[a-z]+ ([a-z]+)', 1)"),
+        6 => format!("({of} || '-' || {of})"),
+        7 => format!("substring({of}, 2, 4)"),
+        8 => format!("reverse({of})"),
+        9 => format!("lpad({of}, 5, '*')"),
+        10 => format!("('[1, \"' || {of} || '\"]')::JSON->>1"),
+        11 => format!("trim({of}, 'ox')"),
+        12 => format!("upper(substring({of}, 1, 3))"),
+        13 => format!("concat({of}, ' ', length({of}))"),
+        14 => format!("CASE WHEN {of} > 'o' THEN upper({of}) ELSE 'less' END"),
+        _ => of.to_string(),
+    };
+    let condition = |texts: &[&str], number: &str, random: &mut Random| {
+        let text = function(random.pick(texts), random);
+        match random.below(9) {
+            0 | 1 => format!("{number} <= 3"),
+            2 => format!("{text} LIKE '%O%'"),
+            3 => format!("{text} <> 'x'"),
+            4 => format!("length({text}) > 3"),
+            5 => format!("{text} IN ('ONE', 'one', 'x', '', '00ne')"),
+            6 => format!("({number} > 5 OR {text} > 'b')"),
+            7 => format!("{text} = {}", function(random.pick(texts), random)),
+            _ => format!("{text} IS NOT NULL"),
+        }
+    };
+    let conditions = |word: &str, texts: &[&str], number: &str, random: &mut Random| {
+        let all: Vec<String> = (0..random.below(4)).map(|_| condition(texts, number, random)).collect();
+        if all.is_empty() { String::new() } else { format!(" {word} {}", all.join(" AND ")) }
+    };
+    let of = function("s", random);
+    let partition = random.pick(&["", "PARTITION BY k ", "PARTITION BY s ", "PARTITION BY k % 3 "]);
+    let filter = conditions("WHERE", &["s"], "x", random);
+    let inner = match random.below(8) {
+        0 | 1 => format!("SELECT k, s AS t, sum(x) AS n, max({of}) AS u FROM {table}{filter} GROUP BY k, s{}", conditions("HAVING", &["s", "max(s)"], "count(*)", random)),
+        2 => format!("SELECT k, {of} AS t, x AS n, s AS u FROM {table}{filter}"),
+        3 => format!("SELECT k, s AS t, row_number() OVER ({partition}ORDER BY id) AS n, max({of}) OVER (PARTITION BY k) AS u FROM {table}{filter}"),
+        4 | 5 => format!("SELECT k, s AS t, rank() OVER ({partition}ORDER BY count(*) DESC, s) AS n, max({of}) AS u FROM {table}{filter} GROUP BY k, s{}", conditions("QUALIFY", &["s", "max(s)"], "count(*)", random)),
+        6 => format!("SELECT DISTINCT k, s AS t, m AS n, {of} AS u FROM {table} UNION ALL SELECT m, {of}, x, 'both' FROM {}", random.pick(tables)),
+        _ => format!("SELECT k, s AS t, id AS n, {of} AS u FROM {table} ORDER BY id LIMIT 30"),
+    };
+    let (first, second) = (function("t", random), function("u", random));
+    let filter = conditions("WHERE", &["t", "u"], "n", random);
+    match random.below(9) {
+        0 => format!("SELECT count(*), max({first}), count(DISTINCT {second}) FROM ({inner}) AS q{filter}"),
+        1 => format!("SELECT {first}, count(*), min({second}) FROM ({inner}) AS q{filter} GROUP BY 1{}", conditions("HAVING", &["max(u)"], "count(*)", random)),
+        2 => format!("SELECT k, {first}, {second} FROM ({inner}) AS q{filter}"),
+        3 => format!("SELECT k, n, t, u FROM ({inner}) AS q{filter} ORDER BY {first} DESC, {second}, k, n, t, u LIMIT 10"),
+        4 => format!("SELECT t, u, row_number() OVER (PARTITION BY {first} ORDER BY k, n, t, u) FROM ({inner}) AS q{filter}{}", conditions("QUALIFY", &["t", "u"], "row_number() OVER (PARTITION BY k ORDER BY n, t, u)", random)),
+        5 => format!("SELECT k, max({first}) FROM ({inner}) AS q{filter} GROUP BY k{}", conditions("HAVING", &["max(t)", "min(u)"], "count(*)", random)),
+        6 => format!("WITH q AS ({inner}) SELECT p.k, count(*), max({}) FROM q AS p JOIN q ON {} = {} AND p.k = q.k WHERE p.n < 9 GROUP BY p.k", function("q.u", random), function("p.t", random), function("q.t", random)),
+        7 => format!("WITH q AS ({inner}) SELECT {first}, n FROM q{filter} UNION ALL SELECT {second}, k FROM q WHERE n <= 2"),
+        _ => format!("SELECT {first} AS a, {second} AS b FROM ({inner}) AS q{filter} GROUP BY a, b"),
+    }
+}
+
+#[test]
+fn random_functions_of_results() {
+    compare_without_each("functions", functions_of_results);
 }

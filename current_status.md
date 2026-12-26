@@ -21,7 +21,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - Next: looking up by a part of a key that's unique by itself, `min` and `max` from footers, and maybe filters by other keys of a finished table.
    - Last: [reading stored results in small batches](research/20261226-stored-results.md#plan-reading-rows-in-small-batches), instead of turning all of their rows into columns first. Only if it turns out to be a proper improvement. (Kuba, 2026-12-26)
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
-7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`), since 23:41. Kuba agreed to the plan. The functions come first and get merged on their own, then `string_agg`. The agent pauses for the benchmark in 6.
+7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`), since 23:41. Kuba agreed to the plan. The functions are on `main` since 02:19, and `string_agg` is being tested by the agent. The agent pauses for the benchmark in 6.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
@@ -352,14 +352,15 @@ crates/compiler/            SQL → functions for the backend
   src/build/sets.rs             several sets of keys, as in `ROLLUP`: which one is made from which, and what's known about all of them together
   src/build/windows.rs          window functions over sorted rows, as calculations with the numbers of rows
   src/build/sides.rs            pipelines over several tables, for `UNION ALL`. `one_side.rs` is how to read one of them, if a join reads all of them as a single table
-  src/build/concat.rs           text that's put together
+  src/build/made.rs             columns that are made from several others, such as text that's put together
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
   src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables, and `links.rs` for joins that aren't inner ones
   src/pipeline.rs             pipelines as lists of loops, as plain data. Printable
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
-  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, `json/` for finding and checking JSON values, and `regex/` for regular expressions, from the pattern to the code
+  src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, one for each of the smaller functions (`capitalize.rs`, `find.rs`, `pad.rs`, `reverse.rs`, `trim.rs`), `row.rs` for functions of several values, `new.rs` for writing new strings, `json/` for finding and checking JSON values, and `regex/` for regular expressions, from the pattern to the code
   src/text/json.rs, json/       values in JSON: finding them, also several at once and right in a line (`find.rs`), turning them into other types (`convert.rs`), and checking text (`check.rs`)
+  src/math.rs                 `exp`, `ln`, `log10` and `power`
   src/calendar.rs             functions of dates, such as the year or the start of a month
   src/print.rs                how values look as text
   src/interpret.rs            slow interpreter for pipelines

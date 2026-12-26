@@ -429,15 +429,33 @@ There are four instead of the [two that were planned](#the-tables). Which one it
 
 ### Small tables at the same time
 
-**Built** on 2026-12-25. A small table keeps only one thread busy, so several of them are read at once. A table only joins the others if all of this is true:
+**Built** on 2026-12-25, with a better rule since the day after. A small table keeps only one thread busy, so several of them are read at once. A table only joins the others if all of this is true:
 
 - **Only one thread could read it,** because it's a single piece of work.
 - **No table that's finished, or read at the same time, could filter it.**
-- **The last table has at least 8 times as many rows,** so that storing the small one is right in any case. The 8 is a guess.
+- **The last table has at least 8 times as many rows,** so that storing the small one is right in any case. With 2 instead of 8, some queries were a bit faster, but a single thread could also have to store a million rows for nothing. Remote tables don't need this condition, because most of the time goes into waiting there.
+- **The footer doesn't rule out all rows of the first one.** Then the query is probably done after it.
 
-If one of them fails or has no rows, the ones after it in the usual order are cancelled. So the outcome never depends on which thread is faster. Without the last two rules, tables were stored that should have been filtered first, and queries such as TPC-DS's Q83 took more CPU time.
+If one of them fails or has no rows, the ones after it in the usual order are cancelled. So the outcome never depends on which thread is faster.
 
-**For local files, it hardly helps so far:** a join with three small tables takes 7.7 instead of 7.8 ms. If the first of them is empty, it even takes 1.2 instead of 0.95 ms, because the others have started already, and their code was compiled for nothing. (Median of 80 runs, on a Graviton5 with 4 cores) So unless other queries gain clearly, it will only stay on for remote files, where every table waits for its own requests.
+Best of 12 runs in ms on a quiet Graviton5 with 4 cores, with only this turned on and off, from the agent that built it. The CPU time stays the same:
+
+| | One by one | At once |
+|---|---|---|
+| TPC-DS's Q33 | 16.2 | 13.9 |
+| Q25 | 17.6 | 15.8 |
+| Q29 | 21.8 | 19.6 |
+| Q64 | 55.6 | 50.2 |
+| Q17 | 21.8 | 20.0 |
+| Q72 | 55.9 | 52.7 |
+| Q26 | 12.5 | 11.8 |
+| Q83 | 16.7 | 17.0 |
+| Three tables with 1,000 rows | 2.8 | 2.5 |
+| Three tables with 100,000 rows | 9.4 | 8.2 |
+| The first one is empty, which nobody knew | 1.0 | 1.2 |
+
+- **Three remote tables take about as long as one.** That was only tested with a storage that waits 50 ms for each read.
+- **The last row is the price.** The others have started already, and their code was compiled for nothing.
 
 ### Grouping by the row of a table
 

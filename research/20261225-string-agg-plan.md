@@ -2,7 +2,7 @@
 
 Kuba asked for these on 2026-12-25, after [SQLStorm](20261225-optimizer-plan.md#how-we-dont-overfit) had shown that they're missing.
 
-**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). It's built after window functions and `ROLLUP`, and before cleanups and the optimizer. The design is from Claude.
+**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). The [functions](#the-functions-as-built) are built since 2026-12-26, and `string_agg` is being tested. The design is from Claude.
 
 ## What queries use
 
@@ -94,6 +94,37 @@ All of them become [generated code](../clarifications.md#code-generation), witho
 
 - **Functions of a dictionary's entries** only run once for each entry, as for the ones that exist.
 - **`exp`, `ln` and `power`** have to be right up to the last digit or two. Other engines call the C library for that, so results can differ in the last digit.
+
+## The functions, as built
+
+**All of them work** since 2026-12-26, also in filters, keys of joins and groups, and windows. Added to the list were `FETCH FIRST 10 ROWS ONLY`, which 175 of the open queries use instead of `LIMIT`, and `^` as a power.
+
+- **`exp`, `ln`, `log10` and `power` are our own,** with SIMD for two floats at once and without branches. They're at most 0.62 units of the last digit away from the exact results, over 20,000 random numbers, where 0.5 would be perfect. The code is written once, for machine code and for Rust, so both return the same bits. The logarithm is calculated as the sum of two floats, because `power` multiplies its error by up to 700.
+- **If all values but the first are constants,** the function has code of its own for these, and runs while the column is read, once for each entry of a dictionary. Otherwise, all values of a batch are calculated first, and then a kernel goes through the rows.
+- **What Claude chose:**
+  - `now()` and `current_date` are in UTC, and the same everywhere in a statement.
+  - `sign` returns an `INTEGER`, and `sqrt`, `exp`, `ln`, `log10` and `power` always a `DOUBLE`.
+  - The characters for `trim` have to be constant.
+  - `^` comes before `*`, as in PostgreSQL.
+  - Without a result, such as for `sqrt(-1)`, there's no error if another value is null.
+  - `repeat` fails for more than 1 GB, as in PostgreSQL.
+- **Not supported:** `FETCH FIRST ... WITH TIES` or `PERCENT`, and `WITH RECURSIVE` for queries that use themselves, which has its [own plan](20261225-recursive-plan.md).
+
+**After that, 3,549 of the 4,713 open queries of SQLStorm** can be planned. What the others need:
+
+| | Queries |
+|---|---|
+| `string_agg` | 773 |
+| `WITH RECURSIVE` that uses itself | 294 |
+| `array_agg` | 50 |
+| `LIKE` with a pattern from a column | 11 |
+| `random()` | 5 |
+| `date(x)`, which comes with `string_agg` | 3 |
+| Everything else | 28 |
+
+**A bug that this fixed:** with only a `LIMIT`, and a function of text that's put together, such as `upper('n' || (n * 2))`, an error in one row could make the function read text from an earlier batch, whose memory may be gone. It was never seen to crash.
+
+**Not measured yet.**
 
 ## Not included
 

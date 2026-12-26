@@ -2,6 +2,15 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 02:19: small functions
+
+- **About 25 new functions,** such as `trim`, `replace`, `left`, `position`, `concat_ws`, `split_part`, `greatest`, `power`, `ln` and `now()`, and `FETCH FIRST 10 ROWS ONLY`. ([List and details](research/20261225-string-agg-plan.md#the-functions-as-built))
+- **`exp`, `ln` and `power` are our own code,** with SIMD, and at most 0.62 units of the last digit off.
+- **3,549 of the 4,713 open queries of SQLStorm** can be planned now. 773 of the others need `string_agg`, which is being tested.
+- **A possible use of freed memory is fixed,** with an error in a function of text that's put together, and only a `LIMIT`. It was never seen to crash.
+- **Two large jobs run at a time** on this machine since 01:24, after you noticed the idle cores.
+- **All 515 tests pass,** and it's pushed.
+
 ## 2026-12-26, 00:57: `ROLLUP` is finished
 
 - **The rare crash is fixed.** It was on `main` for two hours, and never gave a wrong result. It came up because the agent put mistakes into its code on purpose, and then wrote tests for those that nobody had noticed.

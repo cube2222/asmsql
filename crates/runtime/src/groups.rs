@@ -20,6 +20,7 @@
 //! until the result is there. After that, only the addresses move around.
 
 mod early;
+pub mod before;
 mod running;
 
 use crate::{
@@ -630,16 +631,26 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
+    /// Whether the table gets larger if there's no room for this many groups.
+    fn can_grow(&self, most: usize) -> bool {
+        self.table.bytes() * 2 <= self.table_size || self.table.slots < 2 * most
+    }
+
+    /// Whether few of the rows share a group with others in the table.
+    fn few_share(&self) -> bool {
+        self.table.used * 100 >= self.rows * self.shared.options.groups.few_shared
+    }
+
     /// Makes room for this many groups in the table, or decides not to use it for a while.
     fn full(&mut self, most: usize) -> Result<()> {
         let options = &self.shared.options.groups;
-        if self.table.bytes() * 2 <= self.table_size || self.table.slots < 2 * most {
+        if self.can_grow(most) {
             return self.shared.grow(&mut self.table, Part::ALL, &mut self.pieces);
         }
         self.was_full = true;
-        let few_share = self.table.used * 100 >= self.rows * options.few_shared;
+        let few_share = self.few_share();
         // If few rows share a group, partitions could still have far fewer groups, and all others would have more to do without them.
-        if self.shared.grouping.passes_on && !few_share {
+        if self.shared.grouping.passes_on && !few_share && !self.shared.next.is_empty() {
             return self.pass_on();
         }
         let Collector { shared, table, .. } = self;

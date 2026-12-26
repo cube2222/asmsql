@@ -1,7 +1,7 @@
 //! Groups by the rows of stored tables instead of by their columns, see [`ByRow`].
 
 use super::{
-    JoinOptions, KeyFilters, LastTable, Run, Stored,
+    JoinOptions, KeyFilters, Run, Stored,
     building::Building,
     index::Index,
     joined::{Combinations, JoinedBatch, Sources},
@@ -31,7 +31,7 @@ impl Run<'_> {
             table.find_same_rows(&columns, joins.can_be_missing(rows.table), options, memory, cancel)?;
         }
         let last = joins.last_stage(stage, &self.finished, options.groups.hash_mask, false, Some(by_row))?;
-        let groups = engine.run(&LastTable { run: self, stage, last: &last }, &[(&last.pipelines, options.filtering)], memory, cancel)?;
+        let groups = self.last(stage, &last, Some(by_row))?;
         let columns = by_row.columns();
         let outputs: Vec<usize> = (0..columns.len()).collect();
         let _reservation = memory.reserve(groups.len() * columns.iter().map(|column| column.ty.stored().width() + 1).sum::<usize>())?;

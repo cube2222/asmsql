@@ -16,6 +16,10 @@ pub struct JoinedColumns<'a> {
     _reservations: Vec<Reservation<'a>>,
 }
 
+// The pointers are to columns of the stored tables, which nobody changes.
+unsafe impl Sync for JoinedColumns<'_> {}
+unsafe impl Send for JoinedColumns<'_> {}
+
 impl<'a> JoinedColumns<'a> {
     pub fn new(columns: &[JoinedColumn], stored: &Stored, memory: &'a QueryMemory) -> Result<Self> {
         let (mut results, mut reservations) = (vec![], vec![]);

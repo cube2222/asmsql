@@ -41,11 +41,12 @@ use super::{
     states::{Extreme, Kept, Key, State, Stored, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, Facts, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::with_sorted_texts};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::with_sorted_texts};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
-pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask: u32, running: Option<RunningKey>) -> Result<Grouped> {
+/// If the rows are groups already, `early` says what they have.
+pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask: u32, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Grouped> {
     let mut levels: Vec<Level> = vec![];
     let mut facts = table.facts();
     let mut sorted = vec![];
@@ -88,7 +89,7 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
     order.sort_by_key(|number| stages[*number]);
     let place = |number: usize| order.iter().position(|other| *other == number).expect("all of them are there");
 
-    let scan: Vec<Ways<OverTable>> = from_table.iter().map(|number| levels[*number].over_table(table, None, hash_mask)).collect();
+    let scan: Vec<Ways<OverTable>> = from_table.iter().map(|number| levels[*number].over(table, None, early, hash_mask)).collect();
     let results = ends.iter().map(|end| output::of_groups(levels[*end].complete(), ending));
     let (mut rows, others): (Vec<Pipeline>, Vec<_>) = results.map(|(rows, table, output)| (rows, (table, output))).unzip();
     let can_fail = others.iter().any(|(_, output)| output.can_fail);
@@ -114,6 +115,131 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
         SortedGroups { to: place(to), rows, ..sorted }
     }).collect();
     Ok(Grouped { scan, sorted, groupings, enough, table: group_table, output })
+}
+
+/// What the rows of a table have for the states of a grouping if they are groups themselves, see [`early`].
+pub struct EarlyStates {
+    states: Vec<(State, EarlyState)>,
+}
+
+enum EarlyState {
+    /// All of its numbers.
+    Numbers(Vec<Expr>),
+    /// The smallest or largest value. It can't be merged as it is, because other bounds may be known about the rows of the grouping.
+    Value(Expr),
+}
+
+impl EarlyStates {
+    fn origin(&self, state: &State) -> Origin {
+        match self.states.iter().find(|(other, _)| other == state) {
+            Some((_, EarlyState::Numbers(columns))) => Origin::Columns(columns.clone()),
+            Some((_, EarlyState::Value(value))) => Origin::Value(value.clone()),
+            None => unreachable!("the groups have all states"),
+        }
+    }
+}
+
+/// What groups need to have so that their rows don't have to be looked at again: everything that the groupings keep that get the rows of a table.
+/// `None` if that's not possible.
+pub fn needed_states(queries: &[Query], facts: &Facts) -> Option<Vec<State>> {
+    let mut levels = vec![];
+    let added = Level::add(queries.first()?.clone(), facts, &mut levels).ok()?;
+    let mut states: Vec<State> = vec![];
+    for state in added.first.iter().flat_map(|number| levels[*number].stored.states.iter()).map(|kept| kept.state.clone()) {
+        // The addresses of texts are only right for as long as the batch is there.
+        if matches!(state, State::ExtremeText { .. } | State::Texts { .. }) {
+            return None;
+        }
+        if !states.contains(&state) {
+            states.push(state);
+        }
+    }
+    added.values.is_empty().then_some(states)
+}
+
+/// Groups that are made of the rows of a table before anything else happens with them. They are rows of another table then.
+pub struct EarlyGroups {
+    pub ways: Ways<OverTable>,
+    pub grouping: Grouping,
+    /// Makes the rows from the groups.
+    pub rows: Pipeline,
+    /// Where its columns are in these.
+    pub columns: Vec<(usize, OutputColumn)>,
+    pub width: usize,
+}
+
+/// The columns that such a table has for some states, starting with this number. `own` makes something about the rows of the table that's grouped from the
+/// expressions of the states. The facts are about these rows.
+pub fn early_states(states: &[State], first: usize, own: &dyn Fn(&Expr) -> Expr, facts: &Facts) -> (EarlyStates, Vec<Column>) {
+    let mut columns = vec![];
+    let mut add = |ty: Type, nullable: bool| {
+        columns.push(Column::any(ty, nullable));
+        Expr::column(first + columns.len() - 1, ty)
+    };
+    let state = |state: &State| {
+        let early = match state {
+            State::Extreme { value, .. } => EarlyState::Value(add(value.ty, facts.bounds(&own(value)).nullable)),
+            state => EarlyState::Numbers(state.fields(facts).into_iter().map(|(ty, _)| add(number_type(ty), false)).collect()),
+        };
+        (state.clone(), early)
+    };
+    let states = states.iter().map(state).collect();
+    (EarlyStates { states }, columns)
+}
+
+/// What a field is as a column. Only its bits matter.
+fn number_type(ty: FieldType) -> Type {
+    if ty.width() == 4 { Type::Int32 } else { Type::Int64 }
+}
+
+/// Makes these groups. The table is the one with the rows, `columns` are its columns that something else needs, and the columns with states get the numbers
+/// from `first` on.
+pub fn early(table: &mut Table, facts: &Facts, columns: &[usize], states: &[State], own: &dyn Fn(&Expr) -> Expr, first: usize, hash_mask: u32) -> Result<EarlyGroups> {
+    let keys: Vec<Expr> = columns.iter().map(|number| Expr::column(*number, facts.columns[*number].ty)).collect();
+    let extreme = |state: &State| match state {
+        State::Extreme { value, largest } => Some(if *largest { Aggregate::Max(own(value)) } else { Aggregate::Min(own(value)) }),
+        _ => None,
+    };
+    let query = Query { keys, sets: vec![], aggregates: states.iter().filter_map(extreme).collect(), having: None };
+    let mut kept = self::states(&query, facts);
+    let others: Vec<Option<State>> = states.iter().map(|state| extreme(state).is_none().then(|| state.map(own))).collect();
+    for state in others.iter().flatten() {
+        if !kept.contains(state) {
+            kept.push(state.clone());
+        }
+    }
+    let stored = Stored::grouped(&query.keys, kept, facts, &[State::Rows])?;
+    let level = Level { query, facts: facts.clone(), stored, view: None, is_part: true, next: vec![] };
+    let ways = level.over_table(table, None, hash_mask);
+
+    let mut steps = Steps::default();
+    let mut groups = Groups::new(&mut steps, level.complete());
+    let (mut cells, mut places) = (vec![], vec![]);
+    for (position, number) in columns.iter().enumerate() {
+        let values = groups.column(&mut steps, position);
+        places.push((*number, output::add_cells(&mut steps, &mut cells, facts.columns[*number].ty, &values[..1])));
+    }
+    let (mut next, mut extremes) = (first, columns.len()..);
+    for (state, other) in states.iter().zip(&others) {
+        match other {
+            None => {
+                let values = groups.column(&mut steps, extremes.next().expect("there's no end"));
+                let ty = state.exprs()[0].ty;
+                places.push((next, output::add_cells(&mut steps, &mut cells, ty, &values[..1])));
+                next += 1;
+            }
+            Some(state) => for field in level.stored.fields(state).expect("it's kept") {
+                let value = steps.add(|out| Step::Field { out, field });
+                places.push((next, output::add_cells(&mut steps, &mut cells, number_type(level.stored.layout.fields[field].ty), &[value])));
+                next += 1;
+            },
+        }
+    }
+    let width = cells.len();
+    steps.push(Step::Output { cells });
+    let rows = Pipeline { layout: level.stored.layout.clone(), loops: vec![steps.build(Input::Slots)], ..Pipeline::default() };
+    let grouping = Grouping { passes_on: true, ..level.grouping(&[], &|number| number, hash_mask, None) };
+    Ok(EarlyGroups { ways, grouping, rows, columns: places, width })
 }
 
 /// A grouping, before its pipelines are made.
@@ -359,10 +485,14 @@ impl Level {
 
     /// Adds the rows of a table. They can also be parts of groups.
     fn over_table(&self, table: &mut Table, parts: Option<&Parts>, hash_mask: u32) -> Ways<OverTable> {
+        self.over(table, parts, None, hash_mask)
+    }
+
+    fn over(&self, table: &mut Table, parts: Option<&Parts>, early: Option<&EarlyStates>, hash_mask: u32) -> Ways<OverTable> {
         self.ways(|way| {
             table.over_table(&self.stored.layout, |table| {
                 let input = Input::Buffer { filtered: table.is_filtered() };
-                let mut builder = Builder { source: &mut Rows { table, parts }, facts: &self.facts, stored: &self.stored, hash_mask };
+                let mut builder = Builder { source: &mut Rows { table, parts, early }, facts: &self.facts, stored: &self.stored, hash_mask };
                 let mut loops = vec![builder.hashes()];
                 let mut steps = Steps::default();
                 let hash = steps.add(Step::BufferedHash);
@@ -515,6 +645,10 @@ pub enum Origin {
     Values,
     /// The row is a part of a group, which already has it in these fields.
     Fields(Range<usize>),
+    /// The same, but these are columns.
+    Columns(Vec<Expr>),
+    /// It's calculated from this value of the row instead.
+    Value(Expr),
     /// The row makes no difference for it.
     None,
 }
@@ -534,6 +668,7 @@ impl Parts {
 struct Rows<'r, 't> {
     table: &'r mut Table<'t>,
     parts: Option<&'r Parts>,
+    early: Option<&'r EarlyStates>,
 }
 
 impl Source for Rows<'_, '_> {
@@ -546,7 +681,10 @@ impl Source for Rows<'_, '_> {
     }
 
     fn origin(&self, state: &State) -> Origin {
-        self.parts.map_or(Origin::Values, |parts| parts.origin(state))
+        match self.early {
+            Some(early) => early.origin(state),
+            None => self.parts.map_or(Origin::Values, |parts| parts.origin(state)),
+        }
     }
 }
 
@@ -661,9 +799,12 @@ impl<S: Source> Builder<'_, S> {
 
     /// The state of a group that only has the current row. `None` if it's the one without any rows.
     fn state_of_row(&mut self, steps: &mut Steps, state: &State) -> Option<Vec<Value>> {
+        let mut other = None;
         match self.source.origin(state) {
             Origin::Values => {}
             Origin::Fields(range) => return Some(fields(steps, range)),
+            Origin::Columns(columns) => return Some(columns.iter().map(|column| self.source.expression(steps, column)).collect()),
+            Origin::Value(value) => other = Some(value),
             Origin::None => return None,
         }
         let value = match state {
@@ -691,7 +832,10 @@ impl<S: Source> Builder<'_, S> {
             }
             State::Extreme { value: expr, largest } => {
                 let bounds = self.facts.bounds(expr);
-                let value = self.value(steps, expr);
+                let value = match &other {
+                    Some(other) => self.source.expression(steps, other),
+                    None => self.value(steps, expr),
+                };
                 let start = steps.constant(Extreme::new(bounds, *largest).start, Type::Int64);
                 let (left, right) = if *largest { (value, start) } else { (start, value) };
                 let distance = steps.add_bounded(Bounds { nullable: bounds.nullable, ..Bounds::ANY }, |out| Step::Arithmetic {

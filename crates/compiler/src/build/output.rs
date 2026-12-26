@@ -313,7 +313,7 @@ fn row(steps: &mut Steps, ending: &Ending, column: &mut ColumnStep, bounds: &dyn
 }
 
 /// Adds the number of a value to a row, or both of them if it's text, and whether it's null if it can be.
-fn add_cells(steps: &mut Steps, cells: &mut Vec<Value>, ty: Type, values: &[Value]) -> OutputColumn {
+pub fn add_cells(steps: &mut Steps, cells: &mut Vec<Value>, ty: Type, values: &[Value]) -> OutputColumn {
     let (first, mut present) = (cells.len(), None);
     for &value in values {
         let nullable = steps.bounds(value).nullable;
@@ -402,7 +402,7 @@ impl<'a> Groups<'a> {
         of_columns(steps, input, &mut |steps, number| self.column(steps, number))
     }
 
-    fn column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
+    pub fn column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
         let Some(view) = self.of.view else { return self.own_column(steps, number) };
         if let Some(known) = self.viewed[number] {
             return known;

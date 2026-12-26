@@ -20,6 +20,7 @@ mod random_files;
 mod random_snappy;
 mod random_zstd;
 mod real_files;
+mod record;
 mod s3;
 mod s3_server;
 mod sets;

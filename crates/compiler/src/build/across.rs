@@ -58,7 +58,7 @@ impl Joins {
     }
 
     /// The conditions that a stage checks, for the columns of all tables.
-    fn checks(&self, stage: &Stage, finished: &[Finished]) -> Vec<Expr> {
+    pub(super) fn checks(&self, stage: &Stage, finished: &[Finished]) -> Vec<Expr> {
         // What an earlier stage of the same table has checked.
         let before = stage.again.then(|| self.all_checks(&find(stage.table, finished).stage, finished)).unwrap_or_default();
         self.all_checks(stage, finished).into_iter().filter(|condition| !before.contains(condition)).collect()

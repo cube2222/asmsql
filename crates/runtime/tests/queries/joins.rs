@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{AtOnce, ByRows, Cancel, Engine, Error, Filtering, GroupOptions, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
+use runtime::{AtOnce, ByRows, Cancel, Engine, Error, Filtering, GroupOptions, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -51,7 +51,11 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     // Groups by rows wherever that's possible, or never.
     options.push(("grouped by rows".into(), JoinOptions { by_row: ByRows::Always, ..default.clone() }, Filtering::Adaptive));
     options.push(("grouped by rows, bad hashes".into(), JoinOptions { by_row: ByRows::Always, rule: random_rule(seed + 40), hash_mask: 0xc000_0000_0000_001f, ..default.clone() }, Filtering::First));
-    options.push(("never grouped by rows".into(), JoinOptions { by_row: ByRows::Never, ..default }, Filtering::Adaptive));
+    options.push(("never grouped by rows".into(), JoinOptions { by_row: ByRows::Never, ..default.clone() }, Filtering::Adaptive));
+    // Groups before the last lookups wherever that's possible, or for some of the batches.
+    options.push(("groups first".into(), JoinOptions { groups_first: GroupsFirst::Always, ..default.clone() }, Filtering::Adaptive));
+    options.push(("groups first, by rows".into(), JoinOptions { groups_first: GroupsFirst::Always, by_row: ByRows::Always, rule: random_rule(seed + 50), ..default.clone() }, Filtering::First));
+    options.push(("groups first now and then".into(), JoinOptions { groups_first: GroupsFirst::Random(seed), rule: random_rule(seed + 60), ..default }, Filtering::AnyOrder));
     let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
     options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect()
 }
@@ -354,7 +358,8 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
             let b = random.pick(of);
             last = Some(if random.below(2) == 0 { (left.clone(), a, of) } else { (right.clone(), b, of) });
             // Text can also be calculated, on one side or on both.
-            let of_text = |name: &str, column: &str, random: &mut Random| match random.below(4) {
+            let of_text = |name: &str, column: &str, random: &mut Random| match random.below(5) {
+                3 => format!("coalesce({name}.{column}, 'key 3')"),
                 0 => format!("upper({name}.{column})"),
                 1 => format!("{name}.{column} || '!'"),
                 2 => format!("CASE WHEN {name}.v % 3 = 0 THEN 'key 3' ELSE {name}.{column} END"),

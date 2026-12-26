@@ -1,6 +1,7 @@
 //! Makes pipelines from a plan.
 
 mod across;
+mod early;
 pub(crate) mod filter;
 mod groups;
 mod joins;
@@ -18,10 +19,12 @@ mod totals;
 mod windows;
 
 use crate::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
+pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
+use groups::EarlyStates;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};
 use steps::Steps;
@@ -43,9 +46,8 @@ impl Pipelines {
     pub(crate) fn with_running(plan: &Plan, hash_mask: u32, running: Option<RunningKey>) -> Result<Pipelines> {
         let Plan::Scan { facts, .. } = plan.source() else { unreachable!("the front end starts with a table") };
         let parts = Parts::of(plan)?;
-        let can_fail = parts.filter.is_some_and(|filter| filter.can_fail(&|number| facts.of(number)));
-        let filter = parts.filter.cloned().into_iter().chain(parts.present(can_fail)).reduce(Expr::and);
-        parts.build(Table::new(facts, filter.as_ref()), hash_mask, running)
+        let table = parts.table(facts);
+        parts.build(table, hash_mask, running, None)
     }
 }
 
@@ -92,13 +94,26 @@ impl<'a> Parts<'a> {
         self.queries.first().and_then(Query::only_value).filter(|_| !filter_can_fail).map(|value| value.clone().is_null().negated())
     }
 
-    fn build(self, mut table: Table, hash_mask: u32, running: Option<RunningKey>) -> Result<Pipelines> {
+    /// The table that all of it is about, with these rows.
+    fn table<'t>(&self, facts: &'t Facts) -> Table<'t> {
+        let can_fail = self.filter.is_some_and(|filter| filter.can_fail(&|number| facts.of(number)));
+        let filter = self.filter.cloned().into_iter().chain(self.present(can_fail)).reduce(Expr::and);
+        Table::new(facts, filter.as_ref())
+    }
+
+    /// Whether it adds up all rows without grouping any.
+    fn is_total(&self) -> bool {
+        matches!(&self.queries[..], [query] if query.keys.is_empty() && query.sets.is_empty() && !query.has_values_of_its_own())
+    }
+
+    fn build(self, mut table: Table, hash_mask: u32, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Pipelines> {
+        let is_total = self.is_total();
         let Parts { queries, ending, .. } = self;
         let limit = ending.limit;
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
-            [query] if query.keys.is_empty() && query.sets.is_empty() && !query.has_values_of_its_own() => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
-            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask, running)?)),
+            [query] if is_total => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
+            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask, running, early)?)),
         };
         let output = kind.output();
         if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {

@@ -39,7 +39,7 @@ mod zstd;
 pub use batch::Filtering;
 pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
-pub use joins::{JoinOptions, JoinedRows, KeyFilters, Tables};
+pub use joins::{GroupsFirst, JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};

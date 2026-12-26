@@ -37,15 +37,17 @@ mod parts;
 mod places;
 mod store;
 mod table;
+mod ways;
 #[cfg(test)]
 mod tests;
 
 pub use filter::KeyFilters;
 pub use index::Tables;
 pub use lookup::{KeyKernel, Lookup, LookupBuffers};
+pub use ways::GroupsFirst;
 
 use crate::{
-    ColumnType, Engine, Error, Input, Part, Result, Rows, Table,
+    ColumnType, groups, Engine, Error, Input, Part, Result, Rows, Table,
     batch::{Batch, Filtering, Filters, TextKernels},
     limit::{QueryMemory, Reservation},
     memory::{self, StoredValues},
@@ -54,7 +56,7 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, LastStage, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
+use compiler::{AtOnce, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
 use copies::Copies;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
@@ -63,6 +65,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use store::Kept;
+use ways::Lazy;
 use table::{Layout, StoredColumn, StoredTable};
 
 /// How queries with joins run. Anything but the default is only for tests and experiments.
@@ -83,6 +86,7 @@ pub struct JoinOptions {
     pub filters_early: bool,
     pub at_once: AtOnce,
     pub by_row: ByRows,
+    pub groups_first: GroupsFirst,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
@@ -99,6 +103,7 @@ impl Default for JoinOptions {
             filters_early: true,
             at_once: AtOnce::default(),
             by_row: ByRows::default(),
+            groups_first: GroupsFirst::default(),
             hash_mask: u64::MAX,
         }
     }
@@ -163,7 +168,7 @@ impl Engine {
                 JoinStep::Last(stage) => {
                     cancel.note(|| format!("  {} comes last", run.describe(&stage)));
                     let last = joins.last_stage(&stage, &run.finished, self.options.groups.hash_mask, *running, None)?;
-                    return self.run(&LastTable { run: &run, stage: &stage, last: &last }, &[(&last.pipelines, self.options.filtering)], memory, cancel);
+                    return run.last(&stage, &last, None);
                 }
                 JoinStep::Mark(stage) => {
                     let table = stage.marks.expect("it marks its rows");
@@ -203,6 +208,25 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// Runs the last stage, with or without groups before the lookups.
+    fn last(&self, stage: &Stage, last: &LastStage, by_row: Option<&ByRow>) -> Result<Rows> {
+        let options = &self.engine.options;
+        let rows = self.joins.tables[stage.table].facts.estimated_rows.0;
+        let early = match options.joins.groups_first {
+            GroupsFirst::Never => None,
+            GroupsFirst::Adaptive if rows < ways::ENOUGH_ROWS => None,
+            _ => self.joins.early_stage(stage, &self.finished, options.groups.hash_mask, by_row, last),
+        };
+        let stop = Stop::new(self.cancel);
+        let shared = early.as_ref().map(|early| ways::early(early, options, self.memory, &stop, rows));
+        let pipelines = [&last.pipelines].into_iter().chain(early.as_ref().map(|early| &early.last.pipelines));
+        let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.map(|pipelines| (pipelines, options.filtering)).collect();
+        let input = LastTable { run: self, stage, last, early: early.as_ref().zip(shared.as_ref()) };
+        let rows = self.engine.run(&input, &pipelines, self.memory, self.cancel)?;
+        shared.iter().for_each(|shared| shared.choice.note(self.cancel));
+        Ok(rows)
+    }
+
     fn names_of(&self, tables: impl IntoIterator<Item = usize>) -> String {
         tables.into_iter().map(|table| self.names[table].as_str()).collect::<Vec<_>>().join(", ")
     }
@@ -366,10 +390,67 @@ struct LastTable<'a> {
     run: &'a Run<'a>,
     stage: &'a Stage,
     last: &'a LastStage,
+    /// If its rows can also be grouped before they are looked up.
+    early: Option<(&'a EarlyStage, &'a ways::Early<'a>)>,
+}
+
+impl LastTable<'_> {
+    /// Chooses between both ways for every few batches.
+    fn read_both_ways<S: Sink + Send>(&self, early: &EarlyStage, shared: &ways::Early, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
+        let run = self.run;
+        if self.is_impossible(&self.last.scan) {
+            return Ok(vec![start()?]);
+        }
+        let functions = TextKernels::new(&self.last.pipelines.scan.columns);
+        let copies = Copies::new(self.last, &functions, &run.stored, run.memory)?;
+        let across = JoinedColumns::new(&self.last.scan.joined, &run.stored, run.memory)?;
+        let filters = run.filters(&self.last.scan, &across, copies.reads())?;
+        let ways = [&early.ways.aggregate, &early.ways.partition_rows];
+        let early_across = JoinedColumns::new(&early.scan.joined, &run.stored, run.memory)?;
+        let early_filters = match &early.scan.lookups[..] {
+            [] => Filters::new(&early.scan, ways, run.engine.options.filtering),
+            _ => run.filters(&early.scan, &early_across, ways.iter().flat_map(|way| way.left.reads()).collect())?,
+        };
+        // What the groups go through after that.
+        let after_functions = TextKernels::new(&early.last.pipelines.scan.columns);
+        let (after_copies, after_across, after_filters) = (Lazy::default(), Lazy::default(), Lazy::default());
+        let new_after = || {
+            let copies: &Copies = after_copies.get(|| Copies::new(&early.last, &after_functions, &run.stored, run.memory))?;
+            let across: &JoinedColumns = after_across.get(|| JoinedColumns::new(&early.last.scan.joined, &run.stored, run.memory))?;
+            let filters: &Filters = after_filters.get(|| run.filters(&early.last.scan, across, copies.reads()))?;
+            Ok(copies::Worker::new(copies, Batch::new(filters, &early.last.scan.columns), stop, None))
+        };
+        let new_worker = || {
+            let usual = copies::Worker::new(&copies, Batch::new(&filters, &self.last.scan.columns), stop, Some(start()?));
+            ways::Worker::new(shared, &early_filters, usual, &new_after)
+        };
+        let mut workers = run.engine.scan(&run.tables[self.stage.table], &early.scan, Part::All, stop, new_worker)?;
+        workers.iter_mut().try_for_each(|worker| worker.finish())?;
+        if !workers.iter().any(|worker| worker.has_groups()) {
+            return Ok(workers.into_iter().map(ways::Worker::into_rest).collect());
+        }
+        let workers = workers.into_iter().map(ways::Worker::into_groups).collect::<Result<Vec<_>>>()?;
+        let another = || {
+            let mut after = new_after()?;
+            after.inner = Some(start()?);
+            after.inner.start_table(1);
+            Ok(after)
+        };
+        let done = groups::before::finish(&shared.groups, workers, stop, another, |after, columns, rows| unsafe { after.batch(columns, rows) })?;
+        Ok(done.into_iter().map(|after| after.inner.expect("nothing else has it anymore")).collect())
+    }
+
+    /// Whether nothing can have a match.
+    fn is_impossible(&self, scan: &Scan) -> bool {
+        scan.lookups.iter().any(|lookup| lookup.keeps == Keeps::Matched && find(&self.run.stored, lookup.table).index.keys == 0)
+    }
 }
 
 impl Input for LastTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
+        if let Some((early, shared)) = self.early {
+            return self.read_both_ways(early, shared, stop, start);
+        }
         let (run, LastStage { scan, pipelines, rest_of, running, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns);
         let copies = Copies::new(self.last, &functions, &run.stored, run.memory)?;

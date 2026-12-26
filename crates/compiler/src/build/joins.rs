@@ -177,7 +177,7 @@ impl Joins {
         let running = running.map(|(_, stage)| stage);
         // Then all rows with the same matches are the same.
         let is_needed = |source: &ColumnSource| matches!(source, ColumnSource::Scan(_) | ColumnSource::Lookup(_));
-        let is_only_there = self.is_only_there(stage.table) && !self.tables.iter().any(|table| table.keeps_order) && !sources.iter().any(is_needed);
+        let is_only_there = self.is_only_there(stage.table) && !sources.iter().any(is_needed);
         let once = is_only_there && links.is_empty() && rest_of.is_none() && matches.len() == 1;
         Ok(LastStage { scan, pipelines, sources, matches, links, rest_of, running, once, most_rows })
     }
@@ -226,7 +226,11 @@ impl Joins {
             if columns[position].is_calculated(columns) {
                 return ColumnSource::Calculated;
             }
-            match self.columns[number] {
+            // After the columns of all tables come those that only groups of the last one have, see `EarlyStage`.
+            let Some(of) = self.columns.get(number) else {
+                return ColumnSource::Scan(table.same_column(columns, position, self.columns.len() - self.tables[own].facts.columns.len()));
+            };
+            match *of {
                 ColumnOf::Table(of) if of == own => ColumnSource::Scan(table.same_column(columns, position, self.tables[own].first)),
                 ColumnOf::Table(of) => ColumnSource::Stored { table: of, column: number - self.tables[of].first },
                 ColumnOf::Present(of) => ColumnSource::Present(of),
@@ -284,13 +288,18 @@ impl Joins {
         } else {
             self.filtered(facts, stage.table, conditions)
         };
+        self.add_lookups(&mut table, stage, finished);
+        table
+    }
+
+    /// Adds all lookups of a stage.
+    pub(super) fn add_lookups(&self, table: &mut Table, stage: &Stage, finished: &[Finished]) {
         for &other in &stage.lookups {
-            self.look_up(&mut table, stage.table, other, finished);
+            self.look_up(table, stage.table, other, finished);
         }
         for &other in &stage.filters {
-            self.add_lookup(&mut table, stage.table, find(other, finished), Keeps::Matched, None);
+            self.add_lookup(table, stage.table, find(other, finished), Keeps::Matched, None);
         }
-        table
     }
 
     /// Adds a lookup in a finished table.
@@ -306,7 +315,7 @@ impl Joins {
     }
 
     /// Starts with the filters of a table, and more conditions, which can't fail.
-    fn filtered<'s>(&self, facts: &'s Facts, table: usize, more: Vec<Expr>) -> Table<'s> {
+    pub(super) fn filtered<'s>(&self, facts: &'s Facts, table: usize, more: Vec<Expr>) -> Table<'s> {
         let JoinTable { filter, then, .. } = &self.tables[table];
         let mut scan = Table::new(facts, filter.iter().cloned().chain(more).reduce(Expr::and).as_ref());
         if !then.is_empty() {

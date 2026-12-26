@@ -243,6 +243,7 @@ pub struct Filters<'a> {
 
 // The pointers are to stored tables, which nobody changes.
 unsafe impl Sync for Filters<'_> {}
+unsafe impl Send for Filters<'_> {}
 
 /// A column that is calculated from two others.
 struct TextComparison {

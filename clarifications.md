@@ -39,7 +39,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Generated code is synchronous and never waits. Rust handles scheduling and IO around it.
 - Tokio does the IO, and separate threads of our own do the CPU work.
 - The optimizer starts out rule-based. E-graphs are deferred.
-- Queries are planned again while they run, from exact numbers and measured performance, instead of relying on estimates. How far that goes is in the [plan](research/20261225-optimizer-plan.md). Planning should take a reasonable time compared with the query. (Kuba, 2026-12-25)
+- Queries are planned again while they run, from exact numbers and measured performance, instead of relying on estimates. How far that goes is in the [plan](research/20261225-optimizer-plan.md). Planning should take a reasonable time compared with the query. (Kuba, 2026-12-25) Even 1 to 2 ms are mostly fine, if it's a good tradeoff. (Kuba, 2026-12-26)
 - Later, there may be sources such as a remote PostgreSQL. So decisions must not assume that reading a table again is cheap, or returns the same. (Kuba, 2026-12-25)
 - What's known about the number of rows are two separate things: the most that there can be, for everything that would give wrong results otherwise, and an estimate, which is only for speed.
 - Scans only read the fields that a query uses. The eventual optimizer has to make sure of that for all queries, not only simple ones.

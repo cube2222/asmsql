@@ -285,7 +285,7 @@ impl Keys {
         let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
         let groups = Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: aggregates.to_vec() };
         let groups = context.add(Query::of_all(groups, &types));
-        let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), schema };
+        let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), schema, keeps_order: false };
         let inputs = vec![input(values.query, values.schema()), input(groups, context.schema_of(groups))];
         let count = set.len();
         let same = |(number, ty): (usize, &Type)| types::same_or_null(Expr::column(number, *ty), Expr::column(count + number, *ty));

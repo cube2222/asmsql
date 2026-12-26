@@ -56,8 +56,7 @@ impl WindowPlan<'_> {
     }
 
     /// If the filter only lets the first rows of each partition pass, and no function needs any of the others for these.
-    /// `keys` is how many the rows are sorted by.
-    pub fn best_rows(&self, keys: usize) -> Option<BestRows> {
+    pub fn best_rows(&self) -> Option<BestRows> {
         let ranges = ranges(self.filter?);
         let best = self.functions.iter().enumerate().filter_map(|(number, function)| {
             let ties = match function.value {
@@ -67,9 +66,7 @@ impl WindowPlan<'_> {
                 _ => return None,
             };
             let (_, most) = *ranges.get(&(self.kept.len() + number))?;
-            // There can be more keys that only decide about ties.
-            let order = if ties == Ties::InOrder { keys } else { function.order };
-            (most <= MOST_BEST_ROWS).then_some(BestRows { partition: function.partition, order, rows: most.max(1) as usize, ties })
+            (most <= MOST_BEST_ROWS).then_some(BestRows { partition: function.partition, order: function.order, rows: most.max(1) as usize, ties })
         });
         best.filter(|best| self.functions.iter().all(|function| function.only_needs(best))).min_by_key(|best| best.rows)
     }

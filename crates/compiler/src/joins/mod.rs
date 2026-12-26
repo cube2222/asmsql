@@ -96,6 +96,8 @@ pub struct JoinTable {
     /// The number of the link whose right side it's on. `None` for the tables that the query is about in the first place. All tables on
     /// the same side are only connected by inner joins.
     pub side: Option<usize>,
+    /// Whether something after the joins goes by the order of its rows. Only the last table is read in order, so it has to be that one.
+    pub keeps_order: bool,
 }
 
 impl JoinTable {

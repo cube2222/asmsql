@@ -300,8 +300,8 @@ impl Plan {
             below = below.into_input();
         }
         if let Plan::Sort { ref keys, .. } = below {
-            let is_kept = above.iter().all(|operator| only_picks(operator) || matches!(operator, Plan::Filter { .. }));
-            sort = (is_kept || limit.is_some()).then(|| keys.clone());
+            let keeps_order = above.iter().all(|operator| only_picks(operator) || matches!(operator, Plan::Filter { .. }));
+            sort = (keeps_order || limit.is_some()).then(|| keys.clone());
             below = below.into_input();
         }
         if operators(&below).iter().any(|operator| matches!(operator, Plan::Window { .. })) {

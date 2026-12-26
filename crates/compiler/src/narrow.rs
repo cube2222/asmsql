@@ -57,7 +57,7 @@ impl Plan {
         let mut plan = self.clone();
         let condition = plan.take_filter();
         let (mut inputs, tree) = match plan.source().clone() {
-            Plan::Scan { origin, schema } => (vec![JoinInput::Table { origin, schema }], JoinTree::Table(0)),
+            Plan::Scan { origin, schema } => (vec![JoinInput::Table { origin, schema, keeps_order: false }], JoinTree::Table(0)),
             Plan::Join { inputs, tree } => (inputs, tree),
             _ => unreachable!("it starts with tables"),
         };
@@ -69,7 +69,7 @@ impl Plan {
             if is_null_same { same.or(are_null) } else { same }
         };
         let on = keys.into_iter().map(same).reduce(Expr::and);
-        inputs.push(JoinInput::Table { origin, schema });
+        inputs.push(JoinInput::Table { origin, schema, keeps_order: false });
         let left = match condition {
             Some(condition) => tree.filtered(condition),
             None => tree,

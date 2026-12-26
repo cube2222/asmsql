@@ -414,8 +414,8 @@ fn keep_between_in_groups(words: usize, bits: usize) -> Function {
     f.stp_x(smaller, between, bounds, offset_of!(GroupBounds, smaller));
     let rows = f.add_x_imm(rows, 1);
     f.str_x(rows, bounds, offset_of!(GroupBounds, rows));
-    let is_kept = f.and_x(is_between, keeps);
-    let next = f.add_p_scaled(output, is_kept, if words == 2 { 4 } else { 3 });
+    let keeps_order = f.and_x(is_between, keeps);
+    let next = f.add_p_scaled(output, keeps_order, if words == 2 { 4 } else { 3 });
     f.set(output, next);
     l.next(words);
     l.f.str_p(output, l.state, offset_of!(SortState, output));

@@ -99,11 +99,6 @@ impl Level {
         self.tree.replace(JoinTree::Other { kind, left, right: Box::new(right), on });
     }
 
-    /// Whether the rows have an order of their own: those of a single table or subquery, but not groups or what a join returns.
-    pub fn has_order(&self) -> bool {
-        self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some()
-    }
-
     /// Whether reading the rows again is faster than storing them.
     pub fn is_cheap(&self, context: &Context) -> bool {
         self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some_and(|origin| context.is_cheap(origin))
@@ -136,13 +131,17 @@ impl Level {
         query
     }
 
-    /// Adds the aggregates of each group to its rows, where null is the same as null. Returns the columns that these are.
-    pub fn join_groups(&self, context: &Context, keys: &[Expr], aggregates: &[Aggregate]) -> Vec<Expr> {
+    /// Adds the aggregates of each group to its rows, where null is the same as null. Returns the columns that these are. The rows only certainly
+    /// stay in the same order if `keeps_order` is set.
+    pub fn join_groups(&self, context: &Context, keys: &[Expr], aggregates: &[Aggregate], keeps_order: bool) -> Vec<Expr> {
         if !self.is_cheap(context) {
             let needed = keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
             self.store(context, needed);
         }
         let (rows, _, columns) = self.inputs.borrow().only(&self.tree.borrow());
+        if keeps_order {
+            self.inputs.borrow_mut().keep_order();
+        }
         let own = |expr: &Expr| expr.map_columns(&|column| columns.binary_search(&column).expect("it's a column of these rows"));
         let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
         let groups = Plan::Aggregate {

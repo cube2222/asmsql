@@ -339,19 +339,18 @@ impl Clauses<'_> {
             let sort = sorts.iter_mut().find(|sort| !call.needs_groups() && are_same(&sort.partition, &call.partition));
             sort.map_or(&mut groups, |sort| &mut sort.calls).push(call);
         }
-        // Groups and joins have no order that could matter.
-        let goes_by_table = level.has_order() && sorts.iter().any(Sort::depends_on_ties);
-        if goes_by_table {
-            Sort::keep_ties(&mut sorts, level, context);
-        }
-        // Everything reads the rows once more. If they have to be stored for that, it's better if that's the result of the last sort. Joining them with
-        // groups can also change their order.
-        if level.is_cheap(context) && !goes_by_table {
-            add_groups(level, context, groups);
+        // If rows have the same place in the order, some functions go by the one that they have in the table. But each sort leaves them in another order
+        // for the next one. That only makes no difference if the next one has the same keys and more, because then these are the same in such rows as
+        // well. Otherwise, the order before decides, so the result is still the same each time.
+        sorts.sort_by_key(|sort| (!sort.depends_on_ties(), sort.partition.len() + sort.order.len()));
+        // Everything reads the rows once more. If they have to be stored for that, it's better if that's the result of the last sort.
+        if level.is_cheap(context) {
+            let keeps_order = sorts.iter().any(Sort::depends_on_ties);
+            add_groups(level, context, groups, keeps_order);
             sorts.into_iter().for_each(|sort| sort.add(level, context));
         } else {
             sorts.into_iter().for_each(|sort| sort.add(level, context));
-            add_groups(level, context, groups);
+            add_groups(level, context, groups, false);
         }
         Ok(())
     }
@@ -387,8 +386,8 @@ fn are_same(a: &[Expr], b: &[Expr]) -> bool {
     a.len() == b.len() && a.iter().all(|key| b.contains(key))
 }
 
-/// Joins the rows with the aggregates of their partitions.
-fn add_groups(level: &Level, context: &Context, mut calls: Vec<Call>) {
+/// Joins the rows with the aggregates of their partitions. For `keeps_order`, see [`Level::join_groups`].
+fn add_groups(level: &Level, context: &Context, mut calls: Vec<Call>, keeps_order: bool) {
     while let Some(first) = calls.first() {
         let partition = first.partition.clone();
         let same: Vec<Call> = calls.extract_if(.., |call| are_same(&call.partition, &partition)).collect();
@@ -398,7 +397,7 @@ fn add_groups(level: &Level, context: &Context, mut calls: Vec<Call>) {
                 all.push(aggregate.clone());
             }
         }
-        let columns = level.join_groups(context, &partition, &all);
+        let columns = level.join_groups(context, &partition, &all, keeps_order);
         for call in same {
             let columns = call.aggregates().iter().map(|aggregate| columns[all.iter().position(|other| other == aggregate).expect("it was added")].clone());
             level.remember(&call.expr, &aggregate_value(call.aggregates(), columns));
@@ -427,23 +426,6 @@ impl Sort {
 
     fn depends_on_ties(&self) -> bool {
         self.calls.iter().any(Call::depends_on_ties)
-    }
-
-    /// If rows have the same place in the order, some functions go by the one that they have in the table. But each sort leaves them in another order for
-    /// the next one. That only makes no difference if the next one has the same keys and more, because then these are the same in such rows as well.
-    fn keep_ties(sorts: &mut [Sort], level: &Level, context: &Context) {
-        let keys = |sort: &Sort| -> Vec<Expr> { sort.partition.iter().chain(sort.order.iter().map(|key| &key.expr)).cloned().collect() };
-        sorts.sort_by_key(|sort| (!sort.depends_on_ties(), keys(sort).len()));
-        let mut place = None;
-        for number in 1..sorts.len() {
-            let own = keys(&sorts[number]);
-            let is_changed = sorts[..number].iter().any(|before| !keys(before).iter().all(|key| own.contains(key)));
-            if is_changed && sorts[number].depends_on_ties() {
-                let first = || level.sort_for(context, vec![], vec![WindowFunction { partition: 0, order: 0, value: WindowValue::RowNumber }]).remove(0);
-                let expr = place.get_or_insert_with(first).clone();
-                sorts[number].order.push(SortKey { expr, descending: false, nulls_first: false });
-            }
-        }
     }
 
     fn add(self, level: &Level, context: &Context) {

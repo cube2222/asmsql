@@ -14,6 +14,8 @@
 //! - For outer joins, the right side can come last, and the rows without a match after it.
 //! - If there are other tables left, it can filter the right side, which is stored then. After that, it's read again.
 //!
+//! If something after the joins goes by the order of the rows in a table, that one comes last in any case.
+//!
 //! Every table is read once in any order. So what a wrong choice costs is mostly to store rows that something else could have
 //! removed before, or that don't have to be stored at all. That's at most as much as storing the whole table, and if this takes less
 //! time than finding out more, the rule doesn't ask.
@@ -115,6 +117,7 @@ impl Joins {
     /// before them are going to have, and the rule is asked again then. There should always be a way. If the rule doesn't find one, the
     /// stages aren't valid.
     pub fn smallest_first(&self, finished: &[Finished], last: Option<usize>, estimates: &dyn Estimates) -> Vec<Stage> {
+        let last = self.tables.iter().position(|table| table.keeps_order).or(last);
         let mut progress = Progress::new(self, finished);
         let mut stages = vec![];
         while !progress.is_done() {

@@ -47,7 +47,7 @@ impl Plan {
         };
         let inputs: Vec<JoinInput> = left.iter().map(input).collect();
         let tables = match (&inputs[..], tree) {
-            ([JoinInput::Table { origin, schema }], tree) => Plan::Scan { origin: origin.clone(), schema: schema.clone() }.filtered(tree.into_condition()),
+            ([JoinInput::Table { origin, schema, .. }], tree) => Plan::Scan { origin: origin.clone(), schema: schema.clone() }.filtered(tree.into_condition()),
             (_, tree) => Plan::Join { inputs, tree },
         };
         (self.over_tables(tables, &change), left)

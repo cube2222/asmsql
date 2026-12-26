@@ -139,7 +139,7 @@ impl Plan {
             columns: needed.iter().map(|expr| Column::new("", expr.ty, true)).collect(),
             unsupported: vec![],
         };
-        other_inputs.push(JoinInput::Table { origin: Origin::Plan(Box::new(own_plan)), schema });
+        other_inputs.push(JoinInput::Table { origin: Origin::Plan(Box::new(own_plan)), schema, keeps_order: false });
         let other_starts = starts(&other_inputs);
         let new_table = other_inputs.len() - 1;
         let change = |expr: &Expr| expr.with_columns(&|column| {
@@ -197,7 +197,7 @@ impl JoinTree {
                     side.add_rows(inputs);
                     if side.tables().is_empty() {
                         let (origin, schema) = Constants::row();
-                        inputs.push(JoinInput::Table { origin, schema });
+                        inputs.push(JoinInput::Table { origin, schema, keeps_order: false });
                         // It may still have conditions.
                         let empty = std::mem::replace(&mut **side, JoinTree::Table(inputs.len() - 1));
                         **side = JoinTree::Inner { parts: vec![JoinTree::Table(inputs.len() - 1), empty], on: None };

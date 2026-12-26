@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, subqueries::compare_fixed};
 use compiler::Error;
-use runtime::{Engine, Options, Type};
+use runtime::{Engine, Options, SortOptions, Type};
 
 /// Aggregates over all rows of a partition, which are groupings that are joined with their own rows.
 #[test]
@@ -397,7 +397,7 @@ fn best_of_many_rows() {
         engine.add("t", table(&columns));
         for (query, expected) in queries.iter().zip(&expected) {
             check(query, engine.query(query), expected);
-            if query.contains(", id) AS n") {
+            if query.contains(", id) AS n") && !query.contains("AS same") {
                 let shorter = query.replace(", id) AS n", ") AS n");
                 check(&shorter, engine.query(&shorter), expected);
             }
@@ -442,7 +442,8 @@ fn over_rollups() {
     }
 }
 
-/// Rows with the same place stay in the order of the table, whatever the threads do.
+/// Rows with the same place stay in the order of the table, whatever the threads do. That goes for all queries where an order that doesn't depend on
+/// ties can come after the others.
 #[test]
 fn ties_stay_in_order() {
     // Fewer rows are a single part, which can already be in order, or the other way around.
@@ -450,7 +451,8 @@ fn ties_stay_in_order() {
     check_ties(200_000);
 }
 
-fn check_ties(rows: usize) {
+/// Columns with many ties. `id` is the place in the table.
+fn with_ties(rows: usize) -> Vec<TestColumn> {
     let mut random = Random(1);
     let mut column = |name: &str, values: usize, ty: Type| TestColumn {
         texts: (0..values).map(|i| format!("a longer text {i}")).collect(),
@@ -460,6 +462,11 @@ fn check_ties(rows: usize) {
     columns.push(TestColumn::new("down", Type::Int32, (0..rows as i64).map(|i| Some((rows as i64 - i) / 100)).collect(), false));
     columns.push(TestColumn::new("up", Type::Int32, (0..rows as i64).map(|i| Some(i / 100)).collect(), false));
     columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
+    columns
+}
+
+fn check_ties(rows: usize) {
+    let columns = with_ties(rows);
     for (name, mut engine) in sorting_engines() {
         engine.add("t", table(&columns));
         for (window, all) in [
@@ -470,12 +477,55 @@ fn check_ties(rows: usize) {
                 let count = |sql: &str| rows_of(&engine, sql);
                 let by = if window.contains("ORDER") { "," } else { "ORDER BY" };
                 let functions = format!("row_number() OVER ({window} {by} id) AS n, row_number() OVER ({window}) AS m");
-                // Others can leave the rows in another order, or join them with something.
-                let others = ["", "rank() OVER (WINDOW id DESC) AS r, ", "row_number() OVER (ORDER BY o + p, id DESC) AS r, ", "count(*) OVER (PARTITION BY o) AS r, "];
-                for others in &others[..if more.is_empty() { 4 } else { 1 }] {
+                // Others can leave the rows in another order, or join them with their groups, also if there are as many of these.
+                let others = [
+                    "", "rank() OVER (WINDOW id DESC) AS r, ", "rank() OVER (ORDER BY o + p, id DESC) AS r, ", "count(*) OVER (PARTITION BY o) AS r, ",
+                    "count(*) OVER (PARTITION BY id) + sum(o) OVER (PARTITION BY o, id) AS r, ",
+                ];
+                for others in &others[..if more.is_empty() { others.len() } else { 1 }] {
                     let others = others.replace("WINDOW", &format!("{window} {by}"));
                     let wrong = count(&format!("SELECT count(*) FILTER (WHERE n <> m){} FROM (SELECT {others}{functions}{more} FROM t)", if others.is_empty() { "" } else { ", sum(r)" }));
                     assert_eq!(wrong, 0, "{name}: {others}{all}{more}");
+                }
+            }
+        }
+    }
+}
+
+/// If a query has several orders that have nothing to do with each other, rows with the same place don't always stay in the order of the table. But
+/// their order is still the same each time, whatever the threads do, and wherever the table is.
+#[test]
+fn ties_are_always_the_same() {
+    // Several pieces for the threads, also in memory.
+    let columns = with_ties(400_000);
+    let directory = Directory::new("windows-ties");
+    let file = directory.0.join("t.parquet");
+    duckdb(&format!("{}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 20480);\n", create_table(&columns, &directory.0), file.display()));
+    let queries = [
+        ("row_number() OVER (ORDER BY o) AS a, row_number() OVER (ORDER BY p) AS b", ""),
+        ("row_number() OVER (PARTITION BY p ORDER BY o) AS a, row_number() OVER (PARTITION BY s ORDER BY wide DESC) AS b", ""),
+        ("row_number() OVER (ORDER BY s) AS a, lag(id, 3, 0) OVER (ORDER BY down) AS b, sum(id) OVER (ORDER BY o ROWS 5 PRECEDING) AS c", ""),
+        ("count(*) OVER (PARTITION BY o) AS a, first_value(id) OVER (ORDER BY p) AS b, row_number() OVER (ORDER BY wide) AS c", ""),
+        // As many groups as rows.
+        ("sum(o) OVER (PARTITION BY id) AS a, row_number() OVER (ORDER BY p) AS b, row_number() OVER (ORDER BY o) AS c", ""),
+        ("max(id) OVER (PARTITION BY id, p) + sum(o) OVER (PARTITION BY id) AS a, row_number() OVER (PARTITION BY s ORDER BY o) AS b", "WHERE p > 0"),
+        // Only the best rows.
+        ("row_number() OVER (ORDER BY o) AS a, row_number() OVER (PARTITION BY s ORDER BY p) AS b", "QUALIFY b <= 3"),
+        ("rank() OVER (ORDER BY o) AS a, row_number() OVER (PARTITION BY down ORDER BY p) AS b", "WHERE o > 10 QUALIFY b = 1"),
+    ];
+    let mut expected: Vec<Option<Vec<Vec<Option<i128>>>>> = vec![None; queries.len()];
+    for (threads, part_size) in [(1, 1 << 16), (1, 100), (2, 1 << 16), (2, 100), (4, 1 << 16), (4, 100), (4, 1 << 12)] {
+        let mut engine = Engine::new(Options { threads, sort: SortOptions { part_size, ..Default::default() }, ..Options::default() });
+        engine.add("t", table(&columns));
+        for from in ["t".into(), format!("'{}'", file.display())] {
+            for ((functions, filter), expected) in queries.iter().zip(&mut expected) {
+                let names: Vec<&str> = ["a", "b", "c"].into_iter().filter(|name| functions.contains(&format!("AS {name}"))).collect();
+                let sums: Vec<String> = names.iter().map(|name| format!("sum({name} * (id % 1009)), sum({name} * (id // 1009))")).collect();
+                let sql = format!("SELECT count(*), {} FROM (SELECT id, {functions} FROM {from} {filter})", sums.join(", "));
+                for _ in 0..3 {
+                    let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+                    let found = rows(&result);
+                    assert_eq!(expected.get_or_insert_with(|| found.clone()), &found, "{threads} threads, parts of {part_size}: {sql}");
                 }
             }
         }

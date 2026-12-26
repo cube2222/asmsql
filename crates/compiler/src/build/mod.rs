@@ -78,7 +78,7 @@ impl<'a> Parts<'a> {
         if sort.len() > MOST_SORT_KEYS {
             return Err(Error::Unsupported(format!("sorting by more than {MOST_SORT_KEYS} keys")));
         }
-        let ending = Ending { sort, first_of_each, offset, limit, windows, outputs };
+        let ending = Ending { sort, first_of_each, offset, limit, windows, outputs, text: None };
         // Below that, there are groupings, each with a filter for its groups, and the filter of the table.
         let (mut last_filter, mut input) = below_filter(input);
         let mut queries = vec![];
@@ -151,13 +151,15 @@ struct Ending<'a> {
     /// If there are any, the rows are sorted for these, and the outputs are about their columns.
     windows: Option<WindowPlan<'a>>,
     outputs: &'a [Expr],
+    /// One more output, whose text is ready before the rows are sorted. It's never null. Only for rows that are sorted.
+    text: Option<&'a Expr>,
 }
 
 impl Ending<'_> {
     /// What it needs of the rows or groups.
     fn exprs(&self) -> Vec<&Expr> {
         let results = self.windows.as_ref().map_or_else(|| self.outputs.iter().collect(), WindowPlan::exprs);
-        self.sort.iter().map(|key| &key.expr).chain(results).collect()
+        self.sort.iter().map(|key| &key.expr).chain(results).chain(self.text).collect()
     }
 
     /// What it needs of each row after sorting. The facts are about the rows before that.
@@ -184,7 +186,7 @@ impl Query {
 
     /// Whether some values have to be sorted or grouped before.
     fn has_values_of_its_own(&self) -> bool {
-        self.aggregates.iter().any(|aggregate| aggregate.distinct_value().is_some() || aggregate.middle_value().is_some())
+        self.aggregates.iter().any(Aggregate::needs_all_values)
     }
 
     /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys.
@@ -350,6 +352,7 @@ impl Table<'_> {
 
     fn input(&mut self, steps: &mut Steps, input: &Expr, bounds: Bounds) -> Value {
         let (column, rest) = match &input.kind {
+            ExprKind::Place => return steps.add_bounded(bounds, Step::Place),
             ExprKind::Rest(text) => (self.column(text), true),
             ExprKind::Compare { op, left, right } => (self.comparison(*op, left, right), false),
             _ => (self.column(input), false),

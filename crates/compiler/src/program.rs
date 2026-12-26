@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. This finds out which of them can do
 //! without storing their result, and which columns nobody needs.
 
-use crate::{Expr, ExprKind, JoinInput, KeySet, Plan, Schema, Type, WindowFunction, plan::columns_of_keys};
+use crate::{Aggregate, Expr, ExprKind, JoinInput, KeySet, Plan, Schema, Type, WindowFunction, plan::columns_of_keys};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -307,9 +307,9 @@ impl Plan {
         if operators(&below).iter().any(|operator| matches!(operator, Plan::Window { .. })) {
             return if limit.is_none() { below.window_with(&above, columns) } else { None };
         }
-        // Medians have to read a table.
-        let has_median = |operator: &&Plan| matches!(operator, Plan::Aggregate { aggregates, .. } if aggregates.iter().any(|aggregate| aggregate.middle_value().is_some()));
-        if above.iter().any(has_median) && operators(&below).iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) {
+        // Values that are sorted have to come from a table.
+        let sorts_values = |operator: &&Plan| matches!(operator, Plan::Aggregate { aggregates, .. } if aggregates.iter().any(Aggregate::sorts_values));
+        if above.iter().any(sorts_values) && operators(&below).iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) {
             return None;
         }
         let mut plan = below;
@@ -511,7 +511,7 @@ impl Plan {
                 let first = columns_of_keys(keys, sets);
                 let kept: Vec<usize> = (0..first + aggregates.len()).filter(|number| *number < first || needed.contains(number)).collect();
                 *aggregates = kept[first..].iter().map(|number| aggregates[number - first].clone()).collect();
-                let of_input = keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).flat_map(|expr| expr.column_numbers()).collect();
+                let of_input = keys.iter().chain(aggregates.iter().flat_map(Aggregate::exprs)).flat_map(|expr| expr.column_numbers()).collect();
                 let (renumbered, needed) = input.keep_needed(of_input);
                 keys.iter_mut().for_each(|key| *key = renumbered(key));
                 aggregates.iter_mut().for_each(|aggregate| *aggregate = aggregate.map(&*renumbered));

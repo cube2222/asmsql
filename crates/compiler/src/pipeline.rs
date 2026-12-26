@@ -302,8 +302,8 @@ pub struct Totals {
 pub struct Grouped {
     /// From batches of the table to each grouping of the first stage, which are the first ones.
     pub scan: Vec<Ways<OverTable>>,
-    /// For medians: more rows of groupings in later stages, which are also from the table.
-    pub middles: Vec<Middle>,
+    /// For medians and `string_agg`: more rows of groupings in later stages.
+    pub sorted: Vec<SortedGroups>,
     /// In the order of their stages. Each of them only gets groups from earlier stages.
     pub groupings: Vec<Grouping>,
     /// If set, any groups are right as long as there are this many, so the query doesn't need all of the table.
@@ -313,21 +313,43 @@ pub struct Grouped {
     pub output: Output,
 }
 
-/// The rows in the middle of each group. All rows of the table are sorted by the keys of the groups, and then by a value. Only one or two rows
-/// of each group are left after that, and these go to another grouping.
+/// Rows that are sorted by the keys of the groups, and then by something else. Only one or two rows of each group are left after that, and these go to
+/// another grouping.
 #[derive(Debug)]
-pub struct Middle {
+pub struct SortedGroups {
     /// Its number. It's not in the first stage.
     pub to: usize,
-    /// Makes the rows, and sorts them. Without an order, all of them have the same value, and it doesn't matter which ones are left.
-    pub select: Select,
-    /// How many of the first bits of a row belong to the group, and how many of the first keys that are text.
-    pub group_bits: usize,
-    pub group_texts: usize,
-    /// Whether each value only counts once.
-    pub is_distinct: bool,
+    pub rows: RowsToSort,
+    /// How they are sorted. Without an order, all of them have the same value, and it doesn't matter which ones are left.
+    pub output: Output,
+    /// Which part of a row belongs to the group.
+    pub group: KeyEnd,
+    pub left: LeftOfGroup,
     /// The rows that are left, and adds them to the grouping.
     pub table: GroupTable<Ways<OverTable>>,
+}
+
+impl SortedGroups {
+    pub fn rows_of_table(&self) -> Option<&OverTable> {
+        if let RowsToSort::OfTable(rows) = &self.rows { Some(rows) } else { None }
+    }
+}
+
+/// Where the rows come from that are sorted.
+#[derive(Debug)]
+pub enum RowsToSort {
+    OfTable(OverTable),
+    /// The complete groups of a grouping, by its number.
+    OfGroups { from: usize, rows: Pipeline },
+}
+
+/// What's left of a group.
+#[derive(Clone, Debug)]
+pub enum LeftOfGroup {
+    /// The rows in the middle: one, or two if their number is even. If it's distinct, each value only counts once.
+    Middle { is_distinct: bool },
+    /// The first row, with the texts of all rows in place of its own. That one is at this word.
+    Text { at: usize, separator: ConstantText },
 }
 
 /// Complete groups as a table, whose columns are the keys and aggregates. Some functions of text need that, because they are calculated
@@ -944,6 +966,8 @@ pub enum Step {
 
     /// The hash in the buffer.
     BufferedHash(Value),
+    /// A number for the row that says where it comes in the table, see [`GroupState::place`](crate::GroupState::place).
+    Place(Value),
     /// A field of the current group in the input.
     Field { out: Value, field: usize },
     /// The low 32 bits without a sign.
@@ -1082,7 +1106,7 @@ impl Step {
             Step::Parsed { .. } => true,
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
             Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
-            Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Field { .. } | Step::Unpack { .. } => false,
+            Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place(_) | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
             Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
@@ -1128,6 +1152,7 @@ impl Step {
             | Step::OrZero { out, .. }
             | Step::Hash { out, .. }
             | Step::BufferedHash(out)
+            | Step::Place(out)
             | Step::RowNumber(out)
             | Step::GroupNumber { out, .. }
             | Step::OfGroup { out, .. }
@@ -1159,7 +1184,7 @@ impl Step {
     /// The values that it reads.
     pub fn uses(&self) -> Vec<Value> {
         match self {
-            Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Field { .. } => vec![],
+            Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Place(_) | Step::Field { .. } => vec![],
             Step::OnlyGroup | Step::CopyText | Step::Text { .. } | Step::Null { .. } => vec![],
             Step::Select { condition, then, otherwise, .. } => vec![*condition, *then, *otherwise],
             Step::Arithmetic { left, right, check, .. } => [*left, *right].into_iter().chain(check.and_then(|c| c.when)).collect(),
@@ -1219,8 +1244,9 @@ impl fmt::Display for Pipelines {
                     let own = [("partition groups", &grouping.partition_groups), ("merge", &grouping.merge)];
                     own.into_iter().chain(grouping.next.iter().flat_map(|(_, next)| next.named())).chain(grouping.rows.iter().map(|rows| ("rows", rows)))
                 });
-                let middles = g.middles.iter().map(|middle| ("rows to sort", &middle.select.rows));
-                (g.scan.iter().flat_map(Ways::named).chain(middles).collect(), groupings.collect(), &g.output)
+                let to_sort = g.sorted.iter().filter_map(SortedGroups::rows_of_table).map(|rows| ("rows to sort", rows));
+                let groups_to_sort = g.sorted.iter().filter_map(|sorted| if let RowsToSort::OfGroups { rows, .. } = &sorted.rows { Some(("groups to sort", rows)) } else { None });
+                (g.scan.iter().flat_map(Ways::named).chain(to_sort).collect(), groupings.chain(groups_to_sort).collect(), &g.output)
             }
         };
         self.scan.filters.iter().try_for_each(|filter| write!(f, "filter:\n{filter}"))?;
@@ -1325,6 +1351,7 @@ impl fmt::Display for Step {
             Step::KeepBest { .. } => write!(f, "keep if {} is within bound", list(&self.uses())),
             Step::Unpack { out, words, packed } => write!(f, "{out} = {packed} of {}", list(words)),
             Step::BufferedHash(out) => write!(f, "{out} = buffered hash"),
+            Step::Place(out) => write!(f, "{out} = place in the table"),
             Step::Field { out, field } => write!(f, "{out} = field {field}"),
             Step::Present { out, value } => write!(f, "{out} = 1 if {value} is not null, else 0"),
             Step::OrZero { out, value } => write!(f, "{out} = {value}, or 0 if null"),

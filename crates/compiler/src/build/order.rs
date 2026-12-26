@@ -23,6 +23,8 @@ pub struct Packing {
     pub keeps_best: bool,
     /// If only the best rows of each partition are needed, and the word where each row gets its place in the table.
     best: Option<(BestRows, usize)>,
+    /// Which word has the first number of the text that's ready before, see [`Ending::text`].
+    pub text: Option<usize>,
 }
 
 struct Key {
@@ -76,7 +78,7 @@ impl Packing {
         // Threads only look for the best rows once they have twice as many as needed. Window functions can depend on all of them.
         let keeps_best = ending.windows.is_none() && ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
         let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
-        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best, best };
+        let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best, best, text: None };
         for number in needed.into_iter().flat_map(|expr| numbers(expr.simplified(bounds))) {
             if packing.is_key(&number) {
                 continue;
@@ -86,10 +88,13 @@ impl Packing {
             }
         }
         packing.words = bits.div_ceil(64);
+        // A key can have the same text, but that one has to stay as it is.
+        packing.strings.extend(ending.text.map(|text| (text.clone(), 0)));
         for (_, at) in &mut packing.strings {
             *at = packing.words;
             packing.words += 2;
         }
+        packing.text = ending.text.map(|_| packing.words - 2);
         if packing.words == 0 {
             // A row can't be empty.
             packing.words = 1;

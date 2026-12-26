@@ -463,6 +463,7 @@ fn queries() -> Vec<Query> {
     zstd_queries(&mut queries);
     grouping_queries(&mut queries);
     distinct_queries(&mut queries);
+    text_of_groups_queries(&mut queries);
     rollup_queries(&mut queries);
     sorting_queries(&mut queries);
     expression_queries(&mut queries);
@@ -627,6 +628,14 @@ fn function_queries(queries: &mut Vec<Query>) {
         ("reverse", "SELECT max(reverse(l_comment)) FROM {}".into()),
         ("concat_ws", "SELECT max(concat_ws(', ', l_shipmode, l_shipinstruct, l_returnflag)) FROM {}".into()),
         ("greatest, text", "SELECT max(least(l_shipmode, l_shipinstruct)) FROM {}".into()),
+        ("trim, dictionary", "SELECT max(trim(l_shipinstruct, 'DE ')) FROM {}".into()),
+        ("replace, dictionary", "SELECT max(replace(l_shipinstruct, 'E', 'xyz')) FROM {}".into()),
+        ("position, dictionary", "SELECT sum(position('IN' in l_shipinstruct)) FROM {}".into()),
+        ("lpad, dictionary", "SELECT max(lpad(l_shipmode, 10, '-')) FROM {}".into()),
+        ("replace, from columns", "SELECT sum(length(replace(l_comment, lower(l_linestatus), l_shipmode))) FROM {}".into()),
+        ("position, from a column", "SELECT sum(position(lower(l_linestatus) in l_comment)) FROM {}".into()),
+        ("split_part, from a column", "SELECT sum(length(split_part(l_comment, ' ', l_linenumber))) FROM {}".into()),
+        ("substring, from columns", "SELECT sum(length(substring(l_comment, l_linenumber, l_linenumber + 2))) FROM {}".into()),
     ] {
         add(name, &sql, &tpch("lineitem"));
     }
@@ -1060,6 +1069,31 @@ fn distinct_queries(queries: &mut Vec<Query>) {
     ] {
         add(name, sql, Source::Files(texts()));
     }
+}
+
+/// `string_agg`. The ones with different texts are next to distinct counts of the same columns above.
+fn text_of_groups_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, key: &str, call: &str, source| {
+        let sql = if key.is_empty() { format!("SELECT length({call}) FROM {{}}") } else { format!("SELECT max(length(t)), count(*) FROM (SELECT {key}, {call} AS t FROM {{}} GROUP BY {key}) AS g") };
+        queries.push(Query { name: format!("string_agg, {name}"), sql, source });
+    };
+    for (name, key, call) in [
+        ("total", "", "string_agg(few, ', ')"),
+        ("few large groups", "few", "string_agg(repeated_urls, ', ')"),
+        ("many groups", "repeated_urls", "string_agg(few, ', ')"),
+        ("small groups", "n // 100", "string_agg(few, ', ')"),
+        ("numbers", "repeated_urls", "string_agg(CAST(n AS VARCHAR), ',')"),
+        ("sorted, few large groups", "few", "string_agg(repeated_urls, ', ' ORDER BY n)"),
+        ("sorted, many groups", "repeated_urls", "string_agg(few, ', ' ORDER BY few DESC, n)"),
+        ("distinct, few keys", "few", "string_agg(DISTINCT repeated_urls, ', ')"),
+        ("distinct, many keys", "repeated_urls", "string_agg(DISTINCT few, ', ')"),
+        ("distinct, all pairs different", "repeated_urls", "string_agg(DISTINCT hex, ', ')"),
+    ] {
+        add(name, key, call, Source::Files(texts()));
+    }
+    let lineitem = Source::Files(data().join("tpch/lineitem_duckdb.parquet"));
+    add("orders", "l_orderkey", "string_agg(l_shipmode, ', ')", lineitem.clone());
+    add("distinct, orders", "l_orderkey", "string_agg(DISTINCT l_shipmode, ', ')", lineitem);
 }
 
 /// Several groupings of the same rows. In some of them, the largest one has much fewer groups than there are rows, and in others hardly fewer.

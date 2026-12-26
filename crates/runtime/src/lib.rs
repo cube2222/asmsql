@@ -50,7 +50,7 @@ pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use batch::{OfTable, TableKernel, TextKernels};
-use compiler::{Kind, Pipelines, Scan, Statement};
+use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement};
 use limit::QueryMemory;
 use program::Execution;
 use s3::S3;
@@ -75,6 +75,8 @@ pub enum Error {
     File(String),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),
+    #[error("the text of a group has more than 4 GB")]
+    TextTooLong,
     #[error("the query was cancelled")]
     Cancelled,
 }
@@ -376,7 +378,7 @@ impl Engine {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
                     let Kind::Groups(grouped) = kind else { unreachable!("they are all of the same kind") };
                     let groupings = grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]);
-                    OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.middles.iter().map(|middle| &middle.select.rows)), *filtering)
+                    OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
                 let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop);

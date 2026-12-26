@@ -576,7 +576,9 @@ fn ending(input: &mut Expressions, mut plan: Plan) -> Plan {
         plan = Plan::Sort { input: Box::new(plan), keys: (0..count).map(key).collect(), first_of_each: None };
     }
     if input.random.chance(50) {
-        plan = Plan::Limit { input: Box::new(plan), offset: 0, rows: Some(10) };
+        // Looking for the best rows happens in loops that don't know the place of each row.
+        let rows = (!input.columns.contains(&Expr::place())).then_some(10);
+        plan = Plan::Limit { input: Box::new(plan), offset: 0, rows };
     }
     let outputs = 1 + input.random.below(6);
     Plan::Project { input: Box::new(plan), columns: (0..outputs).map(|_| input.output()).collect() }
@@ -1239,6 +1241,11 @@ fn plain_rows() {
         let schema = with_types(schema, &[Type::Text], random);
         let mut table = Expressions::over_table(random, &schema);
         let input = scan(&mut table, &schema);
+        // Something can sort by where rows are in the table.
+        let has_place = table.random.chance(10);
+        if has_place {
+            table.columns.extend([Expr::place(), Expr::place()]);
+        }
         let plan = ending(&mut table, input);
         let Ok((pipelines, schema)) = pipelines(random, &plan, u32::MAX) else { continue };
         tested += 1;
@@ -1250,9 +1257,9 @@ fn plain_rows() {
         let done = check_rows(output, batch.rows, random, &context, |memory, random| {
             let mut expected = memory.results();
             let status = batch.interpret(&rows.all, &mut expected);
-            // Filtering first has the same result.
+            // Filtering first has the same result, apart from the places, which are only in the same order.
             let left;
-            let (pipeline, batch) = if random.chance(50) { (&rows.all, &batch) } else {
+            let (pipeline, batch) = if has_place || random.chance(50) { (&rows.all, &batch) } else {
                 left = batch.filtered(&pipelines, nulls, &memory.bound, random);
                 match &left {
                     Ok(left) => (&rows.left, left),
@@ -1905,6 +1912,7 @@ impl Memory {
             text_shift: random.pick(&[30, 32]),
             strings: null_mut(),
             valid: null_mut(),
+            place: 7 << PLACES_IN_MORSEL | 1000,
             windows: null_mut(),
         });
         memory
@@ -1923,8 +1931,8 @@ impl Memory {
 
     /// The settings that the interpreter needs as well.
     fn results(&self) -> Results {
-        let GroupState { partition, partition_shift, partition_mask, .. } = self.state[0];
-        Results { partition, partition_shift, partition_mask, bound: self.bound.clone(), ..Default::default() }
+        let GroupState { partition, partition_shift, partition_mask, place, .. } = self.state[0];
+        Results { partition, partition_shift, partition_mask, place, bound: self.bound.clone(), ..Default::default() }
     }
 
     /// What was appended to the output.

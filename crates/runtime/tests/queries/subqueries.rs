@@ -539,7 +539,7 @@ pub fn compare_fixed(name: &str, queries: &[&str]) {
 }
 
 /// The same with another query for DuckDB, if it can't run the first one.
-fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
+pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
     let (queries, others): (Vec<String>, Vec<String>) = queries.iter().map(|(query, other)| (query.to_string(), other.to_string())).unzip();
     let mut outcome = Outcome::default();
     for seed in 1..=6 {

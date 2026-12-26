@@ -104,8 +104,8 @@ pub(super) fn facts(first: usize, sides: &[Side], tables: &[Table], filter: Opti
 /// Makes sure that what's shared is right for all tables: if one of them can fail, then the query can.
 fn share(all: &mut [Pipelines]) {
     let can_fail = all.iter().any(|pipelines| pipelines.kind.output().can_fail);
-    let of_middles = |pipelines: &Pipelines| if let Kind::Groups(grouped) = &pipelines.kind { grouped.middles.iter().map(|middle| middle.select.output.can_fail).collect() } else { vec![] };
-    let middles: Vec<Vec<bool>> = all.iter().map(of_middles).collect();
+    let of_sorted = |pipelines: &Pipelines| if let Kind::Groups(grouped) = &pipelines.kind { grouped.sorted.iter().map(|sorted| sorted.output.can_fail).collect() } else { vec![] };
+    let sorted: Vec<Vec<bool>> = all.iter().map(of_sorted).collect();
     let is_enough = |pipelines: &Pipelines| if let Kind::Groups(grouped) = &pipelines.kind { grouped.enough.is_some() } else { true };
     let are_enough = all.iter().all(is_enough);
     for pipelines in all {
@@ -115,7 +115,7 @@ fn share(all: &mut [Pipelines]) {
             Kind::Groups(grouped) => {
                 grouped.output.can_fail = can_fail;
                 grouped.enough = grouped.enough.filter(|_| are_enough);
-                grouped.middles.iter_mut().enumerate().for_each(|(number, middle)| middle.select.output.can_fail = middles.iter().any(|can_fail| can_fail[number]));
+                grouped.sorted.iter_mut().enumerate().for_each(|(number, own)| own.output.can_fail = sorted.iter().any(|can_fail| can_fail[number]));
             }
         }
         pipelines.scan.can_end_early = pipelines.kind.can_end_early();

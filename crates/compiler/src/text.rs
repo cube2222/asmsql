@@ -3,6 +3,7 @@
 mod capitalize;
 mod case;
 mod find;
+mod groups;
 pub mod json;
 mod like;
 mod new;
@@ -21,6 +22,7 @@ use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use case::Case;
 pub use json::{JsonFunction, JsonRecord};
 pub use find::Replace;
+pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};

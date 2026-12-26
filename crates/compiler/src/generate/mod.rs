@@ -92,6 +92,8 @@ pub struct GroupState {
     /// written there. The same goes for [`Step::Valid`](crate::Step::Valid).
     pub strings: *mut u8,
     pub valid: *mut u64,
+    /// For [`Step::Place`](crate::Step::Place): the number of the first row. Later rows of the table always have larger ones.
+    pub place: u64,
     /// For [`Input::Numbered`].
     pub windows: *const WindowState,
 }

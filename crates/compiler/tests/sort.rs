@@ -2,7 +2,7 @@
 //! checks what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{GroupBounds, Input, KNOWN_TEXTS, KeyText, KnownText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, logarithm, string_word};
+use compiler::{ConstantText, GroupBounds, Input, KNOWN_TEXTS, KeyEnd, KeyText, KnownText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, TextGroupState, TextGroups, TextGroupsFn, constants, logarithm, string_word};
 use std::{
     ops::Range,
     ptr::{null, null_mut},
@@ -409,6 +409,59 @@ fn strings() {
             sorted.reverse();
         }
         assert_eq!(texts_of(&pairs), sorted, "seed {seed}");
+    }
+}
+
+/// For `string_agg`: the texts of neighboring rows with the same key become a single one.
+#[test]
+fn texts_of_groups() {
+    for seed in 0..3000 {
+        let random = &mut Random(seed);
+        // Two numbers, a text that can be a part of the key, and the one that's put together.
+        let (words, key_at, at) = (6, 2, 4);
+        let texts = Texts::new(words, &[key_at, at], random);
+        let group = KeyEnd { bits: [0, 1 + random.below(64), 64 + random.below(65)][random.below(3)], texts: random.below(2) };
+        let key = |row: &[i64]| {
+            let bits = (row[0] as u64 as u128) << 64 | row[1] as u64 as u128;
+            (if group.bits == 0 { 0 } else { bits >> (128 - group.bits) }, if group.texts > 0 { text(row, key_at) } else { vec![] })
+        };
+        let mut rows: Vec<&[i64]> = texts.rows().collect();
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_by_key(|row| key(row));
+        let separator = [&b""[..], b",", b", ", b"sixteen letters!", b" and after that, there's "][random.below(5)];
+        let groups: Vec<&[&[i64]]> = rows.chunk_by(|a, b| key(a) == key(b)).collect();
+        let expected: Vec<(*const i64, Vec<u8>)> = groups.iter().map(|rows| (rows[0].as_ptr(), rows.iter().map(|row| text(row, at)).collect::<Vec<_>>().join(separator))).collect();
+        let pairs: Vec<i64> = rows.iter().flat_map(|row| [random.next() as i64, row.as_ptr() as i64]).collect();
+
+        let mut run = |kernel: TextGroups, state: &mut TextGroupState, memory: &[Range<usize>]| {
+            let function = kernel.generate().allocate(if random.below(2) == 0 { Pool::ALL } else { Pool::first(12) });
+            let count = pairs.len() / 2;
+            if random.below(2) == 0 {
+                let memory = [memory, &texts.ranges(), &constants(), &[range(&pairs), range(std::slice::from_ref(state))]].concat();
+                let arguments = [pairs.as_ptr() as u64, count as u64, &raw mut *state as u64];
+                // The first one only looks at the rows.
+                let arguments = if let TextGroups::Measure { .. } = kernel { &arguments[..2] } else { &arguments };
+                return unsafe { function.interpret(arguments, &memory) } as usize;
+            }
+            unsafe { Kernel::new(&function).function::<TextGroupsFn>()(pairs.as_ptr(), count, state) }
+        };
+        let mut state = TextGroupState { output: null_mut(), strings: null_mut() };
+        let len = run(TextGroups::Measure { at }, &mut state, &[]);
+        assert_eq!(len, rows.iter().map(|row| text(row, at).len()).sum::<usize>(), "seed {seed}");
+        let all = len + rows.len() * separator.len();
+        let (mut output, mut strings) = (vec![0i64; pairs.len()], vec![0u8; all + TEXT_SLACK]);
+        let mut state = TextGroupState { output: output.as_mut_ptr(), strings: strings.as_mut_ptr() };
+        let separator = ConstantText::new(separator);
+        let memory = [range(&output), range(&strings), separator.memory()];
+        run(TextGroups::Join { at, group, texts: vec![key_at; group.texts], separator: separator.clone() }, &mut state, &memory);
+        assert_eq!(unsafe { state.output.offset_from(output.as_ptr()) } as usize, 2 * expected.len(), "seed {seed}");
+        for (pair, (first, joined)) in output.chunks_exact(2).zip(&expected) {
+            assert_eq!(pair[1] as *const i64, *first, "seed {seed}");
+            let row = unsafe { std::slice::from_raw_parts(*first, words) };
+            assert_eq!((pair[0], text(row, at)), (row[0], joined.clone()), "seed {seed}");
+        }
     }
 }
 

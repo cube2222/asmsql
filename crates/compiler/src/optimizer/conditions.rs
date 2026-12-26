@@ -16,6 +16,8 @@ impl Planner<'_> {
         state.passed = needed.clone();
         // Its plan only has some of the columns.
         let condition = condition.map_columns(&|column| query.outputs.binary_search(&column).expect("it's needed"));
+        // The readers check what isn't possible here.
+        let Some(condition) = condition.conjuncts().into_iter().filter(|part| query.plan.can_check(part)).cloned().reduce(Expr::and) else { return false };
         let plan = query.plan.clone().with_condition(condition);
         self.set_plan(number, plan);
         true
@@ -42,6 +44,16 @@ impl Plan {
     /// Whether leaving out some of its rows before the end makes no difference for the others.
     fn can_have_conditions(&self) -> bool {
         !matches!(self.input(), Some(Plan::Limit { .. }))
+    }
+
+    /// Whether a condition about its columns can be checked before the end. After window functions, there's no table anymore that some functions of text need.
+    fn can_check(&self, condition: &Expr) -> bool {
+        match self {
+            Plan::Project { input, columns } => input.can_check(&condition.with_columns(&|number| columns[number].clone())),
+            Plan::Filter { input, .. } | Plan::Sort { input, .. } => input.can_check(condition),
+            Plan::Window { .. } => !condition.needs_table() || self.about_partitions(condition).is_some(),
+            _ => true,
+        }
     }
 
     /// Those that are checked for groups, or after window functions.

@@ -308,6 +308,20 @@ fn time_of_the_statement() {
     }
 }
 
+/// `||` comes after calculations, and before comparisons. All of these are the same in PostgreSQL, apart from the one with `->>`, which comes first in ours.
+#[test]
+fn what_comes_before_joining() {
+    let columns = [("n", MemoryColumn::int64(&[5])), ("s", MemoryColumn::text(&[Some("b")]))];
+    for (sql, expected) in [
+        ("'a' || n + 2", "a7"), ("'a' || n % 4", "a1"), ("n - 2 || s", "3b"), ("'a' || n * 2 + 1 || s", "a11b"), ("-n || s", "-5b"), ("'a' || -n", "a-5"), ("'a' || n::TEXT || s", "a5b"),
+        ("'a' || s = 'ab'", "true"), ("'ab' = 'a' || s", "true"), ("'a' || s < 'a'", "false"), ("NOT 'a' || s = 'ab'", "false"), ("'a' || s LIKE 'a%'", "true"),
+        ("'a' || s NOT LIKE '%c'", "true"), ("'a' || s IN ('x', 'a' || 'b')", "true"), ("'b' || s BETWEEN 'a' || s AND 'c' || s", "true"), ("'a' || s IS NULL", "false"),
+        ("'a' || s = 'ab' AND 'a' || s <> 'b'", "true"), ("'x' || '{\"a\": 1}'::JSON ->> 'a' || 'y'", "x1y"),
+    ] {
+        assert_eq!(column(&columns, &format!("SELECT {sql} FROM t")).unwrap(), [expected], "{sql}");
+    }
+}
+
 /// The word alone doesn't make a difference.
 #[test]
 fn recursive_without_recursion() {

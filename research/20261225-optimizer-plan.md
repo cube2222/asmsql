@@ -9,7 +9,7 @@ Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead 
 - **We have most of the usual rules already,** but [spread over the compiler](20261223-query-optimizer.md#what-exists). Each one only sees its own part of a statement. They move into one place, which looks at the whole statement.
 - **A query is planned again and again while it runs.** After each finished part, we know exact numbers instead of estimates. And within a long part, we measure what's fast, and switch.
 - **A wrong decision must stay cheap.** Trying something may cost a few percent, and never more.
-- **How long planning may take depends on the query.** A query of 5 ms gets 0.1 ms, and one of 10 s can get much more.
+- **How long planning may take depends on the query.** Up to 1 or 2 ms are mostly fine if the query gains more than that (Kuba), and a query of 10 s can get much more.
 - **Sources say what they can do.** Files are cheap to read twice, but a remote PostgreSQL isn't. So no decision may rely on that without asking.
 - **It's tested on 44,000 queries that we didn't write,** from [SQLStorm](#how-we-dont-overfit), most of which we never look at. A first sample on a busy machine looked bad, with 27 of 108 queries slower than in DuckDB. On a quiet one, with windows and `string_agg`, it's [5% of 859](20261225-benchmark-results.md#on-queries-that-weve-never-seen), and 3% are more than 1.5x slower. So what's left are a few large gaps, of up to 80x.
 
@@ -244,8 +244,8 @@ Here, `lineitem` can be grouped by `l_partkey` first. Then there's one row for e
 
 ### How long planning may take
 
-- **At the start,** we only know the sizes of tables. A quick plan is always made, in about 0.1 to 0.3 ms.
-- **After that, at most about 2% of the time that the rest will take.** So a query that needs another 10 s can spend 200 ms on larger samples, or on comparing more plans, and one that needs 5 ms gets nothing.
+- **At the start,** we only know the sizes of tables. A quick plan is always made. That takes about 0.3 ms today, and up to 1 or 2 ms are [mostly fine](#goals).
+- **For anything beyond that, about 2% of the time that the rest will take** is a rule of thumb. So a query that needs another 10 s can spend 200 ms on larger samples, or on comparing more plans, and one that needs 5 ms doesn't take larger samples.
 - **Planning isn't linear yet.** 90 sums take 0.81 ms, and 500 take 9.0, although that's only 5.5 times as many. The parser only takes 1.5 ms of that, so something after it is probably quadratic. (Measured on 2026-12-25, best of 200 on a busy Graviton5. Nobody has looked for the reason.)
 - **Planning doesn't stop the other threads.** While one plans, the others work on something that's needed in any case.
 

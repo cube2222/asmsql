@@ -42,6 +42,24 @@ impl Optimization {
     ];
 }
 
+/// For the record of a statement.
+impl std::fmt::Display for Optimization {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Optimization::Merging => "merging",
+            Optimization::SingleRows => "using a single row as constants",
+            Optimization::ReadingInPlace => "reading a union in place",
+            Optimization::UnusedColumns => "removing unused columns",
+            Optimization::UnneededSides => "leaving out sides",
+            Optimization::NothingToDo => "a table without rows",
+            Optimization::FirstMatches => "only looking for first matches",
+            Optimization::UnneededJoins => "leaving out joins",
+            Optimization::EarlyConditions => "moving conditions",
+            Optimization::Narrowing => "filtering by a small table",
+        })
+    }
+}
+
 pub struct Rule {
     /// `None` if nothing would run without it.
     pub of: Option<Optimization>,
@@ -59,6 +77,7 @@ pub const UP: &[Rule] = &[
     Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.move_own_conditions(query) },
     Rule { of: Some(Optimization::UnneededSides), apply: |planner, query| planner.drop_sides(query) },
     Rule { of: Some(Optimization::NothingToDo), apply: |planner, query| planner.drop_tables(query) },
+    Rule { of: Some(Optimization::NothingToDo), apply: |planner, query| planner.drop_empty_sides(query) },
     Rule { of: Some(Optimization::Narrowing), apply: |planner, query| planner.narrow_side(query) },
 ];
 
@@ -69,7 +88,10 @@ pub const DOWN: &[Rule] = &[
     Rule { of: None, apply: |planner, query| planner.prepare_joins(query) },
     Rule { of: Some(Optimization::UnneededJoins), apply: |planner, query| planner.drop_joins(query) },
     Rule { of: Some(Optimization::FirstMatches), apply: |planner, query| planner.find_first_matches(query) },
+    Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.filter_before_pairs(query) },
     // Conditions can make a simpler join of another one.
     Rule { of: None, apply: |planner, query| planner.separate_joins(query) },
     Rule { of: Some(Optimization::Merging), apply: |planner, query| planner.join_each_time(query) },
+    Rule { of: Some(Optimization::Narrowing), apply: |planner, query| planner.narrow_by_results(query) },
+    Rule { of: Some(Optimization::Narrowing), apply: |planner, query| planner.try_outer_first(query) },
 ];

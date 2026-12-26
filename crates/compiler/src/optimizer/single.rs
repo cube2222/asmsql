@@ -23,7 +23,7 @@ impl Planner<'_> {
     fn only_row(&self, origin: &Origin) -> Option<Vec<Expr>> {
         match origin {
             Origin::Table(number) => self.sources[*number].row.clone(),
-            Origin::Stored(part) => self.results[part].0.row.clone(),
+            Origin::Stored(part) => self.results[part].stored.row.clone(),
             Origin::Constants(rows) if rows.rows == 1 => {
                 let row: Vec<Expr> = rows.columns.iter().map(|column| column[0].clone()).collect();
                 row.iter().all(is_usable).then_some(row)

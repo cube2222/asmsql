@@ -150,3 +150,48 @@ impl Plan {
         self.tables().into_iter().flat_map(|(origin, _)| origin.queries()).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Type;
+
+    /// Whether a condition is true if these columns are.
+    fn is_true(condition: &Expr, columns: usize) -> bool {
+        match &condition.kind {
+            ExprKind::Column(number) => columns >> number & 1 == 1,
+            ExprKind::And(left, right) => is_true(left, columns) && is_true(right, columns),
+            ExprKind::Or(left, right) => is_true(left, columns) || is_true(right, columns),
+            _ => unreachable!("there's nothing else"),
+        }
+    }
+
+    /// For which rows this is true, one bit for each. They are all that there can be with three columns.
+    fn rows_of(rows: &Rows) -> u8 {
+        (0..8).filter(|columns| rows.0.iter().any(|list| list.iter().all(|condition| is_true(condition, *columns)))).map(|columns| 1 << columns).sum()
+    }
+
+    /// Compares it with the rows themselves, for everything that two readers can need.
+    #[test]
+    fn rows_are_put_together() {
+        let lists: Vec<Vec<Expr>> = (0..8).map(|list| (0..3).filter(|number| list >> number & 1 == 1).map(|number| Expr::column(number, Type::Boolean)).collect()).collect();
+        let of_two = lists.iter().flat_map(|first| lists.iter().map(move |second| vec![first.clone(), second.clone()]));
+        let all: Vec<Rows> = [vec![]].into_iter().chain(lists.iter().map(|list| vec![list.clone()])).chain(of_two).map(Rows).collect();
+        for rows in &all {
+            assert_eq!(rows.is_all(), rows_of(rows) == u8::MAX, "{rows:?}");
+            for list in &lists {
+                let mut more = rows.clone();
+                more.add(list.clone());
+                assert_eq!(rows_of(&more), rows_of(rows) | rows_of(&Rows(vec![list.clone()])), "{rows:?} and {list:?}");
+            }
+            for other in &all {
+                assert_eq!(rows.include(other), rows_of(rows) & rows_of(other) == rows_of(other), "{rows:?} and {other:?}");
+                // It decides about each of the other rows in the right way, or not at all.
+                let left = rows.condition(other).map_or(u8::MAX, |condition| (0..8).filter(|columns| is_true(&condition, *columns)).map(|columns| 1 << columns).sum());
+                let expected = if left == u8::MAX { rows_of(other) } else { rows_of(rows) & rows_of(other) };
+                assert_eq!(left & rows_of(other), expected, "{rows:?} of {other:?}");
+                assert!(left != u8::MAX || rows.0.is_empty() || rows.0.iter().any(|list| list.iter().all(|condition| other.0.iter().all(|list| list.contains(condition)))), "{rows:?} of {other:?}");
+            }
+        }
+    }
+}

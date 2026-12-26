@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 /// A table of the statement. What's known about its rows are [`Facts`](crate::Facts).
 #[derive(Clone, Debug)]
 pub struct Source {
+    /// For the record of a statement.
+    pub name: String,
     /// Whether it's faster to store some of its rows than to read them again.
     pub is_slow: bool,
     /// Whether it can be read several times, and returns the same rows each time.
@@ -17,7 +19,7 @@ pub struct Source {
 
 impl Default for Source {
     fn default() -> Self {
-        Source { is_slow: false, is_repeatable: true, row: None }
+        Source { name: String::new(), is_slow: false, is_repeatable: true, row: None }
     }
 }
 

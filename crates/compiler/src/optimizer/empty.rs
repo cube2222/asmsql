@@ -1,7 +1,7 @@
 //! If a table or a result has no rows, nothing has to run that would only be joined with it.
 
 use super::Planner;
-use crate::{Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type};
+use crate::{Bounds, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering}};
 
 impl Planner<'_> {
     /// Doesn't read any table if there won't be any rows.
@@ -15,6 +15,29 @@ impl Planner<'_> {
             return true;
         }
         false
+    }
+
+    /// Leaves out joins with a table that has no rows. Whatever comes from there is null, and nothing has a match.
+    pub(super) fn drop_empty_sides(&mut self, number: usize) -> bool {
+        let plan = &self.program.queries[number].plan;
+        let Plan::Join { inputs, tree } = plan.source() else { return false };
+        let is_there = |input: usize| matches!(&inputs[input], JoinInput::Table { origin, facts, .. } if facts.most_rows > 0 && self.can_have_rows(origin));
+        let Some(new) = tree.without_empty(&Known { is_there: &is_there, is_never_true: &|condition| plan.is_never_true(condition) }) else { return false };
+        let numbering = Numbering::new(inputs);
+        let left = new.needed(inputs, &numbering);
+        let kept = Kept::new(inputs, numbering.clone(), |input| left.contains(&input));
+        let change = |expr: &Expr| expr.with_columns(&|column| {
+            let ty = numbering.type_of(column);
+            match (kept.column(column), &inputs[numbering.owner(column)]) {
+                (Some(column), _) => Expr::column(column, ty),
+                (None, JoinInput::Table { .. }) => Expr::null(ty),
+                (None, JoinInput::Present(_) | JoinInput::Match) => Expr::constant(0, ty),
+            }
+        });
+        let tables = Plan::joined(kept.inputs.clone(), new.changed(&|input| kept.input(input).expect("it's in the tree"), &change));
+        let plan = plan.over_tables(tables, &change);
+        self.set_plan(number, plan);
+        true
     }
 
     /// `false` only if that's certain, also before a query has run.
@@ -39,25 +62,68 @@ impl Plan {
     /// Whether anything can be left of its tables, given that for each of them.
     fn can_have_rows(&self, of: &dyn Fn(&Origin) -> bool) -> bool {
         match self.source() {
-            Plan::Scan { origin, facts } => facts.most_rows > 0 && of(origin) && !self.table_filter().is_some_and(is_never_true),
+            Plan::Scan { origin, facts } => facts.most_rows > 0 && of(origin) && !self.table_filter().is_some_and(|filter| self.is_never_true(filter)),
             Plan::Join { inputs, tree } => {
                 let is_there = |input: usize| matches!(&inputs[input], JoinInput::Table { origin, facts, .. } if facts.most_rows > 0 && of(origin));
-                tree.can_have_rows(&is_there)
+                tree.can_have_rows(&Known { is_there: &is_there, is_never_true: &|condition| self.is_never_true(condition) })
             }
             _ => unreachable!("it starts with tables"),
         }
     }
 }
 
+impl Plan {
+    /// Whether that's certain for the rows of its tables, also because of what's known about their values.
+    fn is_never_true(&self, condition: &Expr) -> bool {
+        let known = self.bounds_of_tables();
+        // An outer join can make any of them null.
+        is_never_true(&condition.clone().as_filter().simplified(&|number| Bounds { nullable: true, ..known[number] }))
+    }
+}
+
+/// What's known about the inputs of a join: whether they can have rows, and whether a condition about them can't be true.
+struct Known<'a> {
+    is_there: &'a dyn Fn(usize) -> bool,
+    is_never_true: &'a dyn Fn(&Expr) -> bool,
+}
+
 impl JoinTree {
-    fn can_have_rows(&self, of: &dyn Fn(usize) -> bool) -> bool {
-        let is_possible = |on: &Option<Expr>| !on.as_ref().is_some_and(is_never_true);
+    /// The same without sides that have no rows, if there are any that others can do without. `None` if all of them have to stay.
+    fn without_empty(&self, known: &Known) -> Option<JoinTree> {
         match self {
-            JoinTree::Table(input) => of(*input),
-            JoinTree::Inner { parts, on } => is_possible(on) && parts.iter().all(|part| part.can_have_rows(of)),
-            JoinTree::Other { kind: JoinKind::Full, left, right, .. } => left.can_have_rows(of) || right.can_have_rows(of),
-            JoinTree::Other { kind: JoinKind::Semi, left, right, on } => is_possible(on) && left.can_have_rows(of) && right.can_have_rows(of),
-            JoinTree::Other { left, .. } => left.can_have_rows(of),
+            JoinTree::Table(_) => None,
+            JoinTree::Inner { parts, on } => {
+                let new: Vec<Option<JoinTree>> = parts.iter().map(|part| part.without_empty(known)).collect();
+                let is_changed = new.iter().any(Option::is_some);
+                is_changed.then(|| JoinTree::Inner { parts: new.into_iter().zip(parts).map(|(new, part)| new.unwrap_or_else(|| part.clone())).collect(), on: on.clone() })
+            }
+            JoinTree::Other { kind, left, right, on } => {
+                let [new_left, new_right] = [left, right].map(|side| side.without_empty(known));
+                let has_matches = right.can_have_rows(known) && (*kind == JoinKind::Full || !on.as_ref().is_some_and(known.is_never_true));
+                match kind {
+                    // Then there are no rows at all.
+                    JoinKind::Semi => {}
+                    _ if !has_matches => return Some(new_left.unwrap_or_else(|| (**left).clone())),
+                    JoinKind::Full if !left.can_have_rows(known) => return Some(new_right.unwrap_or_else(|| (**right).clone())),
+                    _ => {}
+                }
+                if new_left.is_none() && new_right.is_none() {
+                    return None;
+                }
+                let [left, right] = [(new_left, left), (new_right, right)].map(|(new, old)| Box::new(new.unwrap_or_else(|| (**old).clone())));
+                Some(JoinTree::Other { kind: kind.clone(), left, right, on: on.clone() })
+            }
+        }
+    }
+
+    fn can_have_rows(&self, known: &Known) -> bool {
+        let is_possible = |on: &Option<Expr>| !on.as_ref().is_some_and(known.is_never_true);
+        match self {
+            JoinTree::Table(input) => (known.is_there)(*input),
+            JoinTree::Inner { parts, on } => is_possible(on) && parts.iter().all(|part| part.can_have_rows(known)),
+            JoinTree::Other { kind: JoinKind::Full, left, right, .. } => left.can_have_rows(known) || right.can_have_rows(known),
+            JoinTree::Other { kind: JoinKind::Semi, left, right, on } => is_possible(on) && left.can_have_rows(known) && right.can_have_rows(known),
+            JoinTree::Other { left, .. } => left.can_have_rows(known),
         }
     }
 }

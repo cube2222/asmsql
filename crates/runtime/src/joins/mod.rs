@@ -144,8 +144,8 @@ fn position(scan: &Scan, source: ColumnSource) -> usize {
 
 impl Engine {
     /// `tables` are in the order of the query.
-    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], joins: &Joins, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let mut run = Run { engine: self, tables, joins, memory, cancel, finished: vec![], stored: vec![] };
+    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let mut run = Run { engine: self, tables, names, joins, memory, cancel, finished: vec![], stored: vec![] };
         let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
@@ -156,14 +156,19 @@ impl Engine {
         loop {
             let step = joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
             match step.ok_or_else(|| compiler::Error::Unsupported("these joins, because no order for them was found".into()))? {
-                JoinStep::ByRow(stage, by_row) => return run.by_row(&stage, &by_row),
+                JoinStep::ByRow(stage, by_row) => {
+                    cancel.note(|| format!("  {} comes last, grouped by the rows of {}", run.describe(&stage), run.names_of(by_row.tables.iter().map(|rows| rows.table))));
+                    return run.by_row(&stage, &by_row);
+                }
                 JoinStep::Last(stage) => {
+                    cancel.note(|| format!("  {} comes last", run.describe(&stage)));
                     let last = joins.last_stage(&stage, &run.finished, self.options.groups.hash_mask, *running, None)?;
                     return self.run(&LastTable { run: &run, stage: &stage, last: &last }, &[(&last.pipelines, self.options.filtering)], memory, cancel);
                 }
                 JoinStep::Mark(stage) => {
                     let table = stage.marks.expect("it marks its rows");
                     let rows = run.mark(&stage, table)?;
+                    cancel.note(|| format!("  {} marks rows of {}, {rows} are left", run.describe(&stage), names[table]));
                     if run.is_enough(table, rows) {
                         return nothing();
                     }
@@ -172,6 +177,7 @@ impl Engine {
                 JoinStep::Store(stages) => for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
                     let (finished, table) = stored?;
                     let rows = finished.rows;
+                    cancel.note(|| format!("  {} is stored, {rows} rows with at most {} for a key", run.describe(stage), finished.most_matches));
                     run.add(finished, table);
                     if run.is_enough(stage.table, rows) {
                         return nothing();
@@ -186,12 +192,30 @@ impl Engine {
 struct Run<'a> {
     engine: &'a Engine,
     tables: &'a [Arc<Table>],
+    /// For the record.
+    names: &'a [String],
     joins: &'a Joins,
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
     /// What's known about the tables that are stored, and the tables themselves.
     finished: Vec<Finished>,
     stored: Stored<'a>,
+}
+
+impl Run<'_> {
+    fn names_of(&self, tables: impl IntoIterator<Item = usize>) -> String {
+        tables.into_iter().map(|table| self.names[table].as_str()).collect::<Vec<_>>().join(", ")
+    }
+
+    fn describe(&self, stage: &Stage) -> String {
+        let mut text = self.names[stage.table].clone();
+        for (word, tables) in [("looked up in", &stage.lookups), ("filtered by", &stage.filters)] {
+            if !tables.is_empty() {
+                text += &format!(", {word} {},", self.names_of(tables.iter().copied()));
+            }
+        }
+        text
+    }
 }
 
 impl<'a> Run<'a> {

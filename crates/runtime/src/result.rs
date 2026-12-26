@@ -1,6 +1,6 @@
 //! Results of queries.
 
-use crate::{JoinedRows, Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
+use crate::{JoinedRows, Note, Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
 use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
@@ -14,6 +14,8 @@ pub struct QueryResult {
     pub compiled: Compiled,
     /// The same goes for what joins did.
     pub joined: JoinedRows,
+    /// What was decided, if that's [wanted](crate::Options::record).
+    pub record: Vec<Note>,
 }
 
 /// Rows as generated code writes them.

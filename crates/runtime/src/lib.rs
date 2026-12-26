@@ -21,6 +21,7 @@ mod parquet;
 mod pieces;
 mod process;
 mod program;
+mod record;
 mod result;
 mod rows;
 mod s3;
@@ -44,6 +45,7 @@ pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use process::{allow_many_files, give_memory_back, use_large_regions};
+pub use record::Note;
 pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;
@@ -54,6 +56,7 @@ use batch::{OfTable, TableKernel, TextKernels};
 use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement};
 use limit::QueryMemory;
 use program::Execution;
+use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
@@ -228,6 +231,8 @@ pub struct Options {
     pub sort: SortOptions,
     pub joins: JoinOptions,
     pub optimizer: OptimizerOptions,
+    /// Whether results say what was decided while the query ran.
+    pub record: bool,
     pub s3: S3Options,
     pub lines: LineOptions,
 }
@@ -246,6 +251,7 @@ impl Default for Options {
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
             optimizer: OptimizerOptions::default(),
+            record: false,
             s3: S3Options::default(),
             lines: LineOptions::default(),
         }
@@ -336,10 +342,13 @@ impl Engine {
         let before = (Compiled::so_far(), JoinedRows::so_far());
         let statement = Statement::new(sql)?;
         let tables = statement.tables().iter().map(|name| self.table(name, cancel)).collect::<Result<Vec<_>>>()?;
-        let (rows, names) = Execution::new(self, &tables, &QueryMemory::new(self.options.query_memory)).run(&statement, cancel)?;
+        let record = self.options.record.then(|| Arc::new(Record::new()));
+        let recording = record.clone().map(|record| cancel.recording(record));
+        let memory = QueryMemory::new(self.options.query_memory);
+        let (rows, names) = Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel))?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
-        Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1) })
+        Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
     }
 
     /// Runs a query over a single table.

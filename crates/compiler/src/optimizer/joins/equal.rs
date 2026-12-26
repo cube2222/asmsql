@@ -27,6 +27,17 @@ pub fn equal_sides(condition: &Expr) -> Vec<[Expr; 2]> {
             if is_never_true(otherwise) {
                 return first.iter().flat_map(|[a, b]| [[a.clone(), case(b, &null)], [b.clone(), case(a, &null)]]).collect();
             }
+            // If it's always true for some rows, that's because both sides are the same constant there, such as in `coalesce(a.x, '') = coalesce(b.x, '')`.
+            let with_constant = |sides: &[[Expr; 2]], is_then: bool| {
+                let constants = sides.iter().flat_map(|[a, b]| [[a, b], [b, a]]).filter(|[same, _]| matches!(same.kind, ExprKind::Text(_)));
+                constants.map(|[same, other]| [same.clone(), if is_then { case(same, other) } else { case(other, same) }]).collect::<Vec<_>>()
+            };
+            if then.kind == ExprKind::Constant(1) {
+                return with_constant(&second, true);
+            }
+            if otherwise.kind == ExprKind::Constant(1) {
+                return with_constant(&first, false);
+            }
             let mut found = vec![];
             for [a, b] in &first {
                 for [c, d] in &second {

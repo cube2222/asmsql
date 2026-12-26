@@ -3,6 +3,10 @@
 use super::{Arithmetic, Bounds, ColumnType, Exact, Expr, Type};
 
 /// What's known about some rows: those of a table, the result of a query, or groups. All of it is certain, apart from the estimate.
+///
+/// But it can come from what a file says about itself, and nobody has to trust that. If it's wrong, so are the results, and that's all that may happen. So
+/// it can decide about plans, what's skipped, and how many bits a value gets, but never about a position in memory or the size of a buffer. These only come
+/// from values that we've seen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
     /// There are never more rows than this. For everything that would give wrong results if there were: whether counts fit in

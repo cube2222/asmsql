@@ -30,7 +30,7 @@ impl Planner<'_> {
                 Err(Stop::Failed(_)) => break,
             };
             let known = plan.over_tables(Plan::Join { inputs: inputs.clone(), tree }, &|expr| expr.with_columns(&|column| split.column(column)));
-            let Some(separate) = known.with_own_table(&tables, &mut |part| self.add_part(part)) else { break };
+            let Some(separate) = known.with_own_table(&tables, &mut |part| self.add_separate(part)) else { break };
             (plan, is_better) = (separate, true);
         }
         self.set_plan(number, plan);
@@ -54,8 +54,8 @@ impl Planner<'_> {
         is_better
     }
 
-    /// Returns the number of the query. The same joins only have to run once.
-    fn add_part(&mut self, plan: Plan) -> usize {
+    /// Adds joins that should run on their own, and returns the number of their query. The same ones only have to run once.
+    pub(in crate::optimizer) fn add_separate(&mut self, plan: Plan) -> usize {
         let known = self.program.queries.iter().position(|query| query.plan == plan && query.outputs.len() == query.names.len() && query.first_of_each.is_none() && !query.is_repeated);
         let part = known.unwrap_or_else(|| {
             let names = (0..Query::new(plan.clone(), vec![]).columns().len()).map(|number| number.to_string()).collect();
@@ -111,7 +111,7 @@ impl Plan {
     }
 
     /// Makes a plan of its own for the joins of these inputs. `add` gets that, and returns the number of its query. `None` if that's all there is.
-    fn with_own_table(&self, tables: &BTreeSet<usize>, add: &mut dyn FnMut(Plan) -> usize) -> Option<Plan> {
+    pub(in crate::optimizer) fn with_own_table(&self, tables: &BTreeSet<usize>, add: &mut dyn FnMut(Plan) -> usize) -> Option<Plan> {
         let Plan::Join { inputs, tree } = self.source() else { unreachable!("it has joins") };
         if tree.tables().len() == tables.len() && !matches!(tree, JoinTree::Inner { .. }) || tables.len() < 2 {
             return None;

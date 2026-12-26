@@ -12,11 +12,11 @@
 //! compare keys stay as they are, and [`Joins::is_copied_from`](crate::Joins::is_copied_from) leaves out the rows that nobody needs, in any order.
 
 use super::{Planner, joins::{equal_sides, is_possible}};
-use crate::{Aggregate, Comparison, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, plan::{Kept, Numbering, conditions_of}};
+use crate::{Aggregate, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, plan::{Kept, Numbering, conditions_of}};
 use std::collections::BTreeSet;
 
 /// Columns that can't have the same values in two rows of a result. Null counts as the same as null. If it's empty, there's at most one row.
-type Unique = BTreeSet<usize>;
+pub type Unique = BTreeSet<usize>;
 
 impl Planner<'_> {
     /// Whether it matters for the result of a query how often a row of its tables comes.
@@ -68,18 +68,27 @@ impl Planner<'_> {
     /// Whether every row has at most one match on the right side.
     fn has_one_match(&self, join: &Join, right: &JoinTree, on: &[Expr]) -> bool {
         let JoinTree::Table(input) = right else { return false };
-        let JoinInput::Table { origin: Origin::Query(query), .. } = join.inputs[*input] else { return false };
+        let JoinInput::Table { origin, facts, .. } = &join.inputs[*input] else { return false };
         let own = join.numbering.columns_of(*input);
         let is_same = |column: usize| {
             let of_right = Expr::column(own.start + column, join.numbering.type_of(own.start + column));
             let is_about_right = |side: &Expr| side.column_numbers().iter().any(|column| own.contains(column));
             on.iter().flat_map(equal_sides).any(|[left, right]| left == of_right && !is_about_right(&right) || right == of_right && !is_about_right(&left))
         };
-        self.unique_columns(query).iter().any(|unique| unique.iter().all(|column| is_same(*column)))
+        self.unique_of(origin, facts).iter().any(|unique| unique.iter().all(|column| is_same(*column)))
+    }
+
+    fn unique_of(&self, origin: &Origin, facts: &Facts) -> Vec<Unique> {
+        match origin {
+            _ if facts.most_rows <= 1 => vec![Unique::new()],
+            Origin::Query(query) => self.unique_columns(*query),
+            Origin::Stored(part) => self.results[part].unique.clone(),
+            _ => vec![],
+        }
     }
 
     /// Of the result of a query, going by how it's made.
-    fn unique_columns(&self, number: usize) -> Vec<Unique> {
+    pub(super) fn unique_columns(&self, number: usize) -> Vec<Unique> {
         let query = &self.program.queries[number];
         if query.first_of_each.is_some() || query.is_repeated {
             return vec![];
@@ -98,7 +107,7 @@ impl Planner<'_> {
                 let of_window = |unique: Unique| unique.into_iter().map(|own| kept.iter().position(|expr| expr.kind == crate::ExprKind::Column(own))).collect::<Option<Unique>>();
                 self.unique_in(input).into_iter().filter_map(of_window).collect()
             }
-            Plan::Scan { origin: Origin::Query(query), .. } => self.unique_columns(*query),
+            Plan::Scan { origin, facts } => self.unique_of(origin, facts),
             _ => vec![],
         }
     }
@@ -338,18 +347,18 @@ fn only_there(join: &Join, parts: &[JoinTree], conditions: &[Expr], used: &BTree
 const NEEDED: usize = usize::MAX;
 
 /// Things that belong together if something connects them, directly or not. Each group has the number of one of them.
-struct Groups(Vec<usize>);
+pub(super) struct Groups(Vec<usize>);
 
 impl Groups {
-    fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize) -> Self {
         Groups((0..count).collect())
     }
 
-    fn of(&self, one: usize) -> usize {
+    pub(super) fn of(&self, one: usize) -> usize {
         self.0[one]
     }
 
-    fn connect(&mut self, all: impl IntoIterator<Item = usize>) {
+    pub(super) fn connect(&mut self, all: impl IntoIterator<Item = usize>) {
         let mut all = all.into_iter();
         let Some(to) = all.next().map(|first| self.0[first]) else { return };
         for from in all.map(|other| self.0[other]).collect::<Vec<_>>() {

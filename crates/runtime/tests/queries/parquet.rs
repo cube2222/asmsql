@@ -297,6 +297,7 @@ fn extremes_from_the_footer() {
             "SELECT count(*), max(n) FROM t WHERE f < 100000",
             "SELECT count(*), max(n) FROM t WHERE NOT even",
             "SELECT max(n) FROM t WHERE n > 100 GROUP BY ()",
+            "SELECT count(*), max(i) FROM t GROUP BY GROUPING SETS ((), ())",
         ].map(String::from);
         let expected = expected(&format!("CREATE VIEW t AS SELECT * FROM read_parquet([{list}]);\n"), &queries);
         for enough_known in [0, 5000, usize::MAX] {

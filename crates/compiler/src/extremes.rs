@@ -38,11 +38,12 @@ impl Plan {
     pub fn over_extremes(&self) -> Option<OverExtremes> {
         let Plan::Scan { schema, .. } = self.source() else { return None };
         let above = operators(self);
-        let (input, keys, aggregates, above) = match &above[..] {
-            [Plan::Filter { .. }, Plan::Aggregate { input, keys, aggregates, .. }, above @ ..] | [Plan::Aggregate { input, keys, aggregates, .. }, above @ ..] => (input, keys, aggregates, above),
+        let (input, keys, sets, aggregates, above) = match &above[..] {
+            [Plan::Filter { .. }, Plan::Aggregate { input, keys, sets, aggregates }, above @ ..] | [Plan::Aggregate { input, keys, sets, aggregates }, above @ ..] => (input, keys, sets, aggregates, above),
             _ => return None,
         };
-        if !keys.is_empty() {
+        // The total can also be there several times.
+        if !keys.is_empty() || !sets.is_empty() {
             return None;
         }
         let conditions = self.table_filter().map_or(Some(vec![]), |filter| only_conditions(filter, schema))?;

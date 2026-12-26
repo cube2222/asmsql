@@ -254,6 +254,7 @@ tpch/25596
 tpch/25856
 tpch/26114
 tpch/26388
+tpch/26505
 tpch/2653
 tpch/26640
 tpch/26753

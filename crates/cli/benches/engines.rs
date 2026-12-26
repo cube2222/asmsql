@@ -26,8 +26,11 @@
 
 #[path = "engines/others.rs"]
 mod others;
+#[path = "engines/quiet.rs"]
+mod quiet;
 
 use others::{Others, measure};
+use quiet::{MOST_REPEATED, Watch};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, allow_many_files, give_memory_back, use_large_regions};
 use std::{
     collections::BTreeSet,
@@ -38,9 +41,6 @@ use std::{
 };
 
 const RUNS: usize = 9;
-
-/// How often a query is measured again at most, if something else is running.
-const MOST_REPEATED: usize = 4;
 
 /// How many queries run in DuckDB again if their times are stored.
 const CHECKED: usize = 15;
@@ -1304,31 +1304,15 @@ fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let warmups = (WARMUP / run()).ceil() as usize;
     let mut best: Option<Times> = None;
     for repeated in 0.. {
-        let (start, before) = (Instant::now(), used_by_others());
+        let watch = Watch::start();
         (0..warmups).for_each(|_| _ = run());
         let times = Times::new(&[(); RUNS].map(|()| run() * 1000.0));
-        let is_quiet = used_by_others() - before < 0.03 + 0.1 * start.elapsed().as_secs_f64();
         let best = *best.insert(best.filter(|best| best.best < times.best).unwrap_or(times));
-        if is_quiet || repeated == MOST_REPEATED {
+        if watch.is_quiet() || repeated == MOST_REPEATED {
             return (best, repeated);
         }
     }
     unreachable!("it returns after a few times")
-}
-
-/// How many seconds of CPU time everything apart from this process has used since the machine started, in steps of 10 ms. That includes other virtual machines
-/// that share its cores.
-fn used_by_others() -> f64 {
-    if !cfg!(target_os = "linux") {
-        return 0.0;
-    }
-    // `cpu  user nice system idle iowait irq softirq steal ...`
-    let all = std::fs::read_to_string("/proc/stat").unwrap();
-    let ticks: Vec<f64> = all.lines().next().unwrap().split_whitespace().skip(1).map(|ticks| ticks.parse().unwrap()).collect();
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
-    [0, 1, 2, 5, 6, 7].map(|kind| ticks[kind]).iter().sum::<f64>() / 100.0 - seconds(usage.ru_utime) - seconds(usage.ru_stime)
 }
 
 /// How many times as long some of these queries take in DuckDB as when their times were stored, and how many that are.

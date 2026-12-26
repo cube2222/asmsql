@@ -162,7 +162,7 @@ def in_any_order(rows, sql):
 def varies(name, sql):
     """Whether DuckDB itself returns something else from time to time, such as for `row_number()` if rows are equal."""
     duckdb, results = DuckDB(name), []
-    for threads in (1, 2, 4):
+    for threads in (1, 2, 4, 4, 4):
         if not duckdb.process:
             duckdb.start()
         duckdb.ask(f"SET threads = {threads}", 5)

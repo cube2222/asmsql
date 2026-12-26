@@ -4,6 +4,10 @@
 //! memory a query may take. The numbers of the queries come from the standard input. For each of them, it prints its number, the best time in ms, and what
 //! happened: `ok` with the number of rows, `slow`, `panic`, or `error` with the message.
 
+#[path = "engines/quiet.rs"]
+mod quiet;
+
+use quiet::{MOST_REPEATED, Watch};
 use runtime::{Cancel, Engine, Error, Options, QueryResult, give_memory_back, use_large_regions};
 use std::{
     fmt::Write,
@@ -15,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Queries that take longer than this many ms only run once.
+/// Queries that take longer than this many ms only run once, unless something else uses the CPU meanwhile.
 const LONG: f64 = 300.0;
 const RUNS: usize = 3;
 
@@ -34,7 +38,15 @@ fn main() {
     }
     for number in stdin().lines().map(Result::unwrap) {
         let sql = std::fs::read_to_string(Path::new(queries).join(format!("{number}.sql"))).unwrap();
-        let (best, outcome) = run(&engine, sql.trim().trim_end_matches(';'), limit, &Path::new(results).join(format!("{number}.csv")));
+        let (mut best, mut outcome) = (f64::MAX, String::new());
+        for _ in 0..=MOST_REPEATED {
+            let watch = Watch::start();
+            let (time, new) = run(&engine, sql.trim().trim_end_matches(';'), limit, &Path::new(results).join(format!("{number}.csv")));
+            (best, outcome) = (best.min(time), new);
+            if watch.is_quiet() {
+                break;
+            }
+        }
         println!("{number}\t{best:.2}\t{outcome}");
         // Otherwise, what the process keeps grows with every new query, up to many GB. This way, each query also starts in the same state.
         give_memory_back();

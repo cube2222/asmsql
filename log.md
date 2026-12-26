@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 18:24: slower joins are fixed, and shorter benchmarks
+
+- **The joins that got slower with the optimizer are as fast as before.** They stay inner joins now, which can run in any order, and still stop at the first match. ([Why](research/20261225-optimizer-plan.md#what-follows-from-them))
+- **A full benchmark takes about 10 minutes now, and not over an hour,** because the times of DuckDB, DataFusion and OctoSQL are stored. A few queries run in DuckDB again each time, to see whether the machine is in the same state.
+- **There are fewer mistakes on purpose now:** 15 to 20 for a piece of work, and only the tests that reach them run. ([How](current_status.md#other-notes))
+- **All 548 tests pass,** and it's pushed. Next is a full benchmark.
+
 ## 2026-12-26, 16:43: the first half of the optimizer
 
 - **Steps 1 to 3 are done.** All rules are in one place now, and look at a whole statement. A planner says what runs next, and plans the rest again after each part. ([What it does](research/20261223-query-optimizer.md#what-exists))

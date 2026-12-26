@@ -10,7 +10,7 @@
 //!
 //! The times of the other engines are only measured once, and then kept in `local/data/bench/others.tsv`. If an engine or a query changes, it's measured again.
 //! If data changes, that needs `--others`. At the end, some queries run in DuckDB again. If their times differ from the stored ones, the machine isn't in the same
-//! state, and nothing can be compared.
+//! state, and nothing can be compared. If something else uses the CPU while one of our queries is measured, it's measured again. Only Linux says that.
 //!
 //! It needs the data and tools described in `poc/README.md`, with DuckDB and DataFusion compiled for this
 //! CPU, and makes its own synthetic files the first time. The queries over JSON and CSV files are left out
@@ -38,6 +38,9 @@ use std::{
 };
 
 const RUNS: usize = 9;
+
+/// How often a query is measured again at most, if something else is running.
+const MOST_REPEATED: usize = 4;
 
 /// How many queries run in DuckDB again if their times are stored.
 const CHECKED: usize = 15;
@@ -1281,7 +1284,8 @@ fn run_octosql(query: &Query, runs: usize) -> Option<Vec<f64>> {
 }
 
 /// Also returns how many runs were for warming up.
-fn time_ours(query: &Query, engine: &mut Engine) -> Times {
+/// Measures a query again if something else uses the CPU meanwhile. Also returns how often that was.
+fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let sql = query.over_files();
     let mut tables = if let Source::Named(folder) = &query.source { tables_in(folder) } else { vec![] };
     let words: BTreeSet<&str> = sql.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
@@ -1298,8 +1302,33 @@ fn time_ours(query: &Query, engine: &mut Engine) -> Times {
     };
     run();
     let warmups = (WARMUP / run()).ceil() as usize;
-    (0..warmups).for_each(|_| _ = run());
-    Times::new(&[(); RUNS].map(|()| run() * 1000.0))
+    let mut best: Option<Times> = None;
+    for repeated in 0.. {
+        let (start, before) = (Instant::now(), used_by_others());
+        (0..warmups).for_each(|_| _ = run());
+        let times = Times::new(&[(); RUNS].map(|()| run() * 1000.0));
+        let is_quiet = used_by_others() - before < 0.03 + 0.1 * start.elapsed().as_secs_f64();
+        let best = *best.insert(best.filter(|best| best.best < times.best).unwrap_or(times));
+        if is_quiet || repeated == MOST_REPEATED {
+            return (best, repeated);
+        }
+    }
+    unreachable!("it returns after a few times")
+}
+
+/// How many seconds of CPU time everything apart from this process has used since the machine started, in steps of 10 ms. That includes other virtual machines
+/// that share its cores.
+fn used_by_others() -> f64 {
+    if !cfg!(target_os = "linux") {
+        return 0.0;
+    }
+    // `cpu  user nice system idle iowait irq softirq steal ...`
+    let all = std::fs::read_to_string("/proc/stat").unwrap();
+    let ticks: Vec<f64> = all.lines().next().unwrap().split_whitespace().skip(1).map(|ticks| ticks.parse().unwrap()).collect();
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+    [0, 1, 2, 5, 6, 7].map(|kind| ticks[kind]).iter().sum::<f64>() / 100.0 - seconds(usage.ru_utime) - seconds(usage.ru_stime)
 }
 
 /// How many times as long some of these queries take in DuckDB as when their times were stored, and how many that are.
@@ -1423,7 +1452,7 @@ fn main() {
     println!("Best (median) of {RUNS} runs, in ms.\n");
     println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
     let (mut last, mut loaded) = (None, BTreeSet::new());
-    let (mut others, mut stored) = (Others::open(std::env::args().any(|arg| arg == "--others")), vec![]);
+    let (mut others, mut stored, mut disturbed) = (Others::open(std::env::args().any(|arg| arg == "--others")), vec![], vec![]);
     for query in &queries {
         let files = match &query.source {
             Source::Memory(_) => None,
@@ -1450,7 +1479,8 @@ fn main() {
             }
         };
         pause();
-        let ours = time_ours(query, &mut engine);
+        let (ours, times) = time_ours(query, &mut engine);
+        disturbed.push(times);
         give_memory_back();
         pause();
         let (duckdb, is_stored) = others.times("duckdb", &query.name, &format!("{:?}", duckdb_script(query, 1)), |runs| run_duckdb(query, runs));
@@ -1466,6 +1496,8 @@ fn main() {
         let [datafusion, octosql] = [datafusion, octosql].map(|times| times.map_or("-".into(), |times| times.to_string()));
         println!("| {} | {duckdb} | {datafusion} | {octosql} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
     }
+    let (again, never_quiet) = (disturbed.iter().filter(|times| **times > 0).count(), disturbed.iter().filter(|times| **times == MOST_REPEATED).count());
+    println!("\n{again} queries were measured again, because something else was running. For {never_quiet} of them, that never stopped.");
     if !stored.is_empty() {
         let (ratio, count) = compare_with_stored(&stored);
         let verdict = if (ratio - 1.0).abs() > 0.03 { "That's too different, so nothing here can be compared" } else { "So the stored times can be used" };

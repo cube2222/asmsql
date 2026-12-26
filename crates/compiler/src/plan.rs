@@ -1745,6 +1745,16 @@ pub struct Condition {
 }
 
 impl Condition {
+    /// Whether it's true for all values from `min` to `max`.
+    pub fn always_holds(&self, min: i64, max: i64) -> bool {
+        match self.op {
+            Comparison::Eq => min == self.constant && max == self.constant,
+            Comparison::Ne => !(min..=max).contains(&self.constant),
+            Comparison::Lt | Comparison::Le => self.op.holds(max, self.constant),
+            Comparison::Gt | Comparison::Ge => self.op.holds(min, self.constant),
+        }
+    }
+
     /// Whether it can be true for any value from `min` to `max`.
     pub fn can_hold(&self, min: i64, max: i64) -> bool {
         match self.op {

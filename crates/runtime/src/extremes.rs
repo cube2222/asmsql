@@ -1,0 +1,39 @@
+//! Answers queries from the footers of files as far as possible, see [`OverExtremes`](compiler::OverExtremes).
+
+use crate::{Engine, MemoryColumn, MemoryTable, Result, Rows, Table, limit::QueryMemory, schedule::Cancel};
+use compiler::{ExtremeColumn, OverExtremes, Pipelines, Plan, Type};
+
+/// The smallest and largest value of each column in a part of a table, or how many there are and a 0.
+pub type Extremes = Vec<[Option<i64>; 2]>;
+
+impl Engine {
+    /// `None` if it's another kind of query, or if that's not faster.
+    pub(crate) fn run_over_extremes(&self, table: &Table, plan: &Plan, hash_mask: u32, memory: &QueryMemory, cancel: &Cancel) -> Result<Option<Rows>> {
+        let (Table::Parquet(table), Some(OverExtremes { plan, columns, conditions, rest })) = (table, plan.over_extremes()) else { return Ok(None) };
+        let rest = Pipelines::new(&rest, hash_mask)?;
+        let (mut parts, known, others) = table.extremes(&columns, &conditions);
+        if others.needed_rows(&rest.scan) > 0 {
+            if known < self.options.enough_known && !table.is_remote() || known == 0 {
+                return Ok(None);
+            }
+            parts.push(only_row(&self.run_table(&others.into(), &rest, memory, cancel)?, &columns));
+        }
+        let is_count = |column: &ExtremeColumn| !matches!(column, ExtremeColumn::Values(_));
+        parts.push(columns.iter().map(|column| [is_count(column).then_some(0); 2]).collect());
+        let column = |(number, column): (usize, &ExtremeColumn)| {
+            let ty = if let ExtremeColumn::Values(number) = column { table.type_of(*number) } else { Type::Int64 };
+            let values: Vec<Option<i64>> = parts.iter().flat_map(|part| part[number]).collect();
+            (String::new(), MemoryColumn::nullable(ty, &values))
+        };
+        let table = MemoryTable::new(columns.iter().enumerate().map(column).collect());
+        self.run_table(&table.into(), &Pipelines::new(&plan, hash_mask)?, memory, cancel).map(Some)
+    }
+}
+
+/// What was found out about the parts that were read.
+fn only_row(rows: &Rows, columns: &[ExtremeColumn]) -> Extremes {
+    let row = rows.pieces().next().expect("a query without groups has a row");
+    let mut values = rows.columns().iter().map(|column| column.present.is_none_or(|present| row[present] == 1).then(|| row[column.value]));
+    let mut next = || values.next().expect("there's a column for each of them");
+    columns.iter().map(|column| if let ExtremeColumn::Values(_) = column { [next(), next()] } else { [next(), Some(0)] }).collect()
+}

@@ -197,7 +197,7 @@ fn check_table(seed: u64) {
 
     // With a single thread, the same seed always does the same.
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
-    let mut engine = Engine::new(Options { threads: 1, filtering, ..Default::default() });
+    let mut engine = Engine::new(Options { threads: 1, filtering, enough_known: 0, ..Default::default() });
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());
@@ -240,6 +240,13 @@ fn check_table(seed: u64) {
     let columns: &[TestColumn] = &columns.iter().filter(|column| column.ty != Type::Json).cloned().collect::<Vec<_>>();
     let mut queries = queries(columns, "t", 2, seed);
     queries.extend(grouping_queries(columns, "t", 1, seed));
+    // Some of these are in the footer, but not all bounds have to be exact there.
+    for _ in 0..4 {
+        let asked: Vec<String> = (0..1 + random.below(3)).map(|_| format!("{}({})", random.pick(&["min", "max", "count"]), random.pick(columns).name)).collect();
+        let (start, end) = (random.below(table.rows() + 1), random.below(table.rows() + 1));
+        let filter = random.pick(&[String::new(), format!(" WHERE id >= {start}"), format!(" WHERE id BETWEEN {start} AND {end}"), format!(" WHERE id < {end} AND id <> {start}")]).clone();
+        queries.push(format!("SELECT {}, count(*) FROM t{filter}", asked.join(", ")));
+    }
     let setup = create_table(columns, &directory.0);
     let expected_rows = expected(&setup, &queries);
     for (query, expected) in queries.iter().zip(&expected_rows) {

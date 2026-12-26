@@ -66,6 +66,8 @@ struct Statistics {
     min: Option<i64>,
     max: Option<i64>,
     nulls: Option<usize>,
+    /// Whether there really are such values. If a file doesn't say that, they could be lower and higher.
+    are_exact: bool,
     /// The same bounds as bytes: where they start in the footer, and how many there are. Writers shorten long texts there,
     /// and make up for it by choosing a larger one as the largest, so they are still bounds.
     min_text: Option<(u32, u32)>,
@@ -77,6 +79,7 @@ impl Statistics {
     fn parse(r: &mut Reader, ty: i64) -> Self {
         // The largest and the smallest value.
         let (mut older, mut newer, mut places, mut nulls) = ([None; 2], [None; 2], [None; 2], None);
+        let mut exact = 0;
         let mut field = Field::default();
         while r.next(&mut field) {
             let bound = match field.id {
@@ -84,6 +87,11 @@ impl Statistics {
                 5 | 6 => &mut newer[field.id as usize - 5],
                 3 => {
                     nulls = Some(r.zigzag() as usize);
+                    continue;
+                }
+                // A boolean is a part of the field itself.
+                7 | 8 => {
+                    exact += field.kind.is_true() as usize;
                     continue;
                 }
                 _ => {
@@ -113,7 +121,7 @@ impl Statistics {
         let older = if matches!(ty, BOOLEAN | INT32 | INT64) { older } else { [None; 2] };
         let [max, min] = [0, 1].map(|i| newer[i].or(older[i]).and_then(number));
         let [max_text, min_text] = places;
-        Statistics { min, max, nulls, min_text, max_text }
+        Statistics { min, max, nulls, are_exact: exact == 2, min_text, max_text }
     }
 
     /// Changes the unit in the same way as for the values.
@@ -484,6 +492,22 @@ impl RowGroup {
             _ if ty.is_float() => Some((min.unwrap_or(widest.0), widest.1)),
             _ => Some((min.unwrap_or(widest.0), max.unwrap_or(widest.1))),
         }
+    }
+
+    /// No value of a column is smaller or larger than these, if they are known. Only for numbers that aren't floats.
+    pub fn bounds(&self, leaf: usize) -> Option<(i64, i64)> {
+        let Statistics { min, max, .. } = self.chunks[leaf].statistics;
+        min.zip(max)
+    }
+
+    /// The same if there really are such values. The format allows others as well, if it's shorter to write them.
+    pub fn extremes(&self, leaf: usize) -> Option<(i64, i64)> {
+        self.bounds(leaf).filter(|_| self.chunks[leaf].statistics.are_exact)
+    }
+
+    /// How many nulls a column has, if that's known.
+    pub fn nulls(&self, leaf: usize) -> Option<usize> {
+        self.chunks[leaf].statistics.nulls
     }
 
     /// Whether a column can have nulls, if it's declared as optional.

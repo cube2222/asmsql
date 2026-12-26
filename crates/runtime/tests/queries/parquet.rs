@@ -1,7 +1,7 @@
 //! Whole queries over Parquet files from different writers, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{MemoryColumn, MemoryTable, Type};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -208,6 +208,8 @@ fn nan_that_is_not_in_the_footer() {
             };
             let count = |filter: &str| values(&format!("SELECT count(*) FROM t WHERE {filter}"))[0].parse::<usize>().unwrap();
             assert_eq!([count("x > 100"), count("x >= 100"), count("x <> 3"), count("x < 100")], [1000, 1000, 2750, 2749]);
+            // Going by the footer, this is true for all rows.
+            assert_eq!(count("x < 1000"), 3749);
             // The row group with the largest number has no NaN, and those with NaN come first and last.
             let sorted = [vec!["nan"; 251], vec!["200.0"; 349]].concat();
             assert_eq!(values("SELECT x FROM t ORDER BY x DESC LIMIT 600"), sorted);
@@ -247,6 +249,61 @@ fn split_bytes_of_other_types() {
                 let decimal = |i: i64| (i % 7 != 0).then(|| Cell::new(runtime::Value::Decimal(i, 2)));
                 let expected: Vec<Row> = (from..to).map(|i| vec![Some(Cell::Number(i as i128)), Some(Cell::Number((i as i128) << 40)), decimal(i), decimal(i)]).collect();
                 assert!(cells(&engine.query(&sql).unwrap()) == expected, "{sql} with {compression}");
+            }
+        }
+    }
+}
+
+/// The smallest and largest values are the same whether they come from the footer or from the rows.
+#[test]
+fn extremes_from_the_footer() {
+    let directory = Directory::new("parquet-test-extremes");
+    let path = |number: usize| directory.0.join(format!("t{number}.parquet"));
+    // The first file has nulls only in some row groups, the second one only nulls, and the last one no rows.
+    let select = |i: &str, rows: usize| format!(
+        "SELECT CASE WHEN range > 3000 THEN {i} END::INTEGER AS i, ({i} * 5000000000)::BIGINT AS b, DATE '2020-01-01' + ({i} % 900)::INTEGER AS d, ({i} / 100)::DECIMAL(12, 2) AS m,
+         {i} % 2 = 0 AS even, TIMESTAMP '2020-01-01' + INTERVAL ({i}) SECOND AS t, ({i} / 7)::DOUBLE AS f, 'text ' || {i} AS s, range::INTEGER AS n FROM range({rows})"
+    );
+    let setup: String = [("(range * 7919 % 10007 - 5000)", 10_000), ("NULL::BIGINT", 3000), ("range", 0)].iter().enumerate().map(|(number, (i, rows))| {
+        format!("COPY ({}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", select(i, *rows), path(number).display())
+    }).collect();
+    duckdb(&setup);
+    for files in [vec![0], vec![1], vec![2], vec![0, 1], vec![2, 0, 1]] {
+        let paths: Vec<_> = files.iter().map(|file| path(*file)).collect();
+        let list = paths.iter().map(|path| format!("'{}'", path.display())).collect::<Vec<_>>().join(", ");
+        let queries = [
+            "SELECT min(i), max(i), count(*), count(i) FROM t",
+            "SELECT min(b), max(b), min(d), max(d), min(m), max(m), min(t), max(t) FROM t",
+            "SELECT min(even), max(even), count(even) FROM t",
+            // Not all of these are in the footer.
+            "SELECT min(i), sum(b) FROM t",
+            "SELECT max(i), min(s), max(s) FROM t",
+            "SELECT max(f), min(f), min(i) FROM t",
+            "SELECT max(i) FROM t WHERE i < 100",
+            "SELECT max(i), min(i) FROM t HAVING count(*) > 5000",
+            "SELECT max(i) - min(i), count(*) * 2 FROM t",
+            "SELECT max(i + 1), count(DISTINCT i) FROM t",
+            "SELECT max(i) FROM (SELECT * FROM t LIMIT 0) AS t",
+            // The footer proves these for all rows of some row groups, and that none passes in others.
+            "SELECT min(i), max(i), count(*), count(i) FROM t WHERE n >= 3000",
+            "SELECT min(b), count(*) FROM t WHERE n BETWEEN 2048 AND 6143",
+            "SELECT count(*), max(d) FROM t WHERE n <> 5000 AND n < 9000",
+            "SELECT count(*), max(n) FROM t WHERE n > 4096 AND n <= 8191 AND i IS NOT NULL",
+            "SELECT count(*), min(n) FROM t WHERE n = 4096",
+            "SELECT count(*), max(n) FROM t WHERE n < 0",
+            // Nulls don't pass, and a file may not say that there's a NaN.
+            "SELECT count(*), min(n) FROM t WHERE i > -6000",
+            "SELECT count(*), min(n) FROM t WHERE i > -6000 AND n > 4096",
+            "SELECT count(*), max(n) FROM t WHERE f < 100000",
+            "SELECT count(*), max(n) FROM t WHERE NOT even",
+            "SELECT max(n) FROM t WHERE n > 100 GROUP BY ()",
+        ].map(String::from);
+        let expected = expected(&format!("CREATE VIEW t AS SELECT * FROM read_parquet([{list}]);\n"), &queries);
+        for enough_known in [0, 5000, usize::MAX] {
+            let mut engine = Engine::new(Options { threads: 3, enough_known, ..Default::default() });
+            engine.add("t", engine.open(&paths).unwrap());
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query} -- {files:?}, {enough_known}"), engine.query(query), expected);
             }
         }
     }

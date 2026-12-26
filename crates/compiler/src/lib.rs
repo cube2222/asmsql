@@ -9,6 +9,7 @@ mod build;
 mod calendar;
 mod decode;
 mod decode_text;
+mod extremes;
 mod finder;
 mod floats;
 mod frames;
@@ -35,6 +36,7 @@ pub use build::{CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStag
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
+pub use extremes::{ExtremeColumn, OverExtremes};
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use front_end::{Statement, parse};

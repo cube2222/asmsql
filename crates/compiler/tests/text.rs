@@ -532,7 +532,8 @@ fn several_values() {
                 texts.push(if random.below(3) == 0 { texts[0].clone() } else { needle(&strings, &mut random) });
             }
             let mut number = || match random.below(6) {
-                0 => [i64::MIN, i64::MAX, 0, -1, 1 << 40][random.below(5)],
+                // The length of a text times the last two can look like a small number.
+                0 => [i64::MIN, i64::MAX, 0, -1, 1 << 40, i64::MIN + 1, (1 << 62) + 1][random.below(7)],
                 _ => random.below(30) as i64 - 5,
             };
             (texts, (0..function.numbers()).map(|_| number()).collect())

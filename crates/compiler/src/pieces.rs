@@ -8,8 +8,8 @@
 //! thread 2: group a → "u, v, w, "             morsel 1            →    "x, y, u, v, w, z"
 //! ```
 //!
-//! Merging two parts of a group only makes a [`Merged`] that refers to both. It never changes anything that's there, so a part can also be in several groups, as with
-//! `CUBE`. Once a group is complete, its pieces are put together in the order of their places. A group with a single one has its text there already.
+//! Merging two parts of a group only makes a [`Merged`] that refers to both. Once a group is complete, its pieces are put together in the order of their places. A
+//! group with a single one has its text there already.
 
 use crate::{
     ConstantText, FieldType, Layout, PLACES_IN_MORSEL, SHORT_TEXT, TEXT_SLACK, Text,

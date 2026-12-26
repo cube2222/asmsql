@@ -936,10 +936,8 @@ impl<'a> Thread<'a> {
             return Ok(());
         }
         let from = &shared.groupings[number];
-        for (order, ((to, next), own)) in from.next.iter().zip(&mut tables[number]).enumerate() {
-            if order == from.grouping.merged_by {
-                unsafe { from.finish_texts(table, texts, buffers)? };
-            }
+        unsafe { from.finish_texts(table, texts, buffers)? };
+        for ((to, next), own) in from.next.iter().zip(&mut tables[number]) {
             let collector = collector(&mut collectors[*to], shared, *to, table.used)?;
             match next {
                 NextKernel::Rows(ways) => collector.add_groups(table, ways, offsets)?,
@@ -958,9 +956,6 @@ impl<'a> Thread<'a> {
                 }
                 NextKernel::Count { field } => collector.table.add_to_only_group(*field, table.used),
             }
-        }
-        if from.next.len() == from.grouping.merged_by {
-            unsafe { from.finish_texts(table, texts, buffers)? };
         }
         for (sorted, writer) in shared.sorted.iter().zip(writers) {
             let Some((_, rows)) = sorted.groups.as_ref().filter(|(from, _)| *from == number) else { continue };

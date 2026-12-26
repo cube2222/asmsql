@@ -236,6 +236,8 @@ fn functions_of_text() {
     for sql in ["repeat(s, 1000000000000)", "repeat(s, n * 100000000)", "repeat('x', 10000000000)", "repeat(s, 500000000)", "lpad(s, i * 1000000000000, 'ab')"] {
         assert_eq!(wrong(&format!("SELECT {sql} FROM t WHERE i IN (1, 6)")), "`repeat` would make a text of more than 1 GB", "{sql}");
     }
+    // The text has 4 bytes, so the size would look like 4 if it was cut off after 64 bits.
+    assert_eq!(wrong("SELECT repeat(s, 4611686018427387905) FROM t WHERE i = 1"), "`repeat` would make a text of more than 1 GB");
     for sql in ["trim(5)", "replace(s, 1, 'a')", "left(s, 'a')", "lpad(s, 1.5, 'a')", "trim(s, d)", "split_part(s, ',')", "repeat(s)", "concat_ws(',')", "greatest(s, i)", "concat_ws(1, s, s)"] {
         assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::Unsupported(_)))), "{sql}: {:?}", list(sql));
     }
@@ -270,6 +272,7 @@ fn functions_of_numbers() {
         ("SELECT sqrt(sum(p) + 98.75) FROM t", "14.142135623730951"),
         ("SELECT greatest(max(n), count(*)) FROM t", "9"),
         ("SELECT greatest(n % 2, 0) AS k FROM t GROUP BY k ORDER BY k", "0|1"),
+        ("SELECT greatest(0.5::DOUBLE, g) AS k FROM t GROUP BY k ORDER BY k", "0.5|1000.0"), ("SELECT least(0.5::DOUBLE, g) FROM t ORDER BY 1", "-1.0|0.0|0.25|0.5"),
         ("SELECT n FROM t WHERE greatest(n, m) = 3 OR least(n, m) = -7 ORDER BY n", "-7|1"),
         ("SELECT max(greatest(f, g)) FROM t WHERE n <> -7", "inf"),
         ("SELECT greatest(a.n, b.m) FROM t AS a, t AS b WHERE a.n = b.n ORDER BY 1", "-7|0|3|9"),

@@ -51,6 +51,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 
 - Parquet comes first, before JSON and CSV.
 - Generated code works directly on the raw Parquet value buffers, including the various types and encodings. We don't want a type-generic Rust Parquet reader that hands decoded arrays to generated code.
+- Files can come from somebody that nobody trusts. A bad file may return wrong results or crash the query, though a clear error is better. But it must never make us read or write memory that isn't ours, or run foreign code. That should cost as little speed as possible. (Kuba, 2026-12-26) It isn't built yet, so for now, files are still trusted.
 - Byte columns that a file doesn't label as text are read as text anyway. Both DuckDB and DataFusion need an option for that. If somebody needs it for data that really is binary, an option can be added later.
 
 ## Regular expressions

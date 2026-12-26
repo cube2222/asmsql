@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 21:22: a crash that SQLStorm found, and all numbers for the first half of the optimizer
+
+- **A crash is fixed** that was on `main` since the first half of the optimizer: `row_number()` with a condition about its result, and another one that makes a new text, such as `upper(name) LIKE 'A%'`. SQLStorm found it. There's a random test now for all functions like that.
+- **TPC-DS takes 1.82 instead of 2.06 s,** and the Join Order Benchmark 4.61 instead of 4.74. Q14 went from 153 to 59 ms, Q27 from 49 to 21, and Q95 from 59 to 29. We're slower than the others in 8 of 714 queries, and it was 12 in the morning. ([Details](research/20261225-benchmark-results.md#after-the-first-half-of-the-optimizer))
+- **On random queries of SQLStorm, we're 3.29 times as fast as DuckDB,** and it was 3.10 in the morning.
+- **Both benchmarks notice now if something else uses the CPU,** and measure a query again. An agent that worked at the same time had made 30 queries look slower that weren't.
+- **All 549 tests pass,** and it's pushed.
+
 ## 2026-12-26, 18:24: slower joins are fixed, and shorter benchmarks
 
 - **The joins that got slower with the optimizer are as fast as before.** They stay inner joins now, which can run in any order, and still stop at the first match. ([Why](research/20261225-optimizer-plan.md#what-follows-from-them))

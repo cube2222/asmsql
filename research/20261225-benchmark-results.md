@@ -50,6 +50,22 @@ The last four are standard benchmarks. Added up over all of their queries:
 
 Source: `cargo bench -p cli -- all`. It ran in 15 parts, each in a process of its own, because everything together needs too much memory. 57 queries were in two of these parts.
 
+### After the first half of the optimizer
+
+Everything else in this note was measured before the [optimizer](20261225-optimizer-plan.md). Its first three steps were measured in the evening of 2026-12-26, with the same machine and the same times of the others:
+
+| | Before | Now | DuckDB | DataFusion |
+|---|---|---|---|---|
+| ClickBench | 1.35 s | 1.36 s | 5.04 s | 4.98 s |
+| TPC-H | 0.44 s | 0.45 s | 0.80 s | 1.08 s |
+| TPC-DS | 2.06 s | 1.82 s | 3.15 s | 6.29 s |
+| Join Order Benchmark | 4.74 s | 4.61 s | 9.39 s | 96.13 s |
+
+- **Slower in 8 queries instead of 12:** Q87, Q72, Q38, Q22 and Q95 of TPC-DS, Q2c of the Join Order Benchmark, ClickBench's Q7, and "the latest one before".
+- **The largest gains in ms:** Q14 153 to 59, Q95 59 to 29, Q27 49 to 21, Q31 32 to 17, Q4 102 to 80, and Q11 63 to 51.
+- **Three short queries take 0.7 to 1.5 ms longer,** such as TPC-H's Q12 with 16.2 instead of 14.7. Nobody has looked for the reason yet.
+- **On 861 random queries of SQLStorm,** we're 3.29 times as fast as DuckDB, and it was 3.10 before.
+
 ## On queries that we've never seen
 
 **We're about as far ahead there.** These are 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), which a language model wrote for the data of TPC-H, TPC-DS and the Join Order Benchmark. We've never read 877 of them, and were careful [not to](20261225-optimizer-plan.md#how-we-dont-overfit). Both engines had up to 5 s and 4 GB of memory for each query:

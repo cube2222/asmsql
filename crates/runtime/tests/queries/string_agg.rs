@@ -149,6 +149,8 @@ fn within_others() {
         "SELECT string_agg(s, ',') FROM a WHERE x > 1000",
         "SELECT k, string_agg(s, ',') FROM a WHERE x > 1000 GROUP BY k",
         "SELECT string_agg(all_of_them, '|' ORDER BY k) FROM (SELECT k, string_agg(s, ',') AS all_of_them FROM a GROUP BY k) AS t",
+        "SELECT all_of_them, count(*), max(k) FROM (SELECT k, string_agg(s, ',') AS all_of_them FROM a GROUP BY k) AS t GROUP BY all_of_them",
+        "SELECT count(*), sum(length(all_of_them)), max(all_of_them) FROM (SELECT k, string_agg(s, ', ') AS all_of_them FROM a GROUP BY k) AS t",
         "SELECT string_agg(n, ',' ORDER BY k) FROM (SELECT k, count(*) AS n FROM a GROUP BY k) AS t",
         "SELECT string_agg(s, ',' ORDER BY id), string_agg(DISTINCT s, ',' ORDER BY s), median(x), count(DISTINCT x), count(DISTINCT s), min(s), sum(y), count(*) FROM a",
         "SELECT string_agg(s, ',') FROM (SELECT s FROM a ORDER BY y, id LIMIT 7) AS t",
@@ -245,12 +247,12 @@ fn all_types() {
     }
 }
 
-/// Threads take turns with the row groups of a file, but the texts still come in its order.
+/// Threads take turns with the row groups of a file, but the texts still come in its order. Some of them are long, and are only there until the next page.
 #[test]
 fn in_the_order_of_a_file() {
     let directory = Directory::new("string-agg-file");
     let path = directory.0.join("t.parquet");
-    let setup = "CREATE TABLE t AS SELECT i, (i * 7919 % 13)::INT AS few, (i * 7919 % 5003)::INT AS many, CASE WHEN i % 11 > 0 THEN 'row ' || i || repeat('-', i % 40) END AS s FROM range(100000) AS r(i);\n";
+    let setup = "CREATE TABLE t AS SELECT i, (i * 7919 % 13)::INT AS few, (i * 7919 % 5003)::INT AS many, CASE WHEN i % 11 > 0 THEN 'row ' || i || repeat('-', i % 40 + CASE WHEN i % 97 = 0 THEN 300 + i % 700 ELSE 0 END) END AS s FROM range(100000) AS r(i);\n";
     duckdb(&format!("{setup}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
     let queries = |order: &str| {
         let call = format!("string_agg(s, ', '{order})");
